@@ -573,15 +573,22 @@ mod tests {
             reason: UnattributedReason::CrossesTurnBoundary,
             adjacent_turns: vec![1, 2],
         };
-        assert!(validate_unattributed_events(&[event.clone()], &boundaries, &source).is_ok());
+        assert!(
+            validate_unattributed_events(std::slice::from_ref(&event), &boundaries, &source)
+                .is_ok()
+        );
         let mut falsely_assigned = event.clone();
         falsely_assigned.start_ns = 11;
         falsely_assigned.end_ns = 12;
         falsely_assigned.adjacent_turns = vec![1];
         assert!(validate_unattributed_events(&[falsely_assigned], &boundaries, &source).is_err());
         assert!(
-            validate_unattributed_events(&[event.clone()], &boundaries, &Source::default())
-                .is_err()
+            validate_unattributed_events(
+                std::slice::from_ref(&event),
+                &boundaries,
+                &Source::default()
+            )
+            .is_err()
         );
         assert!(
             validate_unattributed_events(
@@ -625,8 +632,15 @@ mod tests {
             events_observed: Some(2),
             ..Default::default()
         };
-        assert!(validate_event_partition(&[event.clone()], &[retained.clone()], &source).is_ok());
-        assert!(validate_event_partition(&[event.clone()], &[], &source).is_err());
+        assert!(
+            validate_event_partition(
+                std::slice::from_ref(&event),
+                std::slice::from_ref(&retained),
+                &source
+            )
+            .is_ok()
+        );
+        assert!(validate_event_partition(std::slice::from_ref(&event), &[], &source).is_err());
         let duplicate = UnattributedEvent {
             id: event.id,
             ..retained
