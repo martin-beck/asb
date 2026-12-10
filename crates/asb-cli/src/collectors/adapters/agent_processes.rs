@@ -315,6 +315,7 @@ impl<const MEMORY: bool> CollectorAdapter for AgentProcesses<MEMORY> {
             scope: if MEMORY { "verified-agent-process-tree" } else { "selected-agent-entry-point-only" }.into(),
             clock_domain: domain,
             intervals_observed: count,
+            events_observed: None,
             reason: state.imported.as_ref().and_then(|sample|sample.scope_failure.clone()).or_else(||state.scope_failure.map(str::to_owned)).or_else(|| (!MEMORY).then(|| "Sampled lower bound of additional matching OS entry points; fork-without-exec workers, different wrappers, short-lived processes and logical in-process subagents can be missed. Tools are excluded.".into())).or_else(|| (count>4096).then(||"Per-turn gauge retention is capped at 4096 reads; discarded tail reads remain unattributed.".into())),
         }
     }

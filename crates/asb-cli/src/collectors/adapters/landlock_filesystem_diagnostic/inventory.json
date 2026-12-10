@@ -1,0 +1,932 @@
+{
+  "schema_version": 1,
+  "linux_revision": "07aa4b02beee4a457f4d96b3a26d1a51faa2538f",
+  "linux_release": "7.4-rc6",
+  "landlock_abi": 12,
+  "captured_on": "2026-12-10",
+  "upstream": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+  "documentation": "https://docs.kernel.org/userspace-api/landlock.html",
+  "enforcement_sources": {
+    "fs.c": "7d6a15ee240b41502095405e9deeaa806ae1932c2d5fdbd47506c74abad2027a",
+    "net.c": "ee744af0a70161e31826d4c1af5914f37d62584decfcd84382bb8381df7751c9",
+    "task.c": "18eee3bb3acd45fe26db054233f31b90974d602f63da5c57c652dae25b40b487",
+    "cap.c": "6b04ea02718c36e6f72e5470b9492279b6d89f60184991b578ca8beb74034643",
+    "ns.c": "7c827714b026250b616a2f375e475efe09eee8c264f88b36b63418b1a29006d1"
+  },
+  "permission_categories": [
+    [
+      "LANDLOCK_PERMISSION_NAMESPACE_USE",
+      1
+    ],
+    [
+      "LANDLOCK_PERMISSION_CAPABILITY_USE",
+      2
+    ]
+  ],
+  "interfaces": [
+    {
+      "id": "landlock_access_fs_execute",
+      "symbol": "LANDLOCK_ACCESS_FS_EXECUTE",
+      "value": 1,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "file_open"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_write_file",
+      "symbol": "LANDLOCK_ACCESS_FS_WRITE_FILE",
+      "value": 2,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "file_open"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_read_file",
+      "symbol": "LANDLOCK_ACCESS_FS_READ_FILE",
+      "value": 4,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "file_open"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_read_dir",
+      "symbol": "LANDLOCK_ACCESS_FS_READ_DIR",
+      "value": 8,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "file_open"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_remove_dir",
+      "symbol": "LANDLOCK_ACCESS_FS_REMOVE_DIR",
+      "value": 16,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "path_rmdir",
+        "path_rename"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_remove_file",
+      "symbol": "LANDLOCK_ACCESS_FS_REMOVE_FILE",
+      "value": 32,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "path_unlink",
+        "path_rename"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_make_char",
+      "symbol": "LANDLOCK_ACCESS_FS_MAKE_CHAR",
+      "value": 64,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "path_mknod",
+        "path_link",
+        "path_rename"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_make_dir",
+      "symbol": "LANDLOCK_ACCESS_FS_MAKE_DIR",
+      "value": 128,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "path_mkdir",
+        "path_rename"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_make_reg",
+      "symbol": "LANDLOCK_ACCESS_FS_MAKE_REG",
+      "value": 256,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "path_mknod",
+        "path_link",
+        "path_rename"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_make_sock",
+      "symbol": "LANDLOCK_ACCESS_FS_MAKE_SOCK",
+      "value": 512,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "path_mknod",
+        "path_link",
+        "path_rename"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_make_fifo",
+      "symbol": "LANDLOCK_ACCESS_FS_MAKE_FIFO",
+      "value": 1024,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "path_mknod",
+        "path_link",
+        "path_rename"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_make_block",
+      "symbol": "LANDLOCK_ACCESS_FS_MAKE_BLOCK",
+      "value": 2048,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "path_mknod",
+        "path_link",
+        "path_rename"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_make_sym",
+      "symbol": "LANDLOCK_ACCESS_FS_MAKE_SYM",
+      "value": 4096,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "access-right",
+      "hooks": [
+        "path_symlink",
+        "path_link",
+        "path_rename"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_refer",
+      "symbol": "LANDLOCK_ACCESS_FS_REFER",
+      "value": 8192,
+      "subsystem": "filesystem",
+      "minimum_abi": 2,
+      "kind": "access-right",
+      "hooks": [
+        "path_link",
+        "path_rename"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_truncate",
+      "symbol": "LANDLOCK_ACCESS_FS_TRUNCATE",
+      "value": 16384,
+      "subsystem": "filesystem",
+      "minimum_abi": 3,
+      "kind": "access-right",
+      "hooks": [
+        "path_truncate",
+        "file_truncate"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_ioctl_dev",
+      "symbol": "LANDLOCK_ACCESS_FS_IOCTL_DEV",
+      "value": 32768,
+      "subsystem": "filesystem",
+      "minimum_abi": 5,
+      "kind": "access-right",
+      "hooks": [
+        "file_ioctl",
+        "file_ioctl_compat"
+      ]
+    },
+    {
+      "id": "landlock_access_fs_resolve_unix",
+      "symbol": "LANDLOCK_ACCESS_FS_RESOLVE_UNIX",
+      "value": 65536,
+      "subsystem": "filesystem",
+      "minimum_abi": 9,
+      "kind": "access-right",
+      "hooks": [
+        "unix_find"
+      ]
+    },
+    {
+      "id": "landlock_access_net_bind_tcp",
+      "symbol": "LANDLOCK_ACCESS_NET_BIND_TCP",
+      "value": 1,
+      "subsystem": "network",
+      "minimum_abi": 4,
+      "kind": "access-right",
+      "hooks": [
+        "socket_bind"
+      ]
+    },
+    {
+      "id": "landlock_access_net_connect_tcp",
+      "symbol": "LANDLOCK_ACCESS_NET_CONNECT_TCP",
+      "value": 2,
+      "subsystem": "network",
+      "minimum_abi": 4,
+      "kind": "access-right",
+      "hooks": [
+        "socket_connect",
+        "socket_sendmsg"
+      ]
+    },
+    {
+      "id": "landlock_access_net_bind_udp",
+      "symbol": "LANDLOCK_ACCESS_NET_BIND_UDP",
+      "value": 4,
+      "subsystem": "network",
+      "minimum_abi": 10,
+      "kind": "access-right",
+      "hooks": [
+        "socket_bind",
+        "socket_connect",
+        "socket_sendmsg"
+      ]
+    },
+    {
+      "id": "landlock_access_net_connect_send_udp",
+      "symbol": "LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP",
+      "value": 8,
+      "subsystem": "network",
+      "minimum_abi": 10,
+      "kind": "access-right",
+      "hooks": [
+        "socket_connect",
+        "socket_sendmsg"
+      ]
+    },
+    {
+      "id": "landlock_scope_abstract_unix_socket",
+      "symbol": "LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET",
+      "value": 1,
+      "subsystem": "ipc",
+      "minimum_abi": 6,
+      "kind": "scope",
+      "hooks": [
+        "unix_stream_connect",
+        "unix_may_send"
+      ]
+    },
+    {
+      "id": "landlock_scope_signal",
+      "symbol": "LANDLOCK_SCOPE_SIGNAL",
+      "value": 2,
+      "subsystem": "ipc",
+      "minimum_abi": 6,
+      "kind": "scope",
+      "hooks": [
+        "task_kill",
+        "file_send_sigiotask"
+      ]
+    },
+    {
+      "id": "cap_chown",
+      "symbol": "CAP_CHOWN",
+      "value": 0,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_dac_override",
+      "symbol": "CAP_DAC_OVERRIDE",
+      "value": 1,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_dac_read_search",
+      "symbol": "CAP_DAC_READ_SEARCH",
+      "value": 2,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_fowner",
+      "symbol": "CAP_FOWNER",
+      "value": 3,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_fsetid",
+      "symbol": "CAP_FSETID",
+      "value": 4,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_kill",
+      "symbol": "CAP_KILL",
+      "value": 5,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_setgid",
+      "symbol": "CAP_SETGID",
+      "value": 6,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_setuid",
+      "symbol": "CAP_SETUID",
+      "value": 7,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_setpcap",
+      "symbol": "CAP_SETPCAP",
+      "value": 8,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable",
+        "capset"
+      ]
+    },
+    {
+      "id": "cap_linux_immutable",
+      "symbol": "CAP_LINUX_IMMUTABLE",
+      "value": 9,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_net_bind_service",
+      "symbol": "CAP_NET_BIND_SERVICE",
+      "value": 10,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_net_broadcast",
+      "symbol": "CAP_NET_BROADCAST",
+      "value": 11,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_net_admin",
+      "symbol": "CAP_NET_ADMIN",
+      "value": 12,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_net_raw",
+      "symbol": "CAP_NET_RAW",
+      "value": 13,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_ipc_lock",
+      "symbol": "CAP_IPC_LOCK",
+      "value": 14,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_ipc_owner",
+      "symbol": "CAP_IPC_OWNER",
+      "value": 15,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_sys_module",
+      "symbol": "CAP_SYS_MODULE",
+      "value": 16,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_sys_rawio",
+      "symbol": "CAP_SYS_RAWIO",
+      "value": 17,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable",
+        "mmap_addr"
+      ]
+    },
+    {
+      "id": "cap_sys_chroot",
+      "symbol": "CAP_SYS_CHROOT",
+      "value": 18,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_sys_ptrace",
+      "symbol": "CAP_SYS_PTRACE",
+      "value": 19,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_sys_pacct",
+      "symbol": "CAP_SYS_PACCT",
+      "value": 20,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_sys_admin",
+      "symbol": "CAP_SYS_ADMIN",
+      "value": 21,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable",
+        "vm_enough_memory"
+      ]
+    },
+    {
+      "id": "cap_sys_boot",
+      "symbol": "CAP_SYS_BOOT",
+      "value": 22,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_sys_nice",
+      "symbol": "CAP_SYS_NICE",
+      "value": 23,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_sys_resource",
+      "symbol": "CAP_SYS_RESOURCE",
+      "value": 24,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_sys_time",
+      "symbol": "CAP_SYS_TIME",
+      "value": 25,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_sys_tty_config",
+      "symbol": "CAP_SYS_TTY_CONFIG",
+      "value": 26,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_mknod",
+      "symbol": "CAP_MKNOD",
+      "value": 27,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_lease",
+      "symbol": "CAP_LEASE",
+      "value": 28,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_audit_write",
+      "symbol": "CAP_AUDIT_WRITE",
+      "value": 29,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_audit_control",
+      "symbol": "CAP_AUDIT_CONTROL",
+      "value": 30,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_setfcap",
+      "symbol": "CAP_SETFCAP",
+      "value": 31,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_mac_override",
+      "symbol": "CAP_MAC_OVERRIDE",
+      "value": 32,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_mac_admin",
+      "symbol": "CAP_MAC_ADMIN",
+      "value": 33,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_syslog",
+      "symbol": "CAP_SYSLOG",
+      "value": 34,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_wake_alarm",
+      "symbol": "CAP_WAKE_ALARM",
+      "value": 35,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_block_suspend",
+      "symbol": "CAP_BLOCK_SUSPEND",
+      "value": 36,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_audit_read",
+      "symbol": "CAP_AUDIT_READ",
+      "value": 37,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_perfmon",
+      "symbol": "CAP_PERFMON",
+      "value": 38,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_bpf",
+      "symbol": "CAP_BPF",
+      "value": 39,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "cap_checkpoint_restore",
+      "symbol": "CAP_CHECKPOINT_RESTORE",
+      "value": 40,
+      "subsystem": "capabilities",
+      "minimum_abi": 12,
+      "kind": "capability-member",
+      "hooks": [
+        "capable"
+      ]
+    },
+    {
+      "id": "clone_newcgroup",
+      "symbol": "CLONE_NEWCGROUP",
+      "value": 33554432,
+      "subsystem": "namespaces",
+      "minimum_abi": 12,
+      "kind": "namespace-member",
+      "hooks": [
+        "namespace_init",
+        "namespace_install"
+      ]
+    },
+    {
+      "id": "clone_newipc",
+      "symbol": "CLONE_NEWIPC",
+      "value": 134217728,
+      "subsystem": "namespaces",
+      "minimum_abi": 12,
+      "kind": "namespace-member",
+      "hooks": [
+        "namespace_init",
+        "namespace_install"
+      ]
+    },
+    {
+      "id": "clone_newns",
+      "symbol": "CLONE_NEWNS",
+      "value": 131072,
+      "subsystem": "namespaces",
+      "minimum_abi": 12,
+      "kind": "namespace-member",
+      "hooks": [
+        "namespace_init",
+        "namespace_install"
+      ]
+    },
+    {
+      "id": "clone_newnet",
+      "symbol": "CLONE_NEWNET",
+      "value": 1073741824,
+      "subsystem": "namespaces",
+      "minimum_abi": 12,
+      "kind": "namespace-member",
+      "hooks": [
+        "namespace_init",
+        "namespace_install"
+      ]
+    },
+    {
+      "id": "clone_newpid",
+      "symbol": "CLONE_NEWPID",
+      "value": 536870912,
+      "subsystem": "namespaces",
+      "minimum_abi": 12,
+      "kind": "namespace-member",
+      "hooks": [
+        "namespace_init",
+        "namespace_install"
+      ]
+    },
+    {
+      "id": "clone_newtime",
+      "symbol": "CLONE_NEWTIME",
+      "value": 128,
+      "subsystem": "namespaces",
+      "minimum_abi": 12,
+      "kind": "namespace-member",
+      "hooks": [
+        "namespace_init",
+        "namespace_install"
+      ]
+    },
+    {
+      "id": "clone_newuser",
+      "symbol": "CLONE_NEWUSER",
+      "value": 268435456,
+      "subsystem": "namespaces",
+      "minimum_abi": 12,
+      "kind": "namespace-member",
+      "hooks": [
+        "namespace_init",
+        "namespace_install"
+      ]
+    },
+    {
+      "id": "clone_newuts",
+      "symbol": "CLONE_NEWUTS",
+      "value": 67108864,
+      "subsystem": "namespaces",
+      "minimum_abi": 12,
+      "kind": "namespace-member",
+      "hooks": [
+        "namespace_init",
+        "namespace_install"
+      ]
+    },
+    {
+      "id": "implicit_fs_sb_mount",
+      "symbol": "IMPLICIT_FS_SB_MOUNT",
+      "value": null,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "implicit-restriction",
+      "hooks": [
+        "sb_mount"
+      ]
+    },
+    {
+      "id": "implicit_fs_move_mount",
+      "symbol": "IMPLICIT_FS_MOVE_MOUNT",
+      "value": null,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "implicit-restriction",
+      "hooks": [
+        "move_mount"
+      ]
+    },
+    {
+      "id": "implicit_fs_sb_umount",
+      "symbol": "IMPLICIT_FS_SB_UMOUNT",
+      "value": null,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "implicit-restriction",
+      "hooks": [
+        "sb_umount"
+      ]
+    },
+    {
+      "id": "implicit_fs_sb_remount",
+      "symbol": "IMPLICIT_FS_SB_REMOUNT",
+      "value": null,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "implicit-restriction",
+      "hooks": [
+        "sb_remount"
+      ]
+    },
+    {
+      "id": "implicit_fs_sb_pivotroot",
+      "symbol": "IMPLICIT_FS_SB_PIVOTROOT",
+      "value": null,
+      "subsystem": "filesystem",
+      "minimum_abi": 1,
+      "kind": "implicit-restriction",
+      "hooks": [
+        "sb_pivotroot"
+      ]
+    },
+    {
+      "id": "implicit_ptrace_access_check",
+      "symbol": "IMPLICIT_PTRACE_ACCESS_CHECK",
+      "value": null,
+      "subsystem": "ipc",
+      "minimum_abi": 1,
+      "kind": "implicit-restriction",
+      "hooks": [
+        "ptrace_access_check"
+      ]
+    },
+    {
+      "id": "implicit_ptrace_traceme",
+      "symbol": "IMPLICIT_PTRACE_TRACEME",
+      "value": null,
+      "subsystem": "ipc",
+      "minimum_abi": 1,
+      "kind": "implicit-restriction",
+      "hooks": [
+        "ptrace_traceme"
+      ]
+    }
+  ]
+}

@@ -25,6 +25,7 @@ impl CollectorAdapter for ToolCallsCollector {
             source: "adapter-turn_end-tool-results".into(),
             clock_domain: boundaries.as_ref().map(|b| b.clock_domain.clone()),
             intervals_observed: boundaries.as_ref().map_or(0, |b| b.turns.len()),
+            events_observed: None,
             reason: None,
         }
     }

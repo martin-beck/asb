@@ -1,0 +1,74 @@
+"""Offline inventory completeness checks; no kernel, tracing or network needed."""
+import copy
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[5]
+SPEC = importlib.util.spec_from_file_location("landlock_inventory", ROOT / "scripts/update_landlock_inventory.py")
+inventory = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(inventory)
+
+
+class InventoryTests(unittest.TestCase):
+    def setUp(self):
+        (ROOT / "target").mkdir(exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(dir=ROOT / "target")
+        self.source = Path(self.temporary.name)
+        directory = self.source / "security/landlock"
+        directory.mkdir(parents=True)
+        for filename in inventory.IMPLEMENTATIONS.values():
+            (directory / filename).write_text("")
+        self.file = directory / "fs.c"
+        auxiliary = "\n".join(f"LSM_HOOK_INIT({name}, aux_{name})," for name in inventory.AUXILIARY_HOOKS['filesystem'])
+        self.file.write_text("""
+static int required(void) { return LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR; }
+static int open_hook(void) { return required(); }
+static int mkdir_hook(void) { return LANDLOCK_ACCESS_FS_MAKE_DIR; }
+LSM_HOOK_INIT(file_open, open_hook),
+LSM_HOOK_INIT(path_mkdir, mkdir_hook),
+""" + auxiliary)
+        self.entries = [dict(subsystem="filesystem", kind="access-right", symbol=symbol, hooks=[hook])
+                        for symbol, hook in [("LANDLOCK_ACCESS_FS_READ_FILE", "file_open"),
+                                             ("LANDLOCK_ACCESS_FS_READ_DIR", "file_open"),
+                                             ("LANDLOCK_ACCESS_FS_MAKE_DIR", "path_mkdir")]]
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_registered_matrix_and_transitive_right_routes_are_accepted(self):
+        inventory.validate_mappings(self.source, self.entries)
+
+    def test_stale_right_to_existing_hook_mapping_is_rejected(self):
+        changed = copy.deepcopy(self.entries)
+        changed[0]['hooks'] = ['path_mkdir']
+        with self.assertRaisesRegex(ValueError, "no source-derived route"):
+            inventory.validate_mappings(self.source, changed)
+
+    def test_new_unmapped_enforcement_hook_is_rejected(self):
+        self.file.write_text(self.file.read_text() + "\nLSM_HOOK_INIT(file_permission, permission_hook),\n")
+        with self.assertRaisesRegex(ValueError, "unmapped"):
+            inventory.validate_mappings(self.source, self.entries)
+
+    def test_comments_cannot_supply_missing_semantic_mapping(self):
+        self.file.write_text(self.file.read_text().replace(
+            "LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR",
+            "/* LANDLOCK_ACCESS_FS_READ_FILE */ LANDLOCK_ACCESS_FS_READ_DIR"))
+        with self.assertRaisesRegex(ValueError, "no source-derived route"):
+            inventory.validate_mappings(self.source, self.entries)
+
+    def test_generator_rejects_an_unpinned_kernel_before_reading_headers(self):
+        with patch.object(inventory.subprocess, "check_output", return_value="wrong-revision\n"):
+            with self.assertRaisesRegex(ValueError, "inventory requires Linux"):
+                inventory.generate(self.source)
+
+    def test_right_extraction_does_not_confuse_control_flags(self):
+        text = "#define LANDLOCK_ACCESS_FS_READ_FILE (1ULL << 2)\n#define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)\n"
+        self.assertEqual(inventory.shifted_constants(text, "LANDLOCK_ACCESS_FS_"),
+                         [("LANDLOCK_ACCESS_FS_READ_FILE", 4)])
+
+
+if __name__ == "__main__":
+    unittest.main()

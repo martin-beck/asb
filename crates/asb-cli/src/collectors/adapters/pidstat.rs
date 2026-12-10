@@ -207,6 +207,7 @@ pub(super) fn turn_source(session: &mut measurements::Session) -> measurements::
         intervals_observed: capture
             .intervals_observed
             .unwrap_or(capture.intervals.len()),
+        events_observed: None,
         reason: if state.isolated && state.imported_cpu.is_none() {
             Some("guest timed process-tree CPU intervals unavailable; host launch-relay samples are excluded".into())
         } else if capture
@@ -320,6 +321,7 @@ pub(super) fn io_turn_source(session: &mut measurements::Session) -> measurement
         scope: "verified-agent-process-tree".into(),
         clock_domain: state.clock_domain.clone(),
         intervals_observed: samples.len(),
+        events_observed: None,
         reason: state.io_reason.clone(),
     }
 }

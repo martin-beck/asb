@@ -1,0 +1,430 @@
+//! Typed operation records and normalization to the reference agent's clock.
+use super::inventory::{Inventory, Subsystem};
+use crate::measurements::turns::{Boundaries, KernelMonotonicClock};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TaskLifetime {
+    pub pid: u32,
+    pub tid: u32,
+    pub start_ticks: u64,
+}
+
+/// A checked interval at a generic security entry point. Dispatcher results
+/// can reflect any LSM; memory accounting returns are labelled separately.
+/// Neither establishes a Landlock allow decision or syscall completion.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Usage {
+    pub subsystem: Subsystem,
+    pub dispatcher: String,
+    pub actor: TaskLifetime,
+    pub source_context: SourceContext,
+    pub entry_kernel_ns: u64,
+    pub exit_kernel_ns: u64,
+    pub observed_result: i32,
+    pub result_semantics: ResultSemantics,
+    /// Multi-interface operations (e.g. rename or UDP autobind) retain all
+    /// relevant elements; they are not reduced to one arbitrary right.
+    pub interfaces: Vec<String>,
+    pub object: Object,
+}
+
+/// Delayed SIGIO deliveries are charged to the admitted task that registered
+/// the file owner, not to an unrelated delivery-context process.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub(super) enum SourceContext {
+    AdmittedAgentTree,
+    RegisteredFileOwner {
+        owner: TaskLifetime,
+        registered_kernel_ns: u64,
+    },
+}
+
+impl Usage {
+    pub fn validate(&self, inventory: &Inventory) -> Result<(), String> {
+        let hook = if self.dispatcher == "vm_enough_memory_mm" {
+            "vm_enough_memory"
+        } else {
+            self.dispatcher.as_str()
+        };
+        let object_matches = matches!(
+            (self.subsystem, &self.object),
+            (Subsystem::Filesystem, Object::Filesystem { .. })
+                | (Subsystem::Network, Object::Socket { .. })
+                | (Subsystem::Ipc, Object::Socket { .. } | Object::Task { .. })
+                | (Subsystem::Capabilities, Object::Capability { .. })
+                | (Subsystem::Namespaces, Object::Namespace { .. })
+        );
+        let valid_actor =
+            |actor: &TaskLifetime| actor.pid > 0 && actor.tid > 0 && actor.start_ticks > 0;
+        let mut ids = std::collections::BTreeSet::new();
+        if !valid_actor(&self.actor)
+            || self.entry_kernel_ns == 0
+            || self.exit_kernel_ns <= self.entry_kernel_ns
+            || !object_matches
+            || self.interfaces.is_empty()
+            || self.interfaces.iter().any(|id| {
+                !ids.insert(id)
+                    || !inventory.interfaces.iter().any(|entry| {
+                        &entry.id == id
+                            && entry.subsystem == self.subsystem
+                            && entry.hooks.iter().any(|candidate| candidate == hook)
+                    })
+            })
+            || (self.dispatcher == "vm_enough_memory_mm")
+                != matches!(
+                    self.result_semantics,
+                    ResultSemantics::MemoryAllocationAccounting
+                )
+        {
+            return Err("unclassified Landlock candidate, invalid object/interval or inconsistent result semantics".into());
+        }
+        match &self.source_context {
+            SourceContext::AdmittedAgentTree if self.dispatcher == "file_send_sigiotask" => {
+                return Err("SIGIO delivery requires proven file-owner registration".into());
+            }
+            SourceContext::RegisteredFileOwner {
+                owner,
+                registered_kernel_ns,
+            } if self.dispatcher != "file_send_sigiotask"
+                || !valid_actor(owner)
+                || owner != &self.actor
+                || *registered_kernel_ns == 0
+                || *registered_kernel_ns > self.entry_kernel_ns =>
+            {
+                return Err("invalid asynchronous file-owner provenance".into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn turn_event(
+        &self,
+        id: u64,
+        inventory: &Inventory,
+        clock: &ReferenceClock,
+        boundaries: &Boundaries,
+    ) -> Result<Option<crate::measurements::turns::Event>, String> {
+        self.validate(inventory)?;
+        if id == 0 {
+            return Err("Landlock event sequence must be nonzero".into());
+        }
+        let Some(turn) = self.turn(clock, boundaries) else {
+            return Ok(None);
+        };
+        Ok(Some(crate::measurements::turns::Event {
+            id,
+            turn,
+            start_ns: clock
+                .normalize(self.entry_kernel_ns)
+                .ok_or("Landlock entry clock overflow")?,
+            end_ns: clock
+                .normalize(self.exit_kernel_ns)
+                .ok_or("Landlock exit clock overflow")?,
+            name: self.dispatcher.clone(),
+            fields: self.event_fields()?,
+        }))
+    }
+
+    /// Preserve a captured event that cannot truthfully belong to one
+    /// completed turn. The event remains available to reports; callers must
+    /// never turn this into a per-turn count or split it proportionally.
+    pub fn retained_turn_event(
+        &self,
+        id: u64,
+        inventory: &Inventory,
+        clock: &ReferenceClock,
+        boundaries: &Boundaries,
+    ) -> Result<Option<crate::measurements::turns::UnattributedEvent>, String> {
+        self.validate(inventory)?;
+        if id == 0 {
+            return Err("Landlock event sequence must be nonzero".into());
+        }
+        if self.turn(clock, boundaries).is_some() {
+            return Ok(None);
+        }
+        let start_ns = clock
+            .normalize(self.entry_kernel_ns)
+            .ok_or("Landlock entry clock overflow")?;
+        let end_ns = clock
+            .normalize(self.exit_kernel_ns)
+            .ok_or("Landlock exit clock overflow")?;
+        let adjacent_turns = boundaries
+            .turns
+            .iter()
+            .filter(|turn| start_ns < turn.end_ns && end_ns > turn.start_ns)
+            .map(|turn| turn.index)
+            .collect::<Vec<_>>();
+        let reason = if adjacent_turns.len() >= 2 {
+            crate::measurements::turns::UnattributedReason::CrossesTurnBoundary
+        } else {
+            crate::measurements::turns::UnattributedReason::OutsideCompletedTurn
+        };
+        Ok(Some(crate::measurements::turns::UnattributedEvent {
+            id,
+            start_ns,
+            end_ns,
+            name: self.dispatcher.clone(),
+            fields: self.event_fields()?,
+            reason,
+            adjacent_turns,
+        }))
+    }
+
+    pub fn event_fields(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, String> {
+        Ok(std::collections::BTreeMap::from([
+            (
+                "subsystem".into(),
+                serde_json::to_value(self.subsystem).map_err(|error| error.to_string())?,
+            ),
+            ("interfaces".into(), serde_json::json!(self.interfaces)),
+            (
+                "object".into(),
+                serde_json::to_value(&self.object).map_err(|error| error.to_string())?,
+            ),
+            (
+                "actor".into(),
+                serde_json::to_value(&self.actor).map_err(|error| error.to_string())?,
+            ),
+            (
+                "source_context".into(),
+                serde_json::to_value(&self.source_context).map_err(|error| error.to_string())?,
+            ),
+            (
+                "observed_result".into(),
+                serde_json::json!(self.observed_result),
+            ),
+            (
+                "result_semantics".into(),
+                serde_json::to_value(self.result_semantics).map_err(|error| error.to_string())?,
+            ),
+            (
+                "classification".into(),
+                serde_json::json!("potential-landlock-interface-check; no policy verdict"),
+            ),
+        ]))
+    }
+}
+
+/// `security_vm_enough_memory_mm` also performs allocation accounting after
+/// invoking LSMs. Its return is not an LSM-dispatcher result.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum ResultSemantics {
+    GenericSecurityDispatcher,
+    MemoryAllocationAccounting,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub(super) enum Object {
+    Filesystem {
+        device: u64,
+        inode: u64,
+        parent_inode: Option<u64>,
+        other_device: Option<u64>,
+        other_inode: Option<u64>,
+    },
+    Socket {
+        family: u32,
+        protocol: u32,
+        port: Option<u16>,
+        local_port: Option<u16>,
+        inode: Option<u64>,
+        peer_inode: Option<u64>,
+    },
+    Task {
+        pid: u32,
+        start_ticks: u64,
+        signal: Option<i32>,
+    },
+    Namespace {
+        namespace_type: u64,
+        namespace_id: u64,
+    },
+    Capability {
+        number: u32,
+        user_namespace_id: Option<u64>,
+    },
+}
+
+pub(super) type ReferenceClock = KernelMonotonicClock;
+
+impl Usage {
+    fn turn(&self, clock: &ReferenceClock, boundaries: &Boundaries) -> Option<u64> {
+        if self.actor.pid == 0
+            || self.actor.tid == 0
+            || self.actor.start_ticks == 0
+            || self.exit_kernel_ns <= self.entry_kernel_ns
+        {
+            return None;
+        }
+        clock.interval_turn(boundaries, self.entry_kernel_ns, self.exit_kernel_ns)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const BOOT: &str = "12345678-1234-1234-1234-123456789abc";
+    fn event(start: u64, end: u64) -> Usage {
+        Usage {
+            subsystem: Subsystem::Network,
+            dispatcher: "socket_sendmsg".into(),
+            actor: TaskLifetime {
+                pid: 42,
+                tid: 43,
+                start_ticks: 9,
+            },
+            source_context: SourceContext::AdmittedAgentTree,
+            entry_kernel_ns: start,
+            exit_kernel_ns: end,
+            observed_result: 0,
+            result_semantics: ResultSemantics::GenericSecurityDispatcher,
+            interfaces: vec![
+                "landlock_access_net_connect_send_udp".into(),
+                "landlock_access_net_bind_udp".into(),
+            ],
+            object: Object::Socket {
+                family: 2,
+                protocol: 17,
+                port: Some(53),
+                local_port: Some(0),
+                inode: Some(12),
+                peer_inode: None,
+            },
+        }
+    }
+    fn boundaries(clock: &ReferenceClock) -> Boundaries {
+        serde_json::from_value(serde_json::json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,"completed":true,"turn_end_events":2,"total_turns":2,"turns":[{"index":1,"start_ns":1000000010u64,"end_ns":1000000020u64},{"index":2,"start_ns":1000000020u64,"end_ns":1000000040u64}]})).unwrap()
+    }
+
+    #[test]
+    fn descendants_use_root_time_not_their_independent_namespace() {
+        let root = ReferenceClock::new(BOOT, 1, 0).unwrap();
+        let boundaries = boundaries(&root);
+        assert_eq!(event(11, 19).turn(&root, &boundaries), Some(1));
+        assert_eq!(
+            event(11, 19).turn(&ReferenceClock::new(BOOT, 20, 0).unwrap(), &boundaries),
+            None
+        );
+        assert_eq!(event(19, 21).turn(&root, &boundaries), None);
+        assert_eq!(event(20, 30).turn(&root, &boundaries), Some(2));
+    }
+
+    #[test]
+    fn bad_clock_ranges_lifetimes_and_wrapping_offsets_are_unattributed() {
+        let root = ReferenceClock::new(BOOT, 1, 0).unwrap();
+        let boundaries = boundaries(&root);
+        assert_eq!(event(11, 11).turn(&root, &boundaries), None);
+        let mut invalid = event(11, 12);
+        invalid.actor.start_ticks = 0;
+        assert_eq!(invalid.turn(&root, &boundaries), None);
+        assert!(ReferenceClock::new(BOOT, 0, 1_000_000_000).is_err());
+        assert_eq!(ReferenceClock::new(BOOT, -1, 0).unwrap().normalize(1), None);
+        assert_eq!(root.normalize(u64::MAX), None);
+    }
+
+    #[test]
+    fn typed_events_validate_inventory_hooks_objects_and_turn_details() {
+        let inventory = Inventory::bundled().unwrap();
+        let clock = ReferenceClock::new(BOOT, 1, 0).unwrap();
+        let boundaries = boundaries(&clock);
+        let mut usage = event(11, 19);
+        let detail = usage
+            .turn_event(1, &inventory, &clock, &boundaries)
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.turn, 1);
+        assert_eq!(detail.fields["interfaces"].as_array().unwrap().len(), 2);
+        assert!(
+            event(19, 21)
+                .turn_event(2, &inventory, &clock, &boundaries)
+                .unwrap()
+                .is_none()
+        );
+        usage.interfaces.push("unreviewed-interface".into());
+        assert!(usage.validate(&inventory).is_err());
+        usage.interfaces.pop();
+        usage.dispatcher = "file_open".into();
+        assert!(usage.validate(&inventory).is_err());
+        usage.dispatcher = "socket_sendmsg".into();
+        usage.result_semantics = ResultSemantics::MemoryAllocationAccounting;
+        assert!(usage.validate(&inventory).is_err());
+        usage.result_semantics = ResultSemantics::GenericSecurityDispatcher;
+        usage.source_context = SourceContext::RegisteredFileOwner {
+            owner: usage.actor.clone(),
+            registered_kernel_ns: 10,
+        };
+        assert!(usage.validate(&inventory).is_err());
+    }
+
+    #[test]
+    fn crossing_operation_is_retained_instead_of_being_silently_dropped() {
+        let inventory = Inventory::bundled().unwrap();
+        let clock = ReferenceClock::new(BOOT, 1, 0).unwrap();
+        let boundaries = boundaries(&clock);
+        let retained = event(19, 21)
+            .retained_turn_event(9, &inventory, &clock, &boundaries)
+            .unwrap()
+            .expect("crossing operation must remain in retained evidence");
+        assert_eq!(retained.id, 9);
+        assert_eq!(retained.adjacent_turns, vec![1, 2]);
+        assert!(matches!(
+            retained.reason,
+            crate::measurements::turns::UnattributedReason::CrossesTurnBoundary
+        ));
+        assert!(
+            event(11, 19)
+                .retained_turn_event(10, &inventory, &clock, &boundaries)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn asynchronous_delivery_requires_admitted_owner_lifetime_and_registration_before_event() {
+        let inventory = Inventory::bundled().unwrap();
+        let mut event = event(11, 19);
+        event.subsystem = Subsystem::Ipc;
+        event.dispatcher = "file_send_sigiotask".into();
+        event.interfaces = vec!["landlock_scope_signal".into()];
+        event.object = Object::Task {
+            pid: 99,
+            start_ticks: 8,
+            signal: Some(29),
+        };
+        assert!(event.validate(&inventory).is_err());
+        event.source_context = SourceContext::RegisteredFileOwner {
+            owner: event.actor.clone(),
+            registered_kernel_ns: 10,
+        };
+        assert!(event.validate(&inventory).is_ok());
+        event.source_context = SourceContext::RegisteredFileOwner {
+            owner: event.actor.clone(),
+            registered_kernel_ns: 12,
+        };
+        assert!(event.validate(&inventory).is_err());
+    }
+
+    #[test]
+    fn object_types_multiple_interfaces_and_generic_result_survive_serialization() {
+        let mut event = event(10, 12);
+        event.observed_result = -13;
+        let decoded: Usage = serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+        assert_eq!(decoded.interfaces.len(), 2);
+        assert_eq!(decoded.observed_result, -13);
+        assert!(
+            serde_json::to_value(decoded)
+                .unwrap()
+                .get("landlock_denied")
+                .is_none()
+        );
+    }
+}

@@ -554,7 +554,17 @@ fn write_html_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         html.push_str("<section><a href=\"#replica-distributions\">Jump to concurrency distributions by agent and trial</a></section>");
     }
     html.push_str(&analysis::cohort_html(&prepared.cohort_analysis));
-    html.push_str("<section class=\"explain\"><strong>Derived reports</strong><p>Compare agents across every collected scalar without the individual benchmark rows: <a href=\"agent-summary-report.html\">mean, median, and p95</a> · <a href=\"agent-distribution-report.html\">sorted value distributions</a> · <a href=\"agent-histogram-report.html\">histograms</a>. For bottleneck analysis across configured replica counts, open the <a href=\"concurrency-report.html\">per-agent concurrency scaling report</a> or the <a href=\"agent-concurrency-report.html\">cross-agent concurrency report</a>. Compare collector observations across execution turns in the <a href=\"agent-turn-report.html\">agent turn report</a>.</p></section>");
+    let landlock_report = if prepared
+        .data
+        .rows
+        .iter()
+        .any(|row| row.collector_documents.contains_key("landlock"))
+    {
+        " The <a href=\"landlock-analysis-report.html\">Landlock interface usage report</a> lists process-tree-scoped candidate interface checks separately."
+    } else {
+        ""
+    };
+    html.push_str(&format!("<section class=\"explain\"><strong>Derived reports</strong><p>Compare agents across every collected scalar without the individual benchmark rows: <a href=\"agent-summary-report.html\">mean, median, and p95</a> · <a href=\"agent-distribution-report.html\">sorted value distributions</a> · <a href=\"agent-histogram-report.html\">histograms</a>. For bottleneck analysis across configured replica counts, open the <a href=\"concurrency-report.html\">per-agent concurrency scaling report</a> or the <a href=\"agent-concurrency-report.html\">cross-agent concurrency report</a>. Compare collector observations across execution turns in the <a href=\"agent-turn-report.html\">agent turn report</a>.{landlock_report}</p></section>"));
     if let Some(intent) = prepared
         .data
         .request

@@ -1,0 +1,218 @@
+//! Fixed-width, path-free transport for the future project-local CO-RE helper.
+//!
+//! The diagnostic collector deliberately does not consume this protocol yet.
+//! Keeping the decoder here establishes the bounded contract that the helper
+//! must satisfy before it can replace the non-authoritative bpftrace stream.
+#![allow(dead_code)] // Staged until the completed CO-RE adapter owns the helper.
+
+use std::collections::BTreeMap;
+
+const MAGIC: u32 = 0x4153_4c4c; // "ASLL"
+const VERSION: u16 = 1;
+const HEADER_BYTES: usize = 32;
+const MAX_FRAMES: usize = 65_536;
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+const EVENT_BYTES: usize = 48;
+const FINAL_BYTES: usize = 48;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FrameKind {
+    Ready,
+    Event,
+    Final,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Event {
+    pub cpu: u32,
+    pub sequence: u64,
+    pub monotonic_ns: u64,
+    pub hook_id: u16,
+    pub outcome: i16,
+    pub pid: u32,
+    pub tid: u32,
+    pub start_ticks: u64,
+    pub entry_ns: u64,
+    pub exit_ns: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Integrity {
+    pub ring_buffer_drops: u64,
+    pub correlation_overflows: u64,
+    pub unmatched_entries: u64,
+    pub lifecycle_gaps: u64,
+    pub reader_truncations: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Stream {
+    pub events: Vec<Event>,
+    pub integrity: Integrity,
+}
+
+/// Decode only the helper's fixed schema. Unknown versions, frame kinds,
+/// malformed lengths, missing final receipts and per-CPU sequence gaps are a
+/// hard error: partial binary data must never become Landlock evidence.
+pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
+    if bytes.len() > MAX_BYTES {
+        return Err("Landlock CO-RE stream exceeds the 64 MiB evidence bound".into());
+    }
+    let mut offset = 0;
+    let mut ready = false;
+    let mut final_receipt = None;
+    let mut events = Vec::new();
+    let mut sequences = BTreeMap::<u32, u64>::new();
+    while offset < bytes.len() {
+        if bytes.len().saturating_sub(offset) < HEADER_BYTES {
+            return Err("truncated Landlock CO-RE frame header".into());
+        }
+        let header = &bytes[offset..offset + HEADER_BYTES];
+        let magic = u32_at(header, 0)?;
+        let version = u16_at(header, 4)?;
+        let kind = u16_at(header, 6)?;
+        let length = u32_at(header, 8)? as usize;
+        let cpu = u32_at(header, 12)?;
+        let sequence = u64_at(header, 16)?;
+        let monotonic_ns = u64_at(header, 24)?;
+        if magic != MAGIC || version != VERSION || !(HEADER_BYTES..=MAX_BYTES).contains(&length) {
+            return Err("unknown or malformed Landlock CO-RE frame".into());
+        }
+        let end = offset
+            .checked_add(length)
+            .filter(|end| *end <= bytes.len())
+            .ok_or("truncated Landlock CO-RE frame body")?;
+        let expected = sequences.entry(cpu).or_insert(0);
+        if sequence != expected.saturating_add(1) {
+            return Err("Landlock CO-RE per-CPU sequence is missing or duplicated".into());
+        }
+        *expected = sequence;
+        let body = &bytes[offset + HEADER_BYTES..end];
+        match frame_kind(kind)? {
+            FrameKind::Ready if !ready && body.is_empty() && final_receipt.is_none() => {
+                ready = true
+            }
+            FrameKind::Event if ready && final_receipt.is_none() && body.len() == EVENT_BYTES => {
+                if events.len() == MAX_FRAMES {
+                    return Err("Landlock CO-RE event limit exceeded".into());
+                }
+                let entry_ns = u64_at(body, 24)?;
+                let exit_ns = u64_at(body, 32)?;
+                if monotonic_ns == 0 || entry_ns == 0 || exit_ns <= entry_ns {
+                    return Err("Landlock CO-RE event has an invalid interval".into());
+                }
+                events.push(Event {
+                    cpu,
+                    sequence,
+                    monotonic_ns,
+                    hook_id: u16_at(body, 0)?,
+                    outcome: i16_at(body, 2)?,
+                    pid: u32_at(body, 4)?,
+                    tid: u32_at(body, 8)?,
+                    start_ticks: u64_at(body, 16)?,
+                    entry_ns,
+                    exit_ns,
+                });
+            }
+            FrameKind::Final if ready && final_receipt.is_none() && body.len() == FINAL_BYTES => {
+                final_receipt = Some(Integrity {
+                    ring_buffer_drops: u64_at(body, 0)?,
+                    correlation_overflows: u64_at(body, 8)?,
+                    unmatched_entries: u64_at(body, 16)?,
+                    lifecycle_gaps: u64_at(body, 24)?,
+                    reader_truncations: u64_at(body, 32)?,
+                });
+            }
+            _ => return Err("invalid Landlock CO-RE frame order or payload length".into()),
+        }
+        offset = end;
+    }
+    final_receipt
+        .map(|integrity| Stream { events, integrity })
+        .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".into())
+}
+
+fn frame_kind(value: u16) -> Result<FrameKind, String> {
+    match value {
+        1 => Ok(FrameKind::Ready),
+        2 => Ok(FrameKind::Event),
+        3 => Ok(FrameKind::Final),
+        _ => Err("unknown Landlock CO-RE frame kind".into()),
+    }
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> Result<u16, String> {
+    bytes.get(offset..offset + 2).map_or_else(
+        || Err("truncated Landlock CO-RE numeric field".into()),
+        |value| Ok(u16::from_le_bytes(value.try_into().expect("fixed length"))),
+    )
+}
+fn i16_at(bytes: &[u8], offset: usize) -> Result<i16, String> {
+    u16_at(bytes, offset).map(|value| value as i16)
+}
+fn u32_at(bytes: &[u8], offset: usize) -> Result<u32, String> {
+    bytes.get(offset..offset + 4).map_or_else(
+        || Err("truncated Landlock CO-RE numeric field".into()),
+        |value| Ok(u32::from_le_bytes(value.try_into().expect("fixed length"))),
+    )
+}
+fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, String> {
+    bytes.get(offset..offset + 8).map_or_else(
+        || Err("truncated Landlock CO-RE numeric field".into()),
+        |value| Ok(u64::from_le_bytes(value.try_into().expect("fixed length"))),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(kind: u16, cpu: u32, sequence: u64, monotonic_ns: u64, body: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend(MAGIC.to_le_bytes());
+        frame.extend(VERSION.to_le_bytes());
+        frame.extend(kind.to_le_bytes());
+        frame.extend(((HEADER_BYTES + body.len()) as u32).to_le_bytes());
+        frame.extend(cpu.to_le_bytes());
+        frame.extend(sequence.to_le_bytes());
+        frame.extend(monotonic_ns.to_le_bytes());
+        frame.extend(body);
+        frame
+    }
+    fn event() -> Vec<u8> {
+        let mut body = vec![0; EVENT_BYTES];
+        body[0..2].copy_from_slice(&7u16.to_le_bytes());
+        body[2..4].copy_from_slice(&(-13i16).to_le_bytes());
+        body[4..8].copy_from_slice(&10u32.to_le_bytes());
+        body[8..12].copy_from_slice(&11u32.to_le_bytes());
+        body[16..24].copy_from_slice(&12u64.to_le_bytes());
+        body[24..32].copy_from_slice(&20u64.to_le_bytes());
+        body[32..40].copy_from_slice(&30u64.to_le_bytes());
+        body
+    }
+
+    #[test]
+    fn decodes_only_complete_ordered_fixed_width_streams() {
+        let mut bytes = frame(1, 0, 1, 1, &[]);
+        bytes.extend(frame(2, 0, 2, 30, &event()));
+        bytes.extend(frame(3, 0, 3, 31, &[0; FINAL_BYTES]));
+        let stream = decode(&bytes).unwrap();
+        assert_eq!(stream.events.len(), 1);
+        assert_eq!(stream.events[0].hook_id, 7);
+        assert_eq!(stream.events[0].outcome, -13);
+        assert_eq!(stream.integrity.ring_buffer_drops, 0);
+    }
+
+    #[test]
+    fn rejects_loss_ambiguity_and_payload_forgery() {
+        let mut missing = frame(1, 0, 1, 1, &[]);
+        missing.extend(frame(3, 0, 3, 2, &[0; FINAL_BYTES]));
+        assert!(decode(&missing).is_err());
+        let mut wrong_body = frame(1, 0, 1, 1, &[]);
+        wrong_body.extend(frame(2, 0, 2, 2, &[0; 3]));
+        assert!(decode(&wrong_body).is_err());
+        let mut no_final = frame(1, 0, 1, 1, &[]);
+        no_final.extend(frame(2, 0, 2, 30, &event()));
+        assert!(decode(&no_final).is_err());
+    }
+}

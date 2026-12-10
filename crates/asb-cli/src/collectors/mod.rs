@@ -420,6 +420,26 @@ pub(crate) trait CollectorAdapter: Sync {
     ) -> Vec<crate::measurements::turns::Observation> {
         Vec::new()
     }
+    /// Optional event-level details for collectors whose individual operations
+    /// carry useful information beyond scalar turn aggregates. Never include
+    /// prompts, tool arguments, transcripts or arbitrary private paths.
+    fn turn_events(
+        &self,
+        _: &mut crate::measurements::Session,
+        _: &crate::measurements::turns::Boundaries,
+    ) -> Vec<crate::measurements::turns::Event> {
+        Vec::new()
+    }
+    /// Preserve admitted same-clock events that cannot truthfully be assigned
+    /// to one completed turn, for example an operation spanning a boundary.
+    /// These remain reportable evidence and are never silently dropped.
+    fn turn_unattributed_events(
+        &self,
+        _: &mut crate::measurements::Session,
+        _: &crate::measurements::turns::Boundaries,
+    ) -> Vec<crate::measurements::turns::UnattributedEvent> {
+        Vec::new()
+    }
     /// Command or collector operation represented in offline reports.
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
@@ -1044,6 +1064,12 @@ mod tests {
                 Some("bpftrace"),
                 true,
             ),
+            (
+                "landlock-filesystem-diagnostic",
+                Some("ASB_MEASURE_LANDLOCK_FILESYSTEM_DIAGNOSTIC"),
+                Some("bpftrace"),
+                true,
+            ),
             ("tool-calls", None, None, false),
         ];
         assert_eq!(all().len(), expected.len());
@@ -1070,8 +1096,10 @@ mod tests {
             };
             assert_eq!(adapter.dependencies(), dependencies, "{id}");
             for process in ["perf", "perf-stat", "perfetto", "bpftrace-sched", "other"] {
-                let graceful = matches!(id, "perfetto" | "bpftrace")
-                    || (id == "perf" && matches!(process, "perf" | "perf-stat"));
+                let graceful = matches!(
+                    id,
+                    "perfetto" | "bpftrace" | "landlock-filesystem-diagnostic"
+                ) || (id == "perf" && matches!(process, "perf" | "perf-stat"));
                 assert_eq!(
                     adapter.producer_policy(process).graceful.is_some(),
                     graceful,

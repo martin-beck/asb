@@ -11,13 +11,15 @@ use std::time::Instant;
 
 // Kernel program loading is serialized by the kernel under dense pressure.
 // Keep readiness finite while allowing a full selected cohort to queue.
-const DENSE_PROFILE_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+pub(crate) const DENSE_PROFILE_READY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10 * 60);
 const DENSE_PROFILE_ADMISSION_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30 * 60);
 // A busy dense cohort can delay a newly spawned privileged gate beyond the
 // ordinary short receipt window. This only extends gate admission, not probe
 // readiness, execution, or collector shutdown.
-const DENSE_PROFILE_GATE_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const DENSE_PROFILE_GATE_STARTUP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(60);
 mod custom_scope;
 mod snapshots;
 #[cfg(test)]
@@ -548,7 +550,7 @@ fn process_tree_prelude_from_pids(pids: impl IntoIterator<Item = u32>) -> String
     prelude
 }
 
-fn wait_for_profile_ready(
+pub(crate) fn wait_for_profile_ready(
     mut poll: impl FnMut() -> Result<Option<measurements::ProducerCompletion>, String>,
     stdout: &crate::evidence::Capture,
     stderr: &crate::evidence::Capture,

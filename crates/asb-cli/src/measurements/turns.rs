@@ -6,6 +6,32 @@ use serde::{Deserialize, Serialize};
 pub(crate) fn clock_domain() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
+        KernelMonotonicClock::for_pid(std::process::id()).map(|clock| clock.domain)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// A kernel `CLOCK_MONOTONIC` timestamp normalized to one agent root's time
+/// namespace. eBPF programs run in the host kernel clock, while an agent can
+/// report its turn boundaries from a nested time namespace.
+#[derive(Clone, Debug)]
+pub(crate) struct KernelMonotonicClock {
+    pub(crate) domain: String,
+    offset_ns: i128,
+}
+
+impl KernelMonotonicClock {
+    #[cfg(test)]
+    pub(crate) fn new(boot: &str, seconds: i64, nanos: u32) -> Result<Self, String> {
+        Self::from_evidence(boot, &format!("monotonic {seconds} {nanos}"))
+            .ok_or_else(|| "invalid reference-agent monotonic clock evidence".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_pid(pid: u32) -> Option<Self> {
         use std::io::Read;
         let mut boot = String::new();
         std::fs::File::open("/proc/sys/kernel/random/boot_id")
@@ -14,21 +40,55 @@ pub(crate) fn clock_domain() -> Option<String> {
             .read_to_string(&mut boot)
             .ok()?;
         let mut offsets = String::new();
-        std::fs::File::open("/proc/self/timens_offsets")
+        std::fs::File::open(format!("/proc/{pid}/timens_offsets"))
             .ok()?
             .take(1025)
             .read_to_string(&mut offsets)
             .ok()?;
-        clock_domain_from(&boot, &offsets)
+        Self::from_evidence(&boot, &offsets)
     }
+
     #[cfg(not(target_os = "linux"))]
-    {
+    pub(crate) fn for_pid(_: u32) -> Option<Self> {
         None
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn from_evidence(boot: &str, offsets: &str) -> Option<Self> {
+        let domain = clock_domain_from(boot, offsets)?;
+        let fields = offsets
+            .lines()
+            .filter(|line| line.split_whitespace().next() == Some("monotonic"))
+            .collect::<Vec<_>>();
+        let fields = fields.first()?.split_whitespace().collect::<Vec<_>>();
+        let seconds = fields.get(1)?.parse::<i64>().ok()?;
+        let nanos = fields.get(2)?.parse::<u32>().ok()?;
+        (nanos < 1_000_000_000).then_some(Self {
+            domain,
+            offset_ns: seconds as i128 * 1_000_000_000 + nanos as i128,
+        })
+    }
+
+    pub(crate) fn normalize(&self, kernel_ns: u64) -> Option<u64> {
+        u64::try_from(kernel_ns as i128 + self.offset_ns).ok()
+    }
+
+    pub(crate) fn interval_turn(
+        &self,
+        boundaries: &Boundaries,
+        start_kernel_ns: u64,
+        end_kernel_ns: u64,
+    ) -> Option<u64> {
+        boundaries.interval_turn(
+            &self.domain,
+            self.normalize(start_kernel_ns)?,
+            self.normalize(end_kernel_ns)?,
+        )
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn clock_domain_from(boot: &str, offsets: &str) -> Option<String> {
+pub(crate) fn clock_domain_from(boot: &str, offsets: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
     let boot = boot.trim();
     if boot.len() != 36
@@ -154,6 +214,132 @@ pub(crate) struct Observation {
     pub semantics: Semantics,
 }
 
+/// Bounded adapter-owned event detail, independent of numeric aggregation.
+/// The event interval obeys the same clock/scope rules as an observation.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Event {
+    /// Stable, nonzero sequence within this collector's capture.
+    pub id: u64,
+    pub turn: u64,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub name: String,
+    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// An admitted collector event retained outside the exclusive per-turn view.
+/// It is evidence, not a dropped measurement: `reason` explains why it could
+/// not truthfully be assigned to exactly one completed turn.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct UnattributedEvent {
+    pub id: u64,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub name: String,
+    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
+    pub reason: UnattributedReason,
+    /// Completed turns touched by the interval, retained for inspection but
+    /// never used to allocate a value to either turn.
+    pub adjacent_turns: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum UnattributedReason {
+    CrossesTurnBoundary,
+    OutsideCompletedTurn,
+}
+
+fn validate_events(
+    events: &[Event],
+    boundaries: &Boundaries,
+    source: &Source,
+) -> Result<(), String> {
+    let mut bytes = 0usize;
+    let mut ids = std::collections::BTreeSet::new();
+    if events.len() > 65_536 {
+        return Err("more than 65536 attributed events".into());
+    }
+    for event in events {
+        let payload = serde_json::to_string(&event.fields).map_err(|error| error.to_string())?;
+        if event.id == 0
+            || !ids.insert(event.id)
+            || event.name.is_empty()
+            || event.name.len() > 256
+            || event.fields.len() > 32
+            || event.fields.iter().any(|(key, value)| {
+                key.is_empty()
+                    || key.len() > 128
+                    || serde_json::to_string(value).map_or(true, |value| value.len() > 8192)
+            })
+            || boundaries.interval_turn(
+                source.clock_domain.as_deref().unwrap_or(""),
+                event.start_ns,
+                event.end_ns,
+            ) != Some(event.turn)
+        {
+            return Err("malformed, excessive or uncorrelated attributed event".into());
+        }
+        bytes += event.name.len() + payload.len();
+        if bytes > 8 * 1024 * 1024 {
+            return Err("attributed event details exceed 8 MiB".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_unattributed_events(
+    events: &[UnattributedEvent],
+    boundaries: &Boundaries,
+    source: &Source,
+) -> Result<(), String> {
+    if !events.is_empty()
+        && source.clock_domain.as_deref() != Some(boundaries.clock_domain.as_str())
+    {
+        return Err("retained events require proof of the agent turn clock domain".into());
+    }
+    let mut bytes = 0usize;
+    let mut ids = std::collections::BTreeSet::new();
+    if events.len() > 65_536 {
+        return Err("more than 65536 retained non-exclusive events".into());
+    }
+    for event in events {
+        let payload = serde_json::to_string(&event.fields).map_err(|error| error.to_string())?;
+        let domain = source.clock_domain.as_deref().unwrap_or("");
+        let expected_turns = boundaries
+            .turns
+            .iter()
+            .filter(|turn| event.start_ns < turn.end_ns && event.end_ns > turn.start_ns)
+            .map(|turn| turn.index)
+            .collect::<Vec<_>>();
+        if event.id == 0
+            || !ids.insert(event.id)
+            || event.name.is_empty()
+            || event.name.len() > 256
+            || event.end_ns <= event.start_ns
+            || event.fields.len() > 32
+            || event.fields.iter().any(|(key, value)| {
+                key.is_empty()
+                    || key.len() > 128
+                    || serde_json::to_string(value).map_or(true, |value| value.len() > 8192)
+            })
+            || boundaries
+                .interval_turn(domain, event.start_ns, event.end_ns)
+                .is_some()
+            || event.adjacent_turns != expected_turns
+            || matches!(event.reason, UnattributedReason::CrossesTurnBoundary)
+                && expected_turns.len() < 2
+        {
+            return Err("malformed or falsely classified retained non-exclusive event".into());
+        }
+        bytes += event.name.len() + payload.len();
+        if bytes > 8 * 1024 * 1024 {
+            return Err("retained non-exclusive event details exceed 8 MiB".into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Unit {
@@ -179,6 +365,10 @@ pub(crate) struct Source {
     pub source: String,
     pub clock_domain: Option<String>,
     pub intervals_observed: usize,
+    /// Number of admitted event records decoded by the collector before turn
+    /// classification. When present, every record must be published exactly
+    /// once as either exclusive or retained non-exclusive evidence.
+    pub events_observed: Option<usize>,
     pub reason: Option<String>,
 }
 
@@ -201,7 +391,15 @@ pub(super) fn publish(session: &mut super::Session, reported: Option<u64>) -> Re
     let mut collectors = std::collections::BTreeMap::new();
     for adapter in session.adapters.clone() {
         let observations = adapter.turn_observations(session, &boundaries);
+        let events = adapter.turn_events(session, &boundaries);
+        let unattributed_events = adapter.turn_unattributed_events(session, &boundaries);
         let source = adapter.turn_source(session);
+        validate_events(&events, &boundaries, &source)
+            .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
+        validate_unattributed_events(&unattributed_events, &boundaries, &source)
+            .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
+        validate_event_partition(&events, &unattributed_events, &source)
+            .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
         let accepted = observations
             .iter()
             .map(|value| (value.start_ns, value.end_ns))
@@ -235,11 +433,13 @@ pub(super) fn publish(session: &mut super::Session, reported: Option<u64>) -> Re
             ));
         }
         collectors.insert(adapter.id(), serde_json::json!({
-            "status":if observations.is_empty() {"unavailable"} else {"partial"},
-            "observations":observations,
+            "status":if observations.is_empty() && events.is_empty() && unattributed_events.is_empty() {"unavailable"} else {"partial"},
+            "observations":observations,"events":events,"unattributed_events":unattributed_events,
             "source_evidence":source,
-            "coverage":{"accepted_intervals":accepted,"unattributed_intervals":source.intervals_observed.saturating_sub(accepted),"turns_with_observations":turns_seen,"total_turns":boundaries.total_turns},
-            "limitations":"Only complete same-clock observation intervals wholly inside a turn are attributed. Crossing intervals and whole-run totals are excluded; absent observations are unavailable, never zero.",
+            "event_coverage":{"accepted_events":events.len(),"turns_with_events":events.iter().map(|event|event.turn).collect::<std::collections::BTreeSet<_>>().len()},
+            "retained_event_coverage":{"decoded_events":source.events_observed,"accepted_events":events.len(),"non_exclusive_events":unattributed_events.len(),"crosses_turn_boundary":unattributed_events.iter().filter(|event|matches!(event.reason,UnattributedReason::CrossesTurnBoundary)).count()},
+            "coverage":{"accepted_intervals":accepted,"unattributed_intervals":if observations.is_empty() {0} else {source.intervals_observed.saturating_sub(accepted)},"turns_with_observations":turns_seen,"total_turns":boundaries.total_turns},
+            "limitations":"Only complete same-clock intervals wholly inside a turn are exclusive per-turn evidence. Crossing or gap events are retained separately without invented allocation; absent observations are unavailable, never zero.",
         }));
     }
     super::write_json(
@@ -251,6 +451,34 @@ pub(super) fn publish(session: &mut super::Session, reported: Option<u64>) -> Re
             "collectors":collectors,
         }),
     )
+}
+
+fn validate_event_partition(
+    events: &[Event],
+    unattributed_events: &[UnattributedEvent],
+    source: &Source,
+) -> Result<(), String> {
+    let exclusive = events
+        .iter()
+        .map(|event| event.id)
+        .collect::<std::collections::BTreeSet<_>>();
+    let retained = unattributed_events
+        .iter()
+        .map(|event| event.id)
+        .collect::<std::collections::BTreeSet<_>>();
+    if !exclusive.is_disjoint(&retained) {
+        return Err("an event was published as both exclusive and retained evidence".into());
+    }
+    if let Some(observed) = source.events_observed
+        && exclusive.len().saturating_add(retained.len()) != observed
+    {
+        return Err(format!(
+            "decoded-event partition is incomplete: {observed} decoded, {} exclusive and {} retained",
+            exclusive.len(),
+            retained.len()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -280,6 +508,144 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn event_details_require_a_complete_same_clock_turn_and_bounded_payload() {
+        let boundaries = boundaries();
+        let source = Source {
+            clock_domain: Some(boundaries.clock_domain.clone()),
+            ..Default::default()
+        };
+        let mut event = Event {
+            id: 1,
+            turn: 1,
+            start_ns: 11,
+            end_ns: 19,
+            name: "interface-check".into(),
+            fields: std::collections::BTreeMap::from([("inode".into(), serde_json::json!(123))]),
+        };
+        assert!(validate_events(&[event.clone()], &boundaries, &source).is_ok());
+        event.end_ns = 21;
+        assert!(validate_events(&[event.clone()], &boundaries, &source).is_err());
+        event.end_ns = 19;
+        event.turn = 2;
+        assert!(validate_events(&[event.clone()], &boundaries, &source).is_err());
+        event.turn = 1;
+        assert!(validate_events(&[event.clone()], &boundaries, &Source::default()).is_err());
+        event
+            .fields
+            .insert("too-large".into(), serde_json::json!("x".repeat(8193)));
+        assert!(validate_events(&[event.clone()], &boundaries, &source).is_err());
+        event.fields.remove("too-large");
+        assert!(validate_events(&vec![event.clone(); 65537], &boundaries, &source).is_err());
+        event
+            .fields
+            .insert("body".into(), serde_json::json!("x".repeat(8190)));
+        assert!(
+            validate_events(
+                &(1..=2048)
+                    .map(|id| Event {
+                        id,
+                        ..event.clone()
+                    })
+                    .collect::<Vec<_>>(),
+                &boundaries,
+                &source
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn crossing_event_is_retained_without_a_false_turn_assignment() {
+        let boundaries = boundaries();
+        let source = Source {
+            clock_domain: Some(boundaries.clock_domain.clone()),
+            ..Default::default()
+        };
+        let event = UnattributedEvent {
+            id: 1,
+            start_ns: 19,
+            end_ns: 21,
+            name: "security_file_open".into(),
+            fields: std::collections::BTreeMap::new(),
+            reason: UnattributedReason::CrossesTurnBoundary,
+            adjacent_turns: vec![1, 2],
+        };
+        assert!(
+            validate_unattributed_events(std::slice::from_ref(&event), &boundaries, &source)
+                .is_ok()
+        );
+        let mut falsely_assigned = event.clone();
+        falsely_assigned.start_ns = 11;
+        falsely_assigned.end_ns = 12;
+        falsely_assigned.adjacent_turns = vec![1];
+        assert!(validate_unattributed_events(&[falsely_assigned], &boundaries, &source).is_err());
+        assert!(
+            validate_unattributed_events(
+                std::slice::from_ref(&event),
+                &boundaries,
+                &Source::default()
+            )
+            .is_err()
+        );
+        assert!(
+            validate_unattributed_events(
+                &[event],
+                &boundaries,
+                &Source {
+                    clock_domain: Some("b".repeat(64)),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn collectors_without_retained_events_do_not_need_a_turn_clock() {
+        let boundaries = boundaries();
+        assert!(validate_unattributed_events(&[], &boundaries, &Source::default()).is_ok());
+    }
+
+    #[test]
+    fn event_partition_requires_each_decoded_event_once() {
+        let event = Event {
+            id: 1,
+            turn: 1,
+            start_ns: 11,
+            end_ns: 19,
+            name: "interface-check".into(),
+            fields: std::collections::BTreeMap::new(),
+        };
+        let retained = UnattributedEvent {
+            id: 2,
+            start_ns: 19,
+            end_ns: 21,
+            name: "boundary-check".into(),
+            fields: std::collections::BTreeMap::new(),
+            reason: UnattributedReason::CrossesTurnBoundary,
+            adjacent_turns: vec![1, 2],
+        };
+        let source = Source {
+            events_observed: Some(2),
+            ..Default::default()
+        };
+        assert!(
+            validate_event_partition(
+                std::slice::from_ref(&event),
+                std::slice::from_ref(&retained),
+                &source
+            )
+            .is_ok()
+        );
+        assert!(validate_event_partition(std::slice::from_ref(&event), &[], &source).is_err());
+        let duplicate = UnattributedEvent {
+            id: event.id,
+            ..retained
+        };
+        assert!(validate_event_partition(&[event], &[duplicate], &source).is_err());
     }
 
     #[test]

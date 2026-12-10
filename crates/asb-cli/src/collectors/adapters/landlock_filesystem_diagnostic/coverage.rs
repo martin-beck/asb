@@ -1,0 +1,160 @@
+//! Coverage receipt shared by the staged diagnostic and the completed CO-RE
+//! collector. A nonzero or unknown integrity counter never permits a zero-use
+//! statement.
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[allow(dead_code)] // The CO-RE loader will emit every required failure state.
+pub(super) enum HookQualification {
+    Attached,
+    Unsupported,
+    AttachFailed,
+    VerifierRejected,
+    Unqualified,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct HookCoverage {
+    pub hook: String,
+    pub state: HookQualification,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub(super) struct Integrity {
+    /// `None` means the transport cannot prove a zero loss count.
+    pub ring_buffer_drops: Option<u64>,
+    pub correlation_overflows: Option<u64>,
+    pub unmatched_entries: Option<u64>,
+    pub lifecycle_gaps: Option<u64>,
+    pub reader_truncations: Option<u64>,
+    pub admission_precedes_execution: bool,
+    pub root_clock_proven: bool,
+    pub reader_drained: bool,
+    pub classification_complete: bool,
+}
+
+impl Integrity {
+    fn complete(&self) -> bool {
+        [
+            self.ring_buffer_drops,
+            self.correlation_overflows,
+            self.unmatched_entries,
+            self.lifecycle_gaps,
+            self.reader_truncations,
+        ]
+        .into_iter()
+        .all(|count| count == Some(0))
+            && self.admission_precedes_execution
+            && self.root_clock_proven
+            && self.reader_drained
+            && self.classification_complete
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct Coverage {
+    pub status: &'static str,
+    pub requested_hooks: Vec<String>,
+    pub hooks: Vec<HookCoverage>,
+    pub integrity: Integrity,
+    pub complete_for_declared_surface: bool,
+    pub reason: &'static str,
+}
+
+impl Coverage {
+    pub(super) fn new(
+        requested_hooks: impl IntoIterator<Item = impl Into<String>>,
+        hooks: Vec<HookCoverage>,
+        integrity: Integrity,
+        reason: &'static str,
+    ) -> Self {
+        let requested_hooks = requested_hooks
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<_>>();
+        let complete_for_declared_surface = !requested_hooks.is_empty()
+            && requested_hooks.len() == hooks.len()
+            && requested_hooks.iter().zip(&hooks).all(|(requested, hook)| {
+                requested == &hook.hook && hook.state == HookQualification::Attached
+            })
+            && integrity.complete();
+        Self {
+            status: if complete_for_declared_surface {
+                "observed-complete"
+            } else {
+                "observed-incomplete"
+            },
+            requested_hooks,
+            hooks,
+            integrity,
+            complete_for_declared_surface,
+            reason,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn complete_integrity() -> Integrity {
+        Integrity {
+            ring_buffer_drops: Some(0),
+            correlation_overflows: Some(0),
+            unmatched_entries: Some(0),
+            lifecycle_gaps: Some(0),
+            reader_truncations: Some(0),
+            admission_precedes_execution: true,
+            root_clock_proven: true,
+            reader_drained: true,
+            classification_complete: true,
+        }
+    }
+
+    #[test]
+    fn completeness_requires_every_hook_and_every_integrity_proof() {
+        let requested = ["hook_one", "hook_two"];
+        let hooks = requested
+            .iter()
+            .map(|hook| HookCoverage {
+                hook: (*hook).into(),
+                state: HookQualification::Attached,
+            })
+            .collect();
+        let complete = Coverage::new(requested, hooks, complete_integrity(), "qualified");
+        assert_eq!(complete.status, "observed-complete");
+        assert!(complete.complete_for_declared_surface);
+
+        let incomplete = Coverage::new(
+            requested,
+            vec![
+                HookCoverage {
+                    hook: "hook_one".into(),
+                    state: HookQualification::Attached,
+                },
+                HookCoverage {
+                    hook: "hook_two".into(),
+                    state: HookQualification::VerifierRejected,
+                },
+            ],
+            complete_integrity(),
+            "hook rejected",
+        );
+        assert_eq!(incomplete.status, "observed-incomplete");
+        assert!(!incomplete.complete_for_declared_surface);
+
+        let mut loss = complete_integrity();
+        loss.ring_buffer_drops = None;
+        let incomplete = Coverage::new(
+            ["hook_one"],
+            vec![HookCoverage {
+                hook: "hook_one".into(),
+                state: HookQualification::Attached,
+            }],
+            loss,
+            "loss counter unavailable",
+        );
+        assert_eq!(incomplete.status, "observed-incomplete");
+    }
+}

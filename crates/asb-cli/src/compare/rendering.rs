@@ -63,6 +63,7 @@ struct AgentReportPlan {
 /// published together with the original report by the same report publisher.
 pub(super) fn agent_report_files(prepared: &PreparedReport) -> Vec<String> {
     std::iter::once("agent-turn-report.html".into())
+        .chain(landlock_report_file(prepared))
         .chain(turn_graph_files(prepared))
         .chain(agent_report_plans(prepared).into_iter().flat_map(|plan| {
             std::iter::once(plan.report_file).chain(
@@ -72,6 +73,15 @@ pub(super) fn agent_report_files(prepared: &PreparedReport) -> Vec<String> {
             )
         }))
         .collect()
+}
+
+fn landlock_report_file(prepared: &PreparedReport) -> Option<String> {
+    prepared
+        .data
+        .rows
+        .iter()
+        .any(|row| row.collector_documents.contains_key("landlock"))
+        .then_some("landlock-analysis-report.html".into())
 }
 
 fn turn_graph_files(prepared: &PreparedReport) -> Vec<String> {
@@ -313,8 +323,9 @@ pub(super) fn render(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         "results_directory": if single { json!(parent) } else { json!(sweep_results) },
         "comparison_directory": prepared.data.request.comparison_dir,
         "report": "report.html",
-        "agent_reports": agent_report_files(prepared).into_iter().filter(|name| name.ends_with(".html") && name != "agent-turn-report.html").collect::<Vec<_>>(),
+        "agent_reports": agent_report_files(prepared).into_iter().filter(|name| name.ends_with(".html") && name != "agent-turn-report.html" && name != "landlock-analysis-report.html").collect::<Vec<_>>(),
         "agent_turn_report": "agent-turn-report.html",
+        "landlock_analysis_report": landlock_report_file(prepared),
         "concurrency_report": concurrency::REPORT_FILE,
         "agent_concurrency_report": concurrency::AGENT_REPORT_FILE,
         "benchmarks": benchmark_rows,
@@ -335,8 +346,98 @@ pub(super) fn render(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
     writeln!(file).map_err(|error| Error::Run(error.to_string()))?;
     write_html_report(stage, prepared)?;
     write_turn_report(stage, prepared)?;
+    write_landlock_report(stage, prepared)?;
     render_agent_reports(stage, prepared)?;
     concurrency::render(stage, prepared)
+}
+
+fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Error> {
+    if landlock_report_file(prepared).is_none() {
+        return Ok(());
+    }
+    let mut html = String::from(HTML_HEAD);
+    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Landlock-restrictable interface usage</h1><p>Process-tree-scoped kernel interface checks that Landlock can govern. These observations do not install a policy and do not claim a Landlock verdict or syscall success.</p></header>");
+    for row in &prepared.data.rows {
+        let Some(document) = row.collector_documents.get("landlock") else {
+            continue;
+        };
+        html.push_str(&format!(
+            "<section><h2>{} / {} / replica {}</h2>",
+            escape(&row.agent),
+            escape(trial_label(row)),
+            row.replica_index.unwrap_or(1)
+        ));
+        html.push_str(&format!(
+            "<p>Captured hook events: {}. Candidate interface events: {}.</p>",
+            report_u64(&document["captured_hook_events"]),
+            document["candidate_interface_events"]
+                .as_array()
+                .map_or(0, Vec::len)
+        ));
+        if let Some(coverage) = document.get("coverage") {
+            html.push_str(&format!(
+                "<p><strong>Coverage status:</strong> {}. This is a diagnostic collector, not complete Landlock coverage.</p><details><summary>Coverage and qualification evidence</summary><pre>{}</pre></details>",
+                escape(coverage["status"].as_str().unwrap_or("unavailable")),
+                escape(&serde_json::to_string_pretty(coverage).unwrap_or_default())
+            ));
+        }
+        if let Some(hooks) = document["unavailable_hooks"]
+            .as_array()
+            .filter(|hooks| !hooks.is_empty())
+        {
+            html.push_str(&format!(
+                "<p><strong>Unavailable hooks on this kernel:</strong> {}</p>",
+                escape(
+                    &hooks
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            ));
+        }
+        html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
+        for event in document["candidate_interface_events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            html.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                report_u64(&event["id"]),
+                escape(event["dispatcher"].as_str().unwrap_or("Unavailable")),
+                escape(&serde_json::to_string(&event["interfaces"]).unwrap_or_default()),
+                report_u64(&event["entry_kernel_ns"]),
+                report_u64(&event["exit_kernel_ns"]),
+                report_i64(&event["observed_result"])
+            ));
+        }
+        html.push_str("</tbody></table></div>");
+        if let Some(turns) = row
+            .collector_documents
+            .get("turn-measurements")
+            .and_then(|document| {
+                document["collectors"]["landlock-filesystem-diagnostic"]["events"].as_array()
+            })
+        {
+            html.push_str(&format!("<p>Exclusively attributed completed-turn events: {}. See agent-turn-report.html for full per-turn and retained boundary evidence.</p>", turns.len()));
+        }
+        html.push_str("</section>");
+    }
+    html.push_str("</main></body></html>");
+    fs::write(stage.join("landlock-analysis-report.html"), html).map_err(crate::io_error)
+}
+
+fn report_u64(value: &serde_json::Value) -> String {
+    value
+        .as_u64()
+        .map_or_else(|| "Unavailable".into(), |value| value.to_string())
+}
+
+fn report_i64(value: &serde_json::Value) -> String {
+    value
+        .as_i64()
+        .map_or_else(|| "Unavailable".into(), |value| value.to_string())
 }
 
 fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Error> {
@@ -348,7 +449,7 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         ),
         1,
     );
-    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Agent turn measurements</h1><p>Collector observations attributed to completed agent turns. Missing values are unavailable. Intervals crossing turn boundaries and whole-run totals are excluded.</p></header>");
+    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Agent turn measurements</h1><p>Collector observations wholly inside completed agent turns are exclusive per-turn evidence. Crossing and gap events remain in a separate retained-evidence table without invented allocation; missing values are unavailable.</p></header>");
     if let [row] = prepared.data.rows.as_slice() {
         html.push_str(&format!(
             "<section><p>{} · {} · replica {}</p></section>",
@@ -398,8 +499,51 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                         .unwrap_or_default()
                     )
                 ));
-                if samples.is_empty() {
-                    html.push_str("<p>Unavailable: no uniquely attributed observations.</p>");
+                if samples.is_empty()
+                    && data["events"].as_array().is_none_or(Vec::is_empty)
+                    && data["unattributed_events"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty)
+                {
+                    html.push_str(
+                        "<p>Unavailable: no uniquely attributed observations or events.</p>",
+                    );
+                } else if samples.is_empty() && data["events"].as_array().is_none_or(Vec::is_empty)
+                {
+                    html.push_str("<p>Exclusive per-turn attribution is unavailable; retained non-exclusive collector evidence is available below.</p>");
+                }
+                if let Some(events) = data["events"]
+                    .as_array()
+                    .filter(|events| !events.is_empty())
+                {
+                    html.push_str("<details><summary>Attributed interface and collector events</summary><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Turn</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
+                    for event in events {
+                        html.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
+                            event["id"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
+                            event["turn"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
+                            escape(event["name"].as_str().unwrap_or("Unavailable")),
+                            event["start_ns"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
+                            event["end_ns"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
+                            escape(&serde_json::to_string(&event["fields"]).unwrap_or_default())));
+                    }
+                    html.push_str("</tbody></table></div></details>");
+                }
+                if let Some(events) = data["unattributed_events"]
+                    .as_array()
+                    .filter(|events| !events.is_empty())
+                {
+                    html.push_str("<details><summary>Retained non-exclusive events</summary><p>These admitted events are preserved but not charged to a single turn. `crosses-turn-boundary` names an operation touching two completed turns; `outside-completed-turn` is within the agent execution capture but falls in no completed turn.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Reason</th><th>Adjacent turns</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
+                    for event in events {
+                        html.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
+                            event["id"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
+                            escape(event["reason"].as_str().unwrap_or("Unavailable")),
+                            escape(&serde_json::to_string(&event["adjacent_turns"]).unwrap_or_default()),
+                            escape(event["name"].as_str().unwrap_or("Unavailable")),
+                            event["start_ns"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
+                            event["end_ns"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
+                            escape(&serde_json::to_string(&event["fields"]).unwrap_or_default())));
+                    }
+                    html.push_str("</tbody></table></div></details>");
                 }
                 let metrics = samples
                     .iter()

@@ -1,0 +1,321 @@
+# Landlock interface usage analysis
+
+## Inventory baseline
+
+This inventory describes upstream Linux **7.4-rc6**, commit
+[`07aa4b02beee4a457f4d96b3a26d1a51faa2538f`](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=07aa4b02beee4a457f4d96b3a26d1a51faa2538f),
+checked on **2026-12-10**. The kernel reports Landlock ABI **12**.
+The latest published stable release on that date is 7.3.8; mainline development
+and stable release versions are distinct. Features below are tied to the
+pinned source, rather than assuming a distribution kernel has every feature.
+
+Primary sources:
+
+- [Landlock userspace documentation](https://docs.kernel.org/userspace-api/landlock.html)
+  and its [pinned source](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/Documentation/userspace-api/landlock.rst?id=07aa4b02beee4a457f4d96b3a26d1a51faa2538f).
+- [Public API definitions](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/landlock.h?id=07aa4b02beee4a457f4d96b3a26d1a51faa2538f).
+- [Enforcement implementations](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/security/landlock?id=07aa4b02beee4a457f4d96b3a26d1a51faa2538f)
+  in `fs.c`, `net.c`, `task.c`, `cap.c` and `ns.c`.
+- [Capability enumeration](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/capability.h?id=07aa4b02beee4a457f4d96b3a26d1a51faa2538f)
+  and [namespace enumeration](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/ns/ns_common_types.h?id=07aa4b02beee4a457f4d96b3a26d1a51faa2538f).
+
+The bundled machine-readable [inventory](../crates/asb-cli/src/collectors/adapters/landlock_filesystem_diagnostic/inventory.json)
+contains 79 concrete elements: 17 filesystem rights, four network rights, two
+IPC scopes, 41 capability members, eight namespace types, five implicit
+filesystem-topology restrictions, and two implicit ptrace checks. The two
+permission-category bits select the capability and namespace member sets;
+they do not introduce additional independent resource operations.
+
+`scripts/update_landlock_inventory.py PATH_TO_PINNED_LINUX --check` checks the
+bundled inventory against a local source tree. Normal ASB commands need
+neither this script nor kernel sources or network access for the inventory.
+
+## Meaning of a usage observation
+
+This analysis is intended for ordinary benchmark agents, including agents
+which do **not** install a Landlock policy. It records interfaces whose use
+Landlock can govern. It does not sandbox an agent, synthesize a policy, or
+interpret a successful Linux operation as a Landlock allow decision.
+
+Observations must distinguish the kernel operation and the relevant Landlock
+element from a policy verdict. An LSM-dispatch result describes that check;
+it is neither a complete syscall result nor proof that Landlock denied it.
+Existing Landlock denial tracepoints alone cannot enumerate successful or
+unsandboxed interface use, and may omit speculative NOAUDIT checks.
+
+Filesystem rights generally authorize acquisition of an open file descriptor.
+They do not recheck every later `read` or `write`. Existing or received file
+descriptors can carry earlier authorization. Truncation and device ioctls
+have their own later checks. O_PATH, kernel-internal files and explicitly
+exempt device ioctls must not be presented as ordinary guarded file opens.
+Link/rename need source and destination context; whiteouts use MAKE_REG.
+
+Network rights concern TCP/UDP ports, not a general IP firewall. TCP Fast Open
+can request connect permission from sendmsg. UDP connect/send can require
+both destination permission and an implicit bind-to-zero permission. AF_UNSPEC
+disconnect and already-established transport I/O must retain their documented
+exceptions. Pathname UNIX socket resolution is a filesystem right; abstract
+UNIX communication is an IPC scope. Connected datagram exceptions matter.
+
+Signal scope includes direct checks and asynchronous SIGIO ownership. Same
+thread-group exceptions must be distinguished. Ptrace restrictions are
+implicit and also affect kernel users of ptrace access checks, including
+sensitive procfs and process-memory operations. Namespace use includes
+creation, entry and new mount-namespace fd references; it is not every use of
+a namespace in which a task already resides. Capability use is an actual
+kernel capability check, not a `capget` inventory of possessed capabilities.
+The capset, low-address mmap and admin-memory-reserve paths have additional
+checks; withholding the memory reserve does not itself prove allocation failed.
+
+## Restriction controls versus restrictable interfaces
+
+`landlock_create_ruleset`, `landlock_add_rule` and `landlock_restrict_self`
+configure policy. Rule types are path-beneath, network-port, capability and
+namespace. Handled masks and scoped bits select restrictions; rules allow
+members or objects within those selections. CREATE_RULESET_VERSION/ERRATA
+query support. Logging/quiet flags control diagnostics, TSYNC controls
+thread synchronization, and NO_NEW_PRIVS controls privilege transitions.
+These are supported control-plane interfaces, not additional filesystem,
+network or IPC access rights. Quiet logging never authorizes a denied use.
+
+## Delivery and qualification plan
+
+1. Independently review the complete source-derived inventory, including
+   semantic exceptions and implicit restrictions. Keep a machine-readable
+   mapping and public source references.
+2. Implement separate filesystem, network, IPC, capability and namespace
+   collectors grouped as **Landlock analysis**. Share capture and parsing;
+   retain interface identities and object context, not only scalar totals.
+3. Attach before the stopped agent is released. Track verified task lifetimes
+   through forks, threads, exec and exit; exclude ASB and unrelated tasks.
+   Publish missing hooks, unsupported features, loss and capacity limits.
+4. Attribute timestamped events to current-execution agent turns using proven
+   monotonic clocks, including time-namespace offsets. Keep unmatched events
+   explicit and preserve the turn-end/count invariant. Never split aggregate
+   totals into invented turns.
+5. Test inventory completeness, every interface mapping, namespace/identity
+   races, malformed/lost capture and per-turn event lists. Qualify new kernel
+   interfaces in an isolated latest-kernel VM, with no host kernel changes.
+   Review collector coverage and actual turn attribution independently.
+6. Publish and review a PR, wait for required exact-head CI, merge, verify main
+   and retain the runtime artifacts and supporting report.
+
+The collector implementation and its qualification remain in progress.
+
+## Turn custody and capture status
+
+A collector records an interval in the root agent's normalized
+`CLOCK_MONOTONIC` domain. An interval wholly contained by one completed agent
+turn is exclusive evidence for that turn. An interval that overlaps a boundary
+or a gap is retained with every overlapping turn ID, but is never apportioned
+or charged to one turn by convention. This preserves the evidence without
+inventing causality.
+
+The current `landlock-filesystem-diagnostic` selection is deliberately not
+the completed Landlock analysis collector. It provides a numeric-only,
+process-tree-scoped bpftrace diagnostic for a subset of filesystem candidate
+interfaces. Its report is always `observed-incomplete`: bpftrace text/map
+transport has no authoritative lost-record counter, the generated program has
+not qualified every declared hook, and network, IPC, capability, and namespace
+surfaces are not implemented. A missing diagnostic event is therefore never a
+zero-use result.
+
+The completed collector must use a bounded CO-RE eBPF program and a
+machine-readable ring-buffer reader. It must publish, per hook, one of
+`attached`, `unsupported`, `attach-failed`, `verifier-rejected`, or
+`unqualified`; it must also publish lifecycle custody, ring-buffer loss,
+per-CPU/drop counters, and root-clock proof. Only a zero-loss capture with
+every declared interface qualified can publish an observed-complete zero for a
+turn. Documented `landlock_deny_*` tracepoints remain a separate, useful
+policy-denial source; they cannot establish successful or unsandboxed
+interface use.
+
+The completed result plane is not the generic `security_*` dispatcher. A
+generic dispatcher sees a request passing through the LSM stack, but cannot
+tell whether Landlock was applicable or whether a zero result was Landlock's
+decision. The CO-RE program must instead pair fentry/fexit on the pinned
+kernel revision's Landlock `hook_*` implementation functions. Those are not a
+stable UAPI: the loader must verify each exact BTF target and object layout
+before attaching, then report an unavailable or incomplete result on any
+mismatch. The stable Landlock tracepoints supplement that result plane with
+denial and policy-lifecycle evidence; they do not replace it.
+
+Capture begins before the stopped agent root is released and continues across
+the admitted root lifetime and every observed descendant. The reader retains
+every decoded event. An operation wholly inside one completed turn is
+exclusive evidence for that turn. An operation crossing a turn boundary or
+falling in a gap is preserved as non-exclusive execution evidence with its
+overlapping turn IDs; it is never silently discarded, proportionally split,
+or counted as a zero. Any ring-buffer drop, correlation overflow, unmatched
+entry/exit, lifecycle gap, clock-proof failure, or reader truncation makes the
+affected collector window incomplete rather than allowing an absence claim.
+
+## CO-RE helper contract
+
+The completed `landlock` selection is backed by a project-local helper linked
+to libbpf. It must not delegate record decoding to `bpftool`, whose event-pipe
+mode is terminal formatting rather than a stable ASB transport. The helper has
+one job: load the version-qualified object, seed the stopped root lifetime,
+attach all selected programs, drain the ring buffer, and write bounded binary
+frames to its stdout. ASB decodes those frames with a fixed schema; stderr is
+diagnostic only and is never evidence.
+
+Each frame starts with a schema version, frame kind, fixed byte length,
+monotonic timestamp, per-CPU sequence, and bounded task lifetime identity.
+Usage frames additionally contain the hook identifier, outcome, numeric
+Landlock element identifiers, and a tagged fixed-size object union. No frame
+may contain a pathname, command line, prompt, transcript, arbitrary user
+memory, or an unbounded string. The final frame contains every per-CPU drop,
+ring-reservation, correlation, nesting, lifecycle, and reader-drain counter.
+ASB rejects a stream without exactly one final frame, a duplicate or gap in a
+per-CPU sequence, an unknown frame/schema, an over-sized frame, or a nonzero
+integrity counter.
+
+The helper needs three planes loaded before release of the root gate:
+
+1. Task custody programs observe fork, exec, and exit and admit only the
+   stopped root lifetime and descendants that are observed from it.
+2. Paired fentry/fexit programs bind to the exact qualified Landlock
+   `hook_*` implementation targets. Their in-flight key is task lifetime,
+   hook ID, and bounded nesting depth; failure to allocate or retire that key
+   increments a final integrity counter.
+3. Stable Landlock tracepoints and the three Landlock syscall pairs provide
+   denial and policy-lifecycle provenance. They do not substitute for the
+   result plane.
+
+The repository currently contains a compiled transport seed under
+`crates/asb-cli/src/collectors/adapters/landlock_filesystem_diagnostic/core/`.
+It has been smoke-tested with passwordless sudo against host BTF: libbpf loads
+the object, attaches paired `hook_file_open` fentry/fexit programs, filters a
+seeded root TGID, drains a ring buffer, and writes ready/event/final frames.
+It deliberately does **not** qualify the completed collector: it propagates
+admission over observed fork/exit using a TGID-only seed, but does not yet
+bind that custody to immutable task lifetimes or exec/de-thread handling. It
+also lacks the full hook matrix and loss/correlation counters. It must remain
+outside the selectable completed `landlock` path until all three planes and
+the acceptance matrix below are implemented.
+
+The loader is required to report a matrix for every declared implementation
+hook: `attached`, `unsupported`, `attach-failed`, `verifier-rejected`, or
+`unqualified`. It may publish `observed-complete` only when every matrix entry
+is `attached`, all completion counters are zero, root-clock proof matches the
+agent turn clock, and the reader has drained after all programs detached.
+
+Qualification runs in the owned latest-kernel VM, not on a developer host.
+The VM receipt must exercise each interface family, a child-only operation,
+threaded operations, exec/de-thread handling, a time-namespace child,
+boundary-crossing operations, forced ring/correlation pressure, and malformed
+frame rejection. Independent review must inspect both the object/helper source
+and that receipt before the collector is called complete.
+
+## Enumerated interface elements
+
+The following tables are generated from the bundled inventory. Hook names
+identify the corresponding LSM operation; they are not a claim that a hook
+is present on every kernel build or that observing it alone proves a policy
+verdict. Capability values are numbers; filesystem/network/scope and
+namespace values are bit flags.
+
+### Filesystem
+
+| Element | Kind | ABI | Value | Enforcement operations |
+| --- | --- | ---: | --- | --- |
+| `LANDLOCK_ACCESS_FS_EXECUTE` | access-right | 1 | 1 | `file_open` |
+| `LANDLOCK_ACCESS_FS_WRITE_FILE` | access-right | 1 | 2 | `file_open` |
+| `LANDLOCK_ACCESS_FS_READ_FILE` | access-right | 1 | 4 | `file_open` |
+| `LANDLOCK_ACCESS_FS_READ_DIR` | access-right | 1 | 8 | `file_open` |
+| `LANDLOCK_ACCESS_FS_REMOVE_DIR` | access-right | 1 | 16 | `path_rmdir`, `path_rename` |
+| `LANDLOCK_ACCESS_FS_REMOVE_FILE` | access-right | 1 | 32 | `path_unlink`, `path_rename` |
+| `LANDLOCK_ACCESS_FS_MAKE_CHAR` | access-right | 1 | 64 | `path_mknod`, `path_link`, `path_rename` |
+| `LANDLOCK_ACCESS_FS_MAKE_DIR` | access-right | 1 | 128 | `path_mkdir`, `path_rename` |
+| `LANDLOCK_ACCESS_FS_MAKE_REG` | access-right | 1 | 256 | `path_mknod`, `path_link`, `path_rename` |
+| `LANDLOCK_ACCESS_FS_MAKE_SOCK` | access-right | 1 | 512 | `path_mknod`, `path_link`, `path_rename` |
+| `LANDLOCK_ACCESS_FS_MAKE_FIFO` | access-right | 1 | 1024 | `path_mknod`, `path_link`, `path_rename` |
+| `LANDLOCK_ACCESS_FS_MAKE_BLOCK` | access-right | 1 | 2048 | `path_mknod`, `path_link`, `path_rename` |
+| `LANDLOCK_ACCESS_FS_MAKE_SYM` | access-right | 1 | 4096 | `path_symlink`, `path_link`, `path_rename` |
+| `LANDLOCK_ACCESS_FS_REFER` | access-right | 2 | 8192 | `path_link`, `path_rename` |
+| `LANDLOCK_ACCESS_FS_TRUNCATE` | access-right | 3 | 16384 | `path_truncate`, `file_truncate` |
+| `LANDLOCK_ACCESS_FS_IOCTL_DEV` | access-right | 5 | 32768 | `file_ioctl`, `file_ioctl_compat` |
+| `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` | access-right | 9 | 65536 | `unix_find` |
+| `IMPLICIT_FS_SB_MOUNT` | implicit-restriction | 1 | implicit | `sb_mount` |
+| `IMPLICIT_FS_MOVE_MOUNT` | implicit-restriction | 1 | implicit | `move_mount` |
+| `IMPLICIT_FS_SB_UMOUNT` | implicit-restriction | 1 | implicit | `sb_umount` |
+| `IMPLICIT_FS_SB_REMOUNT` | implicit-restriction | 1 | implicit | `sb_remount` |
+| `IMPLICIT_FS_SB_PIVOTROOT` | implicit-restriction | 1 | implicit | `sb_pivotroot` |
+
+### Network
+
+| Element | Kind | ABI | Value | Enforcement operations |
+| --- | --- | ---: | --- | --- |
+| `LANDLOCK_ACCESS_NET_BIND_TCP` | access-right | 4 | 1 | `socket_bind` |
+| `LANDLOCK_ACCESS_NET_CONNECT_TCP` | access-right | 4 | 2 | `socket_connect`, `socket_sendmsg` |
+| `LANDLOCK_ACCESS_NET_BIND_UDP` | access-right | 10 | 4 | `socket_bind`, `socket_connect`, `socket_sendmsg` |
+| `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP` | access-right | 10 | 8 | `socket_connect`, `socket_sendmsg` |
+
+### Ipc
+
+| Element | Kind | ABI | Value | Enforcement operations |
+| --- | --- | ---: | --- | --- |
+| `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` | scope | 6 | 1 | `unix_stream_connect`, `unix_may_send` |
+| `LANDLOCK_SCOPE_SIGNAL` | scope | 6 | 2 | `task_kill`, `file_send_sigiotask` |
+| `IMPLICIT_PTRACE_ACCESS_CHECK` | implicit-restriction | 1 | implicit | `ptrace_access_check` |
+| `IMPLICIT_PTRACE_TRACEME` | implicit-restriction | 1 | implicit | `ptrace_traceme` |
+
+### Capabilities
+
+| Element | Kind | ABI | Value | Enforcement operations |
+| --- | --- | ---: | --- | --- |
+| `CAP_CHOWN` | capability-member | 12 | 0 | `capable` |
+| `CAP_DAC_OVERRIDE` | capability-member | 12 | 1 | `capable` |
+| `CAP_DAC_READ_SEARCH` | capability-member | 12 | 2 | `capable` |
+| `CAP_FOWNER` | capability-member | 12 | 3 | `capable` |
+| `CAP_FSETID` | capability-member | 12 | 4 | `capable` |
+| `CAP_KILL` | capability-member | 12 | 5 | `capable` |
+| `CAP_SETGID` | capability-member | 12 | 6 | `capable` |
+| `CAP_SETUID` | capability-member | 12 | 7 | `capable` |
+| `CAP_SETPCAP` | capability-member | 12 | 8 | `capable`, `capset` |
+| `CAP_LINUX_IMMUTABLE` | capability-member | 12 | 9 | `capable` |
+| `CAP_NET_BIND_SERVICE` | capability-member | 12 | 10 | `capable` |
+| `CAP_NET_BROADCAST` | capability-member | 12 | 11 | `capable` |
+| `CAP_NET_ADMIN` | capability-member | 12 | 12 | `capable` |
+| `CAP_NET_RAW` | capability-member | 12 | 13 | `capable` |
+| `CAP_IPC_LOCK` | capability-member | 12 | 14 | `capable` |
+| `CAP_IPC_OWNER` | capability-member | 12 | 15 | `capable` |
+| `CAP_SYS_MODULE` | capability-member | 12 | 16 | `capable` |
+| `CAP_SYS_RAWIO` | capability-member | 12 | 17 | `capable`, `mmap_addr` |
+| `CAP_SYS_CHROOT` | capability-member | 12 | 18 | `capable` |
+| `CAP_SYS_PTRACE` | capability-member | 12 | 19 | `capable` |
+| `CAP_SYS_PACCT` | capability-member | 12 | 20 | `capable` |
+| `CAP_SYS_ADMIN` | capability-member | 12 | 21 | `capable`, `vm_enough_memory` |
+| `CAP_SYS_BOOT` | capability-member | 12 | 22 | `capable` |
+| `CAP_SYS_NICE` | capability-member | 12 | 23 | `capable` |
+| `CAP_SYS_RESOURCE` | capability-member | 12 | 24 | `capable` |
+| `CAP_SYS_TIME` | capability-member | 12 | 25 | `capable` |
+| `CAP_SYS_TTY_CONFIG` | capability-member | 12 | 26 | `capable` |
+| `CAP_MKNOD` | capability-member | 12 | 27 | `capable` |
+| `CAP_LEASE` | capability-member | 12 | 28 | `capable` |
+| `CAP_AUDIT_WRITE` | capability-member | 12 | 29 | `capable` |
+| `CAP_AUDIT_CONTROL` | capability-member | 12 | 30 | `capable` |
+| `CAP_SETFCAP` | capability-member | 12 | 31 | `capable` |
+| `CAP_MAC_OVERRIDE` | capability-member | 12 | 32 | `capable` |
+| `CAP_MAC_ADMIN` | capability-member | 12 | 33 | `capable` |
+| `CAP_SYSLOG` | capability-member | 12 | 34 | `capable` |
+| `CAP_WAKE_ALARM` | capability-member | 12 | 35 | `capable` |
+| `CAP_BLOCK_SUSPEND` | capability-member | 12 | 36 | `capable` |
+| `CAP_AUDIT_READ` | capability-member | 12 | 37 | `capable` |
+| `CAP_PERFMON` | capability-member | 12 | 38 | `capable` |
+| `CAP_BPF` | capability-member | 12 | 39 | `capable` |
+| `CAP_CHECKPOINT_RESTORE` | capability-member | 12 | 40 | `capable` |
+
+### Namespaces
+
+| Element | Kind | ABI | Value | Enforcement operations |
+| --- | --- | ---: | --- | --- |
+| `CLONE_NEWCGROUP` | namespace-member | 12 | 33554432 | `namespace_init`, `namespace_install` |
+| `CLONE_NEWIPC` | namespace-member | 12 | 134217728 | `namespace_init`, `namespace_install` |
+| `CLONE_NEWNS` | namespace-member | 12 | 131072 | `namespace_init`, `namespace_install` |
+| `CLONE_NEWNET` | namespace-member | 12 | 1073741824 | `namespace_init`, `namespace_install` |
+| `CLONE_NEWPID` | namespace-member | 12 | 536870912 | `namespace_init`, `namespace_install` |
+| `CLONE_NEWTIME` | namespace-member | 12 | 128 | `namespace_init`, `namespace_install` |
+| `CLONE_NEWUSER` | namespace-member | 12 | 268435456 | `namespace_init`, `namespace_install` |
+| `CLONE_NEWUTS` | namespace-member | 12 | 67108864 | `namespace_init`, `namespace_install` |

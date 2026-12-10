@@ -49,6 +49,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
           python3 -m unittest discover -s crates/asb-cli/tests/fixtures/arm_telemetry -p 'test_*.py'
+          python3 -m unittest discover -s crates/asb-cli/tests/fixtures/landlock -p 'test_*.py'
           node --check crates/asb-cli/tests/fixtures/arm_telemetry/fixed_work.js
       - name: Check formatting
         run: cargo fmt --all -- --check
