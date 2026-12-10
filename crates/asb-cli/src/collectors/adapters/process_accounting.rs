@@ -175,8 +175,27 @@ impl SeriesSampler {
     /// root-owned workload container. I/O collection has its own cgroup-v2
     /// path, so a permission failure there must not suppress CPU metrics.
     pub(super) fn start_cpu(root: ProcessIdentity, interval_ms: u64) -> Option<Self> {
+        Self::start(root, interval_ms, read_cpu_tree, "asb-process-series")
+    }
+
+    /// Start a complete process-tree sampler for direct I/O accounting.
+    ///
+    /// Unlike CPU-only sampling, every admitted live process must provide its
+    /// `/proc/<pid>/io` counters. Missing or unreadable counters withhold the
+    /// complete I/O interval; default CPU-only fields are never interpreted as
+    /// zero I/O.
+    pub(super) fn start_io(root: ProcessIdentity, interval_ms: u64) -> Option<Self> {
+        Self::start(root, interval_ms, read_tree, "asb-process-io-series")
+    }
+
+    fn start(
+        root: ProcessIdentity,
+        interval_ms: u64,
+        read: fn(ProcessIdentity) -> Option<BTreeMap<Identity, Sample>>,
+        thread_name: &str,
+    ) -> Option<Self> {
         let initial_before = crate::measurements::monotonic_ns();
-        let initial = read_cpu_tree(root)?;
+        let initial = read(root)?;
         if initial.len() > MAX_OBSERVED_PROCESSES {
             return None;
         }
@@ -185,7 +204,7 @@ impl SeriesSampler {
         let thread_samples = Arc::clone(&samples);
         let interval = Duration::from_millis(interval_ms);
         let handle = std::thread::Builder::new()
-            .name("asb-process-series".into())
+            .name(thread_name.into())
             .spawn(move || {
                 let started = std::time::Instant::now();
                 let mut previous = initial;
@@ -197,7 +216,7 @@ impl SeriesSampler {
                         break;
                     }
                     let before = crate::measurements::monotonic_ns();
-                    let Some(current) = read_cpu_tree(root) else {
+                    let Some(current) = read(root) else {
                         break;
                     };
                     let delta = tree_delta(&previous, &current);
@@ -213,7 +232,7 @@ impl SeriesSampler {
                     previous_before = before;
                 }
                 let before = crate::measurements::monotonic_ns();
-                if let Some(current) = read_cpu_tree(root) {
+                if let Some(current) = read(root) {
                     let delta = tree_delta(&previous, &current);
                     if let Ok(mut values) = thread_samples.lock() {
                         values.push(TimedSample {

@@ -40,7 +40,7 @@ possible; marking a boundary does not claim an atomic kernel snapshot.
 | `mpstat`, `cpu-accounting` | User/system CPU, scheduler wait and available block-I/O wait deltas | Verified sampled process tree; isolated execution imports guest intervals and excludes host launch-relay samples. Short-lived processes can be missed. |
 | `agent-memory` | Sampled RSS bytes | Verified agent process tree, including tools. Shared pages can be counted in multiple processes. |
 | `agent-workers` | Sampled additional matching OS entry points | Lower bound excluding tools; fork-without-exec workers, different wrappers and in-process subagents are not inferred. |
-| `iostat` | Block-I/O bytes and operation deltas | Verified cgroup; exclusive agent scope and owned-container scope are labelled separately. Container helpers can contribute in container scope. |
+| `iostat` | Block-I/O byte deltas | Verified cgroup, or a complete same-clock direct `/proc` process-tree sample when no cgroup capture exists. Exclusive-agent, owned-container, and process-tree scopes are labelled separately. Container helpers can contribute in container scope; isolated execution excludes host direct samples. |
 | `kernel-pressure` | CPU/PSI/I/O/cgroup event deltas and sampled charged-memory bytes | Same verified cgroup distinction; PSI resource stalls overlap and are not additive wall-time loss. |
 | `tool-calls` | Completed tool-result count from each turn-end event | Empty observed arrays mean zero; absent event data remains unavailable. |
 

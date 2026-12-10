@@ -62,6 +62,7 @@ impl CollectorAdapter for IostatCollector {
         session: &mut measurements::Session,
         pid: u32,
     ) -> Result<(), String> {
+        super::pidstat::isolate(session);
         super::pidstat::activate(session, pid);
         Ok(())
     }
