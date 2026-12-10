@@ -1041,8 +1041,8 @@ fn chart_figure_html(graph: &str, svg: &str, presentation: &ChartPresentation) -
         escape(presentation.collector),
         escape(&presentation.title),
         escape(graph),
-        escape(&presentation.description),
         escape(graph),
+        escape(&presentation.description),
     )
 }
 
@@ -1059,6 +1059,20 @@ pub(super) fn chart_picker_row(graph: &str, title: &str) -> String {
 #[cfg(test)]
 mod chart_picker_tests {
     use super::*;
+
+    #[test]
+    fn chart_download_targets_svg_and_description_retains_explanatory_text() {
+        let presentation = ChartPresentation {
+            title: "mpstat.cpu_user_ms".into(),
+            collector: "mpstat",
+            description: "Observed CPU <time>, in milliseconds.".into(),
+        };
+        let html = chart_figure_html("agent-turn-0.svg", "<svg></svg>", &presentation);
+        assert!(html.contains("href=\"agent-turn-0.svg\" download>Download SVG"));
+        assert!(html.contains("<p>Observed CPU &lt;time&gt;, in milliseconds.</p>"));
+        assert!(!html.contains("href=\"Observed CPU"));
+        assert!(!html.contains("<p>agent-turn-0.svg</p>"));
+    }
 
     #[test]
     fn highlight_chart_label_links_to_its_chart_anchor() {
