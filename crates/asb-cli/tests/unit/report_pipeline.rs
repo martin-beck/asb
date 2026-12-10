@@ -135,6 +135,82 @@ fn turn_report_compares_all_phases_without_inventing_missing_measurements() {
 }
 
 #[test]
+fn turn_report_renders_collector_owned_events_without_inventing_numeric_values() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.write("sweep-results/000-0/measurements/turn-measurements.json",json!({
+        "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+        "turns":[{"index":1,"start_ns":1,"end_ns":20}],
+        "collectors":{"fixture-interface":{"status":"partial","observations":[],"events":[
+            {"id":1,"turn":1,"start_ns":2,"end_ns":5,"name":"file_open","fields":{"interface":"read_file","object":"<private-free inode 12>"}}
+        ]}}
+    }).to_string());
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/agent-turn-report.html"),
+    )
+    .unwrap();
+    assert!(html.contains("Attributed interface and collector events"));
+    assert!(html.contains("file_open"));
+    assert!(html.contains("read_file"));
+    assert!(html.contains("&lt;private-free inode 12&gt;"));
+    assert!(!html.contains("<private-free inode"));
+    assert!(html.contains("<td>1</td><td>1</td><td>file_open</td><td>2</td><td>5</td>"));
+    assert!(!html.contains("no uniquely attributed observations"));
+}
+
+#[test]
+fn landlock_analysis_is_published_as_a_separate_escaped_report() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock.json",
+        json!({
+            "schema_version":1,"collector":"landlock-filesystem-diagnostic",
+            "coverage":{"status":"observed-incomplete","reason":"diagnostic only","receipt":{"status":"observed-incomplete","requested_hooks":["file_open"],"hooks":[{"hook":"file_open","state":"unqualified"}],"integrity":{"ring_buffer_drops":null,"correlation_overflows":null,"unmatched_entries":null,"lifecycle_gaps":null,"reader_truncations":null,"admission_precedes_execution":true,"root_clock_proven":false,"reader_drained":false,"classification_complete":false},"complete_for_declared_surface":false,"reason":"diagnostic only"}},
+            "captured_hook_events":"2<script>",
+            "candidate_interface_events":[{
+                "id":"1<script>","dispatcher":"file_open",
+                "interfaces":["landlock_access_fs_read_file"],
+                "entry_kernel_ns":"10<script>","exit_kernel_ns":12,"observed_result":"0<script>"
+            }],"unavailable_hooks":["unix_find<script>"]
+        })
+        .to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/turn-measurements.json",
+        json!({
+            "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}],
+            "collectors":{"landlock-filesystem-diagnostic":{"status":"partial","events":[{"id":1,"turn":1,"start_ns":10,"end_ns":12,"name":"file_open","fields":{}}]}}
+        })
+        .to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let root = fixture.0.join("results/sweep-comparison");
+    let html = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
+    assert!(html.contains("Landlock-restrictable interface usage"));
+    assert!(html.contains("landlock_access_fs_read_file"));
+    assert!(html.contains("observed-incomplete"));
+    assert!(html.contains("diagnostic only"));
+    assert!(html.contains("unqualified"));
+    assert!(html.contains("unix_find&lt;script&gt;"));
+    assert!(!html.contains("unix_find<script>"));
+    assert!(html.contains("Captured hook events: Unavailable"));
+    assert!(!html.contains("1<script>"));
+    let main = fs::read_to_string(root.join("report.html")).unwrap();
+    assert!(main.contains("href=\"landlock-analysis-report.html\""));
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("comparison.json")).unwrap()).unwrap();
+    assert_eq!(
+        summary["landlock_analysis_report"],
+        "landlock-analysis-report.html"
+    );
+}
+
+#[test]
 fn turn_report_uses_gauge_maximum_and_keeps_scope_units_and_semantics_separate() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 2);

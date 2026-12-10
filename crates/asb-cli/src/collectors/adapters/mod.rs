@@ -14,6 +14,8 @@ mod cpu_accounting;
 pub(crate) mod flamegraph;
 pub(crate) mod iostat;
 mod kernel_pressure;
+#[path = "landlock_filesystem_diagnostic.rs"]
+pub(crate) mod landlock_filesystem_diagnostic;
 pub(crate) mod mpstat;
 pub(crate) mod perf;
 pub(crate) mod perfetto;
@@ -38,5 +40,6 @@ pub(super) static REGISTRY: &[&dyn CollectorAdapter] = &[
     &perfetto::ADAPTER,
     &flamegraph::ADAPTER,
     &bpftrace::ADAPTER,
+    &landlock_filesystem_diagnostic::ADAPTER,
     &tool_calls::ADAPTER,
 ];
