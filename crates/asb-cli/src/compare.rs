@@ -554,7 +554,7 @@ fn write_html_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         html.push_str("<section><a href=\"#replica-distributions\">Jump to concurrency distributions by agent and trial</a></section>");
     }
     html.push_str(&analysis::cohort_html(&prepared.cohort_analysis));
-    html.push_str("<section class=\"explain\"><strong>Derived reports</strong><p>Compare agents across every collected scalar without the individual benchmark rows: <a href=\"agent-summary-report.html\">mean, median, and p95</a> · <a href=\"agent-distribution-report.html\">sorted value distributions</a> · <a href=\"agent-histogram-report.html\">histograms</a>. For bottleneck analysis across configured replica counts, open the <a href=\"concurrency-report.html\">per-agent concurrency scaling report</a> or the <a href=\"agent-concurrency-report.html\">cross-agent concurrency report</a>.</p></section>");
+    html.push_str("<section class=\"explain\"><strong>Derived reports</strong><p>Compare agents across every collected scalar without the individual benchmark rows: <a href=\"agent-summary-report.html\">mean, median, and p95</a> · <a href=\"agent-distribution-report.html\">sorted value distributions</a> · <a href=\"agent-histogram-report.html\">histograms</a>. For bottleneck analysis across configured replica counts, open the <a href=\"concurrency-report.html\">per-agent concurrency scaling report</a> or the <a href=\"agent-concurrency-report.html\">cross-agent concurrency report</a>. Compare collector observations across execution turns in the <a href=\"agent-turn-report.html\">agent turn report</a>.</p></section>");
     if let Some(intent) = prepared
         .data
         .request
@@ -1029,7 +1029,11 @@ pub(super) fn chart_figure(comparison_dir: &Path, graph: &str) -> Result<String,
     let svg = fs::read_to_string(comparison_dir.join(graph))
         .map_err(|error| Error::Run(format!("cannot read generated chart {}: {error}", graph)))?;
     let presentation = chart_presentation(&svg, graph);
-    Ok(format!(
+    Ok(chart_figure_html(graph, &svg, &presentation))
+}
+
+fn chart_figure_html(graph: &str, svg: &str, presentation: &ChartPresentation) -> String {
+    format!(
         "<figure id=\"chart-{}\" class=\"interactive-chart\" data-graph=\"{}\" data-chart-title=\"{}\" data-collector=\"{}\"><div class=\"chart-backdrop\" aria-hidden=\"true\"></div><div class=\"chart-toolbar\"><strong>{}</strong><span><label class=\"highlight-toggle\"><input type=\"checkbox\" data-highlight-graph=\"{}\"><span>Highlight</span></label><button type=\"button\" class=\"chart-reset\">Reset view</button><button type=\"button\" class=\"chart-expand\" aria-label=\"Enlarge chart\">Enlarge</button><button type=\"button\" class=\"chart-close\" aria-label=\"Close enlarged chart\" hidden>Close</button></span></div><div class=\"chart-stage\"><div class=\"chart-tooltip\" role=\"status\" aria-live=\"polite\"></div>{svg}<p class=\"chart-empty\" role=\"status\" hidden>No selected benchmarks have data for this graph.</p></div><figcaption><a href=\"{}\" download>Download SVG (all results)</a></figcaption><details class=\"chart-description\"><summary>What this measures</summary><p>{}</p></details></figure>",
         escape(graph),
         escape(graph),
@@ -1039,7 +1043,7 @@ pub(super) fn chart_figure(comparison_dir: &Path, graph: &str) -> Result<String,
         escape(graph),
         escape(&presentation.description),
         escape(graph),
-    ))
+    )
 }
 
 pub(super) fn chart_picker_row(graph: &str, title: &str) -> String {
@@ -1613,6 +1617,16 @@ fn write_bar_svg(
     values: &[(String, Option<f64>)],
     labels: &BTreeMap<String, String>,
 ) -> Result<(), Error> {
+    write_bar_svg_with_axis(path, title, values, labels, title)
+}
+
+fn write_bar_svg_with_axis(
+    path: &Path,
+    title: &str,
+    values: &[(String, Option<f64>)],
+    labels: &BTreeMap<String, String>,
+    axis_metric: &str,
+) -> Result<(), Error> {
     let display_title = display_metric_title(title);
     let min = values
         .iter()
@@ -1627,7 +1641,7 @@ fn write_bar_svg(
     let height = 460.0;
     let left = 70.0;
     let bottom = PLOT_BOTTOM;
-    let axis = numeric_axis((min, max), &display_title);
+    let axis = numeric_axis((min, max), axis_metric);
     let bar_width = (width - left - 20.0) / values.len().max(1) as f64;
     let mut svg = svg_header(width, height, &display_title);
     append_y_axis(&mut svg, left, PLOT_TOP, bottom, PLOT_RIGHT, &axis);
@@ -1670,7 +1684,9 @@ fn write_bar_svg(
             escape(display),
             escape(label),
         ));
-        let value_label = format_tick(value);
+        // Labels use the displayed axis unit; raw values remain in data-value
+        // and hover evidence. Large byte counters must not overflow each bar.
+        let value_label = format_tick(value / axis.divisor);
         let (label_y, placement, color) = if bar_height >= 24.0 {
             // Keep a small top inset while retaining enough contrast against
             // the bar fill for the value to remain readable.

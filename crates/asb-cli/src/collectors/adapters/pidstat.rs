@@ -3,6 +3,7 @@
 use super::process_accounting::{Sample, SeriesSampler, TimedSample};
 use crate::collectors::LifecycleEvent;
 use crate::measurements::{self, ProcessIdentity};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ pub(super) use parsing::{Samples, parse_columns, parse_samples};
 
 #[derive(Default)]
 pub(super) struct State {
+    clock_domain: Option<String>,
     pub(super) cpu_enabled: bool,
     pub(super) io_enabled: bool,
     sampler: Option<SeriesSampler>,
@@ -21,6 +23,114 @@ pub(super) struct State {
     cgroup_io_reason: Option<String>,
     reason: Option<String>,
     task_delayacct_enabled: bool,
+    isolated: bool,
+    imported_cpu: Option<TurnCpuCapture>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TurnCpuCapture {
+    clock_domain: Option<String>,
+    #[serde(default)]
+    intervals_observed: Option<usize>,
+    intervals: Vec<TurnCpuInterval>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TurnCpuInterval {
+    start_ns: u64,
+    end_ns: u64,
+    current_read_start_ns: u64,
+    user_ms: f64,
+    system_ms: f64,
+    scheduler_wait_ms: f64,
+    io_wait_ms: Option<f64>,
+}
+
+pub(super) fn isolate(session: &mut measurements::Session) {
+    session.state::<State>().borrow_mut().isolated = true;
+}
+
+pub(super) fn export_turn_cpu(session: &mut measurements::Session) -> TurnCpuCapture {
+    settle(session);
+    let hz = session.clock_ticks_per_second().filter(|hz| *hz > 0);
+    let state = session.state::<State>();
+    let state = state.borrow();
+    if let Some(imported) = &state.imported_cpu {
+        return imported.clone();
+    }
+    if state.isolated {
+        return TurnCpuCapture::default();
+    }
+    TurnCpuCapture {
+        clock_domain: state.clock_domain.clone(),
+        intervals_observed: Some(state.samples.as_deref().map_or(0, <[_]>::len)),
+        intervals: state
+            .samples
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|sample| {
+                let (start_ns, end_ns) = sample.interval_ns?;
+                let hz = hz? as f64;
+                Some(TurnCpuInterval {
+                    start_ns,
+                    end_ns,
+                    current_read_start_ns: sample.current_read_start_ns?,
+                    user_ms: sample.delta.user_ticks as f64 * 1000.0 / hz,
+                    system_ms: sample.delta.system_ticks as f64 * 1000.0 / hz,
+                    scheduler_wait_ms: sample.delta.runqueue_ns as f64 / 1e6,
+                    io_wait_ms: state
+                        .task_delayacct_enabled
+                        .then_some(sample.delta.io_delay_ticks as f64 * 1000.0 / hz),
+                })
+            })
+            .take(4096)
+            .collect(),
+    }
+}
+
+pub(super) fn import_turn_cpu(
+    session: &mut measurements::Session,
+    capture: TurnCpuCapture,
+) -> Result<(), String> {
+    let domain_valid = capture
+        .clock_domain
+        .as_ref()
+        .is_some_and(|domain| domain.len() == 64 && domain.bytes().all(|b| b.is_ascii_hexdigit()));
+    let mut previous_end = 0;
+    let mut previous_read_start = None;
+    if capture.intervals.len() > 4096
+        || capture
+            .intervals_observed
+            .is_some_and(|count| count < capture.intervals.len())
+        || (!capture.intervals.is_empty() && !domain_valid)
+        || capture.intervals.iter().any(|sample| {
+            let invalid = sample.start_ns == 0
+                || sample.end_ns <= sample.start_ns
+                || sample.end_ns <= previous_end
+                || sample.current_read_start_ns <= sample.start_ns
+                || sample.current_read_start_ns >= sample.end_ns
+                || previous_read_start.is_some_and(|previous| sample.start_ns != previous)
+                || [
+                    Some(sample.user_ms),
+                    Some(sample.system_ms),
+                    Some(sample.scheduler_wait_ms),
+                    sample.io_wait_ms,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.is_finite() || v < 0.0);
+            previous_end = sample.end_ns;
+            previous_read_start = Some(sample.current_read_start_ns);
+            invalid
+        })
+    {
+        return Err("invalid execution-namespace timed CPU intervals".into());
+    }
+    session.state::<State>().borrow_mut().imported_cpu = Some(capture);
+    Ok(())
 }
 
 pub(super) fn activate(session: &mut measurements::Session, pid: u32) {
@@ -38,9 +148,112 @@ pub(super) fn activate(session: &mut measurements::Session, pid: u32) {
     state.task_delayacct_enabled = super::process_accounting::task_delayacct_enabled();
     state.sampler = root
         .and_then(|root| SeriesSampler::start_cpu(root, measurements::measurement_interval_ms()));
+    state.clock_domain = measurements::turns::clock_domain();
     if state.sampler.is_none() {
         state.reason = Some("cannot start direct /proc process-tree sampler".into());
     }
+}
+
+pub(super) fn turn_observations(
+    session: &mut measurements::Session,
+    boundaries: &measurements::turns::Boundaries,
+) -> Vec<measurements::turns::Observation> {
+    let capture = export_turn_cpu(session);
+    let Some(domain) = capture.clock_domain.as_deref() else {
+        return Vec::new();
+    };
+    capture
+        .intervals
+        .iter()
+        .flat_map(|sample| {
+            let (start, end) = (sample.start_ns, sample.end_ns);
+            let Some(turn) = boundaries.interval_turn(domain, start, end) else {
+                return Vec::new();
+            };
+            [
+                ("cpu_user_ms", Some(sample.user_ms)),
+                ("cpu_system_ms", Some(sample.system_ms)),
+                ("scheduler_wait_ms", Some(sample.scheduler_wait_ms)),
+                ("io_wait_ms", sample.io_wait_ms),
+            ]
+            .into_iter()
+            .filter_map(|(metric, value)| {
+                Some(measurements::turns::Observation {
+                    turn,
+                    metric: metric.into(),
+                    start_ns: start,
+                    end_ns: end,
+                    value: value?,
+                    unit: measurements::turns::Unit::Milliseconds,
+                    semantics: measurements::turns::Semantics::Delta,
+                })
+            })
+            .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+pub(super) fn turn_source(session: &mut measurements::Session) -> measurements::turns::Source {
+    let capture = export_turn_cpu(session);
+    let state = session.state::<State>();
+    let state = state.borrow();
+    measurements::turns::Source {
+        source: "direct-procfs-process-tree".into(),
+        scope: "verified-agent-process-tree".into(),
+        clock_domain: capture.clock_domain,
+        intervals_observed: capture
+            .intervals_observed
+            .unwrap_or(capture.intervals.len()),
+        reason: if state.isolated && state.imported_cpu.is_none() {
+            Some("guest timed process-tree CPU intervals unavailable; host launch-relay samples are excluded".into())
+        } else if capture
+            .intervals_observed
+            .is_some_and(|count| count > capture.intervals.len())
+        {
+            Some("The 4096-interval per-turn retention budget was reached; discarded tail intervals remain unattributed.".into())
+        } else {
+            state.reason.clone()
+        },
+    }
+}
+
+pub(super) fn io_turn_observations(
+    session: &mut measurements::Session,
+    boundaries: &measurements::turns::Boundaries,
+) -> Vec<measurements::turns::Observation> {
+    settle(session);
+    session
+        .state::<State>()
+        .borrow()
+        .cgroup_io_capture
+        .as_ref()
+        .map(|capture| {
+            capture
+                .turn_observations(boundaries)
+                .into_iter()
+                .filter(|observation| observation.metric.starts_with("io."))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn io_turn_source(session: &mut measurements::Session) -> measurements::turns::Source {
+    let state = session.state::<State>();
+    let state = state.borrow();
+    state
+        .cgroup_io_capture
+        .as_ref()
+        .map(|capture| {
+            capture.turn_source(
+                state.cgroup_io_scope.unwrap_or("unknown"),
+                "verified-cgroup-v2-io",
+                false,
+            )
+        })
+        .unwrap_or_else(|| measurements::turns::Source {
+            reason: Some("no same-clock cgroup I/O capture".into()),
+            ..Default::default()
+        })
 }
 
 pub(super) fn lifecycle(session: &mut measurements::Session, event: LifecycleEvent) {
@@ -63,12 +276,15 @@ pub(super) fn write_cpu(session: &mut measurements::Session) -> Result<(), Strin
         return Ok(());
     }
     let (metrics, series, timestamps) = state
-        .samples
-        .as_deref()
-        .and_then(|samples| {
-            session
-                .clock_ticks_per_second()
-                .map(|hz| cpu_values(samples, hz))
+        .imported_cpu
+        .as_ref()
+        .map(cpu_capture_values)
+        .or_else(|| {
+            state.samples.as_deref().and_then(|samples| {
+                session
+                    .clock_ticks_per_second()
+                    .map(|hz| cpu_values(samples, hz))
+            })
         })
         .unwrap_or_default();
     write_result(
@@ -228,6 +444,43 @@ fn cpu_values(samples: &[TimedSample], ticks_per_second: u64) -> Values {
     })
 }
 
+fn cpu_capture_values(capture: &TurnCpuCapture) -> Values {
+    let mut series: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut timestamps: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let origin = capture
+        .intervals
+        .first()
+        .map_or(0, |sample| sample.start_ns);
+    for sample in &capture.intervals {
+        let milliseconds = (sample.end_ns - sample.start_ns) as f64 / 1e6;
+        for (name, value) in [
+            ("process.cpu.user_pct", sample.user_ms),
+            ("process.cpu.system_pct", sample.system_ms),
+            ("process.cpu.total_pct", sample.user_ms + sample.system_ms),
+        ] {
+            series
+                .entry(name.into())
+                .or_default()
+                .push(value / milliseconds * 100.0);
+            timestamps
+                .entry(name.into())
+                .or_default()
+                .push((sample.end_ns - origin) as f64 / 1e6);
+        }
+    }
+    let metrics = series
+        .iter()
+        .filter(|(_, values)| !values.is_empty())
+        .map(|(key, values)| {
+            (
+                key.clone(),
+                values.iter().sum::<f64>() / values.len() as f64,
+            )
+        })
+        .collect();
+    (metrics, series, timestamps)
+}
+
 fn io_values(samples: &[TimedSample], task_delayacct_enabled: bool) -> Values {
     let mut result = values(samples, |sample, seconds| {
         [
@@ -316,6 +569,105 @@ fn write_result(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn turn_cpu_uses_guest_intervals_and_never_the_isolated_host_relay() {
+        use super::*;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/turn-cpu-tests")
+            .join(crate::tools::runtime::unique_id());
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        let boundaries: measurements::turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"total_turns":2,"turn_end_events":2,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20},{"index":2,"start_ns":20,"end_ns":40}]
+        })).unwrap();
+        // Even plausible same-clock host samples cannot establish guest scope.
+        session.state::<State>().borrow_mut().clock_domain = Some("a".repeat(64));
+        session.state::<State>().borrow_mut().samples = Some(vec![TimedSample {
+            elapsed: Duration::from_secs(1),
+            delta: Sample {
+                user_ticks: 99,
+                ..Default::default()
+            },
+            interval_ns: Some((11, 18)),
+            current_read_start_ns: Some(17),
+        }]);
+        isolate(&mut session);
+        assert!(turn_observations(&mut session, &boundaries).is_empty());
+        let capture: TurnCpuCapture = serde_json::from_value(serde_json::json!({
+            "clock_domain":"a".repeat(64),"intervals":[
+                {"start_ns":11,"current_read_start_ns":17,"end_ns":18,"user_ms":2.0,"system_ms":1.0,"scheduler_wait_ms":0.0,"io_wait_ms":null},
+                {"start_ns":17,"current_read_start_ns":21,"end_ns":22,"user_ms":100.0,"system_ms":100.0,"scheduler_wait_ms":100.0,"io_wait_ms":100.0},
+                {"start_ns":21,"current_read_start_ns":34,"end_ns":35,"user_ms":3.0,"system_ms":0.0,"scheduler_wait_ms":0.0,"io_wait_ms":4.0}
+            ]
+        })).unwrap();
+        import_turn_cpu(&mut session, capture.clone()).unwrap();
+        let observations = turn_observations(&mut session, &boundaries);
+        assert_eq!(observations.len(), 7);
+        assert_eq!(
+            observations
+                .iter()
+                .filter(|o| o.metric == "cpu_user_ms")
+                .map(|o| o.value)
+                .sum::<f64>(),
+            5.0
+        );
+        assert_eq!(
+            observations
+                .iter()
+                .filter(|o| o.metric == "io_wait_ms")
+                .count(),
+            1
+        );
+        let mut wrong = capture.clone();
+        wrong.clock_domain = Some("b".repeat(64));
+        import_turn_cpu(&mut session, wrong).unwrap();
+        assert!(turn_observations(&mut session, &boundaries).is_empty());
+        let mut duplicate = capture.clone();
+        duplicate.intervals[1] = duplicate.intervals[0].clone();
+        assert!(import_turn_cpu(&mut session, duplicate).is_err());
+        let mut unlinked = capture.clone();
+        unlinked.intervals[1].start_ns = 16;
+        assert!(import_turn_cpu(&mut session, unlinked).is_err());
+        let mut malformed = capture;
+        malformed.intervals[0].end_ns = 0;
+        assert!(import_turn_cpu(&mut session, malformed).is_err());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn turn_cpu_retention_discloses_discarded_tail_intervals() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/turn-cpu-tests")
+            .join(crate::tools::runtime::unique_id());
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.state::<State>().borrow_mut().samples = Some(
+            (0..5000)
+                .map(|i| TimedSample {
+                    elapsed: Duration::from_secs(i + 1),
+                    delta: Sample::default(),
+                    interval_ns: Some((10 + 2 * i, 13 + 2 * i)),
+                    current_read_start_ns: Some(12 + 2 * i),
+                })
+                .collect(),
+        );
+        session.state::<State>().borrow_mut().clock_domain = Some("a".repeat(64));
+        let capture = export_turn_cpu(&mut session);
+        assert_eq!(capture.intervals.len(), 4096);
+        assert_eq!(capture.intervals_observed, Some(5000));
+        import_turn_cpu(&mut session, capture).unwrap();
+        assert_eq!(turn_source(&mut session).intervals_observed, 5000);
+        assert!(
+            turn_source(&mut session)
+                .reason
+                .unwrap()
+                .contains("discarded tail")
+        );
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     use super::*;
     use crate::collectors::CollectorAdapter;
     use crate::measurements::Session;
@@ -325,6 +677,8 @@ mod tests {
         TimedSample {
             elapsed: Duration::from_secs(seconds),
             delta,
+            interval_ns: None,
+            current_read_start_ns: None,
         }
     }
 

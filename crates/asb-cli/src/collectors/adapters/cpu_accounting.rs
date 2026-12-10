@@ -31,6 +31,8 @@ struct NamespaceSample {
     cpu_system_ms: Option<f64>,
     io_wait_ms: Option<f64>,
     scheduler_wait_ms: Option<f64>,
+    #[serde(default)]
+    turn_cpu: Option<super::pidstat::TurnCpuCapture>,
 }
 
 struct ExternalCounter {
@@ -97,6 +99,16 @@ impl Drop for Leaf {
 }
 
 impl CollectorAdapter for CpuAccounting {
+    fn turn_source(&self, session: &mut Session) -> measurements::turns::Source {
+        super::pidstat::turn_source(session)
+    }
+    fn turn_observations(
+        &self,
+        session: &mut Session,
+        boundaries: &measurements::turns::Boundaries,
+    ) -> Vec<measurements::turns::Observation> {
+        super::pidstat::turn_observations(session, boundaries)
+    }
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "read <exclusive-cgroup>/{cpu.stat,memory.current,memory.peak}",
@@ -128,6 +140,7 @@ impl CollectorAdapter for CpuAccounting {
             cpu_system_ms: timing.cpu_system_ms,
             io_wait_ms: timing.io_wait_ms,
             scheduler_wait_ms: timing.scheduler_wait_ms,
+            turn_cpu: Some(super::pidstat::export_turn_cpu(session)),
         })
         .map_err(|_| "cannot encode execution-namespace CPU accounting".into())
     }
@@ -149,6 +162,9 @@ impl CollectorAdapter for CpuAccounting {
             || sample.cpu_user_ms.is_some() != sample.cpu_system_ms.is_some()
         {
             return Err("inconsistent execution-namespace CPU accounting".into());
+        }
+        if let Some(capture) = sample.turn_cpu {
+            super::pidstat::import_turn_cpu(session, capture)?;
         }
         session.import_process_tree_accounting(
             sample.cpu_user_ms,
@@ -197,6 +213,11 @@ impl CollectorAdapter for CpuAccounting {
     }
 
     fn attach_pid(&self, session: &mut Session, pid: u32) -> Result<(), String> {
+        session
+            .state::<super::pidstat::State>()
+            .borrow_mut()
+            .cpu_enabled = true;
+        super::pidstat::activate(session, pid);
         let state = session.state::<State>();
         let mut state = state.borrow_mut();
         match attach(pid, session.cgroup_parent(), session.measurement_guardian()) {
@@ -286,6 +307,7 @@ impl CollectorAdapter for CpuAccounting {
     }
 
     fn attach_isolated_pid(&self, session: &mut Session, _pid: u32) -> Result<(), String> {
+        super::pidstat::isolate(session);
         let state = session.state::<State>();
         let mut state = state.borrow_mut();
         state.isolated = true;
@@ -310,6 +332,7 @@ impl CollectorAdapter for CpuAccounting {
     }
 
     fn lifecycle_event(&self, session: &mut Session, event: LifecycleEvent) -> Result<(), String> {
+        super::pidstat::lifecycle(session, event);
         if matches!(
             event,
             LifecycleEvent::AgentExecuteEnd | LifecycleEvent::RunFailed

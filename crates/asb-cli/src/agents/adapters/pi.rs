@@ -185,6 +185,21 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
             Err(error) => artifacts.errors.push(error),
         }
     }
+    if let Some(document) = context
+        .frozen
+        .document("pi-summary.json")
+        .and_then(|summary| summary.get("turn_boundaries"))
+    {
+        match serde_json::from_value::<crate::measurements::turns::Boundaries>(document.clone())
+            .map_err(|error| error.to_string())
+            .and_then(|boundaries| {
+                boundaries.validate(artifacts.steps)?;
+                Ok(boundaries)
+            }) {
+            Ok(boundaries) => artifacts.turns = Some(boundaries),
+            Err(error) => artifacts.errors.push(error),
+        }
+    }
     artifacts
 }
 
@@ -377,6 +392,64 @@ handlers.agent_end(JSON.parse(process.env.ASB_PI_TEST_EVENT));
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn turn_hook_marks_every_end_before_completion_and_checks_total() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/pi-turn-fixtures")
+            .join(crate::tools::runtime::unique_id());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("extension.mjs"), super::SUMMARY_EXTENSION).unwrap();
+        std::fs::write(root.join("test.mjs"), r#"
+import extension from './extension.mjs';
+import {readFileSync} from 'node:fs';
+const handlers = {};
+extension({on(name, callback) {handlers[name] = callback;}});
+const event = {message:{role:'assistant',usage:{input:1,output:2,cacheRead:0,cacheWrite:0}}};
+for (let i=0;i<2;i++) {
+  handlers.turn_start();
+  await new Promise(resolve => setTimeout(resolve, 2));
+  handlers.turn_end({...event,...(i===0 ? {toolResults:[]} : {})});
+  const saved = JSON.parse(readFileSync(process.env.ASB_AGENT_TURNS_PATH));
+  if (saved.turn_end_events !== i+1 || saved.turns.length !== i+1 || saved.completed) throw new Error('turn end was not marked during execution');
+}
+if (process.argv[2] === 'duplicate') handlers.turn_end(event);
+handlers.agent_end({messages:[]});
+"#).unwrap();
+        for duplicate in [false, true] {
+            let turns = root.join("turns.json");
+            let summary = root.join("summary.json");
+            let output = std::process::Command::new("node")
+                .arg(root.join("test.mjs"))
+                .args(if duplicate { vec!["duplicate"] } else { vec![] })
+                .env("ASB_AGENT_TURNS_PATH", &turns)
+                .env("ASB_PI_SUMMARY_PATH", &summary)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let boundaries: crate::measurements::turns::Boundaries =
+                serde_json::from_slice(&std::fs::read(turns).unwrap()).unwrap();
+            let summary: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(summary).unwrap()).unwrap();
+            if duplicate {
+                assert!(boundaries.validate(summary["steps"].as_u64()).is_err());
+            } else {
+                boundaries.validate(summary["steps"].as_u64()).unwrap();
+                assert_eq!(boundaries.turn_end_events, 2);
+                assert_eq!(boundaries.turns[0].tool_calls, Some(0));
+                assert_eq!(boundaries.turns[1].tool_calls, None);
+                assert_eq!(
+                    boundaries.clock_domain,
+                    crate::measurements::turns::clock_domain().unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn extension_reports_incomplete_usage_without_losing_steps() {
         let root = std::env::temp_dir().join(format!(
             "asb-pi-usage-{}",
@@ -555,12 +628,14 @@ fn prepare_summary(context: &mut PreparationContext<'_>) -> Result<(), Error> {
         context.command.arg("--no-extensions");
     }
     context.command.args(["--extension", extension]);
-    context.command.env("ASB_PI_SUMMARY_PATH", summary);
+    context.command.env("ASB_PI_SUMMARY_PATH", &summary);
+    context.command.env("ASB_AGENT_TURNS_PATH", summary);
     Ok(())
 }
 
 const SUMMARY_EXTENSION: &str = r#"
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync, openSync, closeSync, fsyncSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 
 const destination = process.env.ASB_PI_SUMMARY_PATH;
@@ -570,12 +645,43 @@ let output = 0;
 let cached = 0;
 let cacheKnown = true;
 let usageComplete = true;
+const turnDestination = process.env.ASB_AGENT_TURNS_PATH;
+const turns = [];
+let turnStart;
+let turnEndEvents = 0;
+let turnStreamValid = true;
+let clockDomain = '';
+if (turnDestination) {
+  try {
+    const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    const offsets = readFileSync('/proc/self/timens_offsets', 'utf8').split('\n').map(line => line.trim().split(/\s+/)).filter(fields => fields[0] === 'monotonic');
+    if (offsets.length !== 1 || offsets[0].length !== 3) throw new Error('monotonic offset is unavailable');
+    const seconds = BigInt(offsets[0][1]).toString();
+    const nanos = BigInt(offsets[0][2]).toString();
+    clockDomain = createHash('sha256').update(`asb-turn-monotonic-v1\0${boot}\0${seconds}\0${nanos}`).digest('hex');
+  } catch { turnStreamValid = false; }
+}
+function turnDocument(completed = false) {
+  return {schema_version:1, clock:'CLOCK_MONOTONIC', clock_domain:clockDomain,
+    completed:completed && turnStreamValid && turnStart === undefined,
+    turn_end_events:turnEndEvents, total_turns:steps, turns};
+}
+function markTurns(completed = false) {
+  if (!turnDestination || !clockDomain) return;
+  mkdirSync(dirname(turnDestination), { recursive: true, mode: 0o700 });
+  const temporary = `${turnDestination}.${process.pid}.tmp`;
+  writeFileSync(temporary, JSON.stringify(turnDocument(completed)), {mode:0o600});
+  const fd = openSync(temporary, 'r');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+  renameSync(temporary, turnDestination);
+}
 
 function number(value) { return Number.isSafeInteger(value) && value >= 0 ? value : undefined; }
 function publish(event) {
   if (!destination) throw new Error("ASB Pi summary destination is unavailable");
   const complete = usageComplete && steps > 0;
   const summary = { schema_version: 1, completed: true, steps, usage_complete: complete };
+  if (turnDestination && clockDomain) summary.turn_boundaries = turnDocument(true);
   const message = event?.messages?.at(-1);
   if (message?.role === 'assistant' && ['stop', 'length'].includes(message.stopReason) && Array.isArray(message.content) && !message.content.some(part => part?.type === 'toolCall')) {
     const answer = message.content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n');
@@ -590,10 +696,22 @@ function publish(event) {
 }
 
 export default function(pi) {
+  pi.on("turn_start", () => {
+    if (turnStart !== undefined || turns.length >= 4096) turnStreamValid = false;
+    turnStart = process.hrtime.bigint();
+    markTurns();
+  });
   pi.on("turn_end", (event) => {
+    const end = process.hrtime.bigint();
+    turnEndEvents += 1;
     const message = event?.message;
-    if (message?.role !== "assistant") return;
+    if (message?.role !== "assistant") { turnStreamValid = false; markTurns(); return; }
     steps += 1;
+    if (turnStart === undefined || turns.length >= 4096 || end <= turnStart
+        || end > BigInt(Number.MAX_SAFE_INTEGER)) turnStreamValid = false;
+    else turns.push({index:steps,start_ns:Number(turnStart),end_ns:Number(end),...(Array.isArray(event.toolResults) ? {tool_calls:event.toolResults.length} : {})});
+    turnStart = undefined;
+    markTurns();
     const usage = event?.usage ?? message?.usage;
     const inTokens = number(usage?.input);
     const outTokens = number(usage?.output);
@@ -605,7 +723,7 @@ export default function(pi) {
     if (cacheRead === undefined || cacheWrite === undefined) cacheKnown = false;
     else { input += cacheRead + cacheWrite; cached += cacheRead; }
   });
-  pi.on("agent_end", (event) => publish(event));
+  pi.on("agent_end", (event) => { markTurns(true); publish(event); });
 }
 "#;
 

@@ -363,6 +363,11 @@ impl ExecutedAttempt {
 }
 
 impl SettledAttempt {
+    pub fn retain_turns(&mut self, turns: Option<measurements::turns::Boundaries>) {
+        if let Some(session) = self.prepared.measurements.as_mut() {
+            session.state::<measurements::turns::State>().borrow_mut().0 = turns;
+        }
+    }
     /// Finalize the requested native capsule before evaluator and workload
     /// cleanup can alter the agent's workspace. Capture publishes immutable
     /// effects; replay applies only the recorded declared effects.

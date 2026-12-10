@@ -154,6 +154,8 @@ impl Drop for Sampler {
 pub(super) struct TimedSample {
     pub elapsed: Duration,
     pub delta: Sample,
+    pub interval_ns: Option<(u64, u64)>,
+    pub current_read_start_ns: Option<u64>,
 }
 
 /// A direct `/proc` process-tree sampler for collector adapters that need a
@@ -173,6 +175,7 @@ impl SeriesSampler {
     /// root-owned workload container. I/O collection has its own cgroup-v2
     /// path, so a permission failure there must not suppress CPU metrics.
     pub(super) fn start_cpu(root: ProcessIdentity, interval_ms: u64) -> Option<Self> {
+        let initial_before = crate::measurements::monotonic_ns();
         let initial = read_cpu_tree(root)?;
         if initial.len() > MAX_OBSERVED_PROCESSES {
             return None;
@@ -186,12 +189,14 @@ impl SeriesSampler {
             .spawn(move || {
                 let started = std::time::Instant::now();
                 let mut previous = initial;
+                let mut previous_before = initial_before;
                 loop {
                     if receiver.recv_timeout(interval)
                         != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                     {
                         break;
                     }
+                    let before = crate::measurements::monotonic_ns();
                     let Some(current) = read_cpu_tree(root) else {
                         break;
                     };
@@ -201,15 +206,21 @@ impl SeriesSampler {
                         values.push(TimedSample {
                             elapsed: started.elapsed(),
                             delta,
+                            interval_ns: previous_before.zip(crate::measurements::monotonic_ns()),
+                            current_read_start_ns: before,
                         });
                     }
+                    previous_before = before;
                 }
+                let before = crate::measurements::monotonic_ns();
                 if let Some(current) = read_cpu_tree(root) {
                     let delta = tree_delta(&previous, &current);
                     if let Ok(mut values) = thread_samples.lock() {
                         values.push(TimedSample {
                             elapsed: started.elapsed(),
                             delta,
+                            interval_ns: previous_before.zip(crate::measurements::monotonic_ns()),
+                            current_read_start_ns: before,
                         });
                     }
                 }

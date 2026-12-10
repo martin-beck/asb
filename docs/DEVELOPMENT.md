@@ -1,5 +1,10 @@
 # Development
 
+[Agent turn measurements](AGENT_TURN_MEASUREMENTS.md) describes the lifecycle
+markers, collector attribution rules, namespace evidence, coverage and separate
+turn comparison report. Per-turn tests must reject clock/scope ambiguity and
+crossing intervals rather than inventing measurements.
+
 Comparison reports place a single representative flamegraph (replica 1) for
 each concurrent run in Charts, with its collector status, original SVG links,
 and the same result filters as the table. The selected SVG is embedded as a

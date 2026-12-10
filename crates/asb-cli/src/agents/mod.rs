@@ -485,6 +485,9 @@ pub(crate) enum ExecutionIdentity {
 }
 #[derive(Default)]
 pub(crate) struct AgentArtifacts {
+    /// Validated lifecycle-hook boundaries for this execution, never replayed
+    /// recording timestamps. Unsupported adapters leave this unavailable.
+    pub turns: Option<crate::measurements::turns::Boundaries>,
     pub final_response: Option<String>,
     pub token_usage: Option<crate::measurements::TokenUsage>,
     /// Agent-reported completed model/tool calls, when the adapter exposes a

@@ -62,14 +62,52 @@ struct AgentReportPlan {
 /// Keep aggregate file names deterministic and predeclared so they are
 /// published together with the original report by the same report publisher.
 pub(super) fn agent_report_files(prepared: &PreparedReport) -> Vec<String> {
-    agent_report_plans(prepared)
-        .into_iter()
-        .flat_map(|plan| {
+    std::iter::once("agent-turn-report.html".into())
+        .chain(turn_graph_files(prepared))
+        .chain(agent_report_plans(prepared).into_iter().flat_map(|plan| {
             std::iter::once(plan.report_file).chain(
                 plan.graphs
                     .into_iter()
                     .flat_map(|(_, graphs)| graphs.into_iter().map(|(_, file)| file)),
             )
+        }))
+        .collect()
+}
+
+fn turn_graph_files(prepared: &PreparedReport) -> Vec<String> {
+    let count = turn_metric_keys(prepared).len();
+    (0..count)
+        .map(|index| format!("agent-turn-{index}.svg"))
+        .collect()
+}
+
+fn turn_metric_keys(
+    prepared: &PreparedReport,
+) -> BTreeSet<(String, String, String, String, String)> {
+    prepared
+        .data
+        .rows
+        .iter()
+        .filter_map(|row| row.collector_documents.get("turn-measurements"))
+        .filter_map(|document| document["collectors"].as_object())
+        .flat_map(|collectors| collectors.iter())
+        .flat_map(|(name, data)| {
+            data["observations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(move |sample| {
+                    Some((
+                        name.clone(),
+                        sample["metric"].as_str()?.into(),
+                        sample["unit"].as_str().unwrap_or("unknown").into(),
+                        sample["semantics"].as_str().unwrap_or("delta").into(),
+                        data["source_evidence"]["scope"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                            .into(),
+                    ))
+                })
         })
         .collect()
 }
@@ -275,7 +313,8 @@ pub(super) fn render(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         "results_directory": if single { json!(parent) } else { json!(sweep_results) },
         "comparison_directory": prepared.data.request.comparison_dir,
         "report": "report.html",
-        "agent_reports": agent_report_files(prepared).into_iter().filter(|name| name.ends_with(".html")).collect::<Vec<_>>(),
+        "agent_reports": agent_report_files(prepared).into_iter().filter(|name| name.ends_with(".html") && name != "agent-turn-report.html").collect::<Vec<_>>(),
+        "agent_turn_report": "agent-turn-report.html",
         "concurrency_report": concurrency::REPORT_FILE,
         "agent_concurrency_report": concurrency::AGENT_REPORT_FILE,
         "benchmarks": benchmark_rows,
@@ -295,8 +334,210 @@ pub(super) fn render(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         .map_err(|error| Error::Run(format!("cannot write {}: {error}", summary_path.display())))?;
     writeln!(file).map_err(|error| Error::Run(error.to_string()))?;
     write_html_report(stage, prepared)?;
+    write_turn_report(stage, prepared)?;
     render_agent_reports(stage, prepared)?;
     concurrency::render(stage, prepared)
+}
+
+fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Error> {
+    let mut html = String::from(HTML_HEAD).replacen(
+        "</style></head>",
+        &format!(
+            "{}\n{}\n{}\n</style></head>",
+            INTERACTIVE_STYLE, HIGHLIGHT_STYLE, MODAL_STYLE
+        ),
+        1,
+    );
+    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Agent turn measurements</h1><p>Collector observations attributed to completed agent turns. Missing values are unavailable. Intervals crossing turn boundaries and whole-run totals are excluded.</p></header>");
+    if let [row] = prepared.data.rows.as_slice() {
+        html.push_str(&format!(
+            "<section><p>{} · {} · replica {}</p></section>",
+            escape(&row.agent),
+            escape(trial_label(row)),
+            row.replica_index.unwrap_or(1)
+        ));
+    }
+    let detail_start = html.len();
+    let mut graphs = Vec::new();
+    for row in &prepared.data.rows {
+        html.push_str(&format!(
+            "<section><h2>{} / {} / replica {}</h2>",
+            escape(&row.agent),
+            escape(trial_label(row)),
+            row.replica_index.unwrap_or(1)
+        ));
+        let Some(document) = row.collector_documents.get("turn-measurements") else {
+            html.push_str(
+                "<p>Turn measurements unavailable: no completed boundary evidence.</p></section>",
+            );
+            continue;
+        };
+        let turns = document["turns"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        html.push_str(&format!(
+            "<p>{} turns; turn_end events: {}</p>",
+            turns.len(),
+            document["turn_end_events"]
+        ));
+        if let Some(collectors) = document["collectors"].as_object() {
+            for (collector, data) in collectors {
+                let samples = data["observations"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                html.push_str(&format!("<h3>{}</h3>", escape(collector)));
+                html.push_str(&format!(
+                    "<p>Status: {}. Source and coverage: {}</p>",
+                    escape(data["status"].as_str().unwrap_or("unavailable")),
+                    escape(
+                        &serde_json::to_string(
+                            &json!({"source":data["source_evidence"],"coverage":data["coverage"]})
+                        )
+                        .unwrap_or_default()
+                    )
+                ));
+                if samples.is_empty() {
+                    html.push_str("<p>Unavailable: no uniquely attributed observations.</p>");
+                }
+                let metrics = samples
+                    .iter()
+                    .filter_map(|s| {
+                        Some((
+                            s["metric"].as_str()?,
+                            s["unit"].as_str().unwrap_or("unknown"),
+                            s["semantics"].as_str().unwrap_or("delta"),
+                        ))
+                    })
+                    .collect::<BTreeSet<_>>();
+                for (metric, unit, semantics) in metrics {
+                    html.push_str(&format!("<h4>{}</h4><p>Unit: {}. Deltas are summed; gauges show the sampled maximum. These are attributed observations, not estimates of unsampled portions.</p><table><thead><tr><th>Turn</th><th>Observed value</th><th>Intervals</th></tr></thead><tbody>", escape(metric),escape(unit)));
+                    for turn in turns {
+                        let index = turn["index"].as_u64().unwrap_or(0);
+                        let values = samples
+                            .iter()
+                            .filter(|s| {
+                                s["turn"].as_u64() == Some(index)
+                                    && s["metric"].as_str() == Some(metric)
+                                    && s["unit"].as_str().unwrap_or("unknown") == unit
+                                    && s["semantics"].as_str().unwrap_or("delta") == semantics
+                            })
+                            .filter_map(|s| s["value"].as_f64())
+                            .filter(|v| v.is_finite())
+                            .collect::<Vec<_>>();
+                        let gauge = semantics == "gauge";
+                        let sum = if gauge {
+                            values.iter().copied().reduce(f64::max)
+                        } else {
+                            (!values.is_empty()).then(|| values.iter().sum::<f64>())
+                        };
+                        html.push_str(&format!(
+                            "<tr><td>{index}</td><td>{}</td><td>{}</td></tr>",
+                            sum.map_or_else(|| "Unavailable".into(), format_tick),
+                            values.len()
+                        ));
+                    }
+                    html.push_str("</tbody></table>");
+                    // Cross-attempt charts are rendered below, one per metric,
+                    // keeping all phases and executions in the same graph.
+                }
+            }
+        }
+        html.push_str("</section>");
+    }
+    let detail_html = html.split_off(detail_start);
+    for (collector, metric, unit, semantics, scope) in turn_metric_keys(prepared) {
+        let mut points = Vec::new();
+        for row in &prepared.data.rows {
+            let Some(document) = row.collector_documents.get("turn-measurements") else {
+                continue;
+            };
+            let data = &document["collectors"][&collector];
+            if data["source_evidence"]["scope"]
+                .as_str()
+                .unwrap_or("unknown")
+                != scope
+            {
+                continue;
+            }
+            let samples = data["observations"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for turn in document["turns"].as_array().into_iter().flatten() {
+                let index = turn["index"].as_u64().unwrap_or(0);
+                let values = samples
+                    .iter()
+                    .filter(|s| {
+                        s["turn"].as_u64() == Some(index)
+                            && s["metric"].as_str() == Some(&metric)
+                            && s["unit"].as_str().unwrap_or("unknown") == unit
+                            && s["semantics"].as_str().unwrap_or("delta") == semantics
+                    })
+                    .filter_map(|s| s["value"].as_f64())
+                    .filter(|v| v.is_finite())
+                    .collect::<Vec<_>>();
+                let value = if semantics == "gauge" {
+                    values.iter().copied().reduce(f64::max)
+                } else {
+                    (!values.is_empty()).then(|| values.iter().sum::<f64>())
+                };
+                points.push((
+                    if prepared.data.rows.len() == 1 {
+                        format!("Turn {index}")
+                    } else {
+                        format!(
+                            "Turn {index} / {} / {} / {}",
+                            row.agent,
+                            trial_label(row),
+                            row.label
+                        )
+                    },
+                    value,
+                ));
+            }
+        }
+        let file = format!("agent-turn-{}.svg", graphs.len());
+        write_bar_svg_with_axis(
+            &stage.join(&file),
+            &format!("{collector}.{metric}"),
+            &points,
+            &BTreeMap::new(),
+            match unit.as_str() {
+                "milliseconds" => "turn_ms",
+                "bytes" => "turn_bytes",
+                "count" | "samples" => "turn_count",
+                "percent" => "turn_pct",
+                _ => &metric,
+            },
+        )?;
+        let presentation = ChartPresentation {
+            title: format!("{collector}.{metric} · {scope} · {unit}"),
+            collector: crate::collectors::find(&collector)
+                .map_or("Other collectors", |adapter| adapter.id()),
+            description: format!(
+                "Scope: {scope}. Unit: {unit}. Aggregation: {}. Only attributed observations are included; unsampled portions remain unavailable.",
+                if semantics == "gauge" {
+                    "sampled maximum"
+                } else {
+                    "attributed delta sum"
+                }
+            ),
+        };
+        let svg = fs::read_to_string(stage.join(&file)).map_err(crate::io_error)?;
+        let figure = chart_figure_html(&file, &svg, &presentation);
+        graphs.push((presentation, figure));
+    }
+    html.push_str(&collector_chart_entries_html(graphs, &[]));
+    html.push_str(&folded_section_html(
+        "turn-details",
+        "Turn tables, coverage and provenance",
+        detail_html,
+    ));
+    html.push_str("</main>");
+    html.push_str(INTERACTIVE_SCRIPT);
+    fs::write(stage.join("agent-turn-report.html"), html).map_err(crate::io_error)
 }
 
 fn render_agent_reports(stage: &Path, prepared: &PreparedReport) -> Result<(), Error> {

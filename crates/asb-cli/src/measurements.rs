@@ -13,6 +13,8 @@ mod execution_window;
 pub(crate) mod phase_alignment;
 mod producer;
 mod snapshot;
+pub(crate) mod turns;
+pub(crate) use execution_window::monotonic_ns;
 pub(crate) use producer::command as producer_command;
 pub(crate) use producer::{Completion as ProducerCompletion, Policy as ProducerPolicy, Producer};
 #[cfg(test)]
@@ -1289,6 +1291,7 @@ impl Session {
             observe(adapter.finish(&mut self));
         }
         observe(self.write_component_measurements());
+        observe(turns::publish(&mut self, measurement.steps));
         observe(write_json(
             &self.dir.join("execution-window.json"),
             &self.execution_window_document(),
@@ -1346,6 +1349,7 @@ impl Session {
             observe(adapter.finish(&mut self));
         }
         observe(self.write_component_measurements());
+        observe(turns::publish(&mut self, measurement.steps));
         observe(write_json(
             &self.dir.join("execution-window.json"),
             &self.execution_window_document(),

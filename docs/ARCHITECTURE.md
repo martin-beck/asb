@@ -1,5 +1,10 @@
 # Architecture
 
+Adapters can publish completed turn boundaries through
+`measurements::turns`. Collectors own same-clock interval attribution and
+source scope; comparison publishes a separate `agent-turn-report.html` through
+the existing immutable report pipeline. See [Agent turn measurements](AGENT_TURN_MEASUREMENTS.md).
+
 Measured attempts publish `bottlenecks.json` through the offline
 `measurements::analysis` engine after collector settlement. Its typed component
 observations distinguish elapsed wall time from accumulated thread time,
