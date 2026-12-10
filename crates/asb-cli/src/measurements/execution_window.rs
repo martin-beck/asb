@@ -274,11 +274,11 @@ fn clock_ns(clock: libc::clockid_t) -> Option<u64> {
         )
 }
 #[cfg(target_os = "linux")]
-fn monotonic_ns() -> Option<u64> {
+pub(crate) fn monotonic_ns() -> Option<u64> {
     clock_ns(libc::CLOCK_MONOTONIC)
 }
 #[cfg(not(target_os = "linux"))]
-fn monotonic_ns() -> Option<u64> {
+pub(crate) fn monotonic_ns() -> Option<u64> {
     None
 }
 

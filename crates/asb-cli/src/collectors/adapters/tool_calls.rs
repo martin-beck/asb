@@ -11,6 +11,44 @@ pub(super) struct ToolCallsCollector;
 pub(super) static ADAPTER: ToolCallsCollector = ToolCallsCollector;
 
 impl CollectorAdapter for ToolCallsCollector {
+    fn turn_source(
+        &self,
+        session: &mut crate::measurements::Session,
+    ) -> crate::measurements::turns::Source {
+        let boundaries = session
+            .state::<crate::measurements::turns::State>()
+            .borrow()
+            .0
+            .clone();
+        crate::measurements::turns::Source {
+            scope: "agent-turn-completed-tools".into(),
+            source: "adapter-turn_end-tool-results".into(),
+            clock_domain: boundaries.as_ref().map(|b| b.clock_domain.clone()),
+            intervals_observed: boundaries.as_ref().map_or(0, |b| b.turns.len()),
+            reason: None,
+        }
+    }
+    fn turn_observations(
+        &self,
+        _: &mut crate::measurements::Session,
+        boundaries: &crate::measurements::turns::Boundaries,
+    ) -> Vec<crate::measurements::turns::Observation> {
+        boundaries
+            .turns
+            .iter()
+            .filter_map(|turn| {
+                Some(crate::measurements::turns::Observation {
+                    turn: turn.index,
+                    metric: "completed_tool_count".into(),
+                    start_ns: turn.start_ns,
+                    end_ns: turn.end_ns,
+                    value: turn.tool_calls? as f64,
+                    unit: crate::measurements::turns::Unit::Count,
+                    semantics: crate::measurements::turns::Semantics::Delta,
+                })
+            })
+            .collect()
+    }
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "ASB adapter event stream: record observed tool-call request and completion events",

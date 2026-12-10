@@ -398,6 +398,28 @@ pub(crate) struct ReportCommand {
 }
 
 pub(crate) trait CollectorAdapter: Sync {
+    fn turn_source(
+        &self,
+        _: &mut crate::measurements::Session,
+    ) -> crate::measurements::turns::Source {
+        crate::measurements::turns::Source {
+            scope: self.report_command().scope.into(),
+            source: self.id().into(),
+            reason: Some(
+                "collector does not yet expose same-clock per-turn observation intervals".into(),
+            ),
+            ..Default::default()
+        }
+    }
+    /// Attribute only observations whose native clock and complete interval
+    /// are proved to belong to one adapter-observed agent turn.
+    fn turn_observations(
+        &self,
+        _: &mut crate::measurements::Session,
+        _: &crate::measurements::turns::Boundaries,
+    ) -> Vec<crate::measurements::turns::Observation> {
+        Vec::new()
+    }
     /// Command or collector operation represented in offline reports.
     fn report_command(&self) -> ReportCommand {
         ReportCommand {

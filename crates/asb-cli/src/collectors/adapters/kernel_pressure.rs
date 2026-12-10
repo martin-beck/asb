@@ -91,6 +91,36 @@ fn start_capture(session: &mut Session) {
 }
 
 impl CollectorAdapter for KernelPressure {
+    fn turn_source(&self, session: &mut Session) -> measurements::turns::Source {
+        let state = session.state::<State>();
+        let state = state.borrow();
+        state
+            .capture
+            .as_ref()
+            .map(|capture| capture.turn_source(state.scope.scope(), state.scope.source(), true))
+            .unwrap_or_else(|| measurements::turns::Source {
+                scope: state.scope.scope().into(),
+                source: state.scope.source().into(),
+                reason: state
+                    .reason
+                    .clone()
+                    .or(Some("no settled pressure capture".into())),
+                ..Default::default()
+            })
+    }
+    fn turn_observations(
+        &self,
+        session: &mut Session,
+        boundaries: &measurements::turns::Boundaries,
+    ) -> Vec<measurements::turns::Observation> {
+        session
+            .state::<State>()
+            .borrow()
+            .capture
+            .as_ref()
+            .map(|capture| capture.turn_observations(boundaries))
+            .unwrap_or_default()
+    }
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "read <verified-cgroup>/{cpu,memory,io}.pressure every <interval-ms>",

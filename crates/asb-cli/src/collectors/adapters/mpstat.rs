@@ -7,6 +7,49 @@ pub(super) struct MpstatCollector;
 pub(super) static ADAPTER: MpstatCollector = MpstatCollector;
 
 impl CollectorAdapter for MpstatCollector {
+    fn prefers_execution_namespace(&self) -> bool {
+        true
+    }
+    fn execution_namespace_requested(&self, session: &mut measurements::Session) -> bool {
+        session
+            .state::<super::pidstat::State>()
+            .borrow()
+            .cpu_enabled
+    }
+    fn export_execution_namespace_state(
+        &self,
+        session: &mut measurements::Session,
+    ) -> Result<serde_json::Value, String> {
+        serde_json::to_value(super::pidstat::export_turn_cpu(session))
+            .map_err(|error| error.to_string())
+    }
+    fn import_execution_namespace_state(
+        &self,
+        session: &mut measurements::Session,
+        value: &serde_json::Value,
+    ) -> Result<(), String> {
+        let capture = serde_json::from_value(value.clone())
+            .map_err(|error| format!("invalid guest CPU intervals: {error}"))?;
+        super::pidstat::import_turn_cpu(session, capture)
+    }
+    fn attach_isolated_pid(
+        &self,
+        session: &mut measurements::Session,
+        _: u32,
+    ) -> Result<(), String> {
+        super::pidstat::isolate(session);
+        Ok(())
+    }
+    fn turn_source(&self, session: &mut measurements::Session) -> measurements::turns::Source {
+        super::pidstat::turn_source(session)
+    }
+    fn turn_observations(
+        &self,
+        session: &mut measurements::Session,
+        boundaries: &measurements::turns::Boundaries,
+    ) -> Vec<measurements::turns::Observation> {
+        super::pidstat::turn_observations(session, boundaries)
+    }
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "read /proc/<agent-tree-pid>/{stat,task/*/stat} every <interval-ms>",
@@ -50,9 +93,11 @@ impl CollectorAdapter for MpstatCollector {
     fn activate_isolated_pid(
         &self,
         session: &mut measurements::Session,
-        pid: u32,
+        _pid: u32,
     ) -> Result<(), String> {
-        super::pidstat::activate(session, pid);
+        // The host PID can be a launch relay. Only the guest export is
+        // admissible as agent-tree per-turn CPU evidence for this workload.
+        super::pidstat::isolate(session);
         Ok(())
     }
     fn lifecycle_event(

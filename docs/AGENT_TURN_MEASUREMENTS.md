@@ -1,0 +1,90 @@
+# Agent turn measurements
+
+## Boundaries and attribution
+
+Agent adapters own turn lifecycle semantics. Pi's extension registers the real
+`turn_start` and `turn_end` events and atomically writes a durable boundary mark
+at each event. The final document travels inside the existing Pi summary
+artifact, separately for every execution and replica. Replay measures the
+current execution; it never reuses the recording's measurement timestamps.
+Provider requests and individual tool calls are not inferred to be turns.
+
+The completed boundary stream must satisfy:
+
+```
+turn_end events == total turns == completed intervals == adapter step count
+```
+
+Intervals must be positive, sequential and nonoverlapping. Incomplete streams,
+duplicate/missing ends and inconsistent totals fail validation. Unsupported
+adapters explicitly report unavailable turn boundaries. Boundary evidence is
+bounded to 4,096 turns and contains no prompts, responses or tool arguments.
+
+The Linux clock identity binds the boot UUID and the numerical monotonic
+time-namespace offset. A different namespace inode alone does not imply a
+different clock; equal boot and offsets are required. The producer computes
+its own identity. Unavailable clock evidence cannot authorize attribution.
+
+Collectors expose source scope, clock identity, units and either delta or
+gauge semantics through `CollectorAdapter`. A complete observation interval
+must fit inside exactly one turn on the same clock. Counter deltas use a
+conservative envelope from before the preceding read to after the current
+read. Gauges use their own read envelope. Crossing intervals are excluded,
+never proportionally divided. Sampling and boundary-write overhead remain
+possible; marking a boundary does not claim an atomic kernel snapshot.
+
+## Collector coverage
+
+| Collector | Attributable evidence | Scope and limitations |
+| --- | --- | --- |
+| `mpstat`, `cpu-accounting` | User/system CPU, scheduler wait and available block-I/O wait deltas | Verified sampled process tree; isolated execution imports guest intervals and excludes host launch-relay samples. Short-lived processes can be missed. |
+| `agent-memory` | Sampled RSS bytes | Verified agent process tree, including tools. Shared pages can be counted in multiple processes. |
+| `agent-workers` | Sampled additional matching OS entry points | Lower bound excluding tools; fork-without-exec workers, different wrappers and in-process subagents are not inferred. |
+| `iostat` | Block-I/O bytes and operation deltas | Verified cgroup; exclusive agent scope and owned-container scope are labelled separately. Container helpers can contribute in container scope. |
+| `kernel-pressure` | CPU/PSI/I/O/cgroup event deltas and sampled charged-memory bytes | Same verified cgroup distinction; PSI resource stalls overlap and are not additive wall-time loss. |
+| `tool-calls` | Completed tool-result count from each turn-end event | Empty observed arrays mean zero; absent event data remains unavailable. |
+
+`system` and `arm-platform` describe static host context, not turn activity.
+The offline resource-analysis collector remains derived from whole-execution
+evidence. `perf`/`arm-pmu` elapsed intervals need a validated monotonic origin;
+`arm-spe` and `perfetto` need trace-clock correlation; collapsed `flamegraph`
+stacks lack per-sample timing. `bpftrace` map printing is asynchronous, so an
+interval callback timestamp alone cannot bound the map read. These collectors
+remain explicitly unavailable for turn attribution rather than fabricating
+values from whole-run totals. Their normal execution-level artifacts remain
+available.
+
+## Artifacts and report
+
+Each measured attempt publishes `agent-turns.json`. Supported completed
+streams also publish `turn-measurements.json`, including observations,
+source/clock/scope evidence and accepted/unattributed interval counts. Coverage
+is partial: missing turns are unavailable, never zero. A 100 ms sampler can
+capture more short turns than the default one-second sampler; set
+`ASB_MEASURE_INTERVAL_MS=100` before execution when that overhead is acceptable.
+Bounds and observations are validated before publication.
+
+Ordinary comparison creates `agent-turn-report.html`, linked from
+`report.html`. It contains collector-specific turn tables and shared SVG plus
+interactive charts comparing every turn and execution with the same scope,
+metric, unit and semantics. Deltas are summed; gauges show the sampled maximum.
+Charts retain unavailable entries and use the standard hover, legend, zoom
+and enlarge interactions. Existing whole-run reports and continuation
+identities are preserved.
+
+## Validation and extension
+
+Offline tests cover actual Pi extension callbacks and durable marks before
+completion, event/count disagreement, unavailable tool data, clock mismatch,
+crossing read envelopes, namespace imports, scope separation, gauge maxima,
+delta sums and report publication. A retained installed-Pi SWE-bench recording
+is also replayed at concurrency one; qualification checks the upstream grade,
+the count invariant, actual nonempty collector observations and generated HTML.
+This qualification does not establish support for agents without lifecycle
+hooks or for collectors lacking a proven timestamp mapping.
+
+To extend support, implement lifecycle evidence in the owning agent adapter
+and `turn_source`/`turn_observations` in the owning collector. Keep process
+scope and clock proof independent, preserve units and missing values, and add
+both accepting and rejecting tests. Do not assign arbitrary host samples or
+divide final totals by turn duration.

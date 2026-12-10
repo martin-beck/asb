@@ -101,6 +101,76 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn turn_report_compares_all_phases_without_inventing_missing_measurements() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.write("sweep-results/000-0/measurements/turn-measurements.json", json!({
+        "schema_version":1,"status":"observed","turn_end_events":3,"total_turns":3,
+        "turns":[{"index":1,"start_ns":1,"end_ns":20},{"index":2,"start_ns":20,"end_ns":30},{"index":3,"start_ns":30,"end_ns":50}],
+        "collectors":{"mpstat":{"status":"observed","observations":[
+            {"turn":1,"metric":"cpu_user_ms","start_ns":2,"end_ns":5,"value":1.0,"unit":"milliseconds","semantics":"delta"},
+            {"turn":1,"metric":"cpu_user_ms","start_ns":5,"end_ns":9,"value":2.0,"unit":"milliseconds","semantics":"delta"},
+            {"turn":3,"metric":"cpu_user_ms","start_ns":31,"end_ns":41,"value":4.0,"unit":"milliseconds","semantics":"delta"}
+        ]},"perf":{"status":"unavailable","observations":[]}}
+    }).to_string());
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let root = fixture.0.join("results/sweep-comparison");
+    let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+    assert!(html.contains("Agent turn measurements"));
+    assert!(html.contains("<td>1</td><td>3"));
+    assert!(html.contains("<td>2</td><td>Unavailable</td>"));
+    assert!(html.contains("<td>3</td><td>4"));
+    assert!(html.contains("mpstat.cpu_user_ms"));
+    assert!(html.contains("<h3>perf</h3>"));
+    assert!(html.contains("Unit: milliseconds"));
+    assert!(!html.contains("perf.cpu_user_ms"));
+    assert!(html.contains("data-chart"));
+    let svg = fs::read_to_string(root.join("agent-turn-0.svg")).unwrap();
+    assert!(svg.contains("Turn 1"));
+    assert!(svg.contains("Turn 2"));
+    assert!(svg.contains("Turn 3"));
+    assert!(svg.contains("ms"));
+    let main = fs::read_to_string(root.join("report.html")).unwrap();
+    assert!(main.contains("href=\"agent-turn-report.html\""));
+}
+
+#[test]
+fn turn_report_uses_gauge_maximum_and_keeps_scope_units_and_semantics_separate() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 2);
+    for index in 0..2 {
+        fixture.write(&format!("sweep-results/{index:03}-{index}/measurements/turn-measurements.json"),json!({
+            "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,"turns":[{"index":1,"start_ns":1,"end_ns":20}],
+            "collectors":{"kernel-pressure":{"status":"partial","source_evidence":{"scope":if index==0 {"agent-process-tree"}else{"owned-container-execution"}},"observations":[
+                {"turn":1,"metric":"memory.current_bytes","value":100,"unit":"bytes","semantics":"gauge"},
+                {"turn":1,"metric":"memory.current_bytes","value":200,"unit":"bytes","semantics":"gauge"},
+                {"turn":1,"metric":"memory.current_bytes","value":3,"unit":"count","semantics":"delta"},
+                {"turn":1,"metric":"memory.current_bytes","value":4,"unit":"count","semantics":"delta"}
+            ]}}
+        }).to_string());
+    }
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let root = fixture.0.join("results/sweep-comparison");
+    let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+    assert!(html.contains("<td>1</td><td>200</td><td>2</td>"));
+    assert!(html.contains("<td>1</td><td>7</td><td>2</td>"));
+    assert!(!html.contains("<td>1</td><td>300"));
+    assert!(html.contains("Scope: agent-process-tree"));
+    assert!(html.contains("Scope: owned-container-execution"));
+    assert_eq!(
+        fs::read_dir(root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(
+                |e| e.file_name().to_string_lossy().starts_with("agent-turn-")
+                    && e.path().extension().is_some_and(|ext| ext == "svg")
+            )
+            .count(),
+        4
+    );
+}
+
+#[test]
 fn scoped_pressure_produces_offline_analysis_and_timestamped_report_graphs() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);

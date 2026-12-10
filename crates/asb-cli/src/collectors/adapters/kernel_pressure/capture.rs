@@ -15,9 +15,12 @@ const LIMITATIONS: &str = "PSI is cgroup stall occupancy, not accumulated thread
 pub(super) struct Snapshot {
     values: BTreeMap<String, u64>,
     unavailable: BTreeMap<String, String>,
+    #[serde(skip)]
+    read_bounds_ns: Option<(u64, u64)>,
 }
 
 pub(crate) struct Capture {
+    clock_domain: Option<String>,
     points: Vec<(u64, Snapshot)>,
     unavailable: BTreeMap<String, String>,
     peaks: BTreeMap<String, u64>,
@@ -40,8 +43,23 @@ pub(crate) struct IoThroughput {
 }
 
 impl Capture {
+    pub(crate) fn turn_source(
+        &self,
+        scope: &str,
+        source: &str,
+        include_gauges: bool,
+    ) -> crate::measurements::turns::Source {
+        crate::measurements::turns::Source {
+            scope: scope.into(),
+            source: source.into(),
+            clock_domain: self.clock_domain.clone(),
+            intervals_observed: (self.samples as usize).saturating_mul(if include_gauges {2}else{1}).saturating_sub(1),
+            reason: self.downsampled.then(|| "Capture exceeded the retained sample budget; retained intervals only are attributed.".into()),
+        }
+    }
     fn new(initial: Snapshot, initial_read_us: u64, interval_us: u64) -> Self {
         let mut capture = Self {
+            clock_domain: crate::measurements::turns::clock_domain(),
             points: Vec::new(),
             unavailable: BTreeMap::new(),
             peaks: BTreeMap::new(),
@@ -125,6 +143,75 @@ impl Capture {
             "missed_scheduled_intervals": self.missed_scheduled_intervals,
             "configured_interval_us": self.interval_us,
         })
+    }
+
+    pub(crate) fn turn_observations(
+        &self,
+        boundaries: &crate::measurements::turns::Boundaries,
+    ) -> Vec<crate::measurements::turns::Observation> {
+        let Some(domain) = self.clock_domain.as_deref() else {
+            return Vec::new();
+        };
+        let gauges = self.points.iter().filter_map(|(_, point)| {
+            let (start_ns, end_ns) = point.read_bounds_ns?;
+            let turn = boundaries.interval_turn(domain, start_ns, end_ns)?;
+            let value = *point.values.get("memory.current_bytes")?;
+            (!point.unavailable.contains_key("memory.current_bytes")).then_some(
+                crate::measurements::turns::Observation {
+                    turn,
+                    metric: "memory.current_bytes".into(),
+                    start_ns,
+                    end_ns,
+                    value: value as f64,
+                    unit: crate::measurements::turns::Unit::Bytes,
+                    semantics: crate::measurements::turns::Semantics::Gauge,
+                },
+            )
+        });
+        let deltas = self.points.windows(2).flat_map(|pair| {
+            let before = &pair[0].1;
+            let after = &pair[1].1;
+            let Some((start, _)) = before.read_bounds_ns else {
+                return Vec::new();
+            };
+            let Some((_, end)) = after.read_bounds_ns else {
+                return Vec::new();
+            };
+            let Some(turn) = boundaries.interval_turn(domain, start, end) else {
+                return Vec::new();
+            };
+            after
+                .values
+                .iter()
+                .filter_map(|(key, value)| {
+                    if key == "memory.current_bytes" || self.unavailable.contains_key(key) {
+                        return None;
+                    }
+                    let delta = value.checked_sub(*before.values.get(key)?)?;
+                    let (metric, value) = if let Some(key) = key.strip_suffix("_us") {
+                        (format!("{key}_ms"), delta as f64 / 1000.0)
+                    } else {
+                        (key.clone(), delta as f64)
+                    };
+                    Some(crate::measurements::turns::Observation {
+                        turn,
+                        metric: metric.clone(),
+                        value,
+                        start_ns: start,
+                        end_ns: end,
+                        unit: if metric.ends_with("_ms") {
+                            crate::measurements::turns::Unit::Milliseconds
+                        } else if metric.ends_with("_bytes") {
+                            crate::measurements::turns::Unit::Bytes
+                        } else {
+                            crate::measurements::turns::Unit::Count
+                        },
+                        semantics: crate::measurements::turns::Semantics::Delta,
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        deltas.chain(gauges).collect()
     }
 }
 
@@ -333,6 +420,7 @@ fn io(text: &str) -> Result<BTreeMap<String, u64>, String> {
 }
 
 fn snapshot(path: &Path) -> Snapshot {
+    let before = crate::measurements::monotonic_ns();
     let mut out = Snapshot::default();
     let mut load = |file: &str,
                     fields: &[(&str, &str)],
@@ -419,6 +507,7 @@ fn snapshot(path: &Path) -> Snapshot {
         ],
         io,
     );
+    out.read_bounds_ns = before.zip(crate::measurements::monotonic_ns());
     out
 }
 
@@ -652,10 +741,85 @@ pub(super) fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn turn_deltas_require_complete_same_domain_intervals() {
+        let boundaries: crate::measurements::turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"total_turns":2,"turn_end_events":2,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20},{"index":2,"start_ns":20,"end_ns":40}]
+        })).unwrap();
+        let mut initial = point(&[("cpu.usage_us", 100)]);
+        initial.read_bounds_ns = Some((11, 12));
+        let mut capture = Capture::new(initial, 0, 1000);
+        capture.clock_domain = Some("a".repeat(64));
+        let mut next = point(&[("cpu.usage_us", 300)]);
+        next.read_bounds_ns = Some((17, 18));
+        capture.push(1, 1, next, 0, None);
+        let mut crossing = point(&[("cpu.usage_us", 700)]);
+        crossing.read_bounds_ns = Some((21, 22));
+        capture.push(2, 2, crossing, 0, None);
+        let mut last = point(&[("cpu.usage_us", 1200)]);
+        last.read_bounds_ns = Some((35, 36));
+        capture.push(3, 3, last, 0, None);
+        let observations = capture.turn_observations(&boundaries);
+        assert_eq!(observations.len(), 2);
+        assert_eq!(
+            capture
+                .turn_source("fixture", "fixture", false)
+                .intervals_observed,
+            3
+        );
+        assert_eq!(
+            capture
+                .turn_source("fixture", "fixture", true)
+                .intervals_observed,
+            7
+        );
+        assert_eq!(observations[0].turn, 1);
+        assert_eq!(observations[0].value, 0.2);
+        assert_eq!(observations[1].turn, 2);
+        assert_eq!(observations[1].value, 0.5);
+        capture.clock_domain = Some("b".repeat(64));
+        assert!(capture.turn_observations(&boundaries).is_empty());
+    }
+
+    #[test]
+    fn turn_memory_is_a_single_snapshot_gauge_not_a_counter_delta() {
+        let boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"total_turns":1,"turn_end_events":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20}]
+        }))
+        .unwrap();
+        let mut initial = point(&[("memory.current_bytes", 200)]);
+        initial.read_bounds_ns = Some((11, 12));
+        let mut capture = Capture::new(initial, 0, 1000);
+        capture.clock_domain = Some("a".repeat(64));
+        let mut next = point(&[("memory.current_bytes", 100)]);
+        next.read_bounds_ns = Some((17, 18));
+        capture.push(1, 1, next, 0, None);
+        let mut crossing = point(&[("memory.current_bytes", 999)]);
+        crossing.read_bounds_ns = Some((19, 21));
+        capture.push(2, 2, crossing, 0, None);
+        let observations = capture.turn_observations(&boundaries);
+        assert_eq!(observations.len(), 2);
+        assert_eq!(
+            observations.iter().map(|o| o.value).collect::<Vec<_>>(),
+            [200.0, 100.0]
+        );
+        assert!(
+            observations
+                .iter()
+                .all(|o| o.unit == crate::measurements::turns::Unit::Bytes
+                    && o.semantics == crate::measurements::turns::Semantics::Gauge)
+        );
+    }
+
     fn point(values: &[(&str, u64)]) -> Snapshot {
         Snapshot {
             values: values.iter().map(|(k, v)| ((*k).into(), *v)).collect(),
             unavailable: BTreeMap::new(),
+            read_bounds_ns: None,
         }
     }
     #[test]

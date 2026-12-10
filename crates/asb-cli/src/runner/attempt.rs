@@ -1542,6 +1542,7 @@ impl<'a> CompletedAttempt<'a> {
         for error in &adapter_artifacts.errors {
             settled.issues.run_error(error.clone());
         }
+        settled.retain_turns(adapter_artifacts.turns.clone());
         let agent_outcome = settled.evidence.agent_outcome_with_artifacts(
             &config.agent,
             workspace,

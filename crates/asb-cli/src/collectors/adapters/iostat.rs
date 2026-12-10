@@ -7,6 +7,16 @@ pub(super) struct IostatCollector;
 pub(super) static ADAPTER: IostatCollector = IostatCollector;
 
 impl CollectorAdapter for IostatCollector {
+    fn turn_source(&self, session: &mut measurements::Session) -> measurements::turns::Source {
+        super::pidstat::io_turn_source(session)
+    }
+    fn turn_observations(
+        &self,
+        session: &mut measurements::Session,
+        boundaries: &measurements::turns::Boundaries,
+    ) -> Vec<measurements::turns::Observation> {
+        super::pidstat::io_turn_observations(session, boundaries)
+    }
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "read <verified-cgroup>/io.stat every <interval-ms>, falling back to /proc/<agent-tree-pid>/io",
