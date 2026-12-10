@@ -637,6 +637,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn turn_cpu_retention_discloses_discarded_tail_intervals() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/turn-cpu-tests")

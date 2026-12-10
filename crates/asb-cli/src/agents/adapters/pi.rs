@@ -392,6 +392,7 @@ handlers.agent_end(JSON.parse(process.env.ASB_PI_TEST_EVENT));
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn turn_hook_marks_every_end_before_completion_and_checks_total() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/pi-turn-fixtures")
