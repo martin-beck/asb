@@ -17,11 +17,14 @@ pub(super) struct State {
     pub(super) io_enabled: bool,
     sampler: Option<SeriesSampler>,
     samples: Option<Vec<TimedSample>>,
+    io_sampler: Option<SeriesSampler>,
+    io_samples: Option<Vec<TimedSample>>,
     cgroup_io_sampler: Option<super::kernel_pressure::capture::Sampler>,
     cgroup_io_capture: Option<super::kernel_pressure::capture::Capture>,
     cgroup_io_scope: Option<&'static str>,
     cgroup_io_reason: Option<String>,
     reason: Option<String>,
+    io_reason: Option<String>,
     task_delayacct_enabled: bool,
     isolated: bool,
     imported_cpu: Option<TurnCpuCapture>,
@@ -136,22 +139,22 @@ pub(super) fn import_turn_cpu(
 pub(super) fn activate(session: &mut measurements::Session, pid: u32) {
     let state = session.state::<State>();
     let mut state = state.borrow_mut();
-    if (!state.cpu_enabled && !state.io_enabled)
-        || state.sampler.is_some()
-        || state.samples.is_some()
-    {
+    if !state.cpu_enabled && !state.io_enabled {
         return;
     }
     let root = session
         .measurement_target()
         .or_else(|| ProcessIdentity::read(pid));
     state.task_delayacct_enabled = super::process_accounting::task_delayacct_enabled();
-    state.sampler = root
-        .and_then(|root| SeriesSampler::start_cpu(root, measurements::measurement_interval_ms()));
-    state.clock_domain = measurements::turns::clock_domain();
-    if state.sampler.is_none() {
-        state.reason = Some("cannot start direct /proc process-tree sampler".into());
+    if state.cpu_enabled && state.sampler.is_none() && state.samples.is_none() {
+        state.sampler = root.and_then(|root| {
+            SeriesSampler::start_cpu(root, measurements::measurement_interval_ms())
+        });
+        if state.sampler.is_none() {
+            state.reason = Some("cannot start direct /proc CPU process-tree sampler".into());
+        }
     }
+    state.clock_domain = measurements::turns::clock_domain();
 }
 
 pub(super) fn turn_observations(
@@ -222,49 +225,141 @@ pub(super) fn io_turn_observations(
     boundaries: &measurements::turns::Boundaries,
 ) -> Vec<measurements::turns::Observation> {
     settle(session);
-    session
-        .state::<State>()
-        .borrow()
-        .cgroup_io_capture
-        .as_ref()
-        .map(|capture| {
-            capture
-                .turn_observations(boundaries)
-                .into_iter()
-                .filter(|observation| observation.metric.starts_with("io."))
-                .collect()
-        })
+    let ticks_per_second = session.clock_ticks_per_second().filter(|hz| *hz > 0);
+    let state = session.state::<State>();
+    let state = state.borrow();
+    if let Some(capture) = state.cgroup_io_capture.as_ref() {
+        return capture
+            .turn_observations(boundaries)
+            .into_iter()
+            .filter(|observation| observation.metric.starts_with("io."))
+            .collect();
+    }
+    if state.isolated {
+        return Vec::new();
+    }
+    let Some(domain) = state.clock_domain.as_deref() else {
+        return Vec::new();
+    };
+    state
+        .io_samples
+        .as_deref()
         .unwrap_or_default()
+        .iter()
+        .flat_map(|sample| {
+            let Some((start, end)) = sample.interval_ns else {
+                return Vec::new();
+            };
+            let Some(turn) = boundaries.interval_turn(domain, start, end) else {
+                return Vec::new();
+            };
+            [
+                (
+                    "io_read_bytes",
+                    Some(sample.delta.read_bytes as f64),
+                    measurements::turns::Unit::Bytes,
+                ),
+                (
+                    "io_write_bytes",
+                    Some(sample.delta.write_bytes as f64),
+                    measurements::turns::Unit::Bytes,
+                ),
+                (
+                    "io_cancelled_write_bytes",
+                    Some(sample.delta.cancelled_write_bytes as f64),
+                    measurements::turns::Unit::Bytes,
+                ),
+                (
+                    "io_wait_ms",
+                    state
+                        .task_delayacct_enabled
+                        .then(|| {
+                            ticks_per_second
+                                .map(|hz| sample.delta.io_delay_ticks as f64 * 1000.0 / hz as f64)
+                        })
+                        .flatten(),
+                    measurements::turns::Unit::Milliseconds,
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(metric, value, unit)| {
+                Some(measurements::turns::Observation {
+                    turn,
+                    metric: metric.into(),
+                    start_ns: start,
+                    end_ns: end,
+                    value: value?,
+                    unit,
+                    semantics: measurements::turns::Semantics::Delta,
+                })
+            })
+            .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 pub(super) fn io_turn_source(session: &mut measurements::Session) -> measurements::turns::Source {
     let state = session.state::<State>();
     let state = state.borrow();
-    state
-        .cgroup_io_capture
-        .as_ref()
-        .map(|capture| {
-            capture.turn_source(
-                state.cgroup_io_scope.unwrap_or("unknown"),
-                "verified-cgroup-v2-io",
-                false,
-            )
-        })
-        .unwrap_or_else(|| measurements::turns::Source {
-            reason: Some("no same-clock cgroup I/O capture".into()),
+    if let Some(capture) = state.cgroup_io_capture.as_ref() {
+        return capture.turn_source(
+            state.cgroup_io_scope.unwrap_or("unknown"),
+            "verified-cgroup-v2-io",
+            false,
+        );
+    }
+    if state.isolated {
+        return measurements::turns::Source {
+            reason: Some("guest direct process-tree I/O intervals are unavailable; host launch-relay samples are excluded".into()),
             ..Default::default()
-        })
+        };
+    }
+    let samples = state.io_samples.as_deref().unwrap_or_default();
+    measurements::turns::Source {
+        source: "direct-procfs-process-tree".into(),
+        scope: "verified-agent-process-tree".into(),
+        clock_domain: state.clock_domain.clone(),
+        intervals_observed: samples.len(),
+        reason: state.io_reason.clone(),
+    }
 }
 
 pub(super) fn lifecycle(session: &mut measurements::Session, event: LifecycleEvent) {
     if event == LifecycleEvent::AgentExecuteBegin {
         activate_cgroup_io(session);
+        activate_direct_io(session);
     }
     if matches!(
         event,
         LifecycleEvent::AgentExecuteEnd | LifecycleEvent::RunFailed
     ) {
         settle(session);
+    }
+}
+
+/// Start the direct sampler only after cgroup-v2 capture proved unavailable.
+/// The fallback starts at the agent execution boundary, which is the earliest
+/// interval that can be associated with an adapter turn.
+fn activate_direct_io(session: &mut measurements::Session) {
+    let enabled = {
+        let state = session.state::<State>();
+        let state = state.borrow();
+        state.io_enabled
+            && state.cgroup_io_sampler.is_none()
+            && state.cgroup_io_capture.is_none()
+            && state.io_sampler.is_none()
+            && state.io_samples.is_none()
+    };
+    if !enabled {
+        return;
+    }
+    let root = session.measurement_target();
+    let state = session.state::<State>();
+    let mut state = state.borrow_mut();
+    state.io_sampler = root
+        .and_then(|root| SeriesSampler::start_io(root, measurements::measurement_interval_ms()));
+    if state.io_sampler.is_none() {
+        state.io_reason = Some("cannot start direct /proc I/O process-tree sampler".into());
     }
 }
 
@@ -333,14 +428,14 @@ pub(super) fn write_io(session: &mut measurements::Session) -> Result<(), String
         }
     } else {
         let (metrics, series, timestamps) = state
-            .samples
+            .io_samples
             .as_deref()
             .map(|samples| io_values(samples, state.task_delayacct_enabled))
             .unwrap_or_default();
         ResultData {
             source: "direct-procfs-process-tree",
             scope: "verified-agent-process-tree",
-            reason: state.reason.clone(),
+            reason: state.io_reason.clone(),
             metrics,
             series,
             timestamps,
@@ -404,6 +499,12 @@ fn settle(session: &mut measurements::Session) {
         state.samples = sampler.stop();
         if state.samples.is_none() {
             state.reason = Some("direct /proc sampler did not settle".into());
+        }
+    }
+    if let Some(sampler) = state.io_sampler.take() {
+        state.io_samples = sampler.stop();
+        if state.io_samples.is_none() {
+            state.io_reason = Some("direct /proc I/O sampler did not settle".into());
         }
     }
     if let Some(sampler) = state.cgroup_io_sampler.take() {
@@ -745,6 +846,93 @@ mod tests {
     }
 
     #[test]
+    fn direct_proc_io_turns_require_a_complete_same_clock_interval() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-iostat-turn-").unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let boundaries: measurements::turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"total_turns":2,"turn_end_events":2,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20},{"index":2,"start_ns":20,"end_ns":40}]
+        }))
+        .unwrap();
+        {
+            let state = session.state::<State>();
+            let mut state = state.borrow_mut();
+            state.clock_domain = Some("a".repeat(64));
+            state.io_samples = Some(vec![
+                TimedSample {
+                    elapsed: Duration::from_secs(1),
+                    delta: Sample {
+                        read_bytes: 1_024,
+                        write_bytes: 2_048,
+                        cancelled_write_bytes: 512,
+                        ..Sample::default()
+                    },
+                    interval_ns: Some((11, 18)),
+                    current_read_start_ns: Some(17),
+                },
+                TimedSample {
+                    elapsed: Duration::from_secs(2),
+                    delta: Sample {
+                        read_bytes: 8_192,
+                        ..Sample::default()
+                    },
+                    interval_ns: Some((19, 22)),
+                    current_read_start_ns: Some(21),
+                },
+            ]);
+        }
+        let observations = io_turn_observations(&mut session, &boundaries);
+        assert_eq!(observations.len(), 3);
+        assert!(observations.iter().all(|observation| observation.turn == 1));
+        assert_eq!(
+            observations
+                .iter()
+                .find(|observation| observation.metric == "io_write_bytes")
+                .unwrap()
+                .value,
+            2_048.0
+        );
+        assert!(
+            observations
+                .iter()
+                .all(|observation| observation.unit == measurements::turns::Unit::Bytes)
+        );
+        let mut wrong_clock = boundaries.clone();
+        wrong_clock.clock_domain = "b".repeat(64);
+        assert!(io_turn_observations(&mut session, &wrong_clock).is_empty());
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn direct_proc_io_never_uses_cpu_only_default_bytes() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-iostat-empty-").unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        {
+            let state = session.state::<State>();
+            let mut state = state.borrow_mut();
+            state.io_enabled = true;
+            state.samples = Some(vec![sample(
+                1,
+                Sample {
+                    user_ticks: 100,
+                    ..Sample::default()
+                },
+            )]);
+        }
+        write_io(&mut session).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("iostat.json")).unwrap()).unwrap();
+        assert_eq!(report["status"], "unavailable");
+        assert!(report["metrics"].as_object().unwrap().is_empty());
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn iostat_publishes_verified_cgroup_throughput_without_process_zeroes() {
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-iostat-").unwrap();
@@ -809,7 +997,7 @@ mod tests {
         let mut session = Session::start_with_collectors(&dir, &selected, None).unwrap();
         session.attach_pid(std::process::id()).unwrap();
         session.event(LifecycleEvent::AgentExecuteBegin).unwrap();
-        std::thread::sleep(Duration::from_millis(10));
+        fs::write(dir.join("direct-procfs-io.bin"), vec![0_u8; 4_096]).unwrap();
         session.event(LifecycleEvent::AgentExecuteEnd).unwrap();
         super::super::mpstat::ADAPTER.finish(&mut session).unwrap();
         super::super::iostat::ADAPTER.finish(&mut session).unwrap();
@@ -825,6 +1013,13 @@ mod tests {
                     .is_some_and(|metrics| !metrics.is_empty())
             );
             assert!(report["series_timestamps"].is_object());
+            if collector == "iostat" {
+                assert!(
+                    report["metrics"]["process.io.write_kib_per_s"]
+                        .as_f64()
+                        .is_some_and(|value| value > 0.0)
+                );
+            }
         }
         drop(session);
         fs::remove_dir_all(dir).unwrap();
