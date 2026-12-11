@@ -269,6 +269,56 @@ fn completed_landlock_core_evidence_is_published_with_turn_attribution() {
 }
 
 #[test]
+fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_only() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock.json",
+        json!({
+            "schema_version": 1,
+            "collector": "landlock",
+            "status": "completed",
+            "metrics": {"landlock.captured_events": 3}
+        })
+        .to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/turn-measurements.json",
+        json!({
+            "schema_version": 1, "status": "observed", "turn_end_events": 1, "total_turns": 1,
+            "turns": [{"index": 1, "start_ns": 1, "end_ns": 20}],
+            "collectors": {"landlock": {
+                "status": "partial",
+                "source_evidence": {"events_observed": 2, "scope": "verified agent process tree"},
+                "events": [{
+                    "id": 7, "turn": 1, "name": "path_mkdir", "start_ns": 10, "end_ns": 12,
+                    "fields": {
+                        "interfaces": ["landlock_access_fs_make_dir"],
+                        "subsystem": "filesystem",
+                        "object": {"kind": "filesystem"},
+                        "actor": {"pid": 11},
+                        "source_context": {"kind": "admitted-agent-tree"},
+                        "observed_result": 0
+                    }
+                }]
+            }}
+        })
+        .to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/landlock-analysis-report.html"),
+    )
+    .unwrap();
+    assert!(html.contains("Captured hook events: 3. Candidate interface events: 1."));
+    assert!(html.contains("path_mkdir"));
+    assert!(html.contains("landlock_access_fs_make_dir"));
+    assert!(html.contains("verified partial bounded CO-RE evidence"));
+}
+
+#[test]
 fn turn_report_uses_gauge_maximum_and_keeps_scope_units_and_semantics_separate() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 2);

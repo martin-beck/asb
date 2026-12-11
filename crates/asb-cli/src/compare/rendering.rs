@@ -367,12 +367,24 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             escape(trial_label(row)),
             row.replica_index.unwrap_or(1)
         ));
+        let turn_document = row.collector_documents.get("turn-measurements");
+        let turn_collector = landlock_turn_collector(document);
+        let typed_collector =
+            turn_document.and_then(|turn_document| turn_document["collectors"].get(turn_collector));
+        let legacy_events = document["candidate_interface_events"].as_array();
+        let typed_events = typed_collector.and_then(|collector| collector["events"].as_array());
+        // Older collector receipts contain a richer standalone event document.
+        // Current core receipts publish the typed, per-turn event document instead.
+        let events = legacy_events
+            .filter(|events| !events.is_empty())
+            .or(typed_events);
+        let captured_events = document["captured_hook_events"]
+            .as_u64()
+            .or_else(|| document["metrics"]["landlock.captured_events"].as_u64());
         html.push_str(&format!(
             "<p>Captured hook events: {}. Candidate interface events: {}.</p>",
-            report_u64(&document["captured_hook_events"]),
-            document["candidate_interface_events"]
-                .as_array()
-                .map_or(0, Vec::len)
+            captured_events.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
+            events.map_or(0, Vec::len)
         ));
         if let Some(coverage) = document.get("coverage") {
             let qualification = landlock_qualification(document, coverage);
@@ -380,6 +392,15 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 "<p><strong>Coverage status:</strong> {}. {qualification}</p><details><summary>Coverage and qualification evidence</summary><pre>{}</pre></details>",
                 escape(coverage["status"].as_str().unwrap_or("unavailable")),
                 escape(&serde_json::to_string_pretty(coverage).unwrap_or_default())
+            ));
+        } else if let Some(typed_collector) = typed_collector {
+            let status = typed_collector["status"].as_str().unwrap_or("unavailable");
+            let source = &typed_collector["source_evidence"];
+            html.push_str(&format!(
+                "<p><strong>Coverage status:</strong> {}. {}</p><details><summary>Coverage and qualification evidence</summary><pre>{}</pre></details>",
+                escape(status),
+                escape(landlock_turn_qualification(status, source)),
+                escape(&serde_json::to_string_pretty(source).unwrap_or_default())
             ));
         }
         if let Some(hooks) = document["unavailable_hooks"]
@@ -398,38 +419,68 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             ));
         }
         html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Subsystem</th><th>Object</th><th>Actor</th><th>Source provenance</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
-        for event in document["candidate_interface_events"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
+        for event in events.into_iter().flatten() {
+            let fields = event.get("fields").unwrap_or(event);
+            let dispatcher = event["dispatcher"]
+                .as_str()
+                .or_else(|| event["name"].as_str())
+                .unwrap_or("Unavailable");
+            let interfaces = fields.get("interfaces").unwrap_or(&event["interfaces"]);
+            let subsystem = fields
+                .get("subsystem")
+                .or_else(|| event.get("usage").and_then(|usage| usage.get("subsystem")));
+            let object = fields
+                .get("object")
+                .or_else(|| event.get("usage").and_then(|usage| usage.get("object")));
+            let actor = fields
+                .get("actor")
+                .or_else(|| event.get("usage").and_then(|usage| usage.get("actor")));
+            let source_context = fields.get("source_context").or_else(|| {
+                event
+                    .get("usage")
+                    .and_then(|usage| usage.get("source_context"))
+            });
+            let entry = event["entry_kernel_ns"]
+                .as_u64()
+                .or_else(|| event["start_ns"].as_u64());
+            let exit = event["exit_kernel_ns"]
+                .as_u64()
+                .or_else(|| event["end_ns"].as_u64());
+            let result = event["observed_result"]
+                .as_i64()
+                .or_else(|| fields["observed_result"].as_i64());
             html.push_str(&format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 report_u64(&event["id"]),
-                escape(event["dispatcher"].as_str().unwrap_or("Unavailable")),
-                escape(&serde_json::to_string(&event["interfaces"]).unwrap_or_default()),
-                escape(&serde_json::to_string(&event["usage"]["subsystem"]).unwrap_or_default()),
-                escape(&serde_json::to_string(&event["usage"]["object"]).unwrap_or_default()),
-                escape(&serde_json::to_string(&event["usage"]["actor"]).unwrap_or_default()),
-                escape(&serde_json::to_string(&event["usage"]["source_context"]).unwrap_or_default()),
-                report_u64(&event["entry_kernel_ns"]),
-                report_u64(&event["exit_kernel_ns"]),
-                report_i64(&event["observed_result"])
+                escape(dispatcher),
+                escape(&serde_json::to_string(interfaces).unwrap_or_default()),
+                escape(&report_json(subsystem)),
+                escape(&report_json(object)),
+                escape(&report_json(actor)),
+                escape(&report_json(source_context)),
+                entry.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
+                exit.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
+                result.map_or_else(|| "Unavailable".into(), |value| value.to_string())
             ));
         }
         html.push_str("</tbody></table></div>");
-        let turn_collector = landlock_turn_collector(document);
-        if let Some(turns) = row
-            .collector_documents
-            .get("turn-measurements")
-            .and_then(|document| document["collectors"][turn_collector]["events"].as_array())
-        {
+        if let Some(turns) = typed_events {
             html.push_str(&format!("<p>Exclusively attributed completed-turn events: {}. See agent-turn-report.html for full per-turn and retained boundary evidence.</p>", turns.len()));
         }
         html.push_str("</section>");
     }
     html.push_str("</main></body></html>");
     fs::write(stage.join("landlock-analysis-report.html"), html).map_err(crate::io_error)
+}
+
+fn landlock_turn_qualification(status: &str, source: &serde_json::Value) -> &'static str {
+    if status == "observed-complete" {
+        "This is complete bounded CO-RE evidence for the declared reviewed surface."
+    } else if status == "partial" && source["events_observed"].as_u64().is_some() {
+        "This is verified partial bounded CO-RE evidence for the available reviewed surface; unavailable hooks cannot support zero-use claims."
+    } else {
+        "This is a diagnostic collector, not complete Landlock coverage."
+    }
 }
 
 fn landlock_qualification(
@@ -459,10 +510,11 @@ fn report_u64(value: &serde_json::Value) -> String {
         .map_or_else(|| "Unavailable".into(), |value| value.to_string())
 }
 
-fn report_i64(value: &serde_json::Value) -> String {
-    value
-        .as_i64()
-        .map_or_else(|| "Unavailable".into(), |value| value.to_string())
+fn report_json(value: Option<&serde_json::Value>) -> String {
+    value.map_or_else(
+        || "Unavailable".into(),
+        |value| serde_json::to_string(value).unwrap_or_default(),
+    )
 }
 
 fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Error> {
