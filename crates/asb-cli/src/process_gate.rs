@@ -373,7 +373,7 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         }
     };
     #[cfg(target_os = "linux")]
-    let owner = match owner::Owner::bind(
+    let mut owner = match owner::Owner::bind(
         receipt.as_ref().map(receipt::Sender::descriptor),
         control.as_ref().map(control::ChildControl::descriptor),
     ) {
@@ -409,7 +409,7 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         return std::process::ExitCode::from(2);
     }
     #[cfg(target_os = "linux")]
-    let status = (|| {
+    let mut status = (|| {
         consume_archive_gate_release()?;
         if owner.cancelled()? {
             return Err(io::Error::other(
@@ -467,7 +467,13 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
     let status =
         target_command(program, target_args, arg0, false).and_then(|mut command| command.status());
     #[cfg(target_os = "linux")]
-    owner.stop_waker();
+    if let Err(error) = owner.settle_waker()
+        && status.is_ok()
+    {
+        status = Err(io::Error::other(format!(
+            "native gate wake helper settlement failed: {error}"
+        )));
+    }
     #[cfg(target_os = "linux")]
     {
         let mut reported = false;

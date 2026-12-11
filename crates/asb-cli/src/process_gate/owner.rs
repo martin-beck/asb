@@ -639,7 +639,14 @@ impl Owner {
         Ok(child)
     }
 
-    pub(super) fn stop_waker(&self) {
+    pub(super) fn settle_waker(&mut self) -> io::Result<()> {
+        self.stop_waker();
+        settle_known_child(self.watcher, Duration::from_secs(1))?;
+        self.watcher = -1;
+        Ok(())
+    }
+
+    fn stop_waker(&self) {
         let value = 1_u64;
         unsafe {
             libc::write(
@@ -651,11 +658,64 @@ impl Owner {
     }
 }
 
+fn settle_known_child(child: libc::pid_t, timeout: Duration) -> io::Result<()> {
+    if child <= 1 {
+        return Ok(());
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut status = 0;
+        let result = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+        if result == child {
+            return Ok(());
+        }
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ECHILD) {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "native gate wake helper did not exit during settlement",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 impl Drop for Owner {
     fn drop(&mut self) {
         self.stop_waker();
         CANCELLATION_FD.store(-1, Ordering::Relaxed);
         CHILD_EVENT_FD.store(-1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settlement_reaps_a_known_direct_wake_helper() {
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        assert!(child > 1);
+        settle_known_child(child, Duration::from_secs(1)).unwrap();
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 }
 
