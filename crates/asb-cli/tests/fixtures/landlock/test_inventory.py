@@ -75,7 +75,7 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
 
     def test_core_matrix_covers_each_reviewed_implementation_hook_once(self):
         document = CORE.read_text()
-        captured = re.findall(r"^LANDLOCK_HOOK\(hook_([a-z_]+),\s*(\d+)\)$", document, re.M)
+        captured = re.findall(r"^LANDLOCK_HOOK\(hook_([a-z_]+),\s*(\d+),", document, re.M)
         hooks = [hook for hook, _ in captured]
         identifiers = [int(identifier) for _, identifier in captured]
         expected = sorted({
@@ -93,6 +93,13 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         document = (CORE.parent / "landlock_core.c").read_text()
         self.assertIn("return fflush(stdout) == 0 ? 0 : -1;", document)
         self.assertNotIn("if (emit(3, &total, sizeof(total))) goto fail;\n  fflush(stdout);", document)
+
+    def test_core_fexit_matrix_has_target_accurate_return_slots(self):
+        document = CORE.read_text()
+        self.assertNotIn("BPF_PROG(landlock_##name##_exit, int result)", document)
+        self.assertIn("BPF_PROG(landlock_##name##_exit, __VA_ARGS__, int result)", document)
+        self.assertIn("hook_path_rename, 9, const struct path *old_dir", document)
+        self.assertIn("hook_capset, 29, struct cred *new", document)
 
 
 if __name__ == "__main__":

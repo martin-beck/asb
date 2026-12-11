@@ -137,7 +137,10 @@ static void close_instance(struct instance *instance) {
 static int attach_program(struct instance *instance, struct bpf_program *program) {
   if (!program || instance->links_count == MAX_LINKS) return -1;
   instance->links[instance->links_count] = bpf_program__attach_trace(program);
-  if (!instance->links[instance->links_count]) return -1;
+  if (!instance->links[instance->links_count] || libbpf_get_error(instance->links[instance->links_count])) {
+    instance->links[instance->links_count] = NULL;
+    return -1;
+  }
   instance->links_count++;
   return 0;
 }
