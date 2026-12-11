@@ -424,7 +424,10 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
                 .get(offset + HEADER_BYTES..offset + HEADER_BYTES + body_bytes)
                 .ok_or("truncated Landlock CO-RE startup receipt")?;
             let expected = u16::try_from(frame_index).expect("bounded hook receipt index");
-            if u16_at(body, 0)? != expected || hook_status(body[2])? != HookStatus::Attached {
+            let status = hook_status(body[2])?;
+            if u16_at(body, 0)? != expected
+                || !matches!(status, HookStatus::Attached | HookStatus::Unsupported)
+            {
                 return Err("Landlock CO-RE hook attachment is unavailable or failed".into());
             }
         }
@@ -696,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_requires_every_attached_receipt_before_process_release() {
+    fn startup_accepts_supported_receipts_before_process_release() {
         let mut bytes = frame(1, 0, 1, 1, &[]);
         let mut sequence = 1;
         bytes.extend(matrix(&mut sequence));
@@ -705,6 +708,13 @@ mod tests {
         // Receipt timestamps are binary, not UTF-8 diagnostics.  A valid
         // high byte must remain valid through the startup path.
         bytes[31] = 0xff;
+        assert!(startup_ready(&bytes).unwrap());
+
+        let unsupported_offset = HEADER_BYTES
+            + (EXPECTED_HOOK_RECEIPTS - 1) * (HEADER_BYTES + HOOK_RECEIPT_BYTES)
+            + HEADER_BYTES
+            + 2;
+        bytes[unsupported_offset] = 2;
         assert!(startup_ready(&bytes).unwrap());
 
         let incomplete = &bytes[..bytes.len() - (HEADER_BYTES + HOOK_RECEIPT_BYTES)];
