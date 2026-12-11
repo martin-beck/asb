@@ -174,9 +174,9 @@ impl CollectorAdapter for LandlockCoreCollector {
             }
         }
         let coverage = core_coverage(session, &inventory, &stream, true)?;
-        if !coverage.complete_for_declared_surface {
+        if !coverage.complete_for_available_surface {
             return Err(format!(
-                "Landlock CO-RE coverage is incomplete: {}; preserve the raw capture and repair the selected kernel/toolchain before retrying",
+                "Landlock CO-RE available-surface coverage is incomplete: {}; preserve the raw capture and repair the selected kernel/toolchain before retrying",
                 coverage.reason
             ));
         }
@@ -674,7 +674,7 @@ fn core_coverage(
             reader_drained: true,
             classification_complete,
         },
-        "all reviewed ABI-12 hook receipts are attached and every bounded transport integrity counter is zero",
+        "every hook exposed by the selected kernel is attached and every bounded transport integrity counter is zero; explicitly unsupported ABI-12 hooks remain reported and never support a full-surface zero-use claim",
     ))
 }
 

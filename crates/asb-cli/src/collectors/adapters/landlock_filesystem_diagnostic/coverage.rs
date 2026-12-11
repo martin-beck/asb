@@ -59,6 +59,10 @@ pub(super) struct Coverage {
     pub hooks: Vec<HookCoverage>,
     pub integrity: Integrity,
     pub complete_for_declared_surface: bool,
+    /// Every hook this kernel exposes was attached and observed without loss.
+    /// Explicitly unsupported hooks remain visible and never support a
+    /// zero-use claim for the full declared ABI surface.
+    pub complete_for_available_surface: bool,
     pub reason: &'static str,
 }
 
@@ -73,15 +77,33 @@ impl Coverage {
             .into_iter()
             .map(Into::into)
             .collect::<Vec<_>>();
-        let complete_for_declared_surface = !requested_hooks.is_empty()
+        let hook_set_matches = !requested_hooks.is_empty()
             && requested_hooks.len() == hooks.len()
-            && requested_hooks.iter().zip(&hooks).all(|(requested, hook)| {
-                requested == &hook.hook && hook.state == HookQualification::Attached
+            && requested_hooks
+                .iter()
+                .zip(&hooks)
+                .all(|(requested, hook)| requested == &hook.hook);
+        let complete_for_declared_surface = hook_set_matches
+            && hooks
+                .iter()
+                .all(|hook| hook.state == HookQualification::Attached)
+            && integrity.complete();
+        let complete_for_available_surface = hook_set_matches
+            && hooks.iter().all(|hook| {
+                matches!(
+                    hook.state,
+                    HookQualification::Attached | HookQualification::Unsupported
+                )
             })
+            && hooks
+                .iter()
+                .any(|hook| hook.state == HookQualification::Attached)
             && integrity.complete();
         Self {
             status: if complete_for_declared_surface {
                 "observed-complete"
+            } else if complete_for_available_surface {
+                "observed-partial"
             } else {
                 "observed-incomplete"
             },
@@ -89,6 +111,7 @@ impl Coverage {
             hooks,
             integrity,
             complete_for_declared_surface,
+            complete_for_available_surface,
             reason,
         }
     }
@@ -125,6 +148,26 @@ mod tests {
         let complete = Coverage::new(requested, hooks, complete_integrity(), "qualified");
         assert_eq!(complete.status, "observed-complete");
         assert!(complete.complete_for_declared_surface);
+        assert!(complete.complete_for_available_surface);
+
+        let partial = Coverage::new(
+            requested,
+            vec![
+                HookCoverage {
+                    hook: "hook_one".into(),
+                    state: HookQualification::Attached,
+                },
+                HookCoverage {
+                    hook: "hook_two".into(),
+                    state: HookQualification::Unsupported,
+                },
+            ],
+            complete_integrity(),
+            "one kernel hook is unavailable",
+        );
+        assert_eq!(partial.status, "observed-partial");
+        assert!(!partial.complete_for_declared_surface);
+        assert!(partial.complete_for_available_surface);
 
         let incomplete = Coverage::new(
             requested,
@@ -143,6 +186,7 @@ mod tests {
         );
         assert_eq!(incomplete.status, "observed-incomplete");
         assert!(!incomplete.complete_for_declared_surface);
+        assert!(!incomplete.complete_for_available_surface);
 
         let mut loss = complete_integrity();
         loss.ring_buffer_drops = None;
