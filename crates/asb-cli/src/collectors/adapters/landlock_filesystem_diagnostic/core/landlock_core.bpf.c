@@ -200,6 +200,44 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
     return 0;
 }
 
+static __always_inline void release_task(struct task_struct *task)
+{
+    __u32 tid = BPF_CORE_READ(task, pid);
+    __u32 tgid = BPF_CORE_READ(task, tgid);
+    struct task_lifetime *identity = bpf_map_lookup_elem(&admitted_tasks, &tid);
+    struct integrity *stats;
+    __u64 start_ticks;
+    __u16 hook;
+
+    if (!identity)
+        return;
+    start_ticks = task_start_ticks(task);
+    if (!start_ticks || identity->tgid != tgid || identity->start_ticks != start_ticks) {
+        stats = receipt();
+        if (stats) __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+        bpf_map_delete_elem(&admitted_tasks, &tid);
+        return;
+    }
+    /* Bounded cleanup makes task exit a settlement boundary, not a map leak. */
+#pragma unroll
+    for (hook = 1; hook <= 33; hook++) {
+        struct depth_key depth_key = { .tid = tid, .start_ticks = start_ticks, .hook_id = hook };
+        __u8 depth;
+#pragma unroll
+        for (depth = 1; depth <= MAX_DEPTH; depth++) {
+            struct pending_key key = {
+                .tid = tid, .start_ticks = start_ticks, .hook_id = hook, .depth = depth,
+            };
+            if (bpf_map_delete_elem(&inflight, &key) == 0) {
+                stats = receipt();
+                if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+            }
+        }
+        bpf_map_delete_elem(&depths, &depth_key);
+    }
+    bpf_map_delete_elem(&admitted_tasks, &tid);
+}
+
 SEC("tp_btf/sched_process_fork")
 int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct *child)
 {
@@ -234,8 +272,7 @@ int BPF_PROG(landlock_admit_exec, struct task_struct *task, __u32 old_pid, struc
 SEC("tp_btf/sched_process_exit")
 int BPF_PROG(landlock_release_exit, struct task_struct *task)
 {
-    __u32 pid = BPF_CORE_READ(task, pid);
-    bpf_map_delete_elem(&admitted_tasks, &pid);
+    release_task(task);
     return 0;
 }
 

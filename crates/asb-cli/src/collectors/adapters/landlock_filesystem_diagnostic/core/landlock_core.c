@@ -134,6 +134,20 @@ static void close_instance(struct instance *instance) {
   if (instance->object) bpf_object__close(instance->object);
   memset(instance, 0, sizeof(*instance));
 }
+static uint64_t count_entries(struct bpf_map *map) {
+  unsigned char previous[128], next[128];
+  size_t key_size;
+  uint64_t count = 0;
+  int has_previous = 0;
+  int error;
+  if (!map || (key_size = bpf_map__key_size(map)) > sizeof(previous)) return UINT64_MAX;
+  while (!(error = bpf_map_get_next_key(bpf_map__fd(map), has_previous ? previous : NULL, next))) {
+    if (++count == UINT64_MAX) return UINT64_MAX;
+    memcpy(previous, next, key_size);
+    has_previous = 1;
+  }
+  return error == -ENOENT ? count : UINT64_MAX;
+}
 static int attach_program(struct instance *instance, struct bpf_program *program) {
   if (!program || instance->links_count == MAX_LINKS) return -1;
   instance->links[instance->links_count] = bpf_program__attach_trace(program);
@@ -193,12 +207,24 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
   release_links(instance);
   while (ring_buffer__poll(instance->ring, 0) > 0) {}
   struct bpf_map *integrity = bpf_object__find_map_by_name(instance->object, "integrity");
+  struct bpf_map *inflight = bpf_object__find_map_by_name(instance->object, "inflight");
+  struct bpf_map *depths = bpf_object__find_map_by_name(instance->object, "depths");
+  struct bpf_map *admitted = bpf_object__find_map_by_name(instance->object, "admitted_tasks");
+  uint64_t inflight_left = count_entries(inflight);
+  uint64_t depths_left = count_entries(depths);
+  uint64_t admitted_left = count_entries(admitted);
   if (!integrity || bpf_map_lookup_elem(bpf_map__fd(integrity), &index, &instance->receipt)) reader->truncations++;
   total->ring_drops += instance->receipt.ring_drops;
   total->correlation_overflows += instance->receipt.correlation_overflows;
   total->unmatched_entries += instance->receipt.unmatched_entries;
   total->lifecycle_gaps += instance->receipt.lifecycle_gaps;
   total->reader_truncations += instance->receipt.reader_truncations;
+  if (inflight_left == UINT64_MAX || depths_left == UINT64_MAX || admitted_left == UINT64_MAX) {
+    reader->truncations++;
+  } else {
+    total->unmatched_entries += inflight_left;
+    total->lifecycle_gaps += depths_left + admitted_left;
+  }
 }
 int main(int argc, char **argv) {
   if (argc != 3) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID\n"); return 2; }
@@ -219,7 +245,8 @@ int main(int argc, char **argv) {
   }
   signal(SIGINT, halt); signal(SIGTERM, halt);
   while (!stop && instance.ring) {
-    if (ring_buffer__poll(instance.ring, 100) < 0) reader.truncations++;
+    int poll = ring_buffer__poll(instance.ring, 100);
+    if (poll < 0 && poll != -EINTR) reader.truncations++;
   }
   struct final total = {0};
   if (instance.object) drain_and_receipt(&instance, &total, &reader);

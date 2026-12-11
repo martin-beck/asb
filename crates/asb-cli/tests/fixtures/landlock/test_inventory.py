@@ -101,6 +101,17 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("hook_path_rename, 9, const struct path *old_dir", document)
         self.assertIn("hook_capset, 29, struct cred *new", document)
 
+    def test_core_settles_task_exit_and_reader_checks_residual_maps(self):
+        program = CORE.read_text()
+        reader = (CORE.parent / "landlock_core.c").read_text()
+        self.assertIn("release_task(task);", program)
+        self.assertIn("bpf_map_delete_elem(&inflight, &key) == 0", program)
+        self.assertIn("count_entries(inflight)", reader)
+        self.assertIn("count_entries(depths)", reader)
+        self.assertIn("count_entries(admitted)", reader)
+        self.assertIn("return error == -ENOENT ? count : UINT64_MAX;", reader)
+        self.assertIn("poll < 0 && poll != -EINTR", reader)
+
 
 if __name__ == "__main__":
     unittest.main()
