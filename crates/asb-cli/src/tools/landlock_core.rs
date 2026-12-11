@@ -2,6 +2,7 @@ use super::{StaticTool, ToolKind, host_executable};
 use crate::Error;
 use crate::install::{
     InstallResult, OperationContext, ProducerDirectory, Purpose, Recipe, make_executable,
+    process::Capture,
 };
 use std::{
     fs,
@@ -26,6 +27,7 @@ const BPF_SOURCE: &str =
     include_str!("../collectors/adapters/landlock_filesystem_diagnostic/core/landlock_core.bpf.c");
 const HELPER_SOURCE: &str =
     include_str!("../collectors/adapters/landlock_filesystem_diagnostic/core/landlock_core.c");
+const BTF_HEADER_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
 fn install(
     context: &OperationContext,
@@ -53,8 +55,11 @@ fn install(
     let mut scope = owner.scope(context);
     let vmlinux = root.join("vmlinux.h");
     progress(15, crate::install::ProgressStage::CheckingHost);
-    let output = fs::File::create(&vmlinux).map_err(crate::io_error)?;
     let mut dump = scope.prepare(&bpftool, Purpose::Probe, "kernel BTF header generation")?;
+    dump.capture(Capture::Inspect {
+        stream_bytes: BTF_HEADER_CAPTURE_BYTES,
+        total_bytes: BTF_HEADER_CAPTURE_BYTES,
+    });
     dump.command_mut()
         .args([
             "btf",
@@ -64,12 +69,10 @@ fn install(
             "format",
             "c",
         ])
-        .stdout(Stdio::from(output))
         .stderr(Stdio::null())
         .stdin(Stdio::null());
-    if !scope.run(dump)?.status.success()
-        || fs::metadata(&vmlinux).map_or(true, |metadata| metadata.len() == 0)
-    {
+    let dump = scope.run(dump)?;
+    if !dump.status.success() || write_btf_header(&vmlinux, &dump.stdout).is_err() {
         return Err(Error::Io("could not generate a CO-RE header from /sys/kernel/btf/vmlinux; use a kernel with BTF enabled or disable the `landlock` collector".into()).into());
     }
     progress(50, crate::install::ProgressStage::Building);
@@ -106,6 +109,13 @@ fn install(
     Ok(executable)
 }
 
+fn write_btf_header(path: &Path, output: &[u8]) -> std::io::Result<()> {
+    if output.is_empty() {
+        return Err(std::io::Error::other("empty kernel BTF header"));
+    }
+    fs::write(path, output)
+}
+
 fn prerequisite(name: &str) -> InstallResult<PathBuf> {
     host_executable(Path::new(name)).ok_or_else(|| Error::Input(missing(name)).into())
 }
@@ -134,6 +144,8 @@ fn packages() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     #[test]
     fn installation_repairs_name_project_local_target_and_supported_arches() {
         assert!(super::packages().contains("libbpf-dev"));
@@ -150,5 +162,16 @@ mod tests {
         let error = super::target_arch("riscv64").unwrap_err().to_string();
         assert!(error.contains("riscv64"));
         assert!(error.contains("does not yet support"));
+    }
+
+    #[test]
+    fn btf_header_materialization_rejects_empty_output_and_writes_content() {
+        let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        fs::create_dir_all(&root).unwrap();
+        let header = root.join("vmlinux.h");
+        assert!(super::write_btf_header(&header, b"").is_err());
+        super::write_btf_header(&header, b"struct vmlinux {};").unwrap();
+        assert_eq!(fs::read(&header).unwrap(), b"struct vmlinux {};");
+        fs::remove_dir_all(root).unwrap();
     }
 }
