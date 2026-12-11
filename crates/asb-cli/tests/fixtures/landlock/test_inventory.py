@@ -186,6 +186,15 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("Some kernels expose these symbols in BTF but cannot fentry-attach", reader)
         self.assertIn("while (instance->links_count > before) bpf_link__destroy", reader)
 
+    def test_core_ignores_execs_outside_the_admitted_process_tree(self):
+        program = CORE.read_text()
+        start = program.index('int BPF_PROG(landlock_admit_exec')
+        end = program.index('SEC("tp_btf/sched_process_exit")', start)
+        exec_hook = program[start:end]
+        self.assertIn("if (!identity)\n        return 0;", exec_hook)
+        self.assertIn("Exec preserves this task's pid and start-tick identity.", exec_hook)
+        self.assertNotIn("lifecycle_gaps", exec_hook)
+
 
 if __name__ == "__main__":
     unittest.main()

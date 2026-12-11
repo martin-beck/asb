@@ -439,10 +439,9 @@ int BPF_PROG(landlock_admit_exec, struct task_struct *task, __u32 old_pid, struc
 {
     __u32 tid = BPF_CORE_READ(task, pid);
     struct task_lifetime *identity = bpf_map_lookup_elem(&admitted_tasks, &tid);
-    if (!identity) {
-        struct integrity *stats = receipt();
-        if (stats) __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
-    }
+    if (!identity)
+        return 0;
+    /* Exec preserves this task's pid and start-tick identity. */
     return 0;
 }
 
