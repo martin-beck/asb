@@ -191,10 +191,11 @@ admits the stopped root and observed descendants by `(TGID, start ticks)`.
 It has been smoke-tested with passwordless sudo against host BTF; a kernel
 that lacks a reviewed hook rejects the all-hook object before tracing starts.
 
-It deliberately does **not** qualify the completed collector yet. The loader
-must still load and receipt each hook independently as `attached`,
-`unsupported`, `attach-failed`, or `verifier-rejected`; it also needs typed
-element classification, the stable tracepoint/syscall plane, and the owned-VM
+The helper preflights every target in kernel BTF before loading, disables
+unsupported pairs, and receipts each hook as `attached`, `unsupported`,
+`attach-failed`, or `verifier-rejected` in the fixed stream. It deliberately
+does **not** qualify the completed collector yet: it still needs typed element
+classification, the stable tracepoint/syscall plane, and the owned-VM
 acceptance matrix. It must remain outside the selectable completed `landlock`
 path until those requirements are implemented.
 
