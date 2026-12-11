@@ -771,8 +771,8 @@ fn wait_for_core_ready(
                 stderr.startup_diagnostic(4096)?
             ));
         }
-        let prefix = stdout.startup_diagnostic(4096)?;
-        match core_protocol::startup_ready(prefix.as_bytes())? {
+        let prefix = stdout.startup_bytes(4096)?;
+        match core_protocol::startup_ready(&prefix)? {
             true => return Ok(()),
             false => (),
         }

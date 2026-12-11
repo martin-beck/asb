@@ -702,6 +702,11 @@ mod tests {
         bytes.extend(matrix(&mut sequence));
         assert_eq!(startup_ready(&bytes).unwrap(), true);
 
+        // Receipt timestamps are binary, not UTF-8 diagnostics.  A valid
+        // high byte must remain valid through the startup path.
+        bytes[31] = 0xff;
+        assert_eq!(startup_ready(&bytes).unwrap(), true);
+
         let incomplete = &bytes[..bytes.len() - (HEADER_BYTES + HOOK_RECEIPT_BYTES)];
         assert_eq!(startup_ready(incomplete).unwrap(), false);
 
