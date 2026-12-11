@@ -169,16 +169,24 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     if hooks.len() != EXPECTED_HOOK_RECEIPTS {
         return Err("Landlock CO-RE stream does not receipt every ABI-12 hook".into());
     }
-    final_receipt
-        .map(|integrity| Stream {
-            events,
-            hooks: hooks
-                .into_iter()
-                .map(|(hook_id, status)| HookReceipt { hook_id, status })
-                .collect(),
-            integrity,
-        })
-        .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".into())
+    let integrity = final_receipt
+        .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".to_string())?;
+    if integrity.ring_buffer_drops != 0
+        || integrity.correlation_overflows != 0
+        || integrity.unmatched_entries != 0
+        || integrity.lifecycle_gaps != 0
+        || integrity.reader_truncations != 0
+    {
+        return Err("Landlock CO-RE final integrity receipt is nonzero".into());
+    }
+    Ok(Stream {
+        events,
+        hooks: hooks
+            .into_iter()
+            .map(|(hook_id, status)| HookReceipt { hook_id, status })
+            .collect(),
+        integrity,
+    })
 }
 
 fn frame_kind(value: u16) -> Result<FrameKind, String> {
@@ -307,6 +315,14 @@ mod tests {
         let mut wrong_stream = frame(1, 1, 1, 1, &[]);
         wrong_stream.extend(matrix(&mut 1));
         assert!(decode(&wrong_stream).is_err());
+        let mut loss = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        loss.extend(matrix(&mut sequence));
+        sequence += 1;
+        let mut nonzero_integrity = [0; FINAL_BYTES];
+        nonzero_integrity[..8].copy_from_slice(&1u64.to_le_bytes());
+        loss.extend(frame(3, 0, sequence, 31, &nonzero_integrity));
+        assert!(decode(&loss).is_err());
     }
 
     #[test]
