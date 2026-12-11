@@ -623,7 +623,7 @@ fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collectors::adapters::landlock_filesystem_diagnostic::implementation::classification::UnixOperation;
+    use crate::collectors::adapters::landlock::implementation::classification::UnixOperation;
 
     fn frame(kind: u16, stream: u32, sequence: u64, monotonic_ns: u64, body: &[u8]) -> Vec<u8> {
         let mut frame = Vec::new();
