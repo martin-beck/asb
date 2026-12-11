@@ -15,6 +15,9 @@
 #define OPERATION_NONE 0
 #define OPERATION_CAPABILITY 1
 #define OPERATION_NAMESPACE 2
+#define OPERATION_OPEN 3
+#define OPERATION_IOCTL 4
+#define OPERATION_TRUNCATE 5
 
 struct task_lifetime {
     __u32 tgid;
@@ -303,10 +306,6 @@ SEC("fentry/" #name) int BPF_PROG(landlock_##name##_enter) { return enter_hook(i
 SEC("fexit/" #name) int BPF_PROG(landlock_##name##_exit, __VA_ARGS__, int result) { return exit_hook(id, result); }
 
 /* IDs are stable, inventory-ordered ABI-12 implementation hooks. */
-LANDLOCK_HOOK(hook_file_open, 1, struct file *file)
-LANDLOCK_HOOK(hook_file_truncate, 2, struct file *file)
-LANDLOCK_HOOK(hook_file_ioctl, 3, struct file *file, unsigned int cmd, unsigned long arg)
-LANDLOCK_HOOK(hook_file_ioctl_compat, 4, struct file *file, unsigned int cmd, unsigned long arg)
 LANDLOCK_HOOK(hook_move_mount, 5, const struct path *from_path, const struct path *to_path)
 LANDLOCK_HOOK(hook_path_link, 6, struct dentry *old_dentry, const struct path *new_dir, struct dentry *new_dentry)
 LANDLOCK_HOOK(hook_path_mkdir, 7, const struct path *dir, struct dentry *dentry, umode_t mode)
@@ -346,6 +345,73 @@ int BPF_PROG(landlock_hook_capable_exit, const struct cred *cred,
              struct user_namespace *ns, int cap, unsigned int opts, int result)
 {
     return exit_hook(28, result);
+}
+
+static __always_inline __u64 inode_mode(const struct inode *inode)
+{
+    return inode ? BPF_CORE_READ(inode, i_mode) : 0;
+}
+
+static __always_inline int enter_file_hook(__u16 hook_id, __u16 operation,
+                                           const struct file *file, __u64 value0)
+{
+    const struct inode *inode = file ? BPF_CORE_READ(file, f_inode) : NULL;
+    return enter_hook(hook_id, operation, value0,
+                      file ? BPF_CORE_READ(file, f_mode) : 0,
+                      file ? BPF_CORE_READ(file, f_flags) : 0,
+                      inode_mode(inode));
+}
+
+SEC("fentry/hook_file_open")
+int BPF_PROG(landlock_hook_file_open_enter, struct file *file)
+{
+    return enter_file_hook(1, OPERATION_OPEN, file, 0);
+}
+
+SEC("fexit/hook_file_open")
+int BPF_PROG(landlock_hook_file_open_exit, struct file *file, int result)
+{
+    return exit_hook(1, result);
+}
+
+SEC("fentry/hook_file_truncate")
+int BPF_PROG(landlock_hook_file_truncate_enter, struct file *file)
+{
+    return enter_file_hook(2, OPERATION_TRUNCATE, file, 0);
+}
+
+SEC("fexit/hook_file_truncate")
+int BPF_PROG(landlock_hook_file_truncate_exit, struct file *file, int result)
+{
+    return exit_hook(2, result);
+}
+
+SEC("fentry/hook_file_ioctl")
+int BPF_PROG(landlock_hook_file_ioctl_enter, struct file *file, unsigned int cmd,
+             unsigned long arg)
+{
+    return enter_file_hook(3, OPERATION_IOCTL, file, cmd);
+}
+
+SEC("fexit/hook_file_ioctl")
+int BPF_PROG(landlock_hook_file_ioctl_exit, struct file *file, unsigned int cmd,
+             unsigned long arg, int result)
+{
+    return exit_hook(3, result);
+}
+
+SEC("fentry/hook_file_ioctl_compat")
+int BPF_PROG(landlock_hook_file_ioctl_compat_enter, struct file *file,
+             unsigned int cmd, unsigned long arg)
+{
+    return enter_file_hook(4, OPERATION_IOCTL, file, cmd);
+}
+
+SEC("fexit/hook_file_ioctl_compat")
+int BPF_PROG(landlock_hook_file_ioctl_compat_exit, struct file *file,
+             unsigned int cmd, unsigned long arg, int result)
+{
+    return exit_hook(4, result);
 }
 
 static __always_inline int enter_namespace_hook(__u16 hook_id, const struct ns_common *ns)

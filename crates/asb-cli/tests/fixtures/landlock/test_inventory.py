@@ -85,6 +85,10 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("return enter_namespace_hook(33, ns);", document)
         hooks.extend(["namespace_init", "namespace_install"])
         identifiers.extend([32, 33])
+        self.assertIn("return enter_file_hook(1, OPERATION_OPEN, file, 0);", document)
+        self.assertIn("return enter_file_hook(3, OPERATION_IOCTL, file, cmd);", document)
+        hooks.extend(["file_open", "file_truncate", "file_ioctl", "file_ioctl_compat"])
+        identifiers.extend([1, 2, 3, 4])
         expected = sorted({
             hook for entry in json.loads(INVENTORY.read_text())["interfaces"]
             for hook in entry["hooks"]
