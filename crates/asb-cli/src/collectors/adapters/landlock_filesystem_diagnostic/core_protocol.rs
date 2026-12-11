@@ -15,7 +15,7 @@ const MAGIC: u32 = 0x4153_4c4c; // "ASLL"
 const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 32;
 const MAX_FRAMES: usize = 65_536;
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
 const EVENT_BYTES: usize = 80;
 const FINAL_BYTES: usize = 48;
 const HOOK_RECEIPT_BYTES: usize = 8;
@@ -379,7 +379,7 @@ fn dispatcher(hook_id: u16) -> Result<&'static str, String> {
         28 => Ok("capable"),
         29 => Ok("capset"),
         30 => Ok("mmap_addr"),
-        31 => Ok("vm_enough_memory_mm"),
+        31 => Ok("vm_enough_memory"),
         32 => Ok("namespace_init"),
         33 => Ok("namespace_install"),
         _ => Err("unknown Landlock CO-RE hook identifier".into()),
@@ -958,6 +958,18 @@ mod tests {
         usage.validate(&inventory).unwrap();
         assert_eq!(usage.dispatcher, "socket_connect");
         assert_eq!(usage.subsystem, Subsystem::Network);
+    }
+
+    #[test]
+    fn every_declared_inventory_hook_has_exactly_one_core_receipt_identifier() {
+        let inventory = Inventory::bundled().unwrap();
+        let declared = inventory.declared_hooks();
+        let ids = declared
+            .iter()
+            .map(|hook| hook_id(hook).unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids.len(), declared.len());
+        assert_eq!(ids, (1..=EXPECTED_HOOK_RECEIPTS as u16).collect());
     }
 
     #[test]

@@ -182,6 +182,7 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn('"/proc/sys/vm/mmap_min_addr"', reader)
         self.assertIn("mmap_minimum", program)
         self.assertIn("owner_tracking", reader)
+        self.assertIn("states[21].status = HOOK_UNSUPPORTED", reader)
 
 
 if __name__ == "__main__":

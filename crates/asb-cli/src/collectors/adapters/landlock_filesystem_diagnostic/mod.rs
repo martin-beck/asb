@@ -159,9 +159,12 @@ impl CollectorAdapter for LandlockCoreCollector {
         let mut bytes = Vec::new();
         context
             .stdout_reader()?
-            .take(64 * 1024 * 1024)
+            .take((core_protocol::MAX_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|error| format!("cannot read Landlock CO-RE capture: {error}"))?;
+        if bytes.len() > core_protocol::MAX_BYTES {
+            return Err("Landlock CO-RE capture exceeds the 64 MiB evidence bound".into());
+        }
         let stream = core_protocol::decode(&bytes)?;
         let inventory = inventory::Inventory::bundled()?;
         let mut events = Vec::with_capacity(stream.events.len());
@@ -201,6 +204,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                 "candidate_interface_events": state.events.iter().map(|(id, usage)| serde_json::json!({
                     "id": id,
                     "dispatcher": usage.dispatcher,
+                    "usage": usage,
                     "interfaces": usage.interfaces,
                     "entry_kernel_ns": usage.entry_kernel_ns,
                     "exit_kernel_ns": usage.exit_kernel_ns,

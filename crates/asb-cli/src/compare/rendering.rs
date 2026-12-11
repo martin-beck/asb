@@ -397,29 +397,32 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 )
             ));
         }
-        html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
+        html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Subsystem</th><th>Object</th><th>Actor</th><th>Source provenance</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
         for event in document["candidate_interface_events"]
             .as_array()
             .into_iter()
             .flatten()
         {
             html.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 report_u64(&event["id"]),
                 escape(event["dispatcher"].as_str().unwrap_or("Unavailable")),
                 escape(&serde_json::to_string(&event["interfaces"]).unwrap_or_default()),
+                escape(&serde_json::to_string(&event["usage"]["subsystem"]).unwrap_or_default()),
+                escape(&serde_json::to_string(&event["usage"]["object"]).unwrap_or_default()),
+                escape(&serde_json::to_string(&event["usage"]["actor"]).unwrap_or_default()),
+                escape(&serde_json::to_string(&event["usage"]["source_context"]).unwrap_or_default()),
                 report_u64(&event["entry_kernel_ns"]),
                 report_u64(&event["exit_kernel_ns"]),
                 report_i64(&event["observed_result"])
             ));
         }
         html.push_str("</tbody></table></div>");
+        let turn_collector = landlock_turn_collector(document);
         if let Some(turns) = row
             .collector_documents
             .get("turn-measurements")
-            .and_then(|document| {
-                document["collectors"]["landlock-filesystem-diagnostic"]["events"].as_array()
-            })
+            .and_then(|document| document["collectors"][turn_collector]["events"].as_array())
         {
             html.push_str(&format!("<p>Exclusively attributed completed-turn events: {}. See agent-turn-report.html for full per-turn and retained boundary evidence.</p>", turns.len()));
         }
@@ -439,6 +442,14 @@ fn landlock_qualification(
         "This is complete bounded CO-RE evidence for the declared reviewed surface."
     } else {
         "This is a diagnostic collector, not complete Landlock coverage."
+    }
+}
+
+fn landlock_turn_collector(document: &serde_json::Value) -> &'static str {
+    if document["collector"].as_str() == Some("landlock") {
+        "landlock"
+    } else {
+        "landlock-filesystem-diagnostic"
     }
 }
 
@@ -996,6 +1007,11 @@ mod tests {
                 &serde_json::json!({"status":"observed-incomplete"})
             )
             .contains("diagnostic")
+        );
+        assert_eq!(landlock_turn_collector(&complete), "landlock");
+        assert_eq!(
+            landlock_turn_collector(&diagnostic),
+            "landlock-filesystem-diagnostic"
         );
     }
 

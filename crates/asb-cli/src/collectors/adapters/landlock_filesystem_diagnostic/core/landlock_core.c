@@ -182,6 +182,10 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     states[index].status = has_hook(btf, hooks[index].name) ? HOOK_ATTACHED : HOOK_UNSUPPORTED;
   }
   bool owner_tracking = has_hook(btf, "file_set_fowner") && has_hook(btf, "file_free_security");
+  /* SIGIO provenance is part of hook_file_send_sigiotask evidence. Without
+   * both owner lifecycle hooks we must not certify a zero-use result. */
+  if (!owner_tracking)
+    states[21].status = HOOK_UNSUPPORTED;
   btf__free(btf);
   instance->object = bpf_object__open_file(path, NULL);
   if (!instance->object || libbpf_get_error(instance->object)) { instance->object = NULL; mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1; }
