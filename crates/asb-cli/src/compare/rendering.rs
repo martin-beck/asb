@@ -380,7 +380,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             .or(typed_events);
         let captured_events = document["captured_hook_events"]
             .as_u64()
-            .or_else(|| document["metrics"]["landlock.captured_events"].as_u64());
+            .or_else(|| report_count(&document["metrics"]["landlock.captured_events"]));
         html.push_str(&format!(
             "<p>Captured hook events: {}. Candidate interface events: {}.</p>",
             captured_events.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
@@ -508,6 +508,15 @@ fn report_u64(value: &serde_json::Value) -> String {
     value
         .as_u64()
         .map_or_else(|| "Unavailable".into(), |value| value.to_string())
+}
+
+fn report_count(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|value| value.is_finite() && *value >= 0.0 && value.fract() == 0.0)
+            .map(|value| value as u64)
+    })
 }
 
 fn report_json(value: Option<&serde_json::Value>) -> String {
