@@ -7,7 +7,9 @@
 
 use std::collections::BTreeMap;
 
-use super::classification::{Address, NetworkOperation, Operation};
+use super::classification::{Address, Classification, NetworkOperation, Operation};
+use super::events::{Object, ResultSemantics, SourceContext, TaskLifetime, Usage};
+use super::inventory::{Inventory, Subsystem};
 
 const MAGIC: u32 = 0x4153_4c4c; // "ASLL"
 const VERSION: u16 = 1;
@@ -199,6 +201,182 @@ impl Event {
             OPERATION_NONE => None,
             _ => None,
         }
+    }
+
+    /// Normalizes a complete, loss-free CO-RE frame into the same typed
+    /// evidence contract used by the legacy diagnostic collector. The helper
+    /// retains only numeric objects, never filesystem names or user payloads.
+    pub(super) fn usage(&self, inventory: &Inventory) -> Result<Option<Usage>, String> {
+        let Some(operation) = self.operation() else {
+            return Ok(None);
+        };
+        let interfaces = match operation.classify(inventory) {
+            Classification::Candidate(interfaces) => interfaces,
+            Classification::Exempt(_) => return Ok(None),
+            Classification::Unavailable(reason) => {
+                return Err(format!(
+                    "Landlock CO-RE event cannot be classified: {reason}"
+                ));
+            }
+        };
+        let (subsystem, object) = match &operation {
+            Operation::Network {
+                family,
+                protocol,
+                local_port,
+                ..
+            } => (
+                Subsystem::Network,
+                Object::Socket {
+                    family: *family,
+                    protocol: *protocol,
+                    port: None,
+                    local_port: Some(*local_port),
+                    inode: None,
+                    peer_inode: None,
+                },
+            ),
+            Operation::Namespace(namespace_type) => (
+                Subsystem::Namespaces,
+                Object::Namespace {
+                    namespace_type: *namespace_type,
+                    namespace_id: self.values[1],
+                },
+            ),
+            Operation::Capability(number) => (
+                Subsystem::Capabilities,
+                Object::Capability {
+                    number: *number,
+                    user_namespace_id: None,
+                },
+            ),
+            Operation::Capset { .. } | Operation::MmapAddress { .. } | Operation::MemoryReserve => {
+                (
+                    Subsystem::Capabilities,
+                    Object::Capability {
+                        number: match operation {
+                            Operation::Capset { .. } => 8,
+                            Operation::MmapAddress { .. } => 17,
+                            Operation::MemoryReserve => 21,
+                            _ => unreachable!(),
+                        },
+                        user_namespace_id: None,
+                    },
+                )
+            }
+            Operation::Ptrace { .. } | Operation::Signal { .. } | Operation::AsyncSignal { .. } => {
+                (
+                    Subsystem::Ipc,
+                    Object::Task {
+                        pid: self.pid,
+                        start_ticks: self.start_ticks,
+                        signal: (self.operation == OPERATION_SIGNAL)
+                            .then_some(self.values[2] as i32),
+                    },
+                )
+            }
+            Operation::AbstractUnix { .. } | Operation::ResolveUnix { .. } => (
+                Subsystem::Ipc,
+                Object::Socket {
+                    family: 1,
+                    protocol: 0,
+                    port: None,
+                    local_port: None,
+                    inode: None,
+                    peer_inode: None,
+                },
+            ),
+            _ => (
+                Subsystem::Filesystem,
+                Object::Filesystem {
+                    device: match operation {
+                        Operation::Make { device, .. } => device,
+                        Operation::Refer { source_device, .. } => source_device,
+                        _ => 0,
+                    },
+                    inode: 0,
+                    parent_inode: None,
+                    other_device: None,
+                    other_inode: None,
+                },
+            ),
+        };
+        let source_context = if self.operation == OPERATION_ASYNC_SIGNAL {
+            if self.values[1] == 0 {
+                return Err(
+                    "Landlock asynchronous signal has no owner registration timestamp".into(),
+                );
+            }
+            SourceContext::RegisteredFileOwner {
+                owner: TaskLifetime {
+                    pid: self.pid,
+                    tid: self.tid,
+                    start_ticks: self.start_ticks,
+                },
+                registered_kernel_ns: self.values[1],
+            }
+        } else {
+            SourceContext::AdmittedAgentTree
+        };
+        Ok(Some(Usage {
+            subsystem,
+            dispatcher: dispatcher(self.hook_id)?.into(),
+            actor: TaskLifetime {
+                pid: self.pid,
+                tid: self.tid,
+                start_ticks: self.start_ticks,
+            },
+            source_context,
+            entry_kernel_ns: self.entry_ns,
+            exit_kernel_ns: self.exit_ns,
+            observed_result: self.outcome.into(),
+            result_semantics: if self.hook_id == 31 {
+                ResultSemantics::MemoryAllocationAccounting
+            } else {
+                ResultSemantics::GenericSecurityDispatcher
+            },
+            interfaces,
+            object,
+        }))
+    }
+}
+
+fn dispatcher(hook_id: u16) -> Result<&'static str, String> {
+    match hook_id {
+        1 => Ok("file_open"),
+        2 => Ok("file_truncate"),
+        3 => Ok("file_ioctl"),
+        4 => Ok("file_ioctl_compat"),
+        5 => Ok("move_mount"),
+        6 => Ok("path_link"),
+        7 => Ok("path_mkdir"),
+        8 => Ok("path_mknod"),
+        9 => Ok("path_rename"),
+        10 => Ok("path_rmdir"),
+        11 => Ok("path_symlink"),
+        12 => Ok("path_truncate"),
+        13 => Ok("path_unlink"),
+        14 => Ok("sb_mount"),
+        15 => Ok("sb_pivotroot"),
+        16 => Ok("sb_remount"),
+        17 => Ok("sb_umount"),
+        18 => Ok("unix_find"),
+        19 => Ok("socket_bind"),
+        20 => Ok("socket_connect"),
+        21 => Ok("socket_sendmsg"),
+        22 => Ok("file_send_sigiotask"),
+        23 => Ok("ptrace_access_check"),
+        24 => Ok("ptrace_traceme"),
+        25 => Ok("task_kill"),
+        26 => Ok("unix_may_send"),
+        27 => Ok("unix_stream_connect"),
+        28 => Ok("capable"),
+        29 => Ok("capset"),
+        30 => Ok("mmap_addr"),
+        31 => Ok("vm_enough_memory_mm"),
+        32 => Ok("namespace_init"),
+        33 => Ok("namespace_install"),
+        _ => Err("unknown Landlock CO-RE hook identifier".into()),
     }
 }
 
@@ -676,6 +854,34 @@ mod tests {
                 owner_same_thread_group: false,
             })
         );
+    }
+
+    #[test]
+    fn converts_a_typed_core_event_to_valid_usage_evidence() {
+        let event = Event {
+            stream: 0,
+            sequence: 1,
+            monotonic_ns: 2,
+            hook_id: 20,
+            outcome: 0,
+            pid: 3,
+            tid: 4,
+            start_ticks: 5,
+            entry_ns: 6,
+            exit_ns: 7,
+            operation: OPERATION_NETWORK_CONNECT,
+            values: [
+                2 | (6 << 16) | (1 << 32),
+                2 | (443 << 16) | (0x0100_007f << 32),
+                0,
+                1,
+            ],
+        };
+        let inventory = Inventory::bundled().unwrap();
+        let usage = event.usage(&inventory).unwrap().unwrap();
+        usage.validate(&inventory).unwrap();
+        assert_eq!(usage.dispatcher, "socket_connect");
+        assert_eq!(usage.subsystem, Subsystem::Network);
     }
 
     #[test]
