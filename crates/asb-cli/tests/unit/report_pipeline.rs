@@ -278,7 +278,7 @@ fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_on
             "schema_version": 1,
             "collector": "landlock",
             "status": "completed",
-            "metrics": {"landlock.captured_events": 3}
+            "metrics": {"landlock.captured_events": 3.0}
         })
         .to_string(),
     );
