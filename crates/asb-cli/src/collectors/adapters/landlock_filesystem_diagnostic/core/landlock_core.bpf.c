@@ -14,6 +14,7 @@
 #define ROOT_SLOT 0
 #define OPERATION_NONE 0
 #define OPERATION_CAPABILITY 1
+#define OPERATION_NAMESPACE 2
 
 struct task_lifetime {
     __u32 tgid;
@@ -332,8 +333,6 @@ LANDLOCK_HOOK(hook_unix_stream_connect, 27, struct sock *sock, struct sock *othe
 LANDLOCK_HOOK(hook_capset, 29, struct cred *new, const struct cred *old, const kernel_cap_t *effective, const kernel_cap_t *inheritable, const kernel_cap_t *permitted)
 LANDLOCK_HOOK(hook_mmap_addr, 30, unsigned long addr)
 LANDLOCK_HOOK(hook_vm_enough_memory, 31, struct mm_struct *mm, long pages)
-LANDLOCK_HOOK(hook_namespace_init, 32, const struct ns_common *ns)
-LANDLOCK_HOOK(hook_namespace_install, 33, const struct nsset *nsset, const struct ns_common *ns)
 
 SEC("fentry/hook_capable")
 int BPF_PROG(landlock_hook_capable_enter, const struct cred *cred,
@@ -347,6 +346,40 @@ int BPF_PROG(landlock_hook_capable_exit, const struct cred *cred,
              struct user_namespace *ns, int cap, unsigned int opts, int result)
 {
     return exit_hook(28, result);
+}
+
+static __always_inline int enter_namespace_hook(__u16 hook_id, const struct ns_common *ns)
+{
+    if (!ns)
+        return enter_hook(hook_id, OPERATION_NAMESPACE, 0, 0, 0, 0);
+    return enter_hook(hook_id, OPERATION_NAMESPACE,
+                      BPF_CORE_READ(ns, ns_type), BPF_CORE_READ(ns, inum), 0, 0);
+}
+
+SEC("fentry/hook_namespace_init")
+int BPF_PROG(landlock_hook_namespace_init_enter, const struct ns_common *ns)
+{
+    return enter_namespace_hook(32, ns);
+}
+
+SEC("fexit/hook_namespace_init")
+int BPF_PROG(landlock_hook_namespace_init_exit, const struct ns_common *ns, int result)
+{
+    return exit_hook(32, result);
+}
+
+SEC("fentry/hook_namespace_install")
+int BPF_PROG(landlock_hook_namespace_install_enter, const struct nsset *nsset,
+             const struct ns_common *ns)
+{
+    return enter_namespace_hook(33, ns);
+}
+
+SEC("fexit/hook_namespace_install")
+int BPF_PROG(landlock_hook_namespace_install_exit, const struct nsset *nsset,
+             const struct ns_common *ns, int result)
+{
+    return exit_hook(33, result);
 }
 
 char LICENSE[] SEC("license") = "GPL";

@@ -81,6 +81,10 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("return enter_hook(28, OPERATION_CAPABILITY", document)
         hooks.append("capable")
         identifiers.append(28)
+        self.assertIn("return enter_namespace_hook(32, ns);", document)
+        self.assertIn("return enter_namespace_hook(33, ns);", document)
+        hooks.extend(["namespace_init", "namespace_install"])
+        identifiers.extend([32, 33])
         expected = sorted({
             hook for entry in json.loads(INVENTORY.read_text())["interfaces"]
             for hook in entry["hooks"]
@@ -104,6 +108,7 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("hook_path_rename, 9, const struct path *old_dir", document)
         self.assertIn("hook_capset, 29, struct cred *new", document)
         self.assertIn("BPF_PROG(landlock_hook_capable_exit, const struct cred *cred", document)
+        self.assertIn("BPF_PROG(landlock_hook_namespace_init_exit", document)
 
     def test_core_settles_task_exit_and_reader_checks_residual_maps(self):
         program = CORE.read_text()
