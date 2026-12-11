@@ -375,8 +375,15 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 .map_or(0, Vec::len)
         ));
         if let Some(coverage) = document.get("coverage") {
+            let complete = document["collector"].as_str() == Some("landlock")
+                && coverage["status"].as_str() == Some("observed-complete");
+            let qualification = if complete {
+                "This is complete bounded CO-RE evidence for the declared reviewed surface."
+            } else {
+                "This is a diagnostic collector, not complete Landlock coverage."
+            };
             html.push_str(&format!(
-                "<p><strong>Coverage status:</strong> {}. This is a diagnostic collector, not complete Landlock coverage.</p><details><summary>Coverage and qualification evidence</summary><pre>{}</pre></details>",
+                "<p><strong>Coverage status:</strong> {}. {qualification}</p><details><summary>Coverage and qualification evidence</summary><pre>{}</pre></details>",
                 escape(coverage["status"].as_str().unwrap_or("unavailable")),
                 escape(&serde_json::to_string_pretty(coverage).unwrap_or_default())
             ));

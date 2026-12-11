@@ -40,6 +40,7 @@ pub(super) static REGISTRY: &[&dyn CollectorAdapter] = &[
     &perfetto::ADAPTER,
     &flamegraph::ADAPTER,
     &bpftrace::ADAPTER,
+    &landlock_filesystem_diagnostic::CORE_ADAPTER,
     &landlock_filesystem_diagnostic::ADAPTER,
     &tool_calls::ADAPTER,
 ];

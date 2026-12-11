@@ -341,6 +341,12 @@ impl Event {
     }
 }
 
+pub(super) fn hook_id(name: &str) -> Result<u16, String> {
+    (1..=EXPECTED_HOOK_RECEIPTS as u16)
+        .find(|hook| dispatcher(*hook).is_ok_and(|dispatcher| dispatcher == name))
+        .ok_or_else(|| format!("unknown Landlock CO-RE dispatcher {name}"))
+}
+
 fn dispatcher(hook_id: u16) -> Result<&'static str, String> {
     match hook_id {
         1 => Ok("file_open"),
@@ -378,6 +384,55 @@ fn dispatcher(hook_id: u16) -> Result<&'static str, String> {
         33 => Ok("namespace_install"),
         _ => Err("unknown Landlock CO-RE hook identifier".into()),
     }
+}
+
+/// Validate the bounded attachment prefix before releasing the benchmark
+/// process. The complete stream still receives full validation at teardown.
+pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
+    let required = HEADER_BYTES
+        .checked_add(EXPECTED_HOOK_RECEIPTS.saturating_mul(HEADER_BYTES + HOOK_RECEIPT_BYTES))
+        .ok_or("Landlock CO-RE startup receipt size overflow")?;
+    if bytes.len() < required {
+        return Ok(false);
+    }
+    let mut offset = 0usize;
+    let mut sequence = 0u64;
+    for frame_index in 0..=EXPECTED_HOOK_RECEIPTS {
+        let header = bytes
+            .get(offset..offset + HEADER_BYTES)
+            .ok_or("truncated Landlock CO-RE startup frame")?;
+        if u32_at(header, 0)? != MAGIC || u16_at(header, 4)? != VERSION || u32_at(header, 12)? != 0
+        {
+            return Err("invalid Landlock CO-RE startup frame header".into());
+        }
+        sequence = sequence.saturating_add(1);
+        if u64_at(header, 16)? != sequence || u64_at(header, 24)? == 0 {
+            return Err("invalid Landlock CO-RE startup frame sequence".into());
+        }
+        let (kind, body_bytes) = if frame_index == 0 {
+            (FrameKind::Ready, 0)
+        } else {
+            (FrameKind::HookReceipt, HOOK_RECEIPT_BYTES)
+        };
+        if frame_kind(u16_at(header, 6)?)? != kind
+            || u32_at(header, 8)? as usize != HEADER_BYTES + body_bytes
+        {
+            return Err("invalid Landlock CO-RE startup frame kind or length".into());
+        }
+        if body_bytes != 0 {
+            let body = bytes
+                .get(offset + HEADER_BYTES..offset + HEADER_BYTES + body_bytes)
+                .ok_or("truncated Landlock CO-RE startup receipt")?;
+            let expected = u16::try_from(frame_index).expect("bounded hook receipt index");
+            if u16_at(body, 0)? != expected || hook_status(body[2])? != HookStatus::Attached {
+                return Err("Landlock CO-RE hook attachment is unavailable or failed".into());
+            }
+        }
+        offset = offset
+            .checked_add(HEADER_BYTES + body_bytes)
+            .ok_or("Landlock CO-RE startup offset overflow")?;
+    }
+    Ok(true)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -638,6 +693,22 @@ mod tests {
             Some(Operation::Capability(12))
         );
         assert_eq!(stream.integrity.ring_buffer_drops, 0);
+    }
+
+    #[test]
+    fn startup_requires_every_attached_receipt_before_process_release() {
+        let mut bytes = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        assert_eq!(startup_ready(&bytes).unwrap(), true);
+
+        let incomplete = &bytes[..bytes.len() - (HEADER_BYTES + HOOK_RECEIPT_BYTES)];
+        assert_eq!(startup_ready(incomplete).unwrap(), false);
+
+        let mut rejected = bytes;
+        let status_offset = HEADER_BYTES + (HOOK_RECEIPT_BYTES + HEADER_BYTES) + 2;
+        rejected[status_offset] = 3;
+        assert!(startup_ready(&rejected).is_err());
     }
 
     #[test]

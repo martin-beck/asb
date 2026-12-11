@@ -6,4 +6,4 @@
 #[path = "landlock_filesystem_diagnostic/mod.rs"]
 mod implementation;
 
-pub(crate) use implementation::ADAPTER;
+pub(crate) use implementation::{ADAPTER, CORE_ADAPTER};
