@@ -100,7 +100,11 @@ network or IPC access rights. Quiet logging never authorizes a denied use.
 6. Publish and review a PR, wait for required exact-head CI, merge, verify main
    and retain the runtime artifacts and supporting report.
 
-The collector implementation and its qualification remain in progress.
+The selectable `landlock` collector is the completed bounded CO-RE path. It
+requires all 33 reviewed ABI-12 implementation hooks and the auxiliary SIGIO
+owner-provenance hooks to attach before ASB releases the stopped agent root.
+The legacy `landlock-filesystem-diagnostic` selector remains intentionally
+incomplete and is retained only for diagnostic comparison.
 
 ## Turn custody and capture status
 
@@ -120,8 +124,8 @@ not qualified every declared hook, and network, IPC, capability, and namespace
 surfaces are not implemented. A missing diagnostic event is therefore never a
 zero-use result.
 
-The completed collector must use a bounded CO-RE eBPF program and a
-machine-readable ring-buffer reader. It must publish, per hook, one of
+The completed collector uses a bounded CO-RE eBPF program and a
+machine-readable ring-buffer reader. It publishes, per hook, one of
 `attached`, `unsupported`, `attach-failed`, `verifier-rejected`, or
 `unqualified`; it must also publish lifecycle custody, ring-buffer loss,
 per-CPU/drop counters, and root-clock proof. Only a zero-loss capture with
@@ -180,11 +184,12 @@ The helper needs three planes loaded before release of the root gate:
    `hook_*` implementation targets. Their in-flight key is task lifetime,
    hook ID, and bounded nesting depth; failure to allocate or retire that key
    increments a final integrity counter.
-3. Stable Landlock tracepoints and the three Landlock syscall pairs provide
-   denial and policy-lifecycle provenance. They do not substitute for the
-   result plane.
+3. Stable Landlock tracepoints and the three Landlock syscall pairs are
+   supplementary denial and policy-lifecycle provenance. They do not
+   substitute for the result plane and do not determine whether an interface
+   usage capture is complete.
 
-The repository currently contains a compiled transport foundation under
+The repository contains the completed transport under
 `crates/asb-cli/src/collectors/adapters/landlock_filesystem_diagnostic/core/`.
 Its object declares paired fentry/fexit programs for every reviewed ABI-12
 implementation hook, records a bounded nesting-aware correlation key, and
@@ -194,11 +199,12 @@ that lacks a reviewed hook rejects the all-hook object before tracing starts.
 
 The helper preflights every target in kernel BTF before loading, disables
 unsupported pairs, and receipts each hook as `attached`, `unsupported`,
-`attach-failed`, or `verifier-rejected` in the fixed stream. It deliberately
-does **not** qualify the completed collector yet: it still needs typed element
-classification, the stable tracepoint/syscall plane, and the owned-VM
-acceptance matrix. It must remain outside the selectable completed `landlock`
-path until those requirements are implemented.
+`attach-failed`, or `verifier-rejected` in the fixed stream. Typed element
+classification covers filesystem, network, IPC, capability, and namespace
+operations; each published event carries numeric object, actor, and source
+provenance data. Missing SIGIO owner lifecycle hooks make the corresponding
+interface hook unavailable, so no incomplete stream can publish a zero-use
+claim.
 
 The loader is required to report a matrix for every declared implementation
 hook: `attached`, `unsupported`, `attach-failed`, `verifier-rejected`, or
