@@ -99,6 +99,18 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("BPF_PROG(landlock_hook_vm_enough_memory_enter", document)
         hooks.extend(["capset", "mmap_addr", "vm_enough_memory"])
         identifiers.extend([29, 30, 31])
+        ipc = {
+            "ptrace_access_check": 23,
+            "ptrace_traceme": 24,
+            "task_kill": 25,
+            "unix_may_send": 26,
+            "unix_stream_connect": 27,
+        }
+        for hook, identifier in ipc.items():
+            self.assertIn(f'BPF_PROG(landlock_hook_{hook}_enter', document)
+            self.assertIn(f'return exit_hook({identifier}, result);', document)
+        hooks.extend(ipc)
+        identifiers.extend(ipc.values())
         typed = {
             "move_mount": 5,
             "path_link": 6,

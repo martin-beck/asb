@@ -29,6 +29,11 @@
 #define OPERATION_CAPSET 14
 #define OPERATION_MMAP_ADDRESS 15
 #define OPERATION_MEMORY_RESERVE 16
+#define OPERATION_PTRACE_ACCESS 17
+#define OPERATION_PTRACE_TRACEME 18
+#define OPERATION_SIGNAL 19
+#define OPERATION_ABSTRACT_UNIX_STREAM 20
+#define OPERATION_ABSTRACT_UNIX_DGRAM 21
 #define NETWORK_ADDRESS_PRESENT (1ULL << 0)
 #define ASB_AF_INET 2
 #define ASB_AF_INET6 10
@@ -326,11 +331,6 @@ SEC("fexit/" #name) int BPF_PROG(landlock_##name##_exit, __VA_ARGS__, int result
 
 /* IDs are stable, inventory-ordered ABI-12 implementation hooks. */
 LANDLOCK_HOOK(hook_file_send_sigiotask, 22, struct task_struct *tsk, struct fown_struct *fown, int signum)
-LANDLOCK_HOOK(hook_ptrace_access_check, 23, struct task_struct *child, unsigned int mode)
-LANDLOCK_HOOK(hook_ptrace_traceme, 24, struct task_struct *parent)
-LANDLOCK_HOOK(hook_task_kill, 25, struct task_struct *p, struct kernel_siginfo *info, int sig, const struct cred *cred)
-LANDLOCK_HOOK(hook_unix_may_send, 26, struct socket *sock, struct socket *other)
-LANDLOCK_HOOK(hook_unix_stream_connect, 27, struct sock *sock, struct sock *other, struct sock *newsk)
 
 SEC("fentry/hook_capable")
 int BPF_PROG(landlock_hook_capable_enter, const struct cred *cred,
@@ -385,6 +385,71 @@ int BPF_PROG(landlock_hook_vm_enough_memory_enter, struct mm_struct *mm, long pa
 SEC("fexit/hook_vm_enough_memory")
 int BPF_PROG(landlock_hook_vm_enough_memory_exit, struct mm_struct *mm, long pages, int result)
 { return exit_hook(31, result); }
+
+SEC("fentry/hook_ptrace_access_check")
+int BPF_PROG(landlock_hook_ptrace_access_check_enter, struct task_struct *child, unsigned int mode)
+{ return enter_hook(23, OPERATION_PTRACE_ACCESS, 0, 0, 0, 0); }
+SEC("fexit/hook_ptrace_access_check")
+int BPF_PROG(landlock_hook_ptrace_access_check_exit, struct task_struct *child, unsigned int mode, int result)
+{ return exit_hook(23, result); }
+
+SEC("fentry/hook_ptrace_traceme")
+int BPF_PROG(landlock_hook_ptrace_traceme_enter, struct task_struct *parent)
+{ return enter_hook(24, OPERATION_PTRACE_TRACEME, 1, 0, 0, 0); }
+SEC("fexit/hook_ptrace_traceme")
+int BPF_PROG(landlock_hook_ptrace_traceme_exit, struct task_struct *parent, int result)
+{ return exit_hook(24, result); }
+
+SEC("fentry/hook_task_kill")
+int BPF_PROG(landlock_hook_task_kill_enter, struct task_struct *target,
+             struct kernel_siginfo *info, int sig, const struct cred *cred)
+{
+    __u64 identity = bpf_get_current_pid_tgid();
+    __u32 current_tgid = identity >> 32;
+    return enter_hook(25, OPERATION_SIGNAL,
+                      target && BPF_CORE_READ(target, tgid) == current_tgid,
+                      cred != NULL, (__u64)(__s64)sig, 0);
+}
+SEC("fexit/hook_task_kill")
+int BPF_PROG(landlock_hook_task_kill_exit, struct task_struct *target,
+             struct kernel_siginfo *info, int sig, const struct cred *cred, int result)
+{ return exit_hook(25, result); }
+
+static __always_inline int abstract_unix_socket(const struct sock *sock)
+{
+    const struct unix_sock *unix = (const struct unix_sock *)sock;
+    const struct unix_address *address = sock ? BPF_CORE_READ(unix, addr) : NULL;
+    int length = address ? BPF_CORE_READ(address, len) : 0;
+    char first = 1;
+    if (!address || length < (int)(sizeof(struct sockaddr_un) + 1))
+        return 0;
+    if (bpf_probe_read_kernel(&first, sizeof(first), &address->name[0].sun_path[0]))
+        return 0;
+    return first == '\0';
+}
+
+SEC("fentry/hook_unix_stream_connect")
+int BPF_PROG(landlock_hook_unix_stream_connect_enter, struct sock *sock,
+             struct sock *other, struct sock *newsk)
+{ return enter_hook(27, OPERATION_ABSTRACT_UNIX_STREAM, abstract_unix_socket(other), 0, 0, 0); }
+SEC("fexit/hook_unix_stream_connect")
+int BPF_PROG(landlock_hook_unix_stream_connect_exit, struct sock *sock,
+             struct sock *other, struct sock *newsk, int result)
+{ return exit_hook(27, result); }
+
+SEC("fentry/hook_unix_may_send")
+int BPF_PROG(landlock_hook_unix_may_send_enter, struct socket *sock, struct socket *other)
+{
+    const struct sock *source = sock ? BPF_CORE_READ(sock, sk) : NULL;
+    const struct unix_sock *unix = (const struct unix_sock *)source;
+    const struct sock *peer = source ? BPF_CORE_READ(unix, peer) : NULL;
+    const struct sock *target = other ? BPF_CORE_READ(other, sk) : NULL;
+    return enter_hook(26, OPERATION_ABSTRACT_UNIX_DGRAM, abstract_unix_socket(target),
+                      peer == target, 0, 0);
+}
+SEC("fexit/hook_unix_may_send")
+int BPF_PROG(landlock_hook_unix_may_send_exit, struct socket *sock, struct socket *other, int result)
+{ return exit_hook(26, result); }
 
 static __always_inline __u64 inode_mode(const struct inode *inode)
 {

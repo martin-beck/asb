@@ -35,6 +35,11 @@ const OPERATION_RESOLVE_UNIX: u16 = 13;
 const OPERATION_CAPSET: u16 = 14;
 const OPERATION_MMAP_ADDRESS: u16 = 15;
 const OPERATION_MEMORY_RESERVE: u16 = 16;
+const OPERATION_PTRACE_ACCESS: u16 = 17;
+const OPERATION_PTRACE_TRACEME: u16 = 18;
+const OPERATION_SIGNAL: u16 = 19;
+const OPERATION_ABSTRACT_UNIX_STREAM: u16 = 20;
+const OPERATION_ABSTRACT_UNIX_DGRAM: u16 = 21;
 const NETWORK_ADDRESS_PRESENT: u64 = 1;
 const MSG_FASTOPEN: u64 = 0x2000_0000;
 
@@ -137,6 +142,23 @@ impl Event {
                 dac_minimum: self.values[1],
             }),
             OPERATION_MEMORY_RESERVE => Some(Operation::MemoryReserve),
+            OPERATION_PTRACE_ACCESS => Some(Operation::Ptrace { trace_me: false }),
+            OPERATION_PTRACE_TRACEME => Some(Operation::Ptrace { trace_me: true }),
+            OPERATION_SIGNAL => Some(Operation::Signal {
+                same_thread_group: self.values[0] != 0,
+                explicit_credentials: self.values[1] != 0,
+            }),
+            OPERATION_ABSTRACT_UNIX_STREAM | OPERATION_ABSTRACT_UNIX_DGRAM => {
+                Some(Operation::AbstractUnix {
+                    operation: if self.operation == OPERATION_ABSTRACT_UNIX_STREAM {
+                        super::classification::UnixOperation::StreamConnect
+                    } else {
+                        super::classification::UnixOperation::DatagramSend
+                    },
+                    abstract_peer: self.values[0] != 0,
+                    connected_datagram_peer: self.values[1] != 0,
+                })
+            }
             OPERATION_NETWORK_BIND | OPERATION_NETWORK_CONNECT | OPERATION_NETWORK_SEND => {
                 let socket = self.values[0];
                 let address = self.values[1];
@@ -364,6 +386,7 @@ fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collectors::adapters::landlock_filesystem_diagnostic::implementation::classification::UnixOperation;
 
     fn frame(kind: u16, stream: u32, sequence: u64, monotonic_ns: u64, body: &[u8]) -> Vec<u8> {
         let mut frame = Vec::new();
@@ -609,6 +632,34 @@ mod tests {
             ..unix
         };
         assert_eq!(reserve.operation(), Some(Operation::MemoryReserve));
+
+        let signal = Event {
+            hook_id: 25,
+            operation: OPERATION_SIGNAL,
+            values: [1, 0, 15, 0],
+            ..reserve.clone()
+        };
+        assert_eq!(
+            signal.operation(),
+            Some(Operation::Signal {
+                same_thread_group: true,
+                explicit_credentials: false,
+            })
+        );
+        let unix = Event {
+            hook_id: 26,
+            operation: OPERATION_ABSTRACT_UNIX_DGRAM,
+            values: [1, 1, 0, 0],
+            ..reserve
+        };
+        assert_eq!(
+            unix.operation(),
+            Some(Operation::AbstractUnix {
+                operation: UnixOperation::DatagramSend,
+                abstract_peer: true,
+                connected_datagram_peer: true,
+            })
+        );
     }
 
     #[test]
