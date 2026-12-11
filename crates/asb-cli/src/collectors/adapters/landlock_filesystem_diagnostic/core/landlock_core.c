@@ -16,7 +16,7 @@
 #define VERSION 1U
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
-#define MAX_LINKS (3U + HOOK_COUNT * 2U)
+#define MAX_LINKS (5U + HOOK_COUNT * 2U)
 
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; } __attribute__((packed));
@@ -99,17 +99,20 @@ static bool lifecycle_name(const char *name) {
   return !strcmp(name, "landlock_admit_fork") || !strcmp(name, "landlock_admit_exec") ||
     !strcmp(name, "landlock_release_exit");
 }
+static bool auxiliary_name(const char *name) {
+  return !strcmp(name, "landlock_file_owner_register") || !strcmp(name, "landlock_file_owner_release");
+}
 static bool hook_name(const char *name, const char *hook) {
   char enter[128], exit[128];
   snprintf(enter, sizeof(enter), "landlock_hook_%s_enter", hook);
   snprintf(exit, sizeof(exit), "landlock_hook_%s_exit", hook);
   return !strcmp(name, enter) || !strcmp(name, exit);
 }
-static int configure_autoload(struct bpf_object *object, const struct hook_state states[HOOK_COUNT]) {
+static int configure_autoload(struct bpf_object *object, const struct hook_state states[HOOK_COUNT], bool owner_tracking) {
   struct bpf_program *program;
   bpf_object__for_each_program(program, object) {
     const char *name = bpf_program__name(program);
-    bool enabled = lifecycle_name(name);
+    bool enabled = lifecycle_name(name) || (owner_tracking && auxiliary_name(name));
     for (size_t index = 0; !enabled && index < HOOK_COUNT; index++)
       enabled = states[index].status == HOOK_ATTACHED && hook_name(name, states[index].spec.name);
     if (bpf_program__set_autoload(program, enabled)) return -1;
@@ -178,10 +181,11 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   for (size_t index = 0; index < HOOK_COUNT; index++) {
     states[index].status = has_hook(btf, hooks[index].name) ? HOOK_ATTACHED : HOOK_UNSUPPORTED;
   }
+  bool owner_tracking = has_hook(btf, "file_set_fowner") && has_hook(btf, "file_free_security");
   btf__free(btf);
   instance->object = bpf_object__open_file(path, NULL);
   if (!instance->object || libbpf_get_error(instance->object)) { instance->object = NULL; mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1; }
-  if (configure_autoload(instance->object, states) || bpf_object__load(instance->object)) {
+  if (configure_autoload(instance->object, states, owner_tracking) || bpf_object__load(instance->object)) {
     mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1;
   }
   if (seed(instance->object, root, base, minimum)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
@@ -190,6 +194,11 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle[index]))) {
       mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1;
     }
+  if (owner_tracking &&
+      (attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_register")) ||
+       attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_release")))) {
+    mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1;
+  }
   for (size_t index = 0; index < HOOK_COUNT; index++) {
     if (states[index].status != HOOK_ATTACHED) continue;
     char enter[128], exit[128];

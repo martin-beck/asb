@@ -99,6 +99,10 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("BPF_PROG(landlock_hook_vm_enough_memory_enter", document)
         hooks.extend(["capset", "mmap_addr", "vm_enough_memory"])
         identifiers.extend([29, 30, 31])
+        self.assertIn("BPF_PROG(landlock_hook_file_send_sigiotask_enter", document)
+        self.assertIn("return exit_async_signal(result);", document)
+        hooks.append("file_send_sigiotask")
+        identifiers.append(22)
         ipc = {
             "ptrace_access_check": 23,
             "ptrace_traceme": 24,
@@ -165,6 +169,9 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         program = CORE.read_text()
         reader = (CORE.parent / "landlock_core.c").read_text()
         self.assertIn("release_task(task);", program)
+        self.assertIn("landlock_file_owner_register", program)
+        self.assertIn("landlock_file_owner_release", program)
+        self.assertIn("file_owners", program)
         self.assertIn("bpf_map_delete_elem(&inflight, &key) == 0", program)
         self.assertIn("count_entries(inflight)", reader)
         self.assertIn("count_entries(depths)", reader)
@@ -174,6 +181,7 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("uint32_t length, stream", reader)
         self.assertIn('"/proc/sys/vm/mmap_min_addr"', reader)
         self.assertIn("mmap_minimum", program)
+        self.assertIn("owner_tracking", reader)
 
 
 if __name__ == "__main__":

@@ -40,6 +40,7 @@ const OPERATION_PTRACE_TRACEME: u16 = 18;
 const OPERATION_SIGNAL: u16 = 19;
 const OPERATION_ABSTRACT_UNIX_STREAM: u16 = 20;
 const OPERATION_ABSTRACT_UNIX_DGRAM: u16 = 21;
+const OPERATION_ASYNC_SIGNAL: u16 = 22;
 const NETWORK_ADDRESS_PRESENT: u64 = 1;
 const MSG_FASTOPEN: u64 = 0x2000_0000;
 
@@ -159,6 +160,9 @@ impl Event {
                     connected_datagram_peer: self.values[1] != 0,
                 })
             }
+            OPERATION_ASYNC_SIGNAL => Some(Operation::AsyncSignal {
+                owner_same_thread_group: self.values[0] != 0,
+            }),
             OPERATION_NETWORK_BIND | OPERATION_NETWORK_CONNECT | OPERATION_NETWORK_SEND => {
                 let socket = self.values[0];
                 let address = self.values[1];
@@ -658,6 +662,18 @@ mod tests {
                 operation: UnixOperation::DatagramSend,
                 abstract_peer: true,
                 connected_datagram_peer: true,
+            })
+        );
+        let async_signal = Event {
+            hook_id: 22,
+            operation: OPERATION_ASYNC_SIGNAL,
+            values: [0, 99, 0, 0],
+            ..unix
+        };
+        assert_eq!(
+            async_signal.operation(),
+            Some(Operation::AsyncSignal {
+                owner_same_thread_group: false,
             })
         );
     }

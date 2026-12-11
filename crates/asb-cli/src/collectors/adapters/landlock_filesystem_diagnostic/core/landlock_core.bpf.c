@@ -34,6 +34,7 @@
 #define OPERATION_SIGNAL 19
 #define OPERATION_ABSTRACT_UNIX_STREAM 20
 #define OPERATION_ABSTRACT_UNIX_DGRAM 21
+#define OPERATION_ASYNC_SIGNAL 22
 #define NETWORK_ADDRESS_PRESENT (1ULL << 0)
 #define ASB_AF_INET 2
 #define ASB_AF_INET6 10
@@ -41,6 +42,12 @@
 struct task_lifetime {
     __u32 tgid;
     __u64 start_ticks;
+};
+struct file_owner {
+    __u32 pid;
+    __u32 tid;
+    __u64 start_ticks;
+    __u64 registered_ns;
 };
 struct time_base {
     __u64 ticks_per_second;
@@ -67,6 +74,7 @@ struct pending {
     __u16 operation;
     __u16 flags;
     __u32 reserved;
+    __u64 actor_start_ticks;
     __u64 values[4];
 };
 struct event {
@@ -98,6 +106,7 @@ struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, _
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u32); __type(value, struct task_lifetime); } admitted_tasks SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 32768); __type(key, struct depth_key); __type(value, __u8); } depths SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 65536); __type(key, struct pending_key); __type(value, struct pending); } inflight SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u64); __type(value, struct file_owner); } file_owners SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct integrity); } integrity SEC(".maps");
 
 static __always_inline struct integrity *receipt(void)
@@ -117,22 +126,31 @@ static __always_inline __u64 task_start_ticks(struct task_struct *task)
         + (BPF_CORE_READ(task, start_boottime) % 1000000000ULL) * base->ticks_per_second / 1000000000ULL;
 }
 
-static __always_inline int admitted_current(struct task_lifetime *identity)
+static __always_inline int current_identity(struct task_lifetime *identity)
 {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 tgid = pid_tgid >> 32;
     __u32 tid = (__u32)pid_tgid;
     struct task_struct *task = (struct task_struct *)bpf_get_current_task_btf();
-    __u32 index = ROOT_SLOT;
-    struct task_lifetime *root;
-    struct task_lifetime *admitted;
     if (!task)
         return 0;
     identity->tgid = tgid;
     identity->start_ticks = task_start_ticks(task);
+    return identity->start_ticks != 0;
+}
+
+static __always_inline int admitted_current(struct task_lifetime *identity)
+{
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u32 tid = (__u32)pid_tgid;
+    __u32 index = ROOT_SLOT;
+    struct task_lifetime *root;
+    struct task_lifetime *admitted;
+    if (!current_identity(identity))
+        return 0;
     root = bpf_map_lookup_elem(&root_task, &index);
     admitted = bpf_map_lookup_elem(&admitted_tasks, &tid);
-    return identity->start_ticks && admitted && admitted->tgid == tgid
+    return admitted && admitted->tgid == identity->tgid
         && admitted->start_ticks == identity->start_ticks
         && (!root || tid != root->tgid || root->start_ticks == identity->start_ticks);
 }
@@ -174,6 +192,7 @@ static __always_inline int enter_hook(__u16 hook_id, __u16 operation, __u64 valu
     pending.pid = identity.tgid;
     pending.tid = key.tid;
     pending.operation = operation;
+    pending.actor_start_ticks = identity.start_ticks;
     pending.values[0] = value0;
     pending.values[1] = value1;
     pending.values[2] = value2;
@@ -226,11 +245,120 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
             record->pid = pending->pid;
             record->tid = pending->tid;
             record->pad = 0;
-            record->start_ticks = identity.start_ticks;
+            record->start_ticks = pending->actor_start_ticks;
             record->entry_ns = pending->entry_ns;
             record->exit_ns = bpf_ktime_get_ns();
             record->operation = pending->operation;
             record->flags = pending->flags;
+            record->reserved = 0;
+            record->values[0] = pending->values[0];
+            record->values[1] = pending->values[1];
+            record->values[2] = pending->values[2];
+            record->values[3] = pending->values[3];
+            bpf_ringbuf_submit(record, 0);
+        }
+        bpf_map_delete_elem(&inflight, &key);
+    }
+    if (*depth == 1)
+        bpf_map_delete_elem(&depths, &depth_key);
+    else {
+        __u8 previous = *depth - 1;
+        bpf_map_update_elem(&depths, &depth_key, &previous, BPF_ANY);
+    }
+    return 0;
+}
+
+static __always_inline int enter_async_signal(struct task_struct *target,
+                                              struct fown_struct *fown)
+{
+    struct task_lifetime delivery = {};
+    struct depth_key depth_key = {};
+    struct pending_key key = {};
+    struct pending pending = {};
+    struct file_owner *owner;
+    struct file *file = fown ? BPF_CORE_READ(fown, file) : NULL;
+    __u64 file_key = (__u64)file;
+    __u8 *depth;
+    __u8 next;
+    __u64 pid_tgid;
+
+    if (!file || !current_identity(&delivery))
+        return 0;
+    owner = bpf_map_lookup_elem(&file_owners, &file_key);
+    if (!owner)
+        return 0;
+    pid_tgid = bpf_get_current_pid_tgid();
+    depth_key.tid = (__u32)pid_tgid;
+    depth_key.start_ticks = delivery.start_ticks;
+    depth_key.hook_id = 22;
+    depth = bpf_map_lookup_elem(&depths, &depth_key);
+    next = depth ? *depth + 1 : 1;
+    if (!next || next > MAX_DEPTH || bpf_map_update_elem(&depths, &depth_key, &next, BPF_ANY)) {
+        struct integrity *stats = receipt();
+        if (stats) __sync_fetch_and_add(&stats->correlation_overflows, 1);
+        return 0;
+    }
+    key.tid = depth_key.tid;
+    key.start_ticks = delivery.start_ticks;
+    key.hook_id = 22;
+    key.depth = next;
+    pending.entry_ns = bpf_ktime_get_ns();
+    pending.pid = owner->pid;
+    pending.tid = owner->tid;
+    pending.actor_start_ticks = owner->start_ticks;
+    pending.operation = OPERATION_ASYNC_SIGNAL;
+    pending.values[0] = target && BPF_CORE_READ(target, tgid) == owner->pid;
+    pending.values[1] = owner->registered_ns;
+    if (bpf_map_update_elem(&inflight, &key, &pending, BPF_NOEXIST)) {
+        struct integrity *stats = receipt();
+        if (stats) __sync_fetch_and_add(&stats->correlation_overflows, 1);
+        bpf_map_delete_elem(&depths, &depth_key);
+    }
+    return 0;
+}
+
+static __always_inline int exit_async_signal(__s16 outcome)
+{
+    struct task_lifetime delivery = {};
+    struct depth_key depth_key = {};
+    struct pending_key key = {};
+    struct pending *pending;
+    __u8 *depth;
+    __u64 pid_tgid;
+
+    if (!current_identity(&delivery))
+        return 0;
+    pid_tgid = bpf_get_current_pid_tgid();
+    depth_key.tid = (__u32)pid_tgid;
+    depth_key.start_ticks = delivery.start_ticks;
+    depth_key.hook_id = 22;
+    depth = bpf_map_lookup_elem(&depths, &depth_key);
+    if (!depth || !*depth)
+        return 0;
+    key.tid = depth_key.tid;
+    key.start_ticks = delivery.start_ticks;
+    key.hook_id = 22;
+    key.depth = *depth;
+    pending = bpf_map_lookup_elem(&inflight, &key);
+    if (!pending) {
+        struct integrity *stats = receipt();
+        if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+    } else {
+        struct event *record = bpf_ringbuf_reserve(&events, sizeof(*record), 0);
+        if (!record) {
+            struct integrity *stats = receipt();
+            if (stats) __sync_fetch_and_add(&stats->ring_drops, 1);
+        } else {
+            record->hook_id = 22;
+            record->outcome = outcome;
+            record->pid = pending->pid;
+            record->tid = pending->tid;
+            record->pad = 0;
+            record->start_ticks = pending->actor_start_ticks;
+            record->entry_ns = pending->entry_ns;
+            record->exit_ns = bpf_ktime_get_ns();
+            record->operation = pending->operation;
+            record->flags = 0;
             record->reserved = 0;
             record->values[0] = pending->values[0];
             record->values[1] = pending->values[1];
@@ -330,7 +458,6 @@ SEC("fentry/" #name) int BPF_PROG(landlock_##name##_enter) { return enter_hook(i
 SEC("fexit/" #name) int BPF_PROG(landlock_##name##_exit, __VA_ARGS__, int result) { return exit_hook(id, result); }
 
 /* IDs are stable, inventory-ordered ABI-12 implementation hooks. */
-LANDLOCK_HOOK(hook_file_send_sigiotask, 22, struct task_struct *tsk, struct fown_struct *fown, int signum)
 
 SEC("fentry/hook_capable")
 int BPF_PROG(landlock_hook_capable_enter, const struct cred *cred,
@@ -392,6 +519,45 @@ int BPF_PROG(landlock_hook_ptrace_access_check_enter, struct task_struct *child,
 SEC("fexit/hook_ptrace_access_check")
 int BPF_PROG(landlock_hook_ptrace_access_check_exit, struct task_struct *child, unsigned int mode, int result)
 { return exit_hook(23, result); }
+
+SEC("fentry/hook_file_send_sigiotask")
+int BPF_PROG(landlock_hook_file_send_sigiotask_enter, struct task_struct *target,
+             struct fown_struct *fown, int signum)
+{ return enter_async_signal(target, fown); }
+SEC("fexit/hook_file_send_sigiotask")
+int BPF_PROG(landlock_hook_file_send_sigiotask_exit, struct task_struct *target,
+             struct fown_struct *fown, int signum, int result)
+{ return exit_async_signal(result); }
+
+SEC("fentry/hook_file_set_fowner")
+int BPF_PROG(landlock_file_owner_register, struct file *file)
+{
+    struct task_lifetime identity = {};
+    struct file_owner owner = {};
+    __u64 key = (__u64)file;
+    __u64 pid_tgid;
+    if (!file || !admitted_current(&identity))
+        return 0;
+    pid_tgid = bpf_get_current_pid_tgid();
+    owner.pid = identity.tgid;
+    owner.tid = (__u32)pid_tgid;
+    owner.start_ticks = identity.start_ticks;
+    owner.registered_ns = bpf_ktime_get_ns();
+    if (bpf_map_update_elem(&file_owners, &key, &owner, BPF_ANY)) {
+        struct integrity *stats = receipt();
+        if (stats) __sync_fetch_and_add(&stats->correlation_overflows, 1);
+    }
+    return 0;
+}
+
+SEC("fentry/hook_file_free_security")
+int BPF_PROG(landlock_file_owner_release, struct file *file)
+{
+    __u64 key = (__u64)file;
+    if (file)
+        bpf_map_delete_elem(&file_owners, &key);
+    return 0;
+}
 
 SEC("fentry/hook_ptrace_traceme")
 int BPF_PROG(landlock_hook_ptrace_traceme_enter, struct task_struct *parent)
