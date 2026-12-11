@@ -61,7 +61,9 @@ static int emit(uint16_t kind, const void *body, uint32_t size) {
   uint64_t timestamp = monotonic_ns();
   if (!timestamp) return -1;
   struct header h = { MAGIC, VERSION, kind, sizeof(h) + size, 0, ++sequence, timestamp };
-  return fwrite(&h, sizeof(h), 1, stdout) == 1 && (!size || fwrite(body, size, 1, stdout) == 1) ? 0 : -1;
+  if (fwrite(&h, sizeof(h), 1, stdout) != 1 || (size && fwrite(body, size, 1, stdout) != 1)) return -1;
+  /* The parent consumes a ready frame before it resumes the admitted root. */
+  return fflush(stdout) == 0 ? 0 : -1;
 }
 static int receive(void *ctx, void *data, size_t size) {
   struct reader *reader = ctx;
@@ -220,7 +222,6 @@ int main(int argc, char **argv) {
   if (instance.object) drain_and_receipt(&instance, &total, &reader);
   total.reader_truncations += reader.truncations;
   if (emit(3, &total, sizeof(total))) goto fail;
-  fflush(stdout);
   close_instance(&instance);
   return 0;
 fail:

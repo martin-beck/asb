@@ -89,6 +89,11 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("sched_process_exit", document)
         self.assertNotIn("security_", document)
 
+    def test_core_protocol_flushes_each_frame_for_a_waiting_parent(self):
+        document = (CORE.parent / "landlock_core.c").read_text()
+        self.assertIn("return fflush(stdout) == 0 ? 0 : -1;", document)
+        self.assertNotIn("if (emit(3, &total, sizeof(total))) goto fail;\n  fflush(stdout);", document)
+
 
 if __name__ == "__main__":
     unittest.main()
