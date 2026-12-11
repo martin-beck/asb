@@ -18,6 +18,12 @@
 #define OPERATION_OPEN 3
 #define OPERATION_IOCTL 4
 #define OPERATION_TRUNCATE 5
+#define OPERATION_NETWORK_BIND 6
+#define OPERATION_NETWORK_CONNECT 7
+#define OPERATION_NETWORK_SEND 8
+#define NETWORK_ADDRESS_PRESENT (1ULL << 0)
+#define ASB_AF_INET 2
+#define ASB_AF_INET6 10
 
 struct task_lifetime {
     __u32 tgid;
@@ -320,9 +326,6 @@ LANDLOCK_HOOK(hook_sb_pivotroot, 15, const struct path *old_path, const struct p
 LANDLOCK_HOOK(hook_sb_remount, 16, struct super_block *sb, void *mnt_opts)
 LANDLOCK_HOOK(hook_sb_umount, 17, struct vfsmount *mnt, int flags)
 LANDLOCK_HOOK(hook_unix_find, 18, const struct path *path, struct sock *other, int flags)
-LANDLOCK_HOOK(hook_socket_bind, 19, struct socket *sock, struct sockaddr *address, int addrlen)
-LANDLOCK_HOOK(hook_socket_connect, 20, struct socket *sock, struct sockaddr *address, int addrlen)
-LANDLOCK_HOOK(hook_socket_sendmsg, 21, struct socket *sock, struct msghdr *msg, int size)
 LANDLOCK_HOOK(hook_file_send_sigiotask, 22, struct task_struct *tsk, struct fown_struct *fown, int signum)
 LANDLOCK_HOOK(hook_ptrace_access_check, 23, struct task_struct *child, unsigned int mode)
 LANDLOCK_HOOK(hook_ptrace_traceme, 24, struct task_struct *parent)
@@ -412,6 +415,82 @@ int BPF_PROG(landlock_hook_file_ioctl_compat_exit, struct file *file,
              unsigned int cmd, unsigned long arg, int result)
 {
     return exit_hook(4, result);
+}
+
+static __always_inline int enter_socket_hook(__u16 hook_id, __u16 operation,
+                                             const struct socket *sock,
+                                             const struct sockaddr *address,
+                                             __u64 message_flags)
+{
+    const struct sock *sk = sock ? BPF_CORE_READ(sock, sk) : NULL;
+    __u16 address_family = 0;
+    __u16 address_port = 0;
+    __u32 address_v4 = 0;
+    __u64 flags = message_flags;
+    if (address) {
+        flags |= NETWORK_ADDRESS_PRESENT;
+        if (bpf_probe_read_kernel(&address_family, sizeof(address_family), &address->sa_family))
+            address_family = 0;
+        if (address_family == ASB_AF_INET) {
+            const struct sockaddr_in *v4 = (const struct sockaddr_in *)address;
+            bpf_probe_read_kernel(&address_port, sizeof(address_port), &v4->sin_port);
+            bpf_probe_read_kernel(&address_v4, sizeof(address_v4), &v4->sin_addr.s_addr);
+        } else if (address_family == ASB_AF_INET6) {
+            const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)address;
+            bpf_probe_read_kernel(&address_port, sizeof(address_port), &v6->sin6_port);
+        }
+    }
+    return enter_hook(hook_id, operation,
+                      sk ? ((__u64)BPF_CORE_READ(sk, __sk_common.skc_family) |
+                            ((__u64)BPF_CORE_READ(sk, sk_protocol) << 16) |
+                            ((__u64)BPF_CORE_READ(sk, sk_type) << 32)) : 0,
+                      (__u64)address_family | ((__u64)__builtin_bswap16(address_port) << 16) |
+                          ((__u64)address_v4 << 32),
+                      sk ? BPF_CORE_READ(sk, __sk_common.skc_num) : 0, flags);
+}
+
+SEC("fentry/hook_socket_bind")
+int BPF_PROG(landlock_hook_socket_bind_enter, struct socket *sock,
+             struct sockaddr *address, int addrlen)
+{
+    return enter_socket_hook(19, OPERATION_NETWORK_BIND, sock, address, 0);
+}
+
+SEC("fexit/hook_socket_bind")
+int BPF_PROG(landlock_hook_socket_bind_exit, struct socket *sock,
+             struct sockaddr *address, int addrlen, int result)
+{
+    return exit_hook(19, result);
+}
+
+SEC("fentry/hook_socket_connect")
+int BPF_PROG(landlock_hook_socket_connect_enter, struct socket *sock,
+             struct sockaddr *address, int addrlen)
+{
+    return enter_socket_hook(20, OPERATION_NETWORK_CONNECT, sock, address, 0);
+}
+
+SEC("fexit/hook_socket_connect")
+int BPF_PROG(landlock_hook_socket_connect_exit, struct socket *sock,
+             struct sockaddr *address, int addrlen, int result)
+{
+    return exit_hook(20, result);
+}
+
+SEC("fentry/hook_socket_sendmsg")
+int BPF_PROG(landlock_hook_socket_sendmsg_enter, struct socket *sock,
+             struct msghdr *msg, int size)
+{
+    return enter_socket_hook(21, OPERATION_NETWORK_SEND, sock,
+                             msg ? BPF_CORE_READ(msg, msg_name) : NULL,
+                             msg ? BPF_CORE_READ(msg, msg_flags) : 0);
+}
+
+SEC("fexit/hook_socket_sendmsg")
+int BPF_PROG(landlock_hook_socket_sendmsg_exit, struct socket *sock,
+             struct msghdr *msg, int size, int result)
+{
+    return exit_hook(21, result);
 }
 
 static __always_inline int enter_namespace_hook(__u16 hook_id, const struct ns_common *ns)

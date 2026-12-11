@@ -89,6 +89,11 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("return enter_file_hook(3, OPERATION_IOCTL, file, cmd);", document)
         hooks.extend(["file_open", "file_truncate", "file_ioctl", "file_ioctl_compat"])
         identifiers.extend([1, 2, 3, 4])
+        self.assertIn("return enter_socket_hook(19, OPERATION_NETWORK_BIND", document)
+        self.assertIn("return enter_socket_hook(20, OPERATION_NETWORK_CONNECT", document)
+        self.assertIn("return enter_socket_hook(21, OPERATION_NETWORK_SEND", document)
+        hooks.extend(["socket_bind", "socket_connect", "socket_sendmsg"])
+        identifiers.extend([19, 20, 21])
         expected = sorted({
             hook for entry in json.loads(INVENTORY.read_text())["interfaces"]
             for hook in entry["hooks"]
