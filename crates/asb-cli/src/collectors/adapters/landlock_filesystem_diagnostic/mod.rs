@@ -776,9 +776,8 @@ fn wait_for_core_ready(
             ));
         }
         let prefix = stdout.startup_bytes(4096)?;
-        match core_protocol::startup_ready(&prefix)? {
-            true => return Ok(()),
-            false => (),
+        if core_protocol::startup_ready(&prefix)? {
+            return Ok(());
         }
         if std::time::Instant::now() >= deadline {
             return Err("timed out waiting for the CO-RE attachment receipt".into());

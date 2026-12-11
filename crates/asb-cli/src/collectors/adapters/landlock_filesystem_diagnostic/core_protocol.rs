@@ -700,15 +700,15 @@ mod tests {
         let mut bytes = frame(1, 0, 1, 1, &[]);
         let mut sequence = 1;
         bytes.extend(matrix(&mut sequence));
-        assert_eq!(startup_ready(&bytes).unwrap(), true);
+        assert!(startup_ready(&bytes).unwrap());
 
         // Receipt timestamps are binary, not UTF-8 diagnostics.  A valid
         // high byte must remain valid through the startup path.
         bytes[31] = 0xff;
-        assert_eq!(startup_ready(&bytes).unwrap(), true);
+        assert!(startup_ready(&bytes).unwrap());
 
         let incomplete = &bytes[..bytes.len() - (HEADER_BYTES + HOOK_RECEIPT_BYTES)];
-        assert_eq!(startup_ready(incomplete).unwrap(), false);
+        assert!(!startup_ready(incomplete).unwrap());
 
         let mut rejected = bytes;
         let status_offset = HEADER_BYTES + (HOOK_RECEIPT_BYTES + HEADER_BYTES) + 2;
@@ -978,10 +978,7 @@ mod tests {
         let path = std::env::var_os("ASB_LANDLOCK_CORE_CAPTURE")
             .expect("set ASB_LANDLOCK_CORE_CAPTURE to a completed helper stream");
         let bytes = std::fs::read(path).expect("read helper stream");
-        assert_eq!(
-            startup_ready(&bytes).expect("validate helper startup receipt"),
-            true
-        );
+        assert!(startup_ready(&bytes).expect("validate helper startup receipt"));
         let stream = decode(&bytes).expect("decode complete helper stream");
         assert_eq!(stream.hooks.len(), EXPECTED_HOOK_RECEIPTS);
         assert!(
