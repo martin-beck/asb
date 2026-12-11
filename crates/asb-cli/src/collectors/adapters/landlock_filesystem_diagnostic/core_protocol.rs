@@ -965,8 +965,12 @@ mod tests {
     fn decodes_a_real_local_helper_capture() {
         let path = std::env::var_os("ASB_LANDLOCK_CORE_CAPTURE")
             .expect("set ASB_LANDLOCK_CORE_CAPTURE to a completed helper stream");
-        let stream = decode(&std::fs::read(path).expect("read helper stream"))
-            .expect("decode complete helper stream");
+        let bytes = std::fs::read(path).expect("read helper stream");
+        assert_eq!(
+            startup_ready(&bytes).expect("validate helper startup receipt"),
+            true
+        );
+        let stream = decode(&bytes).expect("decode complete helper stream");
         assert_eq!(stream.hooks.len(), EXPECTED_HOOK_RECEIPTS);
         assert!(
             stream
