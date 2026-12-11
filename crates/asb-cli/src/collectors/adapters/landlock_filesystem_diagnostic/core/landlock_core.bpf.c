@@ -26,6 +26,9 @@
 #define OPERATION_REFER 11
 #define OPERATION_TOPOLOGY 12
 #define OPERATION_RESOLVE_UNIX 13
+#define OPERATION_CAPSET 14
+#define OPERATION_MMAP_ADDRESS 15
+#define OPERATION_MEMORY_RESERVE 16
 #define NETWORK_ADDRESS_PRESENT (1ULL << 0)
 #define ASB_AF_INET 2
 #define ASB_AF_INET6 10
@@ -36,6 +39,10 @@ struct task_lifetime {
 };
 struct time_base {
     __u64 ticks_per_second;
+};
+struct mmap_minimum {
+    __u64 value;
+    __u64 known;
 };
 struct depth_key {
     __u32 tid;
@@ -82,6 +89,7 @@ struct integrity {
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 20); } events SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct task_lifetime); } root_task SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct time_base); } time_base SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct mmap_minimum); } mmap_minimum SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u32); __type(value, struct task_lifetime); } admitted_tasks SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 32768); __type(key, struct depth_key); __type(value, __u8); } depths SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 65536); __type(key, struct pending_key); __type(value, struct pending); } inflight SEC(".maps");
@@ -323,9 +331,6 @@ LANDLOCK_HOOK(hook_ptrace_traceme, 24, struct task_struct *parent)
 LANDLOCK_HOOK(hook_task_kill, 25, struct task_struct *p, struct kernel_siginfo *info, int sig, const struct cred *cred)
 LANDLOCK_HOOK(hook_unix_may_send, 26, struct socket *sock, struct socket *other)
 LANDLOCK_HOOK(hook_unix_stream_connect, 27, struct sock *sock, struct sock *other, struct sock *newsk)
-LANDLOCK_HOOK(hook_capset, 29, struct cred *new, const struct cred *old, const kernel_cap_t *effective, const kernel_cap_t *inheritable, const kernel_cap_t *permitted)
-LANDLOCK_HOOK(hook_mmap_addr, 30, unsigned long addr)
-LANDLOCK_HOOK(hook_vm_enough_memory, 31, struct mm_struct *mm, long pages)
 
 SEC("fentry/hook_capable")
 int BPF_PROG(landlock_hook_capable_enter, const struct cred *cred,
@@ -340,6 +345,46 @@ int BPF_PROG(landlock_hook_capable_exit, const struct cred *cred,
 {
     return exit_hook(28, result);
 }
+
+static __always_inline __u64 capability_set(const kernel_cap_t *set)
+{
+    return set ? BPF_CORE_READ(set, val) : 0;
+}
+
+SEC("fentry/hook_capset")
+int BPF_PROG(landlock_hook_capset_enter, struct cred *new, const struct cred *old,
+             const kernel_cap_t *effective, const kernel_cap_t *inheritable,
+             const kernel_cap_t *permitted)
+{
+    return enter_hook(29, OPERATION_CAPSET, capability_set(inheritable),
+                      old ? BPF_CORE_READ(old, cap_inheritable.val) : 0,
+                      old ? BPF_CORE_READ(old, cap_permitted.val) : 0, 0);
+}
+SEC("fexit/hook_capset")
+int BPF_PROG(landlock_hook_capset_exit, struct cred *new, const struct cred *old,
+             const kernel_cap_t *effective, const kernel_cap_t *inheritable,
+             const kernel_cap_t *permitted, int result)
+{ return exit_hook(29, result); }
+
+SEC("fentry/hook_mmap_addr")
+int BPF_PROG(landlock_hook_mmap_addr_enter, unsigned long addr)
+{
+    __u32 index = ROOT_SLOT;
+    struct mmap_minimum *minimum = bpf_map_lookup_elem(&mmap_minimum, &index);
+    return enter_hook(30, OPERATION_MMAP_ADDRESS, addr,
+                      minimum ? minimum->value : 0,
+                      minimum ? minimum->known : 0, 0);
+}
+SEC("fexit/hook_mmap_addr")
+int BPF_PROG(landlock_hook_mmap_addr_exit, unsigned long addr, int result)
+{ return exit_hook(30, result); }
+
+SEC("fentry/hook_vm_enough_memory")
+int BPF_PROG(landlock_hook_vm_enough_memory_enter, struct mm_struct *mm, long pages)
+{ return enter_hook(31, OPERATION_MEMORY_RESERVE, pages, 0, 0, 0); }
+SEC("fexit/hook_vm_enough_memory")
+int BPF_PROG(landlock_hook_vm_enough_memory_exit, struct mm_struct *mm, long pages, int result)
+{ return exit_hook(31, result); }
 
 static __always_inline __u64 inode_mode(const struct inode *inode)
 {

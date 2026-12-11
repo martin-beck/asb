@@ -94,6 +94,11 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("return enter_socket_hook(21, OPERATION_NETWORK_SEND", document)
         hooks.extend(["socket_bind", "socket_connect", "socket_sendmsg"])
         identifiers.extend([19, 20, 21])
+        self.assertIn("BPF_PROG(landlock_hook_capset_enter", document)
+        self.assertIn("BPF_PROG(landlock_hook_mmap_addr_enter", document)
+        self.assertIn("BPF_PROG(landlock_hook_vm_enough_memory_enter", document)
+        hooks.extend(["capset", "mmap_addr", "vm_enough_memory"])
+        identifiers.extend([29, 30, 31])
         typed = {
             "move_mount": 5,
             "path_link": 6,
@@ -140,7 +145,7 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertNotIn("BPF_PROG(landlock_##name##_exit, int result)", document)
         self.assertIn("BPF_PROG(landlock_##name##_exit, __VA_ARGS__, int result)", document)
         self.assertIn("BPF_PROG(landlock_hook_path_rename_exit", document)
-        self.assertIn("hook_capset, 29, struct cred *new", document)
+        self.assertIn("BPF_PROG(landlock_hook_capset_exit", document)
         self.assertIn("BPF_PROG(landlock_hook_capable_exit, const struct cred *cred", document)
         self.assertIn("BPF_PROG(landlock_hook_namespace_init_exit", document)
 
@@ -155,6 +160,8 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("return error == -ENOENT ? count : UINT64_MAX;", reader)
         self.assertIn("poll < 0 && poll != -EINTR", reader)
         self.assertIn("uint32_t length, stream", reader)
+        self.assertIn('"/proc/sys/vm/mmap_min_addr"', reader)
+        self.assertIn("mmap_minimum", program)
 
 
 if __name__ == "__main__":

@@ -32,6 +32,9 @@ const OPERATION_REMOVE: u16 = 10;
 const OPERATION_REFER: u16 = 11;
 const OPERATION_TOPOLOGY: u16 = 12;
 const OPERATION_RESOLVE_UNIX: u16 = 13;
+const OPERATION_CAPSET: u16 = 14;
+const OPERATION_MMAP_ADDRESS: u16 = 15;
+const OPERATION_MEMORY_RESERVE: u16 = 16;
 const NETWORK_ADDRESS_PRESENT: u64 = 1;
 const MSG_FASTOPEN: u64 = 0x2000_0000;
 
@@ -124,6 +127,16 @@ impl Event {
             OPERATION_RESOLVE_UNIX => Some(Operation::ResolveUnix {
                 coredump: self.values[0] & 1 != 0,
             }),
+            OPERATION_CAPSET => Some(Operation::Capset {
+                inheritable: self.values[0],
+                old_inheritable: self.values[1],
+                old_permitted: self.values[2],
+            }),
+            OPERATION_MMAP_ADDRESS if self.values[2] != 0 => Some(Operation::MmapAddress {
+                address: self.values[0],
+                dac_minimum: self.values[1],
+            }),
+            OPERATION_MEMORY_RESERVE => Some(Operation::MemoryReserve),
             OPERATION_NETWORK_BIND | OPERATION_NETWORK_CONNECT | OPERATION_NETWORK_SEND => {
                 let socket = self.values[0];
                 let address = self.values[1];
@@ -561,6 +574,41 @@ mod tests {
             unix.operation(),
             Some(Operation::ResolveUnix { coredump: true })
         );
+
+        let capset = Event {
+            hook_id: 29,
+            operation: OPERATION_CAPSET,
+            values: [4, 1, 2, 0],
+            ..unix.clone()
+        };
+        assert_eq!(
+            capset.operation(),
+            Some(Operation::Capset {
+                inheritable: 4,
+                old_inheritable: 1,
+                old_permitted: 2,
+            })
+        );
+        let mmap = Event {
+            hook_id: 30,
+            operation: OPERATION_MMAP_ADDRESS,
+            values: [0, 65_536, 1, 0],
+            ..unix.clone()
+        };
+        assert_eq!(
+            mmap.operation(),
+            Some(Operation::MmapAddress {
+                address: 0,
+                dac_minimum: 65_536,
+            })
+        );
+        let reserve = Event {
+            hook_id: 31,
+            operation: OPERATION_MEMORY_RESERVE,
+            values: [0; 4],
+            ..unix
+        };
+        assert_eq!(reserve.operation(), Some(Operation::MemoryReserve));
     }
 
     #[test]

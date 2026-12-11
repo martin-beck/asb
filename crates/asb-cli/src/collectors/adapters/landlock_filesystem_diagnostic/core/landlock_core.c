@@ -24,6 +24,7 @@ struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, li
 struct hook_receipt { uint16_t hook_id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
 struct task_lifetime { uint32_t tgid; uint64_t start_ticks; };
 struct time_base { uint64_t ticks_per_second; };
+struct mmap_minimum { uint64_t value, known; };
 struct hook_spec { uint16_t id; const char *name; };
 struct hook_state { struct hook_spec spec; uint8_t status; };
 struct reader { uint64_t truncations; };
@@ -115,15 +116,18 @@ static int configure_autoload(struct bpf_object *object, const struct hook_state
   }
   return 0;
 }
-static int seed(struct bpf_object *object, const struct task_lifetime *root, const struct time_base *base) {
+static int seed(struct bpf_object *object, const struct task_lifetime *root, const struct time_base *base,
+  const struct mmap_minimum *minimum) {
   struct bpf_map *target = bpf_object__find_map_by_name(object, "root_task");
   struct bpf_map *admitted = bpf_object__find_map_by_name(object, "admitted_tasks");
   struct bpf_map *clock = bpf_object__find_map_by_name(object, "time_base");
+  struct bpf_map *mmap = bpf_object__find_map_by_name(object, "mmap_minimum");
   uint32_t index = ROOT_SLOT;
-  return !target || !admitted || !clock ||
+  return !target || !admitted || !clock || !mmap ||
     bpf_map_update_elem(bpf_map__fd(target), &index, root, BPF_ANY) ||
     bpf_map_update_elem(bpf_map__fd(admitted), &root->tgid, root, BPF_ANY) ||
-    bpf_map_update_elem(bpf_map__fd(clock), &index, base, BPF_ANY);
+    bpf_map_update_elem(bpf_map__fd(clock), &index, base, BPF_ANY) ||
+    bpf_map_update_elem(bpf_map__fd(mmap), &index, minimum, BPF_ANY);
 }
 static void release_links(struct instance *instance) {
   while (instance->links_count) bpf_link__destroy(instance->links[--instance->links_count]);
@@ -163,6 +167,7 @@ static void mark_loaded_hooks(struct hook_state states[HOOK_COUNT], uint8_t stat
     if (states[index].status == HOOK_ATTACHED) states[index].status = status;
 }
 static int load(const char *path, const struct task_lifetime *root, const struct time_base *base,
+  const struct mmap_minimum *minimum,
   struct reader *reader, struct hook_state states[HOOK_COUNT], struct instance *instance) {
   for (size_t index = 0; index < HOOK_COUNT; index++) {
     states[index].spec = hooks[index];
@@ -179,7 +184,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   if (configure_autoload(instance->object, states) || bpf_object__load(instance->object)) {
     mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1;
   }
-  if (seed(instance->object, root, base)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
+  if (seed(instance->object, root, base, minimum)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
   const char *lifecycle[] = { "landlock_admit_fork", "landlock_admit_exec", "landlock_release_exit" };
   for (size_t index = 0; index < 3; index++)
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle[index]))) {
@@ -231,13 +236,23 @@ int main(int argc, char **argv) {
   char *end = NULL; unsigned long parsed = strtoul(argv[2], &end, 10);
   struct task_lifetime root = { .tgid = parsed };
   struct time_base base = { .ticks_per_second = sysconf(_SC_CLK_TCK) };
+  struct mmap_minimum minimum = {0};
+  FILE *mmap_file = fopen("/proc/sys/vm/mmap_min_addr", "re");
+  if (mmap_file) {
+    unsigned long long configured = 0;
+    if (fscanf(mmap_file, "%llu", &configured) == 1) {
+      minimum.value = configured;
+      minimum.known = 1;
+    }
+    fclose(mmap_file);
+  }
   if (!argv[2][0] || !end || *end || !parsed || parsed > UINT32_MAX || !base.ticks_per_second || read_start_ticks(argv[2], &root.start_ticks)) {
     fprintf(stderr, "cannot seed immutable root task lifetime\n"); return 2;
   }
   struct reader reader = {0};
   struct hook_state states[HOOK_COUNT] = {0};
   struct instance instance = {0};
-  if (load(argv[1], &root, &base, &reader, states, &instance)) reader.truncations++;
+  if (load(argv[1], &root, &base, &minimum, &reader, states, &instance)) reader.truncations++;
   if (emit(1, NULL, 0)) goto fail;
   for (size_t index = 0; index < HOOK_COUNT; index++) {
     struct hook_receipt receipt = { .hook_id = states[index].spec.id, .status = states[index].status };
