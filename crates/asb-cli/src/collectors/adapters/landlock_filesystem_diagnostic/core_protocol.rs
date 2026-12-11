@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+use super::classification::Operation;
+
 const MAGIC: u32 = 0x4153_4c4c; // "ASLL"
 const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 32;
@@ -16,6 +18,12 @@ const EVENT_BYTES: usize = 80;
 const FINAL_BYTES: usize = 48;
 const HOOK_RECEIPT_BYTES: usize = 8;
 const EXPECTED_HOOK_RECEIPTS: usize = 33;
+const OPERATION_NONE: u16 = 0;
+const OPERATION_CAPABILITY: u16 = 1;
+const OPERATION_NAMESPACE: u16 = 2;
+const OPERATION_OPEN: u16 = 3;
+const OPERATION_IOCTL: u16 = 4;
+const OPERATION_TRUNCATE: u16 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FrameKind {
@@ -53,6 +61,32 @@ pub(super) struct Event {
     pub exit_ns: u64,
     pub operation: u16,
     pub values: [u64; 4],
+}
+
+impl Event {
+    /// Converts only the fully captured, path-free operation families. A
+    /// missing or malformed typed payload stays unavailable rather than being
+    /// guessed from a shared implementation hook.
+    pub(super) fn operation(&self) -> Option<Operation> {
+        match self.operation {
+            OPERATION_CAPABILITY => u32::try_from(self.values[0])
+                .ok()
+                .map(Operation::Capability),
+            OPERATION_NAMESPACE => Some(Operation::Namespace(self.values[0])),
+            OPERATION_OPEN => Some(Operation::Open {
+                file_mode: u32::try_from(self.values[1]).ok()?,
+                file_flags: u32::try_from(self.values[2]).ok()?,
+                inode_mode: u32::try_from(self.values[3]).ok()?,
+            }),
+            OPERATION_IOCTL => Some(Operation::Ioctl {
+                command: u32::try_from(self.values[0]).ok()?,
+                inode_mode: u32::try_from(self.values[3]).ok()?,
+            }),
+            OPERATION_TRUNCATE => Some(Operation::Truncate),
+            OPERATION_NONE => None,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -307,6 +341,10 @@ mod tests {
         assert_eq!(stream.events[0].outcome, -13);
         assert_eq!(stream.events[0].operation, 1);
         assert_eq!(stream.events[0].values[0], 12);
+        assert_eq!(
+            stream.events[0].operation(),
+            Some(Operation::Capability(12))
+        );
         assert_eq!(stream.integrity.ring_buffer_drops, 0);
     }
 

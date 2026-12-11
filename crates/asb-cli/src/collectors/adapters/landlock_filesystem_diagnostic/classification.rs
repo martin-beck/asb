@@ -36,7 +36,7 @@ pub(super) enum UnixOperation {
     DatagramSend,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[allow(dead_code)] // The inventory is shared by staged subsystem collectors.
 pub(super) enum Operation {
     Open {
