@@ -371,7 +371,7 @@ mod tests {
         let mut usage = event(11, 19);
         usage.subsystem = Subsystem::Capabilities;
         usage.dispatcher = "vm_enough_memory".into();
-        usage.interfaces = vec!["landlock_capability_sys_admin".into()];
+        usage.interfaces = vec!["cap_sys_admin".into()];
         usage.object = Object::Capability {
             number: 21,
             user_namespace_id: None,
