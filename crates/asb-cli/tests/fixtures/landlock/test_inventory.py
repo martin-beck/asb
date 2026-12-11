@@ -94,6 +94,31 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("return enter_socket_hook(21, OPERATION_NETWORK_SEND", document)
         hooks.extend(["socket_bind", "socket_connect", "socket_sendmsg"])
         identifiers.extend([19, 20, 21])
+        typed = {
+            "move_mount": 5,
+            "path_link": 6,
+            "path_mkdir": 7,
+            "path_mknod": 8,
+            "path_rename": 9,
+            "path_rmdir": 10,
+            "path_symlink": 11,
+            "path_truncate": 12,
+            "path_unlink": 13,
+            "sb_mount": 14,
+            "sb_pivotroot": 15,
+            "sb_remount": 16,
+            "sb_umount": 17,
+            "unix_find": 18,
+        }
+        topology = {"sb_mount", "sb_pivotroot", "sb_remount", "sb_umount"}
+        for hook, identifier in typed.items():
+            if hook in topology:
+                self.assertIn(f'LANDLOCK_TOPOLOGY_HOOK(hook_{hook}, {identifier},', document)
+            else:
+                self.assertIn(f'BPF_PROG(landlock_hook_{hook}_enter', document)
+                self.assertIn(f'return exit_hook({identifier}, result);', document)
+        hooks.extend(typed)
+        identifiers.extend(typed.values())
         expected = sorted({
             hook for entry in json.loads(INVENTORY.read_text())["interfaces"]
             for hook in entry["hooks"]
@@ -114,7 +139,7 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         document = CORE.read_text()
         self.assertNotIn("BPF_PROG(landlock_##name##_exit, int result)", document)
         self.assertIn("BPF_PROG(landlock_##name##_exit, __VA_ARGS__, int result)", document)
-        self.assertIn("hook_path_rename, 9, const struct path *old_dir", document)
+        self.assertIn("BPF_PROG(landlock_hook_path_rename_exit", document)
         self.assertIn("hook_capset, 29, struct cred *new", document)
         self.assertIn("BPF_PROG(landlock_hook_capable_exit, const struct cred *cred", document)
         self.assertIn("BPF_PROG(landlock_hook_namespace_init_exit", document)

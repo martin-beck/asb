@@ -27,6 +27,11 @@ const OPERATION_TRUNCATE: u16 = 5;
 const OPERATION_NETWORK_BIND: u16 = 6;
 const OPERATION_NETWORK_CONNECT: u16 = 7;
 const OPERATION_NETWORK_SEND: u16 = 8;
+const OPERATION_MAKE: u16 = 9;
+const OPERATION_REMOVE: u16 = 10;
+const OPERATION_REFER: u16 = 11;
+const OPERATION_TOPOLOGY: u16 = 12;
+const OPERATION_RESOLVE_UNIX: u16 = 13;
 const NETWORK_ADDRESS_PRESENT: u64 = 1;
 const MSG_FASTOPEN: u64 = 0x2000_0000;
 
@@ -88,6 +93,37 @@ impl Event {
                 inode_mode: u32::try_from(self.values[3]).ok()?,
             }),
             OPERATION_TRUNCATE => Some(Operation::Truncate),
+            OPERATION_MAKE => Some(Operation::Make {
+                mode: u32::try_from(self.values[0]).ok()?,
+                device: self.values[1],
+            }),
+            OPERATION_REMOVE => Some(Operation::Remove {
+                directory: self.values[0] != 0,
+            }),
+            OPERATION_REFER => {
+                let state = self.values[3];
+                Some(Operation::Refer {
+                    source_mode: self.values[0] as u32,
+                    source_device: self.values[0] >> 32,
+                    destination_mode: (state & 4 != 0).then_some(self.values[1] as u32),
+                    destination_device: self.values[1] >> 32,
+                    same_parent: state & 1 != 0,
+                    rename: state & 2 != 0,
+                    exchange: self.values[2] & 2 != 0,
+                    whiteout: self.values[2] & 4 != 0,
+                })
+            }
+            OPERATION_TOPOLOGY => match self.hook_id {
+                5 => Some(Operation::Topology("move_mount")),
+                14 => Some(Operation::Topology("sb_mount")),
+                15 => Some(Operation::Topology("sb_pivotroot")),
+                16 => Some(Operation::Topology("sb_remount")),
+                17 => Some(Operation::Topology("sb_umount")),
+                _ => None,
+            },
+            OPERATION_RESOLVE_UNIX => Some(Operation::ResolveUnix {
+                coredump: self.values[0] & 1 != 0,
+            }),
             OPERATION_NETWORK_BIND | OPERATION_NETWORK_CONNECT | OPERATION_NETWORK_SEND => {
                 let socket = self.values[0];
                 let address = self.values[1];
@@ -449,6 +485,81 @@ mod tests {
                 local_port: 0,
                 fast_open: false,
             })
+        );
+    }
+
+    #[test]
+    fn decodes_typed_filesystem_mutations_without_path_data() {
+        let base = Event {
+            stream: 0,
+            sequence: 1,
+            monotonic_ns: 2,
+            hook_id: 7,
+            outcome: 0,
+            pid: 3,
+            tid: 4,
+            start_ticks: 5,
+            entry_ns: 6,
+            exit_ns: 7,
+            operation: OPERATION_MAKE,
+            values: [0o040755, 0, 0, 0],
+        };
+        assert_eq!(
+            base.operation(),
+            Some(Operation::Make {
+                mode: 0o040755,
+                device: 0,
+            })
+        );
+
+        let remove = Event {
+            hook_id: 13,
+            operation: OPERATION_REMOVE,
+            values: [0, 0, 0, 0],
+            ..base.clone()
+        };
+        assert_eq!(
+            remove.operation(),
+            Some(Operation::Remove { directory: false })
+        );
+
+        let refer = Event {
+            hook_id: 9,
+            operation: OPERATION_REFER,
+            values: [0o100644 | (11 << 32), 0o040755 | (12 << 32), 6, 7],
+            ..base.clone()
+        };
+        assert_eq!(
+            refer.operation(),
+            Some(Operation::Refer {
+                source_mode: 0o100644,
+                source_device: 11,
+                destination_mode: Some(0o040755),
+                destination_device: 12,
+                same_parent: true,
+                rename: true,
+                exchange: true,
+                whiteout: true,
+            })
+        );
+
+        let topology = Event {
+            hook_id: 14,
+            operation: OPERATION_TOPOLOGY,
+            values: [0; 4],
+            ..base.clone()
+        };
+        assert_eq!(topology.operation(), Some(Operation::Topology("sb_mount")));
+
+        let unix = Event {
+            hook_id: 18,
+            operation: OPERATION_RESOLVE_UNIX,
+            values: [1, 0, 0, 0],
+            ..base
+        };
+        assert_eq!(
+            unix.operation(),
+            Some(Operation::ResolveUnix { coredump: true })
         );
     }
 

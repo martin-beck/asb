@@ -21,6 +21,11 @@
 #define OPERATION_NETWORK_BIND 6
 #define OPERATION_NETWORK_CONNECT 7
 #define OPERATION_NETWORK_SEND 8
+#define OPERATION_MAKE 9
+#define OPERATION_REMOVE 10
+#define OPERATION_REFER 11
+#define OPERATION_TOPOLOGY 12
+#define OPERATION_RESOLVE_UNIX 13
 #define NETWORK_ADDRESS_PRESENT (1ULL << 0)
 #define ASB_AF_INET 2
 #define ASB_AF_INET6 10
@@ -312,20 +317,6 @@ SEC("fentry/" #name) int BPF_PROG(landlock_##name##_enter) { return enter_hook(i
 SEC("fexit/" #name) int BPF_PROG(landlock_##name##_exit, __VA_ARGS__, int result) { return exit_hook(id, result); }
 
 /* IDs are stable, inventory-ordered ABI-12 implementation hooks. */
-LANDLOCK_HOOK(hook_move_mount, 5, const struct path *from_path, const struct path *to_path)
-LANDLOCK_HOOK(hook_path_link, 6, struct dentry *old_dentry, const struct path *new_dir, struct dentry *new_dentry)
-LANDLOCK_HOOK(hook_path_mkdir, 7, const struct path *dir, struct dentry *dentry, umode_t mode)
-LANDLOCK_HOOK(hook_path_mknod, 8, const struct path *dir, struct dentry *dentry, umode_t mode, unsigned int dev)
-LANDLOCK_HOOK(hook_path_rename, 9, const struct path *old_dir, struct dentry *old_dentry, const struct path *new_dir, struct dentry *new_dentry, unsigned int flags)
-LANDLOCK_HOOK(hook_path_rmdir, 10, const struct path *dir, struct dentry *dentry)
-LANDLOCK_HOOK(hook_path_symlink, 11, const struct path *dir, struct dentry *dentry, const char *old_name)
-LANDLOCK_HOOK(hook_path_truncate, 12, const struct path *path)
-LANDLOCK_HOOK(hook_path_unlink, 13, const struct path *dir, struct dentry *dentry)
-LANDLOCK_HOOK(hook_sb_mount, 14, const char *dev_name, const struct path *path, const char *type, unsigned long flags, void *data)
-LANDLOCK_HOOK(hook_sb_pivotroot, 15, const struct path *old_path, const struct path *new_path)
-LANDLOCK_HOOK(hook_sb_remount, 16, struct super_block *sb, void *mnt_opts)
-LANDLOCK_HOOK(hook_sb_umount, 17, struct vfsmount *mnt, int flags)
-LANDLOCK_HOOK(hook_unix_find, 18, const struct path *path, struct sock *other, int flags)
 LANDLOCK_HOOK(hook_file_send_sigiotask, 22, struct task_struct *tsk, struct fown_struct *fown, int signum)
 LANDLOCK_HOOK(hook_ptrace_access_check, 23, struct task_struct *child, unsigned int mode)
 LANDLOCK_HOOK(hook_ptrace_traceme, 24, struct task_struct *parent)
@@ -354,6 +345,135 @@ static __always_inline __u64 inode_mode(const struct inode *inode)
 {
     return inode ? BPF_CORE_READ(inode, i_mode) : 0;
 }
+
+static __always_inline const struct inode *dentry_inode(const struct dentry *dentry)
+{
+    return dentry ? BPF_CORE_READ(dentry, d_inode) : NULL;
+}
+
+static __always_inline __u64 inode_device(const struct inode *inode)
+{
+    return inode ? BPF_CORE_READ(inode, i_rdev) : 0;
+}
+
+static __always_inline const struct dentry *path_dentry(const struct path *path)
+{
+    return path ? BPF_CORE_READ(path, dentry) : NULL;
+}
+
+static __always_inline int enter_make_hook(__u16 hook_id, const struct dentry *dentry,
+                                           umode_t mode, __u64 device)
+{
+    const struct inode *inode = dentry_inode(dentry);
+    return enter_hook(hook_id, OPERATION_MAKE, mode, device, inode_mode(inode), inode_device(inode));
+}
+
+static __always_inline int enter_remove_hook(__u16 hook_id, const struct dentry *dentry,
+                                             int directory)
+{
+    const struct inode *inode = dentry_inode(dentry);
+    return enter_hook(hook_id, OPERATION_REMOVE, directory, inode_mode(inode), inode_device(inode), 0);
+}
+
+static __always_inline int enter_refer_hook(__u16 hook_id, const struct dentry *source,
+                                            const struct dentry *source_parent,
+                                            const struct dentry *destination_parent,
+                                            const struct dentry *destination,
+                                            unsigned int flags, int rename)
+{
+    const struct inode *source_inode = dentry_inode(source);
+    const struct inode *destination_inode = dentry_inode(destination);
+    return enter_hook(hook_id, OPERATION_REFER,
+                      inode_mode(source_inode) | (inode_device(source_inode) << 32),
+                      inode_mode(destination_inode) | (inode_device(destination_inode) << 32),
+                      flags, (source_parent == destination_parent ? 1ULL : 0ULL) |
+                          (rename ? 2ULL : 0ULL) |
+                          (destination_inode ? 4ULL : 0ULL));
+}
+
+SEC("fentry/hook_move_mount")
+int BPF_PROG(landlock_hook_move_mount_enter, const struct path *from_path, const struct path *to_path)
+{
+    return enter_hook(5, OPERATION_TOPOLOGY, 0, 0, 0, 0);
+}
+SEC("fexit/hook_move_mount")
+int BPF_PROG(landlock_hook_move_mount_exit, const struct path *from_path, const struct path *to_path, int result)
+{ return exit_hook(5, result); }
+
+SEC("fentry/hook_path_link")
+int BPF_PROG(landlock_hook_path_link_enter, struct dentry *old_dentry, const struct path *new_dir, struct dentry *new_dentry)
+{
+    return enter_refer_hook(6, old_dentry, old_dentry ? BPF_CORE_READ(old_dentry, d_parent) : NULL,
+                            path_dentry(new_dir), new_dentry, 0, 0);
+}
+SEC("fexit/hook_path_link")
+int BPF_PROG(landlock_hook_path_link_exit, struct dentry *old_dentry, const struct path *new_dir, struct dentry *new_dentry, int result)
+{ return exit_hook(6, result); }
+
+SEC("fentry/hook_path_mkdir")
+int BPF_PROG(landlock_hook_path_mkdir_enter, const struct path *dir, struct dentry *dentry, umode_t mode)
+{ return enter_make_hook(7, dentry, mode, 0); }
+SEC("fexit/hook_path_mkdir")
+int BPF_PROG(landlock_hook_path_mkdir_exit, const struct path *dir, struct dentry *dentry, umode_t mode, int result)
+{ return exit_hook(7, result); }
+
+SEC("fentry/hook_path_mknod")
+int BPF_PROG(landlock_hook_path_mknod_enter, const struct path *dir, struct dentry *dentry, umode_t mode, unsigned int dev)
+{ return enter_make_hook(8, dentry, mode, dev); }
+SEC("fexit/hook_path_mknod")
+int BPF_PROG(landlock_hook_path_mknod_exit, const struct path *dir, struct dentry *dentry, umode_t mode, unsigned int dev, int result)
+{ return exit_hook(8, result); }
+
+SEC("fentry/hook_path_rename")
+int BPF_PROG(landlock_hook_path_rename_enter, const struct path *old_dir, struct dentry *old_dentry, const struct path *new_dir, struct dentry *new_dentry, unsigned int flags)
+{ return enter_refer_hook(9, old_dentry, path_dentry(old_dir), path_dentry(new_dir), new_dentry, flags, 1); }
+SEC("fexit/hook_path_rename")
+int BPF_PROG(landlock_hook_path_rename_exit, const struct path *old_dir, struct dentry *old_dentry, const struct path *new_dir, struct dentry *new_dentry, unsigned int flags, int result)
+{ return exit_hook(9, result); }
+
+SEC("fentry/hook_path_rmdir")
+int BPF_PROG(landlock_hook_path_rmdir_enter, const struct path *dir, struct dentry *dentry)
+{ return enter_remove_hook(10, dentry, 1); }
+SEC("fexit/hook_path_rmdir")
+int BPF_PROG(landlock_hook_path_rmdir_exit, const struct path *dir, struct dentry *dentry, int result)
+{ return exit_hook(10, result); }
+
+SEC("fentry/hook_path_symlink")
+int BPF_PROG(landlock_hook_path_symlink_enter, const struct path *dir, struct dentry *dentry, const char *old_name)
+{ return enter_make_hook(11, dentry, 0120000, 0); }
+SEC("fexit/hook_path_symlink")
+int BPF_PROG(landlock_hook_path_symlink_exit, const struct path *dir, struct dentry *dentry, const char *old_name, int result)
+{ return exit_hook(11, result); }
+
+SEC("fentry/hook_path_truncate")
+int BPF_PROG(landlock_hook_path_truncate_enter, const struct path *path)
+{ return enter_hook(12, OPERATION_TRUNCATE, 0, 0, 0, 0); }
+SEC("fexit/hook_path_truncate")
+int BPF_PROG(landlock_hook_path_truncate_exit, const struct path *path, int result)
+{ return exit_hook(12, result); }
+
+SEC("fentry/hook_path_unlink")
+int BPF_PROG(landlock_hook_path_unlink_enter, const struct path *dir, struct dentry *dentry)
+{ return enter_remove_hook(13, dentry, 0); }
+SEC("fexit/hook_path_unlink")
+int BPF_PROG(landlock_hook_path_unlink_exit, const struct path *dir, struct dentry *dentry, int result)
+{ return exit_hook(13, result); }
+
+#define LANDLOCK_TOPOLOGY_HOOK(name, id, ...) \
+SEC("fentry/" #name) int BPF_PROG(landlock_##name##_enter) { return enter_hook(id, OPERATION_TOPOLOGY, 0, 0, 0, 0); } \
+SEC("fexit/" #name) int BPF_PROG(landlock_##name##_exit, __VA_ARGS__, int result) { return exit_hook(id, result); }
+
+LANDLOCK_TOPOLOGY_HOOK(hook_sb_mount, 14, const char *dev_name, const struct path *path, const char *type, unsigned long flags, void *data)
+LANDLOCK_TOPOLOGY_HOOK(hook_sb_pivotroot, 15, const struct path *old_path, const struct path *new_path)
+LANDLOCK_TOPOLOGY_HOOK(hook_sb_remount, 16, struct super_block *sb, void *mnt_opts)
+LANDLOCK_TOPOLOGY_HOOK(hook_sb_umount, 17, struct vfsmount *mnt, int flags)
+
+SEC("fentry/hook_unix_find")
+int BPF_PROG(landlock_hook_unix_find_enter, const struct path *path, struct sock *other, int flags)
+{ return enter_hook(18, OPERATION_RESOLVE_UNIX, flags, 0, 0, 0); }
+SEC("fexit/hook_unix_find")
+int BPF_PROG(landlock_hook_unix_find_exit, const struct path *path, struct sock *other, int flags, int result)
+{ return exit_hook(18, result); }
 
 static __always_inline int enter_file_hook(__u16 hook_id, __u16 operation,
                                            const struct file *file, __u64 value0)
