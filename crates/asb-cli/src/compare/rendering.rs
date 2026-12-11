@@ -375,13 +375,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 .map_or(0, Vec::len)
         ));
         if let Some(coverage) = document.get("coverage") {
-            let complete = document["collector"].as_str() == Some("landlock")
-                && coverage["status"].as_str() == Some("observed-complete");
-            let qualification = if complete {
-                "This is complete bounded CO-RE evidence for the declared reviewed surface."
-            } else {
-                "This is a diagnostic collector, not complete Landlock coverage."
-            };
+            let qualification = landlock_qualification(document, coverage);
             html.push_str(&format!(
                 "<p><strong>Coverage status:</strong> {}. {qualification}</p><details><summary>Coverage and qualification evidence</summary><pre>{}</pre></details>",
                 escape(coverage["status"].as_str().unwrap_or("unavailable")),
@@ -433,6 +427,19 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
     }
     html.push_str("</main></body></html>");
     fs::write(stage.join("landlock-analysis-report.html"), html).map_err(crate::io_error)
+}
+
+fn landlock_qualification(
+    document: &serde_json::Value,
+    coverage: &serde_json::Value,
+) -> &'static str {
+    if document["collector"].as_str() == Some("landlock")
+        && coverage["status"].as_str() == Some("observed-complete")
+    {
+        "This is complete bounded CO-RE evidence for the declared reviewed surface."
+    } else {
+        "This is a diagnostic collector, not complete Landlock coverage."
+    }
 }
 
 fn report_u64(value: &serde_json::Value) -> String {
@@ -971,6 +978,26 @@ fn write_histogram_svg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landlock_report_distinguishes_complete_core_evidence_from_diagnostics() {
+        let complete = serde_json::json!({"collector":"landlock"});
+        let observed_complete = serde_json::json!({"status":"observed-complete"});
+        assert!(
+            landlock_qualification(&complete, &observed_complete)
+                .contains("complete bounded CO-RE")
+        );
+
+        let diagnostic = serde_json::json!({"collector":"landlock-filesystem-diagnostic"});
+        assert!(landlock_qualification(&diagnostic, &observed_complete).contains("diagnostic"));
+        assert!(
+            landlock_qualification(
+                &complete,
+                &serde_json::json!({"status":"observed-incomplete"})
+            )
+            .contains("diagnostic")
+        );
+    }
 
     #[test]
     fn every_agent_report_embeds_collector_diagnostics() {
