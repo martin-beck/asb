@@ -161,14 +161,15 @@ frames to its stdout. ASB decodes those frames with a fixed schema; stderr is
 diagnostic only and is never evidence.
 
 Each frame starts with a schema version, frame kind, fixed byte length,
-monotonic timestamp, per-CPU sequence, and bounded task lifetime identity.
+monotonic timestamp, a single-reader stream sequence, and bounded task
+lifetime identity.
 Usage frames additionally contain the hook identifier, outcome, numeric
 Landlock element identifiers, and a tagged fixed-size object union. No frame
 may contain a pathname, command line, prompt, transcript, arbitrary user
 memory, or an unbounded string. The final frame contains every per-CPU drop,
 ring-reservation, correlation, nesting, lifecycle, and reader-drain counter.
 ASB rejects a stream without exactly one final frame, a duplicate or gap in a
-per-CPU sequence, an unknown frame/schema, an over-sized frame, or a nonzero
+reader-stream sequence, an unknown frame/schema, an over-sized frame, or a nonzero
 integrity counter.
 
 The helper needs three planes loaded before release of the root gate:

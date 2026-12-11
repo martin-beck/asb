@@ -111,6 +111,7 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("count_entries(admitted)", reader)
         self.assertIn("return error == -ENOENT ? count : UINT64_MAX;", reader)
         self.assertIn("poll < 0 && poll != -EINTR", reader)
+        self.assertIn("uint32_t length, stream", reader)
 
 
 if __name__ == "__main__":

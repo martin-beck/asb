@@ -41,7 +41,7 @@ pub(super) struct HookReceipt {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Event {
-    pub cpu: u32,
+    pub stream: u32,
     pub sequence: u64,
     pub monotonic_ns: u64,
     pub hook_id: u16,
@@ -70,7 +70,7 @@ pub(super) struct Stream {
 }
 
 /// Decode only the helper's fixed schema. Unknown versions, frame kinds,
-/// malformed lengths, missing final receipts and per-CPU sequence gaps are a
+/// malformed lengths, missing final receipts and reader-stream sequence gaps are a
 /// hard error: partial binary data must never become Landlock evidence.
 pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     if bytes.len() > MAX_BYTES {
@@ -81,7 +81,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     let mut final_receipt = None;
     let mut events = Vec::new();
     let mut hooks = BTreeMap::new();
-    let mut sequences = BTreeMap::<u32, u64>::new();
+    let mut sequence: u64 = 0;
     while offset < bytes.len() {
         if bytes.len().saturating_sub(offset) < HEADER_BYTES {
             return Err("truncated Landlock CO-RE frame header".into());
@@ -91,8 +91,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
         let version = u16_at(header, 4)?;
         let kind = u16_at(header, 6)?;
         let length = u32_at(header, 8)? as usize;
-        let cpu = u32_at(header, 12)?;
-        let sequence = u64_at(header, 16)?;
+        let stream = u32_at(header, 12)?;
+        let current_sequence = u64_at(header, 16)?;
         let monotonic_ns = u64_at(header, 24)?;
         if magic != MAGIC || version != VERSION || !(HEADER_BYTES..=MAX_BYTES).contains(&length) {
             return Err("unknown or malformed Landlock CO-RE frame".into());
@@ -101,11 +101,10 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
             .checked_add(length)
             .filter(|end| *end <= bytes.len())
             .ok_or("truncated Landlock CO-RE frame body")?;
-        let expected = sequences.entry(cpu).or_insert(0);
-        if sequence != expected.saturating_add(1) {
-            return Err("Landlock CO-RE per-CPU sequence is missing or duplicated".into());
+        if stream != 0 || current_sequence != sequence.saturating_add(1) {
+            return Err("Landlock CO-RE reader-stream sequence is missing or duplicated".into());
         }
-        *expected = sequence;
+        sequence = current_sequence;
         let body = &bytes[offset + HEADER_BYTES..end];
         match frame_kind(kind)? {
             FrameKind::Ready if !ready && body.is_empty() && final_receipt.is_none() => {
@@ -137,8 +136,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     return Err("Landlock CO-RE event has an invalid interval".into());
                 }
                 events.push(Event {
-                    cpu,
-                    sequence,
+                    stream,
+                    sequence: current_sequence,
                     monotonic_ns,
                     hook_id: u16_at(body, 0)?,
                     outcome: i16_at(body, 2)?,
@@ -228,13 +227,13 @@ fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, String> {
 mod tests {
     use super::*;
 
-    fn frame(kind: u16, cpu: u32, sequence: u64, monotonic_ns: u64, body: &[u8]) -> Vec<u8> {
+    fn frame(kind: u16, stream: u32, sequence: u64, monotonic_ns: u64, body: &[u8]) -> Vec<u8> {
         let mut frame = Vec::new();
         frame.extend(MAGIC.to_le_bytes());
         frame.extend(VERSION.to_le_bytes());
         frame.extend(kind.to_le_bytes());
         frame.extend(((HEADER_BYTES + body.len()) as u32).to_le_bytes());
-        frame.extend(cpu.to_le_bytes());
+        frame.extend(stream.to_le_bytes());
         frame.extend(sequence.to_le_bytes());
         frame.extend(monotonic_ns.to_le_bytes());
         frame.extend(body);
@@ -305,6 +304,9 @@ mod tests {
         sequence += 1;
         no_final.extend(frame(2, 0, sequence, 30, &event()));
         assert!(decode(&no_final).is_err());
+        let mut wrong_stream = frame(1, 1, 1, 1, &[]);
+        wrong_stream.extend(matrix(&mut 1));
+        assert!(decode(&wrong_stream).is_err());
     }
 
     #[test]
