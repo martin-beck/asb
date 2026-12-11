@@ -14,12 +14,29 @@ const MAX_FRAMES: usize = 65_536;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const EVENT_BYTES: usize = 48;
 const FINAL_BYTES: usize = 48;
+const HOOK_RECEIPT_BYTES: usize = 8;
+const EXPECTED_HOOK_RECEIPTS: usize = 33;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FrameKind {
     Ready,
     Event,
     Final,
+    HookReceipt,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HookStatus {
+    Attached,
+    Unsupported,
+    AttachFailed,
+    VerifierRejected,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct HookReceipt {
+    pub hook_id: u16,
+    pub status: HookStatus,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,6 +65,7 @@ pub(super) struct Integrity {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Stream {
     pub events: Vec<Event>,
+    pub hooks: Vec<HookReceipt>,
     pub integrity: Integrity,
 }
 
@@ -62,6 +80,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     let mut ready = false;
     let mut final_receipt = None;
     let mut events = Vec::new();
+    let mut hooks = BTreeMap::new();
     let mut sequences = BTreeMap::<u32, u64>::new();
     while offset < bytes.len() {
         if bytes.len().saturating_sub(offset) < HEADER_BYTES {
@@ -92,7 +111,23 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
             FrameKind::Ready if !ready && body.is_empty() && final_receipt.is_none() => {
                 ready = true
             }
-            FrameKind::Event if ready && final_receipt.is_none() && body.len() == EVENT_BYTES => {
+            FrameKind::HookReceipt
+                if ready && final_receipt.is_none() && body.len() == HOOK_RECEIPT_BYTES =>
+            {
+                let hook_id = u16_at(body, 0)?;
+                if hook_id == 0
+                    || hooks.len() == MAX_FRAMES
+                    || hooks.insert(hook_id, hook_status(body[2])?).is_some()
+                {
+                    return Err("invalid or duplicate Landlock CO-RE hook receipt".into());
+                }
+            }
+            FrameKind::Event
+                if ready
+                    && final_receipt.is_none()
+                    && hooks.len() == EXPECTED_HOOK_RECEIPTS
+                    && body.len() == EVENT_BYTES =>
+            {
                 if events.len() == MAX_FRAMES {
                     return Err("Landlock CO-RE event limit exceeded".into());
                 }
@@ -114,7 +149,12 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     exit_ns,
                 });
             }
-            FrameKind::Final if ready && final_receipt.is_none() && body.len() == FINAL_BYTES => {
+            FrameKind::Final
+                if ready
+                    && final_receipt.is_none()
+                    && hooks.len() == EXPECTED_HOOK_RECEIPTS
+                    && body.len() == FINAL_BYTES =>
+            {
                 final_receipt = Some(Integrity {
                     ring_buffer_drops: u64_at(body, 0)?,
                     correlation_overflows: u64_at(body, 8)?,
@@ -127,8 +167,18 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
         }
         offset = end;
     }
+    if hooks.len() != EXPECTED_HOOK_RECEIPTS {
+        return Err("Landlock CO-RE stream does not receipt every ABI-12 hook".into());
+    }
     final_receipt
-        .map(|integrity| Stream { events, integrity })
+        .map(|integrity| Stream {
+            events,
+            hooks: hooks
+                .into_iter()
+                .map(|(hook_id, status)| HookReceipt { hook_id, status })
+                .collect(),
+            integrity,
+        })
         .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".into())
 }
 
@@ -137,7 +187,18 @@ fn frame_kind(value: u16) -> Result<FrameKind, String> {
         1 => Ok(FrameKind::Ready),
         2 => Ok(FrameKind::Event),
         3 => Ok(FrameKind::Final),
+        4 => Ok(FrameKind::HookReceipt),
         _ => Err("unknown Landlock CO-RE frame kind".into()),
+    }
+}
+
+fn hook_status(value: u8) -> Result<HookStatus, String> {
+    match value {
+        1 => Ok(HookStatus::Attached),
+        2 => Ok(HookStatus::Unsupported),
+        3 => Ok(HookStatus::AttachFailed),
+        4 => Ok(HookStatus::VerifierRejected),
+        _ => Err("unknown Landlock CO-RE hook receipt status".into()),
     }
 }
 
@@ -190,14 +251,40 @@ mod tests {
         body[32..40].copy_from_slice(&30u64.to_le_bytes());
         body
     }
+    fn hook(hook_id: u16, status: u8) -> Vec<u8> {
+        let mut body = vec![0; HOOK_RECEIPT_BYTES];
+        body[0..2].copy_from_slice(&hook_id.to_le_bytes());
+        body[2] = status;
+        body
+    }
+    fn matrix(sequence: &mut u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for hook_id in 1..=EXPECTED_HOOK_RECEIPTS as u16 {
+            *sequence += 1;
+            bytes.extend(frame(4, 0, *sequence, *sequence, &hook(hook_id, 1)));
+        }
+        bytes
+    }
 
     #[test]
     fn decodes_only_complete_ordered_fixed_width_streams() {
         let mut bytes = frame(1, 0, 1, 1, &[]);
-        bytes.extend(frame(2, 0, 2, 30, &event()));
-        bytes.extend(frame(3, 0, 3, 31, &[0; FINAL_BYTES]));
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        sequence += 1;
+        bytes.extend(frame(2, 0, sequence, 30, &event()));
+        sequence += 1;
+        bytes.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
         let stream = decode(&bytes).unwrap();
         assert_eq!(stream.events.len(), 1);
+        assert_eq!(stream.hooks.len(), EXPECTED_HOOK_RECEIPTS);
+        assert_eq!(
+            stream.hooks[6],
+            HookReceipt {
+                hook_id: 7,
+                status: HookStatus::Attached
+            }
+        );
         assert_eq!(stream.events[0].hook_id, 7);
         assert_eq!(stream.events[0].outcome, -13);
         assert_eq!(stream.integrity.ring_buffer_drops, 0);
@@ -206,13 +293,34 @@ mod tests {
     #[test]
     fn rejects_loss_ambiguity_and_payload_forgery() {
         let mut missing = frame(1, 0, 1, 1, &[]);
+        missing.extend(frame(4, 0, 2, 2, &hook(1, 1)));
         missing.extend(frame(3, 0, 3, 2, &[0; FINAL_BYTES]));
         assert!(decode(&missing).is_err());
         let mut wrong_body = frame(1, 0, 1, 1, &[]);
-        wrong_body.extend(frame(2, 0, 2, 2, &[0; 3]));
+        wrong_body.extend(frame(4, 0, 2, 2, &[0; 3]));
         assert!(decode(&wrong_body).is_err());
         let mut no_final = frame(1, 0, 1, 1, &[]);
-        no_final.extend(frame(2, 0, 2, 30, &event()));
+        let mut sequence = 1;
+        no_final.extend(matrix(&mut sequence));
+        sequence += 1;
+        no_final.extend(frame(2, 0, sequence, 30, &event()));
         assert!(decode(&no_final).is_err());
+    }
+
+    #[test]
+    #[ignore = "opt-in local CO-RE helper capture qualification"]
+    fn decodes_a_real_local_helper_capture() {
+        let path = std::env::var_os("ASB_LANDLOCK_CORE_CAPTURE")
+            .expect("set ASB_LANDLOCK_CORE_CAPTURE to a completed helper stream");
+        let stream = decode(&std::fs::read(path).expect("read helper stream"))
+            .expect("decode complete helper stream");
+        assert_eq!(stream.hooks.len(), EXPECTED_HOOK_RECEIPTS);
+        assert!(
+            stream
+                .hooks
+                .iter()
+                .all(|receipt| receipt.hook_id > 0
+                    && receipt.hook_id <= EXPECTED_HOOK_RECEIPTS as u16)
+        );
     }
 }
