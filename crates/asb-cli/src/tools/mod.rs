@@ -12,6 +12,7 @@ mod flamegraph;
 mod harbor;
 mod http;
 mod iostat;
+mod landlock_core;
 mod livecodebench;
 mod mpstat;
 mod node;
@@ -290,6 +291,7 @@ static REGISTRY: &[&dyn ToolAdapter] = &[
     &iostat::ADAPTER,
     &perf::ADAPTER,
     &bpftrace::ADAPTER,
+    &landlock_core::ADAPTER,
     &perfetto::ADAPTER,
     &flamegraph::ADAPTER,
     &livecodebench::ADAPTER,

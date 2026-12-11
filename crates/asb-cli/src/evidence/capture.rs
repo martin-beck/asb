@@ -75,7 +75,7 @@ impl Capture {
     }
     /// Startup acknowledgements also come from the admitted handle, while its
     /// producer is still running. This prefix is not a complete result reader.
-    pub(crate) fn startup_diagnostic(&self, limit: usize) -> Result<String, String> {
+    pub(crate) fn startup_bytes(&self, limit: usize) -> Result<Vec<u8>, String> {
         let length = self
             .file
             .metadata()
@@ -90,7 +90,10 @@ impl Capture {
         .take(limit as u64)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(bytes)
+    }
+    pub(crate) fn startup_diagnostic(&self, limit: usize) -> Result<String, String> {
+        Ok(String::from_utf8_lossy(&self.startup_bytes(limit)?).into_owned())
     }
     pub(crate) fn verify_stopped(&self) -> Result<(), String> {
         let previous = self

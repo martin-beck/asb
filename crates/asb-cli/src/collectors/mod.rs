@@ -1065,6 +1065,12 @@ mod tests {
                 true,
             ),
             (
+                "landlock",
+                Some("ASB_MEASURE_LANDLOCK"),
+                Some("landlock-core"),
+                true,
+            ),
+            (
                 "landlock-filesystem-diagnostic",
                 Some("ASB_MEASURE_LANDLOCK_FILESYSTEM_DIAGNOSTIC"),
                 Some("bpftrace"),
@@ -1098,7 +1104,7 @@ mod tests {
             for process in ["perf", "perf-stat", "perfetto", "bpftrace-sched", "other"] {
                 let graceful = matches!(
                     id,
-                    "perfetto" | "bpftrace" | "landlock-filesystem-diagnostic"
+                    "perfetto" | "bpftrace" | "landlock" | "landlock-filesystem-diagnostic"
                 ) || (id == "perf" && matches!(process, "perf" | "perf-stat"));
                 assert_eq!(
                     adapter.producer_policy(process).graceful.is_some(),

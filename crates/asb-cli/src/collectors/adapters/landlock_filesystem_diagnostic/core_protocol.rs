@@ -7,24 +7,70 @@
 
 use std::collections::BTreeMap;
 
+use super::classification::{Address, Classification, NetworkOperation, Operation};
+use super::events::{Object, ResultSemantics, SourceContext, TaskLifetime, Usage};
+use super::inventory::{Inventory, Subsystem};
+
 const MAGIC: u32 = 0x4153_4c4c; // "ASLL"
 const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 32;
 const MAX_FRAMES: usize = 65_536;
-const MAX_BYTES: usize = 64 * 1024 * 1024;
-const EVENT_BYTES: usize = 48;
+pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
+const EVENT_BYTES: usize = 80;
 const FINAL_BYTES: usize = 48;
+const HOOK_RECEIPT_BYTES: usize = 8;
+const EXPECTED_HOOK_RECEIPTS: usize = 33;
+const OPERATION_NONE: u16 = 0;
+const OPERATION_CAPABILITY: u16 = 1;
+const OPERATION_NAMESPACE: u16 = 2;
+const OPERATION_OPEN: u16 = 3;
+const OPERATION_IOCTL: u16 = 4;
+const OPERATION_TRUNCATE: u16 = 5;
+const OPERATION_NETWORK_BIND: u16 = 6;
+const OPERATION_NETWORK_CONNECT: u16 = 7;
+const OPERATION_NETWORK_SEND: u16 = 8;
+const OPERATION_MAKE: u16 = 9;
+const OPERATION_REMOVE: u16 = 10;
+const OPERATION_REFER: u16 = 11;
+const OPERATION_TOPOLOGY: u16 = 12;
+const OPERATION_RESOLVE_UNIX: u16 = 13;
+const OPERATION_CAPSET: u16 = 14;
+const OPERATION_MMAP_ADDRESS: u16 = 15;
+const OPERATION_MEMORY_RESERVE: u16 = 16;
+const OPERATION_PTRACE_ACCESS: u16 = 17;
+const OPERATION_PTRACE_TRACEME: u16 = 18;
+const OPERATION_SIGNAL: u16 = 19;
+const OPERATION_ABSTRACT_UNIX_STREAM: u16 = 20;
+const OPERATION_ABSTRACT_UNIX_DGRAM: u16 = 21;
+const OPERATION_ASYNC_SIGNAL: u16 = 22;
+const NETWORK_ADDRESS_PRESENT: u64 = 1;
+const MSG_FASTOPEN: u64 = 0x2000_0000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FrameKind {
     Ready,
     Event,
     Final,
+    HookReceipt,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HookStatus {
+    Attached,
+    Unsupported,
+    AttachFailed,
+    VerifierRejected,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct HookReceipt {
+    pub hook_id: u16,
+    pub status: HookStatus,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Event {
-    pub cpu: u32,
+    pub stream: u32,
     pub sequence: u64,
     pub monotonic_ns: u64,
     pub hook_id: u16,
@@ -34,6 +80,359 @@ pub(super) struct Event {
     pub start_ticks: u64,
     pub entry_ns: u64,
     pub exit_ns: u64,
+    pub operation: u16,
+    pub values: [u64; 4],
+}
+
+impl Event {
+    /// Converts only the fully captured, path-free operation families. A
+    /// missing or malformed typed payload stays unavailable rather than being
+    /// guessed from a shared implementation hook.
+    pub(super) fn operation(&self) -> Option<Operation> {
+        match self.operation {
+            OPERATION_CAPABILITY => u32::try_from(self.values[0])
+                .ok()
+                .map(Operation::Capability),
+            OPERATION_NAMESPACE => Some(Operation::Namespace(self.values[0])),
+            OPERATION_OPEN => Some(Operation::Open {
+                file_mode: u32::try_from(self.values[1]).ok()?,
+                file_flags: u32::try_from(self.values[2]).ok()?,
+                inode_mode: u32::try_from(self.values[3]).ok()?,
+            }),
+            OPERATION_IOCTL => Some(Operation::Ioctl {
+                command: u32::try_from(self.values[0]).ok()?,
+                inode_mode: u32::try_from(self.values[3]).ok()?,
+            }),
+            OPERATION_TRUNCATE => Some(Operation::Truncate),
+            OPERATION_MAKE => Some(Operation::Make {
+                mode: u32::try_from(self.values[0]).ok()?,
+                device: self.values[1],
+            }),
+            OPERATION_REMOVE => Some(Operation::Remove {
+                directory: self.values[0] != 0,
+            }),
+            OPERATION_REFER => {
+                let state = self.values[3];
+                Some(Operation::Refer {
+                    source_mode: self.values[0] as u32,
+                    source_device: self.values[0] >> 32,
+                    destination_mode: (state & 4 != 0).then_some(self.values[1] as u32),
+                    destination_device: self.values[1] >> 32,
+                    same_parent: state & 1 != 0,
+                    rename: state & 2 != 0,
+                    exchange: self.values[2] & 2 != 0,
+                    whiteout: self.values[2] & 4 != 0,
+                })
+            }
+            OPERATION_TOPOLOGY => match self.hook_id {
+                5 => Some(Operation::Topology("move_mount")),
+                14 => Some(Operation::Topology("sb_mount")),
+                15 => Some(Operation::Topology("sb_pivotroot")),
+                16 => Some(Operation::Topology("sb_remount")),
+                17 => Some(Operation::Topology("sb_umount")),
+                _ => None,
+            },
+            OPERATION_RESOLVE_UNIX => Some(Operation::ResolveUnix {
+                coredump: self.values[0] & 1 != 0,
+            }),
+            OPERATION_CAPSET => Some(Operation::Capset {
+                inheritable: self.values[0],
+                old_inheritable: self.values[1],
+                old_permitted: self.values[2],
+            }),
+            OPERATION_MMAP_ADDRESS if self.values[2] != 0 => Some(Operation::MmapAddress {
+                address: self.values[0],
+                dac_minimum: self.values[1],
+            }),
+            OPERATION_MEMORY_RESERVE => Some(Operation::MemoryReserve),
+            OPERATION_PTRACE_ACCESS => Some(Operation::Ptrace { trace_me: false }),
+            OPERATION_PTRACE_TRACEME => Some(Operation::Ptrace { trace_me: true }),
+            OPERATION_SIGNAL => Some(Operation::Signal {
+                same_thread_group: self.values[0] != 0,
+                explicit_credentials: self.values[1] != 0,
+            }),
+            OPERATION_ABSTRACT_UNIX_STREAM | OPERATION_ABSTRACT_UNIX_DGRAM => {
+                Some(Operation::AbstractUnix {
+                    operation: if self.operation == OPERATION_ABSTRACT_UNIX_STREAM {
+                        super::classification::UnixOperation::StreamConnect
+                    } else {
+                        super::classification::UnixOperation::DatagramSend
+                    },
+                    abstract_peer: self.values[0] != 0,
+                    connected_datagram_peer: self.values[1] != 0,
+                })
+            }
+            OPERATION_ASYNC_SIGNAL => Some(Operation::AsyncSignal {
+                owner_same_thread_group: self.values[0] != 0,
+            }),
+            OPERATION_NETWORK_BIND | OPERATION_NETWORK_CONNECT | OPERATION_NETWORK_SEND => {
+                let socket = self.values[0];
+                let address = self.values[1];
+                let address_present = self.values[3] & NETWORK_ADDRESS_PRESENT != 0;
+                let address_family = address as u16;
+                let address_v4 = (address >> 32) as u32;
+                Some(Operation::Network {
+                    operation: match self.operation {
+                        OPERATION_NETWORK_BIND => NetworkOperation::Bind,
+                        OPERATION_NETWORK_CONNECT => NetworkOperation::Connect,
+                        OPERATION_NETWORK_SEND => NetworkOperation::Send,
+                        _ => return None,
+                    },
+                    family: socket as u16 as u32,
+                    protocol: ((socket >> 16) as u16) as u32,
+                    socket_type: ((socket >> 32) as u16) as u32,
+                    address: if !address_present {
+                        Address::Absent
+                    } else {
+                        match address_family {
+                            0 => Address::Disconnect,
+                            2 => Address::Ipv4 {
+                                unspecified: address_v4 == 0,
+                                any: address_v4 == 0,
+                            },
+                            10 => Address::Ipv6,
+                            _ => Address::Other,
+                        }
+                    },
+                    local_port: self.values[2] as u16,
+                    fast_open: self.values[3] & MSG_FASTOPEN != 0,
+                })
+            }
+            OPERATION_NONE => None,
+            _ => None,
+        }
+    }
+
+    /// Normalizes a complete, loss-free CO-RE frame into the same typed
+    /// evidence contract used by the legacy diagnostic collector. The helper
+    /// retains only numeric objects, never filesystem names or user payloads.
+    pub(super) fn usage(&self, inventory: &Inventory) -> Result<Option<Usage>, String> {
+        let Some(operation) = self.operation() else {
+            return Ok(None);
+        };
+        let interfaces = match operation.classify(inventory) {
+            Classification::Candidate(interfaces) => interfaces,
+            Classification::Exempt(_) => return Ok(None),
+            Classification::Unavailable(reason) => {
+                return Err(format!(
+                    "Landlock CO-RE event cannot be classified: {reason}"
+                ));
+            }
+        };
+        let (subsystem, object) = match &operation {
+            Operation::Network {
+                family,
+                protocol,
+                local_port,
+                ..
+            } => (
+                Subsystem::Network,
+                Object::Socket {
+                    family: *family,
+                    protocol: *protocol,
+                    port: None,
+                    local_port: Some(*local_port),
+                    inode: None,
+                    peer_inode: None,
+                },
+            ),
+            Operation::Namespace(namespace_type) => (
+                Subsystem::Namespaces,
+                Object::Namespace {
+                    namespace_type: *namespace_type,
+                    namespace_id: self.values[1],
+                },
+            ),
+            Operation::Capability(number) => (
+                Subsystem::Capabilities,
+                Object::Capability {
+                    number: *number,
+                    user_namespace_id: None,
+                },
+            ),
+            Operation::Capset { .. } | Operation::MmapAddress { .. } | Operation::MemoryReserve => {
+                (
+                    Subsystem::Capabilities,
+                    Object::Capability {
+                        number: match operation {
+                            Operation::Capset { .. } => 8,
+                            Operation::MmapAddress { .. } => 17,
+                            Operation::MemoryReserve => 21,
+                            _ => unreachable!(),
+                        },
+                        user_namespace_id: None,
+                    },
+                )
+            }
+            Operation::Ptrace { .. } | Operation::Signal { .. } | Operation::AsyncSignal { .. } => {
+                (
+                    Subsystem::Ipc,
+                    Object::Task {
+                        pid: self.pid,
+                        start_ticks: self.start_ticks,
+                        signal: (self.operation == OPERATION_SIGNAL)
+                            .then_some(self.values[2] as i32),
+                    },
+                )
+            }
+            Operation::AbstractUnix { .. } | Operation::ResolveUnix { .. } => (
+                Subsystem::Ipc,
+                Object::Socket {
+                    family: 1,
+                    protocol: 0,
+                    port: None,
+                    local_port: None,
+                    inode: None,
+                    peer_inode: None,
+                },
+            ),
+            _ => (
+                Subsystem::Filesystem,
+                Object::Filesystem {
+                    device: match operation {
+                        Operation::Make { device, .. } => device,
+                        Operation::Refer { source_device, .. } => source_device,
+                        _ => 0,
+                    },
+                    inode: 0,
+                    parent_inode: None,
+                    other_device: None,
+                    other_inode: None,
+                },
+            ),
+        };
+        let source_context = if self.operation == OPERATION_ASYNC_SIGNAL {
+            if self.values[1] == 0 {
+                return Err(
+                    "Landlock asynchronous signal has no owner registration timestamp".into(),
+                );
+            }
+            SourceContext::RegisteredFileOwner {
+                owner: TaskLifetime {
+                    pid: self.pid,
+                    tid: self.tid,
+                    start_ticks: self.start_ticks,
+                },
+                registered_kernel_ns: self.values[1],
+            }
+        } else {
+            SourceContext::AdmittedAgentTree
+        };
+        Ok(Some(Usage {
+            subsystem,
+            dispatcher: dispatcher(self.hook_id)?.into(),
+            actor: TaskLifetime {
+                pid: self.pid,
+                tid: self.tid,
+                start_ticks: self.start_ticks,
+            },
+            source_context,
+            entry_kernel_ns: self.entry_ns,
+            exit_kernel_ns: self.exit_ns,
+            observed_result: self.outcome.into(),
+            result_semantics: if self.hook_id == 31 {
+                ResultSemantics::MemoryAllocationAccounting
+            } else {
+                ResultSemantics::GenericSecurityDispatcher
+            },
+            interfaces,
+            object,
+        }))
+    }
+}
+
+pub(super) fn hook_id(name: &str) -> Result<u16, String> {
+    (1..=EXPECTED_HOOK_RECEIPTS as u16)
+        .find(|hook| dispatcher(*hook).is_ok_and(|dispatcher| dispatcher == name))
+        .ok_or_else(|| format!("unknown Landlock CO-RE dispatcher {name}"))
+}
+
+fn dispatcher(hook_id: u16) -> Result<&'static str, String> {
+    match hook_id {
+        1 => Ok("file_open"),
+        2 => Ok("file_truncate"),
+        3 => Ok("file_ioctl"),
+        4 => Ok("file_ioctl_compat"),
+        5 => Ok("move_mount"),
+        6 => Ok("path_link"),
+        7 => Ok("path_mkdir"),
+        8 => Ok("path_mknod"),
+        9 => Ok("path_rename"),
+        10 => Ok("path_rmdir"),
+        11 => Ok("path_symlink"),
+        12 => Ok("path_truncate"),
+        13 => Ok("path_unlink"),
+        14 => Ok("sb_mount"),
+        15 => Ok("sb_pivotroot"),
+        16 => Ok("sb_remount"),
+        17 => Ok("sb_umount"),
+        18 => Ok("unix_find"),
+        19 => Ok("socket_bind"),
+        20 => Ok("socket_connect"),
+        21 => Ok("socket_sendmsg"),
+        22 => Ok("file_send_sigiotask"),
+        23 => Ok("ptrace_access_check"),
+        24 => Ok("ptrace_traceme"),
+        25 => Ok("task_kill"),
+        26 => Ok("unix_may_send"),
+        27 => Ok("unix_stream_connect"),
+        28 => Ok("capable"),
+        29 => Ok("capset"),
+        30 => Ok("mmap_addr"),
+        31 => Ok("vm_enough_memory"),
+        32 => Ok("namespace_init"),
+        33 => Ok("namespace_install"),
+        _ => Err("unknown Landlock CO-RE hook identifier".into()),
+    }
+}
+
+/// Validate the bounded attachment prefix before releasing the benchmark
+/// process. The complete stream still receives full validation at teardown.
+pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
+    let required = HEADER_BYTES
+        .checked_add(EXPECTED_HOOK_RECEIPTS.saturating_mul(HEADER_BYTES + HOOK_RECEIPT_BYTES))
+        .ok_or("Landlock CO-RE startup receipt size overflow")?;
+    if bytes.len() < required {
+        return Ok(false);
+    }
+    let mut offset = 0usize;
+    let mut sequence = 0u64;
+    for frame_index in 0..=EXPECTED_HOOK_RECEIPTS {
+        let header = bytes
+            .get(offset..offset + HEADER_BYTES)
+            .ok_or("truncated Landlock CO-RE startup frame")?;
+        if u32_at(header, 0)? != MAGIC || u16_at(header, 4)? != VERSION || u32_at(header, 12)? != 0
+        {
+            return Err("invalid Landlock CO-RE startup frame header".into());
+        }
+        sequence = sequence.saturating_add(1);
+        if u64_at(header, 16)? != sequence || u64_at(header, 24)? == 0 {
+            return Err("invalid Landlock CO-RE startup frame sequence".into());
+        }
+        let (kind, body_bytes) = if frame_index == 0 {
+            (FrameKind::Ready, 0)
+        } else {
+            (FrameKind::HookReceipt, HOOK_RECEIPT_BYTES)
+        };
+        if frame_kind(u16_at(header, 6)?)? != kind
+            || u32_at(header, 8)? as usize != HEADER_BYTES + body_bytes
+        {
+            return Err("invalid Landlock CO-RE startup frame kind or length".into());
+        }
+        if body_bytes != 0 {
+            let body = bytes
+                .get(offset + HEADER_BYTES..offset + HEADER_BYTES + body_bytes)
+                .ok_or("truncated Landlock CO-RE startup receipt")?;
+            let expected = u16::try_from(frame_index).expect("bounded hook receipt index");
+            if u16_at(body, 0)? != expected || hook_status(body[2])? != HookStatus::Attached {
+                return Err("Landlock CO-RE hook attachment is unavailable or failed".into());
+            }
+        }
+        offset = offset
+            .checked_add(HEADER_BYTES + body_bytes)
+            .ok_or("Landlock CO-RE startup offset overflow")?;
+    }
+    Ok(true)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,11 +447,12 @@ pub(super) struct Integrity {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Stream {
     pub events: Vec<Event>,
+    pub hooks: Vec<HookReceipt>,
     pub integrity: Integrity,
 }
 
 /// Decode only the helper's fixed schema. Unknown versions, frame kinds,
-/// malformed lengths, missing final receipts and per-CPU sequence gaps are a
+/// malformed lengths, missing final receipts and reader-stream sequence gaps are a
 /// hard error: partial binary data must never become Landlock evidence.
 pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     if bytes.len() > MAX_BYTES {
@@ -62,7 +462,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     let mut ready = false;
     let mut final_receipt = None;
     let mut events = Vec::new();
-    let mut sequences = BTreeMap::<u32, u64>::new();
+    let mut hooks = BTreeMap::new();
+    let mut sequence: u64 = 0;
     while offset < bytes.len() {
         if bytes.len().saturating_sub(offset) < HEADER_BYTES {
             return Err("truncated Landlock CO-RE frame header".into());
@@ -72,8 +473,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
         let version = u16_at(header, 4)?;
         let kind = u16_at(header, 6)?;
         let length = u32_at(header, 8)? as usize;
-        let cpu = u32_at(header, 12)?;
-        let sequence = u64_at(header, 16)?;
+        let stream = u32_at(header, 12)?;
+        let current_sequence = u64_at(header, 16)?;
         let monotonic_ns = u64_at(header, 24)?;
         if magic != MAGIC || version != VERSION || !(HEADER_BYTES..=MAX_BYTES).contains(&length) {
             return Err("unknown or malformed Landlock CO-RE frame".into());
@@ -82,17 +483,32 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
             .checked_add(length)
             .filter(|end| *end <= bytes.len())
             .ok_or("truncated Landlock CO-RE frame body")?;
-        let expected = sequences.entry(cpu).or_insert(0);
-        if sequence != expected.saturating_add(1) {
-            return Err("Landlock CO-RE per-CPU sequence is missing or duplicated".into());
+        if stream != 0 || current_sequence != sequence.saturating_add(1) {
+            return Err("Landlock CO-RE reader-stream sequence is missing or duplicated".into());
         }
-        *expected = sequence;
+        sequence = current_sequence;
         let body = &bytes[offset + HEADER_BYTES..end];
         match frame_kind(kind)? {
             FrameKind::Ready if !ready && body.is_empty() && final_receipt.is_none() => {
                 ready = true
             }
-            FrameKind::Event if ready && final_receipt.is_none() && body.len() == EVENT_BYTES => {
+            FrameKind::HookReceipt
+                if ready && final_receipt.is_none() && body.len() == HOOK_RECEIPT_BYTES =>
+            {
+                let hook_id = u16_at(body, 0)?;
+                if hook_id == 0
+                    || hooks.len() == MAX_FRAMES
+                    || hooks.insert(hook_id, hook_status(body[2])?).is_some()
+                {
+                    return Err("invalid or duplicate Landlock CO-RE hook receipt".into());
+                }
+            }
+            FrameKind::Event
+                if ready
+                    && final_receipt.is_none()
+                    && hooks.len() == EXPECTED_HOOK_RECEIPTS
+                    && body.len() == EVENT_BYTES =>
+            {
                 if events.len() == MAX_FRAMES {
                     return Err("Landlock CO-RE event limit exceeded".into());
                 }
@@ -102,8 +518,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     return Err("Landlock CO-RE event has an invalid interval".into());
                 }
                 events.push(Event {
-                    cpu,
-                    sequence,
+                    stream,
+                    sequence: current_sequence,
                     monotonic_ns,
                     hook_id: u16_at(body, 0)?,
                     outcome: i16_at(body, 2)?,
@@ -112,9 +528,21 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     start_ticks: u64_at(body, 16)?,
                     entry_ns,
                     exit_ns,
+                    operation: u16_at(body, 40)?,
+                    values: [
+                        u64_at(body, 48)?,
+                        u64_at(body, 56)?,
+                        u64_at(body, 64)?,
+                        u64_at(body, 72)?,
+                    ],
                 });
             }
-            FrameKind::Final if ready && final_receipt.is_none() && body.len() == FINAL_BYTES => {
+            FrameKind::Final
+                if ready
+                    && final_receipt.is_none()
+                    && hooks.len() == EXPECTED_HOOK_RECEIPTS
+                    && body.len() == FINAL_BYTES =>
+            {
                 final_receipt = Some(Integrity {
                     ring_buffer_drops: u64_at(body, 0)?,
                     correlation_overflows: u64_at(body, 8)?,
@@ -127,9 +555,27 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
         }
         offset = end;
     }
-    final_receipt
-        .map(|integrity| Stream { events, integrity })
-        .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".into())
+    if hooks.len() != EXPECTED_HOOK_RECEIPTS {
+        return Err("Landlock CO-RE stream does not receipt every ABI-12 hook".into());
+    }
+    let integrity = final_receipt
+        .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".to_string())?;
+    if integrity.ring_buffer_drops != 0
+        || integrity.correlation_overflows != 0
+        || integrity.unmatched_entries != 0
+        || integrity.lifecycle_gaps != 0
+        || integrity.reader_truncations != 0
+    {
+        return Err("Landlock CO-RE final integrity receipt is nonzero".into());
+    }
+    Ok(Stream {
+        events,
+        hooks: hooks
+            .into_iter()
+            .map(|(hook_id, status)| HookReceipt { hook_id, status })
+            .collect(),
+        integrity,
+    })
 }
 
 fn frame_kind(value: u16) -> Result<FrameKind, String> {
@@ -137,7 +583,18 @@ fn frame_kind(value: u16) -> Result<FrameKind, String> {
         1 => Ok(FrameKind::Ready),
         2 => Ok(FrameKind::Event),
         3 => Ok(FrameKind::Final),
+        4 => Ok(FrameKind::HookReceipt),
         _ => Err("unknown Landlock CO-RE frame kind".into()),
+    }
+}
+
+fn hook_status(value: u8) -> Result<HookStatus, String> {
+    match value {
+        1 => Ok(HookStatus::Attached),
+        2 => Ok(HookStatus::Unsupported),
+        3 => Ok(HookStatus::AttachFailed),
+        4 => Ok(HookStatus::VerifierRejected),
+        _ => Err("unknown Landlock CO-RE hook receipt status".into()),
     }
 }
 
@@ -166,14 +623,15 @@ fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collectors::adapters::landlock::implementation::classification::UnixOperation;
 
-    fn frame(kind: u16, cpu: u32, sequence: u64, monotonic_ns: u64, body: &[u8]) -> Vec<u8> {
+    fn frame(kind: u16, stream: u32, sequence: u64, monotonic_ns: u64, body: &[u8]) -> Vec<u8> {
         let mut frame = Vec::new();
         frame.extend(MAGIC.to_le_bytes());
         frame.extend(VERSION.to_le_bytes());
         frame.extend(kind.to_le_bytes());
         frame.extend(((HEADER_BYTES + body.len()) as u32).to_le_bytes());
-        frame.extend(cpu.to_le_bytes());
+        frame.extend(stream.to_le_bytes());
         frame.extend(sequence.to_le_bytes());
         frame.extend(monotonic_ns.to_le_bytes());
         frame.extend(body);
@@ -188,31 +646,347 @@ mod tests {
         body[16..24].copy_from_slice(&12u64.to_le_bytes());
         body[24..32].copy_from_slice(&20u64.to_le_bytes());
         body[32..40].copy_from_slice(&30u64.to_le_bytes());
+        body[40..42].copy_from_slice(&1u16.to_le_bytes());
+        body[48..56].copy_from_slice(&12u64.to_le_bytes());
         body
+    }
+    fn hook(hook_id: u16, status: u8) -> Vec<u8> {
+        let mut body = vec![0; HOOK_RECEIPT_BYTES];
+        body[0..2].copy_from_slice(&hook_id.to_le_bytes());
+        body[2] = status;
+        body
+    }
+    fn matrix(sequence: &mut u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for hook_id in 1..=EXPECTED_HOOK_RECEIPTS as u16 {
+            *sequence += 1;
+            bytes.extend(frame(4, 0, *sequence, *sequence, &hook(hook_id, 1)));
+        }
+        bytes
     }
 
     #[test]
     fn decodes_only_complete_ordered_fixed_width_streams() {
         let mut bytes = frame(1, 0, 1, 1, &[]);
-        bytes.extend(frame(2, 0, 2, 30, &event()));
-        bytes.extend(frame(3, 0, 3, 31, &[0; FINAL_BYTES]));
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        sequence += 1;
+        bytes.extend(frame(2, 0, sequence, 30, &event()));
+        sequence += 1;
+        bytes.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
         let stream = decode(&bytes).unwrap();
         assert_eq!(stream.events.len(), 1);
+        assert_eq!(stream.hooks.len(), EXPECTED_HOOK_RECEIPTS);
+        assert_eq!(
+            stream.hooks[6],
+            HookReceipt {
+                hook_id: 7,
+                status: HookStatus::Attached
+            }
+        );
         assert_eq!(stream.events[0].hook_id, 7);
         assert_eq!(stream.events[0].outcome, -13);
+        assert_eq!(stream.events[0].operation, 1);
+        assert_eq!(stream.events[0].values[0], 12);
+        assert_eq!(
+            stream.events[0].operation(),
+            Some(Operation::Capability(12))
+        );
         assert_eq!(stream.integrity.ring_buffer_drops, 0);
+    }
+
+    #[test]
+    fn startup_requires_every_attached_receipt_before_process_release() {
+        let mut bytes = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        assert!(startup_ready(&bytes).unwrap());
+
+        // Receipt timestamps are binary, not UTF-8 diagnostics.  A valid
+        // high byte must remain valid through the startup path.
+        bytes[31] = 0xff;
+        assert!(startup_ready(&bytes).unwrap());
+
+        let incomplete = &bytes[..bytes.len() - (HEADER_BYTES + HOOK_RECEIPT_BYTES)];
+        assert!(!startup_ready(incomplete).unwrap());
+
+        let mut rejected = bytes;
+        let status_offset = HEADER_BYTES + (HOOK_RECEIPT_BYTES + HEADER_BYTES) + 2;
+        rejected[status_offset] = 3;
+        assert!(startup_ready(&rejected).is_err());
     }
 
     #[test]
     fn rejects_loss_ambiguity_and_payload_forgery() {
         let mut missing = frame(1, 0, 1, 1, &[]);
+        missing.extend(frame(4, 0, 2, 2, &hook(1, 1)));
         missing.extend(frame(3, 0, 3, 2, &[0; FINAL_BYTES]));
         assert!(decode(&missing).is_err());
         let mut wrong_body = frame(1, 0, 1, 1, &[]);
-        wrong_body.extend(frame(2, 0, 2, 2, &[0; 3]));
+        wrong_body.extend(frame(4, 0, 2, 2, &[0; 3]));
         assert!(decode(&wrong_body).is_err());
         let mut no_final = frame(1, 0, 1, 1, &[]);
-        no_final.extend(frame(2, 0, 2, 30, &event()));
+        let mut sequence = 1;
+        no_final.extend(matrix(&mut sequence));
+        sequence += 1;
+        no_final.extend(frame(2, 0, sequence, 30, &event()));
         assert!(decode(&no_final).is_err());
+        let mut wrong_stream = frame(1, 1, 1, 1, &[]);
+        wrong_stream.extend(matrix(&mut 1));
+        assert!(decode(&wrong_stream).is_err());
+        let mut loss = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        loss.extend(matrix(&mut sequence));
+        sequence += 1;
+        let mut nonzero_integrity = [0; FINAL_BYTES];
+        nonzero_integrity[..8].copy_from_slice(&1u64.to_le_bytes());
+        loss.extend(frame(3, 0, sequence, 31, &nonzero_integrity));
+        assert!(decode(&loss).is_err());
+    }
+
+    #[test]
+    fn decodes_a_bounded_ipv4_network_operation_for_classification() {
+        let event = Event {
+            stream: 0,
+            sequence: 1,
+            monotonic_ns: 2,
+            hook_id: 20,
+            outcome: 0,
+            pid: 3,
+            tid: 4,
+            start_ticks: 5,
+            entry_ns: 6,
+            exit_ns: 7,
+            operation: OPERATION_NETWORK_CONNECT,
+            values: [
+                2 | (6 << 16) | (1 << 32),
+                2 | (443 << 16) | (0x0100_007f << 32),
+                0,
+                1,
+            ],
+        };
+        assert_eq!(
+            event.operation(),
+            Some(Operation::Network {
+                operation: NetworkOperation::Connect,
+                family: 2,
+                protocol: 6,
+                socket_type: 1,
+                address: Address::Ipv4 {
+                    unspecified: false,
+                    any: false,
+                },
+                local_port: 0,
+                fast_open: false,
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_typed_filesystem_mutations_without_path_data() {
+        let base = Event {
+            stream: 0,
+            sequence: 1,
+            monotonic_ns: 2,
+            hook_id: 7,
+            outcome: 0,
+            pid: 3,
+            tid: 4,
+            start_ticks: 5,
+            entry_ns: 6,
+            exit_ns: 7,
+            operation: OPERATION_MAKE,
+            values: [0o040755, 0, 0, 0],
+        };
+        assert_eq!(
+            base.operation(),
+            Some(Operation::Make {
+                mode: 0o040755,
+                device: 0,
+            })
+        );
+
+        let remove = Event {
+            hook_id: 13,
+            operation: OPERATION_REMOVE,
+            values: [0, 0, 0, 0],
+            ..base.clone()
+        };
+        assert_eq!(
+            remove.operation(),
+            Some(Operation::Remove { directory: false })
+        );
+
+        let refer = Event {
+            hook_id: 9,
+            operation: OPERATION_REFER,
+            values: [0o100644 | (11 << 32), 0o040755 | (12 << 32), 6, 7],
+            ..base.clone()
+        };
+        assert_eq!(
+            refer.operation(),
+            Some(Operation::Refer {
+                source_mode: 0o100644,
+                source_device: 11,
+                destination_mode: Some(0o040755),
+                destination_device: 12,
+                same_parent: true,
+                rename: true,
+                exchange: true,
+                whiteout: true,
+            })
+        );
+
+        let topology = Event {
+            hook_id: 14,
+            operation: OPERATION_TOPOLOGY,
+            values: [0; 4],
+            ..base.clone()
+        };
+        assert_eq!(topology.operation(), Some(Operation::Topology("sb_mount")));
+
+        let unix = Event {
+            hook_id: 18,
+            operation: OPERATION_RESOLVE_UNIX,
+            values: [1, 0, 0, 0],
+            ..base
+        };
+        assert_eq!(
+            unix.operation(),
+            Some(Operation::ResolveUnix { coredump: true })
+        );
+
+        let capset = Event {
+            hook_id: 29,
+            operation: OPERATION_CAPSET,
+            values: [4, 1, 2, 0],
+            ..unix.clone()
+        };
+        assert_eq!(
+            capset.operation(),
+            Some(Operation::Capset {
+                inheritable: 4,
+                old_inheritable: 1,
+                old_permitted: 2,
+            })
+        );
+        let mmap = Event {
+            hook_id: 30,
+            operation: OPERATION_MMAP_ADDRESS,
+            values: [0, 65_536, 1, 0],
+            ..unix.clone()
+        };
+        assert_eq!(
+            mmap.operation(),
+            Some(Operation::MmapAddress {
+                address: 0,
+                dac_minimum: 65_536,
+            })
+        );
+        let reserve = Event {
+            hook_id: 31,
+            operation: OPERATION_MEMORY_RESERVE,
+            values: [0; 4],
+            ..unix
+        };
+        assert_eq!(reserve.operation(), Some(Operation::MemoryReserve));
+
+        let signal = Event {
+            hook_id: 25,
+            operation: OPERATION_SIGNAL,
+            values: [1, 0, 15, 0],
+            ..reserve.clone()
+        };
+        assert_eq!(
+            signal.operation(),
+            Some(Operation::Signal {
+                same_thread_group: true,
+                explicit_credentials: false,
+            })
+        );
+        let unix = Event {
+            hook_id: 26,
+            operation: OPERATION_ABSTRACT_UNIX_DGRAM,
+            values: [1, 1, 0, 0],
+            ..reserve
+        };
+        assert_eq!(
+            unix.operation(),
+            Some(Operation::AbstractUnix {
+                operation: UnixOperation::DatagramSend,
+                abstract_peer: true,
+                connected_datagram_peer: true,
+            })
+        );
+        let async_signal = Event {
+            hook_id: 22,
+            operation: OPERATION_ASYNC_SIGNAL,
+            values: [0, 99, 0, 0],
+            ..unix
+        };
+        assert_eq!(
+            async_signal.operation(),
+            Some(Operation::AsyncSignal {
+                owner_same_thread_group: false,
+            })
+        );
+    }
+
+    #[test]
+    fn converts_a_typed_core_event_to_valid_usage_evidence() {
+        let event = Event {
+            stream: 0,
+            sequence: 1,
+            monotonic_ns: 2,
+            hook_id: 20,
+            outcome: 0,
+            pid: 3,
+            tid: 4,
+            start_ticks: 5,
+            entry_ns: 6,
+            exit_ns: 7,
+            operation: OPERATION_NETWORK_CONNECT,
+            values: [
+                2 | (6 << 16) | (1 << 32),
+                2 | (443 << 16) | (0x0100_007f << 32),
+                0,
+                1,
+            ],
+        };
+        let inventory = Inventory::bundled().unwrap();
+        let usage = event.usage(&inventory).unwrap().unwrap();
+        usage.validate(&inventory).unwrap();
+        assert_eq!(usage.dispatcher, "socket_connect");
+        assert_eq!(usage.subsystem, Subsystem::Network);
+    }
+
+    #[test]
+    fn every_declared_inventory_hook_has_exactly_one_core_receipt_identifier() {
+        let inventory = Inventory::bundled().unwrap();
+        let declared = inventory.declared_hooks();
+        let ids = declared
+            .iter()
+            .map(|hook| hook_id(hook).unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids.len(), declared.len());
+        assert_eq!(ids, (1..=EXPECTED_HOOK_RECEIPTS as u16).collect());
+    }
+
+    #[test]
+    #[ignore = "opt-in local CO-RE helper capture qualification"]
+    fn decodes_a_real_local_helper_capture() {
+        let path = std::env::var_os("ASB_LANDLOCK_CORE_CAPTURE")
+            .expect("set ASB_LANDLOCK_CORE_CAPTURE to a completed helper stream");
+        let bytes = std::fs::read(path).expect("read helper stream");
+        assert!(startup_ready(&bytes).expect("validate helper startup receipt"));
+        let stream = decode(&bytes).expect("decode complete helper stream");
+        assert_eq!(stream.hooks.len(), EXPECTED_HOOK_RECEIPTS);
+        assert!(
+            stream
+                .hooks
+                .iter()
+                .all(|receipt| receipt.hook_id > 0
+                    && receipt.hook_id <= EXPECTED_HOOK_RECEIPTS as u16)
+        );
     }
 }

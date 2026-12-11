@@ -1,9 +1,6 @@
 //! Explicitly incomplete filesystem-only Landlock diagnostic collector.
 //!
-//! The implementation is isolated because its generated probe, decoder, and
-//! inventory are substantial. The public module name intentionally matches
-//! the collector ID required by the adapter ownership layout contract.
-#[path = "landlock_filesystem_diagnostic/mod.rs"]
-mod implementation;
-
-pub(crate) use implementation::ADAPTER;
+//! The implementation is owned by the complete `landlock` adapter because
+//! both collector IDs share one protocol and session implementation. This
+//! module retains the legacy diagnostic ID's explicit ownership boundary.
+pub(crate) use super::landlock::DIAGNOSTIC_ADAPTER as ADAPTER;

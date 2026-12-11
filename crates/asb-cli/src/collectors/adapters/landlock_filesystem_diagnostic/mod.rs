@@ -10,6 +10,7 @@ use crate::collectors::{
 use crate::measurements;
 use crate::measurements::turns;
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -23,6 +24,215 @@ mod program;
 
 pub(crate) struct LandlockCollector;
 pub(crate) static ADAPTER: LandlockCollector = LandlockCollector;
+
+/// The completed, bounded CO-RE path.  It intentionally remains distinct
+/// from `LandlockCollector`, whose bpftrace transport is useful only as a
+/// diagnostic and cannot establish loss-free coverage.
+pub(crate) struct LandlockCoreCollector;
+pub(crate) static CORE_ADAPTER: LandlockCoreCollector = LandlockCoreCollector;
+
+#[derive(Default)]
+struct CoreState {
+    prepared: bool,
+    enabled: bool,
+    object: Option<std::path::PathBuf>,
+    attached: bool,
+    clock: Option<turns::KernelMonotonicClock>,
+    events: Vec<(u64, events::Usage)>,
+    reason: Option<String>,
+}
+
+impl CollectorAdapter for LandlockCoreCollector {
+    fn report_command(&self) -> ReportCommand {
+        ReportCommand {
+            invocation: "landlock-core <project-local CO-RE object> <verified agent root TGID>",
+            scope: "verified agent process tree",
+        }
+    }
+    fn default_enabled(&self) -> bool {
+        false
+    }
+    fn description(&self) -> &'static str {
+        "Complete bounded Landlock-restrictable interface usage"
+    }
+    fn id(&self) -> &'static str {
+        "landlock"
+    }
+    fn accepts_selection(&self, selection: &str) -> bool {
+        selection == self.id()
+    }
+    fn environment_flag(&self) -> Option<&'static str> {
+        Some("ASB_MEASURE_LANDLOCK")
+    }
+    fn tool_id(&self) -> Option<&'static str> {
+        Some("landlock-core")
+    }
+    fn requires_pid(&self) -> bool {
+        true
+    }
+    fn prioritizes_artifact(&self, name: &str) -> bool {
+        name.starts_with("landlock.")
+    }
+    fn display_artifact(&self, name: &str) -> Option<ArtifactDisplay> {
+        name.ends_with("landlock.json")
+            .then_some(ArtifactDisplay::Status {
+                class: "landlock-analysis",
+                label: "Landlock analysis",
+                suffix: "JSON",
+            })
+    }
+    fn estimated_disk_mib(&self) -> u64 {
+        128
+    }
+    fn preflight_unavailable(
+        &self,
+        selected: &[String],
+        tools: Option<&Path>,
+    ) -> Option<PreflightUnavailable> {
+        crate::collectors::selected_or_environment(self.id(), selected).then(|| {
+            PreflightUnavailable::missing_executable(
+                &measurements::resolve_executable(tools, "landlock-core"),
+                tools,
+                "landlock-core",
+            )
+        })?
+    }
+    fn preflight(&self, context: &mut PreflightContext<'_>) -> Result<(), String> {
+        let enabled = crate::collectors::selected_or_environment(self.id(), context.selected);
+        let mut state = CoreState {
+            prepared: true,
+            enabled,
+            ..Default::default()
+        };
+        if !enabled {
+            *context.states.state::<CoreState>().borrow_mut() = state;
+            return Ok(());
+        }
+        let executable = measurements::resolve_executable(context.tool_dir, "landlock-core");
+        let object = context
+            .tool_dir
+            .map(|tools| tools.join("landlock-core/landlock_core.bpf.o"))
+            .ok_or("Landlock collection requires a project tools directory")?;
+        if !executable.is_file() || !object.is_file() {
+            return Err("Landlock collection requires the project-local CO-RE helper and object. Run `asb tool install landlock-core` and retry.".into());
+        }
+        if !measurements::passwordless_sudo_available() {
+            return Err(measurements::passwordless_sudo_error(
+                "landlock-core",
+                &executable,
+            ));
+        }
+        context.sudo_collectors.insert("landlock-core".into());
+        state.object = Some(object);
+        *context.states.state::<CoreState>().borrow_mut() = state;
+        Ok(())
+    }
+    fn configure(&self, session: &mut measurements::Session, _: &[String]) -> Result<(), String> {
+        session
+            .state::<CoreState>()
+            .borrow()
+            .prepared
+            .then_some(())
+            .ok_or_else(|| "Landlock CO-RE preparation state is missing".into())
+    }
+    fn attach_pid(&self, session: &mut measurements::Session, pid: u32) -> Result<(), String> {
+        session.attach_landlock_core(pid)
+    }
+    fn producer_policy(&self, _: &str) -> measurements::ProducerPolicy {
+        measurements::ProducerPolicy {
+            stream_bytes: 64 * 1024 * 1024,
+            graceful: Some(std::time::Duration::from_secs(300)),
+        }
+    }
+    fn process(
+        &self,
+        session: &mut measurements::Session,
+        context: &ProcessContext<'_>,
+    ) -> Result<ProcessData, String> {
+        let mut data = ProcessData::from_output(context);
+        if context.name != self.id() {
+            return Ok(data);
+        }
+        if data.status != "completed" {
+            return Err("Landlock CO-RE collector did not complete; no interface-use evidence is authorized".into());
+        }
+        let mut bytes = Vec::new();
+        context
+            .stdout_reader()?
+            .take((core_protocol::MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot read Landlock CO-RE capture: {error}"))?;
+        if bytes.len() > core_protocol::MAX_BYTES {
+            return Err("Landlock CO-RE capture exceeds the 64 MiB evidence bound".into());
+        }
+        let stream = core_protocol::decode(&bytes)?;
+        let inventory = inventory::Inventory::bundled()?;
+        let mut events = Vec::with_capacity(stream.events.len());
+        for event in &stream.events {
+            if let Some(usage) = event.usage(&inventory)? {
+                events.push((event.sequence, usage));
+            }
+        }
+        let coverage = core_coverage(session, &inventory, &stream, true)?;
+        if !coverage.complete_for_declared_surface {
+            return Err(format!(
+                "Landlock CO-RE coverage is incomplete: {}; preserve the raw capture and repair the selected kernel/toolchain before retrying",
+                coverage.reason
+            ));
+        }
+        data.metrics
+            .insert("landlock.candidate_events".into(), events.len() as f64);
+        data.metrics.insert(
+            "landlock.captured_events".into(),
+            stream.events.len() as f64,
+        );
+        let state = session.state::<CoreState>();
+        let mut state = state.borrow_mut();
+        state.events = events;
+        state.reason =
+            Some("complete bounded CO-RE receipt for the reviewed ABI-12 hook matrix".into());
+        measurements::write_json(
+            &session.dir.join("landlock.json"),
+            &serde_json::json!({
+                "schema_version": 1,
+                "collector": "landlock",
+                "status": "observed-complete",
+                "scope": "verified agent process tree",
+                "classification": "Landlock-restrictable interface checks; no policy verdict or syscall-success claim",
+                "coverage": coverage,
+                "captured_hook_events": stream.events.len(),
+                "candidate_interface_events": state.events.iter().map(|(id, usage)| serde_json::json!({
+                    "id": id,
+                    "dispatcher": usage.dispatcher,
+                    "usage": usage,
+                    "interfaces": usage.interfaces,
+                    "entry_kernel_ns": usage.entry_kernel_ns,
+                    "exit_kernel_ns": usage.exit_kernel_ns,
+                    "observed_result": usage.observed_result,
+                })).collect::<Vec<_>>(),
+                "unavailable_hooks": Vec::<String>::new(),
+            }),
+        )?;
+        Ok(data)
+    }
+    fn turn_source(&self, session: &mut measurements::Session) -> turns::Source {
+        core_turn_source(session)
+    }
+    fn turn_events(
+        &self,
+        session: &mut measurements::Session,
+        boundaries: &turns::Boundaries,
+    ) -> Vec<turns::Event> {
+        core_turn_events(session, boundaries)
+    }
+    fn turn_unattributed_events(
+        &self,
+        session: &mut measurements::Session,
+        boundaries: &turns::Boundaries,
+    ) -> Vec<turns::UnattributedEvent> {
+        core_turn_unattributed_events(session, boundaries)
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -308,6 +518,57 @@ impl CollectorAdapter for LandlockCollector {
 }
 
 impl measurements::Session {
+    fn attach_landlock_core(&mut self, pid: u32) -> Result<(), String> {
+        let target = self
+            .measurement_target()
+            .ok_or("Landlock CO-RE collection requires a verified agent root process")?;
+        if target.pid != pid {
+            return Err(
+                "Landlock CO-RE root PID differs from the verified measurement target".into(),
+            );
+        }
+        let object = {
+            let state = self.state::<CoreState>();
+            let mut state = state.borrow_mut();
+            state.clock = turns::KernelMonotonicClock::for_pid(pid);
+            if !state.enabled {
+                return Ok(());
+            }
+            state
+                .object
+                .clone()
+                .ok_or("Landlock CO-RE object was not prepared")?
+        };
+        let (mut command, route) = self.collector_command("landlock-core")?;
+        command.arg(object).arg(pid.to_string());
+        let captures = [
+            crate::evidence::Capture::create(&self.dir.join("landlock.stdout"))?,
+            crate::evidence::Capture::create(&self.dir.join("landlock.stderr"))?,
+        ];
+        let mut collector = measurements::Collector::spawn_with_startup_timeout(
+            CORE_ADAPTER.id(),
+            &CORE_ADAPTER,
+            command,
+            route,
+            captures,
+            std::time::Duration::from_secs(15),
+        )?;
+        if let Err(error) = wait_for_core_ready(
+            || collector.producer.poll(),
+            &collector.captures[0],
+            &collector.captures[1],
+            std::time::Duration::from_secs(15),
+        ) {
+            return Err(collector.startup_failure(
+                format!("Landlock CO-RE collector did not become ready: {error}"),
+                self._directory_owner.clone(),
+            ));
+        }
+        self.state::<CoreState>().borrow_mut().attached = true;
+        self.collectors.push(collector);
+        Ok(())
+    }
+
     fn attach_landlock(&mut self, pid: u32) -> Result<(), String> {
         let target = self
             .measurement_target()
@@ -358,6 +619,170 @@ impl measurements::Session {
         self.state::<State>().borrow_mut().attached = true;
         self.collectors.push(collector);
         Ok(())
+    }
+}
+
+fn core_coverage(
+    session: &mut measurements::Session,
+    inventory: &inventory::Inventory,
+    stream: &core_protocol::Stream,
+    classification_complete: bool,
+) -> Result<coverage::Coverage, String> {
+    let hooks = inventory.declared_hooks();
+    let receipt_by_id = stream
+        .hooks
+        .iter()
+        .map(|receipt| (receipt.hook_id, receipt.status))
+        .collect::<BTreeMap<_, _>>();
+    let states = hooks
+        .iter()
+        .map(|hook| {
+            let hook_id = core_protocol::hook_id(hook)?;
+            let status = receipt_by_id
+                .get(&hook_id)
+                .ok_or("Landlock CO-RE receipt omitted a declared hook")?;
+            Ok(coverage::HookCoverage {
+                hook: (*hook).into(),
+                state: match status {
+                    core_protocol::HookStatus::Attached => coverage::HookQualification::Attached,
+                    core_protocol::HookStatus::Unsupported => {
+                        coverage::HookQualification::Unsupported
+                    }
+                    core_protocol::HookStatus::AttachFailed => {
+                        coverage::HookQualification::AttachFailed
+                    }
+                    core_protocol::HookStatus::VerifierRejected => {
+                        coverage::HookQualification::VerifierRejected
+                    }
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let state = session.state::<CoreState>();
+    let state = state.borrow();
+    Ok(coverage::Coverage::new(
+        hooks,
+        states,
+        coverage::Integrity {
+            ring_buffer_drops: Some(stream.integrity.ring_buffer_drops),
+            correlation_overflows: Some(stream.integrity.correlation_overflows),
+            unmatched_entries: Some(stream.integrity.unmatched_entries),
+            lifecycle_gaps: Some(stream.integrity.lifecycle_gaps),
+            reader_truncations: Some(stream.integrity.reader_truncations),
+            admission_precedes_execution: state.attached,
+            root_clock_proven: state.clock.is_some(),
+            reader_drained: true,
+            classification_complete,
+        },
+        "all reviewed ABI-12 hook receipts are attached and every bounded transport integrity counter is zero",
+    ))
+}
+
+fn core_turn_source(session: &mut measurements::Session) -> turns::Source {
+    let state = session.state::<CoreState>();
+    let state = state.borrow();
+    turns::Source {
+        scope: "verified agent process tree, Landlock CO-RE LSM hooks".into(),
+        source: "bounded CO-RE fentry/fexit pairs with exact hook receipts".into(),
+        clock_domain: state.clock.as_ref().map(|clock| clock.domain.clone()),
+        intervals_observed: state.events.len(),
+        events_observed: state.enabled.then_some(state.events.len()),
+        reason: if !state.enabled {
+            Some("landlock collector was not selected".into())
+        } else {
+            state.reason.clone()
+        },
+    }
+}
+
+fn core_turn_events(
+    session: &mut measurements::Session,
+    boundaries: &turns::Boundaries,
+) -> Vec<turns::Event> {
+    let (events, clock) = {
+        let state = session.state::<CoreState>();
+        let state = state.borrow();
+        (state.events.clone(), state.clock.clone())
+    };
+    let result: Result<Vec<_>, String> = (|| {
+        let inventory = inventory::Inventory::bundled()?;
+        let clock = clock.ok_or("reference agent monotonic clock is unavailable")?;
+        events
+            .iter()
+            .filter_map(|(id, usage)| {
+                usage
+                    .turn_event(*id, &inventory, &clock, boundaries)
+                    .transpose()
+            })
+            .collect()
+    })();
+    match result {
+        Ok(events) => events,
+        Err(error) => {
+            let state = session.state::<CoreState>();
+            let mut state = state.borrow_mut();
+            state.reason = Some(format!("turn attribution incomplete: {error}"));
+            Vec::new()
+        }
+    }
+}
+
+fn core_turn_unattributed_events(
+    session: &mut measurements::Session,
+    boundaries: &turns::Boundaries,
+) -> Vec<turns::UnattributedEvent> {
+    let (events, clock) = {
+        let state = session.state::<CoreState>();
+        let state = state.borrow();
+        (state.events.clone(), state.clock.clone())
+    };
+    let result: Result<Vec<_>, String> = (|| {
+        let inventory = inventory::Inventory::bundled()?;
+        let clock = clock.ok_or("reference agent monotonic clock is unavailable")?;
+        events
+            .iter()
+            .filter_map(|(id, usage)| {
+                usage
+                    .retained_turn_event(*id, &inventory, &clock, boundaries)
+                    .transpose()
+            })
+            .collect()
+    })();
+    match result {
+        Ok(events) => events,
+        Err(error) => {
+            let state = session.state::<CoreState>();
+            let mut state = state.borrow_mut();
+            state.reason = Some(format!("retained-event attribution incomplete: {error}"));
+            Vec::new()
+        }
+    }
+}
+
+fn wait_for_core_ready(
+    mut poll: impl FnMut() -> Result<Option<measurements::ProducerCompletion>, String>,
+    stdout: &crate::evidence::Capture,
+    stderr: &crate::evidence::Capture,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(completion) = poll()? {
+            return Err(format!(
+                "collector exited before the CO-RE attachment receipt: {:?}; {}; {}",
+                completion.exit,
+                completion.error.unwrap_or_default(),
+                stderr.startup_diagnostic(4096)?
+            ));
+        }
+        let prefix = stdout.startup_bytes(4096)?;
+        if core_protocol::startup_ready(&prefix)? {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("timed out waiting for the CO-RE attachment receipt".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 

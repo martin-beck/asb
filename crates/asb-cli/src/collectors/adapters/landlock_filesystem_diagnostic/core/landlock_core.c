@@ -1,6 +1,7 @@
 /* Project-local libbpf reader for ASB's bounded Landlock frame protocol. */
 #include <errno.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,15 +9,50 @@
 #include <time.h>
 #include <unistd.h>
 #include <bpf/bpf.h>
+#include <bpf/btf.h>
 #include <bpf/libbpf.h>
 
 #define MAGIC 0x41534c4cU
 #define VERSION 1U
-struct header { uint32_t magic; uint16_t version, kind; uint32_t length, cpu; uint64_t sequence, monotonic_ns; } __attribute__((packed));
-struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns, reserved; } __attribute__((packed));
+#define ROOT_SLOT 0U
+#define HOOK_COUNT 33U
+#define MAX_LINKS (5U + HOOK_COUNT * 2U)
+
+struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
+struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; } __attribute__((packed));
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; } __attribute__((packed));
+struct hook_receipt { uint16_t hook_id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
+struct task_lifetime { uint32_t tgid; uint64_t start_ticks; };
+struct time_base { uint64_t ticks_per_second; };
+struct mmap_minimum { uint64_t value, known; };
+struct hook_spec { uint16_t id; const char *name; };
+struct hook_state { struct hook_spec spec; uint8_t status; };
+struct reader { uint64_t truncations; };
+struct instance {
+  struct bpf_object *object;
+  struct bpf_link *links[MAX_LINKS];
+  size_t links_count;
+  struct ring_buffer *ring;
+  struct final receipt;
+};
+
+enum hook_status { HOOK_ATTACHED = 1, HOOK_UNSUPPORTED = 2, HOOK_ATTACH_FAILED = 3, HOOK_VERIFIER_REJECTED = 4 };
+
+static const struct hook_spec hooks[HOOK_COUNT] = {
+  {1, "file_open"}, {2, "file_truncate"}, {3, "file_ioctl"}, {4, "file_ioctl_compat"},
+  {5, "move_mount"}, {6, "path_link"}, {7, "path_mkdir"}, {8, "path_mknod"},
+  {9, "path_rename"}, {10, "path_rmdir"}, {11, "path_symlink"}, {12, "path_truncate"},
+  {13, "path_unlink"}, {14, "sb_mount"}, {15, "sb_pivotroot"}, {16, "sb_remount"},
+  {17, "sb_umount"}, {18, "unix_find"}, {19, "socket_bind"}, {20, "socket_connect"},
+  {21, "socket_sendmsg"}, {22, "file_send_sigiotask"}, {23, "ptrace_access_check"},
+  {24, "ptrace_traceme"}, {25, "task_kill"}, {26, "unix_may_send"},
+  {27, "unix_stream_connect"}, {28, "capable"}, {29, "capset"}, {30, "mmap_addr"},
+  {31, "vm_enough_memory"}, {32, "namespace_init"}, {33, "namespace_install"},
+};
+
 static volatile sig_atomic_t stop;
 static uint64_t sequence;
+
 static void halt(int ignored) { (void)ignored; stop = 1; }
 static uint64_t monotonic_ns(void) {
   struct timespec value = {0};
@@ -26,44 +62,227 @@ static int emit(uint16_t kind, const void *body, uint32_t size) {
   uint64_t timestamp = monotonic_ns();
   if (!timestamp) return -1;
   struct header h = { MAGIC, VERSION, kind, sizeof(h) + size, 0, ++sequence, timestamp };
-  return fwrite(&h, sizeof(h), 1, stdout) == 1 && (!size || fwrite(body, size, 1, stdout) == 1) ? 0 : -1;
+  if (fwrite(&h, sizeof(h), 1, stdout) != 1 || (size && fwrite(body, size, 1, stdout) != 1)) return -1;
+  /* The parent consumes a ready frame before it resumes the admitted root. */
+  return fflush(stdout) == 0 ? 0 : -1;
 }
 static int receive(void *ctx, void *data, size_t size) {
-  (void)ctx;
-  return size == sizeof(struct event) ? emit(2, data, size) : -1;
+  struct reader *reader = ctx;
+  if (size != sizeof(struct event)) { reader->truncations++; return -1; }
+  return emit(2, data, size);
+}
+static int read_start_ticks(const char *pid, uint64_t *value) {
+  char path[64], line[4096], *cursor, *save = NULL;
+  snprintf(path, sizeof(path), "/proc/%s/stat", pid);
+  FILE *input = fopen(path, "re");
+  if (!input || !fgets(line, sizeof(line), input)) { if (input) fclose(input); return -1; }
+  fclose(input);
+  cursor = strrchr(line, ')');
+  if (!cursor || !*++cursor) return -1;
+  for (unsigned field = 3; field <= 22; field++) {
+    char *token = strtok_r(field == 3 ? cursor : NULL, " ", &save);
+    if (!token) return -1;
+    if (field == 22) {
+      char *end = NULL;
+      *value = strtoull(token, &end, 10);
+      return *value && end && !*end ? 0 : -1;
+    }
+  }
+  return -1;
+}
+static bool has_hook(const struct btf *btf, const char *name) {
+  char target[128];
+  snprintf(target, sizeof(target), "hook_%s", name);
+  return btf__find_by_name_kind(btf, target, BTF_KIND_FUNC) >= 0;
+}
+static bool lifecycle_name(const char *name) {
+  return !strcmp(name, "landlock_admit_fork") || !strcmp(name, "landlock_admit_exec") ||
+    !strcmp(name, "landlock_release_exit");
+}
+static bool auxiliary_name(const char *name) {
+  return !strcmp(name, "landlock_file_owner_register") || !strcmp(name, "landlock_file_owner_release");
+}
+static bool hook_name(const char *name, const char *hook) {
+  char enter[128], exit[128];
+  snprintf(enter, sizeof(enter), "landlock_hook_%s_enter", hook);
+  snprintf(exit, sizeof(exit), "landlock_hook_%s_exit", hook);
+  return !strcmp(name, enter) || !strcmp(name, exit);
+}
+static int configure_autoload(struct bpf_object *object, const struct hook_state states[HOOK_COUNT], bool owner_tracking) {
+  struct bpf_program *program;
+  bpf_object__for_each_program(program, object) {
+    const char *name = bpf_program__name(program);
+    bool enabled = lifecycle_name(name) || (owner_tracking && auxiliary_name(name));
+    for (size_t index = 0; !enabled && index < HOOK_COUNT; index++)
+      enabled = states[index].status == HOOK_ATTACHED && hook_name(name, states[index].spec.name);
+    if (bpf_program__set_autoload(program, enabled)) return -1;
+  }
+  return 0;
+}
+static int seed(struct bpf_object *object, const struct task_lifetime *root, const struct time_base *base,
+  const struct mmap_minimum *minimum) {
+  struct bpf_map *target = bpf_object__find_map_by_name(object, "root_task");
+  struct bpf_map *admitted = bpf_object__find_map_by_name(object, "admitted_tasks");
+  struct bpf_map *clock = bpf_object__find_map_by_name(object, "time_base");
+  struct bpf_map *mmap = bpf_object__find_map_by_name(object, "mmap_minimum");
+  uint32_t index = ROOT_SLOT;
+  return !target || !admitted || !clock || !mmap ||
+    bpf_map_update_elem(bpf_map__fd(target), &index, root, BPF_ANY) ||
+    bpf_map_update_elem(bpf_map__fd(admitted), &root->tgid, root, BPF_ANY) ||
+    bpf_map_update_elem(bpf_map__fd(clock), &index, base, BPF_ANY) ||
+    bpf_map_update_elem(bpf_map__fd(mmap), &index, minimum, BPF_ANY);
+}
+static void release_links(struct instance *instance) {
+  while (instance->links_count) bpf_link__destroy(instance->links[--instance->links_count]);
+}
+static void close_instance(struct instance *instance) {
+  release_links(instance);
+  if (instance->ring) ring_buffer__free(instance->ring);
+  if (instance->object) bpf_object__close(instance->object);
+  memset(instance, 0, sizeof(*instance));
+}
+static uint64_t count_entries(struct bpf_map *map) {
+  unsigned char previous[128], next[128];
+  size_t key_size;
+  uint64_t count = 0;
+  int has_previous = 0;
+  int error;
+  if (!map || (key_size = bpf_map__key_size(map)) > sizeof(previous)) return UINT64_MAX;
+  while (!(error = bpf_map_get_next_key(bpf_map__fd(map), has_previous ? previous : NULL, next))) {
+    if (++count == UINT64_MAX) return UINT64_MAX;
+    memcpy(previous, next, key_size);
+    has_previous = 1;
+  }
+  return error == -ENOENT ? count : UINT64_MAX;
+}
+static int attach_program(struct instance *instance, struct bpf_program *program) {
+  if (!program || instance->links_count == MAX_LINKS) return -1;
+  instance->links[instance->links_count] = bpf_program__attach_trace(program);
+  if (!instance->links[instance->links_count] || libbpf_get_error(instance->links[instance->links_count])) {
+    instance->links[instance->links_count] = NULL;
+    return -1;
+  }
+  instance->links_count++;
+  return 0;
+}
+static void mark_loaded_hooks(struct hook_state states[HOOK_COUNT], uint8_t status) {
+  for (size_t index = 0; index < HOOK_COUNT; index++)
+    if (states[index].status == HOOK_ATTACHED) states[index].status = status;
+}
+static int load(const char *path, const struct task_lifetime *root, const struct time_base *base,
+  const struct mmap_minimum *minimum,
+  struct reader *reader, struct hook_state states[HOOK_COUNT], struct instance *instance) {
+  for (size_t index = 0; index < HOOK_COUNT; index++) {
+    states[index].spec = hooks[index];
+    states[index].status = HOOK_VERIFIER_REJECTED;
+  }
+  struct btf *btf = btf__parse("/sys/kernel/btf/vmlinux", NULL);
+  if (!btf || libbpf_get_error(btf)) return -1;
+  for (size_t index = 0; index < HOOK_COUNT; index++) {
+    states[index].status = has_hook(btf, hooks[index].name) ? HOOK_ATTACHED : HOOK_UNSUPPORTED;
+  }
+  bool owner_tracking = has_hook(btf, "file_set_fowner") && has_hook(btf, "file_free_security");
+  /* SIGIO provenance is part of hook_file_send_sigiotask evidence. Without
+   * both owner lifecycle hooks we must not certify a zero-use result. */
+  if (!owner_tracking)
+    states[21].status = HOOK_UNSUPPORTED;
+  btf__free(btf);
+  instance->object = bpf_object__open_file(path, NULL);
+  if (!instance->object || libbpf_get_error(instance->object)) { instance->object = NULL; mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1; }
+  if (configure_autoload(instance->object, states, owner_tracking) || bpf_object__load(instance->object)) {
+    mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1;
+  }
+  if (seed(instance->object, root, base, minimum)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
+  const char *lifecycle[] = { "landlock_admit_fork", "landlock_admit_exec", "landlock_release_exit" };
+  for (size_t index = 0; index < 3; index++)
+    if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle[index]))) {
+      mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1;
+    }
+  if (owner_tracking &&
+      (attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_register")) ||
+       attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_release")))) {
+    mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1;
+  }
+  for (size_t index = 0; index < HOOK_COUNT; index++) {
+    if (states[index].status != HOOK_ATTACHED) continue;
+    char enter[128], exit[128];
+    snprintf(enter, sizeof(enter), "landlock_hook_%s_enter", states[index].spec.name);
+    snprintf(exit, sizeof(exit), "landlock_hook_%s_exit", states[index].spec.name);
+    size_t before = instance->links_count;
+    if (attach_program(instance, bpf_object__find_program_by_name(instance->object, enter)) ||
+        attach_program(instance, bpf_object__find_program_by_name(instance->object, exit))) {
+      while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
+      states[index].status = HOOK_ATTACH_FAILED;
+    }
+  }
+  struct bpf_map *map = bpf_object__find_map_by_name(instance->object, "events");
+  instance->ring = map ? ring_buffer__new(bpf_map__fd(map), receive, reader, NULL) : NULL;
+  if (!instance->ring) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
+  return 0;
+}
+static void drain_and_receipt(struct instance *instance, struct final *total, struct reader *reader) {
+  uint32_t index = ROOT_SLOT;
+  release_links(instance);
+  while (ring_buffer__poll(instance->ring, 0) > 0) {}
+  struct bpf_map *integrity = bpf_object__find_map_by_name(instance->object, "integrity");
+  struct bpf_map *inflight = bpf_object__find_map_by_name(instance->object, "inflight");
+  struct bpf_map *depths = bpf_object__find_map_by_name(instance->object, "depths");
+  struct bpf_map *admitted = bpf_object__find_map_by_name(instance->object, "admitted_tasks");
+  uint64_t inflight_left = count_entries(inflight);
+  uint64_t depths_left = count_entries(depths);
+  uint64_t admitted_left = count_entries(admitted);
+  if (!integrity || bpf_map_lookup_elem(bpf_map__fd(integrity), &index, &instance->receipt)) reader->truncations++;
+  total->ring_drops += instance->receipt.ring_drops;
+  total->correlation_overflows += instance->receipt.correlation_overflows;
+  total->unmatched_entries += instance->receipt.unmatched_entries;
+  total->lifecycle_gaps += instance->receipt.lifecycle_gaps;
+  total->reader_truncations += instance->receipt.reader_truncations;
+  if (inflight_left == UINT64_MAX || depths_left == UINT64_MAX || admitted_left == UINT64_MAX) {
+    reader->truncations++;
+  } else {
+    total->unmatched_entries += inflight_left;
+    total->lifecycle_gaps += depths_left + admitted_left;
+  }
 }
 int main(int argc, char **argv) {
   if (argc != 3) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID\n"); return 2; }
-  struct bpf_object *object = bpf_object__open_file(argv[1], NULL);
-  if (!object || libbpf_get_error(object)) { fprintf(stderr, "cannot open BPF object\n"); return 1; }
-  if (bpf_object__load(object)) { fprintf(stderr, "cannot load BPF object\n"); bpf_object__close(object); return 1; }
   char *end = NULL; unsigned long parsed = strtoul(argv[2], &end, 10);
-  if (!argv[2][0] || !end || *end || !parsed || parsed > UINT32_MAX) { fprintf(stderr, "invalid root TGID\n"); bpf_object__close(object); return 2; }
-  struct bpf_map *target = bpf_object__find_map_by_name(object, "root_tgid");
-  struct bpf_map *admitted = bpf_object__find_map_by_name(object, "admitted_tgids");
-  uint32_t index = 0, root = parsed;
-  uint8_t one = 1;
-  if (!target || !admitted || bpf_map_update_elem(bpf_map__fd(target), &index, &root, BPF_ANY) || bpf_map_update_elem(bpf_map__fd(admitted), &root, &one, BPF_ANY)) { fprintf(stderr, "cannot seed root TGID\n"); bpf_object__close(object); return 1; }
-  struct bpf_link *links[64] = {0}; size_t count = 0;
-  struct bpf_program *program;
-  bpf_object__for_each_program(program, object) {
-    if (count == 64 || !(links[count] = bpf_program__attach_trace(program))) { fprintf(stderr, "cannot attach BPF program\n"); goto fail; }
-    count++;
+  struct task_lifetime root = { .tgid = parsed };
+  struct time_base base = { .ticks_per_second = sysconf(_SC_CLK_TCK) };
+  struct mmap_minimum minimum = {0};
+  FILE *mmap_file = fopen("/proc/sys/vm/mmap_min_addr", "re");
+  if (mmap_file) {
+    unsigned long long configured = 0;
+    if (fscanf(mmap_file, "%llu", &configured) == 1) {
+      minimum.value = configured;
+      minimum.known = 1;
+    }
+    fclose(mmap_file);
   }
-  struct bpf_map *map = bpf_object__find_map_by_name(object, "events");
-  struct ring_buffer *ring = map ? ring_buffer__new(bpf_map__fd(map), receive, NULL, NULL) : NULL;
-  if (!ring || emit(1, NULL, 0)) goto fail;
+  if (!argv[2][0] || !end || *end || !parsed || parsed > UINT32_MAX || !base.ticks_per_second || read_start_ticks(argv[2], &root.start_ticks)) {
+    fprintf(stderr, "cannot seed immutable root task lifetime\n"); return 2;
+  }
+  struct reader reader = {0};
+  struct hook_state states[HOOK_COUNT] = {0};
+  struct instance instance = {0};
+  if (load(argv[1], &root, &base, &minimum, &reader, states, &instance)) reader.truncations++;
+  if (emit(1, NULL, 0)) goto fail;
+  for (size_t index = 0; index < HOOK_COUNT; index++) {
+    struct hook_receipt receipt = { .hook_id = states[index].spec.id, .status = states[index].status };
+    if (emit(4, &receipt, sizeof(receipt))) goto fail;
+  }
   signal(SIGINT, halt); signal(SIGTERM, halt);
-  while (!stop && ring_buffer__poll(ring, 100) >= 0) {}
-  struct final receipt = {0};
-  struct bpf_map *integrity = bpf_object__find_map_by_name(object, "integrity");
-  if (!integrity || bpf_map_lookup_elem(bpf_map__fd(integrity), &index, &receipt)) { fprintf(stderr, "cannot read integrity receipt\n"); goto fail; }
-  emit(3, &receipt, sizeof(receipt)); fflush(stdout);
-  ring_buffer__free(ring); while (count) bpf_link__destroy(links[--count]); bpf_object__close(object); return 0;
-fail:
-  while (count) {
-    bpf_link__destroy(links[--count]);
+  while (!stop && instance.ring) {
+    int poll = ring_buffer__poll(instance.ring, 100);
+    if (poll < 0 && poll != -EINTR) reader.truncations++;
   }
-  bpf_object__close(object);
+  struct final total = {0};
+  if (instance.object) drain_and_receipt(&instance, &total, &reader);
+  total.reader_truncations += reader.truncations;
+  if (emit(3, &total, sizeof(total))) goto fail;
+  close_instance(&instance);
+  return 0;
+fail:
+  close_instance(&instance);
   return 1;
 }

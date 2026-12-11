@@ -1,7 +1,9 @@
 """Offline inventory completeness checks; no kernel, tracing or network needed."""
 import copy
 import importlib.util
+import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[5]
 SPEC = importlib.util.spec_from_file_location("landlock_inventory", ROOT / "scripts/update_landlock_inventory.py")
 inventory = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(inventory)
+CORE = ROOT / "crates/asb-cli/src/collectors/adapters/landlock_filesystem_diagnostic/core/landlock_core.bpf.c"
+INVENTORY = ROOT / "crates/asb-cli/src/collectors/adapters/landlock_filesystem_diagnostic/inventory.json"
 
 
 class InventoryTests(unittest.TestCase):
@@ -68,6 +72,117 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         text = "#define LANDLOCK_ACCESS_FS_READ_FILE (1ULL << 2)\n#define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)\n"
         self.assertEqual(inventory.shifted_constants(text, "LANDLOCK_ACCESS_FS_"),
                          [("LANDLOCK_ACCESS_FS_READ_FILE", 4)])
+
+    def test_core_matrix_covers_each_reviewed_implementation_hook_once(self):
+        document = CORE.read_text()
+        captured = re.findall(r"^LANDLOCK_HOOK\(hook_([a-z_]+),\s*(\d+),", document, re.M)
+        hooks = [hook for hook, _ in captured]
+        identifiers = [int(identifier) for _, identifier in captured]
+        self.assertIn("return enter_hook(28, OPERATION_CAPABILITY", document)
+        hooks.append("capable")
+        identifiers.append(28)
+        self.assertIn("return enter_namespace_hook(32, ns);", document)
+        self.assertIn("return enter_namespace_hook(33, ns);", document)
+        hooks.extend(["namespace_init", "namespace_install"])
+        identifiers.extend([32, 33])
+        self.assertIn("return enter_file_hook(1, OPERATION_OPEN, file, 0);", document)
+        self.assertIn("return enter_file_hook(3, OPERATION_IOCTL, file, cmd);", document)
+        hooks.extend(["file_open", "file_truncate", "file_ioctl", "file_ioctl_compat"])
+        identifiers.extend([1, 2, 3, 4])
+        self.assertIn("return enter_socket_hook(19, OPERATION_NETWORK_BIND", document)
+        self.assertIn("return enter_socket_hook(20, OPERATION_NETWORK_CONNECT", document)
+        self.assertIn("return enter_socket_hook(21, OPERATION_NETWORK_SEND", document)
+        hooks.extend(["socket_bind", "socket_connect", "socket_sendmsg"])
+        identifiers.extend([19, 20, 21])
+        self.assertIn("BPF_PROG(landlock_hook_capset_enter", document)
+        self.assertIn("BPF_PROG(landlock_hook_mmap_addr_enter", document)
+        self.assertIn("BPF_PROG(landlock_hook_vm_enough_memory_enter", document)
+        hooks.extend(["capset", "mmap_addr", "vm_enough_memory"])
+        identifiers.extend([29, 30, 31])
+        self.assertIn("BPF_PROG(landlock_hook_file_send_sigiotask_enter", document)
+        self.assertIn("return exit_async_signal(result);", document)
+        hooks.append("file_send_sigiotask")
+        identifiers.append(22)
+        ipc = {
+            "ptrace_access_check": 23,
+            "ptrace_traceme": 24,
+            "task_kill": 25,
+            "unix_may_send": 26,
+            "unix_stream_connect": 27,
+        }
+        for hook, identifier in ipc.items():
+            self.assertIn(f'BPF_PROG(landlock_hook_{hook}_enter', document)
+            self.assertIn(f'return exit_hook({identifier}, result);', document)
+        hooks.extend(ipc)
+        identifiers.extend(ipc.values())
+        typed = {
+            "move_mount": 5,
+            "path_link": 6,
+            "path_mkdir": 7,
+            "path_mknod": 8,
+            "path_rename": 9,
+            "path_rmdir": 10,
+            "path_symlink": 11,
+            "path_truncate": 12,
+            "path_unlink": 13,
+            "sb_mount": 14,
+            "sb_pivotroot": 15,
+            "sb_remount": 16,
+            "sb_umount": 17,
+            "unix_find": 18,
+        }
+        topology = {"sb_mount", "sb_pivotroot", "sb_remount", "sb_umount"}
+        for hook, identifier in typed.items():
+            if hook in topology:
+                self.assertIn(f'LANDLOCK_TOPOLOGY_HOOK(hook_{hook}, {identifier},', document)
+            else:
+                self.assertIn(f'BPF_PROG(landlock_hook_{hook}_enter', document)
+                self.assertIn(f'return exit_hook({identifier}, result);', document)
+        hooks.extend(typed)
+        identifiers.extend(typed.values())
+        expected = sorted({
+            hook for entry in json.loads(INVENTORY.read_text())["interfaces"]
+            for hook in entry["hooks"]
+        })
+        self.assertEqual(sorted(hooks), expected)
+        self.assertEqual(sorted(identifiers), list(range(1, len(expected) + 1)))
+        self.assertIn("sched_process_fork", document)
+        self.assertIn("sched_process_exec", document)
+        self.assertIn("sched_process_exit", document)
+        self.assertNotIn("security_", document)
+
+    def test_core_protocol_flushes_each_frame_for_a_waiting_parent(self):
+        document = (CORE.parent / "landlock_core.c").read_text()
+        self.assertIn("return fflush(stdout) == 0 ? 0 : -1;", document)
+        self.assertNotIn("if (emit(3, &total, sizeof(total))) goto fail;\n  fflush(stdout);", document)
+
+    def test_core_fexit_matrix_has_target_accurate_return_slots(self):
+        document = CORE.read_text()
+        self.assertNotIn("BPF_PROG(landlock_##name##_exit, int result)", document)
+        self.assertIn("BPF_PROG(landlock_##name##_exit, __VA_ARGS__, int result)", document)
+        self.assertIn("BPF_PROG(landlock_hook_path_rename_exit", document)
+        self.assertIn("BPF_PROG(landlock_hook_capset_exit", document)
+        self.assertIn("BPF_PROG(landlock_hook_capable_exit, const struct cred *cred", document)
+        self.assertIn("BPF_PROG(landlock_hook_namespace_init_exit", document)
+
+    def test_core_settles_task_exit_and_reader_checks_residual_maps(self):
+        program = CORE.read_text()
+        reader = (CORE.parent / "landlock_core.c").read_text()
+        self.assertIn("release_task(task);", program)
+        self.assertIn("landlock_file_owner_register", program)
+        self.assertIn("landlock_file_owner_release", program)
+        self.assertIn("file_owners", program)
+        self.assertIn("bpf_map_delete_elem(&inflight, &key) == 0", program)
+        self.assertIn("count_entries(inflight)", reader)
+        self.assertIn("count_entries(depths)", reader)
+        self.assertIn("count_entries(admitted)", reader)
+        self.assertIn("return error == -ENOENT ? count : UINT64_MAX;", reader)
+        self.assertIn("poll < 0 && poll != -EINTR", reader)
+        self.assertIn("uint32_t length, stream", reader)
+        self.assertIn('"/proc/sys/vm/mmap_min_addr"', reader)
+        self.assertIn("mmap_minimum", program)
+        self.assertIn("owner_tracking", reader)
+        self.assertIn("states[21].status = HOOK_UNSUPPORTED", reader)
 
 
 if __name__ == "__main__":

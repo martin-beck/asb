@@ -211,6 +211,64 @@ fn landlock_analysis_is_published_as_a_separate_escaped_report() {
 }
 
 #[test]
+fn completed_landlock_core_evidence_is_published_with_turn_attribution() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock.json",
+        json!({
+            "schema_version":1,"collector":"landlock","status":"observed-complete",
+            "coverage":{"status":"observed-complete","reason":"qualified","receipt":{
+                "status":"observed-complete","requested_hooks":["file_open"],
+                "hooks":[{"hook":"file_open","state":"attached"}],
+                "integrity":{"ring_buffer_drops":0,"correlation_overflows":0,"unmatched_entries":0,"lifecycle_gaps":0,"reader_truncations":0,"admission_precedes_execution":true,"root_clock_proven":true,"reader_drained":true,"classification_complete":true},
+                "complete_for_declared_surface":true,"reason":"qualified"
+            }},
+            "captured_hook_events":1,
+            "candidate_interface_events":[{
+                "id":1,"dispatcher":"file_open",
+                "interfaces":["landlock_access_fs_read_file"],
+                "entry_kernel_ns":10,"exit_kernel_ns":12,"observed_result":0,
+                "usage":{
+                    "subsystem":"filesystem","dispatcher":"file_open",
+                    "actor":{"pid":11,"tid":11,"start_ticks":22},
+                    "source_context":{"kind":"admitted-agent-tree"},
+                    "entry_kernel_ns":10,"exit_kernel_ns":12,"observed_result":0,
+                    "result_semantics":"generic-security-dispatcher",
+                    "interfaces":["landlock_access_fs_read_file"],
+                    "object":{"kind":"filesystem","device":1,"inode":2,"parent_inode":null,"other_device":null,"other_inode":null}
+                }
+            }],"unavailable_hooks":[]
+        })
+        .to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/turn-measurements.json",
+        json!({
+            "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}],
+            "collectors":{"landlock":{"status":"observed","events":[
+                {"id":1,"turn":1,"start_ns":10,"end_ns":12,"name":"file_open","fields":{}}
+            ]}}
+        })
+        .to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/landlock-analysis-report.html"),
+    )
+    .unwrap();
+    assert!(html.contains("complete bounded CO-RE evidence"));
+    assert!(html.contains("Landlock-restrictable interface usage"));
+    assert!(html.contains("landlock_access_fs_read_file"));
+    assert!(html.contains("&quot;filesystem&quot;"));
+    assert!(html.contains("Exclusively attributed completed-turn events: 1"));
+    assert!(!html.contains("This is a diagnostic collector"));
+}
+
+#[test]
 fn turn_report_uses_gauge_maximum_and_keeps_scope_units_and_semantics_separate() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 2);

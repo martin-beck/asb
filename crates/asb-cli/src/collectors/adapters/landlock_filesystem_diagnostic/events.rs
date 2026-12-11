@@ -45,7 +45,7 @@ pub(super) enum SourceContext {
 
 impl Usage {
     pub fn validate(&self, inventory: &Inventory) -> Result<(), String> {
-        let hook = if self.dispatcher == "vm_enough_memory_mm" {
+        let hook = if self.dispatcher == "vm_enough_memory" {
             "vm_enough_memory"
         } else {
             self.dispatcher.as_str()
@@ -74,7 +74,7 @@ impl Usage {
                             && entry.hooks.iter().any(|candidate| candidate == hook)
                     })
             })
-            || (self.dispatcher == "vm_enough_memory_mm")
+            || (self.dispatcher == "vm_enough_memory")
                 != matches!(
                     self.result_semantics,
                     ResultSemantics::MemoryAllocationAccounting
@@ -362,6 +362,23 @@ mod tests {
             owner: usage.actor.clone(),
             registered_kernel_ns: 10,
         };
+        assert!(usage.validate(&inventory).is_err());
+    }
+
+    #[test]
+    fn memory_accounting_uses_the_canonical_vm_enough_memory_hook_name() {
+        let inventory = Inventory::bundled().unwrap();
+        let mut usage = event(11, 19);
+        usage.subsystem = Subsystem::Capabilities;
+        usage.dispatcher = "vm_enough_memory".into();
+        usage.interfaces = vec!["cap_sys_admin".into()];
+        usage.object = Object::Capability {
+            number: 21,
+            user_namespace_id: None,
+        };
+        usage.result_semantics = ResultSemantics::MemoryAllocationAccounting;
+        assert!(usage.validate(&inventory).is_ok());
+        usage.result_semantics = ResultSemantics::GenericSecurityDispatcher;
         assert!(usage.validate(&inventory).is_err());
     }
 
