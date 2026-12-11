@@ -1,7 +1,9 @@
 """Offline inventory completeness checks; no kernel, tracing or network needed."""
 import copy
 import importlib.util
+import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[5]
 SPEC = importlib.util.spec_from_file_location("landlock_inventory", ROOT / "scripts/update_landlock_inventory.py")
 inventory = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(inventory)
+CORE = ROOT / "crates/asb-cli/src/collectors/adapters/landlock_filesystem_diagnostic/core/landlock_core.bpf.c"
+INVENTORY = ROOT / "crates/asb-cli/src/collectors/adapters/landlock_filesystem_diagnostic/inventory.json"
 
 
 class InventoryTests(unittest.TestCase):
@@ -68,6 +72,22 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         text = "#define LANDLOCK_ACCESS_FS_READ_FILE (1ULL << 2)\n#define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)\n"
         self.assertEqual(inventory.shifted_constants(text, "LANDLOCK_ACCESS_FS_"),
                          [("LANDLOCK_ACCESS_FS_READ_FILE", 4)])
+
+    def test_core_matrix_covers_each_reviewed_implementation_hook_once(self):
+        document = CORE.read_text()
+        captured = re.findall(r"^LANDLOCK_HOOK\(hook_([a-z_]+),\s*(\d+)\)$", document, re.M)
+        hooks = [hook for hook, _ in captured]
+        identifiers = [int(identifier) for _, identifier in captured]
+        expected = sorted({
+            hook for entry in json.loads(INVENTORY.read_text())["interfaces"]
+            for hook in entry["hooks"]
+        })
+        self.assertEqual(sorted(hooks), expected)
+        self.assertEqual(sorted(identifiers), list(range(1, len(expected) + 1)))
+        self.assertIn("sched_process_fork", document)
+        self.assertIn("sched_process_exec", document)
+        self.assertIn("sched_process_exit", document)
+        self.assertNotIn("security_", document)
 
 
 if __name__ == "__main__":

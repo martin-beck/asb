@@ -13,7 +13,7 @@ import subprocess
 
 REVISION = "07aa4b02beee4a457f4d96b3a26d1a51faa2538f"
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT = ROOT / "crates/asb-cli/src/collectors/adapters/landlock/inventory.json"
+OUTPUT = ROOT / "crates/asb-cli/src/collectors/adapters/landlock_filesystem_diagnostic/inventory.json"
 
 FS_HOOKS = {
     "EXECUTE": ["file_open"],

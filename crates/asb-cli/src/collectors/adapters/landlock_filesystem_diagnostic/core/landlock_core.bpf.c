@@ -1,30 +1,232 @@
-/* CO-RE transport seed: paired Landlock hook evidence, no paths or argv. */
+/*
+ * CO-RE transport for the reviewed Landlock ABI 12 implementation matrix.
+ *
+ * The program retains only numeric hook/task/clock data.  It never reads a
+ * path, command line, prompt, or user memory.  A userspace reader owns the
+ * fixed frame protocol and will reject any non-zero receipt counter.
+ */
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 
-struct pending { __u64 entry_ns; __u32 pid; __u32 tid; };
-struct event { __u16 hook_id; __s16 outcome; __u32 pid; __u32 tid; __u32 pad; __u64 start_ticks; __u64 entry_ns; __u64 exit_ns; __u64 reserved; };
-struct integrity { __u64 ring_drops; __u64 correlation_overflows; __u64 unmatched_entries; __u64 lifecycle_gaps; __u64 reader_truncations; };
+#define MAX_DEPTH 8
+#define ROOT_SLOT 0
+
+struct task_lifetime {
+    __u32 tgid;
+    __u64 start_ticks;
+};
+struct time_base {
+    __u64 ticks_per_second;
+};
+struct depth_key {
+    __u32 tid;
+    __u64 start_ticks;
+    __u16 hook_id;
+};
+struct pending_key {
+    __u32 tid;
+    __u64 start_ticks;
+    __u16 hook_id;
+    __u8 depth;
+};
+struct pending {
+    __u64 entry_ns;
+    __u32 pid;
+    __u32 tid;
+};
+struct event {
+    __u16 hook_id;
+    __s16 outcome;
+    __u32 pid;
+    __u32 tid;
+    __u32 pad;
+    __u64 start_ticks;
+    __u64 entry_ns;
+    __u64 exit_ns;
+    __u64 reserved;
+};
+struct integrity {
+    __u64 ring_drops;
+    __u64 correlation_overflows;
+    __u64 unmatched_entries;
+    __u64 lifecycle_gaps;
+    __u64 reader_truncations;
+};
 
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 24); } events SEC(".maps");
-struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u32); } root_tgid SEC(".maps");
-struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u32); __type(value, __u8); } admitted_tgids SEC(".maps");
-struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u64); __type(value, struct pending); } inflight SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct task_lifetime); } root_task SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct time_base); } time_base SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u32); __type(value, struct task_lifetime); } admitted_tasks SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 32768); __type(key, struct depth_key); __type(value, __u8); } depths SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 65536); __type(key, struct pending_key); __type(value, struct pending); } inflight SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct integrity); } integrity SEC(".maps");
 
-static __always_inline struct integrity *receipt(void) { __u32 index = 0; return bpf_map_lookup_elem(&integrity, &index); }
+static __always_inline struct integrity *receipt(void)
+{
+    __u32 index = ROOT_SLOT;
+    return bpf_map_lookup_elem(&integrity, &index);
+}
+
+static __always_inline __u64 task_start_ticks(struct task_struct *task)
+{
+    __u32 index = ROOT_SLOT;
+    struct time_base *base = bpf_map_lookup_elem(&time_base, &index);
+    if (!base || !base->ticks_per_second)
+        return 0;
+    /* Loader and BPF use the same integer conversion from boot ns to ticks. */
+    return (BPF_CORE_READ(task, start_boottime) / 1000000000ULL) * base->ticks_per_second
+        + (BPF_CORE_READ(task, start_boottime) % 1000000000ULL) * base->ticks_per_second / 1000000000ULL;
+}
+
+static __always_inline int admitted_current(struct task_lifetime *identity)
+{
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u32 tgid = pid_tgid >> 32;
+    __u32 tid = (__u32)pid_tgid;
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task_btf();
+    __u32 index = ROOT_SLOT;
+    struct task_lifetime *root;
+    struct task_lifetime *admitted;
+    if (!task)
+        return 0;
+    identity->tgid = tgid;
+    identity->start_ticks = task_start_ticks(task);
+    root = bpf_map_lookup_elem(&root_task, &index);
+    admitted = bpf_map_lookup_elem(&admitted_tasks, &tid);
+    return identity->start_ticks && admitted && admitted->tgid == tgid
+        && admitted->start_ticks == identity->start_ticks
+        && (!root || tid != root->tgid || root->start_ticks == identity->start_ticks);
+}
+
+static __always_inline int enter_hook(__u16 hook_id)
+{
+    struct task_lifetime identity = {};
+    struct depth_key depth_key = {};
+    struct pending_key key = {};
+    struct pending pending = {};
+    __u8 *depth;
+    __u8 next;
+    __u64 pid_tgid;
+
+    if (!admitted_current(&identity))
+        return 0;
+    pid_tgid = bpf_get_current_pid_tgid();
+    depth_key.tid = (__u32)pid_tgid;
+    depth_key.start_ticks = identity.start_ticks;
+    depth_key.hook_id = hook_id;
+    depth = bpf_map_lookup_elem(&depths, &depth_key);
+    next = depth ? *depth + 1 : 1;
+    if (!next || next > MAX_DEPTH) {
+        struct integrity *stats = receipt();
+        if (stats) __sync_fetch_and_add(&stats->correlation_overflows, 1);
+        return 0;
+    }
+    if (bpf_map_update_elem(&depths, &depth_key, &next, BPF_ANY)) {
+        struct integrity *stats = receipt();
+        if (stats) __sync_fetch_and_add(&stats->correlation_overflows, 1);
+        return 0;
+    }
+    key.tid = depth_key.tid;
+    key.start_ticks = identity.start_ticks;
+    key.hook_id = hook_id;
+    key.depth = next;
+    pending.entry_ns = bpf_ktime_get_ns();
+    pending.pid = identity.tgid;
+    pending.tid = key.tid;
+    if (bpf_map_update_elem(&inflight, &key, &pending, BPF_NOEXIST)) {
+        struct integrity *stats = receipt();
+        if (stats) __sync_fetch_and_add(&stats->correlation_overflows, 1);
+        bpf_map_delete_elem(&depths, &depth_key);
+    }
+    return 0;
+}
+
+static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
+{
+    struct task_lifetime identity = {};
+    struct depth_key depth_key = {};
+    struct pending_key key = {};
+    struct pending *pending;
+    __u8 *depth;
+    __u64 pid_tgid;
+
+    if (!admitted_current(&identity))
+        return 0;
+    pid_tgid = bpf_get_current_pid_tgid();
+    depth_key.tid = (__u32)pid_tgid;
+    depth_key.start_ticks = identity.start_ticks;
+    depth_key.hook_id = hook_id;
+    depth = bpf_map_lookup_elem(&depths, &depth_key);
+    if (!depth || !*depth) {
+        struct integrity *stats = receipt();
+        if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+        return 0;
+    }
+    key.tid = depth_key.tid;
+    key.start_ticks = identity.start_ticks;
+    key.hook_id = hook_id;
+    key.depth = *depth;
+    pending = bpf_map_lookup_elem(&inflight, &key);
+    if (!pending) {
+        struct integrity *stats = receipt();
+        if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+    } else {
+        struct event *record = bpf_ringbuf_reserve(&events, sizeof(*record), 0);
+        if (!record) {
+            struct integrity *stats = receipt();
+            if (stats) __sync_fetch_and_add(&stats->ring_drops, 1);
+        } else {
+            record->hook_id = hook_id;
+            record->outcome = outcome;
+            record->pid = pending->pid;
+            record->tid = pending->tid;
+            record->pad = 0;
+            record->start_ticks = identity.start_ticks;
+            record->entry_ns = pending->entry_ns;
+            record->exit_ns = bpf_ktime_get_ns();
+            record->reserved = 0;
+            bpf_ringbuf_submit(record, 0);
+        }
+        bpf_map_delete_elem(&inflight, &key);
+    }
+    if (*depth == 1)
+        bpf_map_delete_elem(&depths, &depth_key);
+    else {
+        __u8 previous = *depth - 1;
+        bpf_map_update_elem(&depths, &depth_key, &previous, BPF_ANY);
+    }
+    return 0;
+}
 
 SEC("tp_btf/sched_process_fork")
 int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct *child)
 {
-    __u32 parent_tgid = BPF_CORE_READ(parent, tgid);
-    __u32 child_tgid = BPF_CORE_READ(child, tgid);
-    __u8 *admitted = bpf_map_lookup_elem(&admitted_tgids, &parent_tgid);
-    if (admitted && child_tgid) {
-        __u8 one = 1;
-        bpf_map_update_elem(&admitted_tgids, &child_tgid, &one, BPF_ANY);
+    __u32 parent_tid = BPF_CORE_READ(parent, pid);
+    __u32 child_tid = BPF_CORE_READ(child, pid);
+    struct task_lifetime *identity = bpf_map_lookup_elem(&admitted_tasks, &parent_tid);
+    if (identity && child_tid) {
+        struct task_lifetime child_identity = {
+            .tgid = BPF_CORE_READ(child, tgid),
+            .start_ticks = task_start_ticks(child),
+        };
+        if (!child_identity.start_ticks || bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_ANY)) {
+            struct integrity *stats = receipt();
+            if (stats) __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+        }
+    }
+    return 0;
+}
+
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(landlock_admit_exec, struct task_struct *task, __u32 old_pid, struct linux_binprm *bprm)
+{
+    __u32 tid = BPF_CORE_READ(task, pid);
+    struct task_lifetime *identity = bpf_map_lookup_elem(&admitted_tasks, &tid);
+    if (!identity) {
+        struct integrity *stats = receipt();
+        if (stats) __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
     }
     return 0;
 }
@@ -32,49 +234,48 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
 SEC("tp_btf/sched_process_exit")
 int BPF_PROG(landlock_release_exit, struct task_struct *task)
 {
-    __u32 tgid = BPF_CORE_READ(task, tgid);
     __u32 pid = BPF_CORE_READ(task, pid);
-    if (tgid == pid) bpf_map_delete_elem(&admitted_tgids, &tgid);
+    bpf_map_delete_elem(&admitted_tasks, &pid);
     return 0;
 }
 
-SEC("fentry/hook_file_open")
-int BPF_PROG(landlock_file_open_enter, void *file)
-{
-    __u64 key = bpf_get_current_pid_tgid();
-    __u32 index = 0, *root = bpf_map_lookup_elem(&root_tgid, &index);
-    __u32 tgid = key >> 32;
-    if (!root || (tgid != *root && !bpf_map_lookup_elem(&admitted_tgids, &tgid))) return 0;
-    struct pending value = { .entry_ns = bpf_ktime_get_ns(), .pid = key >> 32, .tid = (__u32)key };
-    if (bpf_map_update_elem(&inflight, &key, &value, BPF_ANY)) {
-        struct integrity *stats = receipt(); if (stats) __sync_fetch_and_add(&stats->correlation_overflows, 1);
-    }
-    return 0;
-}
+#define LANDLOCK_HOOK(name, id) \
+SEC("fentry/" #name) int BPF_PROG(landlock_##name##_enter) { return enter_hook(id); } \
+SEC("fexit/" #name) int BPF_PROG(landlock_##name##_exit, int result) { return exit_hook(id, result); }
 
-SEC("fexit/hook_file_open")
-int BPF_PROG(landlock_file_open_exit, void *file, int result)
-{
-    __u64 key = bpf_get_current_pid_tgid();
-    __u32 index = 0, *root = bpf_map_lookup_elem(&root_tgid, &index);
-    __u32 tgid = key >> 32;
-    if (!root || (tgid != *root && !bpf_map_lookup_elem(&admitted_tgids, &tgid))) return 0;
-    struct pending *pending = bpf_map_lookup_elem(&inflight, &key);
-    if (!pending) { struct integrity *stats = receipt(); if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1); return 0; }
-    struct event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
-    if (event) {
-        event->hook_id = 5; /* inventory-stable file_open slot */
-        event->outcome = result;
-        event->pid = pending->pid;
-        event->tid = pending->tid;
-        event->start_ticks = 0; /* loader supplies task-lifetime qualification in the completed object */
-        event->entry_ns = pending->entry_ns;
-        event->exit_ns = bpf_ktime_get_ns();
-        event->reserved = 0;
-        bpf_ringbuf_submit(event, 0);
-    } else { struct integrity *stats = receipt(); if (stats) __sync_fetch_and_add(&stats->ring_drops, 1); }
-    bpf_map_delete_elem(&inflight, &key);
-    return 0;
-}
+/* IDs are stable, inventory-ordered ABI-12 implementation hooks. */
+LANDLOCK_HOOK(hook_file_open, 1)
+LANDLOCK_HOOK(hook_file_truncate, 2)
+LANDLOCK_HOOK(hook_file_ioctl, 3)
+LANDLOCK_HOOK(hook_file_ioctl_compat, 4)
+LANDLOCK_HOOK(hook_move_mount, 5)
+LANDLOCK_HOOK(hook_path_link, 6)
+LANDLOCK_HOOK(hook_path_mkdir, 7)
+LANDLOCK_HOOK(hook_path_mknod, 8)
+LANDLOCK_HOOK(hook_path_rename, 9)
+LANDLOCK_HOOK(hook_path_rmdir, 10)
+LANDLOCK_HOOK(hook_path_symlink, 11)
+LANDLOCK_HOOK(hook_path_truncate, 12)
+LANDLOCK_HOOK(hook_path_unlink, 13)
+LANDLOCK_HOOK(hook_sb_mount, 14)
+LANDLOCK_HOOK(hook_sb_pivotroot, 15)
+LANDLOCK_HOOK(hook_sb_remount, 16)
+LANDLOCK_HOOK(hook_sb_umount, 17)
+LANDLOCK_HOOK(hook_unix_find, 18)
+LANDLOCK_HOOK(hook_socket_bind, 19)
+LANDLOCK_HOOK(hook_socket_connect, 20)
+LANDLOCK_HOOK(hook_socket_sendmsg, 21)
+LANDLOCK_HOOK(hook_file_send_sigiotask, 22)
+LANDLOCK_HOOK(hook_ptrace_access_check, 23)
+LANDLOCK_HOOK(hook_ptrace_traceme, 24)
+LANDLOCK_HOOK(hook_task_kill, 25)
+LANDLOCK_HOOK(hook_unix_may_send, 26)
+LANDLOCK_HOOK(hook_unix_stream_connect, 27)
+LANDLOCK_HOOK(hook_capable, 28)
+LANDLOCK_HOOK(hook_capset, 29)
+LANDLOCK_HOOK(hook_mmap_addr, 30)
+LANDLOCK_HOOK(hook_vm_enough_memory, 31)
+LANDLOCK_HOOK(hook_namespace_init, 32)
+LANDLOCK_HOOK(hook_namespace_install, 33)
 
 char LICENSE[] SEC("license") = "GPL";

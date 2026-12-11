@@ -183,17 +183,20 @@ The helper needs three planes loaded before release of the root gate:
    denial and policy-lifecycle provenance. They do not substitute for the
    result plane.
 
-The repository currently contains a compiled transport seed under
+The repository currently contains a compiled transport foundation under
 `crates/asb-cli/src/collectors/adapters/landlock_filesystem_diagnostic/core/`.
-It has been smoke-tested with passwordless sudo against host BTF: libbpf loads
-the object, attaches paired `hook_file_open` fentry/fexit programs, filters a
-seeded root TGID, drains a ring buffer, and writes ready/event/final frames.
-It deliberately does **not** qualify the completed collector: it propagates
-admission over observed fork/exit using a TGID-only seed, but does not yet
-bind that custody to immutable task lifetimes or exec/de-thread handling. It
-also lacks the full hook matrix and loss/correlation counters. It must remain
-outside the selectable completed `landlock` path until all three planes and
-the acceptance matrix below are implemented.
+Its object declares paired fentry/fexit programs for every reviewed ABI-12
+implementation hook, records a bounded nesting-aware correlation key, and
+admits the stopped root and observed descendants by `(TGID, start ticks)`.
+It has been smoke-tested with passwordless sudo against host BTF; a kernel
+that lacks a reviewed hook rejects the all-hook object before tracing starts.
+
+It deliberately does **not** qualify the completed collector yet. The loader
+must still load and receipt each hook independently as `attached`,
+`unsupported`, `attach-failed`, or `verifier-rejected`; it also needs typed
+element classification, the stable tracepoint/syscall plane, and the owned-VM
+acceptance matrix. It must remain outside the selectable completed `landlock`
+path until those requirements are implemented.
 
 The loader is required to report a matrix for every declared implementation
 hook: `attached`, `unsupported`, `attach-failed`, `verifier-rejected`, or
