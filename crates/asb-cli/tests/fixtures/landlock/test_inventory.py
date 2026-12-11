@@ -195,6 +195,13 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("Exec preserves this task's pid and start-tick identity.", exec_hook)
         self.assertNotIn("lifecycle_gaps", exec_hook)
 
+    def test_core_marks_path_mkdir_as_a_directory_make(self):
+        program = CORE.read_text()
+        self.assertIn(
+            "return enter_make_hook(7, dentry, mode | 0040000, 0);",
+            program,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

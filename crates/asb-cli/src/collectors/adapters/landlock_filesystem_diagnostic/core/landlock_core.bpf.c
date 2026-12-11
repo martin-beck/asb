@@ -687,7 +687,7 @@ int BPF_PROG(landlock_hook_path_link_exit, struct dentry *old_dentry, const stru
 
 SEC("fentry/hook_path_mkdir")
 int BPF_PROG(landlock_hook_path_mkdir_enter, const struct path *dir, struct dentry *dentry, umode_t mode)
-{ return enter_make_hook(7, dentry, mode, 0); }
+{ return enter_make_hook(7, dentry, mode | 0040000, 0); }
 SEC("fexit/hook_path_mkdir")
 int BPF_PROG(landlock_hook_path_mkdir_exit, const struct path *dir, struct dentry *dentry, umode_t mode, int result)
 { return exit_hook(7, result); }
