@@ -19,7 +19,7 @@
 #define MAX_LINKS (3U + HOOK_COUNT * 2U)
 
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
-struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns, reserved; } __attribute__((packed));
+struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; } __attribute__((packed));
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; } __attribute__((packed));
 struct hook_receipt { uint16_t hook_id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
 struct task_lifetime { uint32_t tgid; uint64_t start_ticks; };

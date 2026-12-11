@@ -78,6 +78,9 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         captured = re.findall(r"^LANDLOCK_HOOK\(hook_([a-z_]+),\s*(\d+),", document, re.M)
         hooks = [hook for hook, _ in captured]
         identifiers = [int(identifier) for _, identifier in captured]
+        self.assertIn("return enter_hook(28, OPERATION_CAPABILITY", document)
+        hooks.append("capable")
+        identifiers.append(28)
         expected = sorted({
             hook for entry in json.loads(INVENTORY.read_text())["interfaces"]
             for hook in entry["hooks"]
@@ -100,6 +103,7 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("BPF_PROG(landlock_##name##_exit, __VA_ARGS__, int result)", document)
         self.assertIn("hook_path_rename, 9, const struct path *old_dir", document)
         self.assertIn("hook_capset, 29, struct cred *new", document)
+        self.assertIn("BPF_PROG(landlock_hook_capable_exit, const struct cred *cred", document)
 
     def test_core_settles_task_exit_and_reader_checks_residual_maps(self):
         program = CORE.read_text()

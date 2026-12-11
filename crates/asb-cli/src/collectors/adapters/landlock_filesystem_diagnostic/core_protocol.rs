@@ -12,7 +12,7 @@ const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 32;
 const MAX_FRAMES: usize = 65_536;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
-const EVENT_BYTES: usize = 48;
+const EVENT_BYTES: usize = 80;
 const FINAL_BYTES: usize = 48;
 const HOOK_RECEIPT_BYTES: usize = 8;
 const EXPECTED_HOOK_RECEIPTS: usize = 33;
@@ -51,6 +51,8 @@ pub(super) struct Event {
     pub start_ticks: u64,
     pub entry_ns: u64,
     pub exit_ns: u64,
+    pub operation: u16,
+    pub values: [u64; 4],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -146,6 +148,13 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     start_ticks: u64_at(body, 16)?,
                     entry_ns,
                     exit_ns,
+                    operation: u16_at(body, 40)?,
+                    values: [
+                        u64_at(body, 48)?,
+                        u64_at(body, 56)?,
+                        u64_at(body, 64)?,
+                        u64_at(body, 72)?,
+                    ],
                 });
             }
             FrameKind::Final
@@ -256,6 +265,8 @@ mod tests {
         body[16..24].copy_from_slice(&12u64.to_le_bytes());
         body[24..32].copy_from_slice(&20u64.to_le_bytes());
         body[32..40].copy_from_slice(&30u64.to_le_bytes());
+        body[40..42].copy_from_slice(&1u16.to_le_bytes());
+        body[48..56].copy_from_slice(&12u64.to_le_bytes());
         body
     }
     fn hook(hook_id: u16, status: u8) -> Vec<u8> {
@@ -294,6 +305,8 @@ mod tests {
         );
         assert_eq!(stream.events[0].hook_id, 7);
         assert_eq!(stream.events[0].outcome, -13);
+        assert_eq!(stream.events[0].operation, 1);
+        assert_eq!(stream.events[0].values[0], 12);
         assert_eq!(stream.integrity.ring_buffer_drops, 0);
     }
 

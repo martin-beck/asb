@@ -12,6 +12,8 @@
 
 #define MAX_DEPTH 8
 #define ROOT_SLOT 0
+#define OPERATION_NONE 0
+#define OPERATION_CAPABILITY 1
 
 struct task_lifetime {
     __u32 tgid;
@@ -35,6 +37,10 @@ struct pending {
     __u64 entry_ns;
     __u32 pid;
     __u32 tid;
+    __u16 operation;
+    __u16 flags;
+    __u32 reserved;
+    __u64 values[4];
 };
 struct event {
     __u16 hook_id;
@@ -45,7 +51,10 @@ struct event {
     __u64 start_ticks;
     __u64 entry_ns;
     __u64 exit_ns;
-    __u64 reserved;
+    __u16 operation;
+    __u16 flags;
+    __u32 reserved;
+    __u64 values[4];
 };
 struct integrity {
     __u64 ring_drops;
@@ -100,7 +109,8 @@ static __always_inline int admitted_current(struct task_lifetime *identity)
         && (!root || tid != root->tgid || root->start_ticks == identity->start_ticks);
 }
 
-static __always_inline int enter_hook(__u16 hook_id)
+static __always_inline int enter_hook(__u16 hook_id, __u16 operation, __u64 value0,
+                                      __u64 value1, __u64 value2, __u64 value3)
 {
     struct task_lifetime identity = {};
     struct depth_key depth_key = {};
@@ -135,6 +145,11 @@ static __always_inline int enter_hook(__u16 hook_id)
     pending.entry_ns = bpf_ktime_get_ns();
     pending.pid = identity.tgid;
     pending.tid = key.tid;
+    pending.operation = operation;
+    pending.values[0] = value0;
+    pending.values[1] = value1;
+    pending.values[2] = value2;
+    pending.values[3] = value3;
     if (bpf_map_update_elem(&inflight, &key, &pending, BPF_NOEXIST)) {
         struct integrity *stats = receipt();
         if (stats) __sync_fetch_and_add(&stats->correlation_overflows, 1);
@@ -186,7 +201,13 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
             record->start_ticks = identity.start_ticks;
             record->entry_ns = pending->entry_ns;
             record->exit_ns = bpf_ktime_get_ns();
+            record->operation = pending->operation;
+            record->flags = pending->flags;
             record->reserved = 0;
+            record->values[0] = pending->values[0];
+            record->values[1] = pending->values[1];
+            record->values[2] = pending->values[2];
+            record->values[3] = pending->values[3];
             bpf_ringbuf_submit(record, 0);
         }
         bpf_map_delete_elem(&inflight, &key);
@@ -277,7 +298,7 @@ int BPF_PROG(landlock_release_exit, struct task_struct *task)
 }
 
 #define LANDLOCK_HOOK(name, id, ...) \
-SEC("fentry/" #name) int BPF_PROG(landlock_##name##_enter) { return enter_hook(id); } \
+SEC("fentry/" #name) int BPF_PROG(landlock_##name##_enter) { return enter_hook(id, OPERATION_NONE, 0, 0, 0, 0); } \
 SEC("fexit/" #name) int BPF_PROG(landlock_##name##_exit, __VA_ARGS__, int result) { return exit_hook(id, result); }
 
 /* IDs are stable, inventory-ordered ABI-12 implementation hooks. */
@@ -308,11 +329,24 @@ LANDLOCK_HOOK(hook_ptrace_traceme, 24, struct task_struct *parent)
 LANDLOCK_HOOK(hook_task_kill, 25, struct task_struct *p, struct kernel_siginfo *info, int sig, const struct cred *cred)
 LANDLOCK_HOOK(hook_unix_may_send, 26, struct socket *sock, struct socket *other)
 LANDLOCK_HOOK(hook_unix_stream_connect, 27, struct sock *sock, struct sock *other, struct sock *newsk)
-LANDLOCK_HOOK(hook_capable, 28, const struct cred *cred, struct user_namespace *ns, int cap, unsigned int opts)
 LANDLOCK_HOOK(hook_capset, 29, struct cred *new, const struct cred *old, const kernel_cap_t *effective, const kernel_cap_t *inheritable, const kernel_cap_t *permitted)
 LANDLOCK_HOOK(hook_mmap_addr, 30, unsigned long addr)
 LANDLOCK_HOOK(hook_vm_enough_memory, 31, struct mm_struct *mm, long pages)
 LANDLOCK_HOOK(hook_namespace_init, 32, const struct ns_common *ns)
 LANDLOCK_HOOK(hook_namespace_install, 33, const struct nsset *nsset, const struct ns_common *ns)
+
+SEC("fentry/hook_capable")
+int BPF_PROG(landlock_hook_capable_enter, const struct cred *cred,
+             struct user_namespace *ns, int cap, unsigned int opts)
+{
+    return enter_hook(28, OPERATION_CAPABILITY, (__u64)(__s64)cap, 0, 0, 0);
+}
+
+SEC("fexit/hook_capable")
+int BPF_PROG(landlock_hook_capable_exit, const struct cred *cred,
+             struct user_namespace *ns, int cap, unsigned int opts, int result)
+{
+    return exit_hook(28, result);
+}
 
 char LICENSE[] SEC("license") = "GPL";
