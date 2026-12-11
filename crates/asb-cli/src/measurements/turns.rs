@@ -143,6 +143,12 @@ pub(crate) struct Boundaries {
     pub schema_version: u32,
     pub clock: String,
     pub clock_domain: String,
+    /// The agent's `timens_offsets` monotonic tuple. It lets a host-kernel
+    /// collector normalize eBPF timestamps into the agent's clock domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_monotonic_offset_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_monotonic_offset_nanos: Option<u32>,
     pub completed: bool,
     pub turn_end_events: u64,
     pub total_turns: u64,
@@ -150,6 +156,26 @@ pub(crate) struct Boundaries {
 }
 
 impl Boundaries {
+    pub(crate) fn kernel_monotonic_clock(&self) -> Option<KernelMonotonicClock> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Read;
+            let seconds = self.kernel_monotonic_offset_seconds?;
+            let nanos = self.kernel_monotonic_offset_nanos?;
+            let mut boot = String::new();
+            std::fs::File::open("/proc/sys/kernel/random/boot_id")
+                .ok()?
+                .take(65)
+                .read_to_string(&mut boot)
+                .ok()?;
+            kernel_monotonic_clock_from_evidence(&boot, seconds, nanos, &self.clock_domain)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     pub(crate) fn validate(&self, reported_turns: Option<u64>) -> Result<(), String> {
         if self.schema_version != 1 || self.clock != "CLOCK_MONOTONIC" {
             return Err("unsupported agent turn clock or schema".into());
@@ -200,6 +226,22 @@ impl Boundaries {
             .iter()
             .find_map(|turn| (start >= turn.start_ns && end <= turn.end_ns).then_some(turn.index))
     }
+}
+
+fn kernel_monotonic_clock_from_evidence(
+    boot: &str,
+    seconds: i64,
+    nanos: u32,
+    domain: &str,
+) -> Option<KernelMonotonicClock> {
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    let expected = clock_domain_from(boot, &format!("monotonic {seconds} {nanos}"))?;
+    (expected == domain).then_some(KernelMonotonicClock {
+        domain: expected,
+        offset_ns: seconds as i128 * 1_000_000_000 + nanos as i128,
+    })
 }
 
 /// A collector owns the measurement semantics and the source clock proof.
@@ -490,6 +532,8 @@ mod tests {
             schema_version: 1,
             clock: "CLOCK_MONOTONIC".into(),
             clock_domain: "a".repeat(64),
+            kernel_monotonic_offset_seconds: None,
+            kernel_monotonic_offset_nanos: None,
             completed: true,
             turn_end_events: 2,
             total_turns: 2,
@@ -508,6 +552,18 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn kernel_clock_evidence_requires_the_declared_clock_domain() {
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        let domain = clock_domain_from(boot, "monotonic -1 500000000").unwrap();
+        let clock = kernel_monotonic_clock_from_evidence(boot, -1, 500_000_000, &domain).unwrap();
+        assert_eq!(clock.normalize(1_000_000_000), Some(500_000_000));
+        assert!(
+            kernel_monotonic_clock_from_evidence(boot, -1, 500_000_000, &"0".repeat(64)).is_none()
+        );
+        assert!(kernel_monotonic_clock_from_evidence(boot, 0, 1_000_000_000, &domain).is_none());
     }
 
     #[test]
