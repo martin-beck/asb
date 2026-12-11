@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use super::classification::Operation;
+use super::classification::{Address, NetworkOperation, Operation};
 
 const MAGIC: u32 = 0x4153_4c4c; // "ASLL"
 const VERSION: u16 = 1;
@@ -24,6 +24,11 @@ const OPERATION_NAMESPACE: u16 = 2;
 const OPERATION_OPEN: u16 = 3;
 const OPERATION_IOCTL: u16 = 4;
 const OPERATION_TRUNCATE: u16 = 5;
+const OPERATION_NETWORK_BIND: u16 = 6;
+const OPERATION_NETWORK_CONNECT: u16 = 7;
+const OPERATION_NETWORK_SEND: u16 = 8;
+const NETWORK_ADDRESS_PRESENT: u64 = 1;
+const MSG_FASTOPEN: u64 = 0x2000_0000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FrameKind {
@@ -83,6 +88,39 @@ impl Event {
                 inode_mode: u32::try_from(self.values[3]).ok()?,
             }),
             OPERATION_TRUNCATE => Some(Operation::Truncate),
+            OPERATION_NETWORK_BIND | OPERATION_NETWORK_CONNECT | OPERATION_NETWORK_SEND => {
+                let socket = self.values[0];
+                let address = self.values[1];
+                let address_present = self.values[3] & NETWORK_ADDRESS_PRESENT != 0;
+                let address_family = address as u16;
+                let address_v4 = (address >> 32) as u32;
+                Some(Operation::Network {
+                    operation: match self.operation {
+                        OPERATION_NETWORK_BIND => NetworkOperation::Bind,
+                        OPERATION_NETWORK_CONNECT => NetworkOperation::Connect,
+                        OPERATION_NETWORK_SEND => NetworkOperation::Send,
+                        _ => return None,
+                    },
+                    family: socket as u16 as u32,
+                    protocol: ((socket >> 16) as u16) as u32,
+                    socket_type: ((socket >> 32) as u16) as u32,
+                    address: if !address_present {
+                        Address::Absent
+                    } else {
+                        match address_family {
+                            0 => Address::Disconnect,
+                            2 => Address::Ipv4 {
+                                unspecified: address_v4 == 0,
+                                any: address_v4 == 0,
+                            },
+                            10 => Address::Ipv6,
+                            _ => Address::Other,
+                        }
+                    },
+                    local_port: self.values[2] as u16,
+                    fast_open: self.values[3] & MSG_FASTOPEN != 0,
+                })
+            }
             OPERATION_NONE => None,
             _ => None,
         }
@@ -374,6 +412,44 @@ mod tests {
         nonzero_integrity[..8].copy_from_slice(&1u64.to_le_bytes());
         loss.extend(frame(3, 0, sequence, 31, &nonzero_integrity));
         assert!(decode(&loss).is_err());
+    }
+
+    #[test]
+    fn decodes_a_bounded_ipv4_network_operation_for_classification() {
+        let event = Event {
+            stream: 0,
+            sequence: 1,
+            monotonic_ns: 2,
+            hook_id: 20,
+            outcome: 0,
+            pid: 3,
+            tid: 4,
+            start_ticks: 5,
+            entry_ns: 6,
+            exit_ns: 7,
+            operation: OPERATION_NETWORK_CONNECT,
+            values: [
+                2 | (6 << 16) | (1 << 32),
+                2 | (443 << 16) | (0x0100_007f << 32),
+                0,
+                1,
+            ],
+        };
+        assert_eq!(
+            event.operation(),
+            Some(Operation::Network {
+                operation: NetworkOperation::Connect,
+                family: 2,
+                protocol: 6,
+                socket_type: 1,
+                address: Address::Ipv4 {
+                    unspecified: false,
+                    any: false,
+                },
+                local_port: 0,
+                fast_open: false,
+            })
+        );
     }
 
     #[test]
