@@ -198,10 +198,17 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle[index]))) {
       mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1;
     }
-  if (owner_tracking &&
-      (attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_register")) ||
-       attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_release")))) {
-    mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1;
+  if (owner_tracking) {
+    size_t before = instance->links_count;
+    if (attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_register")) ||
+        attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_release"))) {
+      while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
+      /* Some kernels expose these symbols in BTF but cannot fentry-attach
+       * them. SIGIO evidence requires both provenance hooks; omit that one
+       * interface rather than rejecting otherwise complete core evidence. */
+      owner_tracking = false;
+      states[21].status = HOOK_UNSUPPORTED;
+    }
   }
   for (size_t index = 0; index < HOOK_COUNT; index++) {
     if (states[index].status != HOOK_ATTACHED) continue;

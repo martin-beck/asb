@@ -183,6 +183,8 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("mmap_minimum", program)
         self.assertIn("owner_tracking", reader)
         self.assertIn("states[21].status = HOOK_UNSUPPORTED", reader)
+        self.assertIn("Some kernels expose these symbols in BTF but cannot fentry-attach", reader)
+        self.assertIn("while (instance->links_count > before) bpf_link__destroy", reader)
 
 
 if __name__ == "__main__":
