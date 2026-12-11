@@ -38,6 +38,7 @@ struct CoreState {
     object: Option<std::path::PathBuf>,
     attached: bool,
     clock: Option<turns::KernelMonotonicClock>,
+    turn_clock: Option<turns::KernelMonotonicClock>,
     events: Vec<(u64, events::Usage)>,
     reason: Option<String>,
 }
@@ -684,7 +685,7 @@ fn core_turn_source(session: &mut measurements::Session) -> turns::Source {
     turns::Source {
         scope: "verified agent process tree, Landlock CO-RE LSM hooks".into(),
         source: "bounded CO-RE fentry/fexit pairs with exact hook receipts".into(),
-        clock_domain: state.clock.as_ref().map(|clock| clock.domain.clone()),
+        clock_domain: state.turn_clock.as_ref().map(|clock| clock.domain.clone()),
         intervals_observed: state.events.len(),
         events_observed: state.enabled.then_some(state.events.len()),
         reason: if !state.enabled {
@@ -701,8 +702,10 @@ fn core_turn_events(
 ) -> Vec<turns::Event> {
     let (events, clock) = {
         let state = session.state::<CoreState>();
-        let state = state.borrow();
-        (state.events.clone(), state.clock.clone())
+        let mut state = state.borrow_mut();
+        let clock = boundaries.kernel_monotonic_clock();
+        state.turn_clock = clock.clone();
+        (state.events.clone(), clock)
     };
     let result: Result<Vec<_>, String> = (|| {
         let inventory = inventory::Inventory::bundled()?;
@@ -733,8 +736,10 @@ fn core_turn_unattributed_events(
 ) -> Vec<turns::UnattributedEvent> {
     let (events, clock) = {
         let state = session.state::<CoreState>();
-        let state = state.borrow();
-        (state.events.clone(), state.clock.clone())
+        let mut state = state.borrow_mut();
+        let clock = boundaries.kernel_monotonic_clock();
+        state.turn_clock = clock.clone();
+        (state.events.clone(), clock)
     };
     let result: Result<Vec<_>, String> = (|| {
         let inventory = inventory::Inventory::bundled()?;

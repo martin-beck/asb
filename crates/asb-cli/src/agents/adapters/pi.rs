@@ -651,6 +651,8 @@ let turnStart;
 let turnEndEvents = 0;
 let turnStreamValid = true;
 let clockDomain = '';
+let clockOffsetSeconds;
+let clockOffsetNanos;
 if (turnDestination) {
   try {
     const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
@@ -658,11 +660,15 @@ if (turnDestination) {
     if (offsets.length !== 1 || offsets[0].length !== 3) throw new Error('monotonic offset is unavailable');
     const seconds = BigInt(offsets[0][1]).toString();
     const nanos = BigInt(offsets[0][2]).toString();
+    clockOffsetSeconds = Number(seconds);
+    clockOffsetNanos = Number(nanos);
+    if (!Number.isSafeInteger(clockOffsetSeconds) || !Number.isSafeInteger(clockOffsetNanos) || clockOffsetNanos < 0 || clockOffsetNanos >= 1_000_000_000) throw new Error('monotonic offset is out of range');
     clockDomain = createHash('sha256').update(`asb-turn-monotonic-v1\0${boot}\0${seconds}\0${nanos}`).digest('hex');
   } catch { turnStreamValid = false; }
 }
 function turnDocument(completed = false) {
   return {schema_version:1, clock:'CLOCK_MONOTONIC', clock_domain:clockDomain,
+    kernel_monotonic_offset_seconds:clockOffsetSeconds, kernel_monotonic_offset_nanos:clockOffsetNanos,
     completed:completed && turnStreamValid && turnStart === undefined,
     turn_end_events:turnEndEvents, total_turns:steps, turns};
 }
