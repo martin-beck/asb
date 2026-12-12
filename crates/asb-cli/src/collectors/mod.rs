@@ -398,6 +398,12 @@ pub(crate) struct ReportCommand {
 }
 
 pub(crate) trait CollectorAdapter: Sync {
+    /// Opt in only when this collector proves an admitted agent-process-tree
+    /// scope and can safely treat the controller's execution phase as the
+    /// outer edges of the first and final logical agent turns.
+    fn supports_phase_enriched_turn_attribution(&self) -> bool {
+        false
+    }
     fn turn_source(
         &self,
         _: &mut crate::measurements::Session,

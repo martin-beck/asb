@@ -535,7 +535,7 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         ),
         1,
     );
-    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Agent turn measurements</h1><p>Collector observations wholly inside completed agent turns are exclusive per-turn evidence. Crossing and gap events remain in a separate retained-evidence table without invented allocation; missing values are unavailable.</p></header>");
+    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Agent turn measurements</h1><p>Complete same-clock observations inside raw lifecycle turns are exclusive per-turn evidence. A collector explicitly opted into phase enrichment can additionally attribute first and final edge observations inside a validated controller/adapter outer envelope; raw lifecycle turns are never rewritten. Crossing and interior-gap evidence remains retained without invented allocation; missing values are unavailable.</p></header>");
     if let [row] = prepared.data.rows.as_slice() {
         html.push_str(&format!(
             "<section><p>{} · {} · replica {}</p></section>",
@@ -568,6 +568,24 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
             turns.len(),
             document["turn_end_events"]
         ));
+        let phase_collectors = document["phase_enrichment_applies_to"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if !phase_collectors.is_empty() {
+            let collector_names = phase_collectors
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(escape)
+                .collect::<Vec<_>>()
+                .join(", ");
+            html.push_str(&format!(
+                "<details><summary>Phase-edge attribution</summary><p>Raw lifecycle turns remain unchanged. Only these collector scopes may use the validated outer edge envelope: <code>{collector_names}</code>. The envelope may cover observations before the first raw turn or after the final raw turn, but never interior logical-turn gaps or crossings.</p><p>Controller envelope: <code>{}</code></p><p>Adapter envelope: <code>{}</code></p><p>Effective envelope: <code>{}</code></p></details>",
+                escape(&report_json(document.get("controller_execution_envelope"))),
+                escape(&report_json(document.get("adapter_edge_attribution_envelope"))),
+                escape(&report_json(document.get("attribution_edge_envelope"))),
+            ));
+        }
         if let Some(collectors) = document["collectors"].as_object() {
             for (collector, data) in collectors {
                 let samples = data["observations"]

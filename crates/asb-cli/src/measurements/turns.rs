@@ -14,6 +14,53 @@ pub(crate) fn clock_domain() -> Option<String> {
     }
 }
 
+/// Transcript-free proof of a Linux monotonic time namespace. The boot
+/// identity is hashed before publication; the numerical offset is required to
+/// convert timestamps between two proven namespaces on the same boot.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MonotonicClockEvidence {
+    pub boot_domain: String,
+    pub offset_seconds: i64,
+    pub offset_nanos: u32,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn current_monotonic_clock_evidence() -> Option<MonotonicClockEvidence> {
+    use std::io::Read;
+    let mut boot = String::new();
+    std::fs::File::open("/proc/sys/kernel/random/boot_id")
+        .ok()?
+        .take(65)
+        .read_to_string(&mut boot)
+        .ok()?;
+    let mut offsets = String::new();
+    std::fs::File::open("/proc/self/timens_offsets")
+        .ok()?
+        .take(1025)
+        .read_to_string(&mut offsets)
+        .ok()?;
+    let boot = boot.trim();
+    let fields = offsets
+        .lines()
+        .filter(|line| line.split_whitespace().next() == Some("monotonic"))
+        .collect::<Vec<_>>();
+    let fields = fields.first()?.split_whitespace().collect::<Vec<_>>();
+    let seconds = fields.get(1)?.parse::<i64>().ok()?;
+    let nanos = fields.get(2)?.parse::<u32>().ok()?;
+    let boot_domain = boot_domain_from(boot)?;
+    (fields.len() == 3 && nanos < 1_000_000_000).then_some(MonotonicClockEvidence {
+        boot_domain,
+        offset_seconds: seconds,
+        offset_nanos: nanos,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn current_monotonic_clock_evidence() -> Option<MonotonicClockEvidence> {
+    None
+}
+
 /// A kernel `CLOCK_MONOTONIC` timestamp normalized to one agent root's time
 /// namespace. eBPF programs run in the host kernel clock, while an agent can
 /// report its turn boundaries from a nested time namespace.
@@ -125,6 +172,27 @@ pub(crate) fn clock_domain_from(boot: &str, offsets: &str) -> Option<String> {
     ))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn boot_domain_from(boot: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let boot = boot.trim();
+    if boot.len() != 36
+        || !boot.bytes().enumerate().all(|(index, b)| {
+            if [8, 13, 18, 23].contains(&index) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        return None;
+    }
+    Some(format!(
+        "{:x}",
+        Sha256::digest(format!("asb-turn-boot-v1\0{boot}"))
+    ))
+}
+
 /// A completed turn includes inference and the tools performed in that turn.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +202,18 @@ pub(crate) struct Turn {
     pub end_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<u64>,
+}
+
+/// Adapter-owned evidence that the active agent phase started before the
+/// first logical turn or ended after the last one. It never changes the raw
+/// lifecycle timestamps; it only permits collector attribution at the two
+/// outer edges of a completed run.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EdgeAttributionEnvelope {
+    pub source: String,
+    pub start_ns: u64,
+    pub end_ns: u64,
 }
 
 /// Versioned, transcript-free evidence supplied by an agent lifecycle hook.
@@ -149,6 +229,12 @@ pub(crate) struct Boundaries {
     pub kernel_monotonic_offset_seconds: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_monotonic_offset_nanos: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_monotonic_boot_domain: Option<String>,
+    /// Optional adapter-owned evidence for collector attribution at the first
+    /// and final turn edges. Raw `turns` remain the logical lifecycle record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_attribution_envelope: Option<EdgeAttributionEnvelope>,
     pub completed: bool,
     pub turn_end_events: u64,
     pub total_turns: u64,
@@ -213,7 +299,52 @@ impl Boundaries {
             }
             previous_end = turn.end_ns;
         }
+        if let Some(envelope) = &self.edge_attribution_envelope {
+            let first = &self.turns[0];
+            let last = self.turns.last().expect("nonempty turns");
+            if !matches!(
+                envelope.source.as_str(),
+                "pi-extension-active-phase-v1" | "asb-controller-execution-phase-v1"
+            ) || envelope.start_ns == 0
+                || envelope.end_ns <= envelope.start_ns
+                || envelope.start_ns > first.start_ns
+                || envelope.end_ns < last.end_ns
+            {
+                return Err(
+                    "agent edge attribution envelope is malformed or does not enclose raw turn edges"
+                        .into(),
+                );
+            }
+        }
+        if self
+            .kernel_monotonic_boot_domain
+            .as_deref()
+            .is_some_and(|domain| {
+                domain.len() != 64 || !domain.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
+            return Err("agent turn boot identity is malformed".into());
+        }
         Ok(())
+    }
+
+    /// Logical lifecycle turns, widened only at the outer edges when an
+    /// adapter supplied validated active-phase evidence. Interior gaps remain
+    /// deliberately unassigned.
+    pub(crate) fn attribution_turns(&self) -> Vec<Turn> {
+        let mut turns = self.turns.clone();
+        if let Some(envelope) = &self.edge_attribution_envelope {
+            turns[0].start_ns = envelope.start_ns;
+            let last = turns.len() - 1;
+            turns[last].end_ns = envelope.end_ns;
+        }
+        turns
+    }
+
+    fn with_edge_attribution_envelope(&self, envelope: Option<EdgeAttributionEnvelope>) -> Self {
+        let mut copy = self.clone();
+        copy.edge_attribution_envelope = envelope;
+        copy
     }
 
     /// Rates/deltas cover the entire observed interval; a crossing interval
@@ -222,7 +353,7 @@ impl Boundaries {
         if domain != self.clock_domain || end <= start {
             return None;
         }
-        self.turns
+        self.attribution_turns()
             .iter()
             .find_map(|turn| (start >= turn.start_ns && end <= turn.end_ns).then_some(turn.index))
     }
@@ -349,7 +480,7 @@ fn validate_unattributed_events(
         let payload = serde_json::to_string(&event.fields).map_err(|error| error.to_string())?;
         let domain = source.clock_domain.as_deref().unwrap_or("");
         let expected_turns = boundaries
-            .turns
+            .attribution_turns()
             .iter()
             .filter(|turn| event.start_ns < turn.end_ns && event.end_ns > turn.start_ns)
             .map(|turn| turn.index)
@@ -418,8 +549,8 @@ pub(crate) struct Source {
 pub(crate) struct State(pub Option<Boundaries>);
 
 pub(super) fn publish(session: &mut super::Session, reported: Option<u64>) -> Result<(), String> {
-    let boundaries = session.state::<State>().borrow().0.clone();
-    let Some(boundaries) = boundaries else {
+    let raw_boundaries = session.state::<State>().borrow().0.clone();
+    let Some(raw_boundaries) = raw_boundaries else {
         return super::write_json(
             &session.dir.join("agent-turns.json"),
             &serde_json::json!({
@@ -428,17 +559,30 @@ pub(super) fn publish(session: &mut super::Session, reported: Option<u64>) -> Re
             }),
         );
     };
-    boundaries.validate(reported)?;
-    super::write_json(&session.dir.join("agent-turns.json"), &boundaries)?;
+    raw_boundaries.validate(reported)?;
+    let controller_execution_envelope = controller_execution_envelope(session, &raw_boundaries);
+    let attribution_envelope = controller_execution_envelope
+        .clone()
+        .or_else(|| raw_boundaries.edge_attribution_envelope.clone());
+    let phase_boundaries =
+        raw_boundaries.with_edge_attribution_envelope(attribution_envelope.clone());
+    phase_boundaries.validate(reported)?;
+    let logical_boundaries = raw_boundaries.with_edge_attribution_envelope(None);
+    super::write_json(&session.dir.join("agent-turns.json"), &raw_boundaries)?;
     let mut collectors = std::collections::BTreeMap::new();
     for adapter in session.adapters.clone() {
-        let observations = adapter.turn_observations(session, &boundaries);
-        let events = adapter.turn_events(session, &boundaries);
-        let unattributed_events = adapter.turn_unattributed_events(session, &boundaries);
+        let boundaries = if adapter.supports_phase_enriched_turn_attribution() {
+            &phase_boundaries
+        } else {
+            &logical_boundaries
+        };
+        let observations = adapter.turn_observations(session, boundaries);
+        let events = adapter.turn_events(session, boundaries);
+        let unattributed_events = adapter.turn_unattributed_events(session, boundaries);
         let source = adapter.turn_source(session);
-        validate_events(&events, &boundaries, &source)
+        validate_events(&events, boundaries, &source)
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
-        validate_unattributed_events(&unattributed_events, &boundaries, &source)
+        validate_unattributed_events(&unattributed_events, boundaries, &source)
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
         validate_event_partition(&events, &unattributed_events, &source)
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
@@ -481,15 +625,20 @@ pub(super) fn publish(session: &mut super::Session, reported: Option<u64>) -> Re
             "event_coverage":{"accepted_events":events.len(),"turns_with_events":events.iter().map(|event|event.turn).collect::<std::collections::BTreeSet<_>>().len()},
             "retained_event_coverage":{"decoded_events":source.events_observed,"accepted_events":events.len(),"non_exclusive_events":unattributed_events.len(),"crosses_turn_boundary":unattributed_events.iter().filter(|event|matches!(event.reason,UnattributedReason::CrossesTurnBoundary)).count()},
             "coverage":{"accepted_intervals":accepted,"unattributed_intervals":if observations.is_empty() {0} else {source.intervals_observed.saturating_sub(accepted)},"turns_with_observations":turns_seen,"total_turns":boundaries.total_turns},
-            "limitations":"Only complete same-clock intervals wholly inside a turn are exclusive per-turn evidence. Crossing or gap events are retained separately without invented allocation; absent observations are unavailable, never zero.",
+            "limitations":"Only complete same-clock intervals wholly inside a raw lifecycle turn or a validated adapter-declared outer edge envelope are exclusive per-turn evidence. Crossing or interior-gap events are retained separately without invented allocation; absent observations are unavailable, never zero.",
         }));
     }
     super::write_json(
         &session.dir.join("turn-measurements.json"),
         &serde_json::json!({
-            "schema_version":1,"status":"observed","turns":boundaries.turns,
-        "clock":boundaries.clock,"clock_domain":boundaries.clock_domain,
-            "turn_end_events":boundaries.turn_end_events,"total_turns":boundaries.total_turns,
+            "schema_version":1,"status":"observed","turns":raw_boundaries.turns,
+            "phase_enriched_turns":phase_boundaries.attribution_turns(),
+            "adapter_edge_attribution_envelope":raw_boundaries.edge_attribution_envelope,
+            "controller_execution_envelope":controller_execution_envelope,
+            "attribution_edge_envelope":attribution_envelope,
+            "phase_enrichment_applies_to":session.adapters.iter().filter(|adapter| adapter.supports_phase_enriched_turn_attribution()).map(|adapter| adapter.id()).collect::<Vec<_>>(),
+            "clock":raw_boundaries.clock,"clock_domain":raw_boundaries.clock_domain,
+            "turn_end_events":raw_boundaries.turn_end_events,"total_turns":raw_boundaries.total_turns,
             "collectors":collectors,
         }),
     )
@@ -523,6 +672,77 @@ fn validate_event_partition(
     Ok(())
 }
 
+/// The controller records this exact owned-agent phase before spawning the
+/// command and immediately after capture completes, before collector teardown.
+/// Its clock is the host kernel monotonic clock, so normalize it into the
+/// adapter's proven time namespace before using it for attribution.
+fn controller_execution_envelope(
+    session: &super::Session,
+    boundaries: &Boundaries,
+) -> Option<EdgeAttributionEnvelope> {
+    let document = session.execution_window_document();
+    controller_execution_envelope_from_document(&document, boundaries)
+}
+
+fn controller_execution_envelope_from_document(
+    document: &serde_json::Value,
+    boundaries: &Boundaries,
+) -> Option<EdgeAttributionEnvelope> {
+    let (start, end, controller) = controller_execution_bounds(document)?;
+    let adapter = MonotonicClockEvidence {
+        boot_domain: boundaries.kernel_monotonic_boot_domain.clone()?,
+        offset_seconds: boundaries.kernel_monotonic_offset_seconds?,
+        offset_nanos: boundaries.kernel_monotonic_offset_nanos?,
+    };
+    if controller.boot_domain != adapter.boot_domain {
+        return None;
+    }
+    let controller_offset = offset_ns(&controller)?;
+    let adapter_offset = offset_ns(&adapter)?;
+    let delta = adapter_offset.checked_sub(controller_offset)?;
+    let start_ns = u64::try_from((start as i128).checked_add(delta)?).ok()?;
+    let end_ns = u64::try_from((end as i128).checked_add(delta)?).ok()?;
+    let first = boundaries.turns.first()?;
+    let last = boundaries.turns.last()?;
+    if start_ns > first.start_ns || end_ns < last.end_ns {
+        return None;
+    }
+    if let Some(adapter_envelope) = &boundaries.edge_attribution_envelope
+        && (start_ns > adapter_envelope.start_ns || end_ns < adapter_envelope.end_ns)
+    {
+        return None;
+    }
+    Some(EdgeAttributionEnvelope {
+        source: "asb-controller-execution-phase-v1".into(),
+        start_ns,
+        end_ns,
+    })
+}
+
+fn controller_execution_bounds(
+    document: &serde_json::Value,
+) -> Option<(u64, u64, MonotonicClockEvidence)> {
+    let field = |name| document.get(name).and_then(serde_json::Value::as_u64);
+    if document.get("schema_version")?.as_u64() != Some(1)
+        || document.get("status")?.as_str() != Some("observed")
+        || document.get("scope")?.as_str() != Some("controller-observed-execution-phase")
+        || document.get("clock")?.as_str() != Some("CLOCK_MONOTONIC")
+        || !document.get("root")?.is_null()
+        || document.get("live_observations")?.as_u64()? != 0
+    {
+        return None;
+    }
+    let (start, end) = (field("release_bound_ns")?, field("exit_bound_ns")?);
+    let begin = serde_json::from_value(document.get("phase_clock_begin")?.clone()).ok()?;
+    let finish = serde_json::from_value(document.get("phase_clock_end")?.clone()).ok()?;
+    (end > start && begin == finish).then_some((start, end, begin))
+}
+
+fn offset_ns(evidence: &MonotonicClockEvidence) -> Option<i128> {
+    (evidence.offset_nanos < 1_000_000_000)
+        .then(|| evidence.offset_seconds as i128 * 1_000_000_000 + evidence.offset_nanos as i128)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +754,8 @@ mod tests {
             clock_domain: "a".repeat(64),
             kernel_monotonic_offset_seconds: None,
             kernel_monotonic_offset_nanos: None,
+            kernel_monotonic_boot_domain: None,
+            edge_attribution_envelope: None,
             completed: true,
             turn_end_events: 2,
             total_turns: 2,
@@ -564,6 +786,129 @@ mod tests {
             kernel_monotonic_clock_from_evidence(boot, -1, 500_000_000, &"0".repeat(64)).is_none()
         );
         assert!(kernel_monotonic_clock_from_evidence(boot, 0, 1_000_000_000, &domain).is_none());
+    }
+
+    #[test]
+    fn edge_attribution_envelope_encloses_raw_edges_without_rewriting_them() {
+        let mut value = boundaries();
+        value.edge_attribution_envelope = Some(EdgeAttributionEnvelope {
+            source: "pi-extension-active-phase-v1".into(),
+            start_ns: 5,
+            end_ns: 35,
+        });
+        value.validate(Some(2)).unwrap();
+        assert_eq!(value.turns[0].start_ns, 10);
+        assert_eq!(value.turns[1].end_ns, 30);
+        assert_eq!(
+            value
+                .attribution_turns()
+                .into_iter()
+                .map(|turn| (turn.start_ns, turn.end_ns))
+                .collect::<Vec<_>>(),
+            vec![(5, 20), (20, 35)]
+        );
+        value.edge_attribution_envelope.as_mut().unwrap().start_ns = 11;
+        assert!(value.validate(Some(2)).is_err());
+        value.edge_attribution_envelope.as_mut().unwrap().start_ns = 5;
+        value.edge_attribution_envelope.as_mut().unwrap().source = "unknown".into();
+        assert!(value.validate(Some(2)).is_err());
+    }
+
+    fn controller_receipt(
+        start: u64,
+        end: u64,
+        evidence: &MonotonicClockEvidence,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version":1,
+            "status":"observed",
+            "scope":"controller-observed-execution-phase",
+            "clock":"CLOCK_MONOTONIC",
+            "root":null,
+            "live_observations":0,
+            "release_bound_ns":start,
+            "exit_bound_ns":end,
+            "phase_clock_begin":evidence,
+            "phase_clock_end":evidence,
+        })
+    }
+
+    #[test]
+    fn controller_phase_envelope_uses_explicit_namespace_offset_conversion() {
+        let boot = boot_domain_from("12345678-1234-1234-1234-123456789abc").unwrap();
+        let controller = MonotonicClockEvidence {
+            boot_domain: boot.clone(),
+            offset_seconds: -1,
+            offset_nanos: 500_000_000,
+        };
+        let mut value = boundaries();
+        value.kernel_monotonic_boot_domain = Some(boot);
+        value.kernel_monotonic_offset_seconds = Some(2);
+        value.kernel_monotonic_offset_nanos = Some(0);
+        value.turns[0].start_ns = 3_500_000_010;
+        value.turns[0].end_ns = 3_500_000_020;
+        value.turns[1].start_ns = 3_500_000_030;
+        value.turns[1].end_ns = 3_500_000_040;
+        let envelope = controller_execution_envelope_from_document(
+            &controller_receipt(1_000_000_000, 1_000_000_100, &controller),
+            &value,
+        )
+        .unwrap();
+        assert_eq!(envelope.source, "asb-controller-execution-phase-v1");
+        assert_eq!(envelope.start_ns, 3_500_000_000);
+        assert_eq!(envelope.end_ns, 3_500_000_100);
+    }
+
+    #[test]
+    fn controller_phase_envelope_rejects_unproven_or_non_enclosing_receipts() {
+        let boot = boot_domain_from("12345678-1234-1234-1234-123456789abc").unwrap();
+        let controller = MonotonicClockEvidence {
+            boot_domain: boot.clone(),
+            offset_seconds: 0,
+            offset_nanos: 0,
+        };
+        let mut value = boundaries();
+        value.kernel_monotonic_boot_domain = Some(boot);
+        value.kernel_monotonic_offset_seconds = Some(0);
+        value.kernel_monotonic_offset_nanos = Some(0);
+        let receipt = controller_receipt(5, 35, &controller);
+        assert!(controller_execution_envelope_from_document(&receipt, &value).is_some());
+
+        value.edge_attribution_envelope = Some(EdgeAttributionEnvelope {
+            source: "pi-extension-active-phase-v1".into(),
+            start_ns: 4,
+            end_ns: 36,
+        });
+        assert!(controller_execution_envelope_from_document(&receipt, &value).is_none());
+        value.edge_attribution_envelope = None;
+
+        let mut foreign = controller.clone();
+        foreign.boot_domain = "b".repeat(64);
+        assert!(
+            controller_execution_envelope_from_document(
+                &controller_receipt(5, 35, &foreign),
+                &value
+            )
+            .is_none()
+        );
+
+        let mut changed = controller_receipt(5, 35, &controller);
+        changed["phase_clock_end"]["offset_nanos"] = serde_json::json!(1);
+        assert!(controller_execution_envelope_from_document(&changed, &value).is_none());
+
+        let mut native = controller_receipt(5, 35, &controller);
+        native["scope"] = serde_json::json!("verified-native-agent-principal-lifetime");
+        native["root"] = serde_json::json!({"pid":1,"start_time_ticks":1});
+        native["live_observations"] = serde_json::json!(2);
+        assert!(controller_execution_envelope_from_document(&native, &value).is_none());
+
+        assert!(
+            controller_execution_envelope_from_document(
+                &controller_receipt(11, 29, &controller),
+                &value
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -751,6 +1096,23 @@ mod tests {
         assert_eq!(b.interval_turn(domain, 25, 31), None);
         assert_eq!(b.interval_turn(domain, 20, 20), None);
         assert_eq!(b.interval_turn(&"b".repeat(64), 11, 12), None);
+    }
+
+    #[test]
+    fn edge_envelope_assigns_only_outer_phase_edges_not_interior_gaps() {
+        let mut b = boundaries();
+        b.turns[1].start_ns = 25;
+        b.edge_attribution_envelope = Some(EdgeAttributionEnvelope {
+            source: "pi-extension-active-phase-v1".into(),
+            start_ns: 5,
+            end_ns: 35,
+        });
+        b.validate(Some(2)).unwrap();
+        let domain = &b.clock_domain;
+        assert_eq!(b.interval_turn(domain, 6, 9), Some(1));
+        assert_eq!(b.interval_turn(domain, 31, 34), Some(2));
+        assert_eq!(b.interval_turn(domain, 21, 24), None);
+        assert_eq!(b.interval_turn(domain, 19, 26), None);
     }
 
     #[test]

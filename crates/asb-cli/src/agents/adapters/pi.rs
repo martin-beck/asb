@@ -405,6 +405,7 @@ import {readFileSync} from 'node:fs';
 const handlers = {};
 extension({on(name, callback) {handlers[name] = callback;}});
 const event = {message:{role:'assistant',usage:{input:1,output:2,cacheRead:0,cacheWrite:0}}};
+await new Promise(resolve => setTimeout(resolve, 3));
 for (let i=0;i<2;i++) {
   handlers.turn_start();
   await new Promise(resolve => setTimeout(resolve, 2));
@@ -413,6 +414,7 @@ for (let i=0;i<2;i++) {
   if (saved.turn_end_events !== i+1 || saved.turns.length !== i+1 || saved.completed) throw new Error('turn end was not marked during execution');
 }
 if (process.argv[2] === 'duplicate') handlers.turn_end(event);
+await new Promise(resolve => setTimeout(resolve, 3));
 handlers.agent_end({messages:[]});
 "#).unwrap();
         for duplicate in [false, true] {
@@ -441,6 +443,11 @@ handlers.agent_end({messages:[]});
                 assert_eq!(boundaries.turn_end_events, 2);
                 assert_eq!(boundaries.turns[0].tool_calls, Some(0));
                 assert_eq!(boundaries.turns[1].tool_calls, None);
+                let envelope = boundaries.edge_attribution_envelope.as_ref().unwrap();
+                assert_eq!(envelope.source, "pi-extension-active-phase-v1");
+                assert!(envelope.start_ns < boundaries.turns[0].start_ns);
+                assert!(envelope.end_ns > boundaries.turns[1].end_ns);
+                assert!(boundaries.kernel_monotonic_boot_domain.is_some());
                 assert_eq!(
                     boundaries.clock_domain,
                     crate::measurements::turns::clock_domain().unwrap()
@@ -638,6 +645,7 @@ import { mkdirSync, renameSync, writeFileSync, openSync, closeSync, fsyncSync, r
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 
+const phaseStartedAt = process.hrtime.bigint();
 const destination = process.env.ASB_PI_SUMMARY_PATH;
 let steps = 0;
 let input = 0;
@@ -653,6 +661,8 @@ let turnStreamValid = true;
 let clockDomain = '';
 let clockOffsetSeconds;
 let clockOffsetNanos;
+let clockBootDomain;
+let edgeAttributionEnvelope;
 if (turnDestination) {
   try {
     const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
@@ -664,13 +674,19 @@ if (turnDestination) {
     clockOffsetNanos = Number(nanos);
     if (!Number.isSafeInteger(clockOffsetSeconds) || !Number.isSafeInteger(clockOffsetNanos) || clockOffsetNanos < 0 || clockOffsetNanos >= 1_000_000_000) throw new Error('monotonic offset is out of range');
     clockDomain = createHash('sha256').update(`asb-turn-monotonic-v1\0${boot}\0${seconds}\0${nanos}`).digest('hex');
+    clockBootDomain = createHash('sha256').update(`asb-turn-boot-v1\0${boot}`).digest('hex');
   } catch { turnStreamValid = false; }
 }
 function turnDocument(completed = false) {
   return {schema_version:1, clock:'CLOCK_MONOTONIC', clock_domain:clockDomain,
-    kernel_monotonic_offset_seconds:clockOffsetSeconds, kernel_monotonic_offset_nanos:clockOffsetNanos,
+    kernel_monotonic_offset_seconds:clockOffsetSeconds, kernel_monotonic_offset_nanos:clockOffsetNanos, kernel_monotonic_boot_domain:clockBootDomain,
+    ...(edgeAttributionEnvelope !== undefined ? {edge_attribution_envelope:edgeAttributionEnvelope} : {}),
     completed:completed && turnStreamValid && turnStart === undefined,
     turn_end_events:turnEndEvents, total_turns:steps, turns};
+}
+
+function timestamp(value) {
+  return value > 0n && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : undefined;
 }
 function markTurns(completed = false) {
   if (!turnDestination || !clockDomain) return;
@@ -729,7 +745,21 @@ export default function(pi) {
     if (cacheRead === undefined || cacheWrite === undefined) cacheKnown = false;
     else { input += cacheRead + cacheWrite; cached += cacheRead; }
   });
-  pi.on("agent_end", (event) => { markTurns(true); publish(event); });
+  pi.on("agent_end", (event) => {
+    const phaseEndedAt = timestamp(process.hrtime.bigint());
+    const phaseStarted = timestamp(phaseStartedAt);
+    if (turns.length === 0 || turnStart !== undefined || phaseStarted === undefined
+        || phaseEndedAt === undefined || phaseStarted > turns[0].start_ns
+        || phaseEndedAt < turns.at(-1).end_ns) {
+      turnStreamValid = false;
+    } else {
+      // The envelope covers only Pi's active phase. Summary-file I/O below is
+      // intentionally excluded so it cannot be mistaken for agent work.
+      edgeAttributionEnvelope = {source:'pi-extension-active-phase-v1', start_ns:phaseStarted, end_ns:phaseEndedAt};
+    }
+    markTurns(true);
+    publish(event);
+  });
 }
 "#;
 
