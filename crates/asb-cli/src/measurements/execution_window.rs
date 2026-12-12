@@ -23,6 +23,8 @@ pub(crate) struct Window {
     phase_domain: Option<String>,
     phase_begin: Option<u64>,
     phase_end: Option<u64>,
+    phase_clock_begin: Option<super::turns::MonotonicClockEvidence>,
+    phase_clock_end: Option<super::turns::MonotonicClockEvidence>,
 }
 
 #[derive(Serialize)]
@@ -42,6 +44,8 @@ struct Receipt<'a> {
     sampling_interval_ms: u64,
     unavailable_reason: Option<&'static str>,
     limitations: &'static str,
+    phase_clock_begin: &'a Option<super::turns::MonotonicClockEvidence>,
+    phase_clock_end: &'a Option<super::turns::MonotonicClockEvidence>,
 }
 
 #[derive(Serialize)]
@@ -67,6 +71,14 @@ impl Window {
     pub(super) fn end(&mut self) {
         self.completed = true;
         self.phase_end = monotonic_ns();
+        self.phase_clock_end = super::turns::current_monotonic_clock_evidence();
+        if self.phase_begin.is_some()
+            && (self.phase_clock_begin.is_none()
+                || self.phase_clock_end.is_none()
+                || self.phase_clock_begin != self.phase_clock_end)
+        {
+            self.invalid = true;
+        }
     }
 
     /// Records the host-side execution lifecycle only. This is deliberately
@@ -79,7 +91,11 @@ impl Window {
         }
         self.phase_domain = clock_domain();
         self.phase_begin = monotonic_ns();
-        if self.phase_domain.is_none() || self.phase_begin.is_none() {
+        self.phase_clock_begin = super::turns::current_monotonic_clock_evidence();
+        if self.phase_domain.is_none()
+            || self.phase_begin.is_none()
+            || self.phase_clock_begin.is_none()
+        {
             self.invalid = true;
         }
     }
@@ -157,6 +173,8 @@ impl Window {
             sampling_interval_ms: if native_observed { 100 } else { 0 },
             unavailable_reason: (!observed).then_some("requires two ordered live observations of the verified actual native agent principal, a stable clock domain and completed execution"),
             limitations: if native_observed || !phase_observed { "Conservative interior of a generation-verified live native principal lifetime, not CPU execution/residency or the full process-tree duration. Includes sleeping and stopped time between observations. Unsampled launch/exit tails and descendants after principal exit are excluded. Only identical boot/time-namespace clock domains are comparable. Missing, short, failed or unsupported observations remain unavailable." } else { "Controller-observed host execution lifecycle for a verified owned-container measurement scope. It is not a generation-verified agent principal, CPU residency, process-tree lifetime, or proof of container-internal PID identity. Only identical boot/time-namespace clock domains are comparable." },
+            phase_clock_begin: &self.phase_clock_begin,
+            phase_clock_end: &self.phase_clock_end,
         }
     }
 
@@ -344,10 +362,17 @@ mod tests {
 
     #[test]
     fn completed_container_phase_is_explicitly_not_a_native_principal() {
+        let evidence = super::super::turns::MonotonicClockEvidence {
+            boot_domain: "a".repeat(64),
+            offset_seconds: 0,
+            offset_nanos: 0,
+        };
         let w = Window {
             phase_domain: Some("a".repeat(64)),
             phase_begin: Some(10),
             phase_end: Some(20),
+            phase_clock_begin: Some(evidence.clone()),
+            phase_clock_end: Some(evidence),
             completed: true,
             ..Window::default()
         };
@@ -362,10 +387,17 @@ mod tests {
 
     #[test]
     fn completed_execution_interval_survives_a_later_terminal_failure() {
+        let evidence = super::super::turns::MonotonicClockEvidence {
+            boot_domain: "a".repeat(64),
+            offset_seconds: 0,
+            offset_nanos: 0,
+        };
         let mut w = Window {
             phase_domain: Some("a".repeat(64)),
             phase_begin: Some(10),
             phase_end: Some(20),
+            phase_clock_begin: Some(evidence.clone()),
+            phase_clock_end: Some(evidence),
             completed: true,
             ..Window::default()
         };

@@ -219,6 +219,9 @@ impl CollectorAdapter for LandlockCoreCollector {
     fn turn_source(&self, session: &mut measurements::Session) -> turns::Source {
         core_turn_source(session)
     }
+    fn supports_phase_enriched_turn_attribution(&self) -> bool {
+        true
+    }
     fn turn_events(
         &self,
         session: &mut measurements::Session,
@@ -452,6 +455,9 @@ impl CollectorAdapter for LandlockCollector {
                 state.reason.clone()
             },
         }
+    }
+    fn supports_phase_enriched_turn_attribution(&self) -> bool {
+        true
     }
     fn turn_events(
         &self,

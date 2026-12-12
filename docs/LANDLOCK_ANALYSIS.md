@@ -109,11 +109,18 @@ incomplete and is retained only for diagnostic comparison.
 ## Turn custody and capture status
 
 A collector records an interval in the root agent's normalized
-`CLOCK_MONOTONIC` domain. An interval wholly contained by one completed agent
-turn is exclusive evidence for that turn. An interval that overlaps a boundary
-or a gap is retained with every overlapping turn ID, but is never apportioned
-or charged to one turn by convention. This preserves the evidence without
-inventing causality.
+`CLOCK_MONOTONIC` domain. Raw lifecycle turns remain the primary definition:
+an interval wholly contained by one completed raw turn is exclusive evidence
+for that turn. The completed `landlock` collector additionally opts into
+phase-edge attribution. It can attribute a complete first or final edge
+interval inside ASB's separately published controller execution envelope only
+after boot identity and numerical time-namespace-offset conversion prove it
+matches the adapter clock and the controller envelope encloses Pi's declared
+adapter edge envelope. This never rewrites raw turns, never fills interior
+gaps, and never applies to collectors that did not opt in. An interval that
+overlaps a boundary or an interior gap is retained with every overlapping turn
+ID, but is never apportioned or charged to one turn by convention. This
+preserves the evidence without inventing causality.
 
 The current `landlock-filesystem-diagnostic` selection is deliberately not
 the completed Landlock analysis collector. It provides a numeric-only,
@@ -146,13 +153,17 @@ denial and policy-lifecycle evidence; they do not replace it.
 
 Capture begins before the stopped agent root is released and continues across
 the admitted root lifetime and every observed descendant. The reader retains
-every decoded event. An operation wholly inside one completed turn is
-exclusive evidence for that turn. An operation crossing a turn boundary or
-falling in a gap is preserved as non-exclusive execution evidence with its
-overlapping turn IDs; it is never silently discarded, proportionally split,
-or counted as a zero. Any ring-buffer drop, correlation overflow, unmatched
-entry/exit, lifecycle gap, clock-proof failure, or reader truncation makes the
-affected collector window incomplete rather than allowing an absence claim.
+every decoded event. An operation wholly inside one completed raw turn is
+exclusive evidence for that turn. For this collector only, a complete event in
+the validated phase envelope before the first raw turn or after the final raw
+turn can be assigned to that adjacent turn; the report identifies this as
+phase-edge attribution and records the controller, adapter and effective
+envelopes. An operation crossing a boundary or falling in an interior gap is
+preserved as non-exclusive execution evidence with its overlapping turn IDs;
+it is never silently discarded, proportionally split, or counted as a zero.
+Any ring-buffer drop, correlation overflow, unmatched entry/exit, lifecycle
+gap, clock-proof failure, or reader truncation makes the affected collector
+window incomplete rather than allowing an absence claim.
 
 ## CO-RE helper contract
 

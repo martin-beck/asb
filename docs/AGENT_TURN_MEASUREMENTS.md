@@ -26,12 +26,23 @@ different clock; equal boot and offsets are required. The producer computes
 its own identity. Unavailable clock evidence cannot authorize attribution.
 
 Collectors expose source scope, clock identity, units and either delta or
-gauge semantics through `CollectorAdapter`. A complete observation interval
-must fit inside exactly one turn on the same clock. Counter deltas use a
-conservative envelope from before the preceding read to after the current
-read. Gauges use their own read envelope. Crossing intervals are excluded,
-never proportionally divided. Sampling and boundary-write overhead remain
-possible; marking a boundary does not claim an atomic kernel snapshot.
+gauge semantics through `CollectorAdapter`. Raw lifecycle turns are immutable:
+a complete observation interval normally must fit inside exactly one raw turn
+on the same clock. Counter deltas use a conservative envelope from before the
+preceding read to after the current read. Gauges use their own read envelope.
+
+Some collectors can opt into phase-edge attribution. This is a narrowly scoped
+extension for evidence that occurs while ASB has already admitted the agent
+process tree, but before its first or after its final raw lifecycle mark. ASB
+publishes a separate controller execution envelope only when begin and end
+clock witnesses agree and its boot identity plus numerical time-namespace
+offset can be converted into the adapter's clock domain. The converted envelope
+must enclose the adapter-declared edge envelope. It can extend attribution only
+at the first and final edges; interior gaps and all crossing intervals remain
+retained. The raw stream is never rewritten, and only the collector names in
+`phase_enrichment_applies_to` may use the extra envelope. Sampling and
+boundary-write overhead remain possible; marking a boundary does not claim an
+atomic kernel snapshot.
 
 ## Collector coverage
 
@@ -56,11 +67,14 @@ available.
 
 ## Artifacts and report
 
-Each measured attempt publishes `agent-turns.json`. Supported completed
-streams also publish `turn-measurements.json`, including observations,
-source/clock/scope evidence and accepted/unattributed interval counts. Coverage
-is partial: missing turns are unavailable, never zero. A 100 ms sampler can
-capture more short turns than the default one-second sampler; set
+Each measured attempt publishes `agent-turns.json`, the immutable raw adapter
+lifecycle stream. Supported completed streams also publish
+`turn-measurements.json`, including the raw `turns`, optional
+`phase_enriched_turns`, adapter/controller/effective edge envelopes, the
+collector opt-in list, observations, source/clock/scope evidence and
+accepted/unattributed interval counts. Coverage is partial: missing turns are
+unavailable, never zero. A 100 ms sampler can capture more short turns than
+the default one-second sampler; set
 `ASB_MEASURE_INTERVAL_MS=100` before execution when that overhead is acceptable.
 Bounds and observations are validated before publication.
 

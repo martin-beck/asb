@@ -107,6 +107,10 @@ fn turn_report_compares_all_phases_without_inventing_missing_measurements() {
     fixture.write("sweep-results/000-0/measurements/turn-measurements.json", json!({
         "schema_version":1,"status":"observed","turn_end_events":3,"total_turns":3,
         "turns":[{"index":1,"start_ns":1,"end_ns":20},{"index":2,"start_ns":20,"end_ns":30},{"index":3,"start_ns":30,"end_ns":50}],
+        "phase_enrichment_applies_to":["landlock"],
+        "controller_execution_envelope":{"source":"asb-controller-execution-phase-v1","start_ns":0,"end_ns":51},
+        "adapter_edge_attribution_envelope":{"source":"pi-extension-active-phase-v1","start_ns":1,"end_ns":50},
+        "attribution_edge_envelope":{"source":"asb-controller-execution-phase-v1","start_ns":0,"end_ns":51},
         "collectors":{"mpstat":{"status":"observed","observations":[
             {"turn":1,"metric":"cpu_user_ms","start_ns":2,"end_ns":5,"value":1.0,"unit":"milliseconds","semantics":"delta"},
             {"turn":1,"metric":"cpu_user_ms","start_ns":5,"end_ns":9,"value":2.0,"unit":"milliseconds","semantics":"delta"},
@@ -117,6 +121,10 @@ fn turn_report_compares_all_phases_without_inventing_missing_measurements() {
     let root = fixture.0.join("results/sweep-comparison");
     let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
     assert!(html.contains("Agent turn measurements"));
+    assert!(html.contains("Phase-edge attribution"));
+    assert!(html.contains("Only these collector scopes may use the validated outer edge envelope: <code>landlock</code>"));
+    assert!(html.contains("asb-controller-execution-phase-v1"));
+    assert!(html.contains("pi-extension-active-phase-v1"));
     assert!(html.contains("<td>1</td><td>3"));
     assert!(html.contains("<td>2</td><td>Unavailable</td>"));
     assert!(html.contains("<td>3</td><td>4"));
