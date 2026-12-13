@@ -25,6 +25,11 @@ jobs:
     # `asb-main-ci` is assigned only to the provisioned ASB runner, so an
     # unrelated generic self-hosted runner cannot claim this toolchain gate.
     runs-on: [self-hosted, Linux, X64, asb-main-ci]
+    env:
+      # Self-hosted runners may export a shared target directory. Rust embeds
+      # source paths in test fixtures, so reuse across checkout roots makes
+      # fixture scripts observe a different workspace than the current job.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,6 +90,10 @@ jobs:
     # isolated runner and explicitly enables the repository variable.
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && vars.ASB_LOCAL_CI_ENABLED == 'true'
     runs-on: [self-hosted, linux, x64, asb-local-ci]
+    env:
+      # Keep compiled test fixtures bound to this checkout, never to a
+      # target directory inherited from another persistent runner workspace.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     # Serial execution preserves isolation for real host fixtures; allow the
     # complete suite to finish, including integration binaries after the roughly
     # 30-minute library suite. The former 45-minute budget cancelled healthy
