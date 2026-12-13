@@ -1291,7 +1291,11 @@ impl Session {
             observe(adapter.finish(&mut self));
         }
         observe(self.write_component_measurements());
-        observe(turns::publish(&mut self, measurement.steps));
+        observe(turns::publish(
+            &mut self,
+            measurement.steps,
+            measurement.tool_calls,
+        ));
         observe(write_json(
             &self.dir.join("execution-window.json"),
             &self.execution_window_document(),
@@ -1349,7 +1353,11 @@ impl Session {
             observe(adapter.finish(&mut self));
         }
         observe(self.write_component_measurements());
-        observe(turns::publish(&mut self, measurement.steps));
+        observe(turns::publish(
+            &mut self,
+            measurement.steps,
+            measurement.tool_calls,
+        ));
         observe(write_json(
             &self.dir.join("execution-window.json"),
             &self.execution_window_document(),

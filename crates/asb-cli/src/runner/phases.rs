@@ -365,7 +365,18 @@ impl ExecutedAttempt {
 impl SettledAttempt {
     pub fn retain_turns(&mut self, turns: Option<measurements::turns::Boundaries>) {
         if let Some(session) = self.prepared.measurements.as_mut() {
-            session.state::<measurements::turns::State>().borrow_mut().0 = turns;
+            session
+                .state::<measurements::turns::State>()
+                .borrow_mut()
+                .boundaries = turns;
+        }
+    }
+    pub fn retain_operations(&mut self, operations: Vec<measurements::turns::SemanticOperation>) {
+        if let Some(session) = self.prepared.measurements.as_mut() {
+            session
+                .state::<measurements::turns::State>()
+                .borrow_mut()
+                .operations = operations;
         }
     }
     /// Finalize the requested native capsule before evaluator and workload

@@ -545,21 +545,88 @@ pub(crate) struct Source {
     pub reason: Option<String>,
 }
 
-#[derive(Default)]
-pub(crate) struct State(pub Option<Boundaries>);
+/// Explicit adapter semantic evidence. It deliberately contains no prompt,
+/// arguments, paths, command output, or tool result payloads.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SemanticOperation {
+    pub id: String,
+    pub turn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub kind: String,
+    pub source: String,
+}
 
-pub(super) fn publish(session: &mut super::Session, reported: Option<u64>) -> Result<(), String> {
-    let raw_boundaries = session.state::<State>().borrow().0.clone();
+impl SemanticOperation {
+    fn validate(&self, boundaries: &Boundaries) -> Result<(), String> {
+        let bounded = |value: &str, maximum: usize| {
+            !value.is_empty()
+                && value.len() <= maximum
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() || byte == b'.' || byte == b'-')
+        };
+        if !bounded(&self.id, 160)
+            || !bounded(&self.source, 96)
+            || !matches!(
+                self.kind.as_str(),
+                "agent.turn"
+                    | "model.response"
+                    | "tool.call"
+                    | "filesystem.read"
+                    | "filesystem.write"
+                    | "process.execute"
+                    | "network.request"
+                    | "source_control.operation"
+                    | "package.install"
+                    | "build.execute"
+                    | "test.execute"
+                    | "agent.delegate"
+                    | "other"
+            )
+            || !boundaries.turns.iter().any(|turn| turn.index == self.turn)
+        {
+            return Err(
+                "semantic operation has an unsupported kind, malformed identity or unknown turn"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub boundaries: Option<Boundaries>,
+    pub operations: Vec<SemanticOperation>,
+}
+
+pub(super) fn publish(
+    session: &mut super::Session,
+    reported: Option<u64>,
+    tool_calls: &[crate::proxy::tool_calls::ToolCall],
+) -> Result<(), String> {
+    let state_cell = session.state::<State>();
+    let state = state_cell.borrow();
+    let raw_boundaries = state.boundaries.clone();
+    let semantic_operations = state.operations.clone();
+    drop(state);
     let Some(raw_boundaries) = raw_boundaries else {
-        return super::write_json(
+        super::write_json(
             &session.dir.join("agent-turns.json"),
             &serde_json::json!({
                 "schema_version":1,"status":"unavailable",
                 "reason":"agent adapter did not supply completed turn boundaries",
             }),
+        )?;
+        return super::write_json(
+            &session.dir.join("operation-events.json"),
+            &serde_json::json!({"schema_version":1,"status":"unavailable","reason":"agent adapter did not supply completed turn boundaries"}),
         );
     };
     raw_boundaries.validate(reported)?;
+    validate_semantic_operations(&semantic_operations, &raw_boundaries)?;
     let controller_execution_envelope = controller_execution_envelope(session, &raw_boundaries);
     let attribution_envelope = controller_execution_envelope
         .clone()
@@ -570,6 +637,7 @@ pub(super) fn publish(session: &mut super::Session, reported: Option<u64>) -> Re
     let logical_boundaries = raw_boundaries.with_edge_attribution_envelope(None);
     super::write_json(&session.dir.join("agent-turns.json"), &raw_boundaries)?;
     let mut collectors = std::collections::BTreeMap::new();
+    let mut observed_operations = Vec::new();
     for adapter in session.adapters.clone() {
         let boundaries = if adapter.supports_phase_enriched_turn_attribution() {
             &phase_boundaries
@@ -586,6 +654,16 @@ pub(super) fn publish(session: &mut super::Session, reported: Option<u64>) -> Re
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
         validate_event_partition(&events, &unattributed_events, &source)
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
+        for event in &events {
+            observed_operations.push(serde_json::json!({
+                "id":format!("collector:{}:{}", adapter.id(), event.id),
+                "turn":event.turn,
+                "kind":"other",
+                "source":format!("collector:{}", adapter.id()),
+                "evidence":"observed",
+                "event_name":event.name,
+            }));
+        }
         let accepted = observations
             .iter()
             .map(|value| (value.start_ns, value.end_ns))
@@ -641,7 +719,68 @@ pub(super) fn publish(session: &mut super::Session, reported: Option<u64>) -> Re
             "turn_end_events":raw_boundaries.turn_end_events,"total_turns":raw_boundaries.total_turns,
             "collectors":collectors,
         }),
+    )?;
+    let proxy_observations = tool_calls
+        .iter()
+        .map(|call| {
+            serde_json::json!({
+                "id":format!("proxy:{}", call.ordinal),
+                "kind":"tool.call",
+                "source":call.source,
+                "evidence":"observed",
+                "classes":call.classes,
+                "attribution":"unassigned-clock-domain",
+            })
+        })
+        .collect::<Vec<_>>();
+    super::write_json(
+        &session.dir.join("operation-events.json"),
+        &serde_json::json!({
+            "schema_version":1,
+            "status":"partial",
+            "semantic_operations":semantic_operations,
+            "observed_operations":observed_operations,
+            "unassigned_proxy_observations":proxy_observations,
+            "limitations":"Semantic operations are emitted only by an adapter. Collector events are observed effects, and provider-proxy wall-clock observations remain unassigned unless an adapter supplied an explicit causal link. This document does not establish intent, completeness, isolation, or task correctness.",
+        }),
     )
+}
+
+fn validate_semantic_operations(
+    operations: &[SemanticOperation],
+    boundaries: &Boundaries,
+) -> Result<(), String> {
+    if operations.len() > 65_536 {
+        return Err("semantic operation stream exceeds 65536 records".into());
+    }
+    let mut ids = std::collections::BTreeMap::new();
+    for operation in operations {
+        operation.validate(boundaries)?;
+        if ids.insert(operation.id.as_str(), operation).is_some() {
+            return Err("semantic operation ids must be unique".into());
+        }
+    }
+    for operation in operations {
+        if let Some(parent) = &operation.parent {
+            let Some(parent_operation) = ids.get(parent.as_str()) else {
+                return Err("semantic operation parent is missing".into());
+            };
+            if parent_operation.turn != operation.turn {
+                return Err("semantic operation parent crosses a turn boundary".into());
+            }
+            let mut cursor = parent_operation.parent.as_deref();
+            let mut seen = std::collections::BTreeSet::from([operation.id.as_str()]);
+            while let Some(id) = cursor {
+                if !seen.insert(id) {
+                    return Err("semantic operation parent graph contains a cycle".into());
+                }
+                cursor = ids
+                    .get(id)
+                    .and_then(|candidate| candidate.parent.as_deref());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_event_partition(
@@ -1126,5 +1265,34 @@ mod tests {
         b.turns[1].start_ns = 20;
         b.turns[1].index = 1;
         assert!(b.validate(Some(2)).is_err());
+    }
+
+    #[test]
+    fn semantic_operations_require_known_kinds_and_same_turn_acyclic_parents() {
+        let boundaries = boundaries();
+        let root = SemanticOperation {
+            id: "turn-1".into(),
+            turn: 1,
+            parent: None,
+            kind: "agent.turn".into(),
+            source: "fixture".into(),
+        };
+        let child = SemanticOperation {
+            id: "turn-1-tool-1".into(),
+            turn: 1,
+            parent: Some(root.id.clone()),
+            kind: "process.execute".into(),
+            source: "fixture".into(),
+        };
+        assert!(validate_semantic_operations(&[root.clone(), child.clone()], &boundaries).is_ok());
+        let mut unknown = child.clone();
+        unknown.kind = "filesystem.mount".into();
+        assert!(validate_semantic_operations(&[root.clone(), unknown], &boundaries).is_err());
+        let mut cross_turn = child.clone();
+        cross_turn.turn = 2;
+        assert!(validate_semantic_operations(&[root.clone(), cross_turn], &boundaries).is_err());
+        let mut cycle = root;
+        cycle.parent = Some(child.id.clone());
+        assert!(validate_semantic_operations(&[cycle, child], &boundaries).is_err());
     }
 }

@@ -181,6 +181,7 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
             Ok(summary) => {
                 artifacts.token_usage = summary.token_usage;
                 artifacts.steps = summary.steps;
+                artifacts.operations = summary.operations;
             }
             Err(error) => artifacts.errors.push(error),
         }
@@ -206,6 +207,7 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
 struct SummaryArtifacts {
     token_usage: Option<crate::measurements::TokenUsage>,
     steps: Option<u64>,
+    operations: Vec<crate::measurements::turns::SemanticOperation>,
 }
 
 /// Pi's JSON output includes complete tool-result payloads.  The adapter
@@ -225,12 +227,18 @@ fn summary_artifacts(document: &serde_json::Value) -> Result<SummaryArtifacts, S
         return Err("Pi terminal summary is malformed or incomplete".into());
     }
     let steps = field("steps").ok_or_else(|| "Pi terminal summary has no step count".to_owned())?;
+    let operations = match document.get("semantic_operations") {
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| "Pi terminal summary has malformed semantic operations".to_owned())?,
+        None => Vec::new(),
+    };
     if let Some(value) = document.get("usage_complete") {
         match value.as_bool() {
             Some(false) => {
                 return Ok(SummaryArtifacts {
                     token_usage: None,
                     steps: Some(steps),
+                    operations,
                 });
             }
             Some(true) => {}
@@ -253,6 +261,7 @@ fn summary_artifacts(document: &serde_json::Value) -> Result<SummaryArtifacts, S
             .with_derived_total(),
         ),
         steps: Some(steps),
+        operations,
     })
 }
 
@@ -409,7 +418,7 @@ await new Promise(resolve => setTimeout(resolve, 3));
 for (let i=0;i<2;i++) {
   handlers.turn_start();
   await new Promise(resolve => setTimeout(resolve, 2));
-  handlers.turn_end({...event,...(i===0 ? {toolResults:[]} : {})});
+  handlers.turn_end({...event,...(i===0 ? {toolResults:[{toolName:'bash'},{toolName:'read'}]} : {})});
   const saved = JSON.parse(readFileSync(process.env.ASB_AGENT_TURNS_PATH));
   if (saved.turn_end_events !== i+1 || saved.turns.length !== i+1 || saved.completed) throw new Error('turn end was not marked during execution');
 }
@@ -441,8 +450,34 @@ handlers.agent_end({messages:[]});
             } else {
                 boundaries.validate(summary["steps"].as_u64()).unwrap();
                 assert_eq!(boundaries.turn_end_events, 2);
-                assert_eq!(boundaries.turns[0].tool_calls, Some(0));
+                assert_eq!(boundaries.turns[0].tool_calls, Some(2));
                 assert_eq!(boundaries.turns[1].tool_calls, None);
+                let operations = summary["semantic_operations"].as_array().unwrap();
+                assert!(
+                    operations
+                        .iter()
+                        .any(|operation| operation["kind"] == "agent.turn")
+                );
+                assert!(
+                    operations
+                        .iter()
+                        .any(|operation| operation["kind"] == "model.response")
+                );
+                assert!(
+                    operations
+                        .iter()
+                        .any(|operation| operation["kind"] == "process.execute")
+                );
+                assert!(
+                    operations
+                        .iter()
+                        .any(|operation| operation["kind"] == "filesystem.read")
+                );
+                assert!(
+                    operations
+                        .iter()
+                        .all(|operation| operation.get("arguments").is_none())
+                );
                 let envelope = boundaries.edge_attribution_envelope.as_ref().unwrap();
                 assert_eq!(envelope.source, "pi-extension-active-phase-v1");
                 assert!(envelope.start_ns < boundaries.turns[0].start_ns);
@@ -655,6 +690,7 @@ let cacheKnown = true;
 let usageComplete = true;
 const turnDestination = process.env.ASB_AGENT_TURNS_PATH;
 const turns = [];
+const semanticOperations = [];
 let turnStart;
 let turnEndEvents = 0;
 let turnStreamValid = true;
@@ -699,10 +735,38 @@ function markTurns(completed = false) {
 }
 
 function number(value) { return Number.isSafeInteger(value) && value >= 0 ? value : undefined; }
+function toolName(value) {
+  const candidate = value?.toolName ?? value?.tool_name ?? value?.name ?? value?.tool?.name;
+  return typeof candidate === 'string' && candidate.length > 0 && candidate.length <= 96
+    && /^[A-Za-z0-9_.-]+$/.test(candidate) ? candidate.toLowerCase() : undefined;
+}
+function toolKind(name) {
+  if (!name) return 'tool.call';
+  if (['read','read_file','cat','grep','find','glob','list','ls'].includes(name)) return 'filesystem.read';
+  if (['write','write_file','edit','apply_patch','mkdir','rm','move','rename'].includes(name)) return 'filesystem.write';
+  if (['bash','shell','execute','command','terminal'].includes(name)) return 'process.execute';
+  if (['git','commit','diff','status'].includes(name)) return 'source_control.operation';
+  if (['npm','cargo','pip','uv','install'].includes(name)) return 'package.install';
+  if (['build','compile'].includes(name)) return 'build.execute';
+  if (['test','pytest','cargo_test'].includes(name)) return 'test.execute';
+  if (['fetch','http','request','download'].includes(name)) return 'network.request';
+  if (['delegate','subagent','agent'].includes(name)) return 'agent.delegate';
+  return 'tool.call';
+}
+function appendOperations(turn, toolResults) {
+  const root = `turn-${turn}`;
+  semanticOperations.push({id:root,turn,parent:null,kind:'agent.turn',source:'pi-extension-turn-end-v1'});
+  semanticOperations.push({id:`${root}-model`,turn,parent:root,kind:'model.response',source:'pi-extension-turn-end-v1'});
+  if (!Array.isArray(toolResults) || toolResults.length > 64) return;
+  for (let ordinal = 0; ordinal < toolResults.length; ordinal += 1) {
+    semanticOperations.push({id:`${root}-tool-${ordinal + 1}`,turn,parent:root,kind:toolKind(toolName(toolResults[ordinal])),source:'pi-extension-turn-end-v1'});
+  }
+}
 function publish(event) {
   if (!destination) throw new Error("ASB Pi summary destination is unavailable");
   const complete = usageComplete && steps > 0;
   const summary = { schema_version: 1, completed: true, steps, usage_complete: complete };
+  summary.semantic_operations = semanticOperations;
   if (turnDestination && clockDomain) summary.turn_boundaries = turnDocument(true);
   const message = event?.messages?.at(-1);
   if (message?.role === 'assistant' && ['stop', 'length'].includes(message.stopReason) && Array.isArray(message.content) && !message.content.some(part => part?.type === 'toolCall')) {
@@ -731,7 +795,11 @@ export default function(pi) {
     steps += 1;
     if (turnStart === undefined || turns.length >= 4096 || end <= turnStart
         || end > BigInt(Number.MAX_SAFE_INTEGER)) turnStreamValid = false;
-    else turns.push({index:steps,start_ns:Number(turnStart),end_ns:Number(end),...(Array.isArray(event.toolResults) ? {tool_calls:event.toolResults.length} : {})});
+    else {
+      const toolResults = Array.isArray(event.toolResults) && event.toolResults.length <= 64 ? event.toolResults : undefined;
+      turns.push({index:steps,start_ns:Number(turnStart),end_ns:Number(end),...(toolResults ? {tool_calls:toolResults.length} : {})});
+      appendOperations(steps, toolResults);
+    }
     turnStart = undefined;
     markTurns();
     const usage = event?.usage ?? message?.usage;

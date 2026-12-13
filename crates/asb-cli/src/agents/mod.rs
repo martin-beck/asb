@@ -488,6 +488,10 @@ pub(crate) struct AgentArtifacts {
     /// Validated lifecycle-hook boundaries for this execution, never replayed
     /// recording timestamps. Unsupported adapters leave this unavailable.
     pub turns: Option<crate::measurements::turns::Boundaries>,
+    /// Adapter-emitted, transcript-free semantic operation events.  These are
+    /// distinct from collector/proxy observations and retain their causal
+    /// parent link only when the adapter explicitly supplied it.
+    pub operations: Vec<crate::measurements::turns::SemanticOperation>,
     pub final_response: Option<String>,
     pub token_usage: Option<crate::measurements::TokenUsage>,
     /// Agent-reported completed model/tool calls, when the adapter exposes a
