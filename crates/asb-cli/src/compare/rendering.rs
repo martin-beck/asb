@@ -418,42 +418,10 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 )
             ));
         }
-        let operation_document = row.collector_documents.get("operation-events");
-        let per_turn = landlock_turn_summaries(typed_events, operation_document);
-        if per_turn.is_empty() {
-            html.push_str("<p>Per-turn semantic and Landlock interface attribution is unavailable: this run did not retain completed turn operation or Landlock event evidence.</p>");
-        } else {
-            html.push_str("<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories; Landlock elements are independently observed process-tree kernel interface checks. The association is by completed turn only and does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Landlock events</th><th>Landlock-restrictable elements</th></tr></thead><tbody>");
-            for summary in per_turn {
-                let operations = if summary.operations.is_empty() {
-                    "Unavailable".into()
-                } else {
-                    summary
-                        .operations
-                        .iter()
-                        .map(|operation| format!("<code>{}</code>", escape(operation)))
-                        .collect::<Vec<_>>()
-                        .join(" &rarr; ")
-                };
-                let elements = if summary.elements.is_empty() {
-                    "None observed".into()
-                } else {
-                    summary
-                        .elements
-                        .iter()
-                        .map(|(element, count)| {
-                            format!("<code>{}</code> ({count})", escape(element))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                html.push_str(&format!(
-                    "<tr><td>{}</td><td>{operations}</td><td>{}</td><td>{elements}</td></tr>",
-                    summary.turn, summary.event_count
-                ));
-            }
-            html.push_str("</tbody></table></div>");
-        }
+        html.push_str(&render_landlock_turn_section(
+            typed_events,
+            row.collector_documents.get("operation-events"),
+        ));
         html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Subsystem</th><th>Object</th><th>Actor</th><th>Source provenance</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
         for event in events.into_iter().flatten() {
             let fields = event.get("fields").unwrap_or(event);
@@ -515,6 +483,47 @@ struct LandlockTurnSummary {
     operations: Vec<String>,
     event_count: usize,
     elements: BTreeMap<String, usize>,
+}
+
+fn render_landlock_turn_section(
+    events: Option<&Vec<serde_json::Value>>,
+    operation_document: Option<&serde_json::Value>,
+) -> String {
+    let per_turn = landlock_turn_summaries(events, operation_document);
+    if per_turn.is_empty() {
+        return "<p>Per-turn semantic and Landlock interface attribution is unavailable: this run did not retain completed turn operation or Landlock event evidence.</p>".into();
+    }
+    let mut html = String::from(
+        "<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories; Landlock elements are independently observed process-tree kernel interface checks. The association is by completed turn only and does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Landlock events</th><th>Landlock-restrictable elements</th></tr></thead><tbody>",
+    );
+    for summary in per_turn {
+        let operations = if summary.operations.is_empty() {
+            "Unavailable".into()
+        } else {
+            summary
+                .operations
+                .iter()
+                .map(|operation| format!("<code>{}</code>", escape(operation)))
+                .collect::<Vec<_>>()
+                .join(" &rarr; ")
+        };
+        let elements = if summary.elements.is_empty() {
+            "None observed".into()
+        } else {
+            summary
+                .elements
+                .iter()
+                .map(|(element, count)| format!("<code>{}</code> ({count})", escape(element)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        html.push_str(&format!(
+            "<tr><td>{}</td><td>{operations}</td><td>{}</td><td>{elements}</td></tr>",
+            summary.turn, summary.event_count
+        ));
+    }
+    html.push_str("</tbody></table></div>");
+    html
 }
 
 fn landlock_turn_summaries(
@@ -1265,6 +1274,28 @@ mod tests {
         let summaries = landlock_turn_summaries(None, Some(&operations));
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].operations, ["filesystem.write"]);
+    }
+
+    #[test]
+    fn landlock_turn_section_renders_partial_semantics_and_observed_interfaces() {
+        let events = vec![serde_json::json!({
+            "turn": 7,
+            "fields":{"interfaces":["landlock_access_fs_read_file"]}
+        })];
+        let operations = serde_json::json!({
+            "status":"partial",
+            "semantic_operations":[
+                {"turn":7,"kind":"agent.turn"},
+                {"turn":7,"kind":"model.response"},
+                {"turn":7,"kind":"filesystem.read"}
+            ],
+            "unassigned_proxy_observations":[{"kind":"tool.call"}]
+        });
+        let html = render_landlock_turn_section(Some(&events), Some(&operations));
+        assert!(html.contains("Per-turn semantic operations and Landlock-restrictable elements"));
+        assert!(html.contains("<code>filesystem.read</code>"));
+        assert!(html.contains("<code>landlock_access_fs_read_file</code> (1)"));
+        assert!(!html.contains("tool.call"));
     }
 
     #[test]
