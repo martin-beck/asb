@@ -418,6 +418,42 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 )
             ));
         }
+        let operation_document = row.collector_documents.get("operation-events");
+        let per_turn = landlock_turn_summaries(typed_events, operation_document);
+        if per_turn.is_empty() {
+            html.push_str("<p>Per-turn semantic and Landlock interface attribution is unavailable: this run did not retain completed turn operation or Landlock event evidence.</p>");
+        } else {
+            html.push_str("<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories; Landlock elements are independently observed process-tree kernel interface checks. The association is by completed turn only and does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Landlock events</th><th>Landlock-restrictable elements</th></tr></thead><tbody>");
+            for summary in per_turn {
+                let operations = if summary.operations.is_empty() {
+                    "Unavailable".into()
+                } else {
+                    summary
+                        .operations
+                        .iter()
+                        .map(|operation| format!("<code>{}</code>", escape(operation)))
+                        .collect::<Vec<_>>()
+                        .join(" &rarr; ")
+                };
+                let elements = if summary.elements.is_empty() {
+                    "None observed".into()
+                } else {
+                    summary
+                        .elements
+                        .iter()
+                        .map(|(element, count)| {
+                            format!("<code>{}</code> ({count})", escape(element))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                html.push_str(&format!(
+                    "<tr><td>{}</td><td>{operations}</td><td>{}</td><td>{elements}</td></tr>",
+                    summary.turn, summary.event_count
+                ));
+            }
+            html.push_str("</tbody></table></div>");
+        }
         html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Subsystem</th><th>Object</th><th>Actor</th><th>Source provenance</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
         for event in events.into_iter().flatten() {
             let fields = event.get("fields").unwrap_or(event);
@@ -471,6 +507,71 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
     }
     html.push_str("</main></body></html>");
     fs::write(stage.join("landlock-analysis-report.html"), html).map_err(crate::io_error)
+}
+
+#[derive(Default)]
+struct LandlockTurnSummary {
+    turn: u64,
+    operations: Vec<String>,
+    event_count: usize,
+    elements: BTreeMap<String, usize>,
+}
+
+fn landlock_turn_summaries(
+    events: Option<&Vec<serde_json::Value>>,
+    operation_document: Option<&serde_json::Value>,
+) -> Vec<LandlockTurnSummary> {
+    let mut summaries = BTreeMap::<u64, LandlockTurnSummary>::new();
+    if operation_document
+        .and_then(|document| document.get("status"))
+        .and_then(serde_json::Value::as_str)
+        == Some("observed")
+    {
+        for operation in operation_document
+            .and_then(|document| document.get("semantic_operations"))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(turn), Some(kind)) = (
+                operation.get("turn").and_then(serde_json::Value::as_u64),
+                operation.get("kind").and_then(serde_json::Value::as_str),
+            ) else {
+                continue;
+            };
+            let summary = summaries
+                .entry(turn)
+                .or_insert_with(|| LandlockTurnSummary {
+                    turn,
+                    ..Default::default()
+                });
+            summary.operations.push(kind.to_owned());
+        }
+    }
+    for event in events.into_iter().flatten() {
+        let Some(turn) = event.get("turn").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let summary = summaries
+            .entry(turn)
+            .or_insert_with(|| LandlockTurnSummary {
+                turn,
+                ..Default::default()
+            });
+        summary.event_count += 1;
+        for element in event
+            .get("fields")
+            .and_then(|fields| fields.get("interfaces"))
+            .or_else(|| event.get("interfaces"))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            *summary.elements.entry(element.to_owned()).or_default() += 1;
+        }
+    }
+    summaries.into_values().collect()
 }
 
 fn landlock_turn_qualification(status: &str, source: &serde_json::Value) -> &'static str {
@@ -1092,6 +1193,65 @@ mod tests {
             landlock_turn_collector(&diagnostic),
             "landlock-filesystem-diagnostic"
         );
+    }
+
+    #[test]
+    fn landlock_turn_summaries_join_semantics_with_observed_interfaces_only() {
+        let events = vec![
+            serde_json::json!({
+                "turn": 1,
+                "fields":{"interfaces":["landlock_access_fs_read_file", "landlock_access_fs_read_file"]}
+            }),
+            serde_json::json!({
+                "turn": 2,
+                "interfaces":["landlock_access_net_connect_tcp"]
+            }),
+        ];
+        let operations = serde_json::json!({
+            "status":"observed",
+            "semantic_operations":[
+                {"turn":1,"kind":"agent.turn"},
+                {"turn":1,"kind":"model.response"},
+                {"turn":1,"kind":"filesystem.read"},
+                {"turn":2,"kind":"agent.turn"}
+            ],
+            "observed_operations":[{"turn":1,"kind":"other","evidence":"observed"}]
+        });
+        let summaries = landlock_turn_summaries(Some(&events), Some(&operations));
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].turn, 1);
+        assert_eq!(
+            summaries[0].operations,
+            ["agent.turn", "model.response", "filesystem.read"]
+        );
+        assert_eq!(summaries[0].event_count, 1);
+        assert_eq!(
+            summaries[0].elements,
+            BTreeMap::from([("landlock_access_fs_read_file".into(), 2)])
+        );
+        assert_eq!(summaries[1].turn, 2);
+        assert_eq!(summaries[1].operations, ["agent.turn"]);
+        assert_eq!(summaries[1].event_count, 1);
+        assert_eq!(
+            summaries[1].elements,
+            BTreeMap::from([("landlock_access_net_connect_tcp".into(), 1)])
+        );
+    }
+
+    #[test]
+    fn landlock_turn_summaries_reject_unobserved_semantic_documents() {
+        let events = vec![serde_json::json!({
+            "turn": 1,
+            "fields":{"interfaces":["landlock_access_fs_read_file"]}
+        })];
+        let operations = serde_json::json!({
+            "status":"unavailable",
+            "semantic_operations":[{"turn":1,"kind":"filesystem.read"}]
+        });
+        let summaries = landlock_turn_summaries(Some(&events), Some(&operations));
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].operations.is_empty());
+        assert_eq!(summaries[0].event_count, 1);
     }
 
     #[test]
