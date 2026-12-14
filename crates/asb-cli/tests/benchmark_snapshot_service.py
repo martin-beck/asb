@@ -451,7 +451,7 @@ class SnapshotServiceTest(unittest.TestCase):
         with self.assertRaisesRegex(ExecutionError,'could not inspect'):
             _parse_mutation_line(b'A /app/'+b'x'*(16*1024+1))
 
-    def test_native_snapshot_mutation_audit_accepts_asb_staging_and_parent_markers(self):
+    def test_native_snapshot_mutation_audit_accepts_asb_staging_and_gate_parent_markers(self):
         records=[
             ('C',PurePosixPath('/opt')),
             ('A',PurePosixPath('/opt/asb-project/.asb-cache/npm/package')),
@@ -461,12 +461,23 @@ class SnapshotServiceTest(unittest.TestCase):
             ('C',PurePosixPath('/run')),
             ('A',PurePosixPath('/run/mount')),
         ]
-        with patch('asb_snapshot_control._container_mutations',side_effect=[iter(records),iter(records)]):
-            baseline=capture_mutation_baseline(['docker'],'fixture',['/app'])
-            require_captured_container_state(['docker'],'fixture',['/app'],'changed',baseline)
+        with patch('asb_snapshot_control._container_mutations',return_value=iter(records)):
+            require_captured_container_state(['docker'],'fixture',['/app'],'changed',{})
 
     def test_native_snapshot_mutation_audit_rejects_unscoped_task_state_while_streaming(self):
         records=iter([('A',PurePosixPath('/usr/local/lib/task-package'))])
+        with patch('asb_snapshot_control._container_mutations',return_value=records):
+            with self.assertRaisesRegex(ExecutionError,'outside its captured roots'):
+                require_captured_container_state(['docker'],'fixture',['/app'],'changed',{})
+
+    def test_native_snapshot_mutation_audit_rejects_non_gate_tmp_state(self):
+        records=iter([('A',PurePosixPath('/tmp/task-state'))])
+        with patch('asb_snapshot_control._container_mutations',return_value=records):
+            with self.assertRaisesRegex(ExecutionError,'outside its captured roots'):
+                require_captured_container_state(['docker'],'fixture',['/app'],'changed',{})
+
+    def test_native_snapshot_mutation_audit_rejects_tmp_parent_without_gate_child(self):
+        records=iter([('C',PurePosixPath('/tmp'))])
         with patch('asb_snapshot_control._container_mutations',return_value=records):
             with self.assertRaisesRegex(ExecutionError,'outside its captured roots'):
                 require_captured_container_state(['docker'],'fixture',['/app'],'changed',{})

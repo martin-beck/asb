@@ -127,7 +127,8 @@ def _startup_owned(kind, path, roots, records):
         return True
     # Docker marks a parent as changed when it creates an allowed child. A
     # parent is allowed only when this bounded baseline contains such a child.
-    return kind == 'C' and path != PurePosixPath('/') and any(_inside(root, path) for root in records)
+    return kind == 'C' and path != PurePosixPath('/') and any(
+        root != path and _inside(root, path) for root in records)
 
 
 def capture_mutation_baseline(command, container, roots):
@@ -261,15 +262,24 @@ def require_runtime_identity(command, container, baseline, key):
 
 def require_captured_container_state(command, container, roots, stage, baseline):
     """Reject native records whose Docker layer has uncaptured task mutations."""
-    records = _container_mutations(command, container)
+    stream = _container_mutations(command, container)
+    records = {}
     try:
-        for kind, path in records:
+        for kind, path in stream:
+            if len(records) >= _DIFF_RECORD_LIMIT and path not in records:
+                raise ExecutionError('native snapshot mutation audit exceeded its record bound')
+            previous = records.setdefault(path, kind)
+            if previous != kind:
+                raise ExecutionError('native snapshot mutation audit received conflicting container state')
+        for path, kind in records.items():
             allowed = [PurePosixPath(root) for root in roots] + list(_INTERNAL_ROOTS)
-            if not any(_inside(path, root) for root in allowed) and baseline.get(path) != kind:
+            if (not any(_inside(path, root) for root in allowed)
+                    and not _startup_owned(kind, path, roots, records)
+                    and baseline.get(path) != kind):
                 raise ExecutionError('native snapshot recording '+stage+
                                      ' state outside its captured roots; avoid system-mutating tools or add a workload-owned capture scope')
     finally:
-        close = getattr(records, 'close', None)
+        close = getattr(stream, 'close', None)
         if close is not None:
             close()
 
