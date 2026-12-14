@@ -506,6 +506,62 @@ class SnapshotServiceTest(unittest.TestCase):
             with self.assertRaisesRegex(ExecutionError,'changed ASB staged runtime'):
                 require_runtime_identity(['docker'],'fixture',baseline,b'k'*32)
 
+    def test_native_snapshot_runtime_identity_witness_is_private_and_bounded(self):
+        baseline={'schema_version':1,'digest':'0'*64,'bytes':1,'nodes':1}
+        witness={'members': {'/opt/asb-project/secret-state': b'old'},
+                 'name_bytes': 29, 'complete': True}
+        changed={'schema_version':1,'digest':'1'*64,'bytes':1,'nodes':1}
+        def observed(_command, _container, _key, current):
+            current.update({'members': {'/opt/asb-project/secret-state': b'new'},
+                            'name_bytes': 29, 'complete': True})
+            return changed
+        private_log=io.StringIO()
+        with patch('asb_snapshot_control.runtime_identity',side_effect=observed), \
+             patch('asb_snapshot_control.sys.stderr',private_log):
+            with self.assertRaisesRegex(ExecutionError,'changed ASB staged runtime') as caught:
+                require_runtime_identity(['docker'],'fixture',baseline,b'k'*32,witness)
+        self.assertNotIn('/opt/asb-project/secret-state',str(caught.exception))
+        self.assertIn('ASB_SNAPSHOT_IDENTITY_WITNESS',private_log.getvalue())
+        self.assertIn('/opt/asb-project/secret-state',private_log.getvalue())
+        self.assertLessEqual(len(private_log.getvalue()),2048)
+
+    def test_native_snapshot_runtime_identity_witness_refuses_to_list_over_bound_state(self):
+        baseline={'schema_version':1,'digest':'0'*64,'bytes':1,'nodes':1}
+        witness={'members': {}, 'name_bytes': 0, 'complete': False}
+        changed={'schema_version':1,'digest':'1'*64,'bytes':1,'nodes':1}
+        private_log=io.StringIO()
+        with patch('asb_snapshot_control.runtime_identity',return_value=changed), \
+             patch('asb_snapshot_control.sys.stderr',private_log):
+            with self.assertRaisesRegex(ExecutionError,'changed ASB staged runtime'):
+                require_runtime_identity(['docker'],'fixture',baseline,b'k'*32,witness)
+        self.assertIn('"reason":"bounded"',private_log.getvalue())
+        self.assertNotIn('secret-state',private_log.getvalue())
+
+    def test_native_snapshot_runtime_identity_witness_line_has_a_fixed_small_bound(self):
+        baseline={'schema_version':1,'digest':'0'*64,'bytes':1,'nodes':1}
+        paths=[f'/opt/asb-project/{index}-'+'x'*500 for index in range(16)]
+        witness={'members': {path: b'old' for path in paths}, 'name_bytes': 0, 'complete': True}
+        changed={'schema_version':1,'digest':'1'*64,'bytes':1,'nodes':1}
+        private_log=io.StringIO()
+        def observed(_command, _container, _key, current):
+            current.update({'members': {path: b'new' for path in paths},
+                            'name_bytes': 0, 'complete': True})
+            return changed
+        with patch('asb_snapshot_control.runtime_identity',side_effect=observed), \
+             patch('asb_snapshot_control.sys.stderr',private_log):
+            with self.assertRaises(ExecutionError):
+                require_runtime_identity(['docker'],'fixture',baseline,b'k'*32,witness)
+        self.assertLessEqual(len(private_log.getvalue().encode()), 2048)
+
+    def test_native_snapshot_runtime_identity_witness_ignores_outside_root_alias(self):
+        witness=asb_snapshot_control._new_identity_witness()
+        name, digest=asb_snapshot_control._witness_member(witness,b'k'*32,'/opt/asb-project',
+                                                           SimpleNamespace(name='.'))
+        self.assertIsNone(name)
+        self.assertIsNone(digest)
+        self.assertEqual(witness['members'],{})
+        self.assertEqual(witness['name_bytes'],0)
+
     def test_native_snapshot_runtime_identity_uses_one_attempt_key_at_settlement(self):
         identity={'schema_version':1,'digest':'0'*64,'bytes':1,'nodes':1}
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
@@ -515,6 +571,7 @@ class SnapshotServiceTest(unittest.TestCase):
             supervisor=object.__new__(GuestSnapshot)
             supervisor.process=process;supervisor.replay=False;supervisor.mutation_baseline={}
             supervisor.runtime_identity=identity;supervisor.runtime_identity_key=b'k'*32
+            supervisor.runtime_identity_witness={'members':{},'name_bytes':0,'complete':True}
             supervisor.roots=('/app',);supervisor.docker_command=['docker']
             storage=root/'storage';(storage/'snapshot-streams').mkdir(parents=True)
             supervisor.task=SimpleNamespace(artifacts=root,workspace=SimpleNamespace(container=SimpleNamespace(id='fixture-container'),snapshot_storage=storage))
@@ -522,7 +579,8 @@ class SnapshotServiceTest(unittest.TestCase):
             with patch('asb_snapshot_control.require_captured_container_state'), \
                  patch('asb_snapshot_control.require_runtime_identity') as verify:
                 supervisor.close()
-        verify.assert_called_once_with(['docker'],'fixture-container',identity,b'k'*32)
+        verify.assert_called_once_with(['docker'],'fixture-container',identity,b'k'*32,
+                                       supervisor.runtime_identity_witness)
 
     def test_native_snapshot_runtime_identity_is_stable_for_the_same_controller_key(self):
         with patch('asb_snapshot_control._archive_identity',return_value=(b'x'*32,1,1)) as archive:

@@ -98,9 +98,11 @@ class IndependentTests(unittest.TestCase):
             owner=self.start_recording()
             (self.task.workspace.snapshot_storage/'snapshot-streams').mkdir()
             owner.close()
-        verify.assert_called_once_with(['docker'], 'task-id', identity, owner.runtime_identity_key)
+        verify.assert_called_once_with(['docker'], 'task-id', identity, owner.runtime_identity_key,
+                                       owner.runtime_identity_witness)
         self.assertIsInstance(owner.runtime_identity_key, bytes)
         self.assertEqual(len(owner.runtime_identity_key), 32)
+        self.assertEqual(owner.runtime_identity_witness['members'], {})
 
     def test_cpu_allocation_is_applied_and_verified_before_start(self):
         self.task.workspace.cpu_set = '1,3'
