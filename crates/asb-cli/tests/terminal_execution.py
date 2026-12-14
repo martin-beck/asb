@@ -113,6 +113,38 @@ class TerminalExecutionTests(unittest.TestCase):
             with self.assertRaises(ExecutionError):
                 ManagedDockerWorkspace.attach(None, container, attempt, "/app")
 
+    def test_snapshot_attach_requires_the_private_mount_and_kernel_capabilities(self):
+        attempt = "asb-" + "a" * 32
+        image = SimpleNamespace(id="sha256:" + "b" * 64, attrs={})
+        with tempfile.TemporaryDirectory() as directory:
+            storage = Path(directory)
+            host = {"Memory": 123456789, "NanoCpus": 1500000000, "PidsLimit": 64,
+                    "Binds": [str(storage) + ":/asb-snapshot-storage:rw"],
+                    "CapAdd": ["SYS_ADMIN", "SYS_PTRACE"],
+                    "Devices": [{"PathOnHost": "/dev/loop-control", "PathInContainer": "/dev/loop-control",
+                                 "CgroupPermissions": "rwm"}],
+                    "DeviceCgroupRules": ["b 7:* rwm", "c 10:229 rwm"],
+                    "SecurityOpt": ["apparmor=unconfined"]}
+            container = SimpleNamespace(image=image, attrs={"Config": {"Labels": {
+                "asb.owner": "asb", "asb.attempt": attempt}}, "HostConfig": host})
+            workspace = ManagedDockerWorkspace.attach(None, container, attempt, "/app", snapshot=True,
+                                                       snapshot_storage=storage)
+            self.assertTrue(workspace.snapshot)
+            for key, value in [("CapAdd", ["SYS_ADMIN"]), ("Devices", []),
+                               ("DeviceCgroupRules", ["b 7:* rwm"]),
+                               ("SecurityOpt", [])]:
+                with self.subTest(key=key):
+                    original = host[key]
+                    host[key] = value
+                    with self.assertRaisesRegex(ExecutionError, "snapshot capabilities"):
+                        ManagedDockerWorkspace.attach(None, container, attempt, "/app", snapshot=True,
+                                                      snapshot_storage=storage)
+                    host[key] = original
+            host["Binds"] = []
+            with self.assertRaisesRegex(ExecutionError, "private storage mount"):
+                ManagedDockerWorkspace.attach(None, container, attempt, "/app", snapshot=True,
+                                              snapshot_storage=storage)
+
     def test_cleanup_failure_is_not_reported_as_never_created(self):
         modules = {name: ModuleType(name) for name in ["docker", "terminal_bench", "terminal_bench.terminal", "terminal_bench.terminal.terminal"]}
         modules["terminal_bench"].terminal = modules["terminal_bench.terminal"]

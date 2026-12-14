@@ -2868,23 +2868,39 @@ mod tests {
     }
 
     #[test]
-    fn claude_recording_preserves_native_tools_when_workload_supports_snapshots() {
+    fn preferred_agents_record_native_tools_when_workload_supports_snapshots() {
         use crate::tape::Mode;
-        let base =
-            "agent='claude-code'\nworkload='swe-bench'\nprovider='openrouter'\nmodel='model'\n";
-        let mut record: BenchmarkConfig = toml::from_str(base).unwrap();
-        super::select_adapter_recording_transport(&mut record, Some(Mode::Record));
-        assert!(record.native_snapshot_record);
-        for mode in [None, Some(Mode::Replay)] {
-            let mut config: BenchmarkConfig = toml::from_str(base).unwrap();
-            super::select_adapter_recording_transport(&mut config, mode);
-            assert!(!config.native_snapshot_record);
+        for (agent, workload) in [
+            ("claude-code", "swe-bench"),
+            ("pi", "swe-bench"),
+            ("pi", "terminal-bench-2.1"),
+        ] {
+            let base = format!(
+                "agent='{agent}'\nworkload='{workload}'\nprovider='openrouter'\nmodel='model'\n"
+            );
+            let mut record: BenchmarkConfig = toml::from_str(&base).unwrap();
+            super::select_adapter_recording_transport(&mut record, Some(Mode::Record));
+            assert!(record.native_snapshot_record, "{agent}/{workload}");
+            for mode in [None, Some(Mode::Replay)] {
+                let mut config: BenchmarkConfig = toml::from_str(&base).unwrap();
+                super::select_adapter_recording_transport(&mut config, mode);
+                assert!(
+                    !config.native_snapshot_record,
+                    "{agent}/{workload}/{mode:?}"
+                );
+            }
         }
-        let mut other: BenchmarkConfig = toml::from_str(base).unwrap();
-        other.agent = "pi".into();
+        let mut other: BenchmarkConfig = toml::from_str(
+            "agent='claude-code'\nworkload='swe-bench'\nprovider='openrouter'\nmodel='model'\n",
+        )
+        .unwrap();
+        other.agent = "mini-swe".into();
         super::select_adapter_recording_transport(&mut other, Some(Mode::Record));
         assert!(!other.native_snapshot_record);
-        let mut unsupported: BenchmarkConfig = toml::from_str(base).unwrap();
+        let mut unsupported: BenchmarkConfig = toml::from_str(
+            "agent='claude-code'\nworkload='swe-bench'\nprovider='openrouter'\nmodel='model'\n",
+        )
+        .unwrap();
         unsupported.workload = "bug-fix".into();
         super::select_adapter_recording_transport(&mut unsupported, Some(Mode::Record));
         assert!(!unsupported.native_snapshot_record);

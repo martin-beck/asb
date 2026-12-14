@@ -27,6 +27,9 @@ pub(super) struct TerminalBenchAdapter {
 }
 
 impl super::WorkloadAdapter for TerminalBenchAdapter {
+    fn supports_native_snapshot_recording(&self) -> bool {
+        self.engine.tool() == "harbor"
+    }
     fn estimated_disk_mib(&self) -> u64 {
         4096
     }
@@ -191,14 +194,18 @@ mod tests {
 
     #[test]
     fn every_registered_terminal_bench_version_exposes_an_official_trial_catalog() {
-        for adapter in [
-            &super::super::terminal_bench_1_0::ADAPTER as &dyn WorkloadAdapter,
-            &super::super::terminal_bench_2_0::ADAPTER,
-            &super::super::terminal_bench_2_1::ADAPTER,
+        for (adapter, snapshots) in [
+            (
+                &super::super::terminal_bench_1_0::ADAPTER as &dyn WorkloadAdapter,
+                false,
+            ),
+            (&super::super::terminal_bench_2_0::ADAPTER, true),
+            (&super::super::terminal_bench_2_1::ADAPTER, true),
         ] {
             let extension = adapter.setup_extension().expect("trial extension");
             assert_eq!(extension.id, "trial");
             assert_eq!(extension.tab, "trials");
+            assert_eq!(adapter.supports_native_snapshot_recording(), snapshots);
         }
     }
 
