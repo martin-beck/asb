@@ -502,7 +502,8 @@ class ManagedDockerWorkspace:
             has_loop = any(isinstance(device, dict) and device.get("PathOnHost") == "/dev/loop-control"
                            and device.get("PathInContainer") == "/dev/loop-control"
                            and device.get("CgroupPermissions") == "rwm" for device in devices)
-            if (not has_loop or not {"SYS_ADMIN", "SYS_PTRACE"}.issubset(set(host.get("CapAdd") or []))
+            capabilities = {str(value).removeprefix("CAP_") for value in (host.get("CapAdd") or [])}
+            if (not has_loop or not {"SYS_ADMIN", "SYS_PTRACE"}.issubset(capabilities)
                     or not {"b 7:* rwm", "c 10:229 rwm"}.issubset(set(host.get("DeviceCgroupRules") or []))
                     or "apparmor=unconfined" not in (host.get("SecurityOpt") or [])):
                 raise ExecutionError("attached snapshot workspace is missing required private snapshot capabilities")
