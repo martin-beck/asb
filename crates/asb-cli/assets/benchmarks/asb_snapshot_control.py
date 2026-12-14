@@ -9,6 +9,18 @@ import time
 from asb_execution import ExecutionError
 from asb_staging import upload
 
+SNAPSHOT_PYTHON = '/opt/asb-private/tools/python3/python3'
+
+def required_tools(tools):
+    if not isinstance(tools,dict):
+        raise ExecutionError('snapshot supervisor tools are invalid')
+    names = ('btrfs','mkfs.btrfs','rsync')
+    if any(not isinstance(tools.get(name),str) or not tools[name].startswith('/') for name in names):
+        raise ExecutionError('snapshot supervisor needs staged filesystem tools')
+    if tools.get('python3') != SNAPSHOT_PYTHON:
+        raise ExecutionError('snapshot supervisor needs the staged project Python runtime')
+    return tools
+
 
 def settle_on_exit(supervisor, exc_type, exc, traceback):
     """Preserve the execution failure when snapshot cleanup also fails."""
@@ -27,6 +39,7 @@ def settle_on_exit(supervisor, exc_type, exc, traceback):
 class GuestSnapshot:
     def __init__(self, task, tools, owner, docker_command, deadline, replay=False, extra_roots=(), direct_send=False, target='/testbed'):
         self.task=task;self.docker_command=list(docker_command);self.process=None
+        tools = required_tools(tools)
         self.replay=replay
         self.log=(task.artifacts/'snapshot-supervisor.log').open('wb')
         files=[]
@@ -35,7 +48,7 @@ class GuestSnapshot:
             files.append((name,(Path(__file__).parent/name).read_bytes(),0o600))
         upload(task.workspace.container,'/opt/asb-private',files,temporary_dir=task.artifacts,owner=owner)
         container=task.workspace.container.id
-        args=self.docker_command+['exec','--user','0','-i',container,'python3',
+        args=self.docker_command+['exec','--user','0','-i',container,tools['python3'],
             '/opt/asb-private/asb_snapshot_guest.py','--target',target,
             '--root','/asb-snapshot-storage/snapshot','--socket','/opt/asb-private/snapshot.sock',
             '--output','/asb-snapshot-storage/snapshot-streams','--btrfs',tools['btrfs'],

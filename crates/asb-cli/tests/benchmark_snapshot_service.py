@@ -25,7 +25,8 @@ import asb_snapshot_handoff
 from asb_snapshot_workspace import replay_roots
 from asb_snapshot_guest import unpack_streams
 import asb_snapshot_guest
-from asb_snapshot_control import GuestSnapshot, settle_on_exit
+from asb_snapshot_control import GuestSnapshot, settle_on_exit, required_tools
+from asb_execution import ExecutionError
 
 SCRATCH=ROOT/'target'/'snapshot-service-tests'
 SCRATCH.mkdir(parents=True,exist_ok=True)
@@ -383,7 +384,8 @@ class SnapshotServiceTest(unittest.TestCase):
             root=Path(directory);container=SimpleNamespace(id='fixture-container')
             task=SimpleNamespace(artifacts=root,workspace=SimpleNamespace(container=container))
             process=SimpleNamespace(stdout=io.BytesIO(b'READY\n'))
-            tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync'}
+            tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
+                   'python3':'/opt/asb-private/tools/python3/python3'}
             with patch('asb_snapshot_control.upload'), \
                  patch('asb_snapshot_control.selectors.DefaultSelector') as selectors, \
                  patch('asb_snapshot_control.subprocess.Popen',return_value=process) as popen:
@@ -397,7 +399,8 @@ class SnapshotServiceTest(unittest.TestCase):
             root=Path(directory);container=SimpleNamespace(id='fixture-container')
             task=SimpleNamespace(artifacts=root,workspace=SimpleNamespace(container=container))
             process=SimpleNamespace(stdout=io.BytesIO(b'READY\n'))
-            tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync'}
+            tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
+                   'python3':'/opt/asb-private/tools/python3/python3'}
             with patch('asb_snapshot_control.upload'), \
                  patch('asb_snapshot_control.selectors.DefaultSelector') as selectors, \
                  patch('asb_snapshot_control.subprocess.Popen',return_value=process) as popen:
@@ -407,6 +410,16 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual(args[args.index('--target')+1], '/workspace/task')
             self.assertEqual([args[i+1] for i,value in enumerate(args) if value=='--extra-root'],['/tmp','/var/tmp'])
             supervisor.log.close()
+
+    def test_guest_supervisor_requires_staged_project_python_before_start(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);container=SimpleNamespace(id='fixture-container')
+            task=SimpleNamespace(artifacts=root,workspace=SimpleNamespace(container=container))
+            tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync','python3':'/usr/bin/python3'}
+            with patch('asb_snapshot_control.subprocess.Popen') as popen:
+                with self.assertRaisesRegex(ExecutionError, 'project Python'):
+                    GuestSnapshot(task,tools,(0,0),['docker'],time.monotonic()+5)
+            popen.assert_not_called()
 
     def test_replay_waits_for_predecessor_within_bounded_order_window(self):
         applied=[];waiting=threading.Event()
