@@ -3,6 +3,7 @@
 use super::CollectorAdapter;
 
 mod agent_memory;
+mod apparmor;
 pub(crate) mod agent_processes;
 mod agent_workers;
 mod agentsysperf;
@@ -42,6 +43,7 @@ pub(super) static REGISTRY: &[&dyn CollectorAdapter] = &[
     &flamegraph::ADAPTER,
     &bpftrace::ADAPTER,
     &landlock::CORE_ADAPTER,
+    &apparmor::ADAPTER,
     &landlock_filesystem_diagnostic::ADAPTER,
     &tool_calls::ADAPTER,
 ];
