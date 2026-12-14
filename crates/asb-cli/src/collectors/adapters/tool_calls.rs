@@ -18,7 +18,7 @@ impl CollectorAdapter for ToolCallsCollector {
         let boundaries = session
             .state::<crate::measurements::turns::State>()
             .borrow()
-            .0
+            .boundaries
             .clone();
         crate::measurements::turns::Source {
             scope: "agent-turn-completed-tools".into(),

@@ -9,6 +9,47 @@ artifact, separately for every execution and replica. Replay measures the
 current execution; it never reuses the recording's measurement timestamps.
 Provider requests and individual tool calls are not inferred to be turns.
 
+## Semantic and observed operations
+
+`operation-events.json` is a separate, bounded operation stream. It keeps two
+different kinds of evidence separate:
+
+* `semantic_operations` are emitted by the owning adapter at an explicit turn
+  lifecycle boundary. Each record has a stable operation id, exactly one raw
+  turn, an optional parent in that same turn, a registered kind and a source.
+  The current Pi adapter emits an `agent.turn` root, a `model.response` child,
+  and one child for every completed tool result. It records neither arguments,
+  paths, prompts, responses nor command output.
+* `observed_operations` are collector events wholly contained by one proven
+  turn clock interval. `unassigned_proxy_observations` retain provider-proxy
+  tool observations separately because their wall clock cannot establish a
+  causal turn link. They are not promoted to semantic operations by timing.
+
+The registered semantic hierarchy is deliberately small and extensible only
+by an explicit schema change: `agent.turn`, `model.response`, `tool.call`,
+filesystem read/write, process execution, network request, source-control,
+package install, build, test, delegation and `other`. Validation rejects an
+unknown kind, duplicate id, missing parent, cross-turn parent or cycle. The
+Pi profile validation additionally requires exactly one `agent.turn` root and
+one `model.response` child for every raw turn; every tool operation must be a
+direct child with a stable ordinal and must exactly match the raw tool-result
+count. More than 64 completed tool results in one turn, or more than 65,536
+semantic operations in a run, invalidates the turn stream rather than silently
+publishing a partial graph. The tree records adapter-reported lifecycle
+semantics, not agent intent, complete system behaviour, isolation or task
+correctness.
+
+The same `AgentArtifacts` path carries adapter operation events from a native
+child or isolated guest back through the runner to measurement finalization.
+Workers and descendants may contribute collector observations through the
+already verified process tree, but ASB does not invent a semantic operation
+for an uninstrumented child, proxy or guest boundary. Adapters that can expose
+an explicit correlation may add it through this stream; adapters that cannot
+leave semantic operations unavailable while preserving their raw observations.
+The operation document has a 65,536-record and 8 MiB serialized limit. It
+uses generated identifiers only: it does not copy collector event names,
+provider tool names, paths, arguments, prompts, responses or command output.
+
 The completed boundary stream must satisfy:
 
 ```
