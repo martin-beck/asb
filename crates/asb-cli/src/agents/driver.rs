@@ -422,6 +422,9 @@ pub(crate) fn prepare_fresh_state(command: &mut Command, root: &Path) -> Result<
             command.env("TMP", &path).env("TEMP", &path);
         }
     }
+    // Agent-launched Python tools must not mutate the task image merely by
+    // importing modules. Their task outputs remain under declared roots.
+    command.env("PYTHONDONTWRITEBYTECODE", "1");
     // Registry owners declare aliases; the generic runner has no agent-name
     // branches. Remove enclosing-agent overrides too, not only the selected
     // client's, before the selected adapter prepares fresh configuration.

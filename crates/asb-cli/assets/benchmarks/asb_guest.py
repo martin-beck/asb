@@ -220,6 +220,20 @@ def experimental_snapshot_roots(configured):
     return roots
 
 
+def snapshot_capture_roots(configured, task):
+    """Return explicit roots plus workload-owned state required for replay."""
+    roots = experimental_snapshot_roots(configured)
+    declared = getattr(task, 'snapshot_capture_roots', None)
+    if declared is not None:
+        extra = declared()
+        if not isinstance(extra, list):
+            raise ExecutionError('workload snapshot capture roots are invalid')
+        for root in experimental_snapshot_roots(json.dumps(extra)):
+            if root not in roots:
+                roots.append(root)
+    return roots
+
+
 class _ArchiveChunks:
     """Read Docker's chunk iterator incrementally with a total wire bound."""
     def __init__(self, chunks, limit):
@@ -877,7 +891,10 @@ def prepare_agent(task, request, cancelled, resources=None, relays=None, prepara
         if replay:
             # The staging step has verified these exact bytes while copying.
             guest['snapshot_archive_sha256'] = next(item['sha256'] for item in request['private_inputs'] if item['target'] == 'workspace-snapshots.tar')
-        extra_roots = experimental_snapshot_roots(os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ROOTS'))
+        extra_roots = snapshot_capture_roots(
+            os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ROOTS'),
+            task,
+        )
         from asb_snapshot_backend import BTRFS, DockerSnapshotTransport, SnapshotRequest
         supervisor = BTRFS.start(SnapshotRequest(
             task=task, tools=auxiliary, owner=owner, transport=DockerSnapshotTransport(docker_command()),
