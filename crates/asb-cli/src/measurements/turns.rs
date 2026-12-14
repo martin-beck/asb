@@ -837,6 +837,7 @@ fn validate_semantic_operations(
             );
         }
         let mut tools = 0u64;
+        let mut tool_ordinals = std::collections::BTreeSet::new();
         for operation in turn_operations {
             match operation.kind.as_str() {
                 "agent.turn" => {
@@ -857,14 +858,16 @@ fn validate_semantic_operations(
                 }
                 _ => {
                     tools = tools.saturating_add(1);
-                    let Some(ordinal) = operation
-                        .id
-                        .strip_prefix(&format!("{root_id}-tool-"))
-                        .and_then(|value| value.parse::<u64>().ok())
+                    let Some(suffix) = operation.id.strip_prefix(&format!("{root_id}-tool-"))
                     else {
                         return Err("Pi tool operation has an invalid stable identity".into());
                     };
-                    if !(1..=MAX_TOOLS_PER_TURN).contains(&ordinal)
+                    let Some(ordinal) = suffix.parse::<u64>().ok() else {
+                        return Err("Pi tool operation has an invalid stable identity".into());
+                    };
+                    if suffix != ordinal.to_string()
+                        || !(1..=MAX_TOOLS_PER_TURN).contains(&ordinal)
+                        || !tool_ordinals.insert(ordinal)
                         || operation.parent.as_deref() != Some(root_id.as_str())
                     {
                         return Err("Pi tool operation has an invalid ordinal or parent".into());
@@ -872,7 +875,9 @@ fn validate_semantic_operations(
                 }
             }
         }
-        if turn.tool_calls.unwrap_or(0) != tools {
+        let expected_tools = turn.tool_calls.unwrap_or(0);
+        let expected_ordinals = (1..=expected_tools).collect::<std::collections::BTreeSet<_>>();
+        if expected_tools != tools || tool_ordinals != expected_ordinals {
             return Err("Pi semantic tool operation count disagrees with the raw turn".into());
         }
     }
@@ -1409,6 +1414,44 @@ mod tests {
         let mut missing_turn = valid;
         missing_turn.retain(|operation| operation.turn != 2);
         assert!(validate_semantic_operations(&missing_turn, &boundaries).is_err());
+
+        let mut tool_boundaries = boundaries.clone();
+        tool_boundaries.turns[0].tool_calls = Some(2);
+        let mut canonical_tools = profile(1);
+        canonical_tools.extend([
+            SemanticOperation {
+                id: "turn-1-tool-1".into(),
+                turn: 1,
+                parent: Some("turn-1".into()),
+                kind: "process.execute".into(),
+                source: PI_OPERATION_SOURCE.into(),
+            },
+            SemanticOperation {
+                id: "turn-1-tool-2".into(),
+                turn: 1,
+                parent: Some("turn-1".into()),
+                kind: "filesystem.read".into(),
+                source: PI_OPERATION_SOURCE.into(),
+            },
+        ]);
+        canonical_tools.extend(profile(2));
+        assert!(validate_semantic_operations(&canonical_tools, &tool_boundaries).is_ok());
+
+        let mut leading_zero_ordinal = canonical_tools.clone();
+        leading_zero_ordinal
+            .iter_mut()
+            .find(|operation| operation.id == "turn-1-tool-2")
+            .unwrap()
+            .id = "turn-1-tool-02".into();
+        assert!(validate_semantic_operations(&leading_zero_ordinal, &tool_boundaries).is_err());
+
+        let mut duplicate_ordinal = canonical_tools;
+        duplicate_ordinal
+            .iter_mut()
+            .find(|operation| operation.id == "turn-1-tool-2")
+            .unwrap()
+            .id = "turn-1-tool-1".into();
+        assert!(validate_semantic_operations(&duplicate_ordinal, &tool_boundaries).is_err());
     }
 
     #[test]
