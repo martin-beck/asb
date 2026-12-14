@@ -476,7 +476,7 @@ class SweBenchTask:
                      environment=committer)
         self.checked(['mv', original, old_git])
         self.checked(['mv', clean_git, original])
-        self.checked(['git', '-C', worktree, 'reset', '--mixed', base],
+        self.checked(['git', '-c', 'submodule.recurse=false', '-C', worktree, 'reset', '--mixed', base],
                      environment=committer, timeout=300)
         # The disposable image's unrelated refs and unreachable objects must
         # not remain available to the benchmark agent through this copy.
@@ -492,8 +492,9 @@ class SweBenchTask:
             raise ExecutionError("submission contains too many untracked paths")
         if paths:
             self.checked([*git, "add", "--intent-to-add", "--", *paths])
-        patch = self.checked([*git, "-c", "core.fsmonitor=false", "diff", "--binary", "--no-ext-diff",
-                              "--no-textconv", self.row["base_commit"], "--"], MAX_PATCH_BYTES,
+        patch = self.checked([*git, "-c", "submodule.recurse=false", "-c", "core.fsmonitor=false",
+                              "diff", "--binary", "--no-ext-diff", "--no-textconv",
+                              "--ignore-submodules=dirty", self.row["base_commit"], "--"], MAX_PATCH_BYTES,
                              description="submission patch generation")
         path = self.artifacts / "candidate.patch"
         atomic_write(path, patch)
@@ -528,9 +529,12 @@ class SweBenchTask:
         # index entries/flags and clean base separately; retain config, hooks,
         # attributes and all other Git/worktree bytes in the archive identity.
         def git_state():
-            prefix = ["git", "-c", "core.fsmonitor=false"]
+            # The base-only repository intentionally omits the original image's
+            # submodule object databases.  Do not make a stale nested gitfile
+            # turn an otherwise clean top-level workspace into a failed record.
+            prefix = ["git", "-c", "submodule.recurse=false", "-c", "core.fsmonitor=false"]
             observed = checked(prefix + ["rev-parse", "HEAD"]).strip().decode("ascii")
-            if observed != self.row["base_commit"] or checked(prefix + ["status", "--porcelain", "--untracked-files=all"]).strip():
+            if observed != self.row["base_commit"] or checked(prefix + ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty"]).strip():
                 raise ExecutionError("prepared repository changed before material capture")
             return {"base_commit":observed,
                 "index_sha256":hashlib.sha256(checked(prefix + ["ls-files", "--stage", "-z"], 4*1024**2)).hexdigest(),

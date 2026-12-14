@@ -375,6 +375,56 @@ class SubmissionRecoveryTests(unittest.TestCase):
             self.assertNotEqual(git('cat-file','-e',future+'^{commit}',check=False).returncode,0)
             self.assertFalse((root/'fresh.git.unfiltered').exists())
 
+    def test_task_history_keeps_submodule_workspace_operable_without_module_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = root / 'module'
+            module.mkdir()
+            def module_git(*args):
+                return subprocess.run(['git', *args], cwd=module, check=True, capture_output=True)
+            module_git('init', '-q')
+            module_git('config', 'user.name', 'Fixture')
+            module_git('config', 'user.email', 'fixture@example.invalid')
+            (module / 'source').write_text('module\n')
+            module_git('add', 'source')
+            module_git('commit', '-qm', 'module base')
+
+            worktree = root / 'worktree'
+            worktree.mkdir()
+            def git(*args, check=True):
+                return subprocess.run(['git', *args], cwd=worktree, check=check, capture_output=True)
+            git('init', '-q')
+            git('config', 'user.name', 'Fixture')
+            git('config', 'user.email', 'fixture@example.invalid')
+            git('-c', 'protocol.file.allow=always', 'submodule', 'add', str(module), 'nested')
+            git('commit', '-qm', 'base with submodule')
+            base = git('rev-parse', 'HEAD').stdout.decode().strip()
+            (module / 'source').write_text('module update\n')
+            module_git('commit', '-am', 'module update')
+            updated_module = module_git('rev-parse', 'HEAD').stdout.decode().strip()
+            task = task_module.SweBenchTask(None, root / 'catalog', 'fixture', root / 'artifacts')
+            task.workspace = LocalWorkspace(worktree)
+            task.prepare_base_history(str(worktree), str(root / 'fresh.git'), base)
+
+            self.assertEqual(git('rev-parse', 'HEAD').stdout.decode().strip(), base)
+            self.assertEqual(
+                git('-c', 'submodule.recurse=false', '-c', 'core.fsmonitor=false',
+                    'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=dirty').stdout,
+                b'',
+            )
+            git('update-index', '--cacheinfo', f'160000,{updated_module},nested')
+            self.assertEqual(
+                git('-c', 'submodule.recurse=false', '-c', 'core.fsmonitor=false',
+                    'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=dirty').stdout,
+                b'M  nested\n',
+            )
+            patch = git('-c', 'submodule.recurse=false', 'diff', '--binary', '--no-ext-diff',
+                        '--no-textconv', '--ignore-submodules=dirty', base, '--').stdout.decode()
+            original_module = git('ls-tree', base, 'nested').stdout.decode().split()[2]
+            self.assertIn('diff --git a/nested b/nested\n', patch)
+            self.assertIn(f'-Subproject commit {original_module}\n', patch)
+            self.assertIn(f'+Subproject commit {updated_module}\n', patch)
+
     def test_task_preserves_tool_mode(self):
         for mode in ('none','record','replay'):
             self.assertEqual(task_module.SweBenchTask(None,'catalog','fixture','artifacts',tool_mode=mode).tool_mode,mode)
