@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -70,7 +71,54 @@ def start_environment(environment, public, wait, budget):
         return "original-source-build-fallback"
 
 
-def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None):
+def require_private_directory(path, label, verify_ancestry=True):
+    """Reject traversal through shared or symlinked directories before a privileged mount."""
+    path = Path(path)
+    if not path.is_absolute():
+        raise ExecutionError(label + " must be an existing absolute directory")
+    current = Path(path.anchor)
+    owner = os.geteuid() if hasattr(os, "geteuid") else None
+    components = path.parts[1:] if verify_ancestry else [path.name]
+    for part in components:
+        current = current / part if verify_ancestry else path
+        try:
+            metadata = os.lstat(current)
+        except OSError as error:
+            raise ExecutionError(label + " must be an existing private directory") from error
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise ExecutionError(label + " must not traverse a symbolic link or non-directory")
+        shared_sticky_root = (metadata.st_mode & stat.S_ISVTX) and metadata.st_uid == 0
+        if metadata.st_mode & 0o022 and not shared_sticky_root:
+            raise ExecutionError(label + " must not be group- or world-writable")
+        if owner is not None and metadata.st_uid not in [0, owner]:
+            raise ExecutionError(label + " is not owned by this user or root")
+    return path.resolve()
+
+
+def snapshot_storage_path(artifacts, attempt, tool_mode):
+    """Allocate the private snapshot store required by a native tool session."""
+    artifacts = require_private_directory(artifacts, "attempt artifacts directory", verify_ancestry=False)
+    configured = os.environ.get("ASB_EXPERIMENTAL_SNAPSHOT_STORAGE_ROOT") if tool_mode == "replay" else None
+    if configured is None:
+        storage = artifacts / "snapshot-storage"
+    else:
+        root = require_private_directory(configured, "experimental snapshot storage root")
+        storage = root / attempt
+    try:
+        os.mkdir(storage, 0o700)
+    except FileExistsError:
+        raise ExecutionError("snapshot storage directory already exists") from None
+    storage = require_private_directory(storage, "snapshot storage directory", verify_ancestry=False)
+    if configured is not None:
+        location = artifacts / "snapshot-storage-location.json"
+        if location.exists():
+            raise ExecutionError("snapshot storage location evidence already exists")
+        write_json(location, {"schema_version": 1, "attempt": attempt, "path": str(storage),
+                              "scope": "experimental-retained-replay-scratch"})
+    return storage
+
+
+def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None, snapshot_storage=None):
     """Keep official service semantics without exposing host directories/ports."""
     services = config.get("services", {})
     if "main" not in services or len(services) > 16:
@@ -96,6 +144,20 @@ def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None):
                 raise ExecutionError("task build requires separately isolated host capabilities")
             if "context" in build and not Path(build["context"]).resolve().is_relative_to(environment.resolve()):
                 raise ExecutionError("Harbor build context would expose private task or host data")
+    if snapshot_storage is not None:
+        storage = require_private_directory(snapshot_storage, "Harbor snapshot storage", verify_ancestry=False)
+        main = services["main"]
+        if any(isinstance(volume, dict) and volume.get("target") == "/asb-snapshot-storage"
+               for volume in main.get("volumes", [])):
+            raise ExecutionError("official Harbor task conflicts with the reserved snapshot mount")
+        if any(key in main for key in ["cap_add", "device_cgroup_rules", "security_opt"]):
+            raise ExecutionError("official Harbor task conflicts with reserved snapshot capabilities")
+        main.setdefault("volumes", []).append({"type": "bind", "source": str(storage),
+                                                 "target": "/asb-snapshot-storage", "read_only": False})
+        main["cap_add"] = ["SYS_ADMIN", "SYS_PTRACE"]
+        main["devices"] = ["/dev/loop-control:/dev/loop-control:rwm"]
+        main["device_cgroup_rules"] = ["b 7:* rwm", "c 10:229 rwm"]
+        main["security_opt"] = ["apparmor=unconfined"]
     for category in ["networks", "volumes"]:
         for name, resource in config.get(category, {}).items():
             if resource.get("external"):
@@ -105,7 +167,7 @@ def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None):
     return config
 
 
-def environment_class(command, attempt, artifacts, journal=None, cpu_set=None):
+def environment_class(command, attempt, artifacts, journal=None, cpu_set=None, snapshot_storage=None):
     from harbor.environments.base import ExecResult
     from harbor.environments.docker.docker import DockerEnvironment
     from harbor.environments.docker.runtime import ContainerRuntime
@@ -143,7 +205,8 @@ def environment_class(command, attempt, artifacts, journal=None, cpu_set=None):
                     return expanded
                 if len(expanded.stdout) > 4 * 1024**2:
                     raise ExecutionError("expanded Harbor Compose definition exceeds 4 MiB")
-                config = scoped_configuration(json.loads(expanded.stdout), attempt, artifacts, self.environment_dir, cpu_set)
+                config = scoped_configuration(json.loads(expanded.stdout), attempt, artifacts, self.environment_dir,
+                                              cpu_set, snapshot_storage)
                 if journal is not None:
                     journal.compose(config)
                 private = artifacts / "harbor-compose.json"
@@ -445,6 +508,9 @@ class HarborTask:
         self.workspace, self.environment, self.invocation = None, None, None
         self.cancelled = None
         self.interrupted = False
+        self.tool_mode = os.environ.get("ASB_WORKLOAD_TOOL_MODE", "none")
+        self.snapshot = os.environ.get("ASB_EXPERIMENTAL_SNAPSHOT") == "1"
+        self.snapshot_storage = None
         self.loop = asyncio.new_event_loop()
         self.journal = None
 
@@ -479,6 +545,8 @@ class HarborTask:
             raise ExecutionError("this original dataset session expects its single-step Linux task definition")
         self.artifacts.mkdir(mode=0o700, parents=True, exist_ok=False)
         self.journal = ResourceJournal(self.client, self.artifacts, self.attempt)
+        if self.snapshot:
+            self.snapshot_storage = snapshot_storage_path(self.artifacts, self.attempt, self.tool_mode)
         self.paths = TrialPaths(self.artifacts / "official")
         self.paths.mkdir()
         self.paths.chmod_dir()
@@ -489,7 +557,8 @@ class HarborTask:
         mounts = [{"type":"bind", "source":str(path), "target":"/logs/" + name}
                   for name, path in [("agent",self.paths.agent_dir), ("verifier",self.paths.verifier_dir),
                                      ("artifacts",self.paths.artifacts_dir)]]
-        owned = environment_class(docker_command(), self.attempt, self.artifacts, self.journal, self.cpu_set)
+        owned = environment_class(docker_command(), self.attempt, self.artifacts, self.journal, self.cpu_set,
+                                  self.snapshot_storage)
         self.previous_tempdir = tempfile.tempdir
         sdk_temp = self.artifacts / "sdk-tmp"
         sdk_temp.mkdir(mode=0o700)
@@ -512,7 +581,8 @@ class HarborTask:
             container = containers[0]
             self.original_networks = original_networks(container)
             self.workspace = ManagedDockerWorkspace.attach(self.client, container, self.attempt,
-                self.task.config.environment.workdir or container.attrs["Config"].get("WorkingDir") or "/", cpu_set=self.cpu_set)
+                self.task.config.environment.workdir or container.attrs["Config"].get("WorkingDir") or "/",
+                cpu_set=self.cpu_set, snapshot=self.snapshot, snapshot_storage=self.snapshot_storage)
             self.agent_timeout = self.task.config.agent.timeout_sec
             definition_sha = hashlib.sha256(json.dumps(tree_manifest(self.definition), sort_keys=True).encode()).hexdigest()
             self.invocation = {"identity":{"workload":self.workload, "task_id":self.task_id,

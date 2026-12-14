@@ -145,6 +145,62 @@ class HarborTests(unittest.TestCase):
             with self.assertRaisesRegex(ExecutionError, "conflicts"):
                 subject.scoped_configuration({"services": {"main": {"cpuset": "1"}}}, "asb-fixture", root, root, [1, 3])
 
+    def test_snapshot_compose_configuration_is_owned_and_conflict_free(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            storage = root / "snapshot-storage"
+            storage.mkdir(mode=0o700)
+            config = {"services": {"main": {"image": "official"}, "database": {"image": "other"}}}
+            result = subject.scoped_configuration(config, "asb-fixture", root, root,
+                                                  snapshot_storage=storage)
+            main = result["services"]["main"]
+            self.assertEqual(main["volumes"], [{"type": "bind", "source": str(storage.resolve()),
+                                                 "target": "/asb-snapshot-storage", "read_only": False}])
+            self.assertEqual(main["cap_add"], ["SYS_ADMIN", "SYS_PTRACE"])
+            self.assertEqual(main["devices"], ["/dev/loop-control:/dev/loop-control:rwm"])
+            self.assertEqual(main["device_cgroup_rules"], ["b 7:* rwm", "c 10:229 rwm"])
+            self.assertEqual(main["security_opt"], ["apparmor=unconfined"])
+            self.assertNotIn("cap_add", result["services"]["database"])
+            with self.assertRaisesRegex(ExecutionError, "reserved snapshot mount"):
+                subject.scoped_configuration({"services": {"main": {"volumes": [
+                    {"type": "bind", "source": str(root), "target": "/asb-snapshot-storage"}]}}},
+                                             "asb-fixture", root, root, snapshot_storage=storage)
+
+    def test_snapshot_storage_is_attempt_scoped_and_replay_root_is_explicit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            artifacts = root / "artifacts"
+            artifacts.mkdir(mode=0o700)
+            attempt = "asb-" + "a" * 32
+            dot_root = root / "scratch"
+            dot_root.mkdir(mode=0o700)
+            with patch.dict(subject.os.environ, {"ASB_EXPERIMENTAL_SNAPSHOT_STORAGE_ROOT": str(dot_root / ".")}):
+                storage = subject.snapshot_storage_path(artifacts, attempt, "replay")
+            self.assertEqual(storage, dot_root / attempt)
+            receipt = json.loads((artifacts / "snapshot-storage-location.json").read_text())
+            self.assertEqual(receipt["path"], str(storage))
+            self.assertEqual(receipt["attempt"], attempt)
+            self.assertEqual(receipt["scope"], "experimental-retained-replay-scratch")
+
+    def test_snapshot_storage_rejects_shared_or_symlinked_roots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            artifacts = root / "artifacts"
+            artifacts.mkdir(mode=0o700)
+            shared = root / "shared"
+            shared.mkdir(mode=0o700)
+            shared.chmod(0o777)
+            with patch.dict(subject.os.environ, {"ASB_EXPERIMENTAL_SNAPSHOT_STORAGE_ROOT": str(shared)}):
+                with self.assertRaisesRegex(ExecutionError, "group- or world-writable"):
+                    subject.snapshot_storage_path(artifacts, "asb-" + "b" * 32, "replay")
+            target = root / "target"
+            target.mkdir(mode=0o700)
+            linked = root / "linked"
+            linked.symlink_to(target, target_is_directory=True)
+            with patch.dict(subject.os.environ, {"ASB_EXPERIMENTAL_SNAPSHOT_STORAGE_ROOT": str(linked)}):
+                with self.assertRaisesRegex(ExecutionError, "symbolic link"):
+                    subject.snapshot_storage_path(artifacts, "asb-" + "c" * 32, "replay")
+
     def test_host_exposure_and_private_build_contexts_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

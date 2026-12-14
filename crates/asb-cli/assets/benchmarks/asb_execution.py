@@ -475,7 +475,7 @@ def verify_container_cpu_set(container, cpu_set):
 
 class ManagedDockerWorkspace:
     @classmethod
-    def attach(cls, client, container, attempt, workdir, cpu_set=None):
+    def attach(cls, client, container, attempt, workdir, cpu_set=None, snapshot=False, snapshot_storage=None):
         """Use an official harness-created container with verified ASB ownership.
 
         Its owning workload session remains responsible for Compose/sidecar
@@ -484,13 +484,28 @@ class ManagedDockerWorkspace:
         labels = container.attrs.get("Config", {}).get("Labels", {}) or {}
         if labels.get("asb.owner") != "asb" or labels.get("asb.attempt") != attempt:
             raise ExecutionError("cannot attach to a task environment outside this attempt")
-        workspace = cls(client, container.image, attempt, workdir, cpu_set=cpu_set)
+        workspace = cls(client, container.image, attempt, workdir, cpu_set=cpu_set,
+                        snapshot=snapshot, snapshot_storage=snapshot_storage)
         host = container.attrs.get("HostConfig", {})
         if host.get("PidMode") not in [None, "", "private"]:
             raise ExecutionError("task execution requires a private container PID namespace")
         workspace.limits = {"memory_bytes": host.get("Memory") or None,
                             "cpus": (host.get("NanoCpus") or 0) / 10**9 or None,
                             "pids": host.get("PidsLimit") if (host.get("PidsLimit") or 0) > 0 else None}
+        if snapshot:
+            storage = str(workspace.snapshot_storage)
+            binds = host.get("Binds") or []
+            expected_bind = storage + ":/asb-snapshot-storage:rw"
+            if expected_bind not in binds:
+                raise ExecutionError("attached snapshot workspace is missing its private storage mount")
+            devices = host.get("Devices") or []
+            has_loop = any(isinstance(device, dict) and device.get("PathOnHost") == "/dev/loop-control"
+                           and device.get("PathInContainer") == "/dev/loop-control"
+                           and device.get("CgroupPermissions") == "rwm" for device in devices)
+            if (not has_loop or not {"SYS_ADMIN", "SYS_PTRACE"}.issubset(set(host.get("CapAdd") or []))
+                    or not {"b 7:* rwm", "c 10:229 rwm"}.issubset(set(host.get("DeviceCgroupRules") or []))
+                    or "apparmor=unconfined" not in (host.get("SecurityOpt") or [])):
+                raise ExecutionError("attached snapshot workspace is missing required private snapshot capabilities")
         workspace.container, workspace.cleanup_status = container, "pending"
         workspace.verify_cpu_set()
         return workspace
@@ -519,7 +534,7 @@ class ManagedDockerWorkspace:
         else:
             self.cpu_set = None
         self.offline = offline
-        self.snapshot_storage = Path(snapshot_storage).absolute() if snapshot_storage is not None else None
+        self.snapshot_storage = Path(snapshot_storage).resolve() if snapshot_storage is not None else None
         self.limits = {"memory_bytes": memory_bytes, "cpus": cpus, "pids": pids}
         self.container = None
         self.journal = journal

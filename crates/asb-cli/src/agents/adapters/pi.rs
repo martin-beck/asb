@@ -43,6 +43,7 @@ pub(super) static ADAPTER: StaticAdapter = StaticAdapter::new(
 )
 .with_thinking_effort(supports_thinking_effort)
 .with_estimated_disk_mib(768)
+.with_preferred_native_snapshot_recording()
 .with_tape_wire_extension(TAPE_WIRE_EXTENSION)
 .with_tool_replay(prepare_tool_replay)
 .with_approximate_local_tool_replay()
