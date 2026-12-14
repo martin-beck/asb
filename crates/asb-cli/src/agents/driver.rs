@@ -984,11 +984,6 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
         instrumentation,
         execution_identity,
     } = prepare(&request)?;
-    if retained && auxiliary_plan.is_some() {
-        return Err(Error::Run(
-            "adapter auxiliary recording requires agent cleanup before evaluation".into(),
-        ));
-    }
     // Keep the same launch identity even if a tool renames/deletes its cwd.
     // Looking up current_dir again after execution can erase a valid outcome.
     let workspace = command
