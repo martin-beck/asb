@@ -7,6 +7,7 @@ import tarfile
 import time
 
 from asb_execution import ExecutionError, verify_container_cpu_set
+from asb_snapshot_control import required_tools
 from asb_resources import owned_resource
 from asb_staging import upload
 
@@ -31,6 +32,7 @@ class IndependentSnapshot:
     """Own a task preparer and separately journalled, namespace-bound custodian."""
     def __init__(self, task, tools, owner, docker_command, deadline, replay=False, extra_roots=(), target='/testbed'):
         self.task, self.command, self.replay = task, list(docker_command), replay
+        tools = required_tools(tools)
         self.preparer = self.process = self.sidecar = None
         self.initial = None
         self.log = (task.artifacts/'snapshot-supervisor.log').open('wb')
@@ -51,7 +53,7 @@ class IndependentSnapshot:
                 common += ['--extra-root',root]
             container = task.workspace.container
             self.preparer = subprocess.Popen(self.command+['exec','--user','0','-i',container.id,
-                'python3','/opt/asb-private/asb_snapshot_handoff.py','--role','prepare',*common],
+                tools['python3'],'/opt/asb-private/asb_snapshot_handoff.py','--role','prepare',*common],
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log)
             if _line(self.preparer, deadline) != b'PREPARED\n':
                 raise ExecutionError('snapshot preparer failed; inspect snapshot-supervisor.log')
@@ -72,7 +74,7 @@ class IndependentSnapshot:
             cpu_set = getattr(task.workspace, 'cpu_set', None)
             placement = {'cpuset_cpus': cpu_set} if cpu_set is not None else {}
             self.sidecar = task.client.containers.create(image, name=self.name, labels=labels,
-                entrypoint='/usr/bin/nsenter', command=['-t',str(pid),'-m','-r','--','python3',
+                entrypoint='/usr/bin/nsenter', command=['-t',str(pid),'-m','-r','--',tools['python3'],
                     '/opt/asb-private/asb_snapshot_handoff.py','--role','custody','--verify-mount',*common],
                 stdin_open=True, tty=False, privileged=True, pid_mode='host', network_mode='none', **placement)
             self.process = subprocess.Popen(self.command+['start','--attach','--interactive',self.sidecar.id],

@@ -170,6 +170,7 @@ fn preparation_seconds(workload: &str, configured: Option<u64>) -> u64 {
 fn snapshot_auxiliary_tools(
     enabled: bool,
     tools_root: &Path,
+    project_root: &Path,
     search: Option<&std::ffi::OsStr>,
 ) -> Result<std::collections::BTreeMap<String, PathBuf>, String> {
     let mut tools = std::collections::BTreeMap::new();
@@ -192,6 +193,19 @@ fn snapshot_auxiliary_tools(
         ))?;
         tools.insert(name.into(), executable);
     }
+    let python = crate::python_runtime::project_python(project_root);
+    if !crate::executables::is_executable(&python) {
+        return Err(
+            "snapshot workspace needs the project-local Python runtime; run `asb init` and retry"
+                .into(),
+        );
+    }
+    let python = std::fs::canonicalize(&python)
+        .map_err(|_| "snapshot project Python could not be resolved".to_owned())?;
+    if !python.is_file() {
+        return Err("snapshot project Python is not a regular executable".into());
+    }
+    tools.insert("python3".into(), python);
     Ok(tools)
 }
 
@@ -1445,6 +1459,7 @@ impl Session {
             auxiliary_tools: snapshot_auxiliary_tools(
                 self.snapshot && context.tool_tape_cassette.is_some(),
                 &tools_root,
+                context.project_root,
                 std::env::var_os("PATH").as_deref(),
             )?,
             request: json!({"process_lifetime":self.process_lifetime,"config":config,"connection":connection,"prompt":self.invocation.input.instructions,"timeout_seconds":self.agent_timeout.as_secs_f64(),"max_steps":context.max_steps,
@@ -2579,32 +2594,52 @@ mod tests {
             crate::tools::runtime::unique_id()
         ));
         let tools = root.join("tools");
+        let project = root.join("project");
         let host = root.join("host");
         std::fs::create_dir_all(tools.join("btrfs/bin")).unwrap();
+        std::fs::create_dir_all(project.join(".asb/python/venv/bin")).unwrap();
         std::fs::create_dir_all(&host).unwrap();
         for path in [
             tools.join("btrfs/bin/btrfs"),
+            project.join(".asb/python/venv/bin/python3.12"),
             host.join("btrfs"),
             host.join("mkfs.btrfs"),
             host.join("rsync"),
+            host.join("python3"),
         ] {
             std::fs::write(&path, b"fixture").unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        std::os::unix::fs::symlink("python3.12", project.join(".asb/python/venv/bin/python"))
+            .unwrap();
         assert!(
-            snapshot_auxiliary_tools(false, &tools, None)
+            snapshot_auxiliary_tools(false, &tools, &project, None)
                 .unwrap()
                 .is_empty()
         );
-        let selected = snapshot_auxiliary_tools(true, &tools, Some(host.as_os_str())).unwrap();
+        let selected =
+            snapshot_auxiliary_tools(true, &tools, &project, Some(host.as_os_str())).unwrap();
         assert_eq!(selected["btrfs"], tools.join("btrfs/bin/btrfs"));
         assert_eq!(selected["rsync"], host.join("rsync"));
-        assert_eq!(selected.len(), 3);
+        assert_eq!(
+            selected["python3"],
+            project.join(".asb/python/venv/bin/python3.12")
+        );
+        assert_eq!(selected.len(), 4);
         std::fs::remove_file(host.join("rsync")).unwrap();
         assert!(
-            snapshot_auxiliary_tools(true, &tools, Some(host.as_os_str()))
+            snapshot_auxiliary_tools(true, &tools, &project, Some(host.as_os_str()))
                 .unwrap_err()
                 .contains("rsync")
+        );
+        std::fs::write(host.join("rsync"), b"fixture").unwrap();
+        std::fs::set_permissions(host.join("rsync"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::remove_file(project.join(".asb/python/venv/bin/python")).unwrap();
+        assert!(
+            snapshot_auxiliary_tools(true, &tools, &project, Some(host.as_os_str()))
+                .unwrap_err()
+                .contains("project-local Python")
         );
         std::fs::remove_dir_all(root).unwrap();
     }

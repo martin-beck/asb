@@ -518,6 +518,9 @@ def stage_auxiliary_tools(task, tools, owner):
     paths = {}
     architecture = getattr(task.workspace,'image_identity',{}).get('architecture')
     for name, source in tools.items():
+        if name == 'python3':
+            paths[name] = stage_snapshot_python(task, source, owner)
+            continue
         files, _ = bundle_tool(source,name,architecture,root='/opt/asb-private')
         directories = set()
         for relative,_,_ in files:
@@ -530,6 +533,92 @@ def stage_auxiliary_tools(task, tools, owner):
         upload(task.workspace.container,'/opt/asb-private',files,temporary_dir=task.artifacts,owner=owner)
         paths[name] = '/opt/asb-private/tools/'+name+'/'+name
     return paths
+
+
+SNAPSHOT_PYTHON_STDLIB_BYTES = 256 * 1024**2
+SNAPSHOT_PYTHON_STDLIB_MEMBERS = 100000
+
+
+def stage_snapshot_python(task, source, owner):
+    """Stage the selected project's Python plus its standard library privately."""
+    runtime = Path(source)
+    if not runtime.is_absolute() or runtime.is_symlink() or not runtime.is_file():
+        raise ExecutionError('snapshot Python runtime is unavailable')
+    try:
+        probe = subprocess.run([str(runtime), '-I', '-S', '-c',
+            'import sys,sysconfig; print(f"{sys.version_info.major}.{sys.version_info.minor}\\n{sysconfig.get_path(\"stdlib\")}")'],
+            capture_output=True, text=True, timeout=30, env={'PATH':os.defpath,'LC_ALL':'C'})
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ExecutionError('snapshot Python runtime could not be inspected') from error
+    lines = probe.stdout.splitlines()
+    if probe.returncode or len(lines) != 2 or lines[0] not in ('3.12','3.13'):
+        raise ExecutionError('snapshot Python runtime is not a supported Python 3.12 or 3.13 interpreter')
+    stdlib = Path(lines[1])
+    if not stdlib.is_absolute() or stdlib.is_symlink() or not stdlib.is_dir():
+        raise ExecutionError('snapshot Python standard library is unavailable')
+    members,total = [],0
+    for path in stdlib.rglob('*'):
+        if path.is_symlink():
+            resolved = path.resolve()
+            if not resolved.is_relative_to(stdlib):
+                continue
+            if resolved.is_dir():
+                raise ExecutionError('snapshot Python standard library has an unsupported directory link')
+            if not resolved.is_file():
+                raise ExecutionError('snapshot Python standard library has an unsupported entry')
+            member_source = resolved
+        elif path.is_dir():
+            member_source = None
+        elif path.is_file():
+            member_source = path
+        else:
+            raise ExecutionError('snapshot Python standard library has an unsupported entry')
+        if member_source is not None:
+            total += member_source.stat().st_size
+            if total > SNAPSHOT_PYTHON_STDLIB_BYTES:
+                raise ExecutionError('snapshot Python standard library exceeds 256 MiB')
+        members.append((path,member_source))
+        if len(members) > SNAPSHOT_PYTHON_STDLIB_MEMBERS:
+            raise ExecutionError('snapshot Python standard library has too many entries')
+    files,receipt = bundle_tool(runtime,'python3',architecture=getattr(task.workspace,'image_identity',{}).get('architecture'),root='/opt/asb-private')
+    if receipt.get('kind') != 'bundled-loader':
+        raise ExecutionError('snapshot Python runtime needs a dynamic Linux loader')
+    launcher = 'tools/python3/python3'
+    files = [(name, content.replace(b'#!/bin/sh\n', b'#!/bin/sh\nexport PYTHONHOME=/opt/asb-private/tools/python3\n', 1)
+              if name == launcher else content, mode) for name,content,mode in files]
+    directories = {'/opt/asb-private/tools/python3'}
+    for relative,_,_ in files:
+        parent = Path(relative).parent
+        while str(parent) not in ('.',''):
+            directories.add('/opt/asb-private/'+parent.as_posix())
+            parent = parent.parent
+    task.checked(['mkdir','-p',*sorted(directories,key=lambda value:(value.count('/'),value))])
+    upload(task.workspace.container,'/opt/asb-private',files,temporary_dir=task.artifacts,owner=owner)
+    with tempfile.TemporaryFile(dir=task.artifacts) as archive:
+        with tarfile.open(fileobj=archive,mode='w') as output:
+            def entry(name, source=None, directory=False):
+                value = tarfile.TarInfo(name)
+                if directory:
+                    value.type,value.mode = tarfile.DIRTYPE,0o755
+                else:
+                    value.size,value.mode = source.stat().st_size,0o644
+                if owner is not None:
+                    value.uid,value.gid = owner
+                    value.uname,value.gname = '',''
+                return value
+            root = 'lib/python'+lines[0]
+            output.addfile(entry(root,directory=True))
+            for path,source in sorted(members,key=lambda item:item[0].as_posix()):
+                name = root+'/'+path.relative_to(stdlib).as_posix()
+                if path.is_dir():
+                    output.addfile(entry(name,directory=True))
+                else:
+                    with source.open('rb') as input:
+                        output.addfile(entry(name,source),input)
+        archive.seek(0)
+        if not task.workspace.container.put_archive('/opt/asb-private/tools/python3',archive):
+            raise ExecutionError('could not stage snapshot Python standard library')
+    return '/opt/asb-private/tools/python3/python3'
 
 
 NPM_TREE_ARCHIVE_LIMIT = 4 * 1024**3
@@ -778,8 +867,8 @@ def prepare_agent(task, request, cancelled, resources=None, relays=None, prepara
     if getattr(task,'snapshot',False):
         if task.tool_mode not in ('record', 'replay'):
             raise ExecutionError('experimental snapshot requires tool recording or replay')
-        if resources is None or not {'btrfs','mkfs.btrfs','rsync'}.issubset(auxiliary):
-            raise ExecutionError('experimental snapshot preparation needs staged filesystem tools')
+        if resources is None or not {'btrfs','mkfs.btrfs','rsync','python3'}.issubset(auxiliary):
+            raise ExecutionError('experimental snapshot preparation needs staged filesystem tools and project Python')
         from asb_docker import docker_command
         from asb_snapshot_control import settle_on_exit
         replay = task.tool_mode == 'replay'

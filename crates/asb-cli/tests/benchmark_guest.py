@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -18,7 +19,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).parents[1] / "assets/benchmarks"))
 from asb_execution import ExecutionError
 from asb_guest import (execute_agent, export_agent_artifacts, preparation_failure_code, preparation_failure_origin, preparation_failure_phase, stage_npm_package_tree, stage_python_package_tree, stage_private_inputs, stage_auxiliary_tools, prepare_agent, propagate_guest_timeout, run_guest_install,
-                       stage_public_cache, stage_bootstrap, PreparationBudget)
+                       stage_public_cache, stage_bootstrap, stage_snapshot_python, PreparationBudget)
 from asb_runtime import elf as inspect_elf
 from asb_guest import experimental_snapshot_roots, isolate_snapshot_replay_network
 
@@ -381,13 +382,13 @@ class GuestBootstrapTests(unittest.TestCase):
                                  artifacts=root,checked=lambda _:b'',snapshot=True,tool_mode='record')
             request={'project_root':str(root),'tools_root':str(root),'binary':'fixture',
                      'request':{'config':{'agent':'fixture'}},'bootstrap':{},
-                     'auxiliary_tools':{'btrfs':'a','mkfs.btrfs':'b','rsync':'c'}}
+                     'auxiliary_tools':{'btrfs':'a','mkfs.btrfs':'b','rsync':'c','python3':'d'}}
             resources=SimpleNamespace(push=lambda _:None)
             with patch('asb_guest.bundle',return_value=([],{})), \
                  patch('asb_guest.stage_runtime',return_value=(0,0)), \
                  patch('asb_guest.upload'), patch('asb_guest.stage_private_inputs'), \
                  patch('asb_guest.stage_bootstrap',return_value=([],[])), \
-                 patch('asb_guest.stage_auxiliary_tools',return_value={'btrfs':'a','mkfs.btrfs':'b','rsync':'c'}), \
+                 patch('asb_guest.stage_auxiliary_tools',return_value={'btrfs':'a','mkfs.btrfs':'b','rsync':'c','python3':'d'}), \
                  patch('asb_docker.docker_command',return_value=['docker']), \
                  patch('asb_snapshot_control.GuestSnapshot'):
                 guest, environment=prepare_agent(task,request,None,resources=resources)
@@ -400,7 +401,7 @@ class GuestBootstrapTests(unittest.TestCase):
             execute=lambda *args,**kwargs:{'stdout':b'','stderr':b'','exit_code':0,'timed_out':False,'cancelled':False}
             task=SimpleNamespace(workspace=SimpleNamespace(container=Container(),image_identity={},execute=execute),
                                  artifacts=root,checked=lambda _:b'',snapshot=True,tool_mode='record')
-            tools={'btrfs':'a','mkfs.btrfs':'b','rsync':'c'}
+            tools={'btrfs':'a','mkfs.btrfs':'b','rsync':'c','python3':'d'}
             request={'project_root':str(root),'tools_root':str(root),'binary':'fixture',
                      'request':{'config':{'agent':'fixture'}},'bootstrap':{},'auxiliary_tools':tools}
             resources=SimpleNamespace(push=lambda _:None)
@@ -426,10 +427,10 @@ class GuestBootstrapTests(unittest.TestCase):
             request={'project_root':str(root),'tools_root':str(root),'binary':'fixture',
                      'request':{'config':{'agent':'fixture'}},'bootstrap':{},
                      'private_inputs':[{'target':'workspace-snapshots.tar','sha256':'a'*64}],
-                     'auxiliary_tools':{'btrfs':'a','mkfs.btrfs':'b','rsync':'c'}}
+                     'auxiliary_tools':{'btrfs':'a','mkfs.btrfs':'b','rsync':'c','python3':'d'}}
             with patch('asb_guest.bundle',return_value=([],{})), patch('asb_guest.stage_runtime',return_value=(0,0)), \
                  patch('asb_guest.upload'), patch('asb_guest.stage_private_inputs'), patch('asb_guest.stage_bootstrap',return_value=([],[])), \
-                 patch('asb_guest.stage_auxiliary_tools',return_value={'btrfs':'a','mkfs.btrfs':'b','rsync':'c'}), \
+                 patch('asb_guest.stage_auxiliary_tools',return_value={'btrfs':'a','mkfs.btrfs':'b','rsync':'c','python3':'d'}), \
                  patch('asb_docker.docker_command',return_value=['docker']), patch('asb_snapshot_control.GuestSnapshot'):
                 guest,environment=prepare_agent(task,request,None,resources=SimpleNamespace(push=lambda _:None))
             self.assertEqual(guest['snapshot_archive_sha256'],'a'*64)
@@ -446,6 +447,74 @@ class GuestBootstrapTests(unittest.TestCase):
             self.assertTrue(any(item[1]=='tools/fixture/fixture' for item in container.files))
             self.assertTrue(commands and commands[0][:2]==['mkdir','-p'])
             with self.assertRaises(ExecutionError):stage_auxiliary_tools(task,{'../invalid':'unused'},(1,2))
+
+    @unittest.skipUnless(sys.version_info[:2] in ((3,12),(3,13)), 'needs supported host Python')
+    def test_snapshot_python_staging_runs_from_private_stdlib(self):
+        class SnapshotContainer:
+            def __init__(self, root): self.root=root
+            def put_archive(self, destination, source):
+                base=self.root/Path(destination).relative_to('/opt/asb-private')
+                with tarfile.open(fileobj=source,mode='r') as archive:
+                    for member in archive.getmembers():
+                        target=base/member.name
+                        if member.isdir():
+                            target.mkdir(parents=True,exist_ok=True)
+                        elif member.isfile():
+                            target.parent.mkdir(parents=True,exist_ok=True)
+                            with archive.extractfile(member) as input, target.open('wb') as output:
+                                output.write(input.read())
+                            target.chmod(member.mode)
+                        else:
+                            raise AssertionError('unexpected staged Python archive entry')
+                return True
+            def assertEqual(self, actual, expected):
+                if actual != expected: raise AssertionError((actual,expected))
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);private=root/'private';container=SnapshotContainer(private)
+            task=SimpleNamespace(workspace=SimpleNamespace(container=container,image_identity={}),artifacts=root,
+                                 checked=lambda _command:b'')
+            launcher=stage_snapshot_python(task,Path(sys.executable).resolve(),(1,2))
+            self.assertEqual(launcher,'/opt/asb-private/tools/python3/python3')
+            staged=private/'tools/python3/python3'
+            stdlib=private/f'tools/python3/lib/python{sys.version_info.major}.{sys.version_info.minor}'
+            self.assertTrue((stdlib/'os.py').is_file())
+            self.assertTrue((stdlib/f'_sysconfigdata__linux_{os.uname().machine}-linux-gnu.py').is_file())
+            self.assertFalse((stdlib/'sitecustomize.py').exists())
+            staged.write_bytes(staged.read_bytes().replace(
+                b'/opt/asb-private/tools/python3',str(private/'tools/python3').encode()))
+            staged.chmod(0o755)
+            result=subprocess.run([str(staged),'-S','-c','import os; print(os.__file__)'],
+                                  capture_output=True,text=True,timeout=30,env={'PATH':os.defpath,'LC_ALL':'C'})
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(Path(result.stdout.strip()),stdlib/'os.py')
+
+    def test_snapshot_python_staging_reports_probe_launch_and_timeout_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=Path(sys.executable).resolve()
+            task=SimpleNamespace(workspace=SimpleNamespace(container=Container(),image_identity={}),artifacts=root,
+                                 checked=lambda _command:b'')
+            for failure in (OSError('missing'),subprocess.TimeoutExpired('python3',30)):
+                with self.subTest(failure=type(failure).__name__), \
+                     patch('asb_guest.subprocess.run',side_effect=failure):
+                    with self.assertRaisesRegex(ExecutionError,'could not be inspected'):
+                        stage_snapshot_python(task,source,(1,2))
+
+    def test_snapshot_python_staging_bounds_aliases_and_rejects_directory_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=Path(sys.executable).resolve();stdlib=root/'stdlib';stdlib.mkdir()
+            (stdlib/'payload.py').write_bytes(b'xx')
+            (stdlib/'payload-link.py').symlink_to('payload.py')
+            task=SimpleNamespace(workspace=SimpleNamespace(container=Container(),image_identity={}),artifacts=root,
+                                 checked=lambda _command:b'')
+            probe=SimpleNamespace(returncode=0,stdout='3.12\n'+str(stdlib)+'\n')
+            with patch('asb_guest.subprocess.run',return_value=probe), \
+                 patch('asb_guest.SNAPSHOT_PYTHON_STDLIB_BYTES',3):
+                with self.assertRaisesRegex(ExecutionError,'exceeds 256 MiB'):
+                    stage_snapshot_python(task,source,(1,2))
+            (stdlib/'directory').mkdir();(stdlib/'directory-link').symlink_to('directory',target_is_directory=True)
+            with patch('asb_guest.subprocess.run',return_value=probe):
+                with self.assertRaisesRegex(ExecutionError,'directory link'):
+                    stage_snapshot_python(task,source,(1,2))
 
     def test_private_inputs_stream_and_reject_changed_files(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -40,7 +40,8 @@ class IndependentTests(unittest.TestCase):
         self.journal=Mock();self.journal.labels={'asb.owner':'asb'};self.journal.declare.return_value=self.journal.labels
         self.task=SimpleNamespace(artifacts=root,attempt='asb-'+'a'*32,client=self.client,journal=self.journal,
                                   workspace=SimpleNamespace(container=self.container,snapshot_storage=root))
-        self.tools={'btrfs':'btrfs','mkfs.btrfs':'mkfs','rsync':'rsync'}
+        self.tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
+                    'python3':'/opt/asb-private/tools/python3/python3'}
         for name,kwargs in [('upload',{'return_value':None}),('_line',{'side_effect':[b'PREPARED\n',b'MOUNT:456\n',b'READY\n']})]:
             p=patch.object(subject,name,**kwargs);p.start();self.addCleanup(p.stop)
         p=patch.object(subject.subprocess,'Popen',side_effect=[self.prep,self.side]);p.start();self.addCleanup(p.stop)
@@ -48,6 +49,13 @@ class IndependentTests(unittest.TestCase):
 
     def start(self):
         return subject.IndependentSnapshot(self.task,self.tools,None,['docker'],9999999999,replay=True)
+
+    def test_unstaged_project_python_rejects_before_starting_snapshot_children(self):
+        tools = dict(self.tools)
+        tools['python3'] = '/usr/bin/python3'
+        with self.assertRaisesRegex(subject.ExecutionError, 'project Python'):
+            subject.IndependentSnapshot(self.task, tools, None, ['docker'], 9999999999, replay=True)
+        subject.subprocess.Popen.assert_not_called()
 
     def test_normal_settles_before_preparer_and_removes_owned_sidecar(self):
         owner=self.start();owner.close()
