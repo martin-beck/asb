@@ -589,6 +589,40 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual((first['bytes'],first['nodes']),(3,3))
         self.assertEqual(archive.call_args.args[4], asb_snapshot_control._VOLATILE_RUNTIME_ROOTS)
 
+    def test_native_snapshot_identity_excludes_volatile_nodes_but_still_bounds_them(self):
+        def entry(name):
+            return SimpleNamespace(name=name,mode=0o600,linkname='',isdir=lambda:False,
+                                   isfile=lambda:True,issym=lambda:False,islnk=lambda:False)
+        class Archive:
+            def __init__(self, entries): self.entries=entries
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def __iter__(self): return iter(self.entries)
+            def extractfile(self, _entry): return io.BytesIO(b'x')
+        def identity(entries):
+            process=SimpleNamespace(stdout=io.BytesIO(),wait=lambda timeout:0,poll=lambda:0)
+            with patch('asb_snapshot_control.subprocess.Popen',return_value=process), \
+                 patch('asb_snapshot_control.tarfile.open',return_value=Archive(entries)):
+                return asb_snapshot_control._archive_identity(
+                    ['docker'],'fixture','/opt/asb-private',b'k'*32,volatile)
+        volatile=(PurePosixPath('/opt/asb-private/attempt'),)
+        baseline=identity([entry('asb-private/attempt/session')])
+        changed_volatile=identity([entry('asb-private/attempt/session'),
+                                   entry('asb-private/attempt/result')])
+        nonvolatile=identity([entry('asb-private/attempt/session'),
+                              entry('asb-private/tools/state')])
+        _digest, bytes_count, nodes=changed_volatile
+        self.assertEqual((bytes_count,nodes),(0,0))
+        self.assertEqual(baseline,changed_volatile)
+        self.assertNotEqual(baseline,nonvolatile)
+        process=SimpleNamespace(stdout=io.BytesIO(),wait=lambda timeout:0,poll=lambda:0)
+        with patch('asb_snapshot_control._IDENTITY_NODE_LIMIT',1), \
+             patch('asb_snapshot_control.subprocess.Popen',return_value=process), \
+             patch('asb_snapshot_control.tarfile.open',return_value=Archive([
+                 entry('asb-private/attempt/session'),entry('asb-private/attempt/result')])):
+            with self.assertRaisesRegex(ExecutionError,'could not be inspected'):
+                asb_snapshot_control._archive_identity(['docker'],'fixture','/opt/asb-private',b'k'*32,volatile)
+
     def test_native_snapshot_mutation_audit_rejects_foreign_readiness_state(self):
         records=iter([('A',PurePosixPath('/usr/local/lib/task-package'))])
         with patch('asb_snapshot_control._container_mutations',return_value=records):

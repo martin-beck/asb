@@ -208,12 +208,12 @@ def _archive_identity(command, container, root, key, volatile=(), witness=None):
         deadline = time.monotonic() + 130
         stream = _BoundedArchivePipe(process, deadline)
         digest = hmac.new(key, b'asb-runtime-root-v1\0' + root.encode() + b'\0', hashlib.sha256)
-        nodes = bytes_count = 0
+        inspected_nodes = nodes = bytes_count = 0
         seen = set()
         with tarfile.open(fileobj=stream, mode='r|*') as archive:
             for entry in archive:
-                nodes += 1
-                if nodes > _IDENTITY_NODE_LIMIT or len(entry.name.encode()) > _IDENTITY_MEMBER_NAME_LIMIT:
+                inspected_nodes += 1
+                if inspected_nodes > _IDENTITY_NODE_LIMIT or len(entry.name.encode()) > _IDENTITY_MEMBER_NAME_LIMIT:
                     raise OverflowError('staging identity archive exceeded its bound')
                 if (not entry.name or entry.name.startswith('/') or '..' in PurePosixPath(entry.name).parts
                         or entry.name in seen):
@@ -222,6 +222,7 @@ def _archive_identity(command, container, root, key, volatile=(), witness=None):
                 full_path = PurePosixPath(root).parent / PurePosixPath(entry.name)
                 if any(_inside(full_path, path) for path in volatile):
                     continue
+                nodes += 1
                 witness_name, witness_digest = _witness_member(witness, key, root, entry)
                 if entry.isdir():
                     kind, body = b'd', None
