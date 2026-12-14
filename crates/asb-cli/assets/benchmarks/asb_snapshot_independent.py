@@ -7,7 +7,7 @@ import tarfile
 import time
 
 from asb_execution import ExecutionError, verify_container_cpu_set
-from asb_snapshot_control import required_tools
+from asb_snapshot_control import required_tools, require_captured_container_state
 from asb_resources import owned_resource
 from asb_staging import upload
 
@@ -32,6 +32,7 @@ class IndependentSnapshot:
     """Own a task preparer and separately journalled, namespace-bound custodian."""
     def __init__(self, task, tools, owner, docker_command, deadline, replay=False, extra_roots=(), target='/testbed'):
         self.task, self.command, self.replay = task, list(docker_command), replay
+        self.roots = (target, *extra_roots)
         tools = required_tools(tools)
         self.preparer = self.process = self.sidecar = None
         self.initial = None
@@ -89,6 +90,8 @@ class IndependentSnapshot:
             self.process.stdin.write(b'START\n'); self.process.stdin.flush()
             if _line(self.process, deadline) != b'READY\n':
                 raise ExecutionError('snapshot custodian failed; inspect snapshot-supervisor.log')
+            if not self.replay:
+                require_captured_container_state(self.command, container.id, self.roots, 'begins with')
         except BaseException as failure:
             try:
                 self.abort()
@@ -153,6 +156,8 @@ class IndependentSnapshot:
                 raise ExecutionError('snapshot preparer did not settle; inspect snapshot-supervisor.log')
             self._remove_sidecar()
             if not self.replay:
+                require_captured_container_state(self.command, self.task.workspace.container.id,
+                                                 self.roots, 'changed')
                 destination=self.task.workspace.snapshot_storage/'snapshot-streams'
                 with tarfile.open(self.task.artifacts/'snapshot-streams.tar','x') as archive:
                     for path in sorted(destination.iterdir()):

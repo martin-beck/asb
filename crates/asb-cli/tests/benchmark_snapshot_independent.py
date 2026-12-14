@@ -50,6 +50,9 @@ class IndependentTests(unittest.TestCase):
     def start(self):
         return subject.IndependentSnapshot(self.task,self.tools,None,['docker'],9999999999,replay=True)
 
+    def start_recording(self):
+        return subject.IndependentSnapshot(self.task,self.tools,None,['docker'],9999999999,replay=False)
+
     def test_unstaged_project_python_rejects_before_starting_snapshot_children(self):
         tools = dict(self.tools)
         tools['python3'] = '/usr/bin/python3'
@@ -63,6 +66,19 @@ class IndependentTests(unittest.TestCase):
         self.assertEqual(self.prep.stdin.writes,[b'CLEANUP\n'])
         self.sidecar.remove.assert_called_once_with(force=False)
         self.journal.declare.assert_called_once_with('containers',self.task.attempt+'-snapshot-custody')
+
+    def test_recording_rejects_uncaptured_state_before_custody_is_accepted(self):
+        with patch.object(subject, 'require_captured_container_state', side_effect=subject.ExecutionError('outside its captured roots')):
+            with self.assertRaisesRegex(subject.ExecutionError, 'outside its captured roots'):
+                self.start_recording()
+        self.assertTrue(self.side.stdin.closed and self.prep.stdin.closed)
+
+    def test_recording_rechecks_uncaptured_state_before_export(self):
+        with patch.object(subject, 'require_captured_container_state', side_effect=[None, subject.ExecutionError('outside its captured roots')]) as audit:
+            owner=self.start_recording()
+            with self.assertRaisesRegex(subject.ExecutionError, 'outside its captured roots'):
+                owner.close()
+        self.assertEqual(audit.call_count, 2)
 
     def test_cpu_allocation_is_applied_and_verified_before_start(self):
         self.task.workspace.cpu_set = '1,3'
