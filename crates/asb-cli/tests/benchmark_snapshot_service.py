@@ -438,6 +438,22 @@ class SnapshotServiceTest(unittest.TestCase):
         service.finish()
         self.assertEqual(applied,[2,3])
 
+    def test_replay_applies_the_final_snapshot_after_all_tool_boundaries(self):
+        applied=[]
+        service=SnapshotReplay([('tool',2)],applied.append,finalize=lambda:applied.append(3))
+        self.assertEqual(service.marker('end','tool'),2)
+        service.finish()
+        self.assertEqual(applied,[2,3])
+
+    def test_replay_never_applies_the_final_snapshot_after_a_boundary_failure(self):
+        finalized=[]
+        service=SnapshotReplay([('first',2)],lambda _:None,finalize=lambda:finalized.append(True))
+        with self.assertRaisesRegex(ValueError,'differs'):
+            service.marker('end','other')
+        with self.assertRaisesRegex(RuntimeError,'unconsumed or failed'):
+            service.finish()
+        self.assertEqual(finalized,[])
+
     def test_replay_fails_a_missing_predecessor_at_its_order_deadline(self):
         service=SnapshotReplay([('first',2),('second',3)],lambda _:None,order_wait_seconds=.01)
         with self.assertRaisesRegex(TimeoutError,'order did not converge'):
@@ -582,8 +598,8 @@ class SnapshotServiceTest(unittest.TestCase):
                 def prepare(self,_source,*_args,**_kwargs):return workspace
                 def restore_baseline(self,_baseline):return workspace
                 def close(self):closed.append(True)
-            def replay(boundaries,apply):
-                service=SnapshotReplay(boundaries,apply);wait=service.changed.wait
+            def replay(boundaries,apply,order_wait_seconds=None,finalize=None):
+                service=SnapshotReplay(boundaries,apply,finalize=finalize);wait=service.changed.wait
                 def observed_wait(timeout=None):waiting.set();return wait(timeout)
                 service.changed.wait=observed_wait
                 return service
@@ -596,10 +612,13 @@ class SnapshotServiceTest(unittest.TestCase):
             args=['--target',str(workspace),'--root',str(root/'storage'),'--socket',str(path),
                   '--output',str(root/'out'),'--btrfs','btrfs','--mkfs','mkfs',
                   '--rsync','rsync','--size','1024','--replay-archive',str(root/'archive')]
+            class Applier:
+                def __call__(self,_sequence):pass
+                def apply_final(self):pass
             try:
                 with patch.object(asb_snapshot_guest,'SnapshotWorkspace',Workspace), \
                      patch.object(asb_snapshot_guest,'receive_archive',return_value=[('first',2),('second',3)]), \
-                     patch.object(asb_snapshot_guest,'SnapshotApplier',return_value=lambda _:None), \
+                     patch.object(asb_snapshot_guest,'SnapshotApplier',return_value=Applier()), \
                      patch.object(asb_snapshot_guest,'SnapshotReplay',side_effect=replay), \
                      patch.object(asb_snapshot_guest.subprocess,'run'), \
                      patch.object(asb_snapshot_guest.sys,'stdin',Input()):
@@ -623,9 +642,12 @@ class SnapshotServiceTest(unittest.TestCase):
                   '--output',str(root/'out'),'--btrfs','btrfs','--mkfs','mkfs',
                   '--rsync','rsync','--replay-archive',str(root/'archive')]
             output=io.StringIO()
+            class Applier:
+                def __call__(self,_sequence):pass
+                def apply_final(self):pass
             with patch.object(asb_snapshot_guest,'SnapshotWorkspace',Workspace), \
                  patch.object(asb_snapshot_guest,'receive_archive',return_value=[]), \
-                 patch.object(asb_snapshot_guest,'SnapshotApplier',return_value=lambda _:None), \
+                 patch.object(asb_snapshot_guest,'SnapshotApplier',return_value=Applier()), \
                  patch.object(asb_snapshot_guest.subprocess,'run'), \
                  patch.object(asb_snapshot_guest.sys,'stdin',io.StringIO('STOP\n')), \
                  patch.object(asb_snapshot_guest.sys,'stdout',output):
@@ -671,6 +693,16 @@ class SnapshotServiceTest(unittest.TestCase):
                 SnapshotApplier(store,workspace,['rsync'])(2)
             self.assertGreaterEqual(run.call_count,3)
             self.assertTrue(all('timeout' not in call.kwargs for call in run.call_args_list))
+
+    def test_snapshot_replay_applier_uses_the_next_snapshot_as_final_state(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            with patch('asb_snapshot_service.subprocess.run') as run:
+                SnapshotApplier(store,workspace,['rsync']).apply_final()
+            self.assertEqual(run.call_args.args[0][-2:],
+                             [str(store/'snapshot-00000002')+'/',str(workspace)+'/'])
 
     def test_snapshot_replay_accepts_only_matching_preapplied_file_additions(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:

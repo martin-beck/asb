@@ -66,7 +66,8 @@ def custody(args):
         if sys.stdin.readline() != 'START\n':
             raise RuntimeError('snapshot custody identity was not accepted')
     if args.replay_archive:
-        service = SnapshotReplay(load_replay_boundaries(store), SnapshotApplier(store, mounted, [args.rsync]))
+        applier = SnapshotApplier(store, mounted, [args.rsync])
+        service = SnapshotReplay(load_replay_boundaries(store), applier, finalize=applier.apply_final)
     else:
         service = SnapshotService(mounted, store, [args.btrfs])
     server = MarkerServer(args.socket, service)
