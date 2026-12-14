@@ -20,6 +20,7 @@ ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'crates/asb-cli/assets/benchmarks'))
 from asb_snapshot_service import MarkerServer,SnapshotService,SnapshotReplay,SnapshotApplier
 import asb_snapshot_service
+import asb_snapshot_control
 import asb_snapshot_send
 import asb_snapshot_handoff
 from asb_snapshot_workspace import replay_roots
@@ -480,6 +481,14 @@ class SnapshotServiceTest(unittest.TestCase):
             with self.assertRaisesRegex(ExecutionError,'outside its captured roots'):
                 require_captured_container_state(['docker'],'fixture',['/app'],'changed',baseline)
 
+    def test_native_snapshot_mutation_audit_allows_only_declared_volatile_runtime_state(self):
+        records=iter([
+            ('A',PurePosixPath('/opt/asb-private/attempt/agent-result.json')),
+            ('A',PurePosixPath('/opt/asb-private/agent-state/pi/config/session.json')),
+        ])
+        with patch('asb_snapshot_control._container_mutations',return_value=records):
+            require_captured_container_state(['docker'],'fixture',['/app'],'changed',{})
+
     def test_native_snapshot_runtime_identity_rejects_a_changed_staged_file(self):
         baseline={'schema_version':1,'digest':'0'*64,'bytes':1,'nodes':1}
         changed={'schema_version':1,'digest':'1'*64,'bytes':1,'nodes':1}
@@ -506,10 +515,11 @@ class SnapshotServiceTest(unittest.TestCase):
         verify.assert_called_once_with(['docker'],'fixture-container',identity,b'k'*32)
 
     def test_native_snapshot_runtime_identity_is_stable_for_the_same_controller_key(self):
-        with patch('asb_snapshot_control._archive_identity',return_value=(b'x'*32,1,1)):
+        with patch('asb_snapshot_control._archive_identity',return_value=(b'x'*32,1,1)) as archive:
             first=runtime_identity(['docker'],'fixture',b'k'*32)
             self.assertEqual(runtime_identity(['docker'],'fixture',b'k'*32), first)
             self.assertEqual((first['bytes'],first['nodes']),(3,3))
+        self.assertEqual(archive.call_args.args[4], asb_snapshot_control._VOLATILE_RUNTIME_ROOTS)
 
     def test_native_snapshot_mutation_audit_rejects_foreign_readiness_state(self):
         records=iter([('A',PurePosixPath('/usr/local/lib/task-package'))])
