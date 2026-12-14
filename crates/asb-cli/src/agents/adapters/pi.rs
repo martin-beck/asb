@@ -236,6 +236,13 @@ fn summary_artifacts(document: &serde_json::Value) -> Result<SummaryArtifacts, S
             .map_err(|_| "Pi terminal summary has malformed semantic operations".to_owned())?,
         None => Vec::new(),
     };
+    if operations.iter().any(
+        |operation: &crate::measurements::turns::SemanticOperation| {
+            operation.source != "pi-extension-turn-end-v1"
+        },
+    ) {
+        return Err("Pi terminal summary has an invalid semantic operation source".into());
+    }
     if let Some(value) = document.get("usage_complete") {
         match value.as_bool() {
             Some(false) => {
@@ -562,6 +569,14 @@ handlers.agent_end();
         ] {
             assert!(super::summary_artifacts(&summary).is_err());
         }
+    }
+
+    #[test]
+    fn terminal_summary_rejects_another_adapters_operation_source() {
+        let summary = serde_json::json!({"schema_version":1,"completed":true,"steps":1,
+            "usage_complete":false,"semantic_operations":[{"id":"turn-1","turn":1,
+            "parent":null,"kind":"agent.turn","source":"opencode-step-finish-v1"}]});
+        assert!(super::summary_artifacts(&summary).is_err());
     }
 
     #[test]

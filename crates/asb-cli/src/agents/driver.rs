@@ -1004,6 +1004,9 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
             || crate::launch::TargetLaunch::direct(&command),
             |route| route.target(&command),
         );
+        let target = super::find(&request.config.agent).map_or(target.clone(), |adapter| {
+            adapter.measurement_target(&target)
+        });
         session.agent_launch_prepared(&target);
         if agent_route.is_none() {
             session.attach_pid(std::process::id()).map_err(Error::Run)?;
@@ -1246,8 +1249,9 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
             !transcript_truncated,
         ),
         token_usage: usage,
-        steps: adapter
-            .step_count(&stdout, &stderr)
+        steps: (!transcript_truncated)
+            .then(|| adapter.step_count(&stdout, &stderr))
+            .flatten()
             .or_else(|| adapter.guest_step_count(&request.run_dir)),
         // Large replay sidecars must cross the guest boundary as verified
         // files.  Embedding their byte vectors would base64-expand them into

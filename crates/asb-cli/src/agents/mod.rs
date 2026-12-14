@@ -228,6 +228,13 @@ pub(crate) trait AgentAdapter: Sync {
     fn process(&self, executable: &str) -> Result<crate::launch::ProcessLaunch, Error> {
         Ok(crate::launch::ProcessLaunch::new(executable))
     }
+    /// Adapter-declared client identity when its launch uses a supervisor.
+    fn measurement_target(
+        &self,
+        target: &crate::launch::TargetLaunch,
+    ) -> crate::launch::TargetLaunch {
+        target.clone()
+    }
     /// The identity used for the client process inside an owned workload
     /// container.  Most clients accept the workload default; clients which
     /// refuse unattended operation as root opt into the isolated non-root
@@ -624,6 +631,7 @@ type FinalResponseHook = fn(&str, &Path) -> Option<String>;
 type ArtifactFinalResponseHook = fn(&str, &FrozenArtifacts, &Path, bool) -> Option<String>;
 type GuestArtifactAnswerHook = fn(&str, &FrozenArtifacts) -> bool;
 type ProcessHook = fn(&str) -> Result<crate::launch::ProcessLaunch, Error>;
+type MeasurementTargetHook = fn(&crate::launch::TargetLaunch) -> crate::launch::TargetLaunch;
 type StepCountHook = fn(&str, &str) -> Option<u64>;
 type ToolCallCountHook = fn(&str, &str) -> Option<usize>;
 type GuestStepCountHook = fn(&Path) -> Option<u64>;
@@ -695,6 +703,7 @@ pub(super) struct StaticAdapter {
     artifact_final_response: Option<ArtifactFinalResponseHook>,
     guest_artifact_answer: Option<GuestArtifactAnswerHook>,
     process: Option<ProcessHook>,
+    measurement_target: Option<MeasurementTargetHook>,
     step_count: Option<StepCountHook>,
     tool_call_count: Option<ToolCallCountHook>,
     guest_step_count: Option<GuestStepCountHook>,
@@ -762,6 +771,7 @@ impl StaticAdapter {
             artifact_final_response: None,
             guest_artifact_answer: None,
             process: None,
+            measurement_target: None,
             step_count: None,
             tool_call_count: None,
             guest_step_count: None,
@@ -932,6 +942,10 @@ impl StaticAdapter {
         self.step_count = Some(hook);
         self
     }
+    pub(super) const fn with_measurement_target(mut self, hook: MeasurementTargetHook) -> Self {
+        self.measurement_target = Some(hook);
+        self
+    }
     pub(super) const fn with_tool_call_count(mut self, hook: ToolCallCountHook) -> Self {
         self.tool_call_count = Some(hook);
         self
@@ -1098,6 +1112,13 @@ impl AgentAdapter for StaticAdapter {
             || Ok(crate::launch::ProcessLaunch::new(executable)),
             |hook| hook(executable),
         )
+    }
+    fn measurement_target(
+        &self,
+        target: &crate::launch::TargetLaunch,
+    ) -> crate::launch::TargetLaunch {
+        self.measurement_target
+            .map_or_else(|| target.clone(), |hook| hook(target))
     }
     fn execution_identity(&self) -> ExecutionIdentity {
         self.execution_identity

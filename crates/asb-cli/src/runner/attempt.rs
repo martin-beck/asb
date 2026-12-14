@@ -1351,6 +1351,10 @@ fn sealed_step_count(guest: Option<u64>, adapter: Option<u64>) -> Option<u64> {
     guest.or(adapter)
 }
 
+fn turn_step_mismatch(observed: Option<u64>, boundary_count: u64) -> bool {
+    observed.is_some_and(|count| count != boundary_count)
+}
+
 impl<'a> CompletedAttempt<'a> {
     fn finalize(
         self,
@@ -1538,6 +1542,35 @@ impl<'a> CompletedAttempt<'a> {
             adapter_artifacts
                 .errors
                 .extend(guest.adapter_errors.clone());
+        }
+        // Compare adapter-owned boundaries with the independently captured
+        // client counter whenever that counter is available and complete.
+        if let Some(boundaries) = &adapter_artifacts.turns {
+            let observed = settled
+                .evidence
+                .guest
+                .as_ref()
+                .filter(|guest| !guest.transcript_truncated)
+                .and_then(|guest| guest.steps)
+                .or_else(|| {
+                    (settled.evidence.guest.is_none() && settled.evidence.capture_complete)
+                        .then(|| {
+                            agents::find(&config.agent).and_then(|adapter| {
+                                adapter.step_count(
+                                    &String::from_utf8_lossy(&settled.evidence.output.stdout),
+                                    &String::from_utf8_lossy(&settled.evidence.output.stderr),
+                                )
+                            })
+                        })
+                        .flatten()
+                });
+            if turn_step_mismatch(observed, boundaries.total_turns) {
+                adapter_artifacts.errors.push(
+                    "agent turn evidence disagrees with the completed client step count".into(),
+                );
+                adapter_artifacts.turns = None;
+                adapter_artifacts.operations.clear();
+            }
         }
         for error in &adapter_artifacts.errors {
             settled.issues.run_error(error.clone());
@@ -2405,5 +2438,12 @@ mod tests {
         assert_eq!(sealed_step_count(None, Some(3)), Some(3));
         assert_eq!(sealed_step_count(Some(2), Some(3)), Some(2));
         assert_eq!(sealed_step_count(None, None), None);
+    }
+
+    #[test]
+    fn turn_counts_reject_an_independent_disagreement() {
+        assert!(super::turn_step_mismatch(Some(2), 3));
+        assert!(!super::turn_step_mismatch(Some(3), 3));
+        assert!(!super::turn_step_mismatch(None, 3));
     }
 }

@@ -905,22 +905,38 @@ impl Totals {
             self.admitted.clear();
             return;
         }
-        if process_tree_memory
-            && (self.excluded_images.is_empty()
-                || ProcessImage::read(root.pid)
-                    .is_none_or(|image| self.excluded_images.contains(&image)))
-        {
-            // The gated principal initially still has its ASB parent's image.
-            // Observe RSS only after the actual application image is visible.
+        if process_tree_memory && self.excluded_images.is_empty() {
             return;
         }
+        // A supervisor may remain the gated root. Anchor memory to the
+        // declared client, not to unrelated siblings below that supervisor.
+        let application_root = if process_tree_memory
+            && ProcessImage::read(root.pid)
+                .is_none_or(|image| self.excluded_images.contains(&image))
+        {
+            let Some(identity) = identity else { return };
+            let matches: Vec<_> = measurements::process_tree_pids(root.pid)
+                .into_iter()
+                .filter_map(measurements::ProcessIdentity::read)
+                .filter(|candidate| candidate.in_tree(root))
+                .filter(|candidate| {
+                    identity.matches(&PathBuf::from(format!("/proc/{}", candidate.pid)))
+                })
+                .collect();
+            if matches.len() != 1 {
+                return;
+            }
+            matches[0]
+        } else {
+            root
+        };
         let mut rss = 0u64;
         let mut observed = BTreeSet::new();
-        for pid in measurements::process_tree_pids(root.pid) {
+        for pid in measurements::process_tree_pids(application_root.pid) {
             let Some(generation) = measurements::ProcessIdentity::read(pid) else {
                 continue;
             };
-            if !generation.in_tree(root) {
+            if !generation.in_tree(application_root) || !application_root.in_tree(root) {
                 continue;
             }
             let proc = PathBuf::from(format!("/proc/{pid}"));
@@ -945,7 +961,8 @@ impl Totals {
                 continue;
             };
             if generation.start_time_ticks != start
-                || !generation.in_tree(root)
+                || !generation.in_tree(application_root)
+                || !application_root.in_tree(root)
                 || (!process_tree_memory
                     && !identity.is_some_and(|identity| self.matches_process(&proc, key, identity)))
             {
@@ -963,7 +980,7 @@ impl Totals {
         // census. Missing, reparented, reused or changed-executable tasks must
         // qualify their entry point again if they later reappear.
         self.admitted = observed.clone();
-        if !observed.is_empty() && root.matches() {
+        if !observed.is_empty() && application_root.in_tree(root) {
             if self.turn_gauges.len() < 4096
                 && let Some((start_ns, end_ns)) = read_before.zip(measurements::monotonic_ns())
             {
@@ -1411,6 +1428,82 @@ mod tests {
         drop(capture);
         drop(child);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn memory_samples_application_below_an_excluded_supervisor() {
+        use std::process::{Command, Stdio};
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-memory-")
+                .unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "collectors::adapters::agent_processes::tests::supervisor_fixture_entry",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        let mut child = FixtureChild(command.spawn().unwrap());
+        let mut capture =
+            Session::start_in_execution_namespace(&root.join("capture"), &["agent-memory".into()])
+                .unwrap();
+        let client = crate::launch::TargetLaunch::direct(&Command::new("/bin/sleep"));
+        capture.agent_launch_prepared(&client);
+        capture.attach_pid(child.0.id()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // Samples are owned by the sampler until it is stopped; allow the
+            // fixture time to start before final collection.
+            if measurements::process_tree_pids(child.0.id()).len() >= 3 {
+                break;
+            }
+        }
+        // Take an explicit sample after both children exist; the background
+        // sampler is exercised separately and may run late under test load.
+        let process = measurements::ProcessIdentity::read(child.0.id()).unwrap();
+        let identity = capture.state::<State<true>>().borrow().identity.clone();
+        let mut sample = Totals {
+            excluded_images: vec![ProcessImage::read(std::process::id()).unwrap()],
+            ..Totals::default()
+        };
+        sample.sample(process, identity.as_ref(), true);
+        assert_eq!(
+            sample.seen.len(),
+            1,
+            "unrelated sibling must not be included"
+        );
+        assert!(sample.peak_rss_kib > 0);
+        AgentProcesses::<true>.finish(&mut capture).unwrap();
+        drop(capture);
+        drop(child.0.stdin.take());
+        let _ = child.0.wait();
+        drop(child);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for supervised process-tree sampling"]
+    #[cfg(target_os = "linux")]
+    fn supervisor_fixture_entry() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut unrelated = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = String::new();
+        let _ = std::io::stdin().read_line(&mut input);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        unrelated.kill().unwrap();
+        unrelated.wait().unwrap();
     }
 
     #[test]

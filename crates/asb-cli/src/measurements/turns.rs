@@ -205,6 +205,7 @@ pub(crate) struct Turn {
 }
 
 const PI_OPERATION_SOURCE: &str = "pi-extension-turn-end-v1";
+const OPENCODE_OPERATION_SOURCE: &str = "opencode-step-finish-v1";
 const MAX_TOOLS_PER_TURN: u64 = 64;
 const MAX_OPERATION_DOCUMENT_RECORDS: usize = 65_536;
 const MAX_OPERATION_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
@@ -568,24 +569,25 @@ pub(crate) struct SemanticOperation {
 
 impl SemanticOperation {
     fn validate(&self, boundaries: &Boundaries) -> Result<(), String> {
-        if self.source != PI_OPERATION_SOURCE
-            || !matches!(
-                self.kind.as_str(),
-                "agent.turn"
-                    | "model.response"
-                    | "tool.call"
-                    | "filesystem.read"
-                    | "filesystem.write"
-                    | "process.execute"
-                    | "network.request"
-                    | "source_control.operation"
-                    | "package.install"
-                    | "build.execute"
-                    | "test.execute"
-                    | "agent.delegate"
-                    | "other"
-            )
-            || !boundaries.turns.iter().any(|turn| turn.index == self.turn)
+        if !matches!(
+            self.source.as_str(),
+            PI_OPERATION_SOURCE | OPENCODE_OPERATION_SOURCE
+        ) || !matches!(
+            self.kind.as_str(),
+            "agent.turn"
+                | "model.response"
+                | "tool.call"
+                | "filesystem.read"
+                | "filesystem.write"
+                | "process.execute"
+                | "network.request"
+                | "source_control.operation"
+                | "package.install"
+                | "build.execute"
+                | "test.execute"
+                | "agent.delegate"
+                | "other"
+        ) || !boundaries.turns.iter().any(|turn| turn.index == self.turn)
         {
             return Err(
                 "semantic operation has an unsupported kind, malformed identity or unknown turn"
@@ -771,7 +773,7 @@ fn validate_operation_document_record_count(
     Ok(())
 }
 
-fn validate_semantic_operations(
+pub(crate) fn validate_semantic_operations(
     operations: &[SemanticOperation],
     boundaries: &Boundaries,
 ) -> Result<(), String> {
@@ -780,6 +782,13 @@ fn validate_semantic_operations(
     }
     if operations.len() > MAX_OPERATION_DOCUMENT_RECORDS {
         return Err("semantic operation stream exceeds the document record limit".into());
+    }
+    let source = &operations[0].source;
+    if operations
+        .iter()
+        .any(|operation| &operation.source != source)
+    {
+        return Err("semantic operation sources must match within an execution".into());
     }
     let mut ids = std::collections::BTreeMap::new();
     for operation in operations {
@@ -832,8 +841,7 @@ fn validate_semantic_operations(
             })
         {
             return Err(
-                "Pi semantic operations require one root and one model response per raw turn"
-                    .into(),
+                "Semantic operations require one root and one model response per raw turn".into(),
             );
         }
         let mut tools = 0u64;
@@ -842,9 +850,7 @@ fn validate_semantic_operations(
             match operation.kind.as_str() {
                 "agent.turn" => {
                     if operation.id != root_id || operation.parent.is_some() {
-                        return Err(
-                            "Pi agent-turn operation has an invalid identity or parent".into()
-                        );
+                        return Err("Agent-turn operation has an invalid identity or parent".into());
                     }
                 }
                 "model.response" => {
@@ -852,7 +858,7 @@ fn validate_semantic_operations(
                         || operation.parent.as_deref() != Some(root_id.as_str())
                     {
                         return Err(
-                            "Pi model-response operation has an invalid identity or parent".into(),
+                            "Model-response operation has an invalid identity or parent".into()
                         );
                     }
                 }
@@ -860,17 +866,17 @@ fn validate_semantic_operations(
                     tools = tools.saturating_add(1);
                     let Some(suffix) = operation.id.strip_prefix(&format!("{root_id}-tool-"))
                     else {
-                        return Err("Pi tool operation has an invalid stable identity".into());
+                        return Err("Tool operation has an invalid stable identity".into());
                     };
                     let Some(ordinal) = suffix.parse::<u64>().ok() else {
-                        return Err("Pi tool operation has an invalid stable identity".into());
+                        return Err("Tool operation has an invalid stable identity".into());
                     };
                     if suffix != ordinal.to_string()
                         || !(1..=MAX_TOOLS_PER_TURN).contains(&ordinal)
                         || !tool_ordinals.insert(ordinal)
                         || operation.parent.as_deref() != Some(root_id.as_str())
                     {
-                        return Err("Pi tool operation has an invalid ordinal or parent".into());
+                        return Err("Tool operation has an invalid ordinal or parent".into());
                     }
                 }
             }
@@ -878,7 +884,7 @@ fn validate_semantic_operations(
         let expected_tools = turn.tool_calls.unwrap_or(0);
         let expected_ordinals = (1..=expected_tools).collect::<std::collections::BTreeSet<_>>();
         if expected_tools != tools || tool_ordinals != expected_ordinals {
-            return Err("Pi semantic tool operation count disagrees with the raw turn".into());
+            return Err("Semantic tool operation count disagrees with the raw turn".into());
         }
     }
     Ok(())
@@ -1392,6 +1398,13 @@ mod tests {
         let mut valid = profile(1);
         valid.extend(profile(2));
         assert!(validate_semantic_operations(&valid, &boundaries).is_ok());
+        let mut opencode = valid.clone();
+        for operation in &mut opencode {
+            operation.source = OPENCODE_OPERATION_SOURCE.into();
+        }
+        assert!(validate_semantic_operations(&opencode, &boundaries).is_ok());
+        opencode[0].source = PI_OPERATION_SOURCE.into();
+        assert!(validate_semantic_operations(&opencode, &boundaries).is_err());
         let mut unknown = valid.clone();
         unknown[0].kind = "filesystem.mount".into();
         assert!(validate_semantic_operations(&unknown, &boundaries).is_err());
