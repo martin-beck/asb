@@ -92,92 +92,35 @@ impl AuxiliaryService {
     /// Classify an early service exit without publishing its private output.
     pub(crate) fn early_exit(&mut self) -> Option<String> {
         let status = self.child.try_wait().ok().flatten()?;
-        let diagnostic = self
-            .diagnostics
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap_or_default();
-        let text = String::from_utf8_lossy(&diagnostic);
-        let reason = if text.contains("EPIPE") {
-            "broken pipe"
-        } else if text.contains("ECONNRESET") {
-            "connection reset"
-        } else if text.contains("ERR_UNHANDLED_REJECTION")
-            || text.contains("UnhandledPromiseRejection")
-        {
-            "unhandled promise rejection"
-        } else if text.contains("out of memory") || text.contains("heap out of memory") {
-            "out of memory"
-        } else if text.contains("TypeError") {
-            "type error"
-        } else if text.contains("SyntaxError") {
-            "syntax error"
-        } else {
-            "unclassified error"
-        };
-        #[cfg(unix)]
-        let termination = {
-            use std::os::unix::process::ExitStatusExt;
-            status.code().map_or_else(
-                || format!("signal {}", status.signal().unwrap_or_default()),
-                |code| format!("exit {code}"),
-            )
-        };
-        #[cfg(not(unix))]
-        let termination = format!("exit {}", status.code().unwrap_or_default());
+        let reason = early_exit_reason(&self.diagnostic());
         Some(format!(
-            "adapter auxiliary service exited early ({termination}; {reason})"
+            "adapter auxiliary service exited early ({}; {reason})",
+            termination(&status)
         ))
     }
     pub(crate) fn settle(&mut self) -> Result<(), Error> {
-        self.child
+        if let Some(status) = self.child.try_wait().map_err(crate::io_error)? {
+            return Err(self.settlement_exit(status));
+        }
+        let write_result = self
+            .child
             .stdin
             .take()
             .ok_or_else(|| Error::Run("adapter service settlement channel is unavailable".into()))?
-            .write_all(b"S\n")
-            .map_err(|_| Error::Run("adapter service settlement failed".into()))?;
+            .write_all(b"S\n");
+        if write_result.is_err() {
+            return Err(self.settlement_write_failure());
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(status) = self.child.try_wait().map_err(crate::io_error)? {
                 return if status.success() {
                     Ok(())
                 } else {
-                    let diagnostic = self
-                        .diagnostics
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap_or_default();
-                    let text = String::from_utf8_lossy(&diagnostic);
-                    let reason = if text.contains("payload exceeds supported bounds") {
-                        "native tool exchanges exceed the current recording size limit"
-                    } else if text
-                        .contains("Claude WebFetch proxy has unconsumed recorded responses")
-                    {
-                        "Claude WebFetch replay left recorded responses unconsumed"
-                    } else if text
-                        .contains("Claude WebFetch proxy request has no recorded response")
-                    {
-                        "Claude WebFetch replay requested a response absent from its recording"
-                    } else if text.contains("Claude WebFetch tunnel has no recorded target") {
-                        "Claude WebFetch replay requested a tunnel absent from its recording"
-                    } else if text.contains("Claude WebFetch proxy TLS failed") {
-                        "Claude WebFetch replay TLS connection failed"
-                    } else if text.contains("Claude WebFetch TLS request is malformed")
-                        || text.contains("Claude WebFetch proxy request is malformed")
-                        || text.contains("Claude WebFetch tunnel target is malformed")
-                    {
-                        "Claude WebFetch replay received a malformed request"
-                    } else if text.contains("Native tool replay left tool calls incomplete") {
-                        "native tool replay left recorded calls incomplete"
-                    } else if text.contains("unfinished") {
-                        "native tool calls were left unfinished"
-                    } else if text.contains("exchange count is invalid") {
-                        "native tool recording had no supported exchanges or too many exchanges"
-                    } else if text.contains("not representable as JSON") {
-                        "a native tool exchange could not be represented"
-                    } else {
-                        "inspect the retained guest and snapshot diagnostics"
-                    };
+                    let reason = settlement_reason(&self.diagnostic());
                     Err(Error::Run(format!(
-                        "adapter auxiliary service did not settle: {reason}"
+                        "adapter auxiliary service did not settle ({}): {reason}",
+                        termination(&status)
                     )))
                 };
             }
@@ -188,6 +131,94 @@ impl AuxiliaryService {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn diagnostic(&self) -> Vec<u8> {
+        self.diagnostics
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default()
+    }
+
+    fn settlement_write_failure(&mut self) -> Error {
+        match self.child.try_wait() {
+            Ok(Some(status)) => self.settlement_exit(status),
+            Ok(None) | Err(_) => Error::Run("adapter service settlement channel failed".into()),
+        }
+    }
+
+    fn settlement_exit(&mut self, status: std::process::ExitStatus) -> Error {
+        let reason = early_exit_reason(&self.diagnostic());
+        Error::Run(format!(
+            "adapter auxiliary service exited before settlement ({}; {reason})",
+            termination(&status)
+        ))
+    }
+}
+
+fn early_exit_reason(diagnostic: &[u8]) -> &'static str {
+    let text = String::from_utf8_lossy(diagnostic);
+    if text.contains("EPIPE") {
+        "broken pipe"
+    } else if text.contains("ECONNREFUSED") || text.contains("connection refused") {
+        "connection refused"
+    } else if text.contains("ECONNRESET") {
+        "connection reset"
+    } else if text.contains("ERR_UNHANDLED_REJECTION") || text.contains("UnhandledPromiseRejection")
+    {
+        "unhandled promise rejection"
+    } else if text.contains("out of memory") || text.contains("heap out of memory") {
+        "out of memory"
+    } else if text.contains("TypeError") {
+        "type error"
+    } else if text.contains("SyntaxError") {
+        "syntax error"
+    } else {
+        "unclassified error"
+    }
+}
+
+fn settlement_reason(diagnostic: &[u8]) -> &'static str {
+    let text = String::from_utf8_lossy(diagnostic);
+    if text.contains("payload exceeds supported bounds") {
+        "native tool exchanges exceed the current recording size limit"
+    } else if text.contains("Claude WebFetch proxy has unconsumed recorded responses") {
+        "Claude WebFetch replay left recorded responses unconsumed"
+    } else if text.contains("Claude WebFetch proxy request has no recorded response") {
+        "Claude WebFetch replay requested a response absent from its recording"
+    } else if text.contains("Claude WebFetch tunnel has no recorded target") {
+        "Claude WebFetch replay requested a tunnel absent from its recording"
+    } else if text.contains("Claude WebFetch proxy TLS failed") {
+        "Claude WebFetch replay TLS connection failed"
+    } else if text.contains("Claude WebFetch TLS request is malformed")
+        || text.contains("Claude WebFetch proxy request is malformed")
+        || text.contains("Claude WebFetch tunnel target is malformed")
+    {
+        "Claude WebFetch replay received a malformed request"
+    } else if text.contains("Native tool replay left tool calls incomplete") {
+        "native tool replay left recorded calls incomplete"
+    } else if text.contains("unfinished") {
+        "native tool calls were left unfinished"
+    } else if text.contains("exchange count is invalid") {
+        "native tool recording had no supported exchanges or too many exchanges"
+    } else if text.contains("not representable as JSON") {
+        "a native tool exchange could not be represented"
+    } else {
+        "inspect the retained guest and snapshot diagnostics"
+    }
+}
+
+fn termination(status: &std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.code().map_or_else(
+            || format!("signal {}", status.signal().unwrap_or_default()),
+            |code| format!("exit {code}"),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!("exit {}", status.code().unwrap_or_default())
     }
 }
 impl Drop for AuxiliaryService {
@@ -256,6 +287,22 @@ mod tests {
         let mut service = AuxiliaryService::start(&mut command).unwrap();
         let error = service.settle().unwrap_err().to_string();
         assert!(error.contains("size limit"));
+        assert!(!error.contains("private-value"));
+    }
+
+    #[test]
+    fn settlement_write_reports_a_sanitized_service_exit() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'READY\\n'; printf 'Error: ECONNREFUSED private-value\\n' >&2; exit 42",
+        ]);
+        let mut service = AuxiliaryService::start(&mut command).unwrap();
+        service.child().wait().unwrap();
+        let error = service.settle().unwrap_err().to_string();
+        assert!(error.contains("exited before settlement"));
+        assert!(error.contains("exit 42"));
+        assert!(error.contains("connection refused"));
         assert!(!error.contains("private-value"));
     }
     #[test]
