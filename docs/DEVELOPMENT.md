@@ -199,12 +199,16 @@ replay rejects a different layout. Replay creates its writable workspace as a
 Btrfs snapshot of the received baseline, sharing unchanged data instead of
 copying the prepared workspace and then overwriting it. Snapshot streams are
 received directly from the retained archive, avoiding a second extracted copy.
-Before publishing a native snapshot recording, ASB verifies the bounded
-container mutation set at both snapshot readiness and settlement. Any path
-outside the declared snapshot roots and ASB's private runtime directories fails
-the recording rather than producing a cassette that can replay tool messages
-but not the task state. A workload that legitimately mutates another directory
-must provide that directory as a workload-owned capture scope.
+Before publishing a native snapshot recording, ASB captures a bounded,
+path-only Docker mutation baseline at snapshot readiness, after its private
+runtime staging and before the agent is released. Settlement streams the
+mutation listing again and rejects every path outside the declared snapshot
+roots unless it exactly matches that baseline. This admits the established ASB
+runtime without permanently exempting it: a new agent-created path under the
+staged runtime is rejected. The staged runtime roots also have a bounded
+controller-side keyed content identity at readiness and settlement, so overwriting an already staged
+path rejects the recording. A workload that legitimately mutates another
+directory must provide that directory as a workload-owned capture scope.
 The experimental guest supervisor also accepts `--direct-send` to run Btrfs
 send in a bounded helper using the Linux ioctl interface. This is intended for
 future separate-PID custody where the guest's `/proc/self` is unavailable; the

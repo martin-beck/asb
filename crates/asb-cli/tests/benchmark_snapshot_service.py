@@ -26,7 +26,9 @@ from asb_snapshot_workspace import replay_roots
 from asb_snapshot_guest import unpack_streams
 import asb_snapshot_guest
 from asb_snapshot_control import (GuestSnapshot, settle_on_exit, required_tools,
-                                  container_mutations, uncaptured_mutations)
+                                  _parse_mutation_line, capture_mutation_baseline,
+                                  require_captured_container_state, require_runtime_identity,
+                                  runtime_identity, uncaptured_mutations)
 from asb_execution import ExecutionError
 
 SCRATCH=ROOT/'target'/'snapshot-service-tests'
@@ -388,7 +390,8 @@ class SnapshotServiceTest(unittest.TestCase):
             tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
                    'python3':'/opt/asb-private/tools/python3/python3'}
             with patch('asb_snapshot_control.upload'), \
-                 patch('asb_snapshot_control.container_mutations',return_value={}), \
+                 patch('asb_snapshot_control.capture_mutation_baseline',return_value={}), \
+                 patch('asb_snapshot_control.runtime_identity',return_value={'schema_version':1,'digest':'0'*64,'bytes':0,'nodes':0}), \
                  patch('asb_snapshot_control.selectors.DefaultSelector') as selectors, \
                  patch('asb_snapshot_control.subprocess.Popen',return_value=process) as popen:
                 selectors.return_value.__enter__.return_value.select.return_value=[True]
@@ -404,7 +407,8 @@ class SnapshotServiceTest(unittest.TestCase):
             tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
                    'python3':'/opt/asb-private/tools/python3/python3'}
             with patch('asb_snapshot_control.upload'), \
-                 patch('asb_snapshot_control.container_mutations',return_value={}), \
+                 patch('asb_snapshot_control.capture_mutation_baseline',return_value={}), \
+                 patch('asb_snapshot_control.runtime_identity',return_value={'schema_version':1,'digest':'0'*64,'bytes':0,'nodes':0}), \
                  patch('asb_snapshot_control.selectors.DefaultSelector') as selectors, \
                  patch('asb_snapshot_control.subprocess.Popen',return_value=process) as popen:
                 selectors.return_value.__enter__.return_value.select.return_value=[True]
@@ -428,19 +432,100 @@ class SnapshotServiceTest(unittest.TestCase):
                          [PurePosixPath('/usr/local/lib/task-package')])
 
     def test_native_snapshot_mutation_audit_rejects_malformed_docker_output(self):
-        with patch('asb_snapshot_control._bounded_stdout',return_value=b'X relative-path\n'):
-            with self.assertRaisesRegex(ExecutionError,'invalid container state'):
-                container_mutations(['docker'],'fixture')
+        with self.assertRaisesRegex(ExecutionError,'invalid container state'):
+            _parse_mutation_line(b'X relative-path')
 
-    def test_native_snapshot_mutation_audit_rejects_oversized_stdout_without_buffering_it(self):
+    def test_native_snapshot_mutation_audit_streams_large_allowed_output_without_buffering_it(self):
         real_popen = subprocess.Popen
-        def oversized(*_args, **kwargs):
-            return real_popen([sys.executable, '-c', 'import sys;sys.stdout.buffer.write(b"x"*(524288+1))'],
+        def large_allowed(*_args, **kwargs):
+            return real_popen([sys.executable, '-c',
+                               'import sys;sys.stdout.buffer.write(b"A /opt/asb-project/.asb-cache/npm/package\\n"*75000)'],
                               stdin=kwargs['stdin'], stdout=kwargs['stdout'], stderr=kwargs['stderr'],
                               close_fds=kwargs['close_fds'], env=kwargs['env'])
-        with patch('asb_snapshot_control.subprocess.Popen',side_effect=oversized):
-            with self.assertRaisesRegex(ExecutionError,'could not inspect'):
-                container_mutations(['docker'],'fixture')
+        with patch('asb_snapshot_control.subprocess.Popen',side_effect=large_allowed):
+            baseline=capture_mutation_baseline(['docker'],'fixture',['/app'])
+            require_captured_container_state(['docker'],'fixture',['/app'],'changed',baseline)
+
+    def test_native_snapshot_mutation_audit_rejects_an_oversized_record(self):
+        with self.assertRaisesRegex(ExecutionError,'could not inspect'):
+            _parse_mutation_line(b'A /app/'+b'x'*(16*1024+1))
+
+    def test_native_snapshot_mutation_audit_accepts_asb_staging_and_parent_markers(self):
+        records=[
+            ('C',PurePosixPath('/opt')),
+            ('A',PurePosixPath('/opt/asb-project/.asb-cache/npm/package')),
+            ('A',PurePosixPath('/opt/asb-runtime/asb')),
+            ('C',PurePosixPath('/tmp')),
+            ('A',PurePosixPath('/tmp/.asb-gate-release-0123456789abcdef0123456789abcdef')),
+            ('C',PurePosixPath('/run')),
+            ('A',PurePosixPath('/run/mount')),
+        ]
+        with patch('asb_snapshot_control._container_mutations',side_effect=[iter(records),iter(records)]):
+            baseline=capture_mutation_baseline(['docker'],'fixture',['/app'])
+            require_captured_container_state(['docker'],'fixture',['/app'],'changed',baseline)
+
+    def test_native_snapshot_mutation_audit_rejects_unscoped_task_state_while_streaming(self):
+        records=iter([('A',PurePosixPath('/usr/local/lib/task-package'))])
+        with patch('asb_snapshot_control._container_mutations',return_value=records):
+            with self.assertRaisesRegex(ExecutionError,'outside its captured roots'):
+                require_captured_container_state(['docker'],'fixture',['/app'],'changed',{})
+
+    def test_native_snapshot_mutation_audit_rejects_new_state_under_staged_agent_runtime(self):
+        baseline={PurePosixPath('/opt/asb-project/.asb-tools/pi/launcher'):'A'}
+        records=iter([
+            ('A',PurePosixPath('/opt/asb-project/.asb-tools/pi/launcher')),
+            ('A',PurePosixPath('/opt/asb-project/.asb-tools/pi/agent-created-state')),
+        ])
+        with patch('asb_snapshot_control._container_mutations',return_value=records):
+            with self.assertRaisesRegex(ExecutionError,'outside its captured roots'):
+                require_captured_container_state(['docker'],'fixture',['/app'],'changed',baseline)
+
+    def test_native_snapshot_runtime_identity_rejects_a_changed_staged_file(self):
+        baseline={'schema_version':1,'digest':'0'*64,'bytes':1,'nodes':1}
+        changed={'schema_version':1,'digest':'1'*64,'bytes':1,'nodes':1}
+        with patch('asb_snapshot_control.runtime_identity',return_value=changed):
+            with self.assertRaisesRegex(ExecutionError,'changed ASB staged runtime'):
+                require_runtime_identity(['docker'],'fixture',baseline,b'k'*32)
+
+    def test_native_snapshot_runtime_identity_uses_one_attempt_key_at_settlement(self):
+        identity={'schema_version':1,'digest':'0'*64,'bytes':1,'nodes':1}
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory)
+            process=SimpleNamespace(communicate=lambda *_args,**_kwargs:(b'SAVED\n',b''),
+                                    returncode=0,poll=lambda:0)
+            supervisor=object.__new__(GuestSnapshot)
+            supervisor.process=process;supervisor.replay=False;supervisor.mutation_baseline={}
+            supervisor.runtime_identity=identity;supervisor.runtime_identity_key=b'k'*32
+            supervisor.roots=('/app',);supervisor.docker_command=['docker']
+            storage=root/'storage';(storage/'snapshot-streams').mkdir(parents=True)
+            supervisor.task=SimpleNamespace(artifacts=root,workspace=SimpleNamespace(container=SimpleNamespace(id='fixture-container'),snapshot_storage=storage))
+            supervisor.log=(root/'snapshot-supervisor.log').open('wb')
+            with patch('asb_snapshot_control.require_captured_container_state'), \
+                 patch('asb_snapshot_control.require_runtime_identity') as verify:
+                supervisor.close()
+        verify.assert_called_once_with(['docker'],'fixture-container',identity,b'k'*32)
+
+    def test_native_snapshot_runtime_identity_is_stable_for_the_same_controller_key(self):
+        with patch('asb_snapshot_control._archive_identity',return_value=(b'x'*32,1,1)):
+            first=runtime_identity(['docker'],'fixture',b'k'*32)
+            self.assertEqual(runtime_identity(['docker'],'fixture',b'k'*32), first)
+            self.assertEqual((first['bytes'],first['nodes']),(3,3))
+
+    def test_native_snapshot_mutation_audit_rejects_foreign_readiness_state(self):
+        records=iter([('A',PurePosixPath('/usr/local/lib/task-package'))])
+        with patch('asb_snapshot_control._container_mutations',return_value=records):
+            with self.assertRaisesRegex(ExecutionError,'begins with state outside its captured roots'):
+                capture_mutation_baseline(['docker'],'fixture',['/app'])
+
+    def test_native_snapshot_mutation_audit_bounds_the_readiness_baseline(self):
+        records=iter([
+            ('A',PurePosixPath('/opt/asb-project/.asb-tools/pi/one')),
+            ('A',PurePosixPath('/opt/asb-project/.asb-tools/pi/two')),
+        ])
+        with patch('asb_snapshot_control._DIFF_RECORD_LIMIT',1), \
+             patch('asb_snapshot_control._container_mutations',return_value=records):
+            with self.assertRaisesRegex(ExecutionError,'record bound'):
+                capture_mutation_baseline(['docker'],'fixture',['/app'])
 
     def test_guest_snapshot_settlement_rejects_uncaptured_mutations(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
@@ -455,7 +540,7 @@ class SnapshotServiceTest(unittest.TestCase):
             supervisor.docker_command=['docker']
             supervisor.task=SimpleNamespace(artifacts=root,workspace=SimpleNamespace(container=SimpleNamespace(id='fixture-container')))
             supervisor.log=(root/'snapshot-supervisor.log').open('wb')
-            with patch('asb_snapshot_control.container_mutations',return_value={PurePosixPath('/usr/local/lib/task-package'):'A'}):
+            with patch('asb_snapshot_control.require_captured_container_state',side_effect=ExecutionError('outside its captured roots')):
                 with self.assertRaisesRegex(ExecutionError,'outside its captured roots'):
                     supervisor.close()
 
@@ -466,15 +551,14 @@ class SnapshotServiceTest(unittest.TestCase):
             process=SimpleNamespace(stdout=io.BytesIO(b'READY\n'),poll=lambda:0)
             tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
                    'python3':'/opt/asb-private/tools/python3/python3'}
-            uncaptured={PurePosixPath('/usr/local/lib/task-package'):'A'}
             with patch('asb_snapshot_control.upload'), \
-                 patch('asb_snapshot_control.container_mutations',return_value=uncaptured) as audit, \
+                 patch('asb_snapshot_control.capture_mutation_baseline',side_effect=ExecutionError('begins with state outside its captured roots')) as audit, \
                  patch('asb_snapshot_control.selectors.DefaultSelector') as selectors, \
                  patch('asb_snapshot_control.subprocess.Popen',return_value=process):
                 selectors.return_value.__enter__.return_value.select.return_value=[True]
                 with self.assertRaisesRegex(ExecutionError,'begins with state outside its captured roots'):
                     GuestSnapshot(task,tools,(0,0),['docker'],time.monotonic()+5)
-            audit.assert_called_once_with(['docker'],'fixture-container')
+            audit.assert_called_once_with(['docker'],'fixture-container',('/testbed',))
 
     def test_guest_supervisor_requires_staged_project_python_before_start(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
