@@ -204,6 +204,11 @@ pub(crate) struct Turn {
     pub tool_calls: Option<u64>,
 }
 
+const PI_OPERATION_SOURCE: &str = "pi-extension-turn-end-v1";
+const MAX_TOOLS_PER_TURN: u64 = 64;
+const MAX_OPERATION_DOCUMENT_RECORDS: usize = 65_536;
+const MAX_OPERATION_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+
 /// Adapter-owned evidence that the active agent phase started before the
 /// first logical turn or ended after the last one. It never changes the raw
 /// lifecycle timestamps; it only permits collector attribution at the two
@@ -292,6 +297,9 @@ impl Boundaries {
                 || turn.start_ns == 0
                 || turn.end_ns <= turn.start_ns
                 || turn.start_ns < previous_end
+                || turn
+                    .tool_calls
+                    .is_some_and(|count| count > MAX_TOOLS_PER_TURN)
             {
                 return Err(
                     "agent turns must be ordered, nonoverlapping completed intervals".into(),
@@ -560,15 +568,7 @@ pub(crate) struct SemanticOperation {
 
 impl SemanticOperation {
     fn validate(&self, boundaries: &Boundaries) -> Result<(), String> {
-        let bounded = |value: &str, maximum: usize| {
-            !value.is_empty()
-                && value.len() <= maximum
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_graphic() || byte == b'.' || byte == b'-')
-        };
-        if !bounded(&self.id, 160)
-            || !bounded(&self.source, 96)
+        if self.source != PI_OPERATION_SOURCE
             || !matches!(
                 self.kind.as_str(),
                 "agent.turn"
@@ -620,7 +620,7 @@ pub(super) fn publish(
                 "reason":"agent adapter did not supply completed turn boundaries",
             }),
         )?;
-        return super::write_json(
+        return write_operation_document(
             &session.dir.join("operation-events.json"),
             &serde_json::json!({"schema_version":1,"status":"unavailable","reason":"agent adapter did not supply completed turn boundaries"}),
         );
@@ -656,12 +656,10 @@ pub(super) fn publish(
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
         for event in &events {
             observed_operations.push(serde_json::json!({
-                "id":format!("collector:{}:{}", adapter.id(), event.id),
+                "id":format!("observed-{}", observed_operations.len() + 1),
                 "turn":event.turn,
                 "kind":"other",
-                "source":format!("collector:{}", adapter.id()),
                 "evidence":"observed",
-                "event_name":event.name,
             }));
         }
         let accepted = observations
@@ -722,18 +720,23 @@ pub(super) fn publish(
     )?;
     let proxy_observations = tool_calls
         .iter()
-        .map(|call| {
+        .enumerate()
+        .map(|(index, _)| {
             serde_json::json!({
-                "id":format!("proxy:{}", call.ordinal),
+                "id":format!("proxy-{}", index + 1),
                 "kind":"tool.call",
-                "source":call.source,
+                "source":"provider-proxy",
                 "evidence":"observed",
-                "classes":call.classes,
                 "attribution":"unassigned-clock-domain",
             })
         })
         .collect::<Vec<_>>();
-    super::write_json(
+    validate_operation_document_record_count(
+        semantic_operations.len(),
+        observed_operations.len(),
+        proxy_observations.len(),
+    )?;
+    write_operation_document(
         &session.dir.join("operation-events.json"),
         &serde_json::json!({
             "schema_version":1,
@@ -746,12 +749,37 @@ pub(super) fn publish(
     )
 }
 
+fn write_operation_document(
+    path: &std::path::Path,
+    document: &serde_json::Value,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(document).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_OPERATION_DOCUMENT_BYTES {
+        return Err("operation evidence exceeds the document byte limit".into());
+    }
+    super::write_json(path, document)
+}
+
+fn validate_operation_document_record_count(
+    semantic: usize,
+    observed: usize,
+    proxy: usize,
+) -> Result<(), String> {
+    if semantic.saturating_add(observed).saturating_add(proxy) > MAX_OPERATION_DOCUMENT_RECORDS {
+        return Err("operation evidence exceeds the document record limit".into());
+    }
+    Ok(())
+}
+
 fn validate_semantic_operations(
     operations: &[SemanticOperation],
     boundaries: &Boundaries,
 ) -> Result<(), String> {
-    if operations.len() > 65_536 {
-        return Err("semantic operation stream exceeds 65536 records".into());
+    if operations.is_empty() {
+        return Ok(());
+    }
+    if operations.len() > MAX_OPERATION_DOCUMENT_RECORDS {
+        return Err("semantic operation stream exceeds the document record limit".into());
     }
     let mut ids = std::collections::BTreeMap::new();
     for operation in operations {
@@ -778,6 +806,74 @@ fn validate_semantic_operations(
                     .get(id)
                     .and_then(|candidate| candidate.parent.as_deref());
             }
+        }
+    }
+    for turn in &boundaries.turns {
+        let root_id = format!("turn-{}", turn.index);
+        let model_id = format!("{root_id}-model");
+        let turn_operations = operations
+            .iter()
+            .filter(|operation| operation.turn == turn.index)
+            .collect::<Vec<_>>();
+        if turn_operations
+            .iter()
+            .filter(|operation| operation.kind == "agent.turn")
+            .count()
+            != 1
+            || !turn_operations.iter().any(|operation| {
+                operation.id == root_id
+                    && operation.parent.is_none()
+                    && operation.kind == "agent.turn"
+            })
+            || !turn_operations.iter().any(|operation| {
+                operation.id == model_id
+                    && operation.parent.as_deref() == Some(root_id.as_str())
+                    && operation.kind == "model.response"
+            })
+        {
+            return Err(
+                "Pi semantic operations require one root and one model response per raw turn"
+                    .into(),
+            );
+        }
+        let mut tools = 0u64;
+        for operation in turn_operations {
+            match operation.kind.as_str() {
+                "agent.turn" => {
+                    if operation.id != root_id || operation.parent.is_some() {
+                        return Err(
+                            "Pi agent-turn operation has an invalid identity or parent".into()
+                        );
+                    }
+                }
+                "model.response" => {
+                    if operation.id != model_id
+                        || operation.parent.as_deref() != Some(root_id.as_str())
+                    {
+                        return Err(
+                            "Pi model-response operation has an invalid identity or parent".into(),
+                        );
+                    }
+                }
+                _ => {
+                    tools = tools.saturating_add(1);
+                    let Some(ordinal) = operation
+                        .id
+                        .strip_prefix(&format!("{root_id}-tool-"))
+                        .and_then(|value| value.parse::<u64>().ok())
+                    else {
+                        return Err("Pi tool operation has an invalid stable identity".into());
+                    };
+                    if !(1..=MAX_TOOLS_PER_TURN).contains(&ordinal)
+                        || operation.parent.as_deref() != Some(root_id.as_str())
+                    {
+                        return Err("Pi tool operation has an invalid ordinal or parent".into());
+                    }
+                }
+            }
+        }
+        if turn.tool_calls.unwrap_or(0) != tools {
+            return Err("Pi semantic tool operation count disagrees with the raw turn".into());
         }
     }
     Ok(())
@@ -1268,31 +1364,65 @@ mod tests {
     }
 
     #[test]
-    fn semantic_operations_require_known_kinds_and_same_turn_acyclic_parents() {
+    fn semantic_operations_enforce_the_pi_profile_and_reject_hostile_graphs() {
         let boundaries = boundaries();
-        let root = SemanticOperation {
-            id: "turn-1".into(),
-            turn: 1,
-            parent: None,
-            kind: "agent.turn".into(),
-            source: "fixture".into(),
+        let profile = |turn| {
+            vec![
+                SemanticOperation {
+                    id: format!("turn-{turn}"),
+                    turn,
+                    parent: None,
+                    kind: "agent.turn".into(),
+                    source: PI_OPERATION_SOURCE.into(),
+                },
+                SemanticOperation {
+                    id: format!("turn-{turn}-model"),
+                    turn,
+                    parent: Some(format!("turn-{turn}")),
+                    kind: "model.response".into(),
+                    source: PI_OPERATION_SOURCE.into(),
+                },
+            ]
         };
-        let child = SemanticOperation {
+        let mut valid = profile(1);
+        valid.extend(profile(2));
+        assert!(validate_semantic_operations(&valid, &boundaries).is_ok());
+        let mut unknown = valid.clone();
+        unknown[0].kind = "filesystem.mount".into();
+        assert!(validate_semantic_operations(&unknown, &boundaries).is_err());
+        let mut process_root = valid.clone();
+        process_root[0].kind = "process.execute".into();
+        assert!(validate_semantic_operations(&process_root, &boundaries).is_err());
+        let mut child_root = valid.clone();
+        child_root[0].parent = Some("turn-1-model".into());
+        assert!(validate_semantic_operations(&child_root, &boundaries).is_err());
+        let mut model_below_tool = valid.clone();
+        model_below_tool.push(SemanticOperation {
             id: "turn-1-tool-1".into(),
             turn: 1,
-            parent: Some(root.id.clone()),
+            parent: Some("turn-1".into()),
             kind: "process.execute".into(),
-            source: "fixture".into(),
-        };
-        assert!(validate_semantic_operations(&[root.clone(), child.clone()], &boundaries).is_ok());
-        let mut unknown = child.clone();
-        unknown.kind = "filesystem.mount".into();
-        assert!(validate_semantic_operations(&[root.clone(), unknown], &boundaries).is_err());
-        let mut cross_turn = child.clone();
-        cross_turn.turn = 2;
-        assert!(validate_semantic_operations(&[root.clone(), cross_turn], &boundaries).is_err());
-        let mut cycle = root;
-        cycle.parent = Some(child.id.clone());
-        assert!(validate_semantic_operations(&[cycle, child], &boundaries).is_err());
+            source: PI_OPERATION_SOURCE.into(),
+        });
+        model_below_tool[1].parent = Some("turn-1-tool-1".into());
+        assert!(validate_semantic_operations(&model_below_tool, &boundaries).is_err());
+        let mut missing_turn = valid;
+        missing_turn.retain(|operation| operation.turn != 2);
+        assert!(validate_semantic_operations(&missing_turn, &boundaries).is_err());
+    }
+
+    #[test]
+    fn operation_document_limits_are_enforced_before_publication() {
+        assert!(validate_operation_document_record_count(1, 2, 3).is_ok());
+        assert!(
+            validate_operation_document_record_count(MAX_OPERATION_DOCUMENT_RECORDS, 0, 1).is_err()
+        );
+        let path = std::env::temp_dir().join(format!(
+            "asb-operation-document-{}.json",
+            crate::tools::runtime::unique_id()
+        ));
+        let oversized = serde_json::json!({"payload":"x".repeat(MAX_OPERATION_DOCUMENT_BYTES)});
+        assert!(write_operation_document(&path, &oversized).is_err());
+        assert!(!path.exists());
     }
 }

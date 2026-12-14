@@ -30,8 +30,14 @@ by an explicit schema change: `agent.turn`, `model.response`, `tool.call`,
 filesystem read/write, process execution, network request, source-control,
 package install, build, test, delegation and `other`. Validation rejects an
 unknown kind, duplicate id, missing parent, cross-turn parent or cycle. The
-tree records adapter-reported lifecycle semantics, not agent intent, complete
-system behaviour, isolation or task correctness.
+Pi profile validation additionally requires exactly one `agent.turn` root and
+one `model.response` child for every raw turn; every tool operation must be a
+direct child with a stable ordinal and must exactly match the raw tool-result
+count. More than 64 completed tool results in one turn, or more than 65,536
+semantic operations in a run, invalidates the turn stream rather than silently
+publishing a partial graph. The tree records adapter-reported lifecycle
+semantics, not agent intent, complete system behaviour, isolation or task
+correctness.
 
 The same `AgentArtifacts` path carries adapter operation events from a native
 child or isolated guest back through the runner to measurement finalization.
@@ -40,6 +46,9 @@ already verified process tree, but ASB does not invent a semantic operation
 for an uninstrumented child, proxy or guest boundary. Adapters that can expose
 an explicit correlation may add it through this stream; adapters that cannot
 leave semantic operations unavailable while preserving their raw observations.
+The operation document has a 65,536-record and 8 MiB serialized limit. It
+uses generated identifiers only: it does not copy collector event names,
+provider tool names, paths, arguments, prompts, responses or command output.
 
 The completed boundary stream must satisfy:
 
