@@ -364,6 +364,7 @@ fn completed_grade_is_not_process_success_or_an_unknown_or_inconsistent_resoluti
 fn typed_cleanup_acknowledgements_preserve_positive_settlement_and_reject_unknowns() {
     for cleanup in [
         "removed",
+        "removed-before-agent",
         "not_created",
         "stopped-preserved",
         "pending",
@@ -379,7 +380,10 @@ fn typed_cleanup_acknowledgements_preserve_positive_settlement_and_reject_unknow
         );
         assert_eq!(
             CancellationAck::decode(&event).is_ok(),
-            matches!(cleanup, "removed" | "not_created" | "stopped-preserved")
+            matches!(
+                cleanup,
+                "removed" | "removed-before-agent" | "not_created" | "stopped-preserved"
+            )
         );
     }
     for event in [
