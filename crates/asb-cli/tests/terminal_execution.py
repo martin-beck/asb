@@ -120,7 +120,7 @@ class TerminalExecutionTests(unittest.TestCase):
             storage = Path(directory)
             host = {"Memory": 123456789, "NanoCpus": 1500000000, "PidsLimit": 64,
                     "Binds": [str(storage) + ":/asb-snapshot-storage:rw"],
-                    "CapAdd": ["SYS_ADMIN", "SYS_PTRACE"],
+                    "CapAdd": ["CAP_SYS_ADMIN", "CAP_SYS_PTRACE"],
                     "Devices": [{"PathOnHost": "/dev/loop-control", "PathInContainer": "/dev/loop-control",
                                  "CgroupPermissions": "rwm"}],
                     "DeviceCgroupRules": ["b 7:* rwm", "c 10:229 rwm"],
