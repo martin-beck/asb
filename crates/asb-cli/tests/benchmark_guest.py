@@ -21,7 +21,7 @@ from asb_execution import ExecutionError
 from asb_guest import (execute_agent, export_agent_artifacts, preparation_failure_code, preparation_failure_origin, preparation_failure_phase, stage_npm_package_tree, stage_python_package_tree, stage_private_inputs, stage_auxiliary_tools, prepare_agent, propagate_guest_timeout, run_guest_install,
                        stage_public_cache, stage_bootstrap, stage_snapshot_python, PreparationBudget)
 from asb_runtime import elf as inspect_elf
-from asb_guest import experimental_snapshot_roots, isolate_snapshot_replay_network
+from asb_guest import experimental_snapshot_roots, isolate_snapshot_replay_network, snapshot_capture_roots
 
 
 def elf(interpreter=False):
@@ -320,6 +320,24 @@ class GuestBootstrapTests(unittest.TestCase):
         for value in ('invalid','{}','["relative"]','[null]','["/a\\u0000b"]'):
             with self.subTest(value=value), self.assertRaises(ExecutionError):
                 experimental_snapshot_roots(value)
+
+    def test_snapshot_capture_roots_accept_only_workload_owned_roots(self):
+        task = SimpleNamespace(snapshot_capture_roots=lambda: ['/home/benchmark'])
+        self.assertEqual(
+            snapshot_capture_roots('["/opt/state"]', task),
+            ['/opt/state', '/home/benchmark'],
+        )
+        duplicate = SimpleNamespace(snapshot_capture_roots=lambda: ['/opt/state'])
+        self.assertEqual(
+            snapshot_capture_roots('["/opt/state"]', duplicate),
+            ['/opt/state'],
+        )
+        invalid = SimpleNamespace(snapshot_capture_roots=lambda: ['relative'])
+        with self.assertRaises(ExecutionError):
+            snapshot_capture_roots(None, invalid)
+        malformed = SimpleNamespace(snapshot_capture_roots=lambda: 'not-a-list')
+        with self.assertRaisesRegex(ExecutionError, 'workload snapshot capture roots'):
+            snapshot_capture_roots(None, malformed)
 
     def test_preinstalled_native_agent_does_not_run_guest_install(self):
         with tempfile.TemporaryDirectory() as directory:
