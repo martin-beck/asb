@@ -264,7 +264,7 @@ def require_captured_container_state(command, container, roots, stage, baseline)
     records = _container_mutations(command, container)
     try:
         for kind, path in records:
-            allowed = [PurePosixPath(root) for root in roots] + list(_VOLATILE_RUNTIME_ROOTS)
+            allowed = [PurePosixPath(root) for root in roots] + list(_INTERNAL_ROOTS)
             if not any(_inside(path, root) for root in allowed) and baseline.get(path) != kind:
                 raise ExecutionError('native snapshot recording '+stage+
                                      ' state outside its captured roots; avoid system-mutating tools or add a workload-owned capture scope')

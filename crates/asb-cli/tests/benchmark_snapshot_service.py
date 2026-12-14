@@ -471,15 +471,14 @@ class SnapshotServiceTest(unittest.TestCase):
             with self.assertRaisesRegex(ExecutionError,'outside its captured roots'):
                 require_captured_container_state(['docker'],'fixture',['/app'],'changed',{})
 
-    def test_native_snapshot_mutation_audit_rejects_new_state_under_staged_agent_runtime(self):
+    def test_native_snapshot_mutation_audit_defers_staged_runtime_state_to_identity_seal(self):
         baseline={PurePosixPath('/opt/asb-project/.asb-tools/pi/launcher'):'A'}
         records=iter([
             ('A',PurePosixPath('/opt/asb-project/.asb-tools/pi/launcher')),
             ('A',PurePosixPath('/opt/asb-project/.asb-tools/pi/agent-created-state')),
         ])
         with patch('asb_snapshot_control._container_mutations',return_value=records):
-            with self.assertRaisesRegex(ExecutionError,'outside its captured roots'):
-                require_captured_container_state(['docker'],'fixture',['/app'],'changed',baseline)
+            require_captured_container_state(['docker'],'fixture',['/app'],'changed',baseline)
 
     def test_native_snapshot_mutation_audit_allows_only_declared_volatile_runtime_state(self):
         records=iter([
