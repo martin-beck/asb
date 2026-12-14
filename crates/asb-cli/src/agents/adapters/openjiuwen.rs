@@ -1339,7 +1339,10 @@ raise SystemExit(int(os.environ.get("ASB_TEST_EXIT_CODE", "0")))
         )
         .unwrap();
         std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let socket = root.join("snapshot.sock");
+        let socket = std::path::Path::new("/tmp").join(format!(
+            "asb-openjiuwen-snapshot-{}.sock",
+            std::process::id()
+        ));
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
         let messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
