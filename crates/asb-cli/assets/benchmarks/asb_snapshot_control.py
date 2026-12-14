@@ -27,6 +27,8 @@ _INTERNAL_ROOTS = (PurePosixPath('/opt/asb-private'), PurePosixPath('/opt/asb-pr
                    PurePosixPath('/run/mount'))
 _GATE_RELEASE = re.compile(r'/tmp/\.asb-gate-release-[0-9a-f]{32}')
 _RUNTIME_ROOTS = ('/opt/asb-project', '/opt/asb-runtime', '/opt/asb-private')
+_VOLATILE_RUNTIME_ROOTS = (PurePosixPath('/opt/asb-private/attempt'),
+                           PurePosixPath('/opt/asb-private/agent-state'))
 
 
 def _inside(path, root):
@@ -169,7 +171,7 @@ class _BoundedArchivePipe:
         return chunk
 
 
-def _archive_identity(command, container, root, key):
+def _archive_identity(command, container, root, key, volatile=()):
     """Seal one Docker-owned archive without executing task filesystem code."""
     process = None
     try:
@@ -190,6 +192,9 @@ def _archive_identity(command, container, root, key):
                         or entry.name in seen):
                     raise ValueError('invalid staging identity archive entry')
                 seen.add(entry.name)
+                full_path = PurePosixPath(root).parent / PurePosixPath(entry.name)
+                if any(_inside(full_path, path) for path in volatile):
+                    continue
                 if entry.isdir():
                     kind, body = b'd', None
                 elif entry.isfile():
@@ -239,7 +244,8 @@ def runtime_identity(command, container, key):
     digest = hmac.new(key, b'asb-runtime-identity-v1\0', hashlib.sha256)
     total_bytes = total_nodes = 0
     for root in _RUNTIME_ROOTS:
-        root_digest, count, nodes = _archive_identity(command, container, root, key)
+        root_digest, count, nodes = _archive_identity(command, container, root, key,
+                                                       _VOLATILE_RUNTIME_ROOTS)
         digest.update(root_digest)
         total_bytes += count
         total_nodes += nodes
@@ -258,7 +264,8 @@ def require_captured_container_state(command, container, roots, stage, baseline)
     records = _container_mutations(command, container)
     try:
         for kind, path in records:
-            if not any(_inside(path, PurePosixPath(root)) for root in roots) and baseline.get(path) != kind:
+            allowed = [PurePosixPath(root) for root in roots] + list(_VOLATILE_RUNTIME_ROOTS)
+            if not any(_inside(path, root) for root in allowed) and baseline.get(path) != kind:
                 raise ExecutionError('native snapshot recording '+stage+
                                      ' state outside its captured roots; avoid system-mutating tools or add a workload-owned capture scope')
     finally:
@@ -307,7 +314,8 @@ class GuestSnapshot:
             files.append((name,(Path(__file__).parent/name).read_bytes(),0o600))
         upload(task.workspace.container,'/opt/asb-private',files,temporary_dir=task.artifacts,owner=owner)
         container=task.workspace.container.id
-        args=self.docker_command+['exec','--user','0','-i',container,tools['python3'],
+        args=self.docker_command+['exec','--user','0','-i',container,
+            'env','PYTHONDONTWRITEBYTECODE=1',tools['python3'],
             '/opt/asb-private/asb_snapshot_guest.py','--target',target,
             '--root','/asb-snapshot-storage/snapshot','--socket','/opt/asb-private/snapshot.sock',
             '--output','/asb-snapshot-storage/snapshot-streams','--btrfs',tools['btrfs'],

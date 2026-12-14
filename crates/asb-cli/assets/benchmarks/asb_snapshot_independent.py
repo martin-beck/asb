@@ -60,7 +60,8 @@ class IndependentSnapshot:
                 common += ['--extra-root',root]
             container = task.workspace.container
             self.preparer = subprocess.Popen(self.command+['exec','--user','0','-i',container.id,
-                tools['python3'],'/opt/asb-private/asb_snapshot_handoff.py','--role','prepare',*common],
+                'env','PYTHONDONTWRITEBYTECODE=1',tools['python3'],
+                '/opt/asb-private/asb_snapshot_handoff.py','--role','prepare',*common],
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log)
             if _line(self.preparer, deadline) != b'PREPARED\n':
                 raise ExecutionError('snapshot preparer failed; inspect snapshot-supervisor.log')
@@ -81,7 +82,8 @@ class IndependentSnapshot:
             cpu_set = getattr(task.workspace, 'cpu_set', None)
             placement = {'cpuset_cpus': cpu_set} if cpu_set is not None else {}
             self.sidecar = task.client.containers.create(image, name=self.name, labels=labels,
-                entrypoint='/usr/bin/nsenter', command=['-t',str(pid),'-m','-r','--',tools['python3'],
+                entrypoint='/usr/bin/nsenter', command=['-t',str(pid),'-m','-r','--','env',
+                    'PYTHONDONTWRITEBYTECODE=1',tools['python3'],
                     '/opt/asb-private/asb_snapshot_handoff.py','--role','custody','--verify-mount',*common],
                 stdin_open=True, tty=False, privileged=True, pid_mode='host', network_mode='none', **placement)
             self.process = subprocess.Popen(self.command+['start','--attach','--interactive',self.sidecar.id],
