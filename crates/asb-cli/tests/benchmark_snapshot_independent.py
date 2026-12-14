@@ -68,17 +68,32 @@ class IndependentTests(unittest.TestCase):
         self.journal.declare.assert_called_once_with('containers',self.task.attempt+'-snapshot-custody')
 
     def test_recording_rejects_uncaptured_state_before_custody_is_accepted(self):
-        with patch.object(subject, 'require_captured_container_state', side_effect=subject.ExecutionError('outside its captured roots')):
+        with patch.object(subject, 'capture_mutation_baseline', side_effect=subject.ExecutionError('outside its captured roots')):
             with self.assertRaisesRegex(subject.ExecutionError, 'outside its captured roots'):
                 self.start_recording()
         self.assertTrue(self.side.stdin.closed and self.prep.stdin.closed)
 
     def test_recording_rechecks_uncaptured_state_before_export(self):
-        with patch.object(subject, 'require_captured_container_state', side_effect=[None, subject.ExecutionError('outside its captured roots')]) as audit:
+        with patch.object(subject, 'capture_mutation_baseline', return_value={}), \
+             patch.object(subject, 'runtime_identity', return_value={'schema_version':1,'digest':'0'*64,'bytes':0,'nodes':0}), \
+             patch.object(subject, 'require_captured_container_state', side_effect=subject.ExecutionError('outside its captured roots')) as audit:
             owner=self.start_recording()
             with self.assertRaisesRegex(subject.ExecutionError, 'outside its captured roots'):
                 owner.close()
-        self.assertEqual(audit.call_count, 2)
+        audit.assert_called_once_with(['docker'], 'task-id', ('/testbed',), 'changed', {})
+
+    def test_recording_reuses_the_readiness_identity_key_at_settlement(self):
+        identity={'schema_version':1,'digest':'0'*64,'bytes':0,'nodes':0}
+        with patch.object(subject, 'capture_mutation_baseline', return_value={}), \
+             patch.object(subject, 'runtime_identity', return_value=identity), \
+             patch.object(subject, 'require_captured_container_state'), \
+             patch.object(subject, 'require_runtime_identity') as verify:
+            owner=self.start_recording()
+            (self.task.workspace.snapshot_storage/'snapshot-streams').mkdir()
+            owner.close()
+        verify.assert_called_once_with(['docker'], 'task-id', identity, owner.runtime_identity_key)
+        self.assertIsInstance(owner.runtime_identity_key, bytes)
+        self.assertEqual(len(owner.runtime_identity_key), 32)
 
     def test_cpu_allocation_is_applied_and_verified_before_start(self):
         self.task.workspace.cpu_set = '1,3'

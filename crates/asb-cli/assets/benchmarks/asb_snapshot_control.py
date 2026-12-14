@@ -1,8 +1,12 @@
 """Experimental controller-owned lifetime for the guest snapshot supervisor."""
 from pathlib import Path
 from pathlib import PurePosixPath
+import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 import selectors
 import subprocess
 import tarfile
@@ -12,45 +16,75 @@ from asb_execution import ExecutionError
 from asb_staging import upload
 
 SNAPSHOT_PYTHON = '/opt/asb-private/tools/python3/python3'
-_DIFF_LIMIT = 512 * 1024
-_INTERNAL_ROOTS = (PurePosixPath('/opt/asb-private'), PurePosixPath('/asb-snapshot-storage'))
+_DIFF_LINE_LIMIT = 16 * 1024
+_DIFF_RECORD_LIMIT = 100000
+_IDENTITY_OUTPUT_LIMIT = 64 * 1024**3
+_IDENTITY_NODE_LIMIT = 2000000
+_IDENTITY_MEMBER_NAME_LIMIT = 16 * 1024
+_INTERNAL_ROOTS = (PurePosixPath('/opt/asb-private'), PurePosixPath('/opt/asb-project'),
+                   PurePosixPath('/opt/asb-runtime'),
+                   PurePosixPath('/asb-snapshot-storage'), PurePosixPath('/logs'),
+                   PurePosixPath('/run/mount'))
+_GATE_RELEASE = re.compile(r'/tmp/\.asb-gate-release-[0-9a-f]{32}')
+_RUNTIME_ROOTS = ('/opt/asb-project', '/opt/asb-runtime', '/opt/asb-private')
 
 
 def _inside(path, root):
     return path == root or root in path.parents
 
 
-def _bounded_stdout(command):
-    """Read bounded command stdout without retaining diagnostics as evidence."""
+def _parse_mutation_line(line):
+    if len(line) > _DIFF_LINE_LIMIT:
+        raise ExecutionError('native snapshot mutation audit could not inspect the owned container')
     try:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        kind, separator, name = line.decode('utf-8').partition(' ')
+    except UnicodeDecodeError as error:
+        raise ExecutionError('native snapshot mutation audit received invalid container state') from error
+    path = PurePosixPath(name)
+    if (kind not in {'A', 'C', 'D'} or not separator or not path.is_absolute()
+            or '..' in path.parts or str(path) == '/'):
+        raise ExecutionError('native snapshot mutation audit received invalid container state')
+    return kind, path
+
+
+def _container_mutations(command, container):
+    """Yield bounded Docker diff records without retaining command output."""
+    try:
+        process = subprocess.Popen(list(command) + ['diff', container], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, close_fds=True,
                                    env=dict(os.environ, LC_ALL='C'))
     except OSError as error:
         raise ExecutionError('native snapshot mutation audit could not inspect the owned container') from error
-    output = bytearray()
     try:
         if process.stdout is None:
             raise OSError('mutation audit stdout is unavailable')
         deadline = time.monotonic() + 60
+        pending = bytearray()
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(remaining):
                     raise subprocess.TimeoutExpired(command, 60)
-                chunk = os.read(process.stdout.fileno(), min(65536, _DIFF_LIMIT + 1 - len(output)))
+                chunk = os.read(process.stdout.fileno(), 65536)
                 if not chunk:
                     break
-                output.extend(chunk)
-                if len(output) > _DIFF_LIMIT:
-                    raise OverflowError('mutation audit output exceeded its bound')
+                pending.extend(chunk)
+                while b'\n' in pending:
+                    line, _, remainder = pending.partition(b'\n')
+                    pending[:] = remainder
+                    if len(line) > _DIFF_LINE_LIMIT:
+                        raise OverflowError('mutation audit line exceeded its bound')
+                    yield _parse_mutation_line(line)
+                if len(pending) > _DIFF_LINE_LIMIT:
+                    raise OverflowError('mutation audit line exceeded its bound')
+        if pending:
+            raise ExecutionError('native snapshot mutation audit received invalid container state')
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, 60)
         if process.wait(timeout=remaining):
             raise OSError('mutation audit command failed')
-        return bytes(output)
     except (OSError, subprocess.SubprocessError, OverflowError) as error:
         if process.poll() is None:
             try:
@@ -65,23 +99,15 @@ def _bounded_stdout(command):
     finally:
         if process.stdout is not None:
             process.stdout.close()
-
-
-def container_mutations(command, container):
-    """Read one bounded, path-only Docker layer mutation set."""
-    try:
-        output = _bounded_stdout(list(command) + ['diff', container]).decode('utf-8')
-    except UnicodeDecodeError as error:
-        raise ExecutionError('native snapshot mutation audit received invalid container state') from error
-    observed = {}
-    for line in output.splitlines():
-        kind, separator, name = line.partition(' ')
-        path = PurePosixPath(name)
-        if (kind not in {'A', 'C', 'D'} or not separator or not path.is_absolute()
-                or '..' in path.parts or str(path) == '/'):
-            raise ExecutionError('native snapshot mutation audit received invalid container state')
-        observed[path] = kind
-    return observed
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=10)
+            except subprocess.SubprocessError:
+                pass
 
 
 def uncaptured_mutations(before, after, roots):
@@ -91,12 +117,154 @@ def uncaptured_mutations(before, after, roots):
             if before.get(path) != kind and not any(_inside(path, root) for root in allowed)]
 
 
-def require_captured_container_state(command, container, roots, stage):
+def _startup_owned(kind, path, roots, records):
+    allowed = [PurePosixPath(root) for root in roots] + list(_INTERNAL_ROOTS)
+    if any(_inside(path, root) for root in allowed):
+        return True
+    if _GATE_RELEASE.fullmatch(str(path)):
+        return True
+    # Docker marks a parent as changed when it creates an allowed child. A
+    # parent is allowed only when this bounded baseline contains such a child.
+    return kind == 'C' and path != PurePosixPath('/') and any(_inside(root, path) for root in records)
+
+
+def capture_mutation_baseline(command, container, roots):
+    """Capture the bounded ASB setup state present before agent release."""
+    records = {}
+    for kind, path in _container_mutations(command, container):
+        if len(records) >= _DIFF_RECORD_LIMIT and path not in records:
+            raise ExecutionError('native snapshot mutation audit exceeded its record bound')
+        previous = records.setdefault(path, kind)
+        if previous != kind:
+            raise ExecutionError('native snapshot mutation audit received conflicting container state')
+    if any(not _startup_owned(kind, path, roots, records) for path, kind in records.items()):
+        raise ExecutionError('native snapshot recording begins with state outside its captured roots; avoid system-mutating tools or add a workload-owned capture scope')
+    return records
+
+
+class _BoundedArchivePipe:
+    """A deadline-bound stream for trusted Docker archive inspection."""
+    def __init__(self, process, deadline):
+        self.process, self.deadline, self.total = process, deadline, 0
+
+    def readable(self):
+        return True
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = 65536
+        if size == 0:
+            return b''
+        if self.process.stdout is None:
+            raise OSError('archive stdout is unavailable')
+        remaining = self.deadline - time.monotonic()
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.process.stdout, selectors.EVENT_READ)
+            if remaining <= 0 or not selector.select(remaining):
+                raise subprocess.TimeoutExpired('docker cp', 130)
+        chunk = os.read(self.process.stdout.fileno(), min(size, 65536))
+        self.total += len(chunk)
+        if self.total > _IDENTITY_OUTPUT_LIMIT:
+            raise OverflowError('staging identity archive exceeded its bound')
+        return chunk
+
+
+def _archive_identity(command, container, root, key):
+    """Seal one Docker-owned archive without executing task filesystem code."""
+    process = None
+    try:
+        process = subprocess.Popen(list(command) + ['cp', container + ':' + root, '-'], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True,
+                                   env=dict(os.environ, LC_ALL='C'))
+        deadline = time.monotonic() + 130
+        stream = _BoundedArchivePipe(process, deadline)
+        digest = hmac.new(key, b'asb-runtime-root-v1\0' + root.encode() + b'\0', hashlib.sha256)
+        nodes = bytes_count = 0
+        seen = set()
+        with tarfile.open(fileobj=stream, mode='r|*') as archive:
+            for entry in archive:
+                nodes += 1
+                if nodes > _IDENTITY_NODE_LIMIT or len(entry.name.encode()) > _IDENTITY_MEMBER_NAME_LIMIT:
+                    raise OverflowError('staging identity archive exceeded its bound')
+                if (not entry.name or entry.name.startswith('/') or '..' in PurePosixPath(entry.name).parts
+                        or entry.name in seen):
+                    raise ValueError('invalid staging identity archive entry')
+                seen.add(entry.name)
+                if entry.isdir():
+                    kind, body = b'd', None
+                elif entry.isfile():
+                    kind, body = b'f', archive.extractfile(entry)
+                    if body is None:
+                        raise ValueError('invalid staging identity archive entry')
+                elif entry.issym() or entry.islnk():
+                    kind, body = b'l', None
+                else:
+                    raise ValueError('invalid staging identity archive entry')
+                digest.update(kind + b'\0' + entry.name.encode() + b'\0' + str(entry.mode).encode() + b'\0')
+                if kind == b'l':
+                    if len(entry.linkname.encode()) > _IDENTITY_MEMBER_NAME_LIMIT:
+                        raise OverflowError('staging identity archive exceeded its bound')
+                    digest.update(entry.linkname.encode() + b'\0')
+                elif body is not None:
+                    while chunk := body.read(65536):
+                        bytes_count += len(chunk)
+                        if bytes_count > _IDENTITY_OUTPUT_LIMIT:
+                            raise OverflowError('staging identity archive exceeded its bound')
+                        digest.update(chunk)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or process.wait(timeout=remaining):
+            raise OSError('staging identity archive command failed')
+        return digest.digest(), bytes_count, nodes
+    except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError, OverflowError) as error:
+        raise ExecutionError('native snapshot staging identity could not be inspected') from error
+    finally:
+        if process is not None:
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=10)
+                except subprocess.SubprocessError:
+                    pass
+
+
+def runtime_identity(command, container, key):
+    """Return a bounded controller-owned identity for agent-visible staging."""
+    if not isinstance(key, bytes) or len(key) != 32:
+        raise ExecutionError('native snapshot staging identity key is invalid')
+    digest = hmac.new(key, b'asb-runtime-identity-v1\0', hashlib.sha256)
+    total_bytes = total_nodes = 0
+    for root in _RUNTIME_ROOTS:
+        root_digest, count, nodes = _archive_identity(command, container, root, key)
+        digest.update(root_digest)
+        total_bytes += count
+        total_nodes += nodes
+        if total_bytes > _IDENTITY_OUTPUT_LIMIT or total_nodes > _IDENTITY_NODE_LIMIT:
+            raise ExecutionError('native snapshot staging identity could not be inspected')
+    return {'schema_version': 1, 'digest': digest.hexdigest(), 'bytes': total_bytes, 'nodes': total_nodes}
+
+
+def require_runtime_identity(command, container, baseline, key):
+    if runtime_identity(command, container, key) != baseline:
+        raise ExecutionError('native snapshot recording changed ASB staged runtime; preserve the failed attempt')
+
+
+def require_captured_container_state(command, container, roots, stage, baseline):
     """Reject native records whose Docker layer has uncaptured task mutations."""
-    observed = container_mutations(command, container)
-    if uncaptured_mutations({}, observed, roots):
-        raise ExecutionError('native snapshot recording '+stage+
-                             ' state outside its captured roots; avoid system-mutating tools or add a workload-owned capture scope')
+    records = _container_mutations(command, container)
+    try:
+        for kind, path in records:
+            if not any(_inside(path, PurePosixPath(root)) for root in roots) and baseline.get(path) != kind:
+                raise ExecutionError('native snapshot recording '+stage+
+                                     ' state outside its captured roots; avoid system-mutating tools or add a workload-owned capture scope')
+    finally:
+        close = getattr(records, 'close', None)
+        if close is not None:
+            close()
 
 def required_tools(tools):
     if not isinstance(tools,dict):
@@ -129,6 +297,9 @@ class GuestSnapshot:
         tools = required_tools(tools)
         self.replay=replay
         self.roots=(target, *extra_roots)
+        self.mutation_baseline=None
+        self.runtime_identity=None
+        self.runtime_identity_key=None
         self.log=(task.artifacts/'snapshot-supervisor.log').open('wb')
         files=[]
         for name in ('asb_snapshot_guest.py','asb_snapshot_service.py','asb_snapshot_send.py','asb_snapshot_handoff.py',
@@ -156,7 +327,9 @@ class GuestSnapshot:
                 if self.process.stdout.readline()!=b'READY\n':
                     raise ExecutionError('snapshot workspace preparation failed; inspect snapshot-supervisor.log')
             if not self.replay:
-                require_captured_container_state(self.docker_command, container, self.roots, 'begins with')
+                self.mutation_baseline=capture_mutation_baseline(self.docker_command, container, self.roots)
+                self.runtime_identity_key=secrets.token_bytes(32)
+                self.runtime_identity=runtime_identity(self.docker_command, container, self.runtime_identity_key)
         except BaseException:
             self.abort()
             raise
@@ -192,7 +365,9 @@ class GuestSnapshot:
             if self.replay:
                 return
             require_captured_container_state(self.docker_command, self.task.workspace.container.id,
-                                             self.roots, 'changed')
+                                             self.roots, 'changed', self.mutation_baseline)
+            require_runtime_identity(self.docker_command, self.task.workspace.container.id,
+                                     self.runtime_identity, self.runtime_identity_key)
             destination=self.task.workspace.snapshot_storage/'snapshot-streams'
             archive=self.task.artifacts/'snapshot-streams.tar'
             with tarfile.open(archive,'x') as output:

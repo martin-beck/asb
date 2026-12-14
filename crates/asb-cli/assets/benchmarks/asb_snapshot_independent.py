@@ -1,13 +1,16 @@
 """Experimental controller-owned snapshot custody outside the task PID namespace."""
 import os
 from pathlib import Path
+import secrets
 import select
 import subprocess
 import tarfile
 import time
 
 from asb_execution import ExecutionError, verify_container_cpu_set
-from asb_snapshot_control import required_tools, require_captured_container_state
+from asb_snapshot_control import (capture_mutation_baseline, required_tools,
+                                  require_captured_container_state, require_runtime_identity,
+                                  runtime_identity)
 from asb_resources import owned_resource
 from asb_staging import upload
 
@@ -33,6 +36,9 @@ class IndependentSnapshot:
     def __init__(self, task, tools, owner, docker_command, deadline, replay=False, extra_roots=(), target='/testbed'):
         self.task, self.command, self.replay = task, list(docker_command), replay
         self.roots = (target, *extra_roots)
+        self.mutation_baseline = None
+        self.runtime_identity = None
+        self.runtime_identity_key = None
         tools = required_tools(tools)
         self.preparer = self.process = self.sidecar = None
         self.initial = None
@@ -91,7 +97,9 @@ class IndependentSnapshot:
             if _line(self.process, deadline) != b'READY\n':
                 raise ExecutionError('snapshot custodian failed; inspect snapshot-supervisor.log')
             if not self.replay:
-                require_captured_container_state(self.command, container.id, self.roots, 'begins with')
+                self.mutation_baseline = capture_mutation_baseline(self.command, container.id, self.roots)
+                self.runtime_identity_key = secrets.token_bytes(32)
+                self.runtime_identity = runtime_identity(self.command, container.id, self.runtime_identity_key)
         except BaseException as failure:
             try:
                 self.abort()
@@ -157,7 +165,9 @@ class IndependentSnapshot:
             self._remove_sidecar()
             if not self.replay:
                 require_captured_container_state(self.command, self.task.workspace.container.id,
-                                                 self.roots, 'changed')
+                                                 self.roots, 'changed', self.mutation_baseline)
+                require_runtime_identity(self.command, self.task.workspace.container.id,
+                                         self.runtime_identity, self.runtime_identity_key)
                 destination=self.task.workspace.snapshot_storage/'snapshot-streams'
                 with tarfile.open(self.task.artifacts/'snapshot-streams.tar','x') as archive:
                     for path in sorted(destination.iterdir()):
