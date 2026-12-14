@@ -9,6 +9,19 @@ artifact, separately for every execution and replica. Replay measures the
 current execution; it never reuses the recording's measurement timestamps.
 Provider requests and individual tool calls are not inferred to be turns.
 
+OpenCode 1.19.0 also supplies root-session step boundaries through an
+adapter-owned plugin. Its synchronous observer marks `step-start` and
+`step-finish` part publication and completed root-session tool results. These
+are OpenCode-observed steps, not timestamps of the full provider request:
+upstream may execute work before `step-start`, which remains unattributed.
+Child-session steps are not merged into the flat root-session sequence.
+OpenCode's pinned event dispatch invokes the observer inline; the plugin does
+not depend on the returned promise being awaited. A missing, incomplete,
+overlapping or inconsistent stream cannot authorize attribution.
+On 64-bit little-endian glibc Linux, the Bun plugin reads the kernel monotonic
+clock directly because Bun's process-relative `hrtime` is not comparable to
+the collectors' clock. Other Bun runtime layouts are not yet qualified.
+
 ## Semantic and observed operations
 
 `operation-events.json` is a separate, bounded operation stream. It keeps two
@@ -18,7 +31,8 @@ different kinds of evidence separate:
   lifecycle boundary. Each record has a stable operation id, exactly one raw
   turn, an optional parent in that same turn, a registered kind and a source.
   The current Pi adapter emits an `agent.turn` root, a `model.response` child,
-  and one child for every completed tool result. It records neither arguments,
+  and one child for every completed tool result. OpenCode emits the same
+  hierarchy for its observed steps. It records neither arguments,
   paths, prompts, responses nor command output.
 * `observed_operations` are collector events wholly contained by one proven
   turn clock interval. `unassigned_proxy_observations` retain provider-proxy

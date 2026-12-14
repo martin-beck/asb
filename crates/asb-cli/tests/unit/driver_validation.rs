@@ -204,6 +204,7 @@ fn fresh_native_state_is_private_create_new_and_preserves_runtime_credentials() 
         values["LLVM_PROFILE_FILE"].as_deref(),
         Some("fixture-profile-%p.profraw")
     );
+    assert_eq!(values["PYTHONDONTWRITEBYTECODE"].as_deref(), Some("1"));
     for name in [
         "HOME",
         "XDG_CONFIG_HOME",

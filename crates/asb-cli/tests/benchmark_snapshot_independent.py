@@ -67,6 +67,13 @@ class IndependentTests(unittest.TestCase):
         self.sidecar.remove.assert_called_once_with(force=False)
         self.journal.declare.assert_called_once_with('containers',self.task.attempt+'-snapshot-custody')
 
+    def test_snapshot_processes_disable_python_bytecode_writes(self):
+        owner=self.start();owner.close()
+        preparer=subject.subprocess.Popen.call_args_list[0].args[0]
+        custody=self.client.containers.create.call_args.kwargs['command']
+        self.assertIn('PYTHONDONTWRITEBYTECODE=1',preparer)
+        self.assertIn('PYTHONDONTWRITEBYTECODE=1',custody)
+
     def test_recording_rejects_uncaptured_state_before_custody_is_accepted(self):
         with patch.object(subject, 'capture_mutation_baseline', side_effect=subject.ExecutionError('outside its captured roots')):
             with self.assertRaisesRegex(subject.ExecutionError, 'outside its captured roots'):

@@ -35,6 +35,7 @@ pub(super) struct NativePlan<'a> {
 pub(super) struct PreparedNative {
     artifact_owner: agents::ArtifactOwner,
     command: Command,
+    agent: String,
     route: crate::launch::CommandRoute,
     run_dir: PathBuf,
     runtime_path: PathBuf,
@@ -332,6 +333,7 @@ impl NativePlan<'_> {
         Ok(PreparedNative {
             artifact_owner,
             command,
+            agent: config.agent.clone(),
             route,
             run_dir,
             runtime_path,
@@ -369,6 +371,9 @@ impl PreparedNative {
         #[cfg(unix)]
         let _gate_trace = self.gate_trace.as_ref();
         let target = self.route.target(&self.command);
+        let target = agents::find(&self.agent).map_or(target.clone(), |adapter| {
+            adapter.measurement_target(&target)
+        });
         let child = run_measured_agent_with_launch_progress(
             &mut self.command,
             &target,

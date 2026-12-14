@@ -143,7 +143,13 @@ class SDKSessionTests(unittest.TestCase):
             with self.subTest(same_shell=same_shell):
                 task = TerminalBenchTask(None,"catalog","task","artifacts")
                 created = []
-                session = SimpleNamespace()
+                session = SimpleNamespace(
+                    _user="1000",
+                    container=SimpleNamespace(exec_run=lambda command, user: (
+                        self.assertEqual((command,user),(["/bin/sh","-c","printf '%s\\n' \"$HOME\""],"1000"))
+                        or SimpleNamespace(exit_code=0,output=b"/home/benchmark\n")
+                    )),
+                )
                 def create(name,*,as_configured_user):
                     self.assertEqual((name,as_configured_user),("agent",True))
                     created.append(name)
@@ -151,6 +157,8 @@ class SDKSessionTests(unittest.TestCase):
                 task.handler = SimpleNamespace(task=SimpleNamespace(run_tests_in_same_shell=same_shell))
                 task.terminal = SimpleNamespace(create_session=create)
                 self.assertIsNone(task.agent_session)
+                if same_shell:
+                    self.assertEqual(task.snapshot_capture_roots(),["/home/benchmark"])
                 launcher = task.prepare_agent_transport({"binary":"/frozen/asb","measure_target":True})
                 if same_shell:
                     self.assertIs(launcher,task.agent_launcher)

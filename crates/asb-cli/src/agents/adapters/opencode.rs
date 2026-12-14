@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const REPLAY_SUPERVISOR: &str = "replay-supervisor";
+const TURN_EXTENSION: &str = include_str!("../../../assets/scripts/opencode-turns.mjs");
 // The remote workload controller performs a final identity observation after
 // the terminal event. Keep the measured bridge principal alive long enough
 // for that bounded observation, then terminate the otherwise-idle MCP tree.
@@ -89,6 +90,11 @@ pub(super) static ADAPTER: StaticAdapter = StaticAdapter::new(
 .with_native_snapshot_check(verify_native_snapshot)
 .with_artifact_specs(&[
     super::super::ArtifactSpec {
+        namespace: "summary",
+        filename: "opencode-turns.json",
+        format: super::super::ArtifactFormat::Json,
+    },
+    super::super::ArtifactSpec {
         namespace: "opencode",
         filename: "native-tool-pending.jsonl",
         format: super::super::ArtifactFormat::JsonLines,
@@ -108,6 +114,7 @@ pub(super) static ADAPTER: StaticAdapter = StaticAdapter::new(
 .with_output_usage(output_usage)
 .with_final_response(final_response)
 .with_step_count(step_count)
+.with_measurement_target(measurement_target)
 .with_tool_call_count(tool_call_count)
 .with_state_environment_vars(&[
     "OPENCODE_CONFIG_CONTENT",
@@ -116,18 +123,66 @@ pub(super) static ADAPTER: StaticAdapter = StaticAdapter::new(
     "OPENCODE_DB",
 ]);
 
+fn measurement_target(target: &crate::launch::TargetLaunch) -> crate::launch::TargetLaunch {
+    let mut result = target.clone();
+    if target.args.len() >= 4
+        && target.args[0] == "__asb-agent-bridge"
+        && target.args[1] == "opencode"
+        && target.args[2] == REPLAY_SUPERVISOR
+    {
+        result.program = target.args[3].clone();
+        result.args = target.args[4..].to_vec();
+    }
+    result
+}
+
 /// OpenCode emits one JSONL `step_finish` event for every completed agent step.
 /// A terminal answer may be a plain text event, so it must not be used as a
 /// substitute for this lifecycle counter.
 fn step_count(stdout: &str, _stderr: &str) -> Option<u64> {
-    let steps = stdout
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event.get("type").and_then(|value| value.as_str()) == Some("step_finish"))
-        .count()
-        .try_into()
-        .ok()?;
-    (steps > 0).then_some(steps)
+    let mut steps = 0u64;
+    let mut active: Option<(String, String)> = None;
+    let mut session: Option<String> = None;
+    let mut terminal = false;
+    for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
+        let event: serde_json::Value = serde_json::from_str(line).ok()?;
+        match event.get("type")?.as_str()? {
+            "step_start" | "step_finish" => {
+                let part = event.get("part")?;
+                let session_id = part.get("sessionID")?.as_str()?;
+                let message_id = part.get("messageID")?.as_str()?;
+                if session_id.is_empty()
+                    || message_id.is_empty()
+                    || event.get("sessionID")?.as_str()? != session_id
+                    || session.as_ref().is_some_and(|id| id != session_id)
+                    || terminal
+                {
+                    return None;
+                }
+                session.get_or_insert_with(|| session_id.to_owned());
+                if event["type"] == "step_start" {
+                    if active.is_some() {
+                        return None;
+                    }
+                    active = Some((session_id.to_owned(), message_id.to_owned()));
+                } else {
+                    if active.take().as_ref()
+                        != Some(&(session_id.to_owned(), message_id.to_owned()))
+                    {
+                        return None;
+                    }
+                    let reason = part.get("reason")?.as_str()?;
+                    if reason.is_empty() {
+                        return None;
+                    }
+                    terminal = matches!(reason, "stop" | "length");
+                    steps = steps.checked_add(1)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    (steps > 0 && terminal && active.is_none()).then_some(steps)
 }
 
 /// Count distinct finished native tool calls in a complete OpenCode JSON stream.
@@ -508,12 +563,24 @@ fn prepare_adapter(context: &mut PreparationContext<'_>) -> Result<(), Error> {
         tool_command,
     )?)
     .map_err(|_| Error::Run("cannot configure OpenCode provider".into()))?;
+    let extension = context.runtime_dir.join("opencode-turns.mjs");
+    std::fs::create_dir_all(context.runtime_dir)
+        .and_then(|_| std::fs::write(&extension, TURN_EXTENSION))
+        .map_err(|error| Error::Run(format!("cannot prepare OpenCode turn extension: {error}")))?;
+    configuration["plugin"] = serde_json::json!([extension]);
+    context.command.env(
+        "ASB_OPENCODE_TURNS_PATH",
+        context.run_dir.join("summary/opencode-turns.json"),
+    );
     if native_snapshot(context.tape.map(|tape| tape.mode)) {
         context.command.arg("--auto");
         let plugin = context
             .run_dir
             .join("opencode/opencode-native-launcher.mjs");
-        configuration["plugin"] = serde_json::json!([plugin]);
+        configuration["plugin"]
+            .as_array_mut()
+            .expect("plugin list")
+            .push(serde_json::json!(plugin));
         context.command.env(
             "ASB_OPENCODE_EVIDENCE",
             "/opt/asb-private/adapter-model-evidence.json",
@@ -747,6 +814,16 @@ fn verify_native_snapshot(
 
 fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
     let mut artifacts = AgentArtifacts::default();
+    if let Some(document) = context.frozen.document("opencode-turns.json") {
+        match turn_summary(document) {
+            Ok((boundaries, operations)) => {
+                artifacts.steps = Some(boundaries.total_turns);
+                artifacts.turns = Some(boundaries);
+                artifacts.operations = operations;
+            }
+            Err(error) => artifacts.errors.push(error),
+        }
+    }
     if let Some(bytes) = context
         .frozen
         .bytes("native-tool-pending.jsonl")
@@ -772,6 +849,41 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
         }
     }
     artifacts
+}
+
+fn turn_summary(
+    document: &serde_json::Value,
+) -> Result<
+    (
+        crate::measurements::turns::Boundaries,
+        Vec<crate::measurements::turns::SemanticOperation>,
+    ),
+    String,
+> {
+    let boundaries: crate::measurements::turns::Boundaries = serde_json::from_value(
+        document
+            .get("turn_boundaries")
+            .cloned()
+            .ok_or("OpenCode turn boundaries are missing")?,
+    )
+    .map_err(|_| "OpenCode turn boundaries are malformed")?;
+    let operations: Vec<crate::measurements::turns::SemanticOperation> = serde_json::from_value(
+        document
+            .get("semantic_operations")
+            .cloned()
+            .ok_or("OpenCode semantic operations are missing")?,
+    )
+    .map_err(|_| "OpenCode semantic operations are malformed")?;
+    boundaries.validate(Some(boundaries.total_turns))?;
+    if operations.is_empty()
+        || operations
+            .iter()
+            .any(|operation| operation.source != "opencode-step-finish-v1")
+    {
+        return Err("OpenCode semantic operation evidence has an invalid source".into());
+    }
+    crate::measurements::turns::validate_semantic_operations(&operations, &boundaries)?;
+    Ok((boundaries, operations))
 }
 
 fn tool_replay(context: &PreparationContext<'_>) -> Result<Option<Vec<String>>, Error> {
@@ -829,6 +941,17 @@ fn config(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn turn_observer_validates_root_steps_and_incomplete_streams() {
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/opencode_turns.mjs");
+        let status = std::process::Command::new("node")
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     #[test]
     fn replay_supervisor_only_accepts_a_terminal_stop_step() {
         assert!(super::terminal_step(
@@ -1109,13 +1232,71 @@ if (JSON.stringify(normalizeRequest(request('Mon Jan 01', 'keep policy text', 'k
     #[test]
     fn counts_completed_jsonl_steps_without_guessing_from_final_text() {
         let output = concat!(
-            "{\"type\":\"step_start\"}\n",
-            "{\"type\":\"step_finish\",\"part\":{\"tokens\":{\"input\":2,\"output\":1}}}\n",
+            "{\"type\":\"step_start\",\"sessionID\":\"s\",\"part\":{\"sessionID\":\"s\",\"messageID\":\"m1\"}}\n",
+            "{\"type\":\"step_finish\",\"sessionID\":\"s\",\"part\":{\"sessionID\":\"s\",\"messageID\":\"m1\",\"reason\":\"tool-calls\"}}\n",
             "{\"type\":\"text\",\"part\":{\"text\":\"done\"}}\n",
-            "{\"type\":\"step_finish\",\"part\":{\"tokens\":{\"input\":3,\"output\":1}}}\n"
+            "{\"type\":\"step_start\",\"sessionID\":\"s\",\"part\":{\"sessionID\":\"s\",\"messageID\":\"m2\"}}\n",
+            "{\"type\":\"step_finish\",\"sessionID\":\"s\",\"part\":{\"sessionID\":\"s\",\"messageID\":\"m2\",\"reason\":\"stop\"}}\n"
         );
         assert_eq!(step_count(output, ""), Some(2));
         assert_eq!(step_count("{\"type\":\"text\"}\n", ""), None);
         assert_eq!(step_count("not json\n", ""), None);
+        assert_eq!(
+            step_count(
+                &output.replacen("\"sessionID\":\"s\"", "\"sessionID\":\"other\"", 1),
+                ""
+            ),
+            None
+        );
+        assert_eq!(
+            step_count(
+                output
+                    .replace(
+                        "\"m2\",\"reason\":\"stop\"",
+                        "\"other\",\"reason\":\"stop\""
+                    )
+                    .as_str(),
+                ""
+            ),
+            None
+        );
+        assert_eq!(
+            step_count(
+                output
+                    .replace("\"reason\":\"stop\"", "\"reason\":\"tool-calls\"")
+                    .as_str(),
+                ""
+            ),
+            None
+        );
+        assert_eq!(
+            step_count("{\"type\":\"step_finish\"}\nnot json\n", ""),
+            None
+        );
+    }
+
+    #[test]
+    fn replay_supervisor_declares_only_its_client_as_the_measurement_identity() {
+        let target = crate::launch::TargetLaunch {
+            program: "/opt/asb".into(),
+            args: [
+                "__asb-agent-bridge",
+                "opencode",
+                "replay-supervisor",
+                "/tools/opencode",
+                "run",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+            cwd: None,
+            path: None,
+        };
+        let client = super::measurement_target(&target);
+        assert_eq!(client.program, "/tools/opencode");
+        assert_eq!(client.args, [std::ffi::OsString::from("run")]);
+        let mut unrelated = target;
+        unrelated.args[1] = "other".into();
+        assert_eq!(super::measurement_target(&unrelated).program, "/opt/asb");
     }
 }

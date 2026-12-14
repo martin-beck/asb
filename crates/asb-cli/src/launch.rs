@@ -11,6 +11,7 @@ pub(crate) struct ProcessLaunch {
 }
 
 /// Frozen interpretation of a configured command, never inferred from gate argv.
+#[derive(Clone)]
 pub(crate) struct TargetLaunch {
     pub(crate) program: OsString,
     pub(crate) args: Vec<OsString>,
