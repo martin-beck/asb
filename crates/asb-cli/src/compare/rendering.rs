@@ -522,11 +522,12 @@ fn landlock_turn_summaries(
     operation_document: Option<&serde_json::Value>,
 ) -> Vec<LandlockTurnSummary> {
     let mut summaries = BTreeMap::<u64, LandlockTurnSummary>::new();
-    if operation_document
-        .and_then(|document| document.get("status"))
-        .and_then(serde_json::Value::as_str)
-        == Some("observed")
-    {
+    if matches!(
+        operation_document
+            .and_then(|document| document.get("status"))
+            .and_then(serde_json::Value::as_str),
+        Some("observed" | "partial")
+    ) {
         for operation in operation_document
             .and_then(|document| document.get("semantic_operations"))
             .and_then(serde_json::Value::as_array)
@@ -1252,6 +1253,18 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         assert!(summaries[0].operations.is_empty());
         assert_eq!(summaries[0].event_count, 1);
+    }
+
+    #[test]
+    fn landlock_turn_summaries_keep_semantics_when_proxy_evidence_is_partial() {
+        let operations = serde_json::json!({
+            "status":"partial",
+            "semantic_operations":[{"turn":1,"kind":"filesystem.write"}],
+            "unassigned_proxy_observations":[{"kind":"tool.call"}]
+        });
+        let summaries = landlock_turn_summaries(None, Some(&operations));
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].operations, ["filesystem.write"]);
     }
 
     #[test]
