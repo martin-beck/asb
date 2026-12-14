@@ -139,7 +139,8 @@ def main(argv=None):
             boundaries = receive_archive(args.replay_archive, store, [args.btrfs])
             roots = replay_roots(store/'snapshot-00000001', args.target, args.extra_root)
             mounted=workspace.restore_baseline(store/'snapshot-00000001')
-            service = SnapshotReplay(boundaries, SnapshotApplier(store, mounted, [args.rsync]))
+            applier = SnapshotApplier(store, mounted, [args.rsync])
+            service = SnapshotReplay(boundaries, applier, finalize=applier.apply_final)
         for index, target in enumerate(roots):
             source = mounted/str(index) if len(roots) > 1 else mounted
             subprocess.run(['mount','--bind',str(source),target],check=True,timeout=60)

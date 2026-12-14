@@ -272,14 +272,18 @@ class SnapshotApplier:
             raise RuntimeError('snapshot replay sync failed; workspace may be partially updated') from error
         self.previous = sequence
 
+    def apply_final(self):
+        """Apply the recorded post-agent snapshot after all tool boundaries."""
+        self(self.previous + 1)
+
 
 class SnapshotReplay:
-    """Apply recorded tool-end boundaries to one isolated replay workspace.
+    """Apply recorded tool-end boundaries and the final replay workspace state.
 
     The caller owns snapshot verification, initial workspace restoration and
     the actual application mechanism. This protocol is an offline prototype.
     """
-    def __init__(self, boundaries, apply, order_wait_seconds=REPLAY_ORDER_WAIT_SECONDS):
+    def __init__(self, boundaries, apply, order_wait_seconds=REPLAY_ORDER_WAIT_SECONDS, finalize=None):
         self.boundaries = list(boundaries)
         if any(not isinstance(item, tuple) or len(item) != 2 or
                not isinstance(item[0], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', item[0]) or
@@ -290,6 +294,7 @@ class SnapshotReplay:
                 or order_wait_seconds <= 0):
             raise ValueError('snapshot replay ordering wait is invalid')
         self.apply = apply
+        self.finalize = finalize
         self.order_wait_seconds = order_wait_seconds
         self.position = 0
         self.waiting = {}
@@ -349,6 +354,8 @@ class SnapshotReplay:
             self.changed.notify_all()
             if self.failed or self.position != len(self.boundaries):
                 raise RuntimeError('snapshot replay has unconsumed or failed boundaries')
+            if self.finalize is not None:
+                self.finalize()
 
 
 class _Handler(socketserver.StreamRequestHandler):
