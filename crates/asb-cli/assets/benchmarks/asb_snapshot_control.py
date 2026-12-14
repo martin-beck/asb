@@ -9,6 +9,7 @@ import re
 import secrets
 import selectors
 import subprocess
+import sys
 import tarfile
 import time
 
@@ -21,6 +22,10 @@ _DIFF_RECORD_LIMIT = 100000
 _IDENTITY_OUTPUT_LIMIT = 64 * 1024**3
 _IDENTITY_NODE_LIMIT = 2000000
 _IDENTITY_MEMBER_NAME_LIMIT = 16 * 1024
+_IDENTITY_WITNESS_MEMBER_LIMIT = 65536
+_IDENTITY_WITNESS_NAME_BYTES_LIMIT = 8 * 1024**2
+_IDENTITY_WITNESS_CHANGED_LIMIT = 8
+_IDENTITY_WITNESS_PATH_LIMIT = 96
 _INTERNAL_ROOTS = (PurePosixPath('/opt/asb-private'), PurePosixPath('/opt/asb-project'),
                    PurePosixPath('/opt/asb-runtime'),
                    PurePosixPath('/asb-snapshot-storage'), PurePosixPath('/logs'),
@@ -172,7 +177,28 @@ class _BoundedArchivePipe:
         return chunk
 
 
-def _archive_identity(command, container, root, key, volatile=()):
+def _new_identity_witness():
+    """Return bounded, controller-private state for a mismatch explanation."""
+    return {'members': {}, 'name_bytes': 0, 'complete': True}
+
+
+def _witness_member(witness, key, root, entry):
+    if witness is None or not witness['complete']:
+        return None, None
+    name = str(PurePosixPath(root).parent / PurePosixPath(entry.name))
+    if not _inside(PurePosixPath(name), PurePosixPath(root)):
+        return None, None
+    encoded = name.encode('utf-8')
+    if (len(witness['members']) >= _IDENTITY_WITNESS_MEMBER_LIMIT
+            or witness['name_bytes'] + len(encoded) > _IDENTITY_WITNESS_NAME_BYTES_LIMIT):
+        witness['complete'] = False
+        witness['members'].clear()
+        return None, None
+    witness['name_bytes'] += len(encoded)
+    return name, hmac.new(key, b'asb-runtime-member-v1\0' + root.encode() + b'\0', hashlib.sha256)
+
+
+def _archive_identity(command, container, root, key, volatile=(), witness=None):
     """Seal one Docker-owned archive without executing task filesystem code."""
     process = None
     try:
@@ -196,6 +222,7 @@ def _archive_identity(command, container, root, key, volatile=()):
                 full_path = PurePosixPath(root).parent / PurePosixPath(entry.name)
                 if any(_inside(full_path, path) for path in volatile):
                     continue
+                witness_name, witness_digest = _witness_member(witness, key, root, entry)
                 if entry.isdir():
                     kind, body = b'd', None
                 elif entry.isfile():
@@ -207,16 +234,24 @@ def _archive_identity(command, container, root, key, volatile=()):
                 else:
                     raise ValueError('invalid staging identity archive entry')
                 digest.update(kind + b'\0' + entry.name.encode() + b'\0' + str(entry.mode).encode() + b'\0')
+                if witness_digest is not None:
+                    witness_digest.update(kind + b'\0' + entry.name.encode() + b'\0' + str(entry.mode).encode() + b'\0')
                 if kind == b'l':
                     if len(entry.linkname.encode()) > _IDENTITY_MEMBER_NAME_LIMIT:
                         raise OverflowError('staging identity archive exceeded its bound')
                     digest.update(entry.linkname.encode() + b'\0')
+                    if witness_digest is not None:
+                        witness_digest.update(entry.linkname.encode() + b'\0')
                 elif body is not None:
                     while chunk := body.read(65536):
                         bytes_count += len(chunk)
                         if bytes_count > _IDENTITY_OUTPUT_LIMIT:
                             raise OverflowError('staging identity archive exceeded its bound')
                         digest.update(chunk)
+                        if witness_digest is not None:
+                            witness_digest.update(chunk)
+                if witness_digest is not None:
+                    witness['members'][witness_name] = witness_digest.digest()
         remaining = deadline - time.monotonic()
         if remaining <= 0 or process.wait(timeout=remaining):
             raise OSError('staging identity archive command failed')
@@ -238,15 +273,18 @@ def _archive_identity(command, container, root, key, volatile=()):
                     pass
 
 
-def runtime_identity(command, container, key):
+def runtime_identity(command, container, key, witness=None):
     """Return a bounded controller-owned identity for agent-visible staging."""
     if not isinstance(key, bytes) or len(key) != 32:
         raise ExecutionError('native snapshot staging identity key is invalid')
+    if witness is not None:
+        witness.clear()
+        witness.update(_new_identity_witness())
     digest = hmac.new(key, b'asb-runtime-identity-v1\0', hashlib.sha256)
     total_bytes = total_nodes = 0
     for root in _RUNTIME_ROOTS:
         root_digest, count, nodes = _archive_identity(command, container, root, key,
-                                                       _VOLATILE_RUNTIME_ROOTS)
+                                                       _VOLATILE_RUNTIME_ROOTS, witness)
         digest.update(root_digest)
         total_bytes += count
         total_nodes += nodes
@@ -255,8 +293,33 @@ def runtime_identity(command, container, key):
     return {'schema_version': 1, 'digest': digest.hexdigest(), 'bytes': total_bytes, 'nodes': total_nodes}
 
 
-def require_runtime_identity(command, container, baseline, key):
-    if runtime_identity(command, container, key) != baseline:
+def _witness_path(path):
+    value = ''.join(character if character.isascii() and (character.isalnum() or character in '._/-')
+                    else '_' for character in path)
+    return value[:_IDENTITY_WITNESS_PATH_LIMIT]
+
+
+def _write_runtime_identity_witness(baseline, current):
+    """Write a bounded private diagnostic; callers keep the public error fixed."""
+    if baseline is None or not baseline.get('complete') or not current.get('complete'):
+        payload = {'schema_version': 1, 'state': 'unavailable', 'reason': 'bounded'}
+    else:
+        previous, observed = baseline['members'], current['members']
+        changed = sorted(path for path in previous.keys() | observed.keys()
+                         if previous.get(path) != observed.get(path))
+        payload = {'schema_version': 1, 'state': 'available',
+                   'changed': [_witness_path(path) for path in changed[:_IDENTITY_WITNESS_CHANGED_LIMIT]],
+                   'omitted': max(0, len(changed) - _IDENTITY_WITNESS_CHANGED_LIMIT)}
+    sys.stderr.write('ASB_SNAPSHOT_IDENTITY_WITNESS '+json.dumps(payload, sort_keys=True,
+                                                                  separators=(',', ':'))+'\n')
+    sys.stderr.flush()
+
+
+def require_runtime_identity(command, container, baseline, key, baseline_witness=None):
+    current_witness = _new_identity_witness() if baseline_witness is not None else None
+    if runtime_identity(command, container, key, current_witness) != baseline:
+        if current_witness is not None:
+            _write_runtime_identity_witness(baseline_witness, current_witness)
         raise ExecutionError('native snapshot recording changed ASB staged runtime; preserve the failed attempt')
 
 
@@ -317,6 +380,7 @@ class GuestSnapshot:
         self.mutation_baseline=None
         self.runtime_identity=None
         self.runtime_identity_key=None
+        self.runtime_identity_witness=None
         self.log=(task.artifacts/'snapshot-supervisor.log').open('wb')
         files=[]
         for name in ('asb_snapshot_guest.py','asb_snapshot_service.py','asb_snapshot_send.py','asb_snapshot_handoff.py',
@@ -347,7 +411,9 @@ class GuestSnapshot:
             if not self.replay:
                 self.mutation_baseline=capture_mutation_baseline(self.docker_command, container, self.roots)
                 self.runtime_identity_key=secrets.token_bytes(32)
-                self.runtime_identity=runtime_identity(self.docker_command, container, self.runtime_identity_key)
+                self.runtime_identity_witness=_new_identity_witness()
+                self.runtime_identity=runtime_identity(self.docker_command, container, self.runtime_identity_key,
+                                                       self.runtime_identity_witness)
         except BaseException:
             self.abort()
             raise
@@ -385,7 +451,8 @@ class GuestSnapshot:
             require_captured_container_state(self.docker_command, self.task.workspace.container.id,
                                              self.roots, 'changed', self.mutation_baseline)
             require_runtime_identity(self.docker_command, self.task.workspace.container.id,
-                                     self.runtime_identity, self.runtime_identity_key)
+                                     self.runtime_identity, self.runtime_identity_key,
+                                     self.runtime_identity_witness)
             destination=self.task.workspace.snapshot_storage/'snapshot-streams'
             archive=self.task.artifacts/'snapshot-streams.tar'
             with tarfile.open(archive,'x') as output:

@@ -10,7 +10,7 @@ import time
 from asb_execution import ExecutionError, verify_container_cpu_set
 from asb_snapshot_control import (capture_mutation_baseline, required_tools,
                                   require_captured_container_state, require_runtime_identity,
-                                  runtime_identity)
+                                  runtime_identity, _new_identity_witness)
 from asb_resources import owned_resource
 from asb_staging import upload
 
@@ -39,6 +39,7 @@ class IndependentSnapshot:
         self.mutation_baseline = None
         self.runtime_identity = None
         self.runtime_identity_key = None
+        self.runtime_identity_witness = None
         tools = required_tools(tools)
         self.preparer = self.process = self.sidecar = None
         self.initial = None
@@ -101,7 +102,9 @@ class IndependentSnapshot:
             if not self.replay:
                 self.mutation_baseline = capture_mutation_baseline(self.command, container.id, self.roots)
                 self.runtime_identity_key = secrets.token_bytes(32)
-                self.runtime_identity = runtime_identity(self.command, container.id, self.runtime_identity_key)
+                self.runtime_identity_witness = _new_identity_witness()
+                self.runtime_identity = runtime_identity(self.command, container.id, self.runtime_identity_key,
+                                                         self.runtime_identity_witness)
         except BaseException as failure:
             try:
                 self.abort()
@@ -169,7 +172,8 @@ class IndependentSnapshot:
                 require_captured_container_state(self.command, self.task.workspace.container.id,
                                                  self.roots, 'changed', self.mutation_baseline)
                 require_runtime_identity(self.command, self.task.workspace.container.id,
-                                         self.runtime_identity, self.runtime_identity_key)
+                                         self.runtime_identity, self.runtime_identity_key,
+                                         self.runtime_identity_witness)
                 destination=self.task.workspace.snapshot_storage/'snapshot-streams'
                 with tarfile.open(self.task.artifacts/'snapshot-streams.tar','x') as archive:
                     for path in sorted(destination.iterdir()):
