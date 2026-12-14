@@ -1,0 +1,143 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync, openSync, fsyncSync, closeSync, renameSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+const source = 'opencode-step-finish-v1';
+const maxTurns = 4096;
+const maxTools = 64;
+const maxOperations = 65536;
+
+async function monotonicClock() {
+  if (!globalThis.Bun) return () => process.hrtime.bigint();
+  if (process.platform !== 'linux' || !['x64', 'arm64'].includes(process.arch)) {
+    throw new Error('OpenCode turn clock requires 64-bit Linux');
+  }
+  // Bun's process.hrtime is relative to its process, not CLOCK_MONOTONIC.
+  const ffi = await import('bun:ffi');
+  const library = ffi.dlopen('libc.so.6', {
+    clock_gettime: {args:['i32', 'ptr'], returns:'i32'},
+  });
+  const timespec = new Uint8Array(16);
+  const view = new DataView(timespec.buffer);
+  return () => {
+    if (library.symbols.clock_gettime(1, ffi.ptr(timespec)) !== 0) throw new Error('CLOCK_MONOTONIC unavailable');
+    const seconds = view.getBigInt64(0, true), nanos = view.getBigInt64(8, true);
+    if (seconds < 0n || nanos < 0n || nanos >= 1000000000n) throw new Error('invalid CLOCK_MONOTONIC');
+    return seconds * 1000000000n + nanos;
+  };
+}
+
+function clockEvidence() {
+  const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+  const lines = readFileSync('/proc/self/timens_offsets', 'utf8').split('\n')
+    .map(line => line.trim().split(/\s+/)).filter(fields => fields[0] === 'monotonic');
+  if (lines.length !== 1 || lines[0].length !== 3) throw new Error('monotonic offset unavailable');
+  const seconds = BigInt(lines[0][1]).toString(), nanos = BigInt(lines[0][2]).toString();
+  const s = Number(seconds), n = Number(nanos);
+  if (!Number.isSafeInteger(s) || !Number.isSafeInteger(n) || n < 0 || n >= 1e9) throw new Error('invalid monotonic offset');
+  return {
+    clock_domain: createHash('sha256').update(`asb-turn-monotonic-v1\0${boot}\0${seconds}\0${nanos}`).digest('hex'),
+    kernel_monotonic_offset_seconds: s,
+    kernel_monotonic_offset_nanos: n,
+    kernel_monotonic_boot_domain: createHash('sha256').update(`asb-turn-boot-v1\0${boot}`).digest('hex'),
+  };
+}
+
+function toolKind(name) {
+  if (['read', 'grep', 'glob', 'list'].includes(name)) return 'filesystem.read';
+  if (['write', 'edit', 'apply_patch'].includes(name)) return 'filesystem.write';
+  if (['bash', 'shell'].includes(name)) return 'process.execute';
+  if (['webfetch', 'websearch'].includes(name)) return 'network.request';
+  if (name === 'task') return 'agent.delegate';
+  return 'tool.call';
+}
+
+export function createTurnObserver(destination, clock = clockEvidence, now = () => process.hrtime.bigint()) {
+  const evidence = clock();
+  let root, active, valid = true, ended = false, finishes = 0;
+  const turns = [], operations = [];
+  const completedTools = new Set();
+  const timestamp = () => {
+    const value = now();
+    if (value <= 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('invalid timestamp');
+    return Number(value);
+  };
+  function write(completed = false) {
+    const boundaries = {schema_version:1, clock:'CLOCK_MONOTONIC', ...evidence,
+      completed:completed && valid && !active, turn_end_events:finishes, total_turns:turns.length,
+      turns:turns.map(({finish_reason:_, ...turn}) => turn)};
+    mkdirSync(dirname(destination), {recursive:true, mode:0o700});
+    const temporary = `${destination}.${process.pid}.tmp`;
+    writeFileSync(temporary, JSON.stringify({turn_boundaries:boundaries, semantic_operations:operations}), {mode:0o600});
+    const fd = openSync(temporary, 'r');
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+    renameSync(temporary, destination);
+  }
+  function handle(event) {
+    if (!valid || ended || !event || typeof event !== 'object') return;
+    const p = event.properties;
+    if (event.type === 'session.created') {
+      const info = p?.info;
+      if (info && (info.parentID === undefined || info.parentID === null)) {
+        if (root || typeof info.id !== 'string' || !info.id) throw new Error('ambiguous root session');
+        root = info.id;
+      } else if (info && (typeof info.parentID !== 'string' || !info.parentID)) {
+        throw new Error('invalid parent session');
+      }
+      return;
+    }
+    if (event.type === 'session.error' && p?.sessionID === root) throw new Error('root session failed');
+    if (event.type === 'session.status' && p?.sessionID === root && p?.status?.type === 'idle') {
+      ended = true;
+      if (active || !turns.length || !['stop', 'length'].includes(turns.at(-1).finish_reason)) throw new Error('incomplete step at session end');
+      write(true);
+      return;
+    }
+    if (event.type !== 'message.part.updated') return;
+    const part = p?.part;
+    if (!part || part.sessionID !== root) return;
+    if (p.sessionID !== undefined && p.sessionID !== part.sessionID) throw new Error('inconsistent session');
+    if (part.type === 'step-start') {
+      if (active || turns.length >= maxTurns || typeof part.messageID !== 'string' || !part.messageID) throw new Error('invalid step start');
+      active = {message:part.messageID, start:timestamp(), tools:new Map(), pending:new Set()};
+      write();
+    } else if (part.type === 'tool') {
+      if (typeof part.id !== 'string' || !part.id || typeof part.tool !== 'string' || !part.tool) throw new Error('invalid tool identity');
+      if (completedTools.has(part.id)) return;
+      if (!active || part.messageID !== active.message) throw new Error('tool outside a step');
+      if (['completed', 'error'].includes(part.state?.status)) {
+        active.pending.delete(part.id);
+        active.tools.set(part.id, toolKind(part.tool));
+        completedTools.add(part.id);
+      } else if (['pending', 'running'].includes(part.state?.status)) {
+        if (active.tools.has(part.id)) throw new Error('tool result regressed');
+        active.pending.add(part.id);
+      } else throw new Error('unknown tool state');
+      if (active.tools.size > maxTools) throw new Error('too many tool results');
+    } else if (part.type === 'step-finish') {
+      if (!active || active.message !== part.messageID || active.pending.size || typeof part.reason !== 'string' || !part.reason || operations.length + 2 + active.tools.size > maxOperations) throw new Error('invalid step finish');
+      const end = timestamp(), index = turns.length + 1;
+      if (end <= active.start) throw new Error('invalid step interval');
+      finishes++;
+      turns.push({index, start_ns:active.start, end_ns:end, tool_calls:active.tools.size, finish_reason:part.reason});
+      const id = `turn-${index}`;
+      operations.push({id, turn:index, parent:null, kind:'agent.turn', source});
+      operations.push({id:`${id}-model`, turn:index, parent:id, kind:'model.response', source});
+      let ordinal = 0;
+      for (const kind of active.tools.values()) operations.push({id:`${id}-tool-${++ordinal}`, turn:index, parent:id, kind, source});
+      active = undefined;
+      write();
+    }
+  }
+  return {event({event}) {
+    try { handle(event); }
+    catch { valid = false; try { write(); } catch {} }
+    return Promise.resolve();
+  }};
+}
+
+export default async function () {
+  const destination = process.env.ASB_OPENCODE_TURNS_PATH;
+  if (!destination) throw new Error('OpenCode turn evidence destination is unavailable');
+  return createTurnObserver(destination, clockEvidence, await monotonicClock());
+}
