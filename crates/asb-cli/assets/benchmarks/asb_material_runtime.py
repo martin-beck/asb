@@ -135,10 +135,21 @@ def configuration(attributes, role, declaration, network=None):
     for key in ["PidMode","IpcMode","UTSMode","UsernsMode","CgroupnsMode"]:
         if host.get(key) not in [None,"","private"]:
             raise MaterialError("prepared environment shares an uncovered external namespace")
-    for key in ["Privileged","Devices","DeviceRequests","DeviceCgroupRules","VolumesFrom","Links",
+    labels = config.get("Labels") or {}
+    capabilities = sorted(str(value).removeprefix("CAP_") for value in (host.get("CapAdd") or []))
+    devices = host.get("Devices") or []
+    native_snapshot = (labels.get("asb.snapshot") == "native-v1"
+        and capabilities == ["SYS_ADMIN","SYS_PTRACE"]
+        and devices == [{"PathOnHost":"/dev/loop-control","PathInContainer":"/dev/loop-control","CgroupPermissions":"rwm"}]
+        and sorted(host.get("DeviceCgroupRules") or []) == ["b 7:* rwm","c 10:229 rwm"]
+        and sorted(host.get("SecurityOpt") or []) == ["apparmor=unconfined"])
+    for key in ["Privileged","DeviceRequests","VolumesFrom","Links",
                 "PortBindings","PublishAllPorts","ContainerIDFile"]:
         if host.get(key):
             raise MaterialError("prepared environment has uncovered external devices, ports or dependencies")
+    if (host.get("CapAdd") or host.get("Devices") or host.get("DeviceCgroupRules")
+            or host.get("SecurityOpt")) and not native_snapshot:
+        raise MaterialError("prepared environment has uncovered external devices, ports or dependencies")
     networks = attributes.get("NetworkSettings",{}).get("Networks")
     if not isinstance(networks,dict) or (network is None and set(networks)-{"none"}):
         raise MaterialError("prepared environment has undeclared network endpoints")

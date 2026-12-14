@@ -158,6 +158,7 @@ def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None, 
         main["devices"] = ["/dev/loop-control:/dev/loop-control:rwm"]
         main["device_cgroup_rules"] = ["b 7:* rwm", "c 10:229 rwm"]
         main["security_opt"] = ["apparmor=unconfined"]
+        main.setdefault("labels", {})["asb.snapshot"] = "native-v1"
     for category in ["networks", "volumes"]:
         for name, resource in config.get(category, {}).items():
             if resource.get("external"):

@@ -109,6 +109,35 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(MaterialError):
             runtime.configuration(attrs,"main",raw["service_intent"]["main"],(raw,canonical))
 
+    def test_only_exact_owned_native_snapshot_capabilities_are_captured(self):
+        attrs,raw,canonical,_ = self.network()
+        attrs["Config"]["Labels"]["asb.snapshot"] = "native-v1"
+        attrs["HostConfig"].update(CapAdd=["CAP_SYS_ADMIN","CAP_SYS_PTRACE"],
+            Devices=[{"PathOnHost":"/dev/loop-control","PathInContainer":"/dev/loop-control","CgroupPermissions":"rwm"}],
+            DeviceCgroupRules=["b 7:* rwm","c 10:229 rwm"], SecurityOpt=["apparmor=unconfined"])
+        result = runtime.configuration(attrs,"main",raw["service_intent"]["main"],(raw,canonical))
+        self.assertEqual(result["host"]["Devices"], attrs["HostConfig"]["Devices"])
+        for key,value in [
+                ("CapAdd", ["CAP_SYS_ADMIN"]),
+                ("CapAdd", ["CAP_SYS_ADMIN","CAP_SYS_PTRACE","CAP_SYS_PTRACE"]),
+                ("Devices", []),
+                ("DeviceCgroupRules", ["b 7:* rwm"]),
+                ("DeviceCgroupRules", ["b 7:* rwm","c 10:229 rwm","c 10:229 rwm"]),
+                ("SecurityOpt", []),
+                ("SecurityOpt", ["apparmor=unconfined","apparmor=unconfined"]),
+        ]:
+            changed = copy.deepcopy(attrs)
+            changed["HostConfig"][key] = value
+            with self.subTest(key=key,value=value), self.assertRaises(MaterialError):
+                runtime.configuration(changed,"main",raw["service_intent"]["main"],(raw,canonical))
+        for key,value in [("CapAdd", ["CAP_SYS_ADMIN"]), ("SecurityOpt", ["apparmor=unconfined"])]:
+            changed = copy.deepcopy(attrs)
+            changed["Config"]["Labels"].pop("asb.snapshot")
+            changed["HostConfig"].update(CapAdd=[], Devices=[], DeviceCgroupRules=[], SecurityOpt=[])
+            changed["HostConfig"][key] = value
+            with self.subTest(standalone=key), self.assertRaises(MaterialError):
+                runtime.configuration(changed,"main",raw["service_intent"]["main"],(raw,canonical))
+
     def test_legacy_fields_must_describe_one_endpoint_not_a_mixture(self):
         attrs,raw,canonical,_ = self.network()
         extra = copy.deepcopy(raw["networks"]["private"])
