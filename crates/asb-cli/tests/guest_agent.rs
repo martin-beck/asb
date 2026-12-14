@@ -234,6 +234,110 @@ fn native_auxiliary_service_is_ready_before_gated_agent_runs() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn retained_native_auxiliary_service_settles_before_evaluator_handoff() {
+    use std::os::unix::fs::MetadataExt;
+
+    let project = Project::new();
+    let bundle = project
+        .0
+        .join(".asb-tools/pi/node_modules/@mariozechner/pi-agent-core/dist/agent-loop.js");
+    std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+    std::fs::write(bundle, "export {};").unwrap();
+    let fixture_bin = project.0.join("fixture-bin");
+    std::fs::create_dir_all(&fixture_bin).unwrap();
+    let node = fixture_bin.join("node");
+    fixture_writer::write_file(
+        &project.0,
+        &node,
+        "#!/bin/sh\n: > \"$2.started\"\nprintf 'READY\\n'\nread line\ntest \"$line\" = S\n: > \"$2.settled\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let executable = project.0.join(".asb-tools/pi/bin/pi");
+    fixture_writer::write_file(
+        &project.0,
+        &executable,
+        "#!/bin/sh\ntest -f \"$ASB_NATIVE_SOCKET.started\" || exit 81\nprintf ready > native-service-observed\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let namespace = std::fs::metadata("/proc/self/ns/pid").unwrap().ino();
+    let token = "e".repeat(32);
+    let mut request = project.request();
+    request["tool_tape_cassette"] = project
+        .0
+        .join("recording.jsonl")
+        .to_string_lossy()
+        .to_string()
+        .into();
+    request["process_lifetime"] = "through-evaluation".into();
+    request["workload_owner"] = serde_json::json!({
+        "controller_namespace": namespace + 1,
+        "guest_namespace": namespace,
+        "token": token,
+    });
+    let mut process = Process(
+        Command::new(env!("CARGO_BIN_EXE_asb"))
+            .arg("__asb-agent")
+            .isolated_env()
+            .env(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(fixture_bin)
+                        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                )
+                .unwrap(),
+            )
+            .env("HOME", &project.0)
+            .env("ASB_FS_MARKER_SOCKET", project.0.join("marker.sock"))
+            .env("ASB_GUEST_AGENT_REQUEST", request.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = BufReader::new(process.0.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let principal = fixture_gate_pid(&line);
+    resume_fixture_pid(&mut process, principal);
+    let mut ended = false;
+    loop {
+        line.clear();
+        assert_ne!(
+            stdout.read_line(&mut line).unwrap(),
+            0,
+            "driver exited before evaluator handoff"
+        );
+        if line.starts_with("__ASB_AGENT_ENDED__:") {
+            assert!(line.starts_with(&format!("__ASB_AGENT_ENDED__:{principal}:{token}:0:")));
+            ended = true;
+        }
+        if line.starts_with("__ASB_WORKLOAD_READY__:") {
+            assert!(ended);
+            assert_eq!(
+                line.trim(),
+                format!("__ASB_WORKLOAD_READY__:{principal}:{token}:0")
+            );
+            break;
+        }
+    }
+    assert!(
+        project
+            .0
+            .join("workspace/native-service-observed")
+            .is_file()
+    );
+    assert!(
+        project
+            .0
+            .join("private/attempt/pi/broker.sock.settled")
+            .is_file()
+    );
+}
+
 #[test]
 fn invalid_native_auxiliary_configuration_fails_before_guest_gate() {
     let project = Project::new();
