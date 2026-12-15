@@ -208,9 +208,10 @@ class TerminalBenchTask:
             self.agent_session = self.terminal.create_session("agent", as_configured_user=True)
 
     def snapshot_capture_roots(self):
-        """Capture only the configured SDK user's home for retained clients."""
+        """Declare Terminal-Bench state that native replay must restore."""
+        roots = ['/etc', '/usr', '/var']
         if not self.handler.task.run_tests_in_same_shell:
-            return []
+            return roots
         self.prepare_agent_session()
         session = self.agent_session
         result = session.container.exec_run(["/bin/sh", "-c", "printf '%s\\n' \"$HOME\""], user=session._user)
@@ -223,7 +224,7 @@ class TerminalBenchTask:
         if (not home.endswith("\n") or "\n" in home[:-1] or not home.startswith("/")
                 or "\x00" in home or len(home) > 4096):
             raise ExecutionError("configured SDK session home is invalid for native snapshot capture")
-        return [home[:-1]]
+        return [home[:-1], *roots]
 
     def prepare_agent_transport(self, request):
         """Activate the original SDK shell after material capture/bootstrap."""
