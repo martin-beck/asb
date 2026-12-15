@@ -25,7 +25,7 @@ const dispatch=createNativeDispatcher(mode,socket,{
   toRequest: call => ({tool:call.name,input:call.input}),
   ...recordBoundaries(marker,'workbuddy'), snapshotOrder:true,
   ...(toolContext ? {invokeRecorded:toolContext.invokeRecorded} : {}),
-  ...(mode === 'replay' ? {beforeReplay:async ordinal => {
+  ...(mode === 'replay' ? {afterReplay:async ordinal => {
     if (!providerBase) throw new Error('WorkBuddy replay provider endpoint is missing');
     const response=await fetch(`${providerBase.replace(/\/+$/,'')}/__asb_native_tool_consumed`,{
       method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({agent:'workbuddy',ordinal}),
