@@ -158,7 +158,9 @@ class SDKSessionTests(unittest.TestCase):
                 task.terminal = SimpleNamespace(create_session=create)
                 self.assertIsNone(task.agent_session)
                 if same_shell:
-                    self.assertEqual(task.snapshot_capture_roots(),["/home/benchmark"])
+                    self.assertEqual(task.snapshot_capture_roots(),["/home/benchmark","/etc","/usr","/var"])
+                else:
+                    self.assertEqual(task.snapshot_capture_roots(),["/etc","/usr","/var"])
                 launcher = task.prepare_agent_transport({"binary":"/frozen/asb","measure_target":True})
                 if same_shell:
                     self.assertIs(launcher,task.agent_launcher)
