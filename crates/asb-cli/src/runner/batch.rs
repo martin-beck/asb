@@ -1529,6 +1529,21 @@ mod tests {
     }
 
     #[test]
+    fn replay_material_mismatch_is_rejected_at_admission() {
+        let expected = material();
+        let gate = Gate::new(1, Some(expected.clone()), Duration::from_secs(1)).unwrap();
+        let mut changed = expected;
+        changed.material_sha256 = "c".repeat(64);
+        let mut arrival = gate.register(Identity { index: 1, total: 1 }).unwrap();
+        let error = arrival.ready(changed).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("prepared workload material or prompt differs")
+        );
+    }
+
+    #[test]
     fn legacy_material_only_matches_the_exact_expected_compatibility() {
         let mut expected = material();
         expected.material_sha256 = "a".repeat(64);

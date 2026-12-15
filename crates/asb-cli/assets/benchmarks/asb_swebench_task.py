@@ -74,6 +74,12 @@ def verified_replay_material(source, expected_material):
     """Return the cassette-bound material only after offline cache authentication."""
     if expected_material is None:
         return None
+    if (isinstance(source, dict) and source.get("source") == "prebuilt-local"
+            and isinstance(expected_material, str)
+            and re.fullmatch(r"[0-9a-f]{64}", expected_material)):
+        # A local upstream image has no material-bound cache receipt. Recompute
+        # the complete prepared identity and let the normal replay gate compare it.
+        return None
     if (not isinstance(source, dict)
             or source.get("source") not in ("verified-local-material-cache", "verified-local-material-baseline")
             or source.get("cache_material_sha256") != expected_material
@@ -293,7 +299,7 @@ class SweBenchTask:
                     image, self.task_id, base, material_identity)
                 baseline = (
                     load_prepared_baseline(self.client, image, self.task_id, base, material_identity)
-                    if self.tool_mode == "replay" else None
+                    if self.tool_mode == "replay" and material_identity is not None else None
                 )
             self.source_image_tag = source.get("tag")
             if self.source_image_tag is not None:
@@ -307,13 +313,13 @@ class SweBenchTask:
             cache_lock = (
                 prepared_baseline_lock_if_missing(
                     self.catalog_path, cache_tag, baseline, self.cancelled)
-                if self.tool_mode == "replay" else nullcontext()
+                if self.tool_mode == "replay" and material_identity is not None else nullcontext()
             )
             with cache_lock:
                 # Another peer may have created the baseline while this peer
                 # waited for the miss lock. Re-read under the lock before
                 # deciding whether this workspace must create it.
-                if baseline is None and self.tool_mode == "replay":
+                if baseline is None and self.tool_mode == "replay" and material_identity is not None:
                     baseline = load_prepared_baseline(
                         self.client, image, self.task_id, base, material_identity)
                 workspace_image = baseline or image
@@ -340,7 +346,7 @@ class SweBenchTask:
                     # submission generation. Agents may modify or delete their own
                     # .git directory; that must not destroy the original comparison.
                     self.checked(["cp", "-a", f"{CONTAINER_WORKDIR}/.git", self.submission_git_dir()])
-                    if self.tool_mode == "replay":
+                    if self.tool_mode == "replay" and material_identity is not None:
                         retain_prepared_baseline(self.client, self.workspace.container, image, self.task_id, base,
                                                  material_identity)
                 elif self.snapshot:
@@ -363,7 +369,8 @@ class SweBenchTask:
                 "resources": self.workspace.limits,
                 "environment_source": source,
                 "prepared_baseline": {"status": "reused" if baseline is not None else "created",
-                                      "tag": cache_tag} if self.tool_mode == "replay" else None,
+                                      "tag": cache_tag}
+                                     if self.tool_mode == "replay" and material_identity is not None else None,
             }
             # No gold patch/test script is copied into the task environment.
             atomic_write(self.artifacts / "task.json", encoded(self.invocation))
