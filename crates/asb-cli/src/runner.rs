@@ -1792,6 +1792,13 @@ fn run_measured_agent_with_launch_progress(
     } else {
         None
     };
+    #[cfg(target_os = "linux")]
+    if let Some((root, _)) = principal
+        && let Some(session) = session.as_deref_mut()
+        && let Err(error) = session.verify_apparmor_launch(root.pid)
+    {
+        return Err(native_launch_failure(&mut child, launch, error));
+    }
     if let Some(session) = session.as_deref_mut()
         && let Err(error) = session.event(LifecycleEvent::AgentStarted)
     {

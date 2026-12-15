@@ -102,6 +102,8 @@ impl TaskIdentity {
 pub(crate) struct PreparationContext<'a> {
     /// Per-replica CPU IDs, if placement was selected and admitted.
     pub cpu_allocation: Option<&'a [u32]>,
+    /// The measured agent must start under ASB's complain-mode profile.
+    pub apparmor_complain: bool,
     /// Cassette material expected for an offline replay, if available.
     pub expected_material_sha256: Option<&'a str>,
     /// Retain prepared source material for a provider recording.
@@ -706,6 +708,7 @@ mod tests {
         let project = crate::project::ProjectConfig::default();
         let context = super::PreparationContext {
             cpu_allocation: None,
+            apparmor_complain: false,
             native_snapshot_record: false,
             expected_material_sha256: None,
             retain_recorded_material: false,
@@ -818,6 +821,7 @@ mod tests {
         let project = crate::project::ProjectConfig::default();
         let context = PreparationContext {
             cpu_allocation: None,
+            apparmor_complain: false,
             native_snapshot_record: false,
             expected_material_sha256: None,
             retain_recorded_material: false,
@@ -860,6 +864,7 @@ mod tests {
         };
         let context = super::PreparationContext {
             cpu_allocation: None,
+            apparmor_complain: false,
             native_snapshot_record: false,
             expected_material_sha256: None,
             retain_recorded_material: false,
@@ -984,6 +989,7 @@ mod tests {
         super::super::populate(&workloads).unwrap();
         let mut session = super::super::prepare_task(&PreparationContext {
             cpu_allocation: None,
+            apparmor_complain: false,
             native_snapshot_record: false,
             expected_material_sha256: None,
             retain_recorded_material: false,
@@ -1018,6 +1024,7 @@ mod tests {
         assert_eq!(session.initial_material_sha256().unwrap(), initial_material);
         let later = super::super::prepare_task(&PreparationContext {
             cpu_allocation: None,
+            apparmor_complain: false,
             native_snapshot_record: false,
             expected_material_sha256: None,
             retain_recorded_material: false,
@@ -1053,6 +1060,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let context = PreparationContext {
             cpu_allocation: None,
+            apparmor_complain: false,
             native_snapshot_record: false,
             expected_material_sha256: None,
             retain_recorded_material: false,
@@ -1098,6 +1106,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let context = PreparationContext {
             cpu_allocation: None,
+            apparmor_complain: false,
             native_snapshot_record: false,
             expected_material_sha256: None,
             retain_recorded_material: false,
@@ -1140,6 +1149,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let context = PreparationContext {
             cpu_allocation: None,
+            apparmor_complain: false,
             native_snapshot_record: false,
             expected_material_sha256: None,
             retain_recorded_material: false,

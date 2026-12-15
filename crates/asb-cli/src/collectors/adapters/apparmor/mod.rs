@@ -1,0 +1,1035 @@
+//! Pinned AppArmor hook observation, not policy reconstruction.
+use super::super::super::{
+    ArtifactDisplay, CollectorAdapter, PreflightContext, PreflightUnavailable, ProcessContext,
+    ProcessData, ReportCommand,
+};
+use crate::{measurements, measurements::turns};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+mod protocol;
+
+pub(crate) struct AppArmorCollector;
+pub(crate) static ADAPTER: AppArmorCollector = AppArmorCollector;
+const PROFILE: &str = "asb-observe-complain";
+
+fn supported_release(release: &str) -> bool {
+    release.strip_prefix("7.3.8").is_some_and(|suffix| {
+        suffix.is_empty() || suffix.starts_with('-') || suffix.starts_with('+')
+    })
+}
+
+#[derive(Default)]
+struct State {
+    prepared: bool,
+    enabled: bool,
+    object: Option<PathBuf>,
+    attached: bool,
+    root_pid: Option<u32>,
+    profile_verified: bool,
+    root_clock: Option<turns::KernelMonotonicClock>,
+    turn_clock: Option<turns::KernelMonotonicClock>,
+    events: Vec<protocol::Event>,
+    forks: Vec<protocol::Fork>,
+    turn_counts: Vec<turns::Observation>,
+    timing_partition: Option<TimingPartition>,
+    audit_events: u64,
+    reason: Option<String>,
+}
+
+#[derive(Default)]
+struct TimingPartition {
+    inside: u64,
+    crossing: u64,
+    outside: u64,
+}
+
+struct TurnCounter {
+    clock: turns::KernelMonotonicClock,
+    turns: Vec<turns::Turn>,
+    counts: BTreeMap<(u64, u16), u64>,
+    partition: TimingPartition,
+}
+
+impl TurnCounter {
+    fn new(clock: turns::KernelMonotonicClock, boundaries: &turns::Boundaries) -> Option<Self> {
+        if clock.domain != boundaries.clock_domain {
+            return None;
+        }
+        boundaries.validate(Some(boundaries.total_turns)).ok()?;
+        Some(Self {
+            clock,
+            turns: boundaries.turns.clone(),
+            counts: BTreeMap::new(),
+            partition: TimingPartition::default(),
+        })
+    }
+
+    fn observe(&mut self, id: u16, start: u64, end: u64) -> Result<(), String> {
+        let start = self
+            .clock
+            .normalize(start)
+            .ok_or("AppArmor entry clock overflow")?;
+        let end = self
+            .clock
+            .normalize(end)
+            .ok_or("AppArmor exit clock overflow")?;
+        if end <= start {
+            return Err("AppArmor event interval is empty after normalization".into());
+        }
+        let next = self.turns.partition_point(|turn| turn.start_ns <= start);
+        if next > 0 && end <= self.turns[next - 1].end_ns {
+            let count = self
+                .counts
+                .entry((self.turns[next - 1].index, id))
+                .or_default();
+            *count = count
+                .checked_add(1)
+                .ok_or("AppArmor per-turn count overflow")?;
+            self.partition.inside += 1;
+        } else if next > 0 && start < self.turns[next - 1].end_ns
+            || next < self.turns.len() && end > self.turns[next].start_ns
+        {
+            self.partition.crossing += 1;
+        } else {
+            self.partition.outside += 1;
+        }
+        Ok(())
+    }
+
+    fn observations(&self, inventory: &[String]) -> Vec<turns::Observation> {
+        self.counts
+            .iter()
+            .map(|(&(index, id), &count)| {
+                let turn = &self.turns[index as usize - 1];
+                turns::Observation {
+                    turn: index,
+                    metric: if id == 0 {
+                        "apparmor.audit_attempts".into()
+                    } else {
+                        format!("apparmor.hook.{}", inventory[id as usize - 1])
+                    },
+                    start_ns: turn.start_ns,
+                    end_ns: turn.end_ns,
+                    value: count as f64,
+                    unit: turns::Unit::Count,
+                    semantics: turns::Semantics::Delta,
+                }
+            })
+            .collect()
+    }
+}
+
+// AppArmor 7.3.8 include/apparmor.h, include/perms.h and Linux fs.h.
+// Avoid emitting executable, link, or other paired/unknown permissions:
+// they need additional context that this audit capture does not retain.
+fn file_rule_candidate(event: &protocol::Event) -> Option<String> {
+    const FILE_CLASS: u64 = 2;
+    const MAY_WRITE: u32 = 0x02;
+    const MAY_READ: u32 = 0x04;
+    const MAY_APPEND: u32 = 0x08;
+    const MAY_OPEN: u32 = 0x40;
+    const MAY_GETATTR: u32 = 0x200;
+    const EXEC_MMAP: u32 = 0x10000;
+    const SUPPORTED: u32 = MAY_WRITE | MAY_READ | MAY_APPEND | MAY_OPEN | MAY_GETATTR | EXEC_MMAP;
+    let mask = event.values[1] as u32;
+    let path = event.audit_name.as_deref()?;
+    if event.id != 0
+        || event.values[0] >> 32 != FILE_CLASS
+        || event.profile_name.as_deref() != Some(PROFILE)
+        || event.profile_mode != Some(1)
+        || event.audit_op.is_none()
+        || !path.starts_with('/')
+        || path.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '*' | '?' | '[' | ']' | '{' | '}' | '^' | '"' | '\\' | '@'
+                )
+        })
+        || mask == 0
+        || mask & !SUPPORTED != 0
+        || mask & (MAY_WRITE | MAY_APPEND) == MAY_WRITE | MAY_APPEND
+    {
+        return None;
+    }
+    let mut permissions = String::new();
+    if mask & (MAY_READ | MAY_GETATTR) != 0 {
+        permissions.push('r');
+    }
+    if mask & MAY_WRITE != 0 {
+        permissions.push('w');
+    }
+    if mask & MAY_APPEND != 0 {
+        permissions.push('a');
+    }
+    if mask & EXEC_MMAP != 0 {
+        permissions.push('m');
+    }
+    (!permissions.is_empty()).then(|| format!("\"{path}\" {permissions},"))
+}
+
+#[cfg(test)]
+fn profile_is_complain(profiles: &str) -> bool {
+    let expected = format!("{PROFILE} (complain)");
+    profiles
+        .lines()
+        .filter(|line| {
+            line.strip_prefix(PROFILE)
+                .is_some_and(|suffix| suffix.starts_with(' '))
+        })
+        .collect::<Vec<_>>()
+        == [expected]
+}
+
+fn require_complain_profile(executable: &Path) -> Result<(), String> {
+    let status = std::process::Command::new("sudo")
+        .arg("-n")
+        .arg(executable)
+        .arg("--check-profile")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("cannot check loaded AppArmor profile: {error}"))?;
+    if !status.success() {
+        return Err(format!(
+            "AppArmor collector requires the {PROFILE} profile in complain mode. Load the profile installed with apparmor-core using `sudo apparmor_parser -a -K <project-tools>/apparmor-core/asb-observe-complain.profile` and retry; never replace an existing profile without checking its owner."
+        ));
+    }
+    Ok(())
+}
+
+fn hooks() -> Result<Vec<String>, String> {
+    let inventory: serde_json::Value =
+        serde_json::from_str(include_str!("inventory.json")).map_err(|error| error.to_string())?;
+    if inventory["linux_release"] != "7.3.8" || inventory["hook_count"] != 81 {
+        return Err("unsupported AppArmor hook inventory".into());
+    }
+    let hooks = inventory["hooks"]
+        .as_array()
+        .ok_or("AppArmor inventory has no hooks")?;
+    if hooks.len() != 81 {
+        return Err("AppArmor hook count mismatch".into());
+    }
+    hooks
+        .iter()
+        .map(|hook| {
+            hook["hook"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "AppArmor hook name missing".into())
+        })
+        .collect()
+}
+
+impl CollectorAdapter for AppArmorCollector {
+    fn id(&self) -> &'static str {
+        "apparmor"
+    }
+    fn description(&self) -> &'static str {
+        "AppArmor hook and audit-attempt observations (Linux 7.3.8)"
+    }
+    fn report_command(&self) -> ReportCommand {
+        ReportCommand {
+            invocation: "apparmor-core <project-local CO-RE object> <verified agent root TGID>",
+            scope: "verified agent process tree",
+        }
+    }
+    fn default_enabled(&self) -> bool {
+        false
+    }
+    fn environment_flag(&self) -> Option<&'static str> {
+        Some("ASB_MEASURE_APPARMOR")
+    }
+    fn tool_id(&self) -> Option<&'static str> {
+        Some("apparmor-core")
+    }
+    fn requires_pid(&self) -> bool {
+        true
+    }
+    fn prioritizes_artifact(&self, name: &str) -> bool {
+        name.starts_with("apparmor.") || name.ends_with("apparmor-analysis.json")
+    }
+    fn display_artifact(&self, name: &str) -> Option<ArtifactDisplay> {
+        name.ends_with("apparmor-analysis.json")
+            .then_some(ArtifactDisplay::Status {
+                class: "apparmor-analysis",
+                label: "AppArmor analysis",
+                suffix: "JSON",
+            })
+    }
+    fn estimated_disk_mib(&self) -> u64 {
+        512
+    }
+    fn preflight_unavailable(
+        &self,
+        selected: &[String],
+        tools: Option<&Path>,
+    ) -> Option<PreflightUnavailable> {
+        crate::collectors::selected_or_environment(self.id(), selected).then(|| {
+            PreflightUnavailable::missing_executable(
+                &measurements::resolve_executable(tools, "apparmor-core"),
+                tools,
+                "apparmor-core",
+            )
+        })?
+    }
+    fn preflight(&self, context: &mut PreflightContext<'_>) -> Result<(), String> {
+        let enabled = crate::collectors::selected_or_environment(self.id(), context.selected);
+        let mut state = State {
+            prepared: true,
+            enabled,
+            ..Default::default()
+        };
+        if enabled {
+            hooks()?;
+            let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .map_err(|error| format!("cannot qualify AppArmor kernel release: {error}"))?;
+            let active = std::fs::read_to_string("/sys/kernel/security/lsm")
+                .map_err(|error| format!("cannot qualify active LSMs: {error}"))?;
+            if !supported_release(release.trim())
+                || !active.trim().split(',').any(|lsm| lsm == "apparmor")
+            {
+                return Err("AppArmor collector requires the reviewed Linux 7.3.8 kernel with AppArmor active".into());
+            }
+            let executable = measurements::resolve_executable(context.tool_dir, "apparmor-core");
+            let object = context
+                .tool_dir
+                .map(|dir| dir.join("apparmor-core/apparmor_core.bpf.o"))
+                .ok_or("AppArmor collection requires a project tools directory")?;
+            if !executable.is_file() || !object.is_file() {
+                return Err("AppArmor collection requires the project-local helper and object. Run asb tool install apparmor-core and retry.".into());
+            }
+            if !measurements::passwordless_sudo_available() {
+                return Err(measurements::passwordless_sudo_error(
+                    "apparmor-core",
+                    &executable,
+                ));
+            }
+            require_complain_profile(&executable)?;
+            context.sudo_collectors.insert("apparmor-core".into());
+            state.object = Some(object);
+        }
+        *context.states.state::<State>().borrow_mut() = state;
+        Ok(())
+    }
+    fn configure(&self, session: &mut measurements::Session, _: &[String]) -> Result<(), String> {
+        session
+            .state::<State>()
+            .borrow()
+            .prepared
+            .then_some(())
+            .ok_or_else(|| "AppArmor preparation state is missing".into())
+    }
+    fn attach_pid(&self, session: &mut measurements::Session, pid: u32) -> Result<(), String> {
+        session.attach_apparmor(pid)
+    }
+    fn producer_policy(&self, _: &str) -> measurements::ProducerPolicy {
+        measurements::ProducerPolicy {
+            stream_bytes: protocol::MAX_BYTES as u64,
+            graceful: Some(std::time::Duration::from_secs(300)),
+        }
+    }
+    fn retain_raw_on_processing_failure(&self) -> bool {
+        true
+    }
+    fn retain_raw_on_success(&self) -> bool {
+        true
+    }
+    fn retain_stdout_diagnostic(&self) -> bool {
+        false
+    }
+    fn process(
+        &self,
+        session: &mut measurements::Session,
+        context: &ProcessContext<'_>,
+    ) -> Result<ProcessData, String> {
+        let mut data = ProcessData::from_output(context);
+        if context.name != self.id() {
+            return Ok(data);
+        }
+        if data.status != "completed" {
+            return Err("AppArmor collector did not complete; hook coverage is unavailable".into());
+        }
+        let inventory = hooks()?;
+        let boundaries = session.state::<turns::State>().borrow().boundaries.clone();
+        let root_clock = session.state::<State>().borrow().root_clock.clone();
+        let mut counter = boundaries.as_ref().and_then(|boundaries| {
+            let clock = turns::qualified_turn_clock(
+                root_clock.as_ref(),
+                boundaries.kernel_monotonic_clock(),
+            )?;
+            TurnCounter::new(clock, boundaries)
+        });
+        let stream = protocol::decode_reader_with(context.stdout_reader()?, |id, start, end| {
+            if let Some(counter) = counter.as_mut() {
+                counter.observe(id, start, end)?;
+            }
+            Ok(())
+        })?;
+        let state = session.state::<State>();
+        let mut state = state.borrow_mut();
+        if !state.attached || state.root_clock.is_none() || !state.profile_verified {
+            return Err("AppArmor admission, reference clock, or running complain-mode profile was not established".into());
+        }
+        data.metrics
+            .insert("apparmor.hook_events".into(), stream.total_events as f64);
+        let hook_counts = stream
+            .hook_counts
+            .iter()
+            .map(|(id, count)| {
+                (
+                    if *id == 0 {
+                        "common_lsm_audit:apparmor".to_owned()
+                    } else {
+                        inventory[*id as usize - 1].clone()
+                    },
+                    *count,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
+        state.events = stream.events;
+        state.forks = stream.forks;
+        if let Some(counter) = counter {
+            state.turn_counts = counter.observations(&inventory);
+            state.timing_partition = Some(counter.partition);
+        }
+        state.reason = Some(format!(
+            "Audit event details retained: {} of {}; full-stream hook counts are time-window observations, not causal ownership. Process lineage does not prove causal ownership. Object-lifecycle coverage remains unqualified.",
+            state.events.len(),
+            state.audit_events
+        ));
+        let candidate_rules = state
+            .events
+            .iter()
+            .filter_map(file_rule_candidate)
+            .collect::<std::collections::BTreeSet<_>>();
+        let observations = state.events.iter().map(|event| {
+            let hook = if event.id == 0 { "common_lsm_audit:apparmor".to_owned() } else { inventory[event.id as usize - 1].clone() };
+            serde_json::json!({"id":event.sequence,"hook":hook,"actor":{"pid":event.pid,"tid":event.tid,"start_ticks":event.start_ticks},
+                "entry_kernel_ns":event.entry_ns,"exit_kernel_ns":event.exit_ns,"operation":if event.id == 0 { "audit-attempt" } else { "hook-call" },
+                "result":if event.id == 0 { None } else { Some(event.result) }, "flags":event.flags,
+                "audit_type_and_class":if event.id == 0 { Some(event.values[0]) } else { None },
+                "requested_and_denied_masks":if event.id == 0 { Some(event.values[1]) } else { None },
+                "operation_hash":if event.id == 0 && event.flags & 1 == 0 { Some(format!("{:016x}",event.values[2])) } else { None },
+                "name_hash":if event.id == 0 && event.flags & 2 == 0 { Some(format!("{:016x}",event.values[3])) } else { None },
+                "audit_operation":event.audit_op,"audit_object":event.audit_name,"subject_profile":event.profile_name,"subject_namespace":event.profile_namespace,"configured_profile_mode":event.profile_mode,
+                "rule_candidate":file_rule_candidate(event)})
+        }).collect::<Vec<_>>();
+        measurements::write_json(
+            &session.dir.join("apparmor-analysis.json"),
+            &serde_json::json!({
+                "schema_version":1,"collector":"apparmor","status":if state.audit_events > state.events.len() as u64 { "partial-audit-details" } else { "attached-symbol-observations" },
+                "scope":"calls executed by verified agent process tree","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
+                "coverage":{"linux_release":"7.3.8","inventory_hooks":inventory.len(),
+                    "attached_hook_and_audit_receipts":stream.receipts.len(),"transport_losses":stream.losses,
+                    "admission_precedes_execution":state.attached,"kernel_clock_proven":state.root_clock.is_some(),"reader_drained":true,
+                    "active_lsm":"apparmor", "coverage_scope":"calls in admitted task context only; asynchronous object cleanup is not proven",
+                    "profile_scope":"agent root verified at launch only; later transitions and profile replacement are not continuously verified",
+                    "audit_subject":"simple readable subject labels are captured per audit attempt; configured profile mode is not effective global mode",
+                    "rule_requirement_coverage":"unavailable: audit fields and hook returns cannot reconstruct a complete AppArmor policy"},
+                "captured_hook_events":stream.total_events,"hook_counts":hook_counts,
+                "audit_events":state.audit_events,"retained_audit_events":state.events.len(),
+                "audit_details_truncated":state.audit_events > state.events.len() as u64,
+                "turn_timing_partition":state.timing_partition.as_ref().map(|p| serde_json::json!({"inside":p.inside,"crossing":p.crossing,"outside":p.outside})),
+                "candidate_rules":candidate_rules,"candidate_rule_scope":"partial literal file-permission suggestions from retained audit details only; not a complete profile or proof of effective policy",
+                "observations":observations,
+            }),
+        )?;
+        Ok(data)
+    }
+    fn invalidate_processed_capture(
+        &self,
+        session: &mut measurements::Session,
+    ) -> Result<(), String> {
+        {
+            let state = session.state::<State>();
+            let mut state = state.borrow_mut();
+            state.events.clear();
+            state.forks.clear();
+            state.turn_counts.clear();
+            state.timing_partition = None;
+            state.audit_events = 0;
+            state.reason =
+                Some("capture processing or stopped-source verification failed; observations are unavailable".into());
+        }
+        measurements::write_json(
+            &session.dir.join("apparmor-analysis.json"),
+            &serde_json::json!({"schema_version":1,"collector":"apparmor","status":"unavailable","reason":"capture processing or stopped-source verification failed"}),
+        )
+    }
+    fn turn_source(&self, session: &mut measurements::Session) -> turns::Source {
+        let state = session.state::<State>();
+        let state = state.borrow();
+        turns::Source {
+            scope: "verified agent process tree, AppArmor function entry/exit".into(),
+            source: "bounded CO-RE kprobe entry/return pairs with exact attachment receipts".into(),
+            clock_domain: state.turn_clock.as_ref().map(|clock| clock.domain.clone()),
+            intervals_observed: state.events.len(),
+            events_observed: (state.enabled && state.turn_clock.is_some())
+                .then_some(state.events.len()),
+            reason: if !state.enabled {
+                Some("AppArmor collector was not selected".into())
+            } else {
+                state.reason.clone()
+            },
+        }
+    }
+    fn supports_phase_enriched_turn_attribution(&self) -> bool {
+        false
+    }
+    fn turn_observations_are_aggregated(&self) -> bool {
+        true
+    }
+    fn turn_observations(
+        &self,
+        session: &mut measurements::Session,
+        boundaries: &turns::Boundaries,
+    ) -> Vec<turns::Observation> {
+        let state = session.state::<State>();
+        let mut state = state.borrow_mut();
+        state.turn_clock = turns::qualified_turn_clock(
+            state.root_clock.as_ref(),
+            boundaries.kernel_monotonic_clock(),
+        );
+        if state.turn_clock.is_some() {
+            state.turn_counts.clone()
+        } else {
+            Vec::new()
+        }
+    }
+    fn turn_events(
+        &self,
+        session: &mut measurements::Session,
+        boundaries: &turns::Boundaries,
+    ) -> Vec<turns::Event> {
+        attributed(session, boundaries).0
+    }
+    fn turn_unattributed_events(
+        &self,
+        session: &mut measurements::Session,
+        boundaries: &turns::Boundaries,
+    ) -> Vec<turns::UnattributedEvent> {
+        attributed(session, boundaries).1
+    }
+}
+
+impl measurements::Session {
+    pub(crate) fn apparmor_enabled(&mut self) -> bool {
+        self.state::<State>().borrow().enabled
+    }
+
+    pub(crate) fn verify_apparmor_launch(&mut self, pid: u32) -> Result<(), String> {
+        if !self.state::<State>().borrow().enabled {
+            return Ok(());
+        }
+        self.state::<State>().borrow_mut().profile_verified = false;
+        let label = std::fs::read_to_string(format!("/proc/{pid}/attr/apparmor/current"))
+            .map_err(|error| format!("cannot verify running agent AppArmor profile: {error}"))?;
+        self.verify_apparmor_label(&label)
+    }
+
+    pub(crate) fn verify_apparmor_label(&mut self, label: &str) -> Result<(), String> {
+        if !self.state::<State>().borrow().enabled {
+            return Ok(());
+        }
+        self.state::<State>().borrow_mut().profile_verified = false;
+        if label.trim() != format!("{PROFILE} (complain)") {
+            return Err(format!(
+                "agent is not running under {PROFILE} in complain mode; refusing unqualified AppArmor measurements"
+            ));
+        }
+        self.state::<State>().borrow_mut().profile_verified = true;
+        Ok(())
+    }
+
+    fn attach_apparmor(&mut self, pid: u32) -> Result<(), String> {
+        let target = self
+            .measurement_target()
+            .ok_or("AppArmor collection requires a verified agent root")?;
+        if target.pid != pid {
+            return Err("AppArmor root differs from verified measurement target".into());
+        }
+        let object = {
+            let state = self.state::<State>();
+            let mut state = state.borrow_mut();
+            state.root_pid = Some(pid);
+            state.root_clock = turns::KernelMonotonicClock::for_pid(pid);
+            if !state.enabled {
+                return Ok(());
+            }
+            state
+                .object
+                .clone()
+                .ok_or("AppArmor object was not prepared")?
+        };
+        let (mut command, route) = self.collector_command("apparmor-core")?;
+        command.arg(object).arg(pid.to_string());
+        let captures = [
+            crate::evidence::Capture::create(&self.dir.join("apparmor.stdout"))?,
+            crate::evidence::Capture::create(&self.dir.join("apparmor.stderr"))?,
+        ];
+        let mut collector = measurements::Collector::spawn_with_startup_timeout(
+            ADAPTER.id(),
+            &ADAPTER,
+            command,
+            route,
+            captures,
+            std::time::Duration::from_secs(15),
+        )?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(done) = collector.producer.poll()? {
+                let error = format!(
+                    "AppArmor collector exited before hook receipts: {:?}; {}; {}",
+                    done.exit,
+                    done.error.unwrap_or_default(),
+                    collector.captures[1].startup_diagnostic(4096)?
+                );
+                return Err(collector.startup_failure(error, self._directory_owner.clone()));
+            }
+            let prefix = collector.captures[0].startup_bytes(4096)?;
+            match protocol::ready(&prefix) {
+                Ok(true) => break,
+                Err(error) => {
+                    return Err(collector.startup_failure(error, self._directory_owner.clone()));
+                }
+                Ok(false) if std::time::Instant::now() >= deadline => {
+                    return Err(collector.startup_failure(
+                        "timed out waiting for AppArmor hook receipts".into(),
+                        self._directory_owner.clone(),
+                    ));
+                }
+                Ok(false) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        self.state::<State>().borrow_mut().attached = true;
+        self.collectors.push(collector);
+        Ok(())
+    }
+}
+
+fn lineage_origins(
+    forks: &[protocol::Fork],
+    root_pid: Option<u32>,
+    clock: &turns::KernelMonotonicClock,
+    boundaries: &turns::Boundaries,
+) -> Result<BTreeMap<(u32, u64), Option<u64>>, String> {
+    let root_pid = root_pid.ok_or("AppArmor root process identity unavailable")?;
+    let mut ordered = forks.to_vec();
+    ordered.sort_by_key(|fork| fork.fork_ns);
+    let mut known = BTreeMap::new();
+    for fork in ordered {
+        let parent_key = (fork.parent_tid, fork.parent_start_ticks);
+        let child_key = (fork.child_tid, fork.child_start_ticks);
+        let origin = if fork.child_tgid == root_pid {
+            None
+        } else if fork.parent_tgid == root_pid {
+            fork.fork_ns
+                .checked_add(1)
+                .and_then(|end| clock.interval_turn(boundaries, fork.fork_ns, end))
+        } else {
+            known.get(&parent_key).copied().flatten()
+        };
+        if known.insert(child_key, origin).is_some() {
+            return Err("duplicate AppArmor process lifetime".into());
+        }
+    }
+    Ok(known)
+}
+
+fn attributed(
+    session: &mut measurements::Session,
+    boundaries: &turns::Boundaries,
+) -> (Vec<turns::Event>, Vec<turns::UnattributedEvent>) {
+    let (events, forks, clock, root_pid) = {
+        let state = session.state::<State>();
+        let mut state = state.borrow_mut();
+        state.turn_clock = turns::qualified_turn_clock(
+            state.root_clock.as_ref(),
+            boundaries.kernel_monotonic_clock(),
+        );
+        (
+            state.events.clone(),
+            state.forks.clone(),
+            state.turn_clock.clone(),
+            state.root_pid,
+        )
+    };
+    let result: Result<_, String> = (|| {
+        let clock = clock.ok_or("AppArmor turn clock proof unavailable")?;
+        let inventory = hooks()?;
+        let lineage = lineage_origins(&forks, root_pid, &clock, boundaries)?;
+        let mut accepted = Vec::new();
+        let mut retained = Vec::new();
+        for event in events {
+            let start = clock
+                .normalize(event.entry_ns)
+                .ok_or("AppArmor entry clock overflow")?;
+            let end = clock
+                .normalize(event.exit_ns)
+                .ok_or("AppArmor exit clock overflow")?;
+            if end <= start {
+                return Err("AppArmor event interval is empty after normalization".into());
+            }
+            let name = if event.id == 0 {
+                "common_lsm_audit:apparmor".to_owned()
+            } else {
+                inventory[event.id as usize - 1].clone()
+            };
+            let fields = BTreeMap::from([
+                ("hook".into(), serde_json::json!(name)),
+                (
+                    "operation".into(),
+                    serde_json::json!(event.audit_op.as_deref().unwrap_or(
+                        if event.operation == 1 {
+                            "audit-attempt"
+                        } else {
+                            "hook-call"
+                        }
+                    )),
+                ),
+                (
+                    "class".into(),
+                    serde_json::json!(if event.id == 0 {
+                        Some(event.values[0] >> 32)
+                    } else {
+                        None
+                    }),
+                ),
+                (
+                    "requested_mask".into(),
+                    serde_json::json!(if event.id == 0 {
+                        Some(event.values[1] as u32)
+                    } else {
+                        None
+                    }),
+                ),
+                (
+                    "denied_mask".into(),
+                    serde_json::json!(if event.id == 0 {
+                        Some((event.values[1] >> 32) as u32)
+                    } else {
+                        None
+                    }),
+                ),
+                ("object".into(), serde_json::json!(event.audit_name)),
+                (
+                    "lineage_spawn_turn".into(),
+                    serde_json::json!(
+                        lineage
+                            .get(&(event.tid, event.start_ticks))
+                            .copied()
+                            .flatten()
+                    ),
+                ),
+                (
+                    "lineage_note".into(),
+                    serde_json::json!(
+                        "spawn turn is evidence of process ancestry, not proof of causal ownership"
+                    ),
+                ),
+                (
+                    "actor".into(),
+                    serde_json::json!({"pid":event.pid,"tid":event.tid,"start_ticks":event.start_ticks}),
+                ),
+                ("profile".into(), serde_json::json!(event.profile_name)),
+                (
+                    "attribution_basis".into(),
+                    serde_json::json!("whole-interval-time-window"),
+                ),
+                ("causal_ownership".into(), serde_json::json!("unknown")),
+                (
+                    "profile_namespace".into(),
+                    serde_json::json!(event.profile_namespace),
+                ),
+                (
+                    "configured_profile_mode".into(),
+                    serde_json::json!(event.profile_mode),
+                ),
+                (
+                    "rule_candidate".into(),
+                    serde_json::json!(file_rule_candidate(&event)),
+                ),
+                (
+                    "observed_result".into(),
+                    serde_json::json!(if event.id == 0 {
+                        None
+                    } else {
+                        Some(event.result)
+                    }),
+                ),
+            ]);
+            let turn = clock.interval_turn(boundaries, event.entry_ns, event.exit_ns);
+            if let Some(turn) = turn {
+                accepted.push(turns::Event {
+                    id: event.sequence,
+                    turn,
+                    start_ns: start,
+                    end_ns: end,
+                    name,
+                    fields,
+                });
+            } else {
+                let adjacent_turns = boundaries
+                    .attribution_turns()
+                    .iter()
+                    .filter(|turn| start < turn.end_ns && end > turn.start_ns)
+                    .map(|turn| turn.index)
+                    .collect::<Vec<_>>();
+                let reason = if adjacent_turns.len() >= 2 {
+                    turns::UnattributedReason::CrossesTurnBoundary
+                } else {
+                    turns::UnattributedReason::OutsideCompletedTurn
+                };
+                retained.push(turns::UnattributedEvent {
+                    id: event.sequence,
+                    start_ns: start,
+                    end_ns: end,
+                    name,
+                    fields,
+                    reason,
+                    adjacent_turns,
+                });
+            }
+        }
+        Ok((accepted, retained))
+    })();
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            session.state::<State>().borrow_mut().reason =
+                Some(format!("AppArmor turn attribution unavailable: {error}"));
+            (Vec::new(), Vec::new())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_profile_recheck_clears_previous_verification() {
+        let dir = std::env::temp_dir()
+            .join(crate::workloads::TaskIdentity::local("apparmor-profile", None).attempt_id);
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.state::<State>().borrow_mut().enabled = true;
+        session
+            .verify_apparmor_label(&format!("{PROFILE} (complain)"))
+            .unwrap();
+        assert!(session.state::<State>().borrow().profile_verified);
+        assert!(session.verify_apparmor_label("unconfined").is_err());
+        assert!(!session.state::<State>().borrow().profile_verified);
+        session
+            .verify_apparmor_label(&format!("{PROFILE} (complain)"))
+            .unwrap();
+        assert!(session.verify_apparmor_launch(u32::MAX).is_err());
+        assert!(!session.state::<State>().borrow().profile_verified);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn supported_kernel_release_matches_helper_policy() {
+        for release in ["7.3.8", "7.3.8-custom", "7.3.8+local"] {
+            assert!(supported_release(release), "{release}");
+        }
+        for release in ["7.3.7", "7.3.80", "7.3.8rc1", "", "x7.3.8"] {
+            assert!(!supported_release(release), "{release}");
+        }
+    }
+
+    fn file_audit() -> protocol::Event {
+        protocol::Event {
+            sequence: 1,
+            id: 0,
+            result: 0,
+            pid: 7,
+            tid: 7,
+            start_ticks: 1,
+            entry_ns: 10,
+            exit_ns: 11,
+            operation: 1,
+            flags: 0,
+            values: [2u64 << 32, 0x204, 0, 0],
+            audit_op: Some("open".into()),
+            audit_name: Some("/tmp/example file".into()),
+            profile_name: Some(PROFILE.into()),
+            profile_namespace: Some("root".into()),
+            profile_mode: Some(1),
+        }
+    }
+
+    #[test]
+    fn literal_file_candidates_are_specific_and_never_claim_unknown_permissions() {
+        let mut event = file_audit();
+        assert_eq!(
+            file_rule_candidate(&event).as_deref(),
+            Some("\"/tmp/example file\" r,")
+        );
+        event.values[1] = 0x10006;
+        assert_eq!(
+            file_rule_candidate(&event).as_deref(),
+            Some("\"/tmp/example file\" rwm,")
+        );
+        event.values[1] = 0x08;
+        assert_eq!(
+            file_rule_candidate(&event).as_deref(),
+            Some("\"/tmp/example file\" a,")
+        );
+        for mask in [0, 0x01, 0x10, 0x0a, 0x40000, 0x80000000] {
+            event.values[1] = mask;
+            assert_eq!(file_rule_candidate(&event), None, "mask {mask:x}");
+        }
+        event.values[1] = 0x04;
+        for name in [
+            "relative",
+            "/tmp/*",
+            "/tmp/@{HOME}",
+            "/tmp/\"quoted",
+            "/tmp/line\nfeed",
+            "/tmp/\\escape",
+        ] {
+            event.audit_name = Some(name.into());
+            assert_eq!(file_rule_candidate(&event), None, "name {name:?}");
+        }
+        event.audit_name = Some("/tmp/a".into());
+        event.profile_mode = Some(0);
+        assert_eq!(file_rule_candidate(&event), None);
+        event.profile_mode = Some(1);
+        event.profile_name = None;
+        assert_eq!(file_rule_candidate(&event), None);
+        event.profile_name = Some(PROFILE.into());
+        event.values[0] = 3u64 << 32;
+        assert_eq!(file_rule_candidate(&event), None);
+    }
+
+    #[test]
+    fn full_stream_counts_turn_windows_and_keeps_crossings_separate() {
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "completed":true,"turn_end_events":2,"total_turns":2,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200},{"index":2,"start_ns":210,"end_ns":300}]
+        })).unwrap();
+        let mut counter = TurnCounter::new(clock, &boundaries).unwrap();
+        counter.observe(0, 110, 120).unwrap();
+        counter.observe(0, 120, 130).unwrap();
+        counter.observe(1, 220, 230).unwrap();
+        counter.observe(0, 195, 220).unwrap();
+        counter.observe(0, 200, 210).unwrap();
+        assert!(counter.observe(0, 110, 110).is_err());
+        assert_eq!(counter.partition.inside, 3);
+        assert_eq!(counter.partition.crossing, 1);
+        assert_eq!(counter.partition.outside, 1);
+        let observations = counter.observations(&hooks().unwrap());
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0].metric, "apparmor.audit_attempts");
+        assert_eq!(observations[0].value, 2.0);
+        assert_eq!(observations[0].turn, 1);
+        assert_eq!(observations[1].turn, 2);
+    }
+
+    #[test]
+    fn lineage_preserves_spawn_turn_and_reused_task_identity_without_claiming_causation() {
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "completed":true,"turn_end_events":2,"total_turns":2,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200},{"index":2,"start_ns":210,"end_ns":300}]
+        })).unwrap();
+        let first = protocol::Fork {
+            parent_tgid: 10,
+            parent_tid: 10,
+            parent_start_ticks: 1,
+            child_tgid: 20,
+            child_tid: 20,
+            child_start_ticks: 2,
+            fork_ns: 150,
+        };
+        let nested = protocol::Fork {
+            parent_tgid: 20,
+            parent_tid: 20,
+            parent_start_ticks: 2,
+            child_tgid: 30,
+            child_tid: 30,
+            child_start_ticks: 3,
+            fork_ns: 220,
+        };
+        let reused = protocol::Fork {
+            parent_tgid: 10,
+            parent_tid: 10,
+            parent_start_ticks: 1,
+            child_tgid: 20,
+            child_tid: 20,
+            child_start_ticks: 4,
+            fork_ns: 230,
+        };
+        let gap = protocol::Fork {
+            parent_tgid: 10,
+            parent_tid: 10,
+            parent_start_ticks: 1,
+            child_tgid: 40,
+            child_tid: 40,
+            child_start_ticks: 5,
+            fork_ns: 205,
+        };
+        let lineage = lineage_origins(
+            &[nested.clone(), reused, gap, first.clone()],
+            Some(10),
+            &clock,
+            &boundaries,
+        )
+        .unwrap();
+        assert_eq!(lineage[&(20, 2)], Some(1));
+        assert_eq!(lineage[&(30, 3)], Some(1));
+        assert_eq!(lineage[&(20, 4)], Some(2));
+        assert_eq!(lineage[&(40, 5)], None);
+        assert!(lineage_origins(&[first.clone(), first], Some(10), &clock, &boundaries).is_err());
+        assert!(lineage_origins(&[nested], None, &clock, &boundaries).is_err());
+    }
+
+    #[test]
+    fn producer_policy_respects_shared_capture_limit() {
+        let policy = ADAPTER.producer_policy("apparmor");
+        assert!(policy.stream_bytes > 0);
+        assert!(policy.stream_bytes <= measurements::MAX_PRODUCER_STREAM_BYTES);
+        assert_eq!(policy.stream_bytes, protocol::MAX_BYTES as u64);
+    }
+
+    #[test]
+    fn profile_selection_requires_exact_unique_complain_mode() {
+        assert!(profile_is_complain(
+            "unrelated (enforce)\nasb-observe-complain (complain)\n"
+        ));
+        assert!(!profile_is_complain("unconfined\n"));
+        assert!(!profile_is_complain("asb-observe-complain (enforce)\n"));
+        assert!(!profile_is_complain(
+            "asb-observe-complain (complain)\nasb-observe-complain (enforce)\n"
+        ));
+        assert!(!profile_is_complain(
+            "asb-observe-complain-other (complain)\n"
+        ));
+    }
+
+    #[test]
+    fn only_a_whole_interval_inside_a_raw_turn_is_exclusive() {
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "completed":true,"turn_end_events":2,"total_turns":2,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200},{"index":2,"start_ns":210,"end_ns":300}]
+        })).unwrap();
+        assert_eq!(clock.interval_turn(&boundaries, 110, 190), Some(1));
+        assert_eq!(clock.interval_turn(&boundaries, 195, 220), None);
+        assert_eq!(clock.interval_turn(&boundaries, 200, 210), None);
+        assert_eq!(clock.interval_turn(&boundaries, 90, 110), None);
+        assert_eq!(clock.interval_turn(&boundaries, 290, 310), None);
+    }
+}

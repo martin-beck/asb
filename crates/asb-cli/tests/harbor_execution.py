@@ -145,6 +145,15 @@ class HarborTests(unittest.TestCase):
             with self.assertRaisesRegex(ExecutionError, "conflicts"):
                 subject.scoped_configuration({"services": {"main": {"cpuset": "1"}}}, "asb-fixture", root, root, [1, 3])
 
+    def test_compose_profile_is_applied_only_to_main_service(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {"services": {"main": {}, "database": {}}}
+            with patch.dict("os.environ", {"ASB_APPARMOR_COMPLAIN_CONTAINER":"1", "ASB_APPARMOR_DISPOSABLE":"1"}, clear=True):
+                result = subject.scoped_configuration(config, "asb-fixture", root, root)
+            self.assertEqual(result["services"]["main"]["security_opt"], ["apparmor=asb-observe-complain"])
+            self.assertNotIn("security_opt", result["services"]["database"])
+
     def test_snapshot_compose_configuration_is_owned_and_conflict_free(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

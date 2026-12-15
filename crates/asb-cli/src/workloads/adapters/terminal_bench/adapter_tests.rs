@@ -163,6 +163,7 @@ fn preparation_checks_selection_runtime_and_allocation_before_any_task_launch() 
         };
         let mut context = PreparationContext {
             cpu_allocation: None,
+            apparmor_complain: false,
             native_snapshot_record: false,
             expected_material_sha256: None,
             retain_recorded_material: false,

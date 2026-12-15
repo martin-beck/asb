@@ -34,6 +34,73 @@ fn failed_analysis_publication_passes_none_to_consumers_and_finishes_summary() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn ignored_collector_failure_requires_successful_invalidation() {
+    struct Failing(bool);
+    impl collectors::CollectorAdapter for Failing {
+        fn id(&self) -> &'static str {
+            "invalidation-fixture"
+        }
+        fn process(
+            &self,
+            _: &mut Session,
+            _: &collectors::ProcessContext<'_>,
+        ) -> Result<collectors::ProcessData, String> {
+            Err("fixture processing failed".into())
+        }
+        fn invalidate_processed_capture(&self, _: &mut Session) -> Result<(), String> {
+            if self.0 {
+                Err("fixture invalidation failed".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    static INVALIDATES: Failing = Failing(false);
+    static FAILS_INVALIDATION: Failing = Failing(true);
+    for (adapter, expected_failure) in [(&INVALIDATES, false), (&FAILS_INVALIDATION, true)] {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-collector-invalidation-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        stopped_fixture(&mut session, "invalidation");
+        session
+            .stopped_collectors
+            .last_mut()
+            .unwrap()
+            .collector
+            .adapter = adapter;
+        let outcome = session.finish_ignoring_collector_failures(fixture_measurement());
+        if expected_failure {
+            let error = outcome.unwrap_err();
+            assert!(error.contains("collector evidence invalidation is unconfirmed"));
+            assert!(error.contains("fixture invalidation failed"));
+        } else {
+            assert!(
+                outcome
+                    .unwrap()
+                    .iter()
+                    .any(|error| error.contains("fixture processing failed"))
+            );
+        }
+        let run: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
+        if expected_failure {
+            assert_eq!(run["status"], "failed");
+            assert_eq!(run["failure_kind"], "collector_error");
+            assert_eq!(
+                run["failure_reason"],
+                "collector evidence invalidation is unconfirmed"
+            );
+            assert_eq!(run["success"], false);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn perf_interrupt_result_preserves_signal_grade_and_raw_on_invalid_or_unrequested_capture() {

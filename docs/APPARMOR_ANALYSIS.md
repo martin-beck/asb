@@ -1,0 +1,102 @@
+# AppArmor mediation analysis
+
+## Claim and scope
+
+The AppArmor collector observes calls into AppArmor hook functions and bounded
+audit attempts on a kernel with the AppArmor LSM active. The agent runs under
+the separately loaded `asb-observe-complain` profile, which inherits across
+executable launches. The collector does not load or replace a system profile;
+an administrator must inspect and load the profile installed with
+`asb tool install apparmor-core`. Retained file-audit details can generate
+conservative literal rule candidates for a limited permission subset; they
+are suggestions for review, not a complete or automatically installed profile.
+The transition refuses to replace an existing confined agent profile. For a
+Docker workload, choosing this collector replaces Docker's default profile with
+the complain-mode profile and therefore may weaken confinement. Only perform
+such runs inside an isolated disposable environment, and explicitly acknowledge
+that choice with `ASB_APPARMOR_DISPOSABLE=1`. This collector is measurement,
+not a sandbox or security boundary.
+The root profile is checked once at launch. Later task transitions, replacement
+of loaded policy, and global mode changes are not continuously verified. The
+loaded profile's rules are not attested by its name; an administrator must not
+reuse that name for a different policy. Complain mode can still enforce explicit
+deny rules, so an unrelated profile with this name can alter the benchmark.
+A hook call is not
+necessarily a permission check; a return is not the whole syscall result.
+Observed work cannot establish requirements for future unobserved agent actions.
+
+The supported kernel is pinned to Linux 7.3.8. The source-derived inventory
+enumerates every AppArmor LSM registration in that release, including hooks
+which are administrative or do not make a permission decision. The collector
+requires every listed function probe to receipt as attached, or marks the capture
+incomplete. Runtime checks require release 7.3.8 and an active AppArmor LSM;
+this does not cryptographically attest the running kernel's source/build. A
+generic security dispatcher cannot substitute for an
+AppArmor-specific result: other LSMs can deny the same request.
+
+## Capture and attribution
+
+Attach before releasing the stopped agent root. Admit the root by PID and
+start time, then track fork and exit for its task tree (exec preserves task
+identity). A bounded eBPF stream records entry/exit of calls executed in
+admitted task context, hook identity, task lifetime, monotonic timestamps and
+the hook return. The audit probe records numeric masks and bounded literal
+operation and object strings when available, alongside hashes. Strings that
+cannot be read, represented as UTF-8, or fit in their fields are unavailable;
+they are never presented as complete literal values. The probe records
+the simple audit subject profile and namespace when readable, and
+records its configured profile mode. Stacked, stale, revoked, unreadable, or
+truncated labels are unknown. The global mode can override the configured mode,
+so this is not proof of effective mode or continuous scope. The probe identifies
+AppArmor callbacks at `common_lsm_audit`, including kernels that inline
+`aa_audit_msg`. No claim is made
+about asynchronous cleanup of admitted objects in a different task context.
+
+Pi publishes its current execution's completed turn intervals. Normalize the
+kernel timestamps using the existing boot and time-namespace proof. Attribute
+each captured hook and audit interval wholly contained in a completed turn to
+that time window, including all admitted descendants. Full-stream per-hook
+counts are separate from bounded detail samples and do not imply causal
+ownership of background activity. Intervals crossing a turn edge or outside
+completed turns remain separately counted. Fork events include parent and child task
+lifetimes and the observed spawn time. Descendant events carry their ancestral
+spawn turn when known, but process ancestry alone cannot prove which turn caused
+later work. Checks in gaps and checks crossing boundaries remain unassigned
+evidence. If every captured check must belong to exactly one turn, any
+unassigned event makes that stronger claim unavailable. Receipt time and
+audit-log realtime timestamps are not attribution clocks. Background
+work, including threads in the root process, may execute during a later turn;
+temporal attribution does not
+claim that the later turn caused their work.
+
+## Completeness receipt
+
+The attached-symbol stream is accepted only when the active LSM, release,
+expected hook inventory, every attachment, root task and descendants, clock
+proof, and final drain are verified. A stronger claim of complete hook coverage
+would additionally require proof of actual LSM registration and object-context
+provenance; this implementation does not supply that proof. Nonzero ring drops, missing entry/exit pairs,
+correlation overflow, task-lifecycle gaps, truncation or an unsupported hook
+invalidate a zero-use or exhaustive-event claim. Retain these failures instead
+of reporting a partial prefix as complete. Audit suppression may prevent some
+checks from producing an audit callback. The BPF capture uses its own monotonic
+timestamps for observed callbacks; separate audit-log records are not a
+complete source or a substitute for that clock evidence.
+
+Raw capture is bounded by the shared 256 MiB producer limit. Decoding streams
+the capture and retains at most 4,096 detailed audit events for typed per-turn
+output. Global and per-turn-window hook totals still include every decoded event.
+The JSON and HTML explicitly flag omitted details. The validated complete binary
+stream remains in `measurements/apparmor.stdout`, with its wire layout described
+in the collector source, so details beyond that sample are not discarded. Hitting the
+raw capture limit fails the collector rather than claiming completeness.
+
+## Qualification
+
+Use a separate AppArmor-enabled Linux 7.3.8 KVM guest on node26. Exercise
+every registered hook family, root and child tasks, concurrent replicas,
+time namespaces, check intervals crossing a turn boundary, forced loss and
+malformed transport. Independently review the hook inventory, probe source,
+receipt validation and actual replay artifacts. Publish observed calls and
+per-turn events in the existing Landlock analysis table and HTML without
+changing the meaning of Landlock's own observations.

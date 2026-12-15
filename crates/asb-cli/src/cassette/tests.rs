@@ -167,7 +167,13 @@ fn selected_recorder_identity_survives_archive_staging_and_saved_plan() {
 fn alternate_recorder_runs_an_agent_offline_and_reports_its_metrics() {
     use std::os::unix::fs::PermissionsExt;
     if std::env::var_os("ASB_SYNTHETIC_RECORDER_CHILD").is_none() {
-        let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/asb");
+        let runtime = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
         assert!(
             runtime.is_file(),
             "build the actual ASB binary before this test"

@@ -5,6 +5,7 @@ use crate::project;
 use std::path::Path;
 
 mod agentsysperf;
+mod apparmor_core;
 pub(crate) mod bpftrace;
 mod btrfs;
 mod cli2key;
@@ -292,6 +293,7 @@ static REGISTRY: &[&dyn ToolAdapter] = &[
     &perf::ADAPTER,
     &bpftrace::ADAPTER,
     &landlock_core::ADAPTER,
+    &apparmor_core::ADAPTER,
     &perfetto::ADAPTER,
     &flamegraph::ADAPTER,
     &livecodebench::ADAPTER,

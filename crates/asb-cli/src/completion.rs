@@ -396,10 +396,17 @@ mod tests {
             for workload in
                 crate::workloads::builtin_names().chain(crate::install::external_workload_names())
             {
-                assert!(
-                    script.contains(workload),
-                    "{shell:?} missing workload {workload}"
-                );
+                if crate::workloads::compatible_with_host(workload) {
+                    assert!(
+                        script.contains(workload),
+                        "{shell:?} missing workload {workload}"
+                    );
+                } else {
+                    assert!(
+                        !script.contains(workload),
+                        "{shell:?} includes incompatible workload {workload}"
+                    );
+                }
             }
             for provider in crate::providers::names() {
                 for model in crate::providers::known_models(provider).unwrap_or_default() {

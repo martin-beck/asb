@@ -58,6 +58,8 @@ impl Completion {
     }
 }
 
+pub(crate) const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Output and graceful-flush policy is supplied by the owning adapter.
 #[derive(Clone, Copy)]
 pub(crate) struct Policy {
@@ -126,7 +128,7 @@ impl Producer {
             // when the sender and their child share a process group.
             command.env("ASB_GATE_SEPARATE_PRINCIPAL_GROUP", "1");
             if policy.stream_bytes == 0
-                || policy.stream_bytes > 256 * 1024 * 1024
+                || policy.stream_bytes > MAX_STREAM_BYTES
                 || policy
                     .graceful
                     .is_some_and(|grace| grace.is_zero() || grace > Duration::from_secs(900))

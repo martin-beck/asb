@@ -1078,6 +1078,10 @@ fn launch_inner(
     } else {
         command.env_remove("ASB_CPU_ALLOCATION");
     }
+    command.env(
+        "ASB_APPARMOR_COMPLAIN_CONTAINER",
+        if context.apparmor_complain { "1" } else { "0" },
+    );
     command.stderr(error_log);
     if let Some(expected) = context.expected_material_sha256 {
         command.env("ASB_EXPECTED_MATERIAL_SHA256", expected);
@@ -1357,6 +1361,10 @@ impl Session {
         let mut config = context.config.clone();
         config.workspace = self.guest_workspace.clone();
         config.concurrency = 1;
+        let apparmor_complain = context
+            .measurements
+            .as_deref_mut()
+            .is_some_and(|session| session.apparmor_enabled());
         let namespace_collectors = context
             .measurements
             .as_deref_mut()
@@ -1473,7 +1481,8 @@ impl Session {
                 "mcp_tape_cassette":mcp_tape_cassette,
                 "native_tool_launch":native_tool_launch,
                 "capsule":capsule,
-                "namespace_collectors":namespace_collectors}),
+                "namespace_collectors":namespace_collectors,
+                "apparmor_complain":apparmor_complain}),
         };
         self.controller.send(
             &Request::Agent {
@@ -1676,6 +1685,7 @@ impl Session {
                         &session.dir.join("execution-target.json"),
                         &target_evidence,
                     )?;
+                    session.verify_apparmor_launch(target.pid)?;
                     if let Err(error) = attach_stopped_target_until(deadline, || {
                         session.attach_isolated_pid(target.pid, target.start_time_ticks)
                     }) {

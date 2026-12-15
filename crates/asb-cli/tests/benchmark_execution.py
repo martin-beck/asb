@@ -583,6 +583,70 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(snapshot_creation[0]['device_cgroup_rules'],['b 7:* rwm','c 10:229 rwm'])
         self.assertEqual(snapshot_creation[0]['security_opt'],['apparmor=unconfined'])
 
+    def test_complain_collector_requests_named_container_profile(self):
+        workspace, _, _, creation = self.workspace()
+        with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"1", "ASB_APPARMOR_DISPOSABLE":"1"}):
+            with workspace: pass
+        self.assertEqual(creation[0]["security_opt"], ["apparmor=asb-observe-complain"])
+
+        ordinary, _, _, normal_creation = self.workspace()
+        with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"0"}):
+            with ordinary: pass
+        self.assertNotIn("security_opt", normal_creation[0])
+
+        invalid, _, _, invalid_creation = self.workspace()
+        with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"unexpected"}):
+            with self.assertRaisesRegex(RUNTIME.ExecutionError, "invalid AppArmor"):
+                invalid.__enter__()
+        self.assertEqual(invalid_creation, [])
+
+        unsafe, _, _, unsafe_creation = self.workspace()
+        with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"1"}, clear=True):
+            with self.assertRaisesRegex(RUNTIME.ExecutionError, "replaces Docker.*disposable"):
+                unsafe.__enter__()
+        self.assertEqual(unsafe_creation, [])
+
+        snapshot, _, _, snapshot_creation = self.workspace()
+        snapshot.snapshot = True
+        with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"1"}):
+            with self.assertRaisesRegex(RUNTIME.ExecutionError, "incompatible"):
+                snapshot.__enter__()
+        self.assertEqual(snapshot_creation, [])
+
+    def test_compose_apparmor_profile_requires_acknowledgment_and_no_conflicts(self):
+        with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"1"}, clear=True):
+            with self.assertRaisesRegex(RUNTIME.ExecutionError, "disposable"):
+                RUNTIME.apply_compose_apparmor_profile({})
+        with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"1", "ASB_APPARMOR_DISPOSABLE":"1"}, clear=True):
+            service = {"security_opt":["no-new-privileges:true"]}
+            RUNTIME.apply_compose_apparmor_profile(service)
+            self.assertEqual(service["security_opt"], ["no-new-privileges:true", "apparmor=asb-observe-complain"])
+            for options in [["apparmor=unconfined"], ["apparmor=other"], "invalid"]:
+                with self.assertRaisesRegex(RUNTIME.ExecutionError, "conflicting"):
+                    RUNTIME.apply_compose_apparmor_profile({"security_opt":options})
+            with self.assertRaisesRegex(RUNTIME.ExecutionError, "incompatible"):
+                RUNTIME.apply_compose_apparmor_profile({}, snapshot=True)
+        with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"0"}, clear=True):
+            service = {}
+            RUNTIME.apply_compose_apparmor_profile(service)
+            self.assertEqual(service, {})
+
+    def test_compose_attach_checks_running_apparmor_profile(self):
+        workspace, container, _, _ = self.workspace()
+        workspace.__enter__()
+        container.image = workspace.image
+        try:
+            with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"1", "ASB_APPARMOR_DISPOSABLE":"1"}, clear=True):
+                for profile in [None, "docker-default", "unconfined"]:
+                    container.attrs["AppArmorProfile"] = profile
+                    with self.assertRaisesRegex(RUNTIME.ExecutionError, "not running under"):
+                        RUNTIME.ManagedDockerWorkspace.attach(workspace.client, container, workspace.attempt, "/task")
+                container.attrs["AppArmorProfile"] = "asb-observe-complain"
+                attached = RUNTIME.ManagedDockerWorkspace.attach(workspace.client, container, workspace.attempt, "/task")
+                self.assertIs(attached.container, container)
+        finally:
+            workspace.close()
+
     def test_gate_stops_before_attachment_and_preserves_argv_env_and_output(self):
         workspace, container, api, creation = self.workspace()
         with workspace:

@@ -192,6 +192,8 @@ pub(crate) struct GuestRequest {
     pub shared_launch_seconds: Option<f64>,
     #[serde(default)]
     pub namespace_collectors: Vec<String>,
+    #[serde(default)]
+    pub apparmor_complain: bool,
 }
 
 /// Opaque request for a capsule owned by the selected adapter.  The remote
@@ -834,6 +836,15 @@ fn prepare(request: &GuestRequest) -> Result<PreparedGuest, Error> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     isolate_parent_state(&mut command);
+    command.env_remove("ASB_GATE_APPARMOR_COMPLAIN");
+    if request.apparmor_complain {
+        if !use_agent_gate {
+            return Err(Error::Input(
+                "AppArmor collection requires a Linux agent launch gate".into(),
+            ));
+        }
+        command.env("ASB_GATE_APPARMOR_COMPLAIN", "1");
+    }
     // Guest executions need the same fresh conventional client state as native
     // executions.  Adapters then add only their own selected-provider state.
     let state_root = request.runtime_dir.join("agent-state");

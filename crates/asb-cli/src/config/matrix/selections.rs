@@ -295,7 +295,11 @@ mod tests {
             .chain(crate::install::external_workload_names())
             .chain(["custom"])
         {
-            assert!(names.iter().any(|value| value == name), "{name}");
+            assert_eq!(
+                names.iter().any(|value| value == name),
+                crate::workloads::compatible_with_host(name),
+                "{name}"
+            );
         }
         fs::write(root.join("all.txt"), "fixture").unwrap();
         assert!(

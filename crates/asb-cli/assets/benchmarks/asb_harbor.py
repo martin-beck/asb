@@ -23,7 +23,7 @@ import uuid
 from asb_docker import DockerSession, docker_command
 from asb_execution import (ExecutionError, ManagedDockerWorkspace, require_native_compose_service,
                            require_native_docker_host, requested_cpu_set, apply_compose_cpu_set,
-                           verify_compose_cpu_set)
+                           verify_compose_cpu_set, apply_compose_apparmor_profile)
 from asb_resources import ResourceJournal, build_image_tag
 from asb_terminal_catalog import verify, tree_manifest, read_json, SPECS
 from asb_harness import (quiet_sdk, restore_task_networks, original_networks,
@@ -125,6 +125,8 @@ def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None, 
         raise ExecutionError("official Harbor task has an invalid service population")
     for name, service in services.items():
         require_native_compose_service(service)
+        if name == "main":
+            apply_compose_apparmor_profile(service, snapshot_storage is not None)
         apply_compose_cpu_set(service, cpu_set)
         if (service.get("privileged") or service.get("network_mode") == "host"
                 or service.get("pid") == "host" or service.get("ipc") == "host" or service.get("devices")):
