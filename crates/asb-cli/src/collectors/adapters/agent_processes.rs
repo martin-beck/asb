@@ -302,21 +302,48 @@ impl<const MEMORY: bool> CollectorAdapter for AgentProcesses<MEMORY> {
     fn turn_source(&self, session: &mut Session) -> measurements::turns::Source {
         let state = session.state::<State<MEMORY>>();
         let state = state.borrow();
-        let (domain, count) = state
+        let (domain, count, retained) = state
             .imported
             .as_ref()
-            .map(|sample| (sample.turn_clock_domain.clone(), sample.samples as usize))
+            .map(|sample| {
+                (
+                    sample.turn_clock_domain.clone(),
+                    sample.samples as usize,
+                    sample.turn_gauges.len(),
+                )
+            })
             .unwrap_or((
                 state.totals.turn_clock_domain.clone(),
                 state.totals.samples as usize,
+                state.totals.turn_gauges.len(),
             ));
+        let mut reasons = Vec::new();
+        if let Some(reason) = state
+            .imported
+            .as_ref()
+            .and_then(|sample| sample.scope_failure.clone())
+            .or_else(|| state.scope_failure.map(str::to_owned))
+        {
+            reasons.push(reason);
+        }
+        if !MEMORY {
+            reasons.push("Sampled lower bound of additional matching OS entry points; fork-without-exec workers, different wrappers, short-lived processes and logical in-process subagents can be missed. Tools are excluded.".into());
+        }
+        if count > retained {
+            reasons.push(format!("{} of {count} samples have no retained turn gauge because clock or interval evidence was unavailable or the 4096-read retention limit was reached.", count - retained));
+        }
         measurements::turns::Source {
             source: "generation-verified-procfs-gauges".into(),
-            scope: if MEMORY { "verified-agent-process-tree" } else { "selected-agent-entry-point-only" }.into(),
+            scope: if MEMORY {
+                "verified-agent-process-tree"
+            } else {
+                "selected-agent-entry-point-only"
+            }
+            .into(),
             clock_domain: domain,
             intervals_observed: count,
             events_observed: None,
-            reason: state.imported.as_ref().and_then(|sample|sample.scope_failure.clone()).or_else(||state.scope_failure.map(str::to_owned)).or_else(|| (!MEMORY).then(|| "Sampled lower bound of additional matching OS entry points; fork-without-exec workers, different wrappers, short-lived processes and logical in-process subagents can be missed. Tools are excluded.".into())).or_else(|| (count>4096).then(||"Per-turn gauge retention is capped at 4096 reads; discarded tail reads remain unattributed.".into())),
+            reason: (!reasons.is_empty()).then(|| reasons.join(" ")),
         }
     }
     fn turn_observations(
@@ -981,19 +1008,37 @@ impl Totals {
         // qualify their entry point again if they later reappear.
         self.admitted = observed.clone();
         if !observed.is_empty() && application_root.in_tree(root) {
-            if self.turn_gauges.len() < 4096
-                && let Some((start_ns, end_ns)) = read_before.zip(measurements::monotonic_ns())
-            {
-                self.turn_gauges.push(TurnGauge {
-                    start_ns,
-                    end_ns,
-                    rss_bytes: rss.saturating_mul(1024),
-                    workers: observed.len().saturating_sub(1) as u64,
-                });
-            }
+            self.record_turn_gauge(
+                read_before,
+                measurements::monotonic_ns(),
+                rss,
+                observed.len(),
+            );
             self.seen.extend(observed);
             self.samples += 1;
             self.peak_rss_kib = self.peak_rss_kib.max(rss);
+        }
+    }
+
+    fn record_turn_gauge(
+        &mut self,
+        start: Option<u64>,
+        end: Option<u64>,
+        rss: u64,
+        workers: usize,
+    ) {
+        if self.turn_clock_domain.is_some()
+            && self.turn_gauges.len() < 4096
+            && let Some((start_ns, end_ns)) = start.zip(end)
+            && start_ns > 0
+            && end_ns > start_ns
+        {
+            self.turn_gauges.push(TurnGauge {
+                start_ns,
+                end_ns,
+                rss_bytes: rss.saturating_mul(1024),
+                workers: workers.saturating_sub(1) as u64,
+            });
         }
     }
 }
@@ -1056,6 +1101,23 @@ fn process_memory(proc: &Path) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn turn_gauges_require_a_proven_clock_and_nonempty_interval() {
+        let mut totals = super::Totals::default();
+        totals.record_turn_gauge(Some(10), Some(20), 2, 1);
+        assert!(totals.turn_gauges.is_empty());
+        totals.turn_clock_domain = Some("a".repeat(64));
+        totals.record_turn_gauge(Some(10), Some(10), 2, 1);
+        totals.record_turn_gauge(Some(20), Some(10), 2, 1);
+        totals.record_turn_gauge(Some(0), Some(10), 2, 1);
+        totals.record_turn_gauge(None, Some(20), 2, 1);
+        assert!(totals.turn_gauges.is_empty());
+        totals.record_turn_gauge(Some(10), Some(20), 2, 2);
+        assert_eq!(totals.turn_gauges.len(), 1);
+        assert_eq!(totals.turn_gauges[0].rss_bytes, 2048);
+        assert_eq!(totals.turn_gauges[0].workers, 1);
+    }
+
+    #[test]
     fn turn_gauges_import_preserves_scope_and_excludes_invalid_or_incomplete_reads() {
         use super::*;
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1103,6 +1165,19 @@ mod tests {
             .import_execution_namespace_state(&mut host, &incomplete)
             .unwrap();
         assert!(memory.turn_observations(&mut host, &boundaries).is_empty());
+        let mut dropped = valid.clone();
+        dropped["turn_gauges"] = serde_json::json!([]);
+        dropped["turn_clock_domain"] = serde_json::Value::Null;
+        for adapter in [&memory as &dyn CollectorAdapter, &workers] {
+            adapter
+                .import_execution_namespace_state(&mut host, &dropped)
+                .unwrap();
+            let reason = adapter.turn_source(&mut host).reason.unwrap();
+            assert!(reason.contains("2 of 2 samples have no retained turn gauge"));
+            if adapter.id() == "agent-workers" {
+                assert!(reason.contains("Sampled lower bound"));
+            }
+        }
         for invalid in [serde_json::json!(null), serde_json::json!("bad-clock")] {
             let mut changed = valid.clone();
             changed["turn_clock_domain"] = invalid;
@@ -1131,7 +1206,7 @@ mod tests {
                 .turn_source(&mut host)
                 .reason
                 .unwrap()
-                .contains("discarded tail")
+                .contains("904 of 5000 samples have no retained turn gauge")
         );
         drop(host);
         fs::remove_dir_all(root).unwrap();

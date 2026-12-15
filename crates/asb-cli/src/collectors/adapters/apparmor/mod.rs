@@ -491,6 +491,9 @@ impl CollectorAdapter for AppArmorCollector {
     ) -> Vec<turns::Observation> {
         let state = session.state::<State>();
         let mut state = state.borrow_mut();
+        if !state.enabled {
+            return Vec::new();
+        }
         state.turn_clock = turns::qualified_turn_clock(
             state.root_clock.as_ref(),
             boundaries.kernel_monotonic_clock(),
@@ -648,6 +651,9 @@ fn attributed(
     let (events, forks, clock, root_pid) = {
         let state = session.state::<State>();
         let mut state = state.borrow_mut();
+        if !state.enabled {
+            return (Vec::new(), Vec::new());
+        }
         state.turn_clock = turns::qualified_turn_clock(
             state.root_clock.as_ref(),
             boundaries.kernel_monotonic_clock(),
@@ -811,6 +817,42 @@ fn attributed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_collector_does_not_invent_attribution_failure() {
+        let dir =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-disabled-apparmor-")
+                .unwrap();
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200}]
+        }))
+        .unwrap();
+        let adapter = AppArmorCollector;
+        assert!(
+            adapter
+                .turn_observations(&mut session, &boundaries)
+                .is_empty()
+        );
+        assert!(adapter.turn_events(&mut session, &boundaries).is_empty());
+        assert!(
+            adapter
+                .turn_unattributed_events(&mut session, &boundaries)
+                .is_empty()
+        );
+        assert!(session.state::<State>().borrow().reason.is_none());
+        assert!(
+            adapter
+                .turn_source(&mut session)
+                .reason
+                .unwrap()
+                .contains("not selected")
+        );
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn failed_profile_recheck_clears_previous_verification() {

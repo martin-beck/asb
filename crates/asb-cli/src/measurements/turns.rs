@@ -614,6 +614,14 @@ pub(crate) struct State {
     pub operations: Vec<SemanticOperation>,
 }
 
+fn unattributed_interval_count(
+    aggregated: bool,
+    observed: usize,
+    accepted: usize,
+) -> Option<usize> {
+    (!aggregated).then(|| observed.saturating_sub(accepted))
+}
+
 pub(super) fn publish(
     session: &mut super::Session,
     reported: Option<u64>,
@@ -712,7 +720,7 @@ pub(super) fn publish(
             "source_evidence":source,
             "event_coverage":{"accepted_events":events.len(),"turns_with_events":events.iter().map(|event|event.turn).collect::<std::collections::BTreeSet<_>>().len()},
             "retained_event_coverage":{"decoded_events":source.events_observed,"accepted_events":events.len(),"non_exclusive_events":unattributed_events.len(),"crosses_turn_boundary":unattributed_events.iter().filter(|event|matches!(event.reason,UnattributedReason::CrossesTurnBoundary)).count()},
-            "coverage":{"accepted_intervals":if adapter.turn_observations_are_aggregated() {None} else {Some(accepted)},"unattributed_intervals":if adapter.turn_observations_are_aggregated() {None} else {Some(if observations.is_empty() {0} else {source.intervals_observed.saturating_sub(accepted)})},"turns_with_observations":turns_seen,"total_turns":boundaries.total_turns},
+            "coverage":{"accepted_intervals":if adapter.turn_observations_are_aggregated() {None} else {Some(accepted)},"unattributed_intervals":unattributed_interval_count(adapter.turn_observations_are_aggregated(), source.intervals_observed, accepted),"turns_with_observations":turns_seen,"total_turns":boundaries.total_turns},
             "limitations":"Only complete same-clock intervals wholly inside a raw lifecycle turn or a validated adapter-declared outer edge envelope are exclusive per-turn evidence. Crossing or interior-gap events are retained separately without invented allocation; absent observations are unavailable, never zero.",
         }));
     }
@@ -1001,6 +1009,12 @@ fn offset_ns(evidence: &MonotonicClockEvidence) -> Option<i128> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_turn_observations_keep_unattributed_interval_counts() {
+        assert_eq!(super::unattributed_interval_count(false, 3, 0), Some(3));
+        assert_eq!(super::unattributed_interval_count(false, 3, 2), Some(1));
+        assert_eq!(super::unattributed_interval_count(true, 3, 0), None);
+    }
     use super::*;
 
     fn boundaries() -> Boundaries {

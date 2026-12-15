@@ -414,10 +414,8 @@ handlers.agent_end(JSON.parse(process.env.ASB_PI_TEST_EVENT));
     #[test]
     #[cfg(target_os = "linux")]
     fn turn_hook_marks_every_end_before_completion_and_checks_total() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/pi-turn-fixtures")
-            .join(crate::tools::runtime::unique_id());
-        std::fs::create_dir_all(&root).unwrap();
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-turn-").unwrap();
         std::fs::write(root.join("extension.mjs"), super::SUMMARY_EXTENSION).unwrap();
         std::fs::write(root.join("test.mjs"), r#"
 import extension from './extension.mjs';
