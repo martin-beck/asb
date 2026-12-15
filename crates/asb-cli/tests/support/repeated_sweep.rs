@@ -585,8 +585,8 @@ fn replay_sweep_skips_unexecutable_collector_and_resumes() {
         input.join("benchmark-pi-bug-fix-fixture.jsonl"),
     )
     .unwrap();
-    let marker = project.0.join("pidstat-ran");
-    let tool = project.0.join("tools/mpstat/bin/pidstat");
+    let marker = project.0.join("perf-ran");
+    let tool = project.0.join("tools/perf/bin/perf");
     fs::create_dir_all(tool.parent().unwrap()).unwrap();
     fs::write(
         &tool,
@@ -596,7 +596,7 @@ fn replay_sweep_skips_unexecutable_collector_and_resumes() {
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
     let config = project.0.join("benchmark.toml");
     let text = fs::read_to_string(&config).unwrap()
-        + "\n[measurements]\nenabled=true\ndirectory='measurements'\ncollectors=['mpstat']\n";
+        + "\n[measurements]\nenabled=true\ndirectory='measurements'\ncollectors=['perf']\n";
     fs::write(config, text).unwrap();
     let args = [
         "--replay",
@@ -623,7 +623,7 @@ fn replay_sweep_skips_unexecutable_collector_and_resumes() {
         row["ignored_failures"][0]["reason"]
             .as_str()
             .unwrap()
-            .contains("mpstat")
+            .contains("perf")
     );
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     let changed = sweep(
