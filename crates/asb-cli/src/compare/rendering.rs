@@ -884,6 +884,11 @@ fn landlock_qualification(
         && coverage["status"].as_str() == Some("observed-complete")
     {
         "This is complete bounded CO-RE evidence for the declared reviewed surface."
+    } else if document["collector"].as_str() == Some("landlock")
+        && coverage["status"].as_str() == Some("observed-partial")
+        && coverage["complete_for_available_surface"].as_bool() == Some(true)
+    {
+        "This is verified partial bounded CO-RE evidence for the available reviewed surface; unavailable hooks cannot support zero-use claims."
     } else {
         "This is a diagnostic collector, not complete Landlock coverage."
     }
@@ -1533,6 +1538,14 @@ mod tests {
 
         let diagnostic = serde_json::json!({"collector":"landlock-filesystem-diagnostic"});
         assert!(landlock_qualification(&diagnostic, &observed_complete).contains("diagnostic"));
+        let observed_partial =
+            serde_json::json!({"status":"observed-partial","complete_for_available_surface":true});
+        assert!(landlock_qualification(&complete, &observed_partial).contains("verified partial"));
+        assert!(landlock_qualification(&diagnostic, &observed_partial).contains("diagnostic"));
+        assert!(
+            landlock_qualification(&complete, &serde_json::json!({"status":"observed-partial"}))
+                .contains("diagnostic")
+        );
         assert!(
             landlock_qualification(
                 &complete,
