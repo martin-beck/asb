@@ -344,6 +344,43 @@ fn partial_landlock_core_report_names_unavailable_hooks() {
 }
 
 #[test]
+fn legacy_landlock_report_unions_unavailable_hooks_with_coverage_receipt() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock.json",
+        json!({"collector":"landlock","status":"completed"}).to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock-analysis.json",
+        json!({
+            "collector":"landlock","status":"observed-complete",
+            "coverage":{"status":"observed-partial","complete_for_available_surface":true,
+                "hooks":[{"hook":"file_open","state":"attached"},
+                         {"hook":"socket_bind<script>","state":"unsupported"},
+                         {"hook":"socket_connect","state":"unsupported"},
+                         {"hook":"reviewed_only","state":"unqualified"}],
+                "receipt":{"hooks":[{"hook":"socket_connect","state":"unsupported"},
+                                    {"hook":"file_ioctl","state":"attach-failed"}]}},
+            "captured_hook_events":0,"candidate_interface_events":[],
+            "unavailable_hooks":["socket_connect","legacy_hook"]
+        })
+        .to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/landlock-analysis-report.html"),
+    )
+    .unwrap();
+    assert!(html.contains("Coverage status:</strong> observed-partial"));
+    assert!(html.contains("Unavailable hooks on this kernel:</strong> file_ioctl, legacy_hook, socket_bind&lt;script&gt;, socket_connect"));
+    assert!(!html.contains("Unavailable hooks on this kernel:</strong> file_open"));
+    assert!(!html.contains("socket_bind<script>"));
+}
+
+#[test]
 fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_only() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);
