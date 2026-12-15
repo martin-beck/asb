@@ -78,6 +78,7 @@ def public_cli(binary, root, sibling):
             "PATH": os.environ["PATH"],
             "HOME": str(case),
             "PYTHONDONTWRITEBYTECODE": "1",
+            "ASB_INIT_OFFLINE": "1",
             # Replay must route through its sealed tape, not a real bridge.
             # Supplying an inert external endpoint keeps this owner-loss
             # fixture provider-free while exercising the public CLI path.
