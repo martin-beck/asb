@@ -5,11 +5,24 @@ import signal
 import subprocess
 import sys
 import unittest
+from types import SimpleNamespace
 
 SOURCE = Path(__file__).parents[1] / 'assets' / 'benchmarks'
 
 
 class SweBenchSignalTests(unittest.TestCase):
+    def test_swebench_declares_task_environment_and_scratch_for_native_snapshots(self):
+        sys.path.insert(0, str(SOURCE))
+        from asb_guest import snapshot_capture_roots
+        from asb_swebench_task import SweBenchTask
+        task = SweBenchTask(None, 'catalog.json', 'fixture', 'artifacts', tool_mode='record', snapshot=True)
+        self.assertEqual(snapshot_capture_roots(None, task), ['/opt/miniconda3', '/tmp'])
+        self.assertEqual(snapshot_capture_roots('["/tmp"]', task), ['/tmp', '/opt/miniconda3'])
+        replay = SweBenchTask(None, 'catalog.json', 'fixture', 'artifacts', tool_mode='replay', snapshot=True)
+        self.assertEqual(snapshot_capture_roots(None, replay), [])
+        self.assertEqual(snapshot_capture_roots('["/tmp"]', replay), ['/tmp'])
+        self.assertEqual(snapshot_capture_roots(None, SimpleNamespace()), [])
+
     def test_interrupt_and_termination_are_idempotent_during_cleanup(self):
         program = r'''
 import sys, time

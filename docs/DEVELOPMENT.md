@@ -209,6 +209,12 @@ staged runtime is rejected. The staged runtime roots also have a bounded
 controller-side keyed content identity at readiness and settlement, so overwriting an already staged
 path rejects the recording. A workload that legitimately mutates another
 directory must provide that directory as a workload-owned capture scope.
+SWE-bench includes its image's `/opt/miniconda3` Python environment and
+`/tmp` scratch directory in this scope, so changes to installed packages and
+temporary files are captured alongside the task workspace. This increases
+snapshot storage and does not make other filesystem locations replayable.
+Replay infers the ordered workload roots from the sealed recording, so older
+recordings keep their original capture scope.
 The experimental guest supervisor also accepts `--direct-send` to run Btrfs
 send in a bounded helper using the Linux ioctl interface. This is intended for
 future separate-PID custody where the guest's `/proc/self` is unavailable; the
