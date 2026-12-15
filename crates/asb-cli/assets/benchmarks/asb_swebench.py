@@ -32,9 +32,11 @@ class CatalogError(ValueError):
 MAX_METADATA_BYTES = 4 * 1024 * 1024
 MAX_CATALOG_BYTES = 16 * 1024 * 1024
 MAX_PATCH_BYTES = 64 * 1024 * 1024
+MAX_TEST_OUTPUT_SCAN_BYTES = 256 * 1024 * 1024
 HARNESS_REVISION = "02e7a74ffd0b707aab73d203fe87bdc7c76afc8e"
 TEST_APPLICATION_RECEIPT = "official-test-application.json"
 TEST_APPLICATION_MARKER = "ASB_OFFICIAL_TEST_PATCH_APPLIED=1"
+TEST_APPLICATION_FAILED_MARKER = "ASB_OFFICIAL_TEST_PATCH_APPLIED=0"
 
 
 def install_session_cancel_handlers():
@@ -336,20 +338,12 @@ def evaluate_submission(catalog_path, task_id, patch_path, artifacts, timeout, e
                                   official_summary=str(summary_path.relative_to(artifacts)),
                                   official_report=str(instance_path.relative_to(artifacts)),
                                   official_test_application=TEST_APPLICATION_RECEIPT)
-                    if not receipt_path.is_file():
-                        # The pinned upstream SDK proves patch application in its
-                        # per-task report but does not write ASB's retained-artifact
-                        # receipt. Derive that receipt only after validating the
-                        # official report above, so a valid official result is never
-                        # downgraded solely by the missing adapter-owned file.
-                        atomic_write(receipt_path, encoded({
-                            "schema_version": 1,
-                            "harness_revision": HARNESS_REVISION,
-                            "task_id": task_id,
-                            "official_test_patch_applied": report[task_id].get("patch_successfully_applied") is True,
-                        }))
-                    receipt = json.loads(read_limited(receipt_path, MAX_METADATA_BYTES))
-                    if (receipt.get("schema_version") != 1
+                    receipt = (json.loads(read_limited(receipt_path, MAX_METADATA_BYTES))
+                               if receipt_path.is_file() else None)
+                    if receipt is None:
+                        result.update(outcome="evaluation_error",
+                                      reason="official_test_application_missing")
+                    elif (receipt.get("schema_version") != 1
                             or receipt.get("harness_revision") != HARNESS_REVISION
                             or receipt.get("task_id") != task_id
                             or type(receipt.get("official_test_patch_applied")) is not bool):
@@ -787,20 +781,56 @@ def attempt_report(reporter):
 
 
 def instrument_test_application(test_spec, start_marker):
-    """Add an ASB receipt immediately before the pinned test-output boundary.
-
-    The upstream script performs its own checkout and test-patch application
-    before this boundary.  `set -e` is part of the pinned TestSpec, so reaching
-    the marker is explicit evidence that those commands completed.  This does
-    not inspect or reject the candidate's changes to tests.
-    """
+    """Capture the official test-patch command's status without changing it."""
     positions = [index for index, line in enumerate(test_spec.eval_script_list)
                  if start_marker in line]
-    if len(positions) != 1 or not any("git apply" in line for line in test_spec.eval_script_list[:positions[0]]):
+    if len(positions) != 1:
         raise CatalogError("pinned SWE-bench evaluator has no recognizable official test-patch boundary")
     lines = list(test_spec.eval_script_list)
-    lines.insert(positions[0], f"printf '%s\\n' '{TEST_APPLICATION_MARKER}'")
+    applies = [(index, re.fullmatch(r"\s*git apply -v - <<'([A-Za-z0-9_]+)'\s*", line))
+               for index, line in enumerate(lines[:positions[0]])]
+    applies = [(index, match) for index, match in applies if match]
+    if len(applies) != 1:
+        raise CatalogError("pinned SWE-bench evaluator has no recognizable official test-patch command")
+    index, match = applies[0]
+    ends = [i for i in range(index + 1, positions[0]) if lines[i] == match.group(1)]
+    if len(ends) != 1:
+        raise CatalogError("pinned SWE-bench evaluator has an invalid official test-patch heredoc")
+    lines.insert(ends[0] + 1,
+                 f"if [ $? -eq 0 ]; then printf '%s\\n' '{TEST_APPLICATION_MARKER}'; "
+                 f"else printf '%s\\n' '{TEST_APPLICATION_FAILED_MARKER}'; fi")
     return dataclasses.replace(test_spec, eval_script_list=lines)
+
+
+def test_application_applied(path):
+    """Scan at most 256 MiB with bounded memory, requiring one exact marker."""
+    markers = {TEST_APPLICATION_MARKER.encode(): True,
+               TEST_APPLICATION_FAILED_MARKER.encode(): False}
+    found = []
+    longest = max(map(len, markers))
+    with Path(path).open("rb") as source:
+        scanned = 0
+        def read_line(size):
+            nonlocal scanned
+            data = source.readline(min(size, MAX_TEST_OUTPUT_SCAN_BYTES - scanned + 1))
+            scanned += len(data)
+            if scanned > MAX_TEST_OUTPUT_SCAN_BYTES:
+                raise CatalogError("official test output exceeds its bounded scan limit")
+            return data
+        while True:
+            line = read_line(longest + 2)
+            if not line:
+                break
+            if not line.endswith(b"\n") and len(line) > longest:
+                while line and not line.endswith(b"\n"):
+                    line = read_line(64 * 1024)
+                continue
+            marker = line.rstrip(b"\r\n")
+            if marker in markers:
+                found.append(markers[marker])
+                if len(found) > 1:
+                    raise CatalogError("official test application marker is ambiguous")
+    return found[0] if found else False
 
 
 def verify_evaluator_start(container, cpu_set, verify):
@@ -912,14 +942,14 @@ def official_harness(arguments):
                             / prediction["model_name_or_path"].replace("/", "__")
                             / test_spec.instance_id / LOG_TEST_OUTPUT)
                 try:
-                    prefix = read_limited(log_path, 64 * 1024).decode("utf-8", "replace")
+                    applied = test_application_applied(log_path)
                 except OSError:
-                    prefix = ""
+                    applied = False
                 atomic_write(Path.cwd() / TEST_APPLICATION_RECEIPT, encoded({
                     "schema_version": 1,
                     "harness_revision": HARNESS_REVISION,
                     "task_id": test_spec.instance_id,
-                    "official_test_patch_applied": TEST_APPLICATION_MARKER in prefix,
+                    "official_test_patch_applied": applied,
                 }))
         def caretaker():
             while not finished.is_set():
