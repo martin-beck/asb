@@ -476,19 +476,11 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 escape(&serde_json::to_string_pretty(source).unwrap_or_default())
             ));
             }
-            if let Some(hooks) = document["unavailable_hooks"]
-                .as_array()
-                .filter(|hooks| !hooks.is_empty())
-            {
+            let hooks = landlock_unavailable_hooks(document);
+            if !hooks.is_empty() {
                 html.push_str(&format!(
                     "<p><strong>Unavailable hooks on this kernel:</strong> {}</p>",
-                    escape(
-                        &hooks
-                            .iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
+                    escape(&hooks.into_iter().collect::<Vec<_>>().join(", "))
                 ));
             }
             html.push_str(&render_landlock_turn_section(
@@ -874,6 +866,29 @@ fn landlock_turn_qualification(status: &str, source: &serde_json::Value) -> &'st
     } else {
         "This is a diagnostic collector, not complete Landlock coverage."
     }
+}
+
+fn landlock_unavailable_hooks(document: &serde_json::Value) -> BTreeSet<&str> {
+    let mut hooks = document["unavailable_hooks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|hook| !hook.is_empty())
+        .collect::<BTreeSet<_>>();
+    let coverage = &document["coverage"];
+    for entries in [&coverage["hooks"], &coverage["receipt"]["hooks"]] {
+        for entry in entries.as_array().into_iter().flatten() {
+            if matches!(
+                entry["state"].as_str(),
+                Some("unsupported" | "attach-failed" | "verifier-rejected")
+            ) && let Some(hook) = entry["hook"].as_str().filter(|hook| !hook.is_empty())
+            {
+                hooks.insert(hook);
+            }
+        }
+    }
+    hooks
 }
 
 fn landlock_qualification(
@@ -1558,6 +1573,24 @@ mod tests {
             landlock_turn_collector(&diagnostic),
             "landlock-filesystem-diagnostic"
         );
+    }
+
+    #[test]
+    fn landlock_hook_display_recovers_legacy_and_deduplicates_receipts() {
+        let legacy = serde_json::json!({"unavailable_hooks": [], "coverage": {
+            "hooks":[{"hook":"socket_bind","state":"unsupported"},
+                     {"hook":"file_open","state":"attached"},
+                     {"hook":"unqualified","state":"unqualified"}],
+            "receipt":{"hooks":[{"hook":"socket_bind","state":"unsupported"},
+                                 {"hook":"socket_connect","state":"verifier-rejected"}]}
+        }});
+        assert_eq!(
+            landlock_unavailable_hooks(&legacy)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec!["socket_bind", "socket_connect"]
+        );
+        assert!(landlock_unavailable_hooks(&serde_json::json!({})).is_empty());
     }
 
     #[test]
