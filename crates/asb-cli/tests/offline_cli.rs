@@ -5395,6 +5395,7 @@ fn perf_rejects_forged_checksum_output_before_building_unverified_source() {
     let project = Project::new();
     project.init();
     for (name, script) in [
+        ("perf", "#!/bin/sh\nexit 1\n"),
         ("apt-get", "#!/bin/sh\nexit 1\n"),
         (
             "curl",
@@ -5453,6 +5454,16 @@ fn flamegraph_only_configuration_uses_prepared_perf_for_concurrent_replay() {
     let project = replay_project(2);
     let calls = project.0.join("perf-calls");
     project.write("host-bin/perf", &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nmode=$1\nwhile [ $# -gt 0 ]; do\n case \"$1\" in\n -o) shift; [ \"$1\" = - ] || printf sample > \"$1\" ;;\n --control) shift; pair=${{1#fifo:}}; control=${{pair%%,*}}; ack=${{pair#*,}}; IFS= read -r request < \"$control\"; [ \"$request\" = enable ] || exit 1; printf 'ack\\n' > \"$ack\" ;;\n esac\n shift\ndone\n[ \"$mode\" != script ] || printf 'sample stack\\n'\nexit 0\n", calls.display()));
+    let perf = project.0.join("host-bin/perf");
+    let script = std::fs::read_to_string(&perf).unwrap();
+    std::fs::write(
+        &perf,
+        script.replace(
+            "exit 0\n",
+            "[ \"$mode\" != stat ] || printf '0.100,12,,cycles,100,100.00,,\\n' >&2\nexit 0\n",
+        ),
+    )
+    .unwrap();
     project.write(
         ".asb-tools/flamegraph/bin/stackcollapse-perf.pl",
         "#!/bin/sh\ncat\n",
