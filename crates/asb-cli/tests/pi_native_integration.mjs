@@ -50,12 +50,13 @@ if(!provider.ok)throw new Error('fixture provider rejected the native result');
 `);
   writeFileSync(entry,`import {result} from './agent-loop.mjs'; if(result.result.content[0].text.length!==65536||!result.result.content[0].text.startsWith('done')||!Object.hasOwn(result.result,'details')||result.result.details!==undefined)process.exit(3);`);
   const markers=[];
-  const marker=createServer(client=>client.once('data',data=>{const message=data.toString().trim();markers.push(message);client.end(message.startsWith('tool-end:')?'2\n':'1\n');}));
+  let replayEffectCount=0;
+  const marker=createServer(client=>client.once('data',data=>{const message=data.toString().trim();markers.push(message);if(message==='tool-end:pi-0')replayEffectCount++;client.end(message.startsWith('tool-end:')?'2\n':'1\n');}));
   await new Promise(resolve=>marker.listen(markerPath,resolve));
   const bootstrap=fileURLToPath(new URL('../assets/scripts/pi-native-bootstrap.mjs',import.meta.url));
   const controls=[];
   let recordedOutput, replayRequests=0;
-  const provider=createHttpServer(async (request,response)=>{let body='';for await(const chunk of request)body+=chunk;if(request.url==='/v1/__asb_native_tool_consumed'){controls.push(JSON.parse(body));response.writeHead(204);response.end();return;}assert.equal(request.url,'/v1/responses');const payload=JSON.parse(body);const output=payload?.input?.[0]?.output;assert.equal(typeof output,'string');if(request.headers['x-fixture-mode']==='record'){assert.equal(recordedOutput,undefined);recordedOutput=output;}else{replayRequests++;assert.equal(controls.length>=replayRequests,true,'replay provider request preceded native ordering acknowledgement');assert.equal(output,recordedOutput,'replay provider request must retain the complete recorded native result');}response.writeHead(204);response.end();});
+  const provider=createHttpServer(async (request,response)=>{let body='';for await(const chunk of request)body+=chunk;if(request.url==='/v1/__asb_native_tool_consumed'){assert.equal(replayEffectCount>=controls.length+1,true,'provider acknowledgement must follow the replay snapshot effect');controls.push(JSON.parse(body));response.writeHead(204);response.end();return;}assert.equal(request.url,'/v1/responses');const payload=JSON.parse(body);const output=payload?.input?.[0]?.output;assert.equal(typeof output,'string');if(request.headers['x-fixture-mode']==='record'){assert.equal(recordedOutput,undefined);recordedOutput=output;}else{replayRequests++;assert.equal(controls.length>=replayRequests,true,'replay provider request preceded native ordering acknowledgement');assert.equal(output,recordedOutput,'replay provider request must retain the complete recorded native result');}response.writeHead(204);response.end();});
   await new Promise(resolve=>provider.listen(0,'127.0.0.1',resolve));
   const providerBase=`http://127.0.0.1:${provider.address().port}/v1`;
   for (const mode of ['record','replay']) {

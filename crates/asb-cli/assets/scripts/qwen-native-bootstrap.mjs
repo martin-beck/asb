@@ -22,7 +22,7 @@ const dispatch = createNativeDispatcher(mode, socket, {
   ...recordBoundaries(marker, 'qwen-code'),
   snapshotOrder: true,
   ...(toolContext ? { invokeRecorded: toolContext.invokeRecorded } : {}),
-  ...(mode === 'replay' ? { beforeReplay: async ordinal => {
+  ...(mode === 'replay' ? { afterReplay: async ordinal => {
     if (!replayBase) throw new Error('Qwen replay provider endpoint is missing');
     const response = await fetch(`${replayBase.replace(/\/+$/, '')}/__asb_native_tool_consumed`, {
       method: 'POST', headers: { 'content-type': 'application/json' },

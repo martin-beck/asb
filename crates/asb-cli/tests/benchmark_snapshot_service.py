@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'crates/asb-cli/assets/benchmarks'))
-from asb_snapshot_service import MarkerServer,SnapshotService,SnapshotReplay,SnapshotApplier
+from asb_snapshot_service import MarkerServer,SnapshotService,SnapshotReplay,SnapshotApplier,snapshot_sync_command
 import asb_snapshot_service
 import asb_snapshot_control
 import asb_snapshot_send
@@ -38,6 +38,15 @@ SCRATCH.mkdir(parents=True,exist_ok=True)
 
 
 class SnapshotServiceTest(unittest.TestCase):
+    def test_snapshot_sync_uses_staged_loader_without_a_shell(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);program=root/'rsync';binary=root/'bin'/'rsync';loader=root/'lib'/'ld-linux-fixture.so'
+            binary.parent.mkdir();loader.parent.mkdir();program.write_text('#!/bin/sh\n');binary.write_bytes(b'fixture');loader.write_bytes(b'fixture')
+            self.assertEqual(snapshot_sync_command(program),[str(loader),'--library-path',str(loader.parent),str(binary)])
+            loader.unlink();loader.symlink_to('missing')
+            with self.assertRaisesRegex(ValueError,'staged snapshot sync tool'):
+                snapshot_sync_command(program)
+
     def test_replay_infers_recorded_roots_and_rejects_changed_layout(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory).resolve();baseline=root/'baseline';baseline.mkdir()
@@ -145,6 +154,27 @@ class SnapshotServiceTest(unittest.TestCase):
                 asb_snapshot_handoff.custody(args)
         self.assertEqual(output.getvalue(),'MOUNT:123\n')
         service.assert_not_called()
+
+    def test_handoff_custody_replay_uses_resolved_sync_command(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);state=root/'snapshot';(state/'filesystem'/'workspace').mkdir(parents=True)
+            (state/'filesystem'/'snapshots').mkdir();service=SimpleNamespace(
+                finish=lambda:None,invalidate=lambda:None)
+            server=SimpleNamespace(serve_forever=lambda:None,shutdown=lambda:None,
+                                   interrupt_clients=lambda:None,server_close=lambda:None)
+            args=SimpleNamespace(root=str(state),replay_archive='archive',rsync='/staged/rsync',
+                                 btrfs='btrfs',verify_mount=False,socket=str(root/'socket'),output=str(root/'out'))
+            with patch.object(asb_snapshot_handoff,'snapshot_sync_command',return_value=['loader','--library-path','lib','binary']) as command, \
+                 patch.object(asb_snapshot_handoff,'load_replay_boundaries',return_value=[]), \
+                 patch.object(asb_snapshot_handoff,'SnapshotApplier',return_value=SimpleNamespace(apply_final=lambda:None)) as applier, \
+                 patch.object(asb_snapshot_handoff,'SnapshotReplay',return_value=service), \
+                 patch.object(asb_snapshot_handoff,'MarkerServer',return_value=server), \
+                 patch.object(asb_snapshot_handoff.sys,'stdin',io.StringIO('STOP\n')), \
+                 patch.object(asb_snapshot_handoff.sys,'stdout',io.StringIO()):
+                asb_snapshot_handoff.custody(args)
+            command.assert_called_once_with('/staged/rsync')
+            applier.assert_called_once_with(state/'filesystem'/'snapshots',state/'filesystem'/'workspace',
+                                            ['loader','--library-path','lib','binary'])
 
     def test_handoff_forensic_evidence_is_explicitly_incomplete(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
@@ -978,6 +1008,27 @@ class SnapshotServiceTest(unittest.TestCase):
                 SnapshotApplier(store,workspace,['rsync']).apply_final()
             self.assertEqual(run.call_args.args[0][-2:],
                              [str(store/'snapshot-00000002')+'/',str(workspace)+'/'])
+
+    def test_snapshot_replay_reports_only_bounded_sync_failure_status(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            error=subprocess.CalledProcessError(23,['rsync','private-input'])
+            with patch('asb_snapshot_service.subprocess.run',side_effect=error):
+                with self.assertRaisesRegex(RuntimeError,'sync command exited with status 23') as caught:
+                    SnapshotApplier(store,workspace,['rsync'])(2)
+            self.assertNotIn('private-input',str(caught.exception))
+
+    def test_snapshot_replay_reports_only_bounded_sync_launch_errno(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            with patch('asb_snapshot_service.subprocess.run',side_effect=OSError(errno.ETXTBSY,'private-input')):
+                with self.assertRaisesRegex(RuntimeError,r'could not start \(errno 26\)') as caught:
+                    SnapshotApplier(store,workspace,['rsync'])(2)
+            self.assertNotIn('private-input',str(caught.exception))
 
     def test_snapshot_replay_accepts_only_matching_preapplied_file_additions(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:

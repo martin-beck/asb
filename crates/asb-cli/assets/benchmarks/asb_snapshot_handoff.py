@@ -15,15 +15,16 @@ import threading
 from asb_snapshot_guest import receive_archive, unmount_when_idle
 from asb_snapshot_service import (MarkerServer, SnapshotApplier, SnapshotReplay,
                                   SnapshotService, export_snapshot_streams,
-                                  load_replay_boundaries)
+                                  load_replay_boundaries, snapshot_sync_command)
 from asb_snapshot_workspace import SnapshotWorkspace, replay_roots
 
 
 def prepare(args):
     root = Path(args.root)
     root.mkdir(parents=True, exist_ok=False)
+    sync_command = snapshot_sync_command(args.rsync)
     workspace = SnapshotWorkspace(root/'workspace.img', root/'filesystem', args.size,
-                                  [args.mkfs], [args.btrfs], [args.rsync])
+                                  [args.mkfs], [args.btrfs], sync_command)
     bound = []
     apply_final = False
     try:
@@ -48,7 +49,7 @@ def prepare(args):
             for source, target in reversed(bound):
                 unmount_when_idle(target)
                 if apply_final:
-                    subprocess.run([args.rsync, '-aHAX', '--inplace', '--checksum', '--delete',
+                    subprocess.run(sync_command + ['-aHAX', '--inplace', '--checksum', '--delete',
                                     str(source)+'/', target+'/'], check=True, timeout=300)
         finally:
             workspace.close()
@@ -66,7 +67,8 @@ def custody(args):
         if sys.stdin.readline() != 'START\n':
             raise RuntimeError('snapshot custody identity was not accepted')
     if args.replay_archive:
-        applier = SnapshotApplier(store, mounted, [args.rsync])
+        sync_command = snapshot_sync_command(args.rsync)
+        applier = SnapshotApplier(store, mounted, sync_command)
         service = SnapshotReplay(load_replay_boundaries(store), applier, finalize=applier.apply_final)
     else:
         service = SnapshotService(mounted, store, [args.btrfs])
