@@ -503,6 +503,70 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
 }
 
 #[test]
+fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    let page = json!({"schema_version":1,"events":[
+        {"id":84,"turn":9999,"attribution":"whole-interval-time-window","hook":"file_open<script>","observed_result":0},
+        {"id":85,"turn":null,"attribution":"outside-completed-turn","hook":"file_free","observed_result":0}
+    ]});
+    let text = serde_json::to_string_pretty(&page).unwrap();
+    let digest = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(text.as_bytes()))
+    };
+    fixture.write(
+        "sweep-results/000-0/measurements/apparmor-event-details/page-00001.json",
+        text.clone(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/apparmor-analysis.json",
+        json!({
+            "status":"attached-symbol-observations","captured_hook_events":2,
+            "complete_event_details":{"schema_version":1,"status":"complete-captured-events",
+                "directory":"apparmor-event-details","events":2,"detail_bytes":text.len(),
+            "pages":[{"file":"page-00001.json","count":2,"sha256":digest}],
+                "attribution":{"inside":1,"crossing":0,"outside":1,"clock_unavailable":0}}
+        })
+        .to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/landlock-analysis-report.html"),
+    )
+    .unwrap();
+    assert!(html.contains("All 2 captured AppArmor events"));
+    assert!(html.contains("unverified claims"));
+    assert!(html.contains("apparmor-details-0-index.html"));
+    assert!(!html.contains("file_open&lt;script&gt;"));
+    let details = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/apparmor-details-0-0.html"),
+    )
+    .unwrap();
+    assert!(details.contains("file_open&lt;script&gt;"));
+    assert!(details.contains("outside-completed-turn"));
+    assert!(details.contains("unverified page claims"));
+    assert!(details.contains("9999"));
+    assert!(details.contains("turn-filter"));
+    fixture.write(
+        "sweep-results/000-0/measurements/apparmor-event-details/page-00001.json",
+        text.replace("file_free", "file_fake"),
+    );
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+    fs::remove_file(
+        fixture
+            .0
+            .join("sweep-results/000-0/measurements/apparmor-event-details/page-00001.json"),
+    )
+    .unwrap();
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+}
+
+#[test]
 fn typed_apparmor_without_standalone_keeps_missing_counts_unavailable() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);

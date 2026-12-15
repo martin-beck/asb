@@ -665,6 +665,9 @@ pub(super) fn publish(
             &logical_boundaries
         };
         let observations = adapter.turn_observations(session, boundaries);
+        adapter
+            .validate_turn_artifacts(session)
+            .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
         let events = adapter.turn_events(session, boundaries);
         let unattributed_events = adapter.turn_unattributed_events(session, boundaries);
         let source = adapter.turn_source(session);

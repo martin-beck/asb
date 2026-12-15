@@ -28,6 +28,7 @@ mod source;
 use model::{ResultSource, RowId, ValidatedReport};
 use planning::PreparedReport;
 use series::TimeSeries;
+pub(crate) use source::read_apparmor_detail_page;
 use source::read_json;
 const PLOT_TOP: f64 = 70.0;
 const PLOT_BOTTOM: f64 = 390.0;
@@ -245,6 +246,7 @@ fn generate_owned_with_links(
     let prepared = PreparedReport::prepare(validated)?;
     let mut files = prepared.graph_names();
     files.extend(rendering::agent_report_files(&prepared));
+    files.extend(rendering::apparmor_detail_page_files(&prepared));
     files.extend(concurrency::report_files(&prepared));
     files.extend([
         "comparison.json".into(),
