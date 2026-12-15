@@ -587,4 +587,71 @@ mod tests {
         assert!(published.manifest["pages"].as_array().unwrap().len() > 1);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn opt_in_real_capture_uses_recorded_logical_boundaries() {
+        let (Some(path), Some(boundary_path), Some(boot)) = (
+            std::env::var_os("ASB_TEST_APPARMOR_CAPTURE"),
+            std::env::var_os("ASB_TEST_APPARMOR_BOUNDARIES"),
+            std::env::var_os("ASB_TEST_APPARMOR_BOOT_ID"),
+        ) else {
+            return;
+        };
+        let boundaries: turns::Boundaries =
+            serde_json::from_slice(&std::fs::read(boundary_path).unwrap()).unwrap();
+        let clock = turns::KernelMonotonicClock::new(
+            &boot.to_string_lossy(),
+            boundaries.kernel_monotonic_offset_seconds.unwrap(),
+            boundaries.kernel_monotonic_offset_nanos.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(boundaries.clock_domain, clock.domain);
+        let root = std::env::temp_dir().join(format!(
+            "asb-apparmor-qualified-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let published = publish(
+            &root,
+            std::fs::File::open(path).unwrap(),
+            &super::super::hooks().unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        let manifest = attribute_existing(&root, &published.manifest, &boundaries, &clock).unwrap();
+        let mut counts = vec![0u64; boundaries.total_turns as usize];
+        for page in manifest["pages"].as_array().unwrap() {
+            let filename = page["file"].as_str().unwrap();
+            let data: Value = serde_json::from_str(
+                &crate::compare::read_apparmor_detail_page(
+                    &root.join("apparmor-attributed-event-details"),
+                    filename,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            for event in data["events"].as_array().unwrap() {
+                if let Some(turn) = event["turn"].as_u64() {
+                    counts[turn as usize - 1] += 1;
+                }
+            }
+        }
+        assert_eq!(published.total, 48750);
+        assert_eq!(
+            manifest["attribution"],
+            json!({"inside":17086,"crossing":0,"outside":31664,"clock_unavailable":0})
+        );
+        assert_eq!(
+            counts,
+            [
+                3378, 735, 567, 590, 628, 589, 1630, 591, 575, 682, 656, 1189, 1136, 1111, 584,
+                1150, 578, 634, 83
+            ]
+        );
+        eprintln!(
+            "Retained qualified AppArmor event pages: {}",
+            root.display()
+        );
+    }
 }
