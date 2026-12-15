@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import io
+import errno
 import os
 from pathlib import Path, PurePosixPath
 import socket
@@ -351,26 +352,37 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual(unmounted,[str(target)]);self.assertEqual(closed,[True])
 
     def test_unmount_waits_for_transient_busy_without_forcing(self):
-        busy=subprocess.CalledProcessError(32, ['umount','/task'], stderr='umount: /task: target is busy.\n')
-        with patch.object(asb_snapshot_guest.subprocess, 'run', side_effect=[busy, None]) as run, \
+        busy=OSError(errno.EBUSY, 'Device or resource busy', '/task')
+        with patch.object(asb_snapshot_guest, 'unmount', side_effect=[busy, None]) as unmount, \
              patch.object(asb_snapshot_guest.time, 'sleep') as sleep:
             asb_snapshot_guest.unmount_when_idle('/task')
-        self.assertEqual(run.call_count, 2)
-        self.assertEqual(run.call_args.args[0], ['umount','/task'])
+        self.assertEqual(unmount.call_count, 2)
+        self.assertEqual(unmount.call_args.args[0], '/task')
         sleep.assert_called_once()
 
+    def test_unmount_uses_the_in_process_linux_syscall(self):
+        class Library:
+            def __init__(self):
+                self.umount2=lambda target, flags: calls.append((target,flags)) or 0
+        calls=[]
+        library=Library()
+        with patch.object(asb_snapshot_guest.ctypes, 'CDLL', return_value=library) as cdll:
+            asb_snapshot_guest.unmount('/task')
+        cdll.assert_called_once_with(None, use_errno=True)
+        self.assertEqual(calls,[(b'/task',0)])
+
     def test_unmount_does_not_retry_other_errors_or_unbounded_busy(self):
-        denied=subprocess.CalledProcessError(1, ['umount','/task'], stderr='permission denied\n')
-        busy=subprocess.CalledProcessError(32, ['umount','/task'], stderr='target is busy\n')
+        denied=OSError(errno.EPERM, 'Operation not permitted', '/task')
+        busy=OSError(errno.EBUSY, 'Device or resource busy', '/task')
         for error, times in ((denied, [0, 1]), (busy, [0, 26])):
-            with self.subTest(stderr=error.stderr), \
-                 patch.object(asb_snapshot_guest.subprocess, 'run', side_effect=error) as run, \
+            with self.subTest(errno=error.errno), \
+                 patch.object(asb_snapshot_guest, 'unmount', side_effect=error) as unmount, \
                  patch.object(asb_snapshot_guest.time, 'monotonic', side_effect=times), \
                  patch.object(asb_snapshot_guest.time, 'sleep') as sleep, \
                  patch.object(asb_snapshot_guest.sys, 'stderr', io.StringIO()):
-                with self.assertRaises(subprocess.CalledProcessError):
+                with self.assertRaises(OSError):
                     asb_snapshot_guest.unmount_when_idle('/task')
-                self.assertEqual(run.call_count, 1)
+                self.assertEqual(unmount.call_count, 1)
                 sleep.assert_not_called()
 
     def test_snapshot_cleanup_keeps_the_original_execution_failure(self):
@@ -506,6 +518,62 @@ class SnapshotServiceTest(unittest.TestCase):
             with self.assertRaisesRegex(ExecutionError,'changed ASB staged runtime'):
                 require_runtime_identity(['docker'],'fixture',baseline,b'k'*32)
 
+    def test_native_snapshot_runtime_identity_witness_is_private_and_bounded(self):
+        baseline={'schema_version':1,'digest':'0'*64,'bytes':1,'nodes':1}
+        witness={'members': {'/opt/asb-project/secret-state': b'old'},
+                 'name_bytes': 29, 'complete': True}
+        changed={'schema_version':1,'digest':'1'*64,'bytes':1,'nodes':1}
+        def observed(_command, _container, _key, current):
+            current.update({'members': {'/opt/asb-project/secret-state': b'new'},
+                            'name_bytes': 29, 'complete': True})
+            return changed
+        private_log=io.StringIO()
+        with patch('asb_snapshot_control.runtime_identity',side_effect=observed), \
+             patch('asb_snapshot_control.sys.stderr',private_log):
+            with self.assertRaisesRegex(ExecutionError,'changed ASB staged runtime') as caught:
+                require_runtime_identity(['docker'],'fixture',baseline,b'k'*32,witness)
+        self.assertNotIn('/opt/asb-project/secret-state',str(caught.exception))
+        self.assertIn('ASB_SNAPSHOT_IDENTITY_WITNESS',private_log.getvalue())
+        self.assertIn('/opt/asb-project/secret-state',private_log.getvalue())
+        self.assertLessEqual(len(private_log.getvalue()),2048)
+
+    def test_native_snapshot_runtime_identity_witness_refuses_to_list_over_bound_state(self):
+        baseline={'schema_version':1,'digest':'0'*64,'bytes':1,'nodes':1}
+        witness={'members': {}, 'name_bytes': 0, 'complete': False}
+        changed={'schema_version':1,'digest':'1'*64,'bytes':1,'nodes':1}
+        private_log=io.StringIO()
+        with patch('asb_snapshot_control.runtime_identity',return_value=changed), \
+             patch('asb_snapshot_control.sys.stderr',private_log):
+            with self.assertRaisesRegex(ExecutionError,'changed ASB staged runtime'):
+                require_runtime_identity(['docker'],'fixture',baseline,b'k'*32,witness)
+        self.assertIn('"reason":"bounded"',private_log.getvalue())
+        self.assertNotIn('secret-state',private_log.getvalue())
+
+    def test_native_snapshot_runtime_identity_witness_line_has_a_fixed_small_bound(self):
+        baseline={'schema_version':1,'digest':'0'*64,'bytes':1,'nodes':1}
+        paths=[f'/opt/asb-project/{index}-'+'x'*500 for index in range(16)]
+        witness={'members': {path: b'old' for path in paths}, 'name_bytes': 0, 'complete': True}
+        changed={'schema_version':1,'digest':'1'*64,'bytes':1,'nodes':1}
+        private_log=io.StringIO()
+        def observed(_command, _container, _key, current):
+            current.update({'members': {path: b'new' for path in paths},
+                            'name_bytes': 0, 'complete': True})
+            return changed
+        with patch('asb_snapshot_control.runtime_identity',side_effect=observed), \
+             patch('asb_snapshot_control.sys.stderr',private_log):
+            with self.assertRaises(ExecutionError):
+                require_runtime_identity(['docker'],'fixture',baseline,b'k'*32,witness)
+        self.assertLessEqual(len(private_log.getvalue().encode()), 2048)
+
+    def test_native_snapshot_runtime_identity_witness_ignores_outside_root_alias(self):
+        witness=asb_snapshot_control._new_identity_witness()
+        name, digest=asb_snapshot_control._witness_member(witness,b'k'*32,'/opt/asb-project',
+                                                           SimpleNamespace(name='.'))
+        self.assertIsNone(name)
+        self.assertIsNone(digest)
+        self.assertEqual(witness['members'],{})
+        self.assertEqual(witness['name_bytes'],0)
+
     def test_native_snapshot_runtime_identity_uses_one_attempt_key_at_settlement(self):
         identity={'schema_version':1,'digest':'0'*64,'bytes':1,'nodes':1}
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
@@ -515,6 +583,7 @@ class SnapshotServiceTest(unittest.TestCase):
             supervisor=object.__new__(GuestSnapshot)
             supervisor.process=process;supervisor.replay=False;supervisor.mutation_baseline={}
             supervisor.runtime_identity=identity;supervisor.runtime_identity_key=b'k'*32
+            supervisor.runtime_identity_witness={'members':{},'name_bytes':0,'complete':True}
             supervisor.roots=('/app',);supervisor.docker_command=['docker']
             storage=root/'storage';(storage/'snapshot-streams').mkdir(parents=True)
             supervisor.task=SimpleNamespace(artifacts=root,workspace=SimpleNamespace(container=SimpleNamespace(id='fixture-container'),snapshot_storage=storage))
@@ -522,7 +591,8 @@ class SnapshotServiceTest(unittest.TestCase):
             with patch('asb_snapshot_control.require_captured_container_state'), \
                  patch('asb_snapshot_control.require_runtime_identity') as verify:
                 supervisor.close()
-        verify.assert_called_once_with(['docker'],'fixture-container',identity,b'k'*32)
+        verify.assert_called_once_with(['docker'],'fixture-container',identity,b'k'*32,
+                                       supervisor.runtime_identity_witness)
 
     def test_native_snapshot_runtime_identity_is_stable_for_the_same_controller_key(self):
         with patch('asb_snapshot_control._archive_identity',return_value=(b'x'*32,1,1)) as archive:
@@ -530,6 +600,40 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual(runtime_identity(['docker'],'fixture',b'k'*32), first)
             self.assertEqual((first['bytes'],first['nodes']),(3,3))
         self.assertEqual(archive.call_args.args[4], asb_snapshot_control._VOLATILE_RUNTIME_ROOTS)
+
+    def test_native_snapshot_identity_excludes_volatile_nodes_but_still_bounds_them(self):
+        def entry(name):
+            return SimpleNamespace(name=name,mode=0o600,linkname='',isdir=lambda:False,
+                                   isfile=lambda:True,issym=lambda:False,islnk=lambda:False)
+        class Archive:
+            def __init__(self, entries): self.entries=entries
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def __iter__(self): return iter(self.entries)
+            def extractfile(self, _entry): return io.BytesIO(b'x')
+        def identity(entries):
+            process=SimpleNamespace(stdout=io.BytesIO(),wait=lambda timeout:0,poll=lambda:0)
+            with patch('asb_snapshot_control.subprocess.Popen',return_value=process), \
+                 patch('asb_snapshot_control.tarfile.open',return_value=Archive(entries)):
+                return asb_snapshot_control._archive_identity(
+                    ['docker'],'fixture','/opt/asb-private',b'k'*32,volatile)
+        volatile=(PurePosixPath('/opt/asb-private/attempt'),)
+        baseline=identity([entry('asb-private/attempt/session')])
+        changed_volatile=identity([entry('asb-private/attempt/session'),
+                                   entry('asb-private/attempt/result')])
+        nonvolatile=identity([entry('asb-private/attempt/session'),
+                              entry('asb-private/tools/state')])
+        _digest, bytes_count, nodes=changed_volatile
+        self.assertEqual((bytes_count,nodes),(0,0))
+        self.assertEqual(baseline,changed_volatile)
+        self.assertNotEqual(baseline,nonvolatile)
+        process=SimpleNamespace(stdout=io.BytesIO(),wait=lambda timeout:0,poll=lambda:0)
+        with patch('asb_snapshot_control._IDENTITY_NODE_LIMIT',1), \
+             patch('asb_snapshot_control.subprocess.Popen',return_value=process), \
+             patch('asb_snapshot_control.tarfile.open',return_value=Archive([
+                 entry('asb-private/attempt/session'),entry('asb-private/attempt/result')])):
+            with self.assertRaisesRegex(ExecutionError,'could not be inspected'):
+                asb_snapshot_control._archive_identity(['docker'],'fixture','/opt/asb-private',b'k'*32,volatile)
 
     def test_native_snapshot_mutation_audit_rejects_foreign_readiness_state(self):
         records=iter([('A',PurePosixPath('/usr/local/lib/task-package'))])
@@ -790,6 +894,7 @@ class SnapshotServiceTest(unittest.TestCase):
                      patch.object(asb_snapshot_guest,'SnapshotApplier',return_value=Applier()), \
                      patch.object(asb_snapshot_guest,'SnapshotReplay',side_effect=replay), \
                      patch.object(asb_snapshot_guest.subprocess,'run'), \
+                     patch.object(asb_snapshot_guest,'unmount'), \
                      patch.object(asb_snapshot_guest.sys,'stdin',Input()):
                     with self.assertRaisesRegex(RuntimeError,'unconsumed or failed'):
                         asb_snapshot_guest.main(args)
@@ -818,6 +923,7 @@ class SnapshotServiceTest(unittest.TestCase):
                  patch.object(asb_snapshot_guest,'receive_archive',return_value=[]), \
                  patch.object(asb_snapshot_guest,'SnapshotApplier',return_value=Applier()), \
                  patch.object(asb_snapshot_guest.subprocess,'run'), \
+                 patch.object(asb_snapshot_guest,'unmount'), \
                  patch.object(asb_snapshot_guest.sys,'stdin',io.StringIO('STOP\n')), \
                  patch.object(asb_snapshot_guest.sys,'stdout',output):
                 asb_snapshot_guest.main(args)

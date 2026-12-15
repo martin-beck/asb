@@ -416,6 +416,9 @@ impl NormalCloseAck {
     pub fn decode(event: &Value) -> Result<Self, String> {
         // A positive preservation acknowledgement is settled but is not a
         // successful normal teardown. Controller::finish retains that diagnostic.
+        if event["cleanup"].as_str() == Some("removed-before-agent") {
+            return Err("workload did not run before normal teardown".into());
+        }
         Ok(Self {
             disposition: CancellationAck::decode(event)?.disposition(),
         })
@@ -434,7 +437,7 @@ impl CancellationAck {
             return Err("cancelled workload cleanup did not confirm removal or stopped preservation; inspect private task cleanup artifacts".into());
         }
         let disposition = match event["cleanup"].as_str() {
-            Some("removed") => ResourceDisposition::Removed,
+            Some("removed" | "removed-before-agent") => ResourceDisposition::Removed,
             Some("not_created") => ResourceDisposition::NotCreated,
             Some("stopped-preserved") => ResourceDisposition::StoppedPreserved,
             _ => return Err("cancelled workload cleanup did not confirm removal or stopped preservation; inspect private task cleanup artifacts".into()),

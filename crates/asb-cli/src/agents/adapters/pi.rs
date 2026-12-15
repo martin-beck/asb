@@ -1015,6 +1015,10 @@ fn start_native_service(
             "pi-fetch-diagnostic.mjs",
             include_str!("../../../assets/scripts/pi-fetch-diagnostic.mjs"),
         ),
+        (
+            "pi-native-result.mjs",
+            include_str!("../../../assets/scripts/pi-native-result.mjs"),
+        ),
     ];
     super::super::native_guest::start(
         command,
@@ -1062,6 +1066,9 @@ fn configure_provider(
     std::fs::write(&path, content)
         .map_err(|error| Error::Run(format!("cannot write {}: {error}", path.display())))?;
     command.env("PI_CODING_AGENT_DIR", directory);
+    // The bootstrap uses the same ASB-selected proxy endpoint to acknowledge
+    // each replayed native result before Pi emits its next provider request.
+    command.env("ASB_PI_PROVIDER_BASE_URL", base_url);
     Ok(())
 }
 
@@ -1318,6 +1325,10 @@ if (JSON.stringify(wrong('2026-11-08')) === JSON.stringify(wrong('2026-11-09')))
         let text =
             std::fs::read_to_string(directory.join("models.json")).expect("configuration exists");
         assert!(text.contains("test-model"));
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "ASB_PI_PROVIDER_BASE_URL"
+                && value.is_some_and(|value| value == "http://127.0.0.1:3456/v1")
+        }));
         let _ = std::fs::remove_dir_all(directory);
     }
 

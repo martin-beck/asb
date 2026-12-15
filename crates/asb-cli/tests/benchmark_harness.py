@@ -107,6 +107,39 @@ class HarnessTests(unittest.TestCase):
             harbor.grade_retained(retained, Path("unused"), Mock())
         retained.selected_evaluation.assert_not_called()
 
+    def test_harbor_snapshot_roots_capture_declared_runtime_state(self):
+        task = harbor.HarborTask(Mock(), Path("catalog.json"), "task", Path("artifacts"), "terminal-bench-2.1")
+        container = Mock()
+        container.exec_run.return_value = Mock(exit_code=0, output=b"")
+        task.workspace = Mock(container=container)
+        try:
+            self.assertEqual(task.snapshot_capture_roots(), ["/etc", "/usr", "/var", "/run/adduser"])
+            container.exec_run.assert_called_once_with(["/bin/mkdir", "-p", "/run/adduser"])
+        finally:
+            task.loop.close()
+
+    def test_harbor_snapshot_roots_capture_task_declared_tmp_state(self):
+        task = harbor.HarborTask(Mock(), Path("catalog.json"), "build-pmars", Path("artifacts"), "terminal-bench-2.1")
+        container = Mock()
+        container.exec_run.return_value = Mock(exit_code=0, output=b"")
+        task.workspace = Mock(container=container)
+        try:
+            self.assertEqual(task.snapshot_capture_roots(), ["/etc", "/usr", "/var", "/run/adduser", "/tmp"])
+            container.exec_run.assert_called_once_with(["/bin/mkdir", "-p", "/run/adduser"])
+        finally:
+            task.loop.close()
+
+    def test_harbor_snapshot_roots_fail_closed_when_runtime_preparation_fails(self):
+        task = harbor.HarborTask(Mock(), Path("catalog.json"), "task", Path("artifacts"), "terminal-bench-2.1")
+        container = Mock()
+        container.exec_run.return_value = Mock(exit_code=1, output=b"unavailable")
+        task.workspace = Mock(container=container)
+        try:
+            with self.assertRaisesRegex(ExecutionError, "cannot prepare Harbor runtime state"):
+                task.snapshot_capture_roots()
+        finally:
+            task.loop.close()
+
 
 if __name__ == "__main__":
     unittest.main()
