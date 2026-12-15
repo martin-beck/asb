@@ -65,6 +65,53 @@ fn stopped_principal_execs_in_place_after_external_resume() {
 }
 
 #[test]
+#[ignore = "requires the loaded asb-observe-complain profile on a disposable AppArmor host"]
+fn apparmor_profile_is_verified_while_short_lived_principal_is_stopped() {
+    let mut child = Owned(
+        Command::new(
+            std::env::var_os("ASB_TEST_APPARMOR_BINARY")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_asb").into()),
+        )
+        .args(["__asb-measure-launch", "--asb-launch-v1", "0", "/bin/true"])
+        .env("ASB_GATE_APPARMOR_COMPLAIN", "1")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    );
+    let pid = child.0.id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "launcher exited before profile admission"
+        );
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        if status
+            .lines()
+            .any(|line| line.starts_with("State:") && line.split_whitespace().nth(1) == Some("T"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "launcher did not stop");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        std::fs::read_to_string(format!("/proc/{pid}/attr/apparmor/current"))
+            .unwrap()
+            .trim(),
+        "asb-observe-complain (complain)"
+    );
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-CONT", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(child.0.wait().unwrap().success());
+}
+
+#[test]
 fn malformed_principal_frame_is_rejected() {
     let status = Command::new(env!("CARGO_BIN_EXE_asb"))
         .args(["__asb-measure-launch", "malformed"])

@@ -16,6 +16,8 @@ use std::process::Command;
 
 #[cfg(target_os = "linux")]
 const GATE_RELEASE: &str = "ASB_GATE_RELEASE";
+#[cfg(target_os = "linux")]
+pub(crate) const APPARMOR_PROFILE_REQUEST: &str = "ASB_GATE_APPARMOR_COMPLAIN";
 
 #[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
@@ -610,6 +612,57 @@ fn measured_target_command(
     Ok(command)
 }
 
+#[cfg(target_os = "linux")]
+fn apparmor_transition_required(label: &str) -> io::Result<bool> {
+    match label.trim() {
+        "asb-observe-complain (complain)" => Ok(false),
+        "unconfined" | "unconfined (unconfined)" => Ok(true),
+        _ => Err(io::Error::other(format!(
+            "AppArmor measurement cannot replace the existing profile {label:?}; use a disposable, unconfined execution environment"
+        ))),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_apparmor_transition() -> io::Result<()> {
+    use std::io::Write;
+    let request = std::env::var_os(APPARMOR_PROFILE_REQUEST);
+    unsafe { std::env::remove_var(APPARMOR_PROFILE_REQUEST) };
+    match request {
+        None => Ok(()),
+        Some(value) if value == "1" => {
+            let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")?;
+            if apparmor_transition_required(&label)? {
+                let mut attr = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/proc/self/attr/apparmor/current")?;
+                attr.write_all(b"changeprofile asb-observe-complain")?;
+            }
+            Ok(())
+        }
+        Some(_) => Err(io::Error::other("invalid AppArmor measurement request")),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod apparmor_transition_tests {
+    use super::apparmor_transition_required;
+
+    #[test]
+    fn refuses_to_replace_existing_confinement() {
+        assert!(apparmor_transition_required("unconfined\n").unwrap());
+        assert!(!apparmor_transition_required("asb-observe-complain (complain)\n").unwrap());
+        for label in [
+            "docker-default (enforce)",
+            "other (complain)",
+            "",
+            "unconfined//&other (enforce)",
+        ] {
+            assert!(apparmor_transition_required(label).is_err(), "{label}");
+        }
+    }
+}
+
 /// A stopped principal retains its PID when it execs the agent. Its guardian
 /// and auxiliary services remain outside the principal's descendant tree.
 #[cfg(unix)]
@@ -630,6 +683,13 @@ pub(crate) fn measure_launch(args: &[OsString]) -> std::process::ExitCode {
     let Some((program, target_args)) = args.split_first() else {
         return std::process::ExitCode::from(2);
     };
+    #[cfg(target_os = "linux")]
+    if let Err(error) = prepare_apparmor_transition() {
+        eprintln!(
+            "asb AppArmor complain-mode transition failed: {error}; check the container's existing AppArmor policy"
+        );
+        return std::process::ExitCode::from(2);
+    }
     if pause_current().is_err() {
         return std::process::ExitCode::from(2);
     }

@@ -1,8 +1,11 @@
 //! Bounded AppArmor CO-RE wire decoder. An incomplete stream never authorizes
 //! an observed-complete result.
 use std::collections::BTreeMap;
+use std::io::Read;
 
-pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = crate::measurements::MAX_PRODUCER_STREAM_BYTES as usize;
+const MAX_EVENT_DETAILS: usize = 4_096;
+const MAX_FORKS: usize = 65_536;
 const HEADER: usize = 32;
 const HOOKS: u16 = 81;
 
@@ -19,13 +22,32 @@ pub(super) struct Event {
     pub operation: u16,
     pub flags: u16,
     pub values: [u64; 4],
+    pub audit_op: Option<String>,
+    pub audit_name: Option<String>,
+    pub profile_name: Option<String>,
+    pub profile_namespace: Option<String>,
+    pub profile_mode: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Fork {
+    pub parent_tgid: u32,
+    pub parent_tid: u32,
+    pub child_tgid: u32,
+    pub child_tid: u32,
+    pub parent_start_ticks: u64,
+    pub child_start_ticks: u64,
+    pub fork_ns: u64,
 }
 
 #[derive(Debug)]
 pub(super) struct Stream {
     pub events: Vec<Event>,
+    pub forks: Vec<Fork>,
     pub receipts: BTreeMap<u16, u8>,
     pub losses: [u64; 5],
+    pub total_events: u64,
+    pub hook_counts: BTreeMap<u16, u64>,
 }
 
 fn number(bytes: &[u8], offset: usize, len: usize) -> u64 {
@@ -34,12 +56,26 @@ fn number(bytes: &[u8], offset: usize, len: usize) -> u64 {
     u64::from_le_bytes(buffer)
 }
 
+fn audit_text(bytes: &[u8], truncated: bool) -> Result<Option<String>, String> {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .ok_or("unterminated AppArmor audit field")?;
+    if bytes[end..].iter().any(|byte| *byte != 0) {
+        return Err("nonzero AppArmor audit field padding".into());
+    }
+    if truncated || end == 0 {
+        return Ok(None);
+    }
+    Ok(std::str::from_utf8(&bytes[..end]).ok().map(str::to_owned))
+}
+
 pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     if prefix.len() < HEADER {
         return Ok(false);
     }
     if number(prefix, 0, 4) != 0x4153_4c4c
-        || number(prefix, 4, 2) != 1
+        || number(prefix, 4, 2) != 4
         || number(prefix, 6, 2) != 1
         || number(prefix, 8, 4) != HEADER as u64
         || number(prefix, 12, 4) != 0
@@ -56,7 +92,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
         let at = HEADER + i * (HEADER + 8);
         let frame = &prefix[at..at + HEADER + 8];
         if number(frame, 0, 4) != 0x4153_4c4c
-            || number(frame, 4, 2) != 1
+            || number(frame, 4, 2) != 4
             || number(frame, 6, 2) != 4
             || number(frame, 8, 4) != 40
             || number(frame, 12, 4) != 0
@@ -72,34 +108,65 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     Ok(true)
 }
 
+#[cfg(test)]
 pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
-    if bytes.len() > MAX_BYTES || !ready(bytes)? {
-        return Err("AppArmor CO-RE startup receipts are incomplete".into());
-    }
-    let mut cursor = 0;
+    decode_reader(bytes)
+}
+
+#[cfg(test)]
+pub(super) fn decode_reader(reader: impl Read) -> Result<Stream, String> {
+    decode_reader_with(reader, |_, _, _| Ok(()))
+}
+
+pub(super) fn decode_reader_with(
+    mut reader: impl Read,
+    mut observe: impl FnMut(u16, u64, u64) -> Result<(), String>,
+) -> Result<Stream, String> {
+    let mut consumed = 0usize;
     let mut sequence = 0;
     let mut receipts = BTreeMap::new();
     let mut events = Vec::new();
+    let mut forks = Vec::new();
     let mut losses = None;
-    while cursor < bytes.len() {
-        if bytes.len() - cursor < HEADER {
-            return Err("truncated AppArmor frame header".into());
+    let mut total_events = 0u64;
+    let mut hook_counts = BTreeMap::<u16, u64>::new();
+    loop {
+        let mut h = [0u8; HEADER];
+        let read = reader
+            .read(&mut h[..1])
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
         }
-        let h = &bytes[cursor..cursor + HEADER];
-        let length = number(h, 8, 4) as usize;
-        let kind = number(h, 6, 2);
+        reader
+            .read_exact(&mut h[1..])
+            .map_err(|_| "truncated AppArmor frame header")?;
+        let length = number(&h, 8, 4) as usize;
+        let kind = number(&h, 6, 2);
         sequence += 1;
-        if number(h, 0, 4) != 0x4153_4c4c
-            || number(h, 4, 2) != 1
-            || number(h, 12, 4) != 0
-            || number(h, 16, 8) != sequence
-            || number(h, 24, 8) == 0
-            || !matches!((kind, length), (1, 32) | (2, 112) | (3, 80) | (4, 40))
-            || length > bytes.len() - cursor
+        if number(&h, 0, 4) != 0x4153_4c4c
+            || number(&h, 4, 2) != 4
+            || number(&h, 12, 4) != 0
+            || number(&h, 16, 8) != sequence
+            || number(&h, 24, 8) == 0
+            || !matches!(
+                (kind, length),
+                (1, 32) | (2, 112) | (2, 664) | (3, 80) | (4, 40) | (5, 72)
+            )
         {
             return Err(format!("invalid AppArmor frame {sequence}"));
         }
-        let body = &bytes[cursor + HEADER..cursor + length];
+        consumed = consumed
+            .checked_add(length)
+            .ok_or("AppArmor capture size overflow")?;
+        if consumed > MAX_BYTES {
+            return Err("AppArmor capture exceeds the 256 MiB producer bound".into());
+        }
+        let mut payload = [0u8; 632];
+        reader
+            .read_exact(&mut payload[..length - HEADER])
+            .map_err(|_| "truncated AppArmor frame body")?;
+        let body = &payload[..length - HEADER];
         match kind {
             1 if sequence == 1 => {}
             4 if sequence <= 83 && losses.is_none() => {
@@ -122,10 +189,12 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                 let entry_ns = number(body, 24, 8);
                 let exit_ns = number(body, 32, 8);
                 if id > HOOKS
+                    || (id == 0 && length != 664)
+                    || (length != 112 && length != 664)
                     || !receipts.contains_key(&id)
                     || operation != u16::from(id == 0)
-                    || flags & !15 != 0
-                    || (id != 0 && flags & 3 != 0)
+                    || flags & !63 != 0
+                    || (id != 0 && flags & 51 != 0)
                     || (id == 0 && flags & 12 != 0)
                     || (id == 0 && outcome != 0)
                     || (id != 0 && flags & 8 == 0 && outcome as i64 != result)
@@ -140,22 +209,85 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     || exit_ns < entry_ns
                     || number(body, 44, 4) != 0
                     || (id != 0 && body[56..80] != [0; 24])
+                    || (id != 0 && body[80..].iter().any(|byte| *byte != 0))
                 {
                     return Err(format!("invalid AppArmor event at frame {sequence}"));
                 }
-                events.push(Event {
-                    sequence,
-                    id,
-                    result,
-                    pid: number(body, 4, 4) as u32,
-                    tid: number(body, 8, 4) as u32,
-                    start_ticks: number(body, 16, 8),
-                    entry_ns,
-                    exit_ns,
-                    operation,
-                    flags,
-                    values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
-                });
+                total_events = total_events
+                    .checked_add(1)
+                    .ok_or("AppArmor event count overflow")?;
+                let count = hook_counts.entry(id).or_default();
+                *count = count.checked_add(1).ok_or("AppArmor hook count overflow")?;
+                observe(id, entry_ns, exit_ns)?;
+                let (audit_op, audit_name) = if id == 0 {
+                    (
+                        audit_text(&body[80..112], flags & 16 != 0)?,
+                        audit_text(&body[112..368], flags & 32 != 0)?,
+                    )
+                } else {
+                    (None, None)
+                };
+                let (profile_name, profile_namespace, profile_mode) = if id == 0 {
+                    let status = number(body, 368, 4);
+                    if status > 1 {
+                        return Err("invalid AppArmor subject profile status".into());
+                    }
+                    let name = audit_text(&body[376..504], false)?;
+                    let namespace = audit_text(&body[504..632], false)?;
+                    if status == 1 && name.is_some() && namespace.is_some() {
+                        (name, namespace, Some(number(body, 372, 4) as u32))
+                    } else {
+                        (None, None, None)
+                    }
+                } else {
+                    (None, None, None)
+                };
+                if id == 0 && events.len() < MAX_EVENT_DETAILS {
+                    events.push(Event {
+                        sequence,
+                        id,
+                        result,
+                        pid: number(body, 4, 4) as u32,
+                        tid: number(body, 8, 4) as u32,
+                        start_ticks: number(body, 16, 8),
+                        entry_ns,
+                        exit_ns,
+                        operation,
+                        flags,
+                        values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
+                        audit_op,
+                        audit_name,
+                        profile_name,
+                        profile_namespace,
+                        profile_mode,
+                    });
+                }
+            }
+            5 if sequence > 83 && losses.is_none() => {
+                if forks.len() == MAX_FORKS {
+                    return Err("AppArmor process-lineage bound exceeded".into());
+                }
+                let fork = Fork {
+                    parent_tgid: number(body, 0, 4) as u32,
+                    parent_tid: number(body, 4, 4) as u32,
+                    child_tgid: number(body, 8, 4) as u32,
+                    child_tid: number(body, 12, 4) as u32,
+                    parent_start_ticks: number(body, 16, 8),
+                    child_start_ticks: number(body, 24, 8),
+                    fork_ns: number(body, 32, 8),
+                };
+                if fork.parent_tgid == 0
+                    || fork.parent_tid == 0
+                    || fork.child_tgid == 0
+                    || fork.child_tid == 0
+                    || fork.parent_tid == fork.child_tid
+                    || fork.parent_start_ticks == 0
+                    || fork.child_start_ticks == 0
+                    || fork.fork_ns == 0
+                {
+                    return Err(format!("invalid AppArmor fork at frame {sequence}"));
+                }
+                forks.push(fork);
             }
             3 if sequence > 83 && losses.is_none() => {
                 if number(body, 40, 8) != 0 {
@@ -175,15 +307,17 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                 ));
             }
         }
-        cursor += length;
     }
     if receipts.len() != 82 || losses.is_none() {
         return Err("AppArmor stream lacks complete receipts/final integrity".into());
     }
     Ok(Stream {
         events,
+        forks,
         receipts,
         losses: losses.unwrap(),
+        total_events,
+        hook_counts,
     })
 }
 
@@ -193,7 +327,7 @@ mod tests {
     fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0; HEADER + body.len()];
         bytes[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
-        bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+        bytes[4..6].copy_from_slice(&4u16.to_le_bytes());
         bytes[6..8].copy_from_slice(&kind.to_le_bytes());
         bytes[8..12].copy_from_slice(&((HEADER + body.len()) as u32).to_le_bytes());
         bytes[16..24].copy_from_slice(&sequence.to_le_bytes());
@@ -215,6 +349,153 @@ mod tests {
     #[test]
     fn complete_empty_stream() {
         assert_eq!(decode(&complete()).unwrap().receipts.len(), 82);
+    }
+    #[test]
+    fn fork_frames_preserve_lifetimes_and_reject_invalid_identity() {
+        let mut body = [0u8; 40];
+        for (offset, value) in [(0, 10u32), (4, 10), (8, 20), (12, 20)] {
+            body[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (offset, value) in [(16, 1u64), (24, 2), (32, 150)] {
+            body[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut bytes = complete();
+        bytes.truncate(bytes.len() - 80);
+        bytes.extend(frame(5, 84, &body));
+        bytes.extend(frame(3, 85, &[0; 48]));
+        let stream = decode(&bytes).unwrap();
+        assert_eq!(stream.forks.len(), 1);
+        assert_eq!(stream.forks[0].child_start_ticks, 2);
+        assert_eq!(stream.forks[0].fork_ns, 150);
+        body[12..16].copy_from_slice(&10u32.to_le_bytes());
+        let mut invalid = complete();
+        invalid.truncate(invalid.len() - 80);
+        invalid.extend(frame(5, 84, &body));
+        invalid.extend(frame(3, 85, &[0; 48]));
+        assert!(decode(&invalid).is_err());
+    }
+    #[test]
+    fn compact_hook_frames_are_counted_and_never_treated_as_audit_text() {
+        let mut bytes = complete();
+        bytes.truncate(bytes.len() - 80);
+        let mut body = [0u8; 80];
+        body[0..2].copy_from_slice(&1u16.to_le_bytes());
+        body[4..8].copy_from_slice(&12u32.to_le_bytes());
+        body[8..12].copy_from_slice(&12u32.to_le_bytes());
+        body[16..24].copy_from_slice(&1u64.to_le_bytes());
+        body[24..32].copy_from_slice(&10u64.to_le_bytes());
+        body[32..40].copy_from_slice(&11u64.to_le_bytes());
+        bytes.extend(frame(2, 84, &body));
+        bytes.extend(frame(3, 85, &[0; 48]));
+        let stream = decode(&bytes).unwrap();
+        assert_eq!(stream.total_events, 1);
+        assert_eq!(stream.hook_counts.get(&1), Some(&1));
+        assert!(stream.events.is_empty());
+        body[0..2].copy_from_slice(&0u16.to_le_bytes());
+        let mut invalid = complete();
+        invalid.truncate(invalid.len() - 80);
+        invalid.extend(frame(2, 84, &body));
+        invalid.extend(frame(3, 85, &[0; 48]));
+        assert!(decode(&invalid).is_err());
+        bytes.pop();
+        assert!(decode(&bytes).is_err());
+    }
+    #[test]
+    fn audit_fields_are_bounded_and_truncation_is_not_a_literal() {
+        let mut bytes = complete();
+        bytes.truncate(bytes.len() - 80);
+        let mut body = [0u8; 632];
+        body[4..8].copy_from_slice(&12u32.to_le_bytes());
+        body[8..12].copy_from_slice(&12u32.to_le_bytes());
+        body[16..24].copy_from_slice(&1u64.to_le_bytes());
+        body[24..32].copy_from_slice(&10u64.to_le_bytes());
+        body[32..40].copy_from_slice(&11u64.to_le_bytes());
+        body[40..42].copy_from_slice(&1u16.to_le_bytes());
+        body[80..84].copy_from_slice(b"open");
+        body[112..120].copy_from_slice(b"/tmp/foo");
+        body[368..372].copy_from_slice(&1u32.to_le_bytes());
+        body[372..376].copy_from_slice(&1u32.to_le_bytes());
+        body[376..396].copy_from_slice(b"asb-observe-complain");
+        body[504..508].copy_from_slice(b"root");
+        bytes.extend(frame(2, 84, &body));
+        bytes.extend(frame(3, 85, &[0; 48]));
+        let stream = decode(&bytes).unwrap();
+        assert_eq!(stream.events[0].audit_op.as_deref(), Some("open"));
+        assert_eq!(stream.events[0].audit_name.as_deref(), Some("/tmp/foo"));
+        assert_eq!(
+            stream.events[0].profile_name.as_deref(),
+            Some("asb-observe-complain")
+        );
+        assert_eq!(stream.events[0].profile_namespace.as_deref(), Some("root"));
+        assert_eq!(stream.events[0].profile_mode, Some(1));
+        let mut unknown = body;
+        unknown[368..372].copy_from_slice(&0u32.to_le_bytes());
+        let mut unknown_stream = complete();
+        unknown_stream.truncate(unknown_stream.len() - 80);
+        unknown_stream.extend(frame(2, 84, &unknown));
+        unknown_stream.extend(frame(3, 85, &[0; 48]));
+        assert!(
+            decode(&unknown_stream).unwrap().events[0]
+                .profile_name
+                .is_none()
+        );
+        // A 127-byte name fills the payload and terminates in the final byte.
+        // The helper marks it unknown because it cannot distinguish exact fit
+        // from truncation, even though a bounded UTF-8 string is present.
+        let mut long = body;
+        long[368..372].copy_from_slice(&0u32.to_le_bytes());
+        long[376..503].fill(b'x');
+        long[503] = 0;
+        let mut long_stream = complete();
+        long_stream.truncate(long_stream.len() - 80);
+        long_stream.extend(frame(2, 84, &long));
+        long_stream.extend(frame(3, 85, &[0; 48]));
+        assert!(
+            decode(&long_stream).unwrap().events[0]
+                .profile_name
+                .is_none()
+        );
+        let mut invalid_text = [0u8; 128];
+        invalid_text[0] = 0;
+        invalid_text[127] = 1;
+        assert!(audit_text(&invalid_text, false).is_err());
+        let mut bad = body;
+        bad[368..372].copy_from_slice(&2u32.to_le_bytes());
+        let mut invalid_stream = complete();
+        invalid_stream.truncate(invalid_stream.len() - 80);
+        invalid_stream.extend(frame(2, 84, &bad));
+        invalid_stream.extend(frame(3, 85, &[0; 48]));
+        assert!(decode(&invalid_stream).is_err());
+        let mut truncated = body;
+        truncated[42..44].copy_from_slice(&32u16.to_le_bytes());
+        assert_eq!(audit_text(&truncated[112..368], true).unwrap(), None);
+        let mut invalid = [0u8; 32];
+        invalid[0] = 0xff;
+        assert_eq!(audit_text(&invalid, false).unwrap(), None);
+    }
+    #[test]
+    fn capped_details_keep_total_counts_and_validate_later_events() {
+        let mut bytes = complete();
+        bytes.truncate(bytes.len() - 80);
+        let mut body = [0u8; 632];
+        body[4..8].copy_from_slice(&12u32.to_le_bytes());
+        body[8..12].copy_from_slice(&12u32.to_le_bytes());
+        body[16..24].copy_from_slice(&1u64.to_le_bytes());
+        body[24..32].copy_from_slice(&10u64.to_le_bytes());
+        body[32..40].copy_from_slice(&11u64.to_le_bytes());
+        body[40..42].copy_from_slice(&1u16.to_le_bytes());
+        for index in 0..=MAX_EVENT_DETAILS {
+            bytes.extend(frame(2, 84 + index as u64, &body));
+        }
+        bytes.extend(frame(3, 85 + MAX_EVENT_DETAILS as u64, &[0; 48]));
+        let stream = decode(&bytes).unwrap();
+        assert_eq!(stream.events.len(), MAX_EVENT_DETAILS);
+        assert_eq!(stream.total_events, (MAX_EVENT_DETAILS + 1) as u64);
+        assert_eq!(stream.hook_counts.get(&0), Some(&stream.total_events));
+
+        let last_event = bytes.len() - 80 - 664;
+        bytes[last_event + HEADER + 80..last_event + HEADER + 112].fill(b'x');
+        assert!(decode(&bytes).is_err());
     }
     #[test]
     fn missing_or_failed_receipt() {

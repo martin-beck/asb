@@ -181,6 +181,20 @@ impl NativePlan<'_> {
         #[cfg(not(unix))]
         let gate = None;
         let (mut command, route) = launch.native(gate.as_deref());
+        #[cfg(target_os = "linux")]
+        command.env_remove(crate::process_gate::APPARMOR_PROFILE_REQUEST);
+        #[cfg(target_os = "linux")]
+        if measurements
+            .as_deref_mut()
+            .is_some_and(|session| session.apparmor_enabled())
+        {
+            if gate.is_none() {
+                return Err(Error::Run(
+                    "AppArmor collection requires an ASB agent launch gate".into(),
+                ));
+            }
+            command.env(crate::process_gate::APPARMOR_PROFILE_REQUEST, "1");
+        }
         if let Some(affinity) = cpu_affinity {
             affinity.prepare_command(&mut command).map_err(|error| {
                 Error::Run(format!("cannot prepare agent CPU affinity: {error}"))

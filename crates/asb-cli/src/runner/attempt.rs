@@ -577,6 +577,9 @@ impl<'a> ReadyAttempt<'a> {
             } else {
                 None
             };
+        let apparmor_complain = measurement_session
+            .as_mut()
+            .is_some_and(|session| session.apparmor_enabled());
         let preparation = instrument_phase(
             measurement_session.as_mut(),
             LifecyclePhase::WorkloadPreparation,
@@ -598,6 +601,7 @@ impl<'a> ReadyAttempt<'a> {
                 })?;
                 let workload = workloads::prepare_task(&workloads::PreparationContext {
                     cpu_allocation: options.cpu_allocation,
+                    apparmor_complain,
                     expected_material_sha256: expected_material.as_deref(),
                     retain_recorded_material: options.mode == Some(tape::Mode::Record),
                     tool_mode: options.effective_tool_mode(),

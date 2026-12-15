@@ -134,6 +134,16 @@ impl KernelMonotonicClock {
     }
 }
 
+/// Require independent root-process and adapter boundary witnesses to agree.
+pub(crate) fn qualified_turn_clock(
+    root: Option<&KernelMonotonicClock>,
+    boundary: Option<KernelMonotonicClock>,
+) -> Option<KernelMonotonicClock> {
+    let root = root?;
+    let boundary = boundary?;
+    (root.domain == boundary.domain).then_some(boundary)
+}
+
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn clock_domain_from(boot: &str, offsets: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
@@ -702,7 +712,7 @@ pub(super) fn publish(
             "source_evidence":source,
             "event_coverage":{"accepted_events":events.len(),"turns_with_events":events.iter().map(|event|event.turn).collect::<std::collections::BTreeSet<_>>().len()},
             "retained_event_coverage":{"decoded_events":source.events_observed,"accepted_events":events.len(),"non_exclusive_events":unattributed_events.len(),"crosses_turn_boundary":unattributed_events.iter().filter(|event|matches!(event.reason,UnattributedReason::CrossesTurnBoundary)).count()},
-            "coverage":{"accepted_intervals":accepted,"unattributed_intervals":if observations.is_empty() {0} else {source.intervals_observed.saturating_sub(accepted)},"turns_with_observations":turns_seen,"total_turns":boundaries.total_turns},
+            "coverage":{"accepted_intervals":if adapter.turn_observations_are_aggregated() {None} else {Some(accepted)},"unattributed_intervals":if adapter.turn_observations_are_aggregated() {None} else {Some(if observations.is_empty() {0} else {source.intervals_observed.saturating_sub(accepted)})},"turns_with_observations":turns_seen,"total_turns":boundaries.total_turns},
             "limitations":"Only complete same-clock intervals wholly inside a raw lifecycle turn or a validated adapter-declared outer edge envelope are exclusive per-turn evidence. Crossing or interior-gap events are retained separately without invented allocation; absent observations are unavailable, never zero.",
         }));
     }
@@ -1020,6 +1030,21 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn turn_clock_requires_independent_matching_root_witness() {
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        let root = KernelMonotonicClock::new(boot, 0, 0).unwrap();
+        let matching = KernelMonotonicClock::new(boot, 0, 0).unwrap();
+        let other_namespace = KernelMonotonicClock::new(boot, 1, 0).unwrap();
+        let other_boot =
+            KernelMonotonicClock::new("22345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        assert!(qualified_turn_clock(Some(&root), Some(matching)).is_some());
+        assert!(qualified_turn_clock(Some(&root), Some(other_namespace)).is_none());
+        assert!(qualified_turn_clock(Some(&root), Some(other_boot)).is_none());
+        assert!(qualified_turn_clock(Some(&root), None).is_none());
+        assert!(qualified_turn_clock(None, Some(root)).is_none());
     }
 
     #[test]

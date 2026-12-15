@@ -15,6 +15,7 @@ mod producer;
 mod snapshot;
 pub(crate) mod turns;
 pub(crate) use execution_window::monotonic_ns;
+pub(crate) use producer::MAX_STREAM_BYTES as MAX_PRODUCER_STREAM_BYTES;
 pub(crate) use producer::command as producer_command;
 pub(crate) use producer::{Completion as ProducerCompletion, Policy as ProducerPolicy, Producer};
 #[cfg(test)]
@@ -525,6 +526,7 @@ pub struct Session {
     snapshot_execution_started: Arc<AtomicBool>,
     execution_window: Rc<RefCell<execution_window::Window>>,
     incomplete_collectors: BTreeMap<String, String>,
+    unconfirmed_collector_invalidation: bool,
     startup_ignored: Vec<String>,
     clock_ticks_per_second: Option<u64>,
 }
@@ -791,6 +793,7 @@ impl Session {
             snapshot_execution_started: Arc::new(AtomicBool::new(false)),
             execution_window: Rc::new(RefCell::new(execution_window::Window::default())),
             incomplete_collectors: BTreeMap::new(),
+            unconfirmed_collector_invalidation: false,
             startup_ignored: unavailable
                 .into_iter()
                 .map(|(name, failure)| {
@@ -1370,7 +1373,7 @@ impl Session {
             observe(adapter.after_analysis(&mut self, analysis.as_ref().ok()));
         }
         self.run_finishing = true;
-        if cleanup_unconfirmed {
+        if cleanup_unconfirmed || self.unconfirmed_collector_invalidation {
             // Cleanup uncertainty remains a fatal custody failure, but it must
             // still publish a terminal record. Without one, comparison cannot
             // distinguish this failed attempt from an absent measurement and
@@ -1379,9 +1382,14 @@ impl Session {
             measurement.success = false;
             measurement.failure_kind =
                 Some(crate::runner::disposition::FailureKind::CollectorError);
-            measurement.failure_reason = Some("collector cleanup is unconfirmed");
+            let reason = if cleanup_unconfirmed {
+                "collector cleanup is unconfirmed"
+            } else {
+                "collector evidence invalidation is unconfirmed"
+            };
+            measurement.failure_reason = Some(reason);
             measurement.success_rate = None;
-            let custody_error = format!("collector cleanup is unconfirmed; {}", errors.join("; "));
+            let custody_error = format!("{reason}; {}", errors.join("; "));
             write_json(&self.dir.join("run.json"), &measurement)?;
             return Err(custody_error);
         }
@@ -1519,7 +1527,7 @@ impl Session {
                         String::new()
                     }
                 };
-            let stdout = if producer_incomplete {
+            let stdout = if producer_incomplete || !collector.adapter.retain_stdout_diagnostic() {
                 String::new()
             } else {
                 diagnostic(&captures[0])
@@ -1538,20 +1546,25 @@ impl Session {
                 [&stdout, &stderr],
                 [&captures[0], &captures[1]],
             );
-            let mut data = match if read_failed {
+            let processing_attempted = !read_failed;
+            let (mut data, processed) = match if read_failed {
                 Err("producer capture is incomplete".into())
             } else {
                 collector.adapter.process(self, &context)
             } {
-                Ok(data) => data,
+                Ok(data) => (data, true),
                 Err(error) => {
+                    errors.push(format!(
+                        "collector {} result processing failed: {error}",
+                        collector.name
+                    ));
                     read_failed |= collector.adapter.retain_raw_on_processing_failure();
                     let mut data = collectors::ProcessData::from_output(&context);
                     data.status = "failed".into();
                     stderr = bounded(
                         format!("collector result processing failed: {error}\n{stderr}").as_bytes(),
                     );
-                    data
+                    (data, false)
                 }
             };
             for capture in captures.iter() {
@@ -1559,6 +1572,16 @@ impl Session {
                     read_failed = true;
                     errors.push(error);
                 }
+            }
+            if processing_attempted
+                && (!processed || read_failed)
+                && let Err(error) = collector.adapter.invalidate_processed_capture(self)
+            {
+                self.unconfirmed_collector_invalidation = true;
+                errors.push(format!(
+                    "collector {} evidence invalidation failed: {error}",
+                    collector.name
+                ));
             }
             read_failed |= failed_termination;
             if read_failed {
@@ -1601,7 +1624,7 @@ impl Session {
                 write_json(&self.dir.join(format!("{}.json", collector.name)), &result)
             {
                 errors.push(format!("{error}; raw capture cleanup skipped; inspect {} and {}; do not repeat execution to repair reporting",captures[0].path().display(),captures[1].path().display()));
-            } else if !read_failed {
+            } else if !read_failed && !collector.adapter.retain_raw_on_success() {
                 for capture in captures.iter() {
                     if let Err(error) = capture.consume() {
                         errors.push(error);
@@ -2318,6 +2341,132 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn specialized_analysis_and_binary_collector_result_are_not_overwritten() {
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "binary-fixture"
+            }
+            fn producer_policy(&self, _: &str) -> ProducerPolicy {
+                ProducerPolicy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(Duration::from_secs(1)),
+                }
+            }
+            fn retain_stdout_diagnostic(&self) -> bool {
+                false
+            }
+            fn process(
+                &self,
+                session: &mut Session,
+                context: &collectors::ProcessContext<'_>,
+            ) -> Result<collectors::ProcessData, String> {
+                let mut bytes = Vec::new();
+                context
+                    .stdout_reader()?
+                    .read_to_end(&mut bytes)
+                    .map_err(|error| error.to_string())?;
+                assert!(
+                    bytes
+                        .windows(17)
+                        .any(|window| window == b"ASB_FIXTURE_READY")
+                );
+                write_json(
+                    &session.dir.join("binary-fixture-analysis.json"),
+                    &serde_json::json!({"coverage":"validated"}),
+                )?;
+                Ok(collectors::ProcessData::from_output(context))
+            }
+        }
+        static FIXTURE: Fixture = Fixture;
+        let dir = std::env::temp_dir()
+            .join(crate::workloads::TaskIdentity::local("collector-analysis", None).attempt_id);
+        let mut session = Session::start_with_collectors(&dir, &[], None).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&dir.join("binary-fixture.stdout")).unwrap(),
+            crate::evidence::Capture::create(&dir.join("binary-fixture.stderr")).unwrap(),
+        ];
+        session
+            .collectors
+            .push(Collector::fixture("binary-fixture", &FIXTURE, captures));
+        session.stop_collector_processes(false).unwrap();
+        session.process_stopped_collectors().unwrap();
+        let result: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("binary-fixture.json")).unwrap()).unwrap();
+        let analysis: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("binary-fixture-analysis.json")).unwrap())
+                .unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["stdout"], "");
+        assert_eq!(analysis["coverage"], "validated");
+        drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn changed_capture_invalidates_derived_state_and_keeps_raw_evidence() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static INVALIDATED: AtomicBool = AtomicBool::new(false);
+        struct Mutating;
+        impl collectors::CollectorAdapter for Mutating {
+            fn id(&self) -> &'static str {
+                "mutating-fixture"
+            }
+            fn producer_policy(&self, _: &str) -> ProducerPolicy {
+                ProducerPolicy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(Duration::from_secs(1)),
+                }
+            }
+            fn process(
+                &self,
+                session: &mut Session,
+                context: &collectors::ProcessContext<'_>,
+            ) -> Result<collectors::ProcessData, String> {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(session.dir.join("mutating-fixture.stdout"))
+                    .and_then(|mut file| file.write_all(b"changed"))
+                    .map_err(|error| error.to_string())?;
+                Ok(collectors::ProcessData::from_output(context))
+            }
+            fn invalidate_processed_capture(&self, _: &mut Session) -> Result<(), String> {
+                INVALIDATED.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        static MUTATING: Mutating = Mutating;
+        INVALIDATED.store(false, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(
+            crate::workloads::TaskIdentity::local("collector-mutated-capture", None).attempt_id,
+        );
+        let mut session = Session::start_with_collectors(&dir, &[], None).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&dir.join("mutating-fixture.stdout")).unwrap(),
+            crate::evidence::Capture::create(&dir.join("mutating-fixture.stderr")).unwrap(),
+        ];
+        session
+            .collectors
+            .push(Collector::fixture("mutating-fixture", &MUTATING, captures));
+        session.stop_collector_processes(false).unwrap();
+        assert!(
+            session
+                .process_stopped_collectors()
+                .unwrap_err()
+                .contains("changed after stop")
+        );
+        assert!(INVALIDATED.load(Ordering::SeqCst));
+        let result: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("mutating-fixture.json")).unwrap()).unwrap();
+        assert_eq!(result["status"], "failed");
+        assert!(dir.join("mutating-fixture.stdout").is_file());
+        drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn failing_optional_collector_processing_does_not_preempt_grading() {
         struct Failing;
         impl collectors::CollectorAdapter for Failing {
@@ -2375,7 +2524,8 @@ mod tests {
         // Evaluation can complete before the intentionally failing export is
         // even invoked. Its report must fail honestly, not erase that grade.
         fs::write(dir.join("official-grade.json"), "{\"resolved\":true}").unwrap();
-        session.process_stopped_collectors().unwrap();
+        let error = session.process_stopped_collectors().unwrap_err();
+        assert!(error.contains("fixture SVG export failed"));
         let result: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(dir.join("failing-export.json")).unwrap())
                 .unwrap();

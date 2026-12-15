@@ -22,8 +22,50 @@ static void check_drain(const int *results, size_t count, int expected)
     assert(drain_ring(NULL, fake_poll) == expected);
     assert(poll_index == count);
 }
+static bool check_profile(const char *text)
+{
+    FILE *stream = fmemopen((void *)text, strlen(text), "r");
+    assert(stream);
+    bool result = complain_profile_stream(stream);
+    fclose(stream);
+    return result;
+}
+static bool check_offsets(const char *text)
+{
+    FILE *stream = fmemopen((void *)text, strlen(text), "r");
+    assert(stream);
+    bool result = zero_time_offsets(stream);
+    fclose(stream);
+    return result;
+}
 int main(void)
 {
+    assert(supported_release_name("7.3.8"));
+    assert(supported_release_name("7.3.8-custom"));
+    assert(supported_release_name("7.3.8+local"));
+    assert(!supported_release_name("7.3.7"));
+    assert(!supported_release_name("7.3.80"));
+    assert(!supported_release_name("7.3.8rc1"));
+    assert(!supported_release_name(""));
+    struct stat initial = { .st_dev = 4, .st_ino = ASB_INIT_PID_NS_INO };
+    struct stat same = initial;
+    assert(initial_pid_namespace(&initial, &same));
+    same.st_ino++;
+    assert(!initial_pid_namespace(&initial, &same));
+    initial.st_ino++;
+    assert(!initial_pid_namespace(&initial, &same));
+    initial.st_ino = same.st_ino = ASB_INIT_PID_NS_INO;
+    same.st_dev++;
+    assert(!initial_pid_namespace(&initial, &same));
+    assert(check_offsets("monotonic 0 0\nboottime 0 0\n"));
+    assert(!check_offsets("monotonic 1 0\nboottime 0 0\n"));
+    assert(!check_offsets("monotonic 0 0\nboottime 0 1\n"));
+    assert(!check_offsets("monotonic 0 0\n"));
+    assert(!check_offsets("monotonic 0 0\nboottime 0 0\nboottime 0 0\n"));
+    assert(check_profile("other (enforce)\nasb-observe-complain (complain)\n"));
+    assert(!check_profile("asb-observe-complain (enforce)\n"));
+    assert(!check_profile("asb-observe-complain-other (complain)\n"));
+    assert(!check_profile("asb-observe-complain (complain)\nasb-observe-complain (complain)\n"));
     pid_t child = fork();
     assert(child >= 0);
     if (!child) { pause(); _exit(0); }

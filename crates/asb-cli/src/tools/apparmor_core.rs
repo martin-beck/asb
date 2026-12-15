@@ -1,9 +1,9 @@
-use super::{host_executable, StaticTool, ToolKind};
-use crate::install::{
-    make_executable, process::Capture, InstallResult, OperationContext, ProducerDirectory, Purpose,
-    Recipe,
-};
+use super::{StaticTool, ToolKind, host_executable};
 use crate::Error;
+use crate::install::{
+    InstallResult, OperationContext, ProducerDirectory, Purpose, Recipe, make_executable,
+    process::Capture,
+};
 use std::{
     collections::HashSet,
     fs,
@@ -27,6 +27,8 @@ pub(super) static ADAPTER: StaticTool = StaticTool::new(
 const INVENTORY: &str = include_str!("../collectors/adapters/apparmor/inventory.json");
 const BPF_SOURCE: &str = include_str!("../collectors/adapters/apparmor/core/apparmor_core.bpf.c");
 const HELPER_SOURCE: &str = include_str!("../collectors/adapters/apparmor/core/apparmor_core.c");
+const PROFILE: &str =
+    include_str!("../collectors/adapters/apparmor/core/asb-observe-complain.profile");
 const BTF_HEADER_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
 fn identifier(value: &str) -> bool {
@@ -92,7 +94,9 @@ fn hook_header(source: &str) -> Result<String, String> {
 }
 
 fn missing(what: &str) -> String {
-    format!("AppArmor CO-RE installation needs {what}. Install it and rerun `asb tool install apparmor-core`. Packages: bpftool clang gcc libbpf-devel libelf-devel zlib-devel (or distro equivalents).")
+    format!(
+        "AppArmor CO-RE installation needs {what}. Install it and rerun `asb tool install apparmor-core`. Packages: bpftool clang gcc libbpf-devel libelf-devel zlib-devel (or distro equivalents)."
+    )
 }
 fn prerequisite(name: &str) -> InstallResult<PathBuf> {
     host_executable(Path::new(name)).ok_or_else(|| Error::Input(missing(name)).into())
@@ -127,6 +131,7 @@ fn install(
     }
     fs::create_dir_all(root.join("bin")).map_err(crate::io_error)?;
     fs::create_dir_all(root.join("source")).map_err(crate::io_error)?;
+    fs::write(root.join("asb-observe-complain.profile"), PROFILE).map_err(crate::io_error)?;
     fs::write(root.join("source/apparmor_core.bpf.c"), BPF_SOURCE).map_err(crate::io_error)?;
     fs::write(root.join("source/apparmor_core.c"), HELPER_SOURCE).map_err(crate::io_error)?;
     fs::write(root.join("apparmor_hooks.h"), header).map_err(crate::io_error)?;

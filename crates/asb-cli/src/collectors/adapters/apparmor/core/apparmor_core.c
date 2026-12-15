@@ -1,16 +1,20 @@
 /*
- * AppArmor binary protocol v1, little-endian (Linux host endianness required).
- * Header, 32 bytes: magic u32=0x41534c4c, version u16=1, kind u16,
+ * AppArmor binary protocol v4, little-endian (Linux host endianness required).
+ * Header, 32 bytes: magic u32=0x41534c4c, version u16=4, kind u16,
  * total length u32, stream u32=0, sequence u64, CLOCK_MONOTONIC ns u64.
- * Kinds: 1 READY (no body), 2 EVENT (80), 3 FINAL (48), 4 RECEIPT (8).
- * Event offsets: 0 hook_id u16 (0=aa_audit_msg, 1..81=inventory order),
+ * Kinds: 1 READY (no body), 2 EVENT (80 hook / 632 audit), 3 FINAL (48), 4 RECEIPT (8), 5 FORK (40).
+ * Event offsets: 0 hook_id u16 (0=AppArmor common audit, 1..81=inventory order),
  * 2 outcome i16, 4 pid u32, 8 tid u32, 12 zero u32, 16 start_ticks u64,
  * 24 entry_ns u64, 32 exit_ns u64, 40 operation u16 (0=hook, 1=audit
  * attempt), 42 flags u16 (1=op hash unavailable, 2=name hash unavailable,
- * 4=void return, 8=outcome does not fit i16), 44 zero u32, 48 values[4]
+ * 4=void return, 8=outcome does not fit i16, 16=op text incomplete, 32=name text incomplete), 44 zero u32, 48 values[4]
  * u64. Hook: values[0]=full signed i64 int return, others zero; audit:
  * values[0]=low32 audit type/high32 class, values[1]=low32 request/high32
  * denied, values[2]=FNV-1a 64 of operation, values[3]=FNV-1a 64 of name.
+ * Offsets 80 and 112 hold bounded NUL-terminated operation and name fields.
+ * Offset 368 contains profile status (0 unknown, 1 readable simple label),
+ * 372 configured mode, and 376/504 bounded profile/namespace names. The
+ * configured mode is not proof of effective mode or continuous scope.
  * Hashes are only candidate identifiers, NOT literal rule text or proof of
  * complete rule generation. Audit attempts are NOT mediation verdicts.
  * FINAL: six u64 at offsets 0,8,16,24,32,40: ring drops, correlation
@@ -28,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -37,12 +42,14 @@
 #include "apparmor_hooks.h"
 #define MAX_LINKS (APPARMOR_HOOK_COUNT * 2 + 4)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
-struct event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; };
+struct event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; char audit_op[32], audit_name[256]; uint32_t profile_status, profile_mode; char profile_name[128], profile_namespace[128]; };
+struct fork_event { uint32_t parent_tgid, parent_tid, child_tgid, child_tid; uint64_t parent_start_ticks, child_start_ticks, fork_ns; };
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; };
 struct receipt { uint16_t id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
 struct lifetime { uint32_t tgid, pad; uint64_t start_ticks; };
 struct instance { struct bpf_object *obj; struct bpf_link *links[MAX_LINKS]; size_t count; struct ring_buffer *ring; };
-_Static_assert(sizeof(struct header) == 32 && sizeof(struct event) == 80, "wire event ABI");
+_Static_assert(sizeof(struct header) == 32 && sizeof(struct event) == 632, "wire event ABI");
+_Static_assert(sizeof(struct fork_event) == 40, "wire fork ABI");
 _Static_assert(sizeof(struct final) == 48 && sizeof(struct receipt) == 8, "wire receipt ABI");
 static volatile sig_atomic_t stopping;
 static uint64_t sequence, reader_errors;
@@ -70,15 +77,21 @@ static int emit(uint16_t kind, const void *body, uint32_t size)
 {
     uint64_t stamp = now();
     if (!stamp) return -1;
-    struct header h = { 0x41534c4cU, 1, kind, sizeof(h) + size, 0, ++sequence, stamp };
+    struct header h = { 0x41534c4cU, 4, kind, sizeof(h) + size, 0, ++sequence, stamp };
     return fwrite(&h, sizeof(h), 1, stdout) == 1 && (!size || fwrite(body, size, 1, stdout) == 1)
         && fflush(stdout) == 0 ? 0 : -1;
 }
 static int receive(void *context, void *data, size_t size)
 {
     (void)context;
+    if (size == sizeof(struct fork_event)) {
+        if (emit(5, data, size)) { reader_errors++; return -1; }
+        return 0;
+    }
     if (size != sizeof(struct event)) { reader_errors++; return -1; }
-    if (emit(2, data, size)) { reader_errors++; return -1; }
+    const struct event *event = data;
+    size_t wire_size = event->id == 0 ? sizeof(*event) : 80;
+    if (emit(2, data, wire_size)) { reader_errors++; return -1; }
     return 0;
 }
 static int start_ticks(const char *pid, uint64_t *value)
@@ -101,6 +114,43 @@ static int start_ticks(const char *pid, uint64_t *value)
     }
     return -1;
 }
+
+/* /proc start ticks are relative to the reader's time namespace, whereas BPF
+ * sees init-time-namespace start_boottime. Fail closed if they can differ. */
+static bool zero_time_offsets(FILE *f)
+{
+    char *line = NULL, kind[32], extra;
+    size_t size = 0;
+    unsigned seen = 0;
+    bool ok = true;
+    while (getline(&line, &size, f) >= 0) {
+        long long seconds, nanos;
+        if (sscanf(line, "%31s %lld %lld %c", kind, &seconds, &nanos, &extra) != 3) { ok = false; break; }
+        unsigned bit = !strcmp(kind, "monotonic") ? 1 : !strcmp(kind, "boottime") ? 2 : 0;
+        if (!bit || (seen & bit) || seconds || nanos) { ok = false; break; }
+        seen |= bit;
+    }
+    free(line);
+    return ok && !ferror(f) && seen == 3;
+}
+/* Linux assigns this permanent nsfs inode to the initial PID namespace. */
+#define ASB_INIT_PID_NS_INO 0xEFFFFFFCU
+static bool initial_pid_namespace(const struct stat *self, const struct stat *one)
+{
+    return self->st_dev == one->st_dev && self->st_ino == one->st_ino
+        && self->st_ino == ASB_INIT_PID_NS_INO;
+}
+static bool initial_proc_context(void)
+{
+    struct stat self_ns, init_ns;
+    if (stat("/proc/self/ns/pid", &self_ns) || stat("/proc/1/ns/pid", &init_ns)
+        || !initial_pid_namespace(&self_ns, &init_ns)) return false;
+    FILE *f = fopen("/proc/self/timens_offsets", "re");
+    if (!f) return false;
+    bool ok = zero_time_offsets(f);
+    fclose(f);
+    return ok;
+}
 static bool apparmor_active(void)
 {
     char line[1024], *save = NULL;
@@ -111,13 +161,37 @@ static bool apparmor_active(void)
         if (!strcmp(token, "apparmor")) return true;
     return false;
 }
+static bool complain_profile_stream(FILE *f)
+{
+    char *line = NULL;
+    size_t size = 0;
+    unsigned matches = 0, complain = 0;
+    while (getline(&line, &size, f) >= 0) {
+        if (strncmp(line, "asb-observe-complain ", 21)) continue;
+        matches++;
+        if (!strcmp(line, "asb-observe-complain (complain)\n")) complain++;
+    }
+    free(line);
+    return !ferror(f) && matches == 1 && complain == 1;
+}
+static bool complain_profile_loaded(void)
+{
+    FILE *f = fopen("/sys/kernel/security/apparmor/profiles", "re");
+    if (!f) return false;
+    bool ok = complain_profile_stream(f);
+    fclose(f);
+    return ok;
+}
+static bool supported_release_name(const char *release)
+{
+    if (strncmp(release, "7.3.8", strlen("7.3.8"))) return false;
+    const char *suffix = release + strlen("7.3.8");
+    return !*suffix || *suffix == '-' || *suffix == '+';
+}
 static bool supported_release(void)
 {
     struct utsname host;
-    if (uname(&host)) return false;
-    const char *suffix = host.release + strlen("7.3.8");
-    return strncmp(host.release, "7.3.8", strlen("7.3.8")) == 0
-        && (!*suffix || *suffix == '-' || *suffix == '+');
+    return !uname(&host) && supported_release_name(host.release);
 }
 static void detach(struct instance *in)
 {
@@ -167,6 +241,25 @@ static void mark(uint8_t status[APPARMOR_HOOK_COUNT + 1], uint8_t from, uint8_t 
 {
     for (size_t i = 0; i <= APPARMOR_HOOK_COUNT; i++) if (status[i] == from) status[i] = to;
 }
+static int find_kernel_symbol(const char *path, const char *name, uint64_t *address)
+{
+    FILE *f = fopen(path, "re");
+    if (!f) return -1;
+    char *line = NULL, symbol[256], type;
+    size_t size = 0;
+    unsigned long long value;
+    unsigned matches = 0;
+    while (getline(&line, &size, f) >= 0) {
+        if (sscanf(line, "%llx %c %255s", &value, &type, symbol) != 3 || strcmp(symbol, name)) continue;
+        if (!value) { matches = 2; break; }
+        *address = value;
+        matches++;
+    }
+    free(line);
+    bool ok = !ferror(f) && matches == 1;
+    fclose(f);
+    return ok ? 0 : -1;
+}
 static int map_update(struct instance *in, const char *name, const void *key, const void *value)
 {
     struct bpf_map *map = bpf_object__find_map_by_name(in->obj, name);
@@ -189,7 +282,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         failure("parse kernel BTF", btf ? libbpf_get_error(btf) : -errno);
         return -1;
     }
-    status[0] = btf__find_by_name_kind(btf, "aa_audit_msg", BTF_KIND_FUNC) >= 0 ? 1 : 2;
+    status[0] = btf__find_by_name_kind(btf, "common_lsm_audit", BTF_KIND_FUNC) >= 0 ? 1 : 2;
     for (size_t i = 0; i < APPARMOR_HOOK_COUNT; i++)
         status[i + 1] = btf__find_by_name_kind(btf, apparmor_hooks[i].function, BTF_KIND_FUNC) >= 0 ? 1 : 2;
     btf__free(btf);
@@ -207,15 +300,21 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
     int error = bpf_object__load(in->obj);
     if (error) { failure("load BPF object", error); mark(status, 1, 4); return -1; }
     uint32_t zero = 0;
+    uint64_t audit_pre = 0;
+    if (find_kernel_symbol("/proc/kallsyms", "audit_pre", &audit_pre)) {
+        fprintf(stderr, "apparmor-core: AppArmor audit callback address unavailable or ambiguous\n");
+        mark(status, 1, 3); return -1;
+    }
     if (map_update(in, "root_task", &zero, root) || map_update(in, "clock_hz", &zero, &hz)
+        || map_update(in, "apparmor_audit_pre", &zero, &audit_pre)
         || map_update(in, "admitted_tasks", &root->tgid, root)) {
         mark(status, 1, 3); return -1;
     }
     if (attach_trace(in, "apparmor_fork") || attach_trace(in, "apparmor_task_exit")) {
         mark(status, 1, 3); return -1;
     }
-    if (attach_symbol(in, "apparmor_audit", "aa_audit_msg", 0, false)
-        || attach_symbol(in, "apparmor_audit_exit", "aa_audit_msg", 0, true)) status[0] = 3;
+    if (attach_symbol(in, "apparmor_audit", "common_lsm_audit", 0, false)
+        || attach_symbol(in, "apparmor_audit_exit", "common_lsm_audit", 0, true)) status[0] = 3;
     for (size_t i = 0; i < APPARMOR_HOOK_COUNT; i++) {
         if (attach_symbol(in, "apparmor_enter", apparmor_hooks[i].function, i + 1, false)
             || attach_symbol(in, "apparmor_exit", apparmor_hooks[i].function, i + 1, true)) status[i + 1] = 3;
@@ -334,6 +433,13 @@ static struct final settle(struct instance *in)
             else if (i == 1) total.correlation_overflows += remaining;
             else total.lifecycle_gaps += remaining;
         }
+        uint64_t root_observations = 0;
+        struct bpf_map *root_seen = bpf_object__find_map_by_name(in->obj, "root_seen");
+        if (!root_seen || bpf_map_lookup_elem(bpf_map__fd(root_seen), &zero, &root_observations)) reader_errors++;
+        else if (!root_observations) {
+            fprintf(stderr, "apparmor-core: admitted root was never observed with the expected kernel task identity\n");
+            total.lifecycle_gaps++;
+        }
     }
     total.reader_truncations += reader_errors;
     return total;
@@ -341,7 +447,17 @@ static struct final settle(struct instance *in)
 int main(int argc, char **argv)
 {
     libbpf_set_print(libbpf_message);
+    if (argc == 2 && !strcmp(argv[1], "--check-profile")) {
+        if (complain_profile_loaded()) return 0;
+        fprintf(stderr, "apparmor-core: profile asb-observe-complain is missing or not in complain mode\n");
+        return 1;
+    }
     if (argc != 3) { fprintf(stderr, "usage: apparmor-core OBJECT ROOT_TGID\n"); return 2; }
+    if (!complain_profile_loaded()) { fprintf(stderr, "apparmor-core: required complain profile missing\n"); return 1; }
+    if (!initial_proc_context()) {
+        fprintf(stderr, "apparmor-core: run the collector from the host PID namespace with zero reader time offsets; nested PID or nonzero time namespaces cannot establish root identity\n");
+        return 1;
+    }
     char *end = NULL;
     unsigned long parsed = strtoul(argv[2], &end, 10);
     long hz = sysconf(_SC_CLK_TCK);

@@ -20,7 +20,7 @@ import uuid
 from asb_docker import DockerSession, docker_command
 from asb_execution import (ExecutionError, ManagedDockerWorkspace, require_native_compose_service,
                            require_native_docker_host, requested_cpu_set, apply_compose_cpu_set,
-                           verify_compose_cpu_set)
+                           verify_compose_cpu_set, apply_compose_apparmor_profile)
 from asb_resources import ResourceJournal
 from asb_terminal_catalog import verify, tree_manifest
 from asb_harness import (quiet_sdk, restore_task_networks, original_networks,
@@ -297,6 +297,8 @@ class TerminalBenchTask:
                     raise ExecutionError("official task declares an invalid number of services")
                 for name, service in services.items():
                     require_native_compose_service(service)
+                    if name == "client":
+                        apply_compose_apparmor_profile(service, self.snapshot)
                     apply_compose_cpu_set(service, cpu_set)
                     if (service.get("privileged") or service.get("network_mode") == "host"
                             or service.get("pid") == "host" or service.get("ipc") == "host" or service.get("devices")):

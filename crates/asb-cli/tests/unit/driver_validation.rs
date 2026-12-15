@@ -114,6 +114,7 @@ impl Fixture {
             timeout_seconds: 1.0,
             shared_launch_seconds: None,
             namespace_collectors: Vec::new(),
+            apparmor_complain: false,
         }
     }
     fn initialize(&self) {

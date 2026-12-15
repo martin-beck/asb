@@ -219,11 +219,45 @@ fn landlock_analysis_is_published_as_a_separate_escaped_report() {
 }
 
 #[test]
+fn landlock_core_and_filesystem_diagnostic_both_appear_in_shared_report() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock-analysis.json",
+        json!({"collector":"landlock","status":"observed-complete","candidate_interface_events":[
+            {"id":1,"dispatcher":"core-hook","interfaces":["core-interface"]}
+        ]})
+        .to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock-filesystem-diagnostic-analysis.json",
+        json!({"collector":"landlock-filesystem-diagnostic","status":"observed-incomplete","candidate_interface_events":[
+            {"id":2,"dispatcher":"diagnostic-hook","interfaces":["diagnostic-interface"]}
+        ]}).to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/landlock-analysis-report.html"),
+    )
+    .unwrap();
+    assert!(html.contains("core-interface"));
+    assert!(html.contains("diagnostic-interface"));
+    assert!(html.contains("<h3>landlock</h3>"));
+    assert!(html.contains("<h3>landlock-filesystem-diagnostic</h3>"));
+}
+
+#[test]
 fn completed_landlock_core_evidence_is_published_with_turn_attribution() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);
     fixture.write(
         "sweep-results/000-0/measurements/landlock.json",
+        json!({"collector":"landlock","status":"completed"}).to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock-analysis.json",
         json!({
             "schema_version":1,"collector":"landlock","status":"observed-complete",
             "coverage":{"status":"observed-complete","reason":"qualified","receipt":{
@@ -332,18 +366,25 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
     let manifest = fixture.seed("", 1);
     fixture.write(
         "sweep-results/000-0/measurements/apparmor.json",
+        json!({"collector":"apparmor","status":"completed","metrics":{"apparmor.hook_events":4}})
+            .to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/apparmor-analysis.json",
         json!({
             "status":"partial<script>",
             "coverage":{"status":"partial","reason":"hook <gap>"},
             "captured_hook_events":4,
             "candidate_rules":[{"profile":"agent<one>","rule":"/tmp/* r,"}]
-        }).to_string(),
+        })
+        .to_string(),
     );
     fixture.write(
         "sweep-results/000-0/measurements/operation-events.json",
         json!({"status":"observed","semantic_operations":[
             {"turn":1,"kind":"filesystem.read"},{"turn":2,"kind":"filesystem.write"}
-        ]}).to_string(),
+        ]})
+        .to_string(),
     );
     fixture.write(
         "sweep-results/000-0/measurements/turn-measurements.json",
@@ -360,13 +401,16 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
             ],"unattributed_events":[{"id":3,"name":"file_open","start_ns":19,
                 "end_ns":21,"reason":"crosses-turn-boundary","adjacent_turns":[1,2],
                 "fields":{"hook":"file_open<boundary>"}}]}}
-        }).to_string(),
+        })
+        .to_string(),
     );
     run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
     let root = fixture.0.join("results/sweep-comparison");
     let html = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
     assert!(html.contains("AppArmor observations"));
-    assert!(html.contains("Captured hook events: 4. Candidate rules: 1. Attributed completed-turn events: 2."));
+    assert!(html.contains(
+        "Captured hook events: 4. Candidate rules: 1. Attributed completed-turn events: 2."
+    ));
     assert!(html.contains("hook &lt;gap&gt;"));
     assert!(html.contains("agent&lt;one&gt;"));
     assert!(html.contains("file_open&lt;script&gt;"));
@@ -378,8 +422,12 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
     assert!(html.contains("<code>filesystem.write</code>"));
     assert!(html.contains("<td>2</td><td><code>filesystem.write</code></td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td>"));
     assert!(!html.contains("<script>"));
-    let summary: serde_json::Value = serde_json::from_slice(&fs::read(root.join("comparison.json")).unwrap()).unwrap();
-    assert_eq!(summary["landlock_analysis_report"], "landlock-analysis-report.html");
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("comparison.json")).unwrap()).unwrap();
+    assert_eq!(
+        summary["landlock_analysis_report"],
+        "landlock-analysis-report.html"
+    );
     let turns = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
     assert!(turns.contains("href=\"landlock-analysis-report.html\""));
 }
@@ -396,12 +444,20 @@ fn typed_apparmor_without_standalone_keeps_missing_counts_unavailable() {
             "collectors":{"apparmor":{"status":"partial","events":[
                 {"turn":1,"hook":"file_open","rule_candidate":"/tmp/* r,"}
             ]}}
-        }).to_string(),
+        })
+        .to_string(),
     );
     run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
-    let html = fs::read_to_string(fixture.0.join("results/sweep-comparison/landlock-analysis-report.html")).unwrap();
+    let html = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/landlock-analysis-report.html"),
+    )
+    .unwrap();
     assert!(html.contains("Captured hook events: Unavailable. Candidate rules: Unavailable. Attributed completed-turn events: 1."));
-    assert!(html.contains("<td>1</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>1</td>"));
+    assert!(html.contains(
+        "<td>1</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>1</td>"
+    ));
     assert!(html.contains("<code>/tmp/* r,</code> (1)"));
     assert!(html.contains("<h1>AppArmor interface usage</h1>"));
 }
@@ -412,16 +468,23 @@ fn unavailable_apparmor_turns_do_not_claim_zero_usage() {
     let manifest = fixture.seed("", 1);
     fixture.write(
         "sweep-results/000-0/measurements/operation-events.json",
-        json!({"status":"observed","semantic_operations":[{"turn":1,"kind":"filesystem.read"}]}).to_string(),
+        json!({"status":"observed","semantic_operations":[{"turn":1,"kind":"filesystem.read"}]})
+            .to_string(),
     );
     fixture.write(
         "sweep-results/000-0/measurements/turn-measurements.json",
         json!({"schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
             "turns":[{"index":1,"start_ns":1,"end_ns":20}],
-            "collectors":{"apparmor":{"status":"unavailable","events":[]}}}).to_string(),
+            "collectors":{"apparmor":{"status":"unavailable","events":[]}}})
+        .to_string(),
     );
     run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
-    let html = fs::read_to_string(fixture.0.join("results/sweep-comparison/landlock-analysis-report.html")).unwrap();
+    let html = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/landlock-analysis-report.html"),
+    )
+    .unwrap();
     assert!(html.contains("<td>1</td><td><code>filesystem.read</code></td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td>"));
 }
 

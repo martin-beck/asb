@@ -473,6 +473,27 @@ def verify_container_cpu_set(container, cpu_set):
         raise ExecutionError("managed container effective CPU allocation differs from the requested set")
 
 
+def apparmor_measurement_requested(snapshot=False):
+    requested = os.environ.get("ASB_APPARMOR_COMPLAIN_CONTAINER", "0")
+    if requested not in ("0", "1"):
+        raise ExecutionError("invalid AppArmor measurement profile request")
+    if requested == "1":
+        if snapshot:
+            raise ExecutionError("AppArmor complain-mode collection is incompatible with the snapshot workspace's unconfined container")
+        if os.environ.get("ASB_APPARMOR_DISPOSABLE") != "1":
+            raise ExecutionError("AppArmor collection replaces Docker's default profile with complain mode. Only use an isolated disposable environment; set ASB_APPARMOR_DISPOSABLE=1 to acknowledge this and retry")
+    return requested == "1"
+
+
+def apply_compose_apparmor_profile(service, snapshot=False):
+    if not apparmor_measurement_requested(snapshot):
+        return
+    options = service.setdefault("security_opt", [])
+    if not isinstance(options, list) or any(not isinstance(option, str) or option.startswith("apparmor=") for option in options):
+        raise ExecutionError("task declares conflicting AppArmor security options; use a disposable task without an existing AppArmor override")
+    options.append("apparmor=asb-observe-complain")
+
+
 class ManagedDockerWorkspace:
     @classmethod
     def attach(cls, client, container, attempt, workdir, cpu_set=None, snapshot=False, snapshot_storage=None):
@@ -487,6 +508,9 @@ class ManagedDockerWorkspace:
         workspace = cls(client, container.image, attempt, workdir, cpu_set=cpu_set,
                         snapshot=snapshot, snapshot_storage=snapshot_storage)
         host = container.attrs.get("HostConfig", {})
+        if apparmor_measurement_requested(snapshot):
+            if container.attrs.get("AppArmorProfile") != "asb-observe-complain":
+                raise ExecutionError("official task container is not running under the requested asb-observe-complain profile")
         if host.get("PidMode") not in [None, "", "private"]:
             raise ExecutionError("task execution requires a private container PID namespace")
         workspace.limits = {"memory_bytes": host.get("Memory") or None,
@@ -563,6 +587,8 @@ class ManagedDockerWorkspace:
             creation["cpuset_cpus"] = self.cpu_set
         if self.offline:
             creation["network_mode"] = "none"
+        if apparmor_measurement_requested(self.snapshot):
+            creation["security_opt"] = ["apparmor=asb-observe-complain"]
         if self.snapshot:
             # Experimental isolated container backend; ordinary workloads
             # retain their existing container configuration.

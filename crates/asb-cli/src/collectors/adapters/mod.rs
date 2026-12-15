@@ -3,10 +3,11 @@
 use super::CollectorAdapter;
 
 mod agent_memory;
-mod apparmor;
 pub(crate) mod agent_processes;
 mod agent_workers;
 mod agentsysperf;
+#[path = "apparmor.rs"]
+mod apparmor;
 pub(crate) mod arm_platform;
 pub(crate) mod arm_pmu;
 mod arm_spe;
