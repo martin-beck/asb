@@ -294,6 +294,41 @@ try {
   await assert.rejects(gapOrder.finish(), /snapshot completion order is incomplete/);
   await gapOrder.abort();
   await new Promise(resolve => marker.close(resolve));
-  await assert.rejects(snapshotBoundary(markerSocket,'record','begin',0), /unavailable/);
+  const output = [];
+  const previousWrite = process.stderr.write;
+  process.stderr.write = chunk => { output.push(String(chunk)); return true; };
+  try {
+    const failedMarker = new NativeToolBroker('record');
+    await failedMarker.listen(socket);
+    const markerDispatch = createNativeDispatcher('record', socket, recordBoundaries(markerSocket));
+    await assert.rejects(markerDispatch({name:'Read',arguments:{}},{},async()=>assert.fail('native tool must not execute')), error => {
+      assert.match(error.message, /unavailable \(ENOENT\)/);
+      assert.ok(!error.message.includes(markerSocket), 'diagnostic must not expose the socket path');
+      assert.equal(error.cause, undefined, 'diagnostic must not retain an unsanitized socket error');
+      return true;
+    });
+    await assert.rejects(failedMarker.finish(), /unfinished/);
+    await failedMarker.abort();
+    for (let count = 0; count < 10; count++) {
+      await assert.rejects(snapshotBoundary(markerSocket,'record','begin',0), /unavailable \(ENOENT\)/);
+    }
+  } finally { process.stderr.write = previousWrite; }
+  assert.equal(output.length, 8, 'diagnostics must be bounded');
+  assert.ok(output.every(line => line === 'ASB native snapshot connection failure: ENOENT\n'));
+  assert.ok(!output.join('').includes(markerSocket));
+  const boundaryModule = new URL('../assets/scripts/native-snapshot-boundary.mjs', import.meta.url).href;
+  const diagnosticChild = spawn(processExec, ['--input-type=module', '-e', `
+    import {snapshotBoundary} from ${JSON.stringify(boundaryModule)};
+    for (let i=0;i<10;i++) {
+      try { await snapshotBoundary(process.argv[1], 'record', 'begin', 0); }
+      catch (error) { if (error.message !== 'Native tool snapshot boundary is unavailable (ENOENT)') process.exit(2); }
+    }
+  `, markerSocket], {stdio:['ignore','ignore','pipe']});
+  let retainedDiagnostic = '';
+  diagnosticChild.stderr.on('data', chunk => { retainedDiagnostic += chunk; });
+  const [diagnosticExit] = await once(diagnosticChild, 'exit');
+  assert.equal(diagnosticExit, 0);
+  assert.equal(retainedDiagnostic, 'ASB native snapshot connection failure: ENOENT\n'.repeat(8));
+  assert.ok(!retainedDiagnostic.includes(markerSocket));
   console.log('Continue broker parent/child ordering checks passed');
 } finally { rmSync(root, { recursive: true, force: true }); }

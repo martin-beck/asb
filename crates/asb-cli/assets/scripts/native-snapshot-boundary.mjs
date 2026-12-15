@@ -3,6 +3,17 @@
 import { connect } from 'node:net';
 import { readlinkSync } from 'node:fs';
 
+const connectionErrors = new Set(['ENOENT', 'ECONNREFUSED', 'EACCES', 'EPERM', 'ECONNRESET', 'ETIMEDOUT']);
+let reports = 0;
+
+function connectionFailure(error) {
+  const code = connectionErrors.has(error?.code) ? error.code : 'unknown';
+  if (reports++ < 8) {
+    try { process.stderr.write(`ASB native snapshot connection failure: ${code}\n`); } catch { /* preserve the original failure */ }
+  }
+  return new Error(`Native tool snapshot boundary is unavailable (${code})`);
+}
+
 function identity() {
   if (process.platform !== 'linux') return `${process.pid}:${process.pid}`;
   const match = readlinkSync('/proc/thread-self').match(/^(\d+)\/task\/(\d+)$/);
@@ -31,7 +42,7 @@ export function snapshotBoundary(path, mode, action, ordinal, agent = 'continue'
         else reject(new Error('Native tool snapshot boundary was rejected'));
       }
     });
-    socket.once('error', error => reject(new Error('Native tool snapshot boundary is unavailable', { cause: error })));
+    socket.once('error', error => reject(connectionFailure(error)));
     socket.once('end', () => { if (!response.includes('\n')) reject(new Error('Native tool snapshot boundary ended early')); });
   });
 }
