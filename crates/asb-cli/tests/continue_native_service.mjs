@@ -32,6 +32,19 @@ try {
       assert.doesNotMatch(bytes, /workspace_effect/);
     }
   }
+  {
+    const socket = join(root, 'invalid.sock'), destination = join(root, 'invalid.jsonl');
+    const child = spawn(process.execPath, [service, socket, program, destination], {stdio:['pipe','pipe','pipe']});
+    const exited = once(child, 'exit');
+    assert.equal((await once(child.stdout, 'data'))[0].toString(), 'READY\n');
+    const first = await brokerRequest(socket, {op:'start', request:{tool:'Read'}});
+    await brokerRequest(socket, {op:'invalidate', token:first.token});
+    const second = await brokerRequest(socket, {op:'start', request:{tool:'Read'}});
+    await brokerRequest(socket, {op:'invalidate', token:second.token});
+    child.stdin.end('S\n');
+    assert.notEqual((await exited)[0], 0);
+    assert.equal(existsSync(destination), false);
+  }
   const digest = bytes => createHash('sha256').update(bytes).digest('hex');
   const archive = join(root, 'archive.tar'), sidecar = join(root, 'sidecar.jsonl');
   writeFileSync(archive, 'snapshot');

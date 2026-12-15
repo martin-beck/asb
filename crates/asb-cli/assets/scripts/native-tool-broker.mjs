@@ -69,6 +69,9 @@ export class NativeToolBroker {
         const token = this.nextToken++;
         let resolve, reject;
         const pending = new Promise((yes, no) => { resolve = yes; reject = no; });
+        // invoke() can reject before it reaches execute(), leaving this
+        // promise unconsumed when the caller later invalidates the exchange.
+        pending.catch(() => {});
         const result = this.session.invoke(request, () => pending);
         // Keep the promise observed even if a client disconnects before finish.
         result.catch(() => {});
