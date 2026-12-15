@@ -8,6 +8,7 @@ import { installFetchDiagnostic } from './pi-fetch-diagnostic.mjs';
 
 const { ASB_NATIVE_BUNDLE: bundle, ASB_NATIVE_MODE: mode, ASB_NATIVE_SOCKET: socket, ASB_NATIVE_MARKER: marker } = process.env;
 if (!bundle || !socket || !marker || !['record','replay'].includes(mode)) throw new Error('Pi native bootstrap requires the bundle, broker and snapshot marker');
+const replayBase = process.env.ASB_PI_PROVIDER_BASE_URL;
 installFetchDiagnostic();
 const expected = pathToFileURL(realpathSync(bundle)).href;
 const dispatch = createNativeDispatcher(mode, socket, {
@@ -22,6 +23,15 @@ const dispatch = createNativeDispatcher(mode, socket, {
   },
   ...recordBoundaries(marker, 'pi'),
   snapshotOrder: true,
+  ...(mode === 'replay' ? { beforeReplay: async ordinal => {
+    if (!replayBase) throw new Error('Pi replay provider endpoint is missing');
+    const response = await fetch(`${replayBase.replace(/\/+$/, '')}/__asb_native_tool_consumed`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'pi', ordinal }),
+    });
+    if (!response.ok) throw new Error(`Pi replay could not settle provider tool ordering (HTTP ${response.status})`);
+  }} : {}),
 });
 globalThis[Symbol.for('asb.pi.nativeDispatch.v1')] = (prepared, invoke) => dispatch(prepared, null, invoke);
 registerHooks({load(url, context, nextLoad) {
