@@ -81,6 +81,104 @@ pub(super) fn read_json(path: &Path) -> Result<Value, Error> {
     crate::process_termination::recorded(&value).map_err(|error| Error::Input(error.into()))?;
     Ok(value)
 }
+
+#[allow(unsafe_code)]
+pub(super) fn read_apparmor_detail_page(directory: &Path, name: &str) -> Result<String, Error> {
+    #[cfg(unix)]
+    {
+        use std::{
+            ffi::CString,
+            os::{
+                fd::{AsRawFd, FromRawFd},
+                unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+            },
+        };
+        let parent = directory
+            .parent()
+            .ok_or_else(|| Error::Input("AppArmor detail parent is missing".into()))?;
+        let component = directory
+            .file_name()
+            .ok_or_else(|| Error::Input("AppArmor detail directory is missing".into()))?;
+        let component = CString::new(component.as_bytes())
+            .map_err(|_| Error::Input("invalid AppArmor detail directory".into()))?;
+        let filename = CString::new(name)
+            .map_err(|_| Error::Input("invalid AppArmor detail page name".into()))?;
+        let root = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)
+            .map_err(|error| {
+                Error::Input(format!(
+                    "cannot open AppArmor measurement directory: {error}"
+                ))
+            })?;
+        // SAFETY: descriptors remain owned by File, and both names are NUL-terminated.
+        let dir_fd = unsafe {
+            libc::openat(
+                root.as_raw_fd(),
+                component.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            return Err(Error::Input(format!(
+                "cannot open AppArmor detail directory: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: successful openat returns a fresh descriptor owned by this File.
+        let detail = unsafe { fs::File::from_raw_fd(dir_fd) };
+        // SAFETY: detail remains open and filename is NUL-terminated.
+        let page_fd = unsafe {
+            libc::openat(
+                detail.as_raw_fd(),
+                filename.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if page_fd < 0 {
+            return Err(Error::Input(format!(
+                "cannot open AppArmor detail page: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: successful openat returns a fresh descriptor owned by this File.
+        let page = unsafe { fs::File::from_raw_fd(page_fd) };
+        if !page.metadata().map_err(crate::io_error)?.is_file() {
+            return Err(Error::Input(
+                "AppArmor detail page must be a regular file".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        const PAGE_LIMIT: u64 = 2 * 1024 * 1024;
+        page.take(PAGE_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(crate::io_error)?;
+        if bytes.len() as u64 > PAGE_LIMIT {
+            return Err(Error::Input(
+                "AppArmor detail page exceeds the page size limit".into(),
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| Error::Input("AppArmor detail page is not UTF-8".into()))
+    }
+    #[cfg(not(unix))]
+    {
+        let path = directory.join(name);
+        for component in [directory, path.as_path()] {
+            if fs::symlink_metadata(component)
+                .map_err(crate::io_error)?
+                .file_type()
+                .is_symlink()
+            {
+                return Err(Error::Input(
+                    "AppArmor detail paths must not use symlinks".into(),
+                ));
+            }
+        }
+        read_text_limit_with_policy(&path, "AppArmor event detail page", 2 * 1024 * 1024, true)
+    }
+}
 pub(super) fn read_svg(path: &Path, artifact: &str) -> Result<String, Error> {
     read_svg_limit(path, artifact, MAX_BYTES)
 }
@@ -177,6 +275,31 @@ pub(super) fn validate_external_svg(path: &Path, artifact: &str) -> Result<(), E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn apparmor_detail_open_rejects_symlinked_directory_and_page() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "asb-detail-nofollow-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let actual = root.join("actual");
+        fs::create_dir(&actual).unwrap();
+        fs::write(actual.join("page.json"), "{}").unwrap();
+        assert_eq!(
+            read_apparmor_detail_page(&actual, "page.json").unwrap(),
+            "{}"
+        );
+        symlink(&actual, root.join("linked")).unwrap();
+        assert!(read_apparmor_detail_page(&root.join("linked"), "page.json").is_err());
+        symlink("page.json", actual.join("linked.json")).unwrap();
+        assert!(read_apparmor_detail_page(&actual, "linked.json").is_err());
+        fs::write(actual.join("large.json"), vec![b' '; 2 * 1024 * 1024 + 1]).unwrap();
+        assert!(read_apparmor_detail_page(&actual, "large.json").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn oversized_flamegraph_is_validated_without_being_inlined() {
@@ -1434,6 +1557,112 @@ fn load_collectors(
             .and_then(|value| value.to_str())
             .unwrap_or("collector");
         documents.insert(name.to_owned(), collector.clone());
+        if name == "apparmor-analysis"
+            && let Some(manifest) = collector.get("complete_event_details")
+        {
+            let pages = manifest["pages"]
+                .as_array()
+                .ok_or_else(|| Error::Input("invalid AppArmor detail page manifest".into()))?;
+            if manifest["schema_version"] != 1
+                || manifest["status"] != "complete-captured-events"
+                || !matches!(
+                    manifest["directory"].as_str(),
+                    Some("apparmor-event-details" | "apparmor-attributed-event-details")
+                )
+                || pages.len() > 4096
+            {
+                return Err(Error::Input("invalid AppArmor detail page manifest".into()));
+            }
+            let mut event_count = 0u64;
+            let detail_directory = manifest["directory"].as_str().unwrap();
+            let mut total_bytes = 0usize;
+            let mut last_id = 0u64;
+            let mut counts = [0u64; 4];
+            for (index, page) in pages.iter().enumerate() {
+                let expected = format!("page-{:05}.json", index + 1);
+                if page["file"] != expected {
+                    return Err(Error::Input("invalid AppArmor detail page name".into()));
+                }
+                let text =
+                    read_apparmor_detail_page(&measurement_dir.join(detail_directory), &expected)?;
+                use sha2::{Digest, Sha256};
+                let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+                if page["sha256"].as_str() != Some(digest.as_str()) {
+                    return Err(Error::Input(
+                        "AppArmor detail page checksum does not match the capture receipt".into(),
+                    ));
+                }
+                total_bytes = total_bytes
+                    .checked_add(text.len())
+                    .ok_or_else(|| Error::Input("AppArmor detail byte count overflow".into()))?;
+                if total_bytes > 256 * 1024 * 1024 {
+                    return Err(Error::Input(
+                        "AppArmor event details exceed the 256 MiB detail bound".into(),
+                    ));
+                }
+                let value: Value = serde_json::from_str(&text).map_err(|error| {
+                    Error::Input(format!("invalid AppArmor detail page: {error}"))
+                })?;
+                let entries = value["events"]
+                    .as_array()
+                    .ok_or_else(|| Error::Input("invalid AppArmor detail page events".into()))?;
+                if value["schema_version"] != 1
+                    || entries.is_empty()
+                    || entries.len() > 512
+                    || (index + 1 != pages.len() && entries.len() != 512)
+                    || page["count"].as_u64() != Some(entries.len() as u64)
+                {
+                    return Err(Error::Input("invalid AppArmor detail page count".into()));
+                }
+                for event in entries {
+                    let id = event["id"]
+                        .as_u64()
+                        .ok_or_else(|| Error::Input("invalid AppArmor detail event id".into()))?;
+                    if id <= last_id {
+                        return Err(Error::Input(
+                            "AppArmor detail event ids are duplicated or out of order".into(),
+                        ));
+                    }
+                    last_id = id;
+                    let bucket = match event["attribution"].as_str() {
+                        Some("whole-interval-time-window")
+                            if event["turn"].as_u64().is_some_and(|turn| turn > 0) =>
+                        {
+                            0
+                        }
+                        Some("crosses-turn-boundary") if event["turn"].is_null() => 1,
+                        Some("outside-completed-turn") if event["turn"].is_null() => 2,
+                        Some("turn-clock-unavailable") if event["turn"].is_null() => 3,
+                        _ => {
+                            return Err(Error::Input(
+                                "invalid AppArmor detail turn attribution".into(),
+                            ));
+                        }
+                    };
+                    counts[bucket] += 1;
+                }
+                event_count += entries.len() as u64;
+            }
+            if manifest["events"].as_u64() != Some(event_count)
+                || manifest["events"] != collector["captured_hook_events"]
+                || manifest["detail_bytes"].as_u64() != Some(total_bytes as u64)
+                || ["inside", "crossing", "outside", "clock_unavailable"]
+                    .iter()
+                    .enumerate()
+                    .any(|(index, key)| {
+                        manifest["attribution"][*key].as_u64() != Some(counts[index])
+                    })
+                || event_count > 4096 * 512
+            {
+                return Err(Error::Input(
+                    "AppArmor detail page partition is incomplete".into(),
+                ));
+            }
+            documents.insert(
+                "apparmor-complete-event-details".into(),
+                serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir}),
+            );
+        }
         if name == "system" {
             host_metadata = Some(collector.clone());
             flatten_numbers("host", &collector, metrics)?;

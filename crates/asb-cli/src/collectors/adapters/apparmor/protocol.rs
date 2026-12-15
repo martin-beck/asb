@@ -122,6 +122,15 @@ pub(super) fn decode_reader_with(
     mut reader: impl Read,
     mut observe: impl FnMut(u16, u64, u64) -> Result<(), String>,
 ) -> Result<Stream, String> {
+    decode_reader_events(&mut reader, |event| {
+        observe(event.id, event.entry_ns, event.exit_ns)
+    })
+}
+
+pub(super) fn decode_reader_events(
+    mut reader: impl Read,
+    mut observe: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Stream, String> {
     let mut consumed = 0usize;
     let mut sequence = 0;
     let mut receipts = BTreeMap::new();
@@ -218,7 +227,6 @@ pub(super) fn decode_reader_with(
                     .ok_or("AppArmor event count overflow")?;
                 let count = hook_counts.entry(id).or_default();
                 *count = count.checked_add(1).ok_or("AppArmor hook count overflow")?;
-                observe(id, entry_ns, exit_ns)?;
                 let (audit_op, audit_name) = if id == 0 {
                     (
                         audit_text(&body[80..112], flags & 16 != 0)?,
@@ -242,25 +250,27 @@ pub(super) fn decode_reader_with(
                 } else {
                     (None, None, None)
                 };
+                let event = Event {
+                    sequence,
+                    id,
+                    result,
+                    pid: number(body, 4, 4) as u32,
+                    tid: number(body, 8, 4) as u32,
+                    start_ticks: number(body, 16, 8),
+                    entry_ns,
+                    exit_ns,
+                    operation,
+                    flags,
+                    values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
+                    audit_op,
+                    audit_name,
+                    profile_name,
+                    profile_namespace,
+                    profile_mode,
+                };
+                observe(&event)?;
                 if id == 0 && events.len() < MAX_EVENT_DETAILS {
-                    events.push(Event {
-                        sequence,
-                        id,
-                        result,
-                        pid: number(body, 4, 4) as u32,
-                        tid: number(body, 8, 4) as u32,
-                        start_ticks: number(body, 16, 8),
-                        entry_ns,
-                        exit_ns,
-                        operation,
-                        flags,
-                        values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
-                        audit_op,
-                        audit_name,
-                        profile_name,
-                        profile_namespace,
-                        profile_mode,
-                    });
+                    events.push(event);
                 }
             }
             5 if sequence > 83 && losses.is_none() => {
@@ -399,6 +409,47 @@ mod tests {
         assert!(decode(&invalid).is_err());
         bytes.pop();
         assert!(decode(&bytes).is_err());
+    }
+    #[test]
+    fn callback_receives_complete_compact_and_audit_records() {
+        let mut bytes = complete();
+        bytes.truncate(bytes.len() - 80);
+        let mut hook = [0u8; 80];
+        hook[0..2].copy_from_slice(&1u16.to_le_bytes());
+        hook[4..8].copy_from_slice(&12u32.to_le_bytes());
+        hook[8..12].copy_from_slice(&13u32.to_le_bytes());
+        hook[16..24].copy_from_slice(&3u64.to_le_bytes());
+        hook[24..32].copy_from_slice(&10u64.to_le_bytes());
+        hook[32..40].copy_from_slice(&11u64.to_le_bytes());
+        bytes.extend(frame(2, 84, &hook));
+        let mut audit = [0u8; 632];
+        audit[4..8].copy_from_slice(&12u32.to_le_bytes());
+        audit[8..12].copy_from_slice(&13u32.to_le_bytes());
+        audit[16..24].copy_from_slice(&3u64.to_le_bytes());
+        audit[24..32].copy_from_slice(&12u64.to_le_bytes());
+        audit[32..40].copy_from_slice(&13u64.to_le_bytes());
+        audit[40..42].copy_from_slice(&1u16.to_le_bytes());
+        audit[80..84].copy_from_slice(b"open");
+        bytes.extend(frame(2, 85, &audit));
+        bytes.extend(frame(3, 86, &[0; 48]));
+        let mut observed = Vec::new();
+        let stream = decode_reader_events(&bytes[..], |event| {
+            observed.push(event.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stream.total_events, 2);
+        assert_eq!(observed.len(), 2);
+        assert_eq!(
+            (observed[0].id, observed[0].tid, observed[0].start_ticks),
+            (1, 13, 3)
+        );
+        assert_eq!(observed[1].audit_op.as_deref(), Some("open"));
+        assert!(
+            decode_reader_events(&bytes[..], |_| Err("detail limit exceeded".into()))
+                .unwrap_err()
+                .contains("detail limit exceeded")
+        );
     }
     #[test]
     fn audit_fields_are_bounded_and_truncation_is_not_a_literal() {

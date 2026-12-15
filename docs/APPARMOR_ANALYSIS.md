@@ -91,6 +91,29 @@ stream remains in `measurements/apparmor.stdout`, with its wire layout described
 in the collector source, so details beyond that sample are not discarded. Hitting the
 raw capture limit fails the collector rather than claiming completeness.
 
+Every validated captured hook and audit frame is additionally decoded into
+`measurements/apparmor-event-details/page-NNNNN.json`, with an inventory and
+partition receipt in `apparmor-analysis.json`. Pages contain at most 512 events
+and at most 2 MiB each;
+the complete detail set is bounded to 256 MiB and 4,096 pages. Exceeding either
+limit fails finalization while retaining the raw stream and any partial pages,
+and does not publish a complete-detail receipt. Each event preserves the
+available actor, hook, interval, return and audit fields, with unavailable
+fields left null. A matching clock permits whole-turn assignment; crossing,
+outside and unqualified-clock events remain explicitly unassigned. Comparison
+uses separately written `apparmor-attributed-event-details` pages when turn
+boundaries become available, preserving the original pages until their receipt
+is replaced. Comparison validates one page at a time and generates linked HTML
+pages containing at most 512 events each; it does not assemble every event into
+one report or DOM. The report generation transaction includes every page,
+and page navigation and per-page turn filtering work without a server.
+Page checksums detect accidental changes but are not an
+independent trust authority. The linked report explicitly labels recorded turn
+assignments as unverified page claims: comparison does not reconstruct the
+original clock proof or validate each claim against retained boundaries. Neither
+these details nor the audit sample prove causality,
+complete kernel activity or policy requirements.
+
 ## Qualification
 
 Use a separate AppArmor-enabled Linux 7.3.8 KVM guest on node26. Exercise

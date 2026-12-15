@@ -431,6 +431,10 @@ pub(crate) trait CollectorAdapter: Sync {
     ) -> Vec<crate::measurements::turns::Observation> {
         Vec::new()
     }
+    /// Validate collector-owned turn artifacts after attribution has run.
+    fn validate_turn_artifacts(&self, _: &mut crate::measurements::Session) -> Result<(), String> {
+        Ok(())
+    }
     /// Optional event-level details for collectors whose individual operations
     /// carry useful information beyond scalar turn aggregates. Never include
     /// prompts, tool arguments, transcripts or arbitrary private paths.
