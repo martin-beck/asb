@@ -1123,8 +1123,10 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
     refresh_relays = getattr(task, "_asb_refresh_endpoint_relays_before_launch", None)
     if refresh_relays is not None:
         prepared_guest = guest
-        fresh_guest,environment = refresh_relays()
+        prepared_environment = environment
+        fresh_guest,fresh_environment = refresh_relays()
         guest = dict(prepared_guest, **fresh_guest)
+        environment = dict(prepared_environment, **fresh_environment)
         environment = dict(environment, ASB_GUEST_AGENT_REQUEST=json.dumps(guest))
     result = task.workspace.execute(["/opt/asb-runtime/asb", "__asb-agent"], environment=environment,
                                     timeout=request.get("timeout", getattr(task, "agent_timeout", 900)), output_limit=256 * 1024,

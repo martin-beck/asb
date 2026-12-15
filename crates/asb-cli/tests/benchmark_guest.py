@@ -789,6 +789,28 @@ class GuestBootstrapTests(unittest.TestCase):
                 execute_agent(task,{},None,None,None)
             self.assertEqual(order, ['bootstrap','workload-environment','client'])
 
+    def test_refreshed_relay_keeps_snapshot_and_workload_environment(self):
+        for marker in ('ASB_FS_MARKER_SOCKET', 'ASB_FS_REPLAY_SOCKET'):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                prepared = {marker:'/private/snapshot.sock', 'PATH':'/task/bin',
+                            'HTTP_PROXY':'http://old-relay'}
+                def execute(_argv, **options):
+                    environment = options['environment']
+                    self.assertEqual(environment[marker], '/private/snapshot.sock')
+                    self.assertEqual(environment['PATH'], '/task/bin')
+                    self.assertEqual(environment['HTTP_PROXY'], 'http://new-relay')
+                    self.assertEqual(json.loads(environment['ASB_GUEST_AGENT_REQUEST'])['snapshot_private_mount'], True)
+                    return {'stdout':b'', 'stderr':b'', 'exit_code':0}
+                metadata = {'schema_version':1, 'exit_code':0, 'tree_quiesced':True,
+                            'final_response':'done', 'token_usage':{}, 'steps':None}
+                task = SimpleNamespace(artifacts=root, agent_timeout=15,
+                    checked=lambda *_args, **_kwargs:json.dumps(metadata).encode(),
+                    _asb_refresh_endpoint_relays_before_launch=lambda:({}, {'HTTP_PROXY':'http://new-relay'}),
+                    workspace=SimpleNamespace(container=Container(), execute=execute))
+                with patch('asb_guest.prepare_agent', return_value=({'snapshot_private_mount':True}, prepared)):
+                    execute_agent(task, {}, None, None, None)
+
     def test_owned_service_handoff_uses_guest_metadata_without_reset_or_duplicate_end(self):
         import os
         with tempfile.TemporaryDirectory() as directory:
