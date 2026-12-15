@@ -92,7 +92,15 @@ pub(super) struct Sampler {
 
 impl Sampler {
     pub(super) fn start(root: ProcessIdentity, interval_ms: u64) -> Option<Self> {
-        let initial = read_tree(root)?;
+        Self::start_with(root, interval_ms, read_tree)
+    }
+
+    fn start_with(
+        root: ProcessIdentity,
+        interval_ms: u64,
+        read: fn(ProcessIdentity) -> Option<BTreeMap<Identity, Sample>>,
+    ) -> Option<Self> {
+        let initial = read(root)?;
         if initial.len() > MAX_OBSERVED_PROCESSES {
             return None;
         }
@@ -106,7 +114,7 @@ impl Sampler {
             .name("asb-process-timing".into())
             .spawn(move || {
                 loop {
-                    let Some(sample) = read_tree(root) else {
+                    let Some(sample) = read(root) else {
                         break;
                     };
                     if let Ok(mut state) = thread_accounting.lock() {
@@ -118,7 +126,7 @@ impl Sampler {
                         break;
                     }
                 }
-                if let Some(sample) = read_tree(root)
+                if let Some(sample) = read(root)
                     && let Ok(mut state) = thread_accounting.lock()
                 {
                     state.update(sample);
@@ -464,6 +472,42 @@ mod tests {
             ..current
         };
         assert!(Sampler::start(stale, 100).is_none());
+    }
+
+    #[test]
+    fn stop_interrupts_long_sampling_interval_and_retains_final_sample() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static READS: AtomicU64 = AtomicU64::new(0);
+        fn fixture(root: ProcessIdentity) -> Option<BTreeMap<Identity, Sample>> {
+            let count = READS.fetch_add(1, Ordering::SeqCst) + 1;
+            Some(
+                [(
+                    (root.pid, root.start_time_ticks),
+                    Sample {
+                        user_ticks: count,
+                        ..Sample::default()
+                    },
+                )]
+                .into(),
+            )
+        }
+        READS.store(0, Ordering::SeqCst);
+        let root = ProcessIdentity {
+            pid: 1,
+            start_time_ticks: 1,
+        };
+        let sampler = Sampler::start_with(root, 60_000, fixture).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            sender
+                .send(sampler.stop().map(|sample| sample.user_ticks))
+                .unwrap()
+        });
+        let result = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("sampler waited for its 60-second interval");
+        assert!(result.is_some_and(|ticks| ticks >= 1));
+        assert!(READS.load(Ordering::SeqCst) >= 3);
     }
 
     #[test]

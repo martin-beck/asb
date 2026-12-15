@@ -666,9 +666,7 @@ mod tests {
         session.attach_pid(std::process::id()).unwrap();
         assert!(session.state::<State>().borrow().fallback_sampler.is_some());
         session.event(LifecycleEvent::AgentExecuteBegin).unwrap();
-        let started = Instant::now();
         session.event(LifecycleEvent::AgentExecuteEnd).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(2));
         assert!(session.state::<State>().borrow().fallback_sampler.is_none());
         drop(session);
         fs::remove_dir_all(dir).unwrap();

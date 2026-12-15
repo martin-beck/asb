@@ -3152,6 +3152,16 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn check_lifecycle(command: &mut std::process::Command, expected: &[&str], fail_attach: bool) {
+        check_lifecycle_with_adapter(command, expected, fail_attach, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_lifecycle_with_adapter(
+        command: &mut std::process::Command,
+        expected: &[&str],
+        fail_attach: bool,
+        adapter: Option<&'static dyn crate::collectors::CollectorAdapter>,
+    ) {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3161,10 +3171,13 @@ mod tests {
             crate::measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
         let trace_id = session.trace_id().to_owned();
         session.test_attach_failure = fail_attach;
+        if let Some(adapter) = adapter {
+            session.add_test_adapter(adapter);
+        }
         let marker = dir.join("marker");
         session.set_test_marker(&marker);
         let target = crate::launch::TargetLaunch::direct(command);
-        let _ = super::run_measured_agent(
+        let result = super::run_measured_agent(
             command,
             &target,
             None,
@@ -3185,7 +3198,12 @@ mod tests {
                 }
             })
             .collect::<String>();
-        assert_eq!(actual, expected);
+        assert_eq!(
+            actual,
+            expected,
+            "measured launch error: {:?}",
+            result.err()
+        );
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3193,11 +3211,70 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn measured_agent_emits_all_success_events_in_order() {
-        let mut command = std::process::Command::new("/bin/true");
+        use crate::collectors::CollectorAdapter;
+        struct ReleaseAfterAttach;
+        static RELEASE_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        impl CollectorAdapter for ReleaseAfterAttach {
+            fn id(&self) -> &'static str {
+                "test-release-after-attach"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn attach_pid(
+                &self,
+                _: &mut crate::measurements::Session,
+                _: u32,
+            ) -> Result<(), String> {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let path = RELEASE_PATH.get().ok_or("test release path missing")?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(path)
+                    {
+                        Ok(mut file) => {
+                            return file
+                                .write_all(b"release\n")
+                                .map_err(|error| error.to_string());
+                        }
+                        Err(error)
+                            if error.raw_os_error() == Some(libc::ENXIO)
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(5))
+                        }
+                        Err(error) => {
+                            return Err(format!("cannot release lifecycle fixture: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+        static RELEASE: ReleaseAfterAttach = ReleaseAfterAttach;
+        let dir =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-lifecycle-barrier-")
+                .unwrap();
+        let fifo = dir.join("release");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        RELEASE_PATH.set(fifo.clone()).unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "read value < \"$1\"", "asb-test"])
+            .arg(&fifo);
         command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        check_lifecycle(
+        check_lifecycle_with_adapter(
             &mut command,
             &[
                 "I:asb.measurements.ready",
@@ -3208,7 +3285,9 @@ mod tests {
                 "I:asb.agent.exited",
             ],
             false,
+            Some(&RELEASE),
         );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]

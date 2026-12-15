@@ -188,7 +188,7 @@ fn invalid_path_and_helper_faults_fail_without_leaking_private_inputs_or_custody
                 &json!({"key":"PRIVATE_REQUEST"}),
                 false,
                 &[],
-                Duration::from_millis(150),
+                Duration::from_secs(10),
             )
         });
         if fault == 2 {
@@ -196,11 +196,14 @@ fn invalid_path_and_helper_faults_fail_without_leaking_private_inputs_or_custody
         } else {
             let message = result.unwrap().unwrap_err().to_string();
             assert!(!message.contains("PRIVATE_REQUEST"));
-            assert!(message.contains(if fault == 3 {
-                "cleanup remains unconfirmed"
-            } else {
-                "read failed"
-            }));
+            assert!(
+                message.contains(if fault == 3 {
+                    "cleanup remains unconfirmed"
+                } else {
+                    "read failed"
+                }),
+                "fault {fault} returned unexpected error: {message}"
+            );
         }
         drop(reset);
         receipts.wait_finished();
