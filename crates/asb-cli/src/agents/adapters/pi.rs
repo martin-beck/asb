@@ -1015,6 +1015,10 @@ fn start_native_service(
             "pi-fetch-diagnostic.mjs",
             include_str!("../../../assets/scripts/pi-fetch-diagnostic.mjs"),
         ),
+        (
+            "pi-native-result.mjs",
+            include_str!("../../../assets/scripts/pi-native-result.mjs"),
+        ),
     ];
     super::super::native_guest::start(
         command,

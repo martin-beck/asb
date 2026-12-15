@@ -5,6 +5,7 @@ import { createNativeDispatcher } from './native-tool-dispatch.mjs';
 import { recordBoundaries } from './native-snapshot-boundary.mjs';
 import { transformPiDispatch } from './pi-native-transform.mjs';
 import { installFetchDiagnostic } from './pi-fetch-diagnostic.mjs';
+import { decodePiNativeResult, encodePiNativeResult } from './pi-native-result.mjs';
 
 const { ASB_NATIVE_BUNDLE: bundle, ASB_NATIVE_MODE: mode, ASB_NATIVE_SOCKET: socket, ASB_NATIVE_MARKER: marker } = process.env;
 if (!bundle || !socket || !marker || !['record','replay'].includes(mode)) throw new Error('Pi native bootstrap requires the bundle, broker and snapshot marker');
@@ -14,13 +15,8 @@ const expected = pathToFileURL(realpathSync(bundle)).href;
 const dispatch = createNativeDispatcher(mode, socket, {
   toRequest: prepared => ({ tool: prepared.toolCall.name, args: prepared.args,
     ...(typeof prepared.toolCall.id === 'string' && prepared.toolCall.id ? {call_id: prepared.toolCall.id} : {}) }),
-  encodeResult: result => {
-    if (result && Object.getPrototypeOf(result) === Object.prototype && result.details === undefined) {
-      const { details: _details, ...remaining } = result;
-      return remaining;
-    }
-    return result;
-  },
+  encodeResult: encodePiNativeResult,
+  decodeResult: decodePiNativeResult,
   ...recordBoundaries(marker, 'pi'),
   snapshotOrder: true,
   ...(mode === 'replay' ? { beforeReplay: async ordinal => {
