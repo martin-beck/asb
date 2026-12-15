@@ -118,6 +118,17 @@ class HarnessTests(unittest.TestCase):
         finally:
             task.loop.close()
 
+    def test_harbor_snapshot_roots_capture_task_declared_tmp_state(self):
+        task = harbor.HarborTask(Mock(), Path("catalog.json"), "build-pmars", Path("artifacts"), "terminal-bench-2.1")
+        container = Mock()
+        container.exec_run.return_value = Mock(exit_code=0, output=b"")
+        task.workspace = Mock(container=container)
+        try:
+            self.assertEqual(task.snapshot_capture_roots(), ["/etc", "/usr", "/var", "/run/adduser", "/tmp"])
+            container.exec_run.assert_called_once_with(["/bin/mkdir", "-p", "/run/adduser"])
+        finally:
+            task.loop.close()
+
     def test_harbor_snapshot_roots_fail_closed_when_runtime_preparation_fails(self):
         task = harbor.HarborTask(Mock(), Path("catalog.json"), "task", Path("artifacts"), "terminal-bench-2.1")
         container = Mock()
