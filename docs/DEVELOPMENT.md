@@ -213,6 +213,11 @@ An auxiliary-service failure can retain up to 8 KiB of private stderr as
 `/opt/asb-private/attempt/auxiliary-error.log` in a preserved task container.
 It may contain sensitive task data and is not included in public error text.
 Retention is best effort; the diagnostic disappears if the container is removed.
+Native snapshot socket connection failures also emit at most eight fixed,
+allowlisted error-code lines on the guest process stderr. The diagnostic omits
+socket paths and operating-system error text. It uses the existing bounded guest
+stderr capture and can be lost when that capture is unavailable or truncated;
+it does not make an invalid recording replayable.
 SWE-bench includes its image's `/opt/miniconda3` Python environment and
 `/tmp` scratch directory in this scope, so changes to installed packages and
 temporary files are captured alongside the task workspace. This increases
