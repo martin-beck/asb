@@ -311,6 +311,39 @@ fn completed_landlock_core_evidence_is_published_with_turn_attribution() {
 }
 
 #[test]
+fn partial_landlock_core_report_names_unavailable_hooks() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock.json",
+        json!({"collector":"landlock","status":"completed"}).to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock-analysis.json",
+        json!({
+            "collector":"landlock","status":"observed-partial",
+            "coverage":{"status":"observed-partial","complete_for_available_surface":true,
+                "hooks":[{"hook":"file_open","state":"attached"},
+                         {"hook":"socket_bind","state":"unsupported"}]},
+            "captured_hook_events":0,"candidate_interface_events":[],
+            "unavailable_hooks":["socket_bind"]
+        })
+        .to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/landlock-analysis-report.html"),
+    )
+    .unwrap();
+    assert!(html.contains("Coverage status:</strong> observed-partial"));
+    assert!(html.contains("verified partial bounded CO-RE evidence"));
+    assert!(html.contains("Unavailable hooks on this kernel:</strong> socket_bind"));
+    assert!(!html.contains("complete bounded CO-RE evidence for the declared"));
+}
+
+#[test]
 fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_only() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);
