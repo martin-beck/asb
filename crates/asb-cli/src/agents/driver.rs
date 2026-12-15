@@ -1050,7 +1050,7 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
         }
     }
     let mut auxiliary = auxiliary_plan
-        .map(super::auxiliary::AuxiliaryPlan::start)
+        .map(|plan| plan.start_with_diagnostic(&request.run_dir.join("auxiliary-error.log")))
         .transpose()?;
     #[cfg(target_os = "linux")]
     let retained_pid = std::cell::Cell::new(None);
