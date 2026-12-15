@@ -6,6 +6,8 @@ mod agent_memory;
 pub(crate) mod agent_processes;
 mod agent_workers;
 mod agentsysperf;
+#[path = "apparmor.rs"]
+mod apparmor;
 pub(crate) mod arm_platform;
 pub(crate) mod arm_pmu;
 mod arm_spe;
@@ -42,6 +44,7 @@ pub(super) static REGISTRY: &[&dyn CollectorAdapter] = &[
     &flamegraph::ADAPTER,
     &bpftrace::ADAPTER,
     &landlock::CORE_ADAPTER,
+    &apparmor::ADAPTER,
     &landlock_filesystem_diagnostic::ADAPTER,
     &tool_calls::ADAPTER,
 ];

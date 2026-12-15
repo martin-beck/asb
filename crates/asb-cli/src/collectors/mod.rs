@@ -417,6 +417,11 @@ pub(crate) trait CollectorAdapter: Sync {
             ..Default::default()
         }
     }
+    /// Aggregated turn observations are not individual source intervals;
+    /// their coverage partition must be published by the owning adapter.
+    fn turn_observations_are_aggregated(&self) -> bool {
+        false
+    }
     /// Attribute only observations whose native clock and complete interval
     /// are proved to belong to one adapter-observed agent turn.
     fn turn_observations(
@@ -668,12 +673,27 @@ pub(crate) trait CollectorAdapter: Sync {
     fn retain_raw_on_processing_failure(&self) -> bool {
         false
     }
+    /// Retain the validated, bounded producer stream as a raw evidence artifact.
+    fn retain_raw_on_success(&self) -> bool {
+        false
+    }
+    /// Binary captures must not be copied into a text diagnostic prefix.
+    fn retain_stdout_diagnostic(&self) -> bool {
+        true
+    }
     fn process(
         &self,
         _session: &mut crate::measurements::Session,
         context: &ProcessContext<'_>,
     ) -> Result<ProcessData, String> {
         Ok(ProcessData::from_output(context))
+    }
+    /// Withdraw derived state after processing or stopped-capture verification fails.
+    fn invalidate_processed_capture(
+        &self,
+        _session: &mut crate::measurements::Session,
+    ) -> Result<(), String> {
+        Ok(())
     }
     fn finish(&self, _session: &mut crate::measurements::Session) -> Result<(), String> {
         Ok(())
@@ -1077,6 +1097,12 @@ mod tests {
                 true,
             ),
             (
+                "apparmor",
+                Some("ASB_MEASURE_APPARMOR"),
+                Some("apparmor-core"),
+                true,
+            ),
+            (
                 "landlock-filesystem-diagnostic",
                 Some("ASB_MEASURE_LANDLOCK_FILESYSTEM_DIAGNOSTIC"),
                 Some("bpftrace"),
@@ -1110,7 +1136,11 @@ mod tests {
             for process in ["perf", "perf-stat", "perfetto", "bpftrace-sched", "other"] {
                 let graceful = matches!(
                     id,
-                    "perfetto" | "bpftrace" | "landlock" | "landlock-filesystem-diagnostic"
+                    "perfetto"
+                        | "bpftrace"
+                        | "landlock"
+                        | "apparmor"
+                        | "landlock-filesystem-diagnostic"
                 ) || (id == "perf" && matches!(process, "perf" | "perf-stat"));
                 assert_eq!(
                     adapter.producer_policy(process).graceful.is_some(),

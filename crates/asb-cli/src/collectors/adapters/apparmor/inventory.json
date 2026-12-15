@@ -1,0 +1,594 @@
+{
+  "schema_version": 1,
+  "linux_release": "7.3.8",
+  "source_sha256": {
+    "security/apparmor/lsm.c": "1b28610ce7ff64af85c5c1c30462981e03f1f8ce78bc2426a32d16d2b90b40ae",
+    "include/linux/lsm_hook_defs.h": "ca2e2c70c2e96211831e848452ddfb44bb7559fb774deb8d745d89eb2bc582a7"
+  },
+  "hook_count": 81,
+  "hooks": [
+    {
+      "hook": "ptrace_access_check",
+      "function": "apparmor_ptrace_access_check",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "ptrace_traceme",
+      "function": "apparmor_ptrace_traceme",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "capget",
+      "function": "apparmor_capget",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "capable",
+      "function": "apparmor_capable",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "move_mount",
+      "function": "apparmor_move_mount",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "sb_mount",
+      "function": "apparmor_sb_mount",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "sb_umount",
+      "function": "apparmor_sb_umount",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "sb_pivotroot",
+      "function": "apparmor_sb_pivotroot",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "path_link",
+      "function": "apparmor_path_link",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "path_unlink",
+      "function": "apparmor_path_unlink",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "path_symlink",
+      "function": "apparmor_path_symlink",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "path_mkdir",
+      "function": "apparmor_path_mkdir",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "path_rmdir",
+      "function": "apparmor_path_rmdir",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "path_mknod",
+      "function": "apparmor_path_mknod",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "path_rename",
+      "function": "apparmor_path_rename",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "path_chmod",
+      "function": "apparmor_path_chmod",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "path_chown",
+      "function": "apparmor_path_chown",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "path_truncate",
+      "function": "apparmor_path_truncate",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "inode_getattr",
+      "function": "apparmor_inode_getattr",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "file_open",
+      "function": "apparmor_file_open",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "file_receive",
+      "function": "apparmor_file_receive",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "file_permission",
+      "function": "apparmor_file_permission",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "file_alloc_security",
+      "function": "apparmor_file_alloc_security",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "file_free_security",
+      "function": "apparmor_file_free_security",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": []
+    },
+    {
+      "hook": "mmap_file",
+      "function": "apparmor_mmap_file",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "file_mprotect",
+      "function": "apparmor_file_mprotect",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "file_lock",
+      "function": "apparmor_file_lock",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "file_truncate",
+      "function": "apparmor_file_truncate",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "getselfattr",
+      "function": "apparmor_getselfattr",
+      "return_type": "int",
+      "default_return": "-EOPNOTSUPP",
+      "guards": []
+    },
+    {
+      "hook": "setselfattr",
+      "function": "apparmor_setselfattr",
+      "return_type": "int",
+      "default_return": "-EOPNOTSUPP",
+      "guards": []
+    },
+    {
+      "hook": "getprocattr",
+      "function": "apparmor_getprocattr",
+      "return_type": "int",
+      "default_return": "-EINVAL",
+      "guards": []
+    },
+    {
+      "hook": "setprocattr",
+      "function": "apparmor_setprocattr",
+      "return_type": "int",
+      "default_return": "-EINVAL",
+      "guards": []
+    },
+    {
+      "hook": "sk_alloc_security",
+      "function": "apparmor_sk_alloc_security",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "sk_free_security",
+      "function": "apparmor_sk_free_security",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": []
+    },
+    {
+      "hook": "sk_clone_security",
+      "function": "apparmor_sk_clone_security",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": []
+    },
+    {
+      "hook": "unix_stream_connect",
+      "function": "apparmor_unix_stream_connect",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "unix_may_send",
+      "function": "apparmor_unix_may_send",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_create",
+      "function": "apparmor_socket_create",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_post_create",
+      "function": "apparmor_socket_post_create",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_socketpair",
+      "function": "apparmor_socket_socketpair",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_bind",
+      "function": "apparmor_socket_bind",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_connect",
+      "function": "apparmor_socket_connect",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_listen",
+      "function": "apparmor_socket_listen",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_accept",
+      "function": "apparmor_socket_accept",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_sendmsg",
+      "function": "apparmor_socket_sendmsg",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_recvmsg",
+      "function": "apparmor_socket_recvmsg",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_getsockname",
+      "function": "apparmor_socket_getsockname",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_getpeername",
+      "function": "apparmor_socket_getpeername",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_getsockopt",
+      "function": "apparmor_socket_getsockopt",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_setsockopt",
+      "function": "apparmor_socket_setsockopt",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_shutdown",
+      "function": "apparmor_socket_shutdown",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "sctp_bind_connect",
+      "function": "apparmor_sctp_bind_connect",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "socket_sock_rcv_skb",
+      "function": "apparmor_socket_sock_rcv_skb",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": [
+        "ifdef CONFIG_NETWORK_SECMARK"
+      ]
+    },
+    {
+      "hook": "socket_getpeersec_stream",
+      "function": "apparmor_socket_getpeersec_stream",
+      "return_type": "int",
+      "default_return": "-ENOPROTOOPT",
+      "guards": []
+    },
+    {
+      "hook": "socket_getpeersec_dgram",
+      "function": "apparmor_socket_getpeersec_dgram",
+      "return_type": "int",
+      "default_return": "-ENOPROTOOPT",
+      "guards": []
+    },
+    {
+      "hook": "sock_graft",
+      "function": "apparmor_sock_graft",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": []
+    },
+    {
+      "hook": "inet_conn_request",
+      "function": "apparmor_inet_conn_request",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": [
+        "ifdef CONFIG_NETWORK_SECMARK"
+      ]
+    },
+    {
+      "hook": "cred_alloc_blank",
+      "function": "apparmor_cred_alloc_blank",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "cred_free",
+      "function": "apparmor_cred_free",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": []
+    },
+    {
+      "hook": "cred_prepare",
+      "function": "apparmor_cred_prepare",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "cred_transfer",
+      "function": "apparmor_cred_transfer",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": []
+    },
+    {
+      "hook": "bprm_creds_for_exec",
+      "function": "apparmor_bprm_creds_for_exec",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "bprm_committing_creds",
+      "function": "apparmor_bprm_committing_creds",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": []
+    },
+    {
+      "hook": "bprm_committed_creds",
+      "function": "apparmor_bprm_committed_creds",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": []
+    },
+    {
+      "hook": "task_free",
+      "function": "apparmor_task_free",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": []
+    },
+    {
+      "hook": "task_alloc",
+      "function": "apparmor_task_alloc",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "current_getlsmprop_subj",
+      "function": "apparmor_current_getlsmprop_subj",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": []
+    },
+    {
+      "hook": "task_getlsmprop_obj",
+      "function": "apparmor_task_getlsmprop_obj",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": []
+    },
+    {
+      "hook": "task_setrlimit",
+      "function": "apparmor_task_setrlimit",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "task_kill",
+      "function": "apparmor_task_kill",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "userns_create",
+      "function": "apparmor_userns_create",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "audit_rule_init",
+      "function": "aa_audit_rule_init",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": [
+        "ifdef CONFIG_AUDIT"
+      ]
+    },
+    {
+      "hook": "audit_rule_known",
+      "function": "aa_audit_rule_known",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": [
+        "ifdef CONFIG_AUDIT"
+      ]
+    },
+    {
+      "hook": "audit_rule_match",
+      "function": "aa_audit_rule_match",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": [
+        "ifdef CONFIG_AUDIT"
+      ]
+    },
+    {
+      "hook": "audit_rule_free",
+      "function": "aa_audit_rule_free",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": [
+        "ifdef CONFIG_AUDIT"
+      ]
+    },
+    {
+      "hook": "secid_to_secctx",
+      "function": "apparmor_secid_to_secctx",
+      "return_type": "int",
+      "default_return": "-EOPNOTSUPP",
+      "guards": []
+    },
+    {
+      "hook": "lsmprop_to_secctx",
+      "function": "apparmor_lsmprop_to_secctx",
+      "return_type": "int",
+      "default_return": "-EOPNOTSUPP",
+      "guards": []
+    },
+    {
+      "hook": "secctx_to_secid",
+      "function": "apparmor_secctx_to_secid",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": []
+    },
+    {
+      "hook": "release_secctx",
+      "function": "apparmor_release_secctx",
+      "return_type": "void",
+      "default_return": "LSM_RET_VOID",
+      "guards": []
+    },
+    {
+      "hook": "uring_override_creds",
+      "function": "apparmor_uring_override_creds",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": [
+        "ifdef CONFIG_IO_URING"
+      ]
+    },
+    {
+      "hook": "uring_sqpoll",
+      "function": "apparmor_uring_sqpoll",
+      "return_type": "int",
+      "default_return": "0",
+      "guards": [
+        "ifdef CONFIG_IO_URING"
+      ]
+    }
+  ]
+}

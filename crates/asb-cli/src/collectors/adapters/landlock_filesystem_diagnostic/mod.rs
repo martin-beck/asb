@@ -72,10 +72,10 @@ impl CollectorAdapter for LandlockCoreCollector {
         true
     }
     fn prioritizes_artifact(&self, name: &str) -> bool {
-        name.starts_with("landlock.")
+        name.starts_with("landlock.") || name.ends_with("landlock-analysis.json")
     }
     fn display_artifact(&self, name: &str) -> Option<ArtifactDisplay> {
-        name.ends_with("landlock.json")
+        name.ends_with("landlock-analysis.json")
             .then_some(ArtifactDisplay::Status {
                 class: "landlock-analysis",
                 label: "Landlock analysis",
@@ -145,6 +145,12 @@ impl CollectorAdapter for LandlockCoreCollector {
             graceful: Some(std::time::Duration::from_secs(300)),
         }
     }
+    fn retain_raw_on_processing_failure(&self) -> bool {
+        true
+    }
+    fn retain_stdout_diagnostic(&self) -> bool {
+        false
+    }
     fn process(
         &self,
         session: &mut measurements::Session,
@@ -193,7 +199,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         state.reason =
             Some("complete bounded CO-RE receipt for the reviewed ABI-12 hook matrix".into());
         measurements::write_json(
-            &session.dir.join("landlock.json"),
+            &session.dir.join("landlock-analysis.json"),
             &serde_json::json!({
                 "schema_version": 1,
                 "collector": "landlock",
@@ -215,6 +221,22 @@ impl CollectorAdapter for LandlockCoreCollector {
             }),
         )?;
         Ok(data)
+    }
+    fn invalidate_processed_capture(
+        &self,
+        session: &mut measurements::Session,
+    ) -> Result<(), String> {
+        {
+            let state = session.state::<CoreState>();
+            let mut state = state.borrow_mut();
+            state.events.clear();
+            state.reason =
+                Some("capture processing or stopped-source verification failed; observations are unavailable".into());
+        }
+        measurements::write_json(
+            &session.dir.join("landlock-analysis.json"),
+            &serde_json::json!({"schema_version":1,"collector":"landlock","status":"unavailable","reason":"capture processing or stopped-source verification failed"}),
+        )
     }
     fn turn_source(&self, session: &mut measurements::Session) -> turns::Source {
         core_turn_source(session)
@@ -279,13 +301,14 @@ impl CollectorAdapter for LandlockCollector {
         true
     }
     fn prioritizes_artifact(&self, name: &str) -> bool {
-        name.starts_with("landlock.")
+        name.starts_with("landlock-filesystem-diagnostic.")
+            || name.ends_with("landlock-filesystem-diagnostic-analysis.json")
     }
     fn display_artifact(&self, name: &str) -> Option<ArtifactDisplay> {
-        name.ends_with("landlock.json")
+        name.ends_with("landlock-filesystem-diagnostic-analysis.json")
             .then_some(ArtifactDisplay::Status {
-                class: "landlock-analysis",
-                label: "Landlock analysis",
+                class: "landlock-filesystem-diagnostic-analysis",
+                label: "Landlock filesystem diagnostic",
                 suffix: "JSON",
             })
     }
@@ -416,7 +439,9 @@ impl CollectorAdapter for LandlockCollector {
             "text bpftrace transport and per-hook runtime availability provide diagnostic candidate-interface evidence only; no bounded loss counter or complete generated-program qualification exists, so numeric absence is never a zero-use claim",
         );
         measurements::write_json(
-            &session.dir.join("landlock.json"),
+            &session
+                .dir
+                .join("landlock-filesystem-diagnostic-analysis.json"),
             &serde_json::json!({
                 "schema_version":1,
                 "collector":"landlock-filesystem-diagnostic",
@@ -438,6 +463,24 @@ impl CollectorAdapter for LandlockCollector {
             }),
         )?;
         Ok(data)
+    }
+    fn invalidate_processed_capture(
+        &self,
+        session: &mut measurements::Session,
+    ) -> Result<(), String> {
+        {
+            let state = session.state::<State>();
+            let mut state = state.borrow_mut();
+            state.events.clear();
+            state.reason =
+                Some("capture processing or stopped-source verification failed; observations are unavailable".into());
+        }
+        measurements::write_json(
+            &session
+                .dir
+                .join("landlock-filesystem-diagnostic-analysis.json"),
+            &serde_json::json!({"schema_version":1,"collector":"landlock-filesystem-diagnostic","status":"unavailable","reason":"capture processing or stopped-source verification failed"}),
+        )
     }
     fn turn_source(&self, session: &mut measurements::Session) -> turns::Source {
         let state = session.state::<State>();
@@ -693,7 +736,8 @@ fn core_turn_source(session: &mut measurements::Session) -> turns::Source {
         source: "bounded CO-RE fentry/fexit pairs with exact hook receipts".into(),
         clock_domain: state.turn_clock.as_ref().map(|clock| clock.domain.clone()),
         intervals_observed: state.events.len(),
-        events_observed: state.enabled.then_some(state.events.len()),
+        events_observed: (state.enabled && state.turn_clock.is_some())
+            .then_some(state.events.len()),
         reason: if !state.enabled {
             Some("landlock collector was not selected".into())
         } else {
@@ -709,7 +753,8 @@ fn core_turn_events(
     let (events, clock) = {
         let state = session.state::<CoreState>();
         let mut state = state.borrow_mut();
-        let clock = boundaries.kernel_monotonic_clock();
+        let clock =
+            turns::qualified_turn_clock(state.clock.as_ref(), boundaries.kernel_monotonic_clock());
         state.turn_clock = clock.clone();
         (state.events.clone(), clock)
     };
@@ -743,7 +788,8 @@ fn core_turn_unattributed_events(
     let (events, clock) = {
         let state = session.state::<CoreState>();
         let mut state = state.borrow_mut();
-        let clock = boundaries.kernel_monotonic_clock();
+        let clock =
+            turns::qualified_turn_clock(state.clock.as_ref(), boundaries.kernel_monotonic_clock());
         state.turn_clock = clock.clone();
         (state.events.clone(), clock)
     };

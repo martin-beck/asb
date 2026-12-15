@@ -80,7 +80,20 @@ fn landlock_report_file(prepared: &PreparedReport) -> Option<String> {
         .data
         .rows
         .iter()
-        .any(|row| row.collector_documents.contains_key("landlock"))
+        .any(|row| {
+            row.collector_documents.contains_key("landlock-analysis")
+                || row
+                    .collector_documents
+                    .contains_key("landlock-filesystem-diagnostic-analysis")
+                || row.collector_documents.contains_key("landlock")
+                || row.collector_documents.contains_key("apparmor-analysis")
+                || row.collector_documents.contains_key("apparmor")
+                || row
+                    .collector_documents
+                    .get("turn-measurements")
+                    .and_then(|document| document["collectors"].get("apparmor"))
+                    .is_some()
+        })
         .then_some("landlock-analysis-report.html".into())
 }
 
@@ -351,109 +364,171 @@ pub(super) fn render(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
     concurrency::render(stage, prepared)
 }
 
+fn usable_collector_document<'a>(
+    documents: &'a BTreeMap<String, serde_json::Value>,
+    collector: &str,
+    analysis: &str,
+) -> Option<&'a serde_json::Value> {
+    let receipt = documents.get(collector);
+    if matches!(
+        receipt
+            .and_then(|document| document.get("status"))
+            .and_then(serde_json::Value::as_str),
+        Some("failed" | "unavailable")
+    ) {
+        return receipt;
+    }
+    documents.get(analysis).or(receipt)
+}
+
 fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Error> {
     if landlock_report_file(prepared).is_none() {
         return Ok(());
     }
     let mut html = String::from(HTML_HEAD);
-    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Landlock-restrictable interface usage</h1><p>Process-tree-scoped kernel interface checks that Landlock can govern. These observations do not install a policy and do not claim a Landlock verdict or syscall success.</p></header>");
+    let has_landlock = prepared.data.rows.iter().any(|row| {
+        row.collector_documents.contains_key("landlock-analysis")
+            || row
+                .collector_documents
+                .contains_key("landlock-filesystem-diagnostic-analysis")
+            || row.collector_documents.contains_key("landlock")
+    });
+    if has_landlock {
+        html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Landlock-restrictable interface usage</h1><p>Process-tree-scoped kernel interface checks that Landlock can govern. These observations do not install a policy and do not claim a Landlock verdict or syscall success. AppArmor rule candidates, where present, are diagnostic suggestions and not installed policy.</p></header>");
+    } else {
+        html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>AppArmor interface usage</h1><p>Observed AppArmor events and candidate rules are diagnostic evidence, not installed policy or enforcement verdicts.</p></header>");
+    }
     for row in &prepared.data.rows {
-        let Some(document) = row.collector_documents.get("landlock") else {
+        let turn_document = row.collector_documents.get("turn-measurements");
+        let apparmor =
+            usable_collector_document(&row.collector_documents, "apparmor", "apparmor-analysis");
+        let apparmor_failed = apparmor.is_some_and(|document| {
+            matches!(document["status"].as_str(), Some("failed" | "unavailable"))
+        });
+        let typed_apparmor = (!apparmor_failed)
+            .then(|| turn_document.and_then(|document| document["collectors"].get("apparmor")))
+            .flatten();
+        let apparmor_events = typed_apparmor
+            .filter(|collector| collector["status"] == "partial")
+            .and_then(|collector| collector["events"].as_array());
+        let landlock =
+            usable_collector_document(&row.collector_documents, "landlock", "landlock-analysis");
+        let diagnostic = usable_collector_document(
+            &row.collector_documents,
+            "landlock-filesystem-diagnostic",
+            "landlock-filesystem-diagnostic-analysis",
+        );
+        if landlock.is_none()
+            && diagnostic.is_none()
+            && apparmor.is_none()
+            && typed_apparmor.is_none()
+        {
             continue;
-        };
+        }
         html.push_str(&format!(
             "<section><h2>{} / {} / replica {}</h2>",
             escape(&row.agent),
             escape(trial_label(row)),
             row.replica_index.unwrap_or(1)
         ));
-        let turn_document = row.collector_documents.get("turn-measurements");
-        let turn_collector = landlock_turn_collector(document);
-        let typed_collector =
-            turn_document.and_then(|turn_document| turn_document["collectors"].get(turn_collector));
-        let legacy_events = document["candidate_interface_events"].as_array();
-        let typed_events = typed_collector.and_then(|collector| collector["events"].as_array());
-        // Older collector receipts contain a richer standalone event document.
-        // Current core receipts publish the typed, per-turn event document instead.
-        let events = legacy_events
-            .filter(|events| !events.is_empty())
-            .or(typed_events);
-        let captured_events = document["captured_hook_events"]
-            .as_u64()
-            .or_else(|| report_count(&document["metrics"]["landlock.captured_events"]));
-        html.push_str(&format!(
-            "<p>Captured hook events: {}. Candidate interface events: {}.</p>",
-            captured_events.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
-            events.map_or(0, Vec::len)
-        ));
-        if let Some(coverage) = document.get("coverage") {
-            let qualification = landlock_qualification(document, coverage);
+        for document in [landlock, diagnostic].into_iter().flatten() {
             html.push_str(&format!(
+                "<h3>{}</h3>",
+                escape(document["collector"].as_str().unwrap_or("Landlock"))
+            ));
+            let turn_collector = landlock_turn_collector(document);
+            let failed = matches!(document["status"].as_str(), Some("failed" | "unavailable"));
+            let typed_collector = (!failed)
+                .then(|| {
+                    turn_document
+                        .and_then(|turn_document| turn_document["collectors"].get(turn_collector))
+                })
+                .flatten();
+            let legacy_events = document["candidate_interface_events"].as_array();
+            let typed_events = typed_collector.and_then(|collector| collector["events"].as_array());
+            // Older collector receipts contain a richer standalone event document.
+            // Current core receipts publish the typed, per-turn event document instead.
+            let events = legacy_events
+                .filter(|events| !events.is_empty())
+                .or(typed_events);
+            let captured_events = document["captured_hook_events"]
+                .as_u64()
+                .or_else(|| report_count(&document["metrics"]["landlock.captured_events"]));
+            html.push_str(&format!(
+                "<p>Captured hook events: {}. Candidate interface events: {}.</p>",
+                captured_events.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
+                events.map_or(0, Vec::len)
+            ));
+            if let Some(coverage) = document.get("coverage") {
+                let qualification = landlock_qualification(document, coverage);
+                html.push_str(&format!(
                 "<p><strong>Coverage status:</strong> {}. {qualification}</p><details><summary>Coverage and qualification evidence</summary><pre>{}</pre></details>",
                 escape(coverage["status"].as_str().unwrap_or("unavailable")),
                 escape(&serde_json::to_string_pretty(coverage).unwrap_or_default())
             ));
-        } else if let Some(typed_collector) = typed_collector {
-            let status = typed_collector["status"].as_str().unwrap_or("unavailable");
-            let source = &typed_collector["source_evidence"];
-            html.push_str(&format!(
+            } else if let Some(typed_collector) = typed_collector {
+                let status = typed_collector["status"].as_str().unwrap_or("unavailable");
+                let source = &typed_collector["source_evidence"];
+                html.push_str(&format!(
                 "<p><strong>Coverage status:</strong> {}. {}</p><details><summary>Coverage and qualification evidence</summary><pre>{}</pre></details>",
                 escape(status),
                 escape(landlock_turn_qualification(status, source)),
                 escape(&serde_json::to_string_pretty(source).unwrap_or_default())
             ));
-        }
-        if let Some(hooks) = document["unavailable_hooks"]
-            .as_array()
-            .filter(|hooks| !hooks.is_empty())
-        {
-            html.push_str(&format!(
-                "<p><strong>Unavailable hooks on this kernel:</strong> {}</p>",
-                escape(
-                    &hooks
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
+            }
+            if let Some(hooks) = document["unavailable_hooks"]
+                .as_array()
+                .filter(|hooks| !hooks.is_empty())
+            {
+                html.push_str(&format!(
+                    "<p><strong>Unavailable hooks on this kernel:</strong> {}</p>",
+                    escape(
+                        &hooks
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                ));
+            }
+            html.push_str(&render_landlock_turn_section(
+                typed_events,
+                apparmor_events,
+                typed_apparmor.and_then(|collector| collector["observations"].as_array()),
+                row.collector_documents.get("operation-events"),
             ));
-        }
-        html.push_str(&render_landlock_turn_section(
-            typed_events,
-            row.collector_documents.get("operation-events"),
-        ));
-        html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Subsystem</th><th>Object</th><th>Actor</th><th>Source provenance</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
-        for event in events.into_iter().flatten() {
-            let fields = event.get("fields").unwrap_or(event);
-            let dispatcher = event["dispatcher"]
-                .as_str()
-                .or_else(|| event["name"].as_str())
-                .unwrap_or("Unavailable");
-            let interfaces = fields.get("interfaces").unwrap_or(&event["interfaces"]);
-            let subsystem = fields
-                .get("subsystem")
-                .or_else(|| event.get("usage").and_then(|usage| usage.get("subsystem")));
-            let object = fields
-                .get("object")
-                .or_else(|| event.get("usage").and_then(|usage| usage.get("object")));
-            let actor = fields
-                .get("actor")
-                .or_else(|| event.get("usage").and_then(|usage| usage.get("actor")));
-            let source_context = fields.get("source_context").or_else(|| {
-                event
-                    .get("usage")
-                    .and_then(|usage| usage.get("source_context"))
-            });
-            let entry = event["entry_kernel_ns"]
-                .as_u64()
-                .or_else(|| event["start_ns"].as_u64());
-            let exit = event["exit_kernel_ns"]
-                .as_u64()
-                .or_else(|| event["end_ns"].as_u64());
-            let result = event["observed_result"]
-                .as_i64()
-                .or_else(|| fields["observed_result"].as_i64());
-            html.push_str(&format!(
+            html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Subsystem</th><th>Object</th><th>Actor</th><th>Source provenance</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
+            for event in events.into_iter().flatten() {
+                let fields = event.get("fields").unwrap_or(event);
+                let dispatcher = event["dispatcher"]
+                    .as_str()
+                    .or_else(|| event["name"].as_str())
+                    .unwrap_or("Unavailable");
+                let interfaces = fields.get("interfaces").unwrap_or(&event["interfaces"]);
+                let subsystem = fields
+                    .get("subsystem")
+                    .or_else(|| event.get("usage").and_then(|usage| usage.get("subsystem")));
+                let object = fields
+                    .get("object")
+                    .or_else(|| event.get("usage").and_then(|usage| usage.get("object")));
+                let actor = fields
+                    .get("actor")
+                    .or_else(|| event.get("usage").and_then(|usage| usage.get("actor")));
+                let source_context = fields.get("source_context").or_else(|| {
+                    event
+                        .get("usage")
+                        .and_then(|usage| usage.get("source_context"))
+                });
+                let entry = event["entry_kernel_ns"]
+                    .as_u64()
+                    .or_else(|| event["start_ns"].as_u64());
+                let exit = event["exit_kernel_ns"]
+                    .as_u64()
+                    .or_else(|| event["end_ns"].as_u64());
+                let result = event["observed_result"]
+                    .as_i64()
+                    .or_else(|| fields["observed_result"].as_i64());
+                html.push_str(&format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 report_u64(&event["id"]),
                 escape(dispatcher),
@@ -466,11 +541,25 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 exit.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
                 result.map_or_else(|| "Unavailable".into(), |value| value.to_string())
             ));
+            }
+            html.push_str("</tbody></table></div>");
+            if let Some(turns) = typed_events {
+                html.push_str(&format!("<p>Exclusively attributed completed-turn events: {}. See agent-turn-report.html for full per-turn and retained boundary evidence.</p>", turns.len()));
+            }
         }
-        html.push_str("</tbody></table></div>");
-        if let Some(turns) = typed_events {
-            html.push_str(&format!("<p>Exclusively attributed completed-turn events: {}. See agent-turn-report.html for full per-turn and retained boundary evidence.</p>", turns.len()));
+        if landlock.is_none() && diagnostic.is_none() {
+            html.push_str(&render_landlock_turn_section(
+                None,
+                apparmor_events,
+                typed_apparmor.and_then(|collector| collector["observations"].as_array()),
+                row.collector_documents.get("operation-events"),
+            ));
         }
+        html.push_str(&render_apparmor_section(
+            apparmor,
+            typed_apparmor,
+            apparmor_events,
+        ));
         html.push_str("</section>");
     }
     html.push_str("</main></body></html>");
@@ -483,18 +572,28 @@ struct LandlockTurnSummary {
     operations: Vec<String>,
     event_count: usize,
     elements: BTreeMap<String, usize>,
+    apparmor_events: Option<usize>,
+    apparmor_audit_attempts: Option<u64>,
+    apparmor_rules: BTreeMap<String, usize>,
 }
 
 fn render_landlock_turn_section(
     events: Option<&Vec<serde_json::Value>>,
+    apparmor_events: Option<&Vec<serde_json::Value>>,
+    apparmor_observations: Option<&Vec<serde_json::Value>>,
     operation_document: Option<&serde_json::Value>,
 ) -> String {
-    let per_turn = landlock_turn_summaries(events, operation_document);
+    let per_turn = landlock_turn_summaries(
+        events,
+        apparmor_events,
+        apparmor_observations,
+        operation_document,
+    );
     if per_turn.is_empty() {
-        return "<p>Per-turn semantic and Landlock interface attribution is unavailable: this run did not retain completed turn operation or Landlock event evidence.</p>".into();
+        return "<p>Per-turn semantic and interface attribution is unavailable: this run did not retain completed turn operation or attributed event evidence.</p>".into();
     }
     let mut html = String::from(
-        "<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories; Landlock elements are independently observed process-tree kernel interface checks. The association is by completed turn only and does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Landlock events</th><th>Landlock-restrictable elements</th></tr></thead><tbody>",
+        "<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories; Landlock elements and AppArmor events are independently observed. Audit attempts include the captured process tree and are counted in the completed turn containing the entire observation. The association does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Landlock events</th><th>Landlock-restrictable elements</th><th>AppArmor audit attempts (time window)</th><th>AppArmor retained details</th><th>AppArmor rule candidates</th></tr></thead><tbody>",
     );
     for summary in per_turn {
         let operations = if summary.operations.is_empty() {
@@ -507,7 +606,9 @@ fn render_landlock_turn_section(
                 .collect::<Vec<_>>()
                 .join(" &rarr; ")
         };
-        let elements = if summary.elements.is_empty() {
+        let elements = if events.is_none() {
+            "Unavailable".into()
+        } else if summary.elements.is_empty() {
             "None observed".into()
         } else {
             summary
@@ -517,9 +618,21 @@ fn render_landlock_turn_section(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let rules = if summary.apparmor_rules.is_empty() {
+            "Unavailable".into()
+        } else {
+            summary
+                .apparmor_rules
+                .iter()
+                .map(|(rule, count)| format!("<code>{}</code> ({count})", escape(rule)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         html.push_str(&format!(
-            "<tr><td>{}</td><td>{operations}</td><td>{}</td><td>{elements}</td></tr>",
-            summary.turn, summary.event_count
+            "<tr><td>{}</td><td>{operations}</td><td>{}</td><td>{elements}</td><td>{}</td><td>{}</td><td>{rules}</td></tr>",
+            summary.turn, if events.is_some() { summary.event_count.to_string() } else { "Unavailable".into() },
+            summary.apparmor_audit_attempts.map_or_else(|| "Unavailable".into(), |count| count.to_string()),
+            summary.apparmor_events.map_or_else(|| "Unavailable".into(), |count| count.to_string())
         ));
     }
     html.push_str("</tbody></table></div>");
@@ -528,6 +641,8 @@ fn render_landlock_turn_section(
 
 fn landlock_turn_summaries(
     events: Option<&Vec<serde_json::Value>>,
+    apparmor_events: Option<&Vec<serde_json::Value>>,
+    apparmor_observations: Option<&Vec<serde_json::Value>>,
     operation_document: Option<&serde_json::Value>,
 ) -> Vec<LandlockTurnSummary> {
     let mut summaries = BTreeMap::<u64, LandlockTurnSummary>::new();
@@ -581,7 +696,174 @@ fn landlock_turn_summaries(
             *summary.elements.entry(element.to_owned()).or_default() += 1;
         }
     }
+    if let Some(events) = apparmor_events {
+        for event in events {
+            let Some(turn) = event.get("turn").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            let summary = summaries
+                .entry(turn)
+                .or_insert_with(|| LandlockTurnSummary {
+                    turn,
+                    ..Default::default()
+                });
+            *summary.apparmor_events.get_or_insert(0) += 1;
+            if let Some(rule) =
+                apparmor_field(event, "rule_candidate").filter(|value| !value.is_null())
+            {
+                *summary
+                    .apparmor_rules
+                    .entry(apparmor_value(Some(rule)))
+                    .or_default() += 1;
+            }
+        }
+    }
+    for observation in apparmor_observations.into_iter().flatten() {
+        if observation["metric"] != "apparmor.audit_attempts" {
+            continue;
+        }
+        let (Some(turn), Some(value)) =
+            (observation["turn"].as_u64(), observation["value"].as_f64())
+        else {
+            continue;
+        };
+        if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > u64::MAX as f64 {
+            continue;
+        }
+        summaries
+            .entry(turn)
+            .or_insert_with(|| LandlockTurnSummary {
+                turn,
+                ..Default::default()
+            })
+            .apparmor_audit_attempts = Some(value as u64);
+    }
     summaries.into_values().collect()
+}
+
+fn apparmor_field<'a>(event: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    event
+        .get("fields")
+        .and_then(|fields| fields.get(name))
+        .or_else(|| event.get(name))
+}
+
+fn apparmor_value(value: Option<&serde_json::Value>) -> String {
+    value
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| report_json(value))
+}
+
+fn render_apparmor_section(
+    document: Option<&serde_json::Value>,
+    typed: Option<&serde_json::Value>,
+    events: Option<&Vec<serde_json::Value>>,
+) -> String {
+    if document.is_none() && typed.is_none() {
+        return String::new();
+    }
+    let mut html = String::from(
+        "<h3>AppArmor observations</h3><p>Rule candidates are diagnostic suggestions, not installed policy or enforcement verdicts.</p>",
+    );
+    let status = document
+        .and_then(|value| value["status"].as_str())
+        .or_else(|| typed.and_then(|value| value["status"].as_str()))
+        .unwrap_or("Unavailable");
+    let captured = document
+        .and_then(|value| value.get("captured_hook_events"))
+        .and_then(report_count);
+    let rules = document.and_then(|value| value["candidate_rules"].as_array());
+    html.push_str(&format!(
+        "<p><strong>Status:</strong> {}. Captured hook events: {}. Candidate rules: {}. Attributed completed-turn events: {}.</p>",
+        escape(status),
+        captured.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
+        rules.map_or_else(|| "Unavailable".into(), |value| value.len().to_string()),
+        events.map_or_else(|| "Unavailable".into(), |value| value.len().to_string())
+    ));
+    if let Some(value) = document.filter(|value| value["audit_details_truncated"] == true) {
+        html.push_str(&format!(
+            "<p><strong>Partial audit details:</strong> {} of {} audit events retained; retained-detail counts exclude omitted events; full-stream time-window totals remain separate.</p>",
+            report_count(&value["retained_audit_events"]).map_or_else(|| "Unavailable".into(), |n| n.to_string()),
+            report_count(&value["audit_events"]).map_or_else(|| "Unavailable".into(), |n| n.to_string())
+        ));
+    }
+    if let Some(coverage) = document.and_then(|value| value.get("coverage")) {
+        html.push_str(&format!(
+            "<details><summary>AppArmor coverage</summary><pre>{}</pre></details>",
+            escape(&serde_json::to_string_pretty(coverage).unwrap_or_default())
+        ));
+    }
+    if let Some(rules) = rules {
+        html.push_str(&format!(
+            "<p><strong>Candidate scope:</strong> {}.</p>",
+            escape(
+                document
+                    .and_then(|value| value["candidate_rule_scope"].as_str())
+                    .unwrap_or("Unavailable")
+            )
+        ));
+        html.push_str("<details><summary>AppArmor candidate rules</summary><ol>");
+        for rule in rules {
+            html.push_str(&format!(
+                "<li><code>{}</code></li>",
+                escape(&apparmor_value(Some(rule)))
+            ));
+        }
+        html.push_str("</ol></details>");
+    }
+    if let Some(events) = events {
+        html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Hook</th><th>Operation</th><th>Class</th><th>Requested mask</th><th>Object</th><th>Actor</th><th>Profile</th><th>Namespace</th><th>Configured mode</th><th>Rule candidate</th></tr></thead><tbody>");
+        for event in events {
+            let details = [
+                "hook",
+                "operation",
+                "class",
+                "requested_mask",
+                "object",
+                "actor",
+                "profile",
+                "profile_namespace",
+                "configured_profile_mode",
+                "rule_candidate",
+            ]
+            .iter()
+            .map(|name| {
+                format!(
+                    "<td>{}</td>",
+                    escape(&apparmor_value(apparmor_field(event, name)))
+                )
+            })
+            .collect::<String>();
+            html.push_str(&format!(
+                "<tr><td>{}</td>{details}</tr>",
+                report_u64(&event["turn"])
+            ));
+        }
+        html.push_str("</tbody></table></div>");
+    }
+    if let Some(retained) = typed.and_then(|value| value["unattributed_events"].as_array()) {
+        html.push_str(&format!(
+            "<p>Retained without an exclusive turn: {}. Contained checks can contribute to time-window totals even when causal ownership is unknown; crossing or outside checks do not.</p>",
+            retained.len()
+        ));
+        if !retained.is_empty() {
+            html.push_str("<details><summary>Unassigned AppArmor checks</summary><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Hook</th><th>Entry (ns)</th><th>Exit (ns)</th><th>Reason</th><th>Adjacent turns</th></tr></thead><tbody>");
+            for event in retained {
+                html.push_str(&format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    report_u64(&event["id"]),
+                    escape(&apparmor_value(apparmor_field(event, "hook"))),
+                    report_u64(&event["start_ns"]),
+                    report_u64(&event["end_ns"]),
+                    escape(&apparmor_value(event.get("reason"))),
+                    escape(&report_json(event.get("adjacent_turns")))
+                ));
+            }
+            html.push_str("</tbody></table></div></details>");
+        }
+    }
+    html
 }
 
 fn landlock_turn_qualification(status: &str, source: &serde_json::Value) -> &'static str {
@@ -647,6 +929,11 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         1,
     );
     html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Agent turn measurements</h1><p>Complete same-clock observations inside raw lifecycle turns are exclusive per-turn evidence. A collector explicitly opted into phase enrichment can additionally attribute first and final edge observations inside a validated controller/adapter outer envelope; raw lifecycle turns are never rewritten. Crossing and interior-gap evidence remains retained without invented allocation; missing values are unavailable.</p></header>");
+    if landlock_report_file(prepared).is_some() {
+        html.push_str(
+            "<section><a href=\"landlock-analysis-report.html\">Interface analysis</a></section>",
+        );
+    }
     if let [row] = prepared.data.rows.as_slice() {
         html.push_str(&format!(
             "<section><p>{} · {} · replica {}</p></section>",
@@ -747,7 +1034,7 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                     .as_array()
                     .filter(|events| !events.is_empty())
                 {
-                    html.push_str("<details><summary>Retained non-exclusive events</summary><p>These admitted events are preserved but not charged to a single turn. `crosses-turn-boundary` names an operation touching two completed turns; `outside-completed-turn` is within the agent execution capture but falls in no completed turn.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Reason</th><th>Adjacent turns</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
+                    html.push_str("<details><summary>Retained non-exclusive events</summary><p>These admitted events are preserved but not charged to a single turn. `crosses-turn-boundary` names an operation touching two completed turns; `outside-completed-turn` is within the agent execution capture but falls in no completed turn; `causal-turn-unknown` is contained in a turn window but its causal owner is unknown.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Reason</th><th>Adjacent turns</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
                     for event in events {
                         html.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
                             event["id"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
@@ -1181,6 +1468,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_collector_receipt_suppresses_stale_analysis() {
+        let mut documents = BTreeMap::new();
+        documents.insert(
+            "apparmor-analysis".into(),
+            serde_json::json!({"status":"attached-symbol-observations","observations":[{"id":1}]}),
+        );
+        assert_eq!(
+            usable_collector_document(&documents, "apparmor", "apparmor-analysis").unwrap()["observations"]
+                [0]["id"],
+            1
+        );
+        documents.insert("apparmor".into(), serde_json::json!({"status":"failed"}));
+        let selected =
+            usable_collector_document(&documents, "apparmor", "apparmor-analysis").unwrap();
+        assert_eq!(selected["status"], "failed");
+        assert!(selected.get("observations").is_none());
+        documents.insert("apparmor".into(), serde_json::json!({"status":"completed"}));
+        assert_eq!(
+            usable_collector_document(&documents, "apparmor", "apparmor-analysis").unwrap()["observations"]
+                [0]["id"],
+            1
+        );
+        documents.remove("apparmor-analysis");
+        assert_eq!(
+            usable_collector_document(&documents, "apparmor", "apparmor-analysis").unwrap()["status"],
+            "completed"
+        );
+    }
+
+    #[test]
+    fn apparmor_report_exposes_truncated_event_details() {
+        let partial = serde_json::json!({
+            "status":"partial-audit-details", "audit_details_truncated":true,
+            "retained_audit_events":4096, "audit_events":5000
+        });
+        let html = render_apparmor_section(Some(&partial), None, None);
+        assert!(html.contains("4096 of 5000 audit events retained"));
+        assert!(html.contains("retained-detail counts exclude omitted events; full-stream time-window totals remain separate"));
+        let complete = serde_json::json!({"audit_details_truncated":false});
+        assert!(
+            !render_apparmor_section(Some(&complete), None, None).contains("Partial audit details")
+        );
+    }
+
+    #[test]
+    fn apparmor_retained_details_do_not_contradict_window_totals() {
+        let typed =
+            serde_json::json!({"unattributed_events":[{"id":1,"reason":"causal-turn-unknown"}]});
+        let html = render_apparmor_section(None, Some(&typed), None);
+        assert!(html.contains("Contained checks can contribute to time-window totals"));
+        assert!(html.contains("causal ownership is unknown"));
+        assert!(!html.contains("These checks are not included in the per-turn counts"));
+    }
+
+    #[test]
     fn landlock_report_distinguishes_complete_core_evidence_from_diagnostics() {
         let complete = serde_json::json!({"collector":"landlock"});
         let observed_complete = serde_json::json!({"status":"observed-complete"});
@@ -1227,7 +1569,7 @@ mod tests {
             ],
             "observed_operations":[{"turn":1,"kind":"other","evidence":"observed"}]
         });
-        let summaries = landlock_turn_summaries(Some(&events), Some(&operations));
+        let summaries = landlock_turn_summaries(Some(&events), None, None, Some(&operations));
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].turn, 1);
         assert_eq!(
@@ -1258,7 +1600,7 @@ mod tests {
             "status":"unavailable",
             "semantic_operations":[{"turn":1,"kind":"filesystem.read"}]
         });
-        let summaries = landlock_turn_summaries(Some(&events), Some(&operations));
+        let summaries = landlock_turn_summaries(Some(&events), None, None, Some(&operations));
         assert_eq!(summaries.len(), 1);
         assert!(summaries[0].operations.is_empty());
         assert_eq!(summaries[0].event_count, 1);
@@ -1271,7 +1613,7 @@ mod tests {
             "semantic_operations":[{"turn":1,"kind":"filesystem.write"}],
             "unassigned_proxy_observations":[{"kind":"tool.call"}]
         });
-        let summaries = landlock_turn_summaries(None, Some(&operations));
+        let summaries = landlock_turn_summaries(None, None, None, Some(&operations));
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].operations, ["filesystem.write"]);
     }
@@ -1291,11 +1633,47 @@ mod tests {
             ],
             "unassigned_proxy_observations":[{"kind":"tool.call"}]
         });
-        let html = render_landlock_turn_section(Some(&events), Some(&operations));
+        let html = render_landlock_turn_section(Some(&events), None, None, Some(&operations));
         assert!(html.contains("Per-turn semantic operations and Landlock-restrictable elements"));
         assert!(html.contains("<code>filesystem.read</code>"));
         assert!(html.contains("<code>landlock_access_fs_read_file</code> (1)"));
         assert!(!html.contains("tool.call"));
+    }
+
+    #[test]
+    fn apparmor_turn_counts_do_not_change_landlock_attribution() {
+        let landlock = vec![
+            serde_json::json!({"turn": 1, "fields": {"interfaces": ["landlock_access_fs_read_file"]}}),
+        ];
+        let apparmor = vec![
+            serde_json::json!({"turn": 1, "fields": {"rule_candidate": "/tmp/* r,"}}),
+            serde_json::json!({"turn": 2, "rule_candidate": "/tmp/* w,"}),
+        ];
+        let summaries = landlock_turn_summaries(Some(&landlock), Some(&apparmor), None, None);
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].event_count, 1);
+        assert_eq!(summaries[0].elements["landlock_access_fs_read_file"], 1);
+        assert_eq!(summaries[0].apparmor_events, Some(1));
+        assert_eq!(summaries[0].apparmor_rules["/tmp/* r,"], 1);
+        assert_eq!(summaries[1].event_count, 0);
+        assert_eq!(summaries[1].apparmor_rules["/tmp/* w,"], 1);
+        let html = render_landlock_turn_section(Some(&landlock), Some(&apparmor), None, None);
+        assert!(html.contains("<code>landlock_access_fs_read_file</code> (1)"));
+        assert!(html.contains("<code>/tmp/* r,</code> (1)"));
+    }
+
+    #[test]
+    fn apparmor_stream_counts_are_reported_separately_from_retained_details() {
+        let details = vec![serde_json::json!({"turn":1})];
+        let observations = vec![serde_json::json!({
+            "turn":1,"metric":"apparmor.audit_attempts","value":52.0
+        })];
+        let summaries = landlock_turn_summaries(None, Some(&details), Some(&observations), None);
+        assert_eq!(summaries[0].apparmor_events, Some(1));
+        assert_eq!(summaries[0].apparmor_audit_attempts, Some(52));
+        let html = render_landlock_turn_section(None, Some(&details), Some(&observations), None);
+        assert!(html.contains("AppArmor audit attempts (time window)"));
+        assert!(html.contains("<td>52</td><td>1</td>"));
     }
 
     #[test]

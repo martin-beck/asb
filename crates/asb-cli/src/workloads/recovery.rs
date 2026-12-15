@@ -353,6 +353,7 @@ mod tests {
             fixture.reference.dataset.clone(),
             &super::super::PreparationContext {
                 cpu_allocation: None,
+                apparmor_complain: false,
                 native_snapshot_record: false,
                 expected_material_sha256: None,
                 retain_recorded_material: false,
