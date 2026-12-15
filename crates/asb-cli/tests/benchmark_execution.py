@@ -154,7 +154,7 @@ class API:
         return {"Pid": self.pid, "Running": not self.completed,
                 "ExitCode": (137 if self.hang else self.status) if self.completed else None}
     def put_archive(self, container_id, path, data):
-        assert container_id == self.container.id and path == "/tmp" and isinstance(data, bytes)
+        assert container_id == self.container.id and path in ("/tmp", "/opt/asb-private/attempt") and isinstance(data, bytes)
         self.releases.append(data)
         self.container.events.append("release")
         self.container.resumed = True
@@ -686,6 +686,83 @@ class ExecutionTests(unittest.TestCase):
         workspace.close()
         self.assertEqual(container.events.count("remove"), 1)
 
+    def test_snapshot_replay_probe_uses_private_gate_outside_task_tmp(self):
+        workspace, container, api, _ = self.workspace()
+        destinations = []
+        put_archive = api.put_archive
+        def capture(container_id, path, data):
+            destinations.append(path)
+            return put_archive(container_id, path, data)
+        api.put_archive = capture
+        with workspace:
+            workspace.execute(["agent"], {"PATH":"/fixture/bin"}, private_gate=True)
+        self.assertRegex(api.calls[0]["environment"]["ASB_GATE_RELEASE"],
+                         r"^/opt/asb-private/attempt/\.asb-gate-release-[0-9a-f]{32}$")
+        self.assertNotIn("ASB_FS_REPLAY_SOCKET", api.calls[0]["environment"])
+        self.assertEqual(destinations, ["/opt/asb-private/attempt"])
+
+    def test_snapshot_application_gate_releases_outside_task_tmp(self):
+        for marker in ("ASB_FS_MARKER_SOCKET", "ASB_FS_REPLAY_SOCKET"):
+            with self.subTest(marker=marker):
+                workspace, _container, api, _ = self.workspace()
+                destinations = []
+                put_archive = api.put_archive
+                def capture(container_id, path, data):
+                    destinations.append(path)
+                    return put_archive(container_id, path, data)
+                api.put_archive = capture
+                with workspace:
+                    workspace.execute(["/opt/asb-runtime/asb", "__asb-agent"],
+                                      {marker:"/opt/asb-private/snapshot.sock"}, gate="application", private_gate=True)
+                self.assertEqual(destinations, ["/opt/asb-private/attempt"])
+
+    def test_snapshot_environment_does_not_select_private_gate(self):
+        workspace, _container, api, _ = self.workspace()
+        destinations = []
+        put_archive = api.put_archive
+        def capture(container_id, path, data):
+            destinations.append(path)
+            return put_archive(container_id, path, data)
+        api.put_archive = capture
+        with workspace:
+            workspace.execute(["agent"], {"ASB_FS_REPLAY_SOCKET":"/fixture"})
+        self.assertEqual(destinations, ["/tmp"])
+
+    def test_private_gate_rejects_non_boolean_selector(self):
+        workspace, _container, _api, _ = self.workspace()
+        with workspace, self.assertRaisesRegex(RUNTIME.ExecutionError, "invalid execution gate location"):
+            workspace.execute(["agent"], private_gate="yes")
+
+    def test_all_workload_checked_adapters_forward_private_gate_for_metadata(self):
+        sys.path.insert(0, str(SOURCE.parent))
+        import asb_harbor
+        import asb_terminal_bench_1
+        import asb_swebench_task
+        for task_class in (asb_harbor.HarborTask, asb_terminal_bench_1.TerminalBenchTask,
+                           asb_swebench_task.SweBenchTask):
+            with self.subTest(adapter=task_class.__name__):
+                workspace, _container, api, _ = self.workspace()
+                task=object.__new__(task_class)
+                task.workspace=workspace;task.cancelled=None;task.preparing_repository=False
+                destinations=[]
+                original=api.put_archive
+                def capture(container_id, path, data):
+                    destinations.append(path)
+                    return original(container_id,path,data)
+                api.put_archive=capture
+                with workspace:
+                    task.checked(['cat','/opt/asb-private/attempt/agent-result.json'], private_gate=True)
+                self.assertEqual(destinations,['/opt/asb-private/attempt'])
+
+    def test_gate_release_rejects_unowned_or_malformed_paths(self):
+        container = SimpleNamespace(id="owned")
+        api = SimpleNamespace(put_archive=lambda **_kwargs:self.fail("unexpected archive"))
+        for path in ("/tmp/../.asb-gate-release-"+"a"*32,
+                     "/opt/asb-private/attempt/sub/.asb-gate-release-"+"a"*32,
+                     "/opt/asb-private/attempt/.asb-gate-release-"+"A"*32):
+            with self.subTest(path=path), self.assertRaisesRegex(RUNTIME.ExecutionError, "invalid"):
+                RUNTIME.release_gate(api,container,path)
+
     def test_gate_setup_and_resume_use_the_shared_control_plane_section(self):
         workspace, _, _, _ = self.workspace()
         sections = []
@@ -940,10 +1017,17 @@ class ExecutionTests(unittest.TestCase):
 
     def test_application_gate_preserves_self_contained_adapter_driver(self):
         workspace, _container, api, _ = self.workspace()
+        destinations = []
+        put_archive = api.put_archive
+        def capture(container_id, path, data):
+            destinations.append(path)
+            return put_archive(container_id, path, data)
+        api.put_archive = capture
         with workspace:
             self.assertEqual(workspace.execute(["/opt/asb/asb", "__asb-agent"], gate="application")["exit_code"], 0)
             self.assertEqual(api.calls[0]["cmd"], ["/opt/asb/asb", "__asb-agent"])
             self.assertNotIn("ASB_GATE_RELEASE", api.calls[0]["environment"])
+        self.assertEqual(destinations, ["/tmp"])
 
     def alternate_transport(self, api, targets=None, status=7):
         transports = []

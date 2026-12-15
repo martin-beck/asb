@@ -372,10 +372,52 @@ def settle_on_exit(supervisor, exc_type, exc, traceback):
     return False
 
 
+def container_generation(container):
+    container.reload()
+    state = container.attrs.get('State', {})
+    pid, started = state.get('Pid'), state.get('StartedAt')
+    if state.get('Running') is not True or type(pid) is not int or pid <= 1 or not started:
+        raise ExecutionError('snapshot task container is not running')
+    return pid, started
+
+
+def check_custody(container, initial, processes, python, command):
+    """Reject a reset, dead controller, or unresponsive marker service."""
+    if container_generation(container) != initial or any(process is None or process.poll() is not None for process in processes):
+        raise ExecutionError('snapshot custody was interrupted before agent launch; retry this attempt')
+    probe = ('import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(5); '
+             's.connect("/opt/asb-private/snapshot.sock"); s.sendall(b"health\\n"); '
+             'response=s.makefile("rb").readline(16); s.close(); '
+             'raise SystemExit(0 if response == b"READY\\n" else 1)')
+    try:
+        # Empty the container environment without putting inherited values on
+        # argv. The staged launcher supplies PYTHONHOME and its own loader.
+        result = subprocess.run(list(command) + ['exec', '--user', '0', container.id,
+                                'env', '-i', python, '-B', '-S', '-c', probe],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=15, check=False)
+    except BaseException as error:
+        # A killed Docker CLI is not evidence that its in-container exec died.
+        # Tear down the owned container before allowing snapshot settlement.
+        try:
+            container.kill()
+            container.wait(timeout=125)
+        except Exception as cleanup:
+            raise ExecutionError('snapshot marker probe cleanup is unconfirmed; preserve this incomplete attempt') from cleanup
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            raise
+        raise ExecutionError('snapshot marker service could not be checked before agent launch; retry this attempt') from error
+    if result.returncode != 0:
+        raise ExecutionError('snapshot marker service is unavailable before agent launch; retry this attempt')
+    if container_generation(container) != initial or any(process.poll() is not None for process in processes):
+        raise ExecutionError('snapshot custody was interrupted before agent launch; retry this attempt')
+
+
 class GuestSnapshot:
     def __init__(self, task, tools, owner, docker_command, deadline, replay=False, extra_roots=(), direct_send=False, target='/testbed'):
         self.task=task;self.docker_command=list(docker_command);self.process=None
         tools = required_tools(tools)
+        self.python = tools['python3']
         self.replay=replay
         self.roots=(target, *extra_roots)
         self.mutation_baseline=None
@@ -389,6 +431,7 @@ class GuestSnapshot:
             files.append((name,(Path(__file__).parent/name).read_bytes(),0o600))
         upload(task.workspace.container,'/opt/asb-private',files,temporary_dir=task.artifacts,owner=owner)
         container=task.workspace.container.id
+        self.initial = container_generation(task.workspace.container)
         args=self.docker_command+['exec','--user','0','-i',container,
             'env','PYTHONDONTWRITEBYTECODE=1',tools['python3'],
             '/opt/asb-private/asb_snapshot_guest.py','--target',target,
@@ -419,12 +462,16 @@ class GuestSnapshot:
             self.abort()
             raise
 
+    def check(self):
+        check_custody(self.task.workspace.container, self.initial, (self.process,), self.python, self.docker_command)
+
     def abort(self):
         if self.process is not None and self.process.poll() is None:
             self.process.stdin.close()
             try:self.process.wait(timeout=60)
             except subprocess.TimeoutExpired:
                 self.process.kill();self.process.wait()
+        self.process = None
         self.log.close()
 
     def close(self):

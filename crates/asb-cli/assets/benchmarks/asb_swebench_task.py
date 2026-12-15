@@ -391,7 +391,7 @@ class SweBenchTask:
             self.preparing_repository = False
 
     def checked(self, argv, output_limit=256 * 1024, environment=None, timeout=None, description=None,
-                preparation_budget=None):
+                preparation_budget=None, private_gate=False):
         if timeout is None:
             # Staging and submission helpers run outside repository setup but
             # still precede or follow the agent's separately timed execution.
@@ -399,6 +399,8 @@ class SweBenchTask:
             timeout = _REPOSITORY_COMMAND_SECONDS
         options = {"environment": environment, "timeout": timeout,
                    "output_limit": output_limit, "cancelled": self.cancelled}
+        if private_gate:
+            options["private_gate"] = True
         if preparation_budget is None:
             preparation_budget = getattr(self, "_asb_preparation_budget", None)
         if preparation_budget is not None:
@@ -440,11 +442,13 @@ class SweBenchTask:
         # Only PATH is passed to the probe: provider credentials and HOME must
         # never enter probe output or be overwritten by conda activation.
         probe_environment = {"PATH": environment["PATH"]} if "PATH" in environment else None
+        private_gate = getattr(self, '_asb_snapshot_supervisor', None) is not None
+        gate_options = {"private_gate": True} if private_gate else {}
         output = probe(["/bin/bash", "-c",
             'source /opt/miniconda3/bin/activate "$1" >/dev/null && '
             'printf "%s\\0%s\\0%s\\0%s\\0" "$PATH" "$CONDA_PREFIX" "$CONDA_DEFAULT_ENV" "$CONDA_SHLVL"',
             "asb-swe-env", CONTAINER_ENV_NAME], environment=probe_environment, timeout=remaining(),
-                              preparation_budget=preparation_budget)
+                              preparation_budget=preparation_budget, **gate_options)
         try:
             fields = output.decode("utf-8").split("\0")
             if len(fields) != 5 or fields[-1] or not all(fields[:4]):
@@ -455,7 +459,8 @@ class SweBenchTask:
         except (UnicodeDecodeError, ValueError):
             raise ExecutionError("SWE-bench task environment activation returned invalid metadata") from None
         timestamp = probe(["git", "show", "-s", "--format=%ct", self.row["base_commit"]],
-                                 timeout=remaining(), preparation_budget=preparation_budget).strip()
+                                 timeout=remaining(), preparation_budget=preparation_budget,
+                                 **gate_options).strip()
         if not re.fullmatch(rb"[0-9]{1,12}", timestamp):
             raise ExecutionError("SWE-bench base commit timestamp is invalid")
         result = dict(environment, PATH=path, CONDA_PREFIX=prefix,

@@ -759,7 +759,7 @@ def stage_python_package_tree(task, tree, tools, selected):
     task.checked(["test", "-x", venv + "/bin/" + executable])
 
 
-def prepare_agent(task, request, cancelled, resources=None, relays=None, preparation_budget=None):
+def prepare_agent(task, request, cancelled, resources=None, relays=None, preparation_budget=None, preparation_stage=None):
     """Install the exact selected client independently of provider execution."""
     guest = request.get("request")
     if not isinstance(guest, dict):
@@ -875,6 +875,32 @@ def prepare_agent(task, request, cancelled, resources=None, relays=None, prepara
     for relay in relays:
         relay.check()
     task._asb_refresh_endpoint_relays_before_launch = refresh_endpoint_relays_before_launch
+    task._asb_snapshot_supervisor = None
+    task._asb_prepared_environment = None
+    # Workload probes may reset the container on timeout. Complete them before
+    # snapshot custody starts, so a retry cannot strand its marker socket.
+    prepare_environment = getattr(task, 'agent_environment', None)
+    snapshot = getattr(task, 'snapshot', False)
+    replay = snapshot and task.tool_mode == 'replay'
+    if snapshot and not replay and prepare_environment is not None:
+        if preparation_stage is not None:
+            preparation_stage[0] = 'agent-environment'
+        original_environment = dict(environment)
+        environment = prepare_environment(environment, preparation_budget)
+        task._asb_prepared_environment = {
+            key: value for key, value in environment.items()
+            if key not in original_environment or original_environment[key] != value
+        }
+    if snapshot:
+        # A refreshed relay changes project.toml. Do it before the snapshot
+        # seals that file, then fail closed if this relay dies later.
+        prepared_environment = environment
+        fresh_guest, fresh_environment = refresh_endpoint_relays_before_launch()
+        guest = dict(guest, **fresh_guest)
+        environment = dict(prepared_environment, **fresh_environment)
+        environment.update(task._asb_prepared_environment or {})
+        for relay in relays:
+            relay.check()
     snapshot_requested = os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT') == '1'
     if snapshot_requested and not getattr(task, 'snapshot', False):
         raise ExecutionError('snapshot workspace was requested but the workload did not provision snapshot storage and a guest mount')
@@ -885,12 +911,14 @@ def prepare_agent(task, request, cancelled, resources=None, relays=None, prepara
             raise ExecutionError('experimental snapshot preparation needs staged filesystem tools and project Python')
         from asb_docker import docker_command
         from asb_snapshot_control import settle_on_exit
-        replay = task.tool_mode == 'replay'
         if replay and not any(item['target'] == 'workspace-snapshots.tar' for item in request.get('private_inputs', [])):
             raise ExecutionError('snapshot replay archive is missing from the selected cassette')
         if replay:
             # The staging step has verified these exact bytes while copying.
             guest['snapshot_archive_sha256'] = next(item['sha256'] for item in request['private_inputs'] if item['target'] == 'workspace-snapshots.tar')
+        # A private gate cannot create its own parent directory. Prepare it
+        # before replay restores /tmp, and before record seals its baseline.
+        task.checked(['mkdir', '-p', '/opt/asb-private/attempt'])
         extra_roots = snapshot_capture_roots(
             os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ROOTS'),
             task,
@@ -902,8 +930,16 @@ def prepare_agent(task, request, cancelled, resources=None, relays=None, prepara
             replay=replay, extra_roots=tuple(extra_roots),
             independent_custody=os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_CUSTODY') == '1'))
         resources.push(lambda exc_type, exc, traceback: settle_on_exit(supervisor, exc_type, exc, traceback))
+        task._asb_snapshot_supervisor = supervisor
         environment['ASB_FS_REPLAY_SOCKET' if replay else 'ASB_FS_MARKER_SOCKET']='/opt/asb-private/snapshot.sock'
         guest['snapshot_private_mount'] = True
+        if replay and prepare_environment is not None:
+            if preparation_stage is not None:
+                preparation_stage[0] = 'agent-environment'
+            supervisor.check()
+            verified_environment = prepare_environment(environment, preparation_budget)
+            supervisor.check()
+            environment = verified_environment
     return guest,environment
 
 
@@ -1015,12 +1051,11 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
     if request.get("network") and getattr(task, 'tool_mode', None) == 'replay':
         raise ExecutionError('replay cannot attach an external task network')
     preparation_stage[0] = "guest-setup"
-    guest,environment = prepare_agent(task,request,cancelled,resources,relays,preparation_budget)
-    # The workload may select an already-prepared runtime for the client.
-    # Do this after installation so its Python and tools remain independent.
-    prepare_environment = getattr(task, "agent_environment", None)
-    if prepare_environment is not None:
-        preparation_stage[0] = "agent-environment"
+    task._asb_snapshot_supervisor = None
+    guest,environment = prepare_agent(task,request,cancelled,resources,relays,preparation_budget,preparation_stage)
+    prepare_environment = getattr(task, 'agent_environment', None)
+    if not getattr(task, 'snapshot', False) and prepare_environment is not None:
+        preparation_stage[0] = 'agent-environment'
         environment = prepare_environment(environment, preparation_budget)
     if preparation_budget is not None:
         preparation_budget.remaining()
@@ -1095,6 +1130,9 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
     if lifetime_options:
         lifetime_options["on_execution_end"] = finish_execution
     def attach(target):
+        supervisor = getattr(task, '_asb_snapshot_supervisor', None)
+        if supervisor is not None:
+            supervisor.check()
         if request.get("measure_target", False):
             # The task execution lock is already held while the gate is
             # stopped. This read-only control probe must not recursively start
@@ -1121,13 +1159,21 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
             on_output(stream, chunk)
     preparation_stage[0] = "agent-launch-gate"
     refresh_relays = getattr(task, "_asb_refresh_endpoint_relays_before_launch", None)
-    if refresh_relays is not None:
+    if refresh_relays is not None and not getattr(task, 'snapshot', False):
         prepared_guest = guest
         prepared_environment = environment
         fresh_guest,fresh_environment = refresh_relays()
         guest = dict(prepared_guest, **fresh_guest)
         environment = dict(prepared_environment, **fresh_environment)
+        environment.update(getattr(task, '_asb_prepared_environment', None) or {})
         environment = dict(environment, ASB_GUEST_AGENT_REQUEST=json.dumps(guest))
+    elif getattr(task, 'snapshot', False):
+        for relay in relays:
+            relay.check()
+    supervisor = getattr(task, '_asb_snapshot_supervisor', None)
+    if supervisor is not None:
+        supervisor.check()
+    gate_options = {"private_gate": True} if getattr(task, 'snapshot', False) else {}
     result = task.workspace.execute(["/opt/asb-runtime/asb", "__asb-agent"], environment=environment,
                                     timeout=request.get("timeout", getattr(task, "agent_timeout", 900)), output_limit=256 * 1024,
                                     gate="application", before_resume=attach,
@@ -1136,7 +1182,7 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
                                     on_output=agent_output, cancelled=ForwardingCancellation(cancelled, relays),
                                     transport_factory=transport, on_release_accepted=on_release_accepted,
                                     on_activation_accepted=on_activation_accepted,
-                                    **lifetime_options)
+                                    **lifetime_options, **gate_options)
     finish_execution(result)
     # A timed-out/cancelled owned guest is torn down together with its private
     # relay.  Preserve the primary execution outcome for evaluation instead
@@ -1148,7 +1194,9 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
                    "output_truncated", "elapsed_seconds", "preparation_seconds", "target"]}
     try:
         if not result.get("workload_processes_retained"):
-            metadata = task.checked(["cat", "/opt/asb-private/attempt/agent-result.json"], output_limit=1024 * 1024)
+            gate_options = {"private_gate": True} if getattr(task, 'snapshot', False) else {}
+            metadata = task.checked(["cat", "/opt/asb-private/attempt/agent-result.json"],
+                                    output_limit=1024 * 1024, **gate_options)
             result["metadata"] = json.loads(metadata)
         if not isinstance(result["metadata"], dict):
             raise ExecutionError("guest result is not a structured record")

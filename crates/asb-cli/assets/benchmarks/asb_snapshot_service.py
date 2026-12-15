@@ -387,6 +387,12 @@ class _Handler(socketserver.StreamRequestHandler):
     def handle(self):
         try:
             line = self.rfile.readline(256)
+            if line == b'health\n':
+                with self.server.snapshots.lock:
+                    if self.server.snapshots.closed or self.server.snapshots.failed:
+                        raise RuntimeError('snapshot service is not active')
+                    self.wfile.write(b'READY\n')
+                return
             match = _MARKER.fullmatch(line)
             if match is None:
                 self.server.snapshots.invalidate()

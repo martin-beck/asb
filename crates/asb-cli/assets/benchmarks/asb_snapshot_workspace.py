@@ -1,10 +1,37 @@
 """Experimental snapshot workspace provisioner for a disposable guest or VM."""
-from pathlib import Path
+import errno
 import fcntl
 import json
 import os
+from pathlib import Path
 import stat
+import struct
 import subprocess
+
+
+def require_loop_device(info, number):
+    if not stat.S_ISBLK(info.st_mode) or info.st_rdev != os.makedev(7, number):
+        raise RuntimeError('snapshot loop node is not the expected block device')
+
+
+def configure_loop(node, image, number):
+    """Atomically attach the owned image with kernel autoclear enabled."""
+    device = os.open(node, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        require_loop_device(os.fstat(device), number)
+        backing = os.open(image, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            # Linux loop_config: fd, block size, loop_info64, reserved[8].
+            config = struct.pack('=II5Q4I64s64s32s2Q8Q', backing, 0,
+                                 0, 0, 0, 0, 0, 0, 0, 0, 4,
+                                 b'', b'', b'', 0, 0, *([0] * 8))
+            fcntl.ioctl(device, 0x4C0A, config)
+        finally:
+            os.close(backing)
+    except BaseException:
+        os.close(device)
+        raise
+    return device
 
 
 def replay_roots(baseline, target, extras):
@@ -92,21 +119,22 @@ class SnapshotWorkspace:
                         os.mknod(node, stat.S_IFBLK | 0o600, os.makedev(7, number))
                     except FileExistsError:
                         pass
+                require_loop_device(node.lstat(), number)
                 try:
-                    subprocess.run(['losetup', str(node), str(self.image)], check=True,
-                                   stderr=subprocess.PIPE, timeout=60,
-                                   env=dict(os.environ, LC_ALL='C'))
-                except subprocess.CalledProcessError as error:
-                    if b'busy' in (error.stderr or b'').lower() and attempt < 31:
+                    device = configure_loop(node, self.image, number)
+                except OSError as error:
+                    if error.errno == errno.EBUSY and attempt < 31:
                         continue
+                    if error.errno in (errno.ENOTTY, errno.EOPNOTSUPP, errno.EINVAL):
+                        raise RuntimeError('snapshot workspace requires atomic loop autoclear support; use a Linux kernel with LOOP_CONFIGURE') from error
                     raise
-                self.loop = str(node)
                 break
-            if not self.loop.startswith('/dev/loop') or not self.loop[9:].isdigit():
-                raise RuntimeError('snapshot loop device result is invalid')
-            self.mountpoint.mkdir(parents=True, exist_ok=False)
-            subprocess.run(['mount', '-t', 'btrfs', self.loop, str(self.mountpoint)], check=True, timeout=60)
-            self.mounted = True
+            try:
+                self.mountpoint.mkdir(parents=True, exist_ok=False)
+                subprocess.run(['mount', '-t', 'btrfs', str(node), str(self.mountpoint)], check=True, timeout=60)
+                self.mounted = True
+            finally:
+                os.close(device)
             workspace = self.mountpoint/'workspace'
             if not seed:
                 return workspace

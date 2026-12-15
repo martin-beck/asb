@@ -10,7 +10,7 @@ import time
 from asb_execution import ExecutionError, verify_container_cpu_set
 from asb_snapshot_control import (capture_mutation_baseline, required_tools,
                                   require_captured_container_state, require_runtime_identity,
-                                  runtime_identity, _new_identity_witness)
+                                  runtime_identity, _new_identity_witness, check_custody)
 from asb_resources import owned_resource
 from asb_staging import upload
 
@@ -41,6 +41,7 @@ class IndependentSnapshot:
         self.runtime_identity_key = None
         self.runtime_identity_witness = None
         tools = required_tools(tools)
+        self.python = tools['python3']
         self.preparer = self.process = self.sidecar = None
         self.initial = None
         self.log = (task.artifacts/'snapshot-supervisor.log').open('wb')
@@ -119,6 +120,10 @@ class IndependentSnapshot:
         if resource is not None:
             resource.remove(force=False)
         self.sidecar = None
+
+    def check(self):
+        check_custody(self.task.workspace.container, self.initial,
+                      (self.preparer, self.process), self.python, self.command)
 
     def abort(self):
         failures = []
