@@ -245,6 +245,14 @@ def retain_source_image(client, source_image, image_id, image, material_sha256):
             raise ExecutionError("retained source image identity changed")
 
 class SweBenchTask:
+    def snapshot_capture_roots(self):
+        """Include the task image's mutable Python environment and scratch."""
+        if self.tool_mode == "replay":
+            # The sealed archive owns its ordered roots. Older recordings may
+            # predate these defaults and must replay with their original scope.
+            return []
+        return ["/opt/miniconda3", "/tmp"]
+
     def __init__(self, client, catalog_path, task_id, artifacts, tool_mode="none", snapshot=False):
         if tool_mode not in ("none", "record", "replay"):
             raise ValueError("unsupported workload tool mode")

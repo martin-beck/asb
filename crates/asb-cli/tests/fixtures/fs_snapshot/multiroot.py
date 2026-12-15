@@ -15,13 +15,14 @@ import tarfile
 PROJECT = Path(__file__).resolve().parents[5]
 GUEST = PROJECT/'crates/asb-cli/assets/benchmarks/asb_snapshot_guest.py'
 ROOT = Path(os.environ['ASB_MULTIROOT_FIXTURE_DIR']).resolve()
-TARGET, TEMPORARY = ROOT/'task', ROOT/'temporary'
+TARGET, TEMPORARY, ENVIRONMENT = ROOT/'task', ROOT/'temporary', ROOT/'python-environment'
 
 
 def start(label, archive=None):
     directory = ROOT/label
     directory.mkdir()
     args = [sys.executable, str(GUEST), '--target', str(TARGET), '--extra-root', str(TEMPORARY),
+            '--extra-root', str(ENVIRONMENT),
             '--root', str(directory/'storage'), '--socket', str(directory/'marker'),
             '--output', str(directory/'streams'), '--btrfs', '/usr/bin/btrfs',
             '--mkfs', '/usr/sbin/mkfs.btrfs', '--rsync', '/usr/bin/rsync',
@@ -56,10 +57,16 @@ def replica(label):
     try:
         assert (TARGET/'file').read_text() == 'before'
         assert (TEMPORARY/'file').read_text() == 'before'
+        assert (ENVIRONMENT/'package').read_text() == 'before'
+        assert (ENVIRONMENT/'removed').exists()
         marker(directory, 'end')
         assert (TARGET/'file').read_text() == 'workspace after'
         assert (TEMPORARY/'file').read_text() == 'temporary after'
+        assert (TEMPORARY/'created').read_text() == 'reusable scratch'
+        assert (ENVIRONMENT/'package').read_text() == 'installed package'
+        assert not (ENVIRONMENT/'removed').exists()
         (TEMPORARY/'replica').write_text(label)
+        (TEMPORARY/'replica').unlink()
         stop(process)
     finally:
         if process.poll() is None:
@@ -73,13 +80,17 @@ def main():
         replica(sys.argv[2])
         return
     ROOT.mkdir(exist_ok=False)
-    TARGET.mkdir(); TEMPORARY.mkdir()
+    TARGET.mkdir(); TEMPORARY.mkdir(); ENVIRONMENT.mkdir()
     (TARGET/'file').write_text('before'); (TEMPORARY/'file').write_text('before')
+    (ENVIRONMENT/'package').write_text('before'); (ENVIRONMENT/'removed').write_text('before')
     directory, process = start('record')
     try:
         marker(directory, 'begin')
         (TARGET/'file').write_text('workspace after')
         (TEMPORARY/'file').write_text('temporary after')
+        (TEMPORARY/'created').write_text('reusable scratch')
+        (ENVIRONMENT/'package').write_text('installed package')
+        (ENVIRONMENT/'removed').unlink()
         marker(directory, 'end')
         stop(process)
     finally:
