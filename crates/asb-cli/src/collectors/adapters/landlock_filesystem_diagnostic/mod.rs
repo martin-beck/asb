@@ -527,6 +527,9 @@ impl CollectorAdapter for LandlockCollector {
         let (events, clock) = {
             let state = session.state::<State>();
             let state = state.borrow();
+            if !state.enabled {
+                return Vec::new();
+            }
             (state.events.clone(), state.clock.clone())
         };
         let result: Result<Vec<turns::Event>, String> = (|| {
@@ -557,6 +560,9 @@ impl CollectorAdapter for LandlockCollector {
         let (events, clock) = {
             let state = session.state::<State>();
             let state = state.borrow();
+            if !state.enabled {
+                return Vec::new();
+            }
             (state.events.clone(), state.clock.clone())
         };
         let result: Result<Vec<turns::UnattributedEvent>, String> = (|| {
@@ -770,6 +776,9 @@ fn core_turn_events(
     let (events, clock) = {
         let state = session.state::<CoreState>();
         let mut state = state.borrow_mut();
+        if !state.enabled {
+            return Vec::new();
+        }
         let clock =
             turns::qualified_turn_clock(state.clock.as_ref(), boundaries.kernel_monotonic_clock());
         state.turn_clock = clock.clone();
@@ -805,6 +814,9 @@ fn core_turn_unattributed_events(
     let (events, clock) = {
         let state = session.state::<CoreState>();
         let mut state = state.borrow_mut();
+        if !state.enabled {
+            return Vec::new();
+        }
         let clock =
             turns::qualified_turn_clock(state.clock.as_ref(), boundaries.kernel_monotonic_clock());
         state.turn_clock = clock.clone();
@@ -883,4 +895,45 @@ fn hook_attachable(executable: &Path, hook: &str) -> Result<bool, String> {
         .status()
         .map_err(|error| format!("cannot probe Landlock hook security_{hook}: {error}"))?;
     Ok(status.success())
+}
+
+#[cfg(test)]
+mod disabled_turn_tests {
+    use super::*;
+
+    #[test]
+    fn disabled_collectors_do_not_invent_attribution_failures() {
+        let dir =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-disabled-landlock-")
+                .unwrap();
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200}]
+        }))
+        .unwrap();
+        for adapter in [
+            &LandlockCoreCollector as &dyn CollectorAdapter,
+            &LandlockCollector,
+        ] {
+            assert!(adapter.turn_events(&mut session, &boundaries).is_empty());
+            assert!(
+                adapter
+                    .turn_unattributed_events(&mut session, &boundaries)
+                    .is_empty()
+            );
+            assert!(
+                adapter
+                    .turn_source(&mut session)
+                    .reason
+                    .unwrap()
+                    .contains("not selected")
+            );
+        }
+        assert!(session.state::<CoreState>().borrow().reason.is_none());
+        assert!(session.state::<State>().borrow().reason.is_none());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
