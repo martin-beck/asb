@@ -143,6 +143,7 @@ class SDKSessionTests(unittest.TestCase):
             with self.subTest(same_shell=same_shell):
                 task = TerminalBenchTask(None,"catalog","task","artifacts")
                 created = []
+                prepared = []
                 session = SimpleNamespace(
                     _user="1000",
                     container=SimpleNamespace(exec_run=lambda command, user: (
@@ -154,13 +155,19 @@ class SDKSessionTests(unittest.TestCase):
                     self.assertEqual((name,as_configured_user),("agent",True))
                     created.append(name)
                     return session
+                def prepare(command):
+                    self.assertEqual(command,["/bin/mkdir","-p","/run/adduser"])
+                    prepared.append(command)
+                    return SimpleNamespace(exit_code=0,output=b"")
                 task.handler = SimpleNamespace(task=SimpleNamespace(run_tests_in_same_shell=same_shell))
-                task.terminal = SimpleNamespace(create_session=create)
+                task.terminal = SimpleNamespace(create_session=create,
+                    container=SimpleNamespace(exec_run=prepare))
                 self.assertIsNone(task.agent_session)
                 if same_shell:
-                    self.assertEqual(task.snapshot_capture_roots(),["/home/benchmark","/etc","/usr","/var"])
+                    self.assertEqual(task.snapshot_capture_roots(),["/home/benchmark","/etc","/usr","/var","/run/adduser"])
                 else:
-                    self.assertEqual(task.snapshot_capture_roots(),["/etc","/usr","/var"])
+                    self.assertEqual(task.snapshot_capture_roots(),["/etc","/usr","/var","/run/adduser"])
+                self.assertEqual(len(prepared),1)
                 launcher = task.prepare_agent_transport({"binary":"/frozen/asb","measure_target":True})
                 if same_shell:
                     self.assertIs(launcher,task.agent_launcher)
@@ -174,6 +181,15 @@ class SDKSessionTests(unittest.TestCase):
                 else:
                     self.assertIsNone(launcher)
                     self.assertEqual(created,[])
+
+    def test_native_snapshot_roots_reject_unprepared_terminal_runtime_state(self):
+        from asb_terminal_bench_1 import TerminalBenchTask
+        task = TerminalBenchTask(None,"catalog","task","artifacts")
+        task.handler = SimpleNamespace(task=SimpleNamespace(run_tests_in_same_shell=False))
+        task.terminal = SimpleNamespace(container=SimpleNamespace(
+            exec_run=lambda command: SimpleNamespace(exit_code=1,output=b"unavailable")))
+        with self.assertRaisesRegex(ExecutionError,"cannot prepare Terminal-Bench runtime state"):
+            task.snapshot_capture_roots()
 
     def test_receipts_publish_complete_private_bytes_without_overwriting(self):
         with tempfile.TemporaryDirectory() as root:
