@@ -10,12 +10,23 @@ import { fileURLToPath } from 'node:url';
 import { NativeToolBroker } from '../assets/scripts/native-tool-broker.mjs';
 import { replayEffects } from '../assets/scripts/native-snapshot-boundary.mjs';
 import { encodeSidecar, decodeSidecar } from '../assets/scripts/native-tool-sidecar.mjs';
+import { encodePiNativeResult, decodePiNativeResult } from '../assets/scripts/pi-native-result.mjs';
 import { createHash } from 'node:crypto';
 
 const actualRoot = mkdtempSync(join(tmpdir(), 'asb-pi-native-'));
 const directory = process.platform === 'linux' ? openSync(actualRoot,'r') : null;
 const root = directory === null ? actualRoot : `/proc/${process.pid}/fd/${directory}`;
 try {
+  const absentDetails={content:[{type:'text',text:'absent'}]};
+  assert.throws(()=>decodePiNativeResult(absentDetails),/predates exact result-shape encoding/);
+  const decodedAbsent=decodePiNativeResult(encodePiNativeResult(absentDetails));
+  assert.ok(!Object.hasOwn(decodedAbsent,'details'));
+  const ownUndefined={content:[{type:'text',text:'owned'}],details:undefined};
+  const encodedUndefined=encodePiNativeResult(ownUndefined);
+  assert.notStrictEqual(encodedUndefined,ownUndefined);
+  const decodedUndefined=decodePiNativeResult(encodedUndefined);
+  assert.ok(Object.hasOwn(decodedUndefined,'details'));
+  assert.strictEqual(decodedUndefined.details,undefined);
   let httpRequests=0;
   const upstream=createHttpServer((_request,response)=>{httpRequests++;response.end('done');});
   await new Promise(resolve=>upstream.listen(0,'127.0.0.1',resolve));
@@ -37,7 +48,7 @@ export const result = await executePreparedToolCall({toolCall:{id:'one',name:'ba
 const provider=await fetch(process.env.ASB_PI_PROVIDER_BASE_URL+'/responses',{method:'POST',headers:{'content-type':'application/json','x-fixture-mode':process.env.ASB_NATIVE_MODE},body:JSON.stringify({input:[{output:result.result.content[0].text}]})});
 if(!provider.ok)throw new Error('fixture provider rejected the native result');
 `);
-  writeFileSync(entry,`import {result} from './agent-loop.mjs'; if(result.result.content[0].text.length!==65536||!result.result.content[0].text.startsWith('done')||result.result.details!==undefined)process.exit(3);`);
+  writeFileSync(entry,`import {result} from './agent-loop.mjs'; if(result.result.content[0].text.length!==65536||!result.result.content[0].text.startsWith('done')||!Object.hasOwn(result.result,'details')||result.result.details!==undefined)process.exit(3);`);
   const markers=[];
   const marker=createServer(client=>client.once('data',data=>{const message=data.toString().trim();markers.push(message);client.end(message.startsWith('tool-end:')?'2\n':'1\n');}));
   await new Promise(resolve=>marker.listen(markerPath,resolve));
