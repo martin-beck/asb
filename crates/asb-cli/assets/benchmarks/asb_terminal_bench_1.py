@@ -209,7 +209,10 @@ class TerminalBenchTask:
 
     def snapshot_capture_roots(self):
         """Declare Terminal-Bench state that native replay must restore."""
-        roots = ['/etc', '/usr', '/var']
+        result = self.terminal.container.exec_run(['/bin/mkdir', '-p', '/run/adduser'])
+        if result.exit_code != 0:
+            raise ExecutionError("cannot prepare Terminal-Bench runtime state for native snapshot capture")
+        roots = ['/etc', '/usr', '/var', '/run/adduser']
         if not self.handler.task.run_tests_in_same_shell:
             return roots
         self.prepare_agent_session()
