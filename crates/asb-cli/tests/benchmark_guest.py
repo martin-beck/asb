@@ -10,7 +10,7 @@ import sys
 import tarfile
 import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -396,8 +396,10 @@ class GuestBootstrapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);(root/'.asb').mkdir();(root/'.asb/project.toml').write_text('')
             execute=lambda *args,**kwargs:{'stdout':b'','stderr':b'','exit_code':0,'timed_out':False,'cancelled':False}
+            calls=[]
             task=SimpleNamespace(workspace=SimpleNamespace(container=Container(),image_identity={},execute=execute),
-                                 artifacts=root,checked=lambda _:b'',snapshot=True,tool_mode='record')
+                                 artifacts=root,checked=lambda _:b'',snapshot=True,tool_mode='record',
+                                 agent_environment=lambda values, budget:(calls.append('environment') or values))
             request={'project_root':str(root),'tools_root':str(root),'binary':'fixture',
                      'request':{'config':{'agent':'fixture'}},'bootstrap':{},
                      'auxiliary_tools':{'btrfs':'a','mkfs.btrfs':'b','rsync':'c','python3':'d'}}
@@ -408,10 +410,159 @@ class GuestBootstrapTests(unittest.TestCase):
                  patch('asb_guest.stage_bootstrap',return_value=([],[])), \
                  patch('asb_guest.stage_auxiliary_tools',return_value={'btrfs':'a','mkfs.btrfs':'b','rsync':'c','python3':'d'}), \
                  patch('asb_docker.docker_command',return_value=['docker']), \
-                 patch('asb_snapshot_control.GuestSnapshot'):
+                 patch('asb_snapshot_control.GuestSnapshot',side_effect=lambda *a, **k:(calls.append('custody') or SimpleNamespace())):
                 guest, environment=prepare_agent(task,request,None,resources=resources)
+            self.assertEqual(calls, ['environment', 'custody'])
             self.assertTrue(guest['snapshot_private_mount'])
             self.assertEqual(environment['ASB_FS_MARKER_SOCKET'],'/opt/asb-private/snapshot.sock')
+
+    def test_snapshot_starts_after_environment_probe_resets_and_retries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);(root/'.asb').mkdir();(root/'.asb/project.toml').write_text('')
+            order=[]; generation=[1]
+            def environment(values, budget):
+                order.append('probe-timeout-and-reset');generation[0] += 1
+                order.append('probe-retry-success')
+                return dict(values, PATH='/task/bin')
+            def custody(*_args, **_kwargs):
+                order.append(('snapshot', generation[0]))
+                return SimpleNamespace()
+            task=SimpleNamespace(workspace=SimpleNamespace(container=Container(), image_identity={},
+                execute=lambda *a, **k:{'stdout':b'','stderr':b'','exit_code':0,'timed_out':False,'cancelled':False}),
+                artifacts=root, checked=lambda _:b'', snapshot=True, tool_mode='record', agent_environment=environment)
+            request={'project_root':str(root),'tools_root':str(root),'binary':'fixture',
+                     'request':{'config':{'agent':'fixture'}},'bootstrap':{},'auxiliary_tools':{}}
+            with patch('asb_guest.bundle',return_value=([],{})), patch('asb_guest.stage_runtime',return_value=(0,0)), \
+                 patch('asb_guest.upload'), patch('asb_guest.stage_private_inputs'), \
+                 patch('asb_guest.stage_bootstrap',return_value=([],['fixture'])), \
+                 patch('asb_guest.stage_auxiliary_tools',return_value={'btrfs':'a','mkfs.btrfs':'b','rsync':'c','python3':'d'}), \
+                 patch('asb_docker.docker_command',return_value=['docker']), \
+                 patch('asb_snapshot_control.GuestSnapshot',side_effect=custody):
+                guest,values=prepare_agent(task,request,None,resources=SimpleNamespace(push=lambda _:None))
+            self.assertEqual(order,['probe-timeout-and-reset','probe-retry-success',('snapshot',2)])
+            self.assertEqual(values['PATH'],'/task/bin')
+            self.assertTrue(guest['snapshot_private_mount'])
+
+    def test_snapshot_attempt_directory_exists_before_custody_for_record_and_replay(self):
+        for mode in ('record', 'replay'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root=Path(directory);(root/'.asb').mkdir();(root/'.asb/project.toml').write_text('')
+                events=[];attempt_exists=[False];captured_tmp=set()
+                # This one-argument shape is shared by Harbor and Terminal-Bench;
+                # SWE-bench accepts it as well. Model the shell gate's /tmp marker.
+                def checked(argv):
+                    captured_tmp.add('gate-'+str(len(captured_tmp)))
+                    if argv == ['mkdir', '-p', '/opt/asb-private/attempt']:
+                        self.assertNotIn('restore',events)
+                        attempt_exists[0]=True
+                        events.append('mkdir')
+                    return b''
+                def custody(*_args,**_kwargs):
+                    self.assertTrue(attempt_exists[0])
+                    events.append('restore')
+                    if mode == 'replay':
+                        captured_tmp.clear()
+                        captured_tmp.add('recorded-state')
+                    return SimpleNamespace(check=lambda:None)
+                task=SimpleNamespace(workspace=SimpleNamespace(container=Container(),image_identity={},
+                    execute=lambda *a, **k:{'stdout':b'','stderr':b'','exit_code':0,'timed_out':False,'cancelled':False}),
+                    artifacts=root,checked=checked,snapshot=True,tool_mode=mode)
+                request={'project_root':str(root),'tools_root':str(root),'binary':'fixture',
+                         'request':{'config':{'agent':'fixture'}},'bootstrap':{},'auxiliary_tools':{},
+                         'private_inputs':[{'target':'workspace-snapshots.tar','sha256':'a'*64}] if mode == 'replay' else []}
+                with patch('asb_guest.bundle',return_value=([],{})), patch('asb_guest.stage_runtime',return_value=(0,0)), \
+                     patch('asb_guest.upload'), patch('asb_guest.stage_private_inputs'), \
+                     patch('asb_guest.stage_bootstrap',return_value=([],['fixture'])), \
+                     patch('asb_guest.stage_auxiliary_tools',return_value={'btrfs':'a','mkfs.btrfs':'b','rsync':'c','python3':'d'}), \
+                     patch('asb_docker.docker_command',return_value=['docker']), \
+                     patch('asb_snapshot_control.GuestSnapshot',side_effect=custody):
+                    prepare_agent(task,request,None,resources=SimpleNamespace(push=lambda _:None))
+                self.assertEqual(events,['mkdir','restore'])
+                if mode == 'replay':
+                    self.assertEqual(captured_tmp,{'recorded-state'})
+
+    def test_snapshot_replay_probes_only_after_restoring_cassette(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);(root/'.asb').mkdir();(root/'.asb/project.toml').write_text('')
+            events=[];restored=[False]
+            def environment(values,budget):
+                self.assertTrue(restored[0])
+                events.append('environment')
+                return dict(values,PATH='/recorded/environment/bin')
+            def custody(*_args,**_kwargs):
+                events.append('restore');restored[0]=True
+                return SimpleNamespace(check=lambda:events.append('check'))
+            def checked(argv):
+                if argv == ['mkdir', '-p', '/opt/asb-private/attempt']:
+                    self.assertFalse(restored[0], 'restored /tmp must not receive a setup gate')
+                    events.append('mkdir')
+                return b''
+            task=SimpleNamespace(workspace=SimpleNamespace(container=Container(),image_identity={},
+                execute=lambda *a, **k:{'stdout':b'','stderr':b'','exit_code':0,'timed_out':False,'cancelled':False}),
+                artifacts=root,checked=checked,snapshot=True,tool_mode='replay',agent_environment=environment)
+            request={'project_root':str(root),'tools_root':str(root),'binary':'fixture',
+                     'request':{'config':{'agent':'fixture'}},'bootstrap':{},'auxiliary_tools':{},
+                     'private_inputs':[{'target':'workspace-snapshots.tar','sha256':'a'*64}]}
+            with patch('asb_guest.bundle',return_value=([],{})), patch('asb_guest.stage_runtime',return_value=(0,0)), \
+                 patch('asb_guest.upload'), patch('asb_guest.stage_private_inputs'), \
+                 patch('asb_guest.stage_bootstrap',return_value=([],['fixture'])), \
+                 patch('asb_guest.stage_auxiliary_tools',return_value={'btrfs':'a','mkfs.btrfs':'b','rsync':'c','python3':'d'}), \
+                 patch('asb_docker.docker_command',return_value=['docker']), \
+                 patch('asb_snapshot_control.GuestSnapshot',side_effect=custody):
+                _,values=prepare_agent(task,request,None,resources=SimpleNamespace(push=lambda _:None))
+            self.assertEqual(events,['mkdir','restore','check','environment','check'])
+            self.assertEqual(values['PATH'],'/recorded/environment/bin')
+
+    def test_snapshot_replay_aborts_if_environment_probe_resets_container(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);(root/'.asb').mkdir();(root/'.asb/project.toml').write_text('')
+            alive=[True];checks=[]
+            def environment(values,budget):
+                alive[0]=False
+                return values
+            def check():
+                checks.append('check')
+                if not alive[0]:raise ExecutionError('snapshot custody was interrupted')
+            task=SimpleNamespace(workspace=SimpleNamespace(container=Container(),image_identity={},
+                execute=lambda *a, **k:{'stdout':b'','stderr':b'','exit_code':0,'timed_out':False,'cancelled':False}),
+                artifacts=root,checked=lambda _:b'',snapshot=True,tool_mode='replay',agent_environment=environment)
+            request={'project_root':str(root),'tools_root':str(root),'binary':'fixture',
+                     'request':{'config':{'agent':'fixture'}},'bootstrap':{},'auxiliary_tools':{},
+                     'private_inputs':[{'target':'workspace-snapshots.tar','sha256':'a'*64}]}
+            with patch('asb_guest.bundle',return_value=([],{})), patch('asb_guest.stage_runtime',return_value=(0,0)), \
+                 patch('asb_guest.upload'), patch('asb_guest.stage_private_inputs'), \
+                 patch('asb_guest.stage_bootstrap',return_value=([],['fixture'])), \
+                 patch('asb_guest.stage_auxiliary_tools',return_value={'btrfs':'a','mkfs.btrfs':'b','rsync':'c','python3':'d'}), \
+                 patch('asb_docker.docker_command',return_value=['docker']), \
+                 patch('asb_snapshot_control.GuestSnapshot',return_value=SimpleNamespace(check=check)):
+                with self.assertRaisesRegex(ExecutionError,'custody was interrupted'):
+                    prepare_agent(task,request,None,resources=SimpleNamespace(push=lambda _:None))
+            self.assertEqual(len(checks),2)
+
+    def test_snapshot_replay_probe_failure_settles_owned_custody(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);(root/'.asb').mkdir();(root/'.asb/project.toml').write_text('')
+            events=[]
+            def environment(_values,_budget):raise ExecutionError('environment failed')
+            supervisor=SimpleNamespace(check=lambda:events.append('check'),
+                                       interrupt=lambda:events.append('interrupt'),
+                                       abort=lambda:self.fail('custody must settle through the exit handler'))
+            task=SimpleNamespace(workspace=SimpleNamespace(container=Container(),image_identity={},
+                execute=lambda *a, **k:{'stdout':b'','stderr':b'','exit_code':0,'timed_out':False,'cancelled':False}),
+                artifacts=root,checked=lambda _:b'',snapshot=True,tool_mode='replay',agent_environment=environment)
+            request={'project_root':str(root),'tools_root':str(root),'binary':'fixture',
+                     'request':{'config':{'agent':'fixture'}},'bootstrap':{},'auxiliary_tools':{},
+                     'private_inputs':[{'target':'workspace-snapshots.tar','sha256':'a'*64}]}
+            with patch('asb_guest.bundle',return_value=([],{})), patch('asb_guest.stage_runtime',return_value=(0,0)), \
+                 patch('asb_guest.upload'), patch('asb_guest.stage_private_inputs'), \
+                 patch('asb_guest.stage_bootstrap',return_value=([],['fixture'])), \
+                 patch('asb_guest.stage_auxiliary_tools',return_value={'btrfs':'a','mkfs.btrfs':'b','rsync':'c','python3':'d'}), \
+                 patch('asb_docker.docker_command',return_value=['docker']), \
+                 patch('asb_snapshot_control.GuestSnapshot',return_value=supervisor):
+                with self.assertRaisesRegex(ExecutionError,'environment failed'):
+                    with ExitStack() as resources:
+                        prepare_agent(task,request,None,resources=resources)
+            self.assertEqual(events,['check','interrupt'])
 
     def test_snapshot_guest_accepts_optional_qcow_tools(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -752,7 +903,7 @@ class GuestBootstrapTests(unittest.TestCase):
 
     def test_expired_bootstrap_notifies_before_relay_teardown_and_never_launches_client(self):
         now, order = [0.0], []
-        def expired(_task,_request,_cancelled,resources,_relays,budget):
+        def expired(_task,_request,_cancelled,resources,_relays,budget,_stage):
             resources.callback(lambda:order.append("relay-close"))
             now[0] = 1900
             return {},{}
@@ -806,10 +957,69 @@ class GuestBootstrapTests(unittest.TestCase):
                             'final_response':'done', 'token_usage':{}, 'steps':None}
                 task = SimpleNamespace(artifacts=root, agent_timeout=15,
                     checked=lambda *_args, **_kwargs:json.dumps(metadata).encode(),
-                    _asb_refresh_endpoint_relays_before_launch=lambda:({}, {'HTTP_PROXY':'http://new-relay'}),
+                    _asb_refresh_endpoint_relays_before_launch=lambda:({}, {'HTTP_PROXY':'http://new-relay', 'PATH':'/base'}),
                     workspace=SimpleNamespace(container=Container(), execute=execute))
-                with patch('asb_guest.prepare_agent', return_value=({'snapshot_private_mount':True}, prepared)):
+                def prepare(*_args):
+                    task._asb_prepared_environment={'PATH':'/task/bin'}
+                    return {'snapshot_private_mount':True}, prepared
+                with patch('asb_guest.prepare_agent', side_effect=prepare):
                     execute_agent(task, {}, None, None, None)
+
+    def test_metadata_read_uses_private_gate_only_during_snapshot_custody(self):
+        for snapshot in (False, True):
+            with self.subTest(snapshot=snapshot), tempfile.TemporaryDirectory() as directory:
+                calls=[]
+                metadata={'schema_version':1,'exit_code':0,'tree_quiesced':True,
+                          'final_response':'done','token_usage':{},'steps':None}
+                def checked(argv, **kwargs):
+                    calls.append((argv,kwargs))
+                    return json.dumps(metadata).encode()
+                task=SimpleNamespace(snapshot=snapshot,tool_mode='replay',artifacts=Path(directory),agent_timeout=15,
+                    checked=checked,workspace=SimpleNamespace(container=Container(),
+                    execute=lambda *_args,**_kwargs:{'stdout':b'','stderr':b'','exit_code':0}))
+                with patch('asb_guest.prepare_agent',return_value=({},{})), \
+                     patch('asb_guest.isolate_snapshot_replay_network'):
+                    result=execute_agent(task,{},None,None,None)
+                self.assertEqual(result['metadata']['exit_code'],0)
+                self.assertEqual(len(calls),1)
+                self.assertEqual(calls[0][0],['cat','/opt/asb-private/attempt/agent-result.json'])
+                self.assertEqual(calls[0][1].get('private_gate',False),snapshot)
+
+    def test_snapshot_relay_failure_after_sealing_does_not_refresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls=[]
+            relay=SimpleNamespace(check=lambda:(_ for _ in ()).throw(ExecutionError('relay stopped')))
+            def prepare(_task,_request,_cancelled,_resources,relays,_budget,_stage):
+                relays.append(relay)
+                return {},{}
+            task=SimpleNamespace(snapshot=True,tool_mode='record',artifacts=Path(directory),agent_timeout=15,
+                _asb_refresh_endpoint_relays_before_launch=lambda:calls.append('refresh'),
+                workspace=SimpleNamespace(container=Container(),execute=lambda *_a,**_k:self.fail('launched')))
+            with patch('asb_guest.prepare_agent',side_effect=prepare):
+                with self.assertRaisesRegex(ExecutionError,'relay stopped'):
+                    execute_agent(task,{},None,None,None)
+            self.assertEqual(calls,[])
+
+    def test_dead_snapshot_custody_stops_before_agent_launch(self):
+        for failing_check in (1, 2):
+            with self.subTest(failing_check=failing_check), tempfile.TemporaryDirectory() as directory:
+                checks = []
+                def check():
+                    checks.append('check')
+                    if len(checks) == failing_check:
+                        raise ExecutionError('snapshot custody was interrupted')
+                def execute(_argv, **options):
+                    options['before_resume']({'namespace_pid': 5})
+                    self.fail('an interrupted snapshot must not resume the agent')
+                task = SimpleNamespace(artifacts=Path(directory), agent_timeout=15,
+                    workspace=SimpleNamespace(container=Container(), execute=execute))
+                def prepare(*_args):
+                    task._asb_snapshot_supervisor=SimpleNamespace(check=check)
+                    return {}, {}
+                with patch('asb_guest.prepare_agent', side_effect=prepare):
+                    with self.assertRaisesRegex(ExecutionError, 'custody was interrupted'):
+                        execute_agent(task, {}, None, None, None)
+                self.assertEqual(len(checks), failing_check)
 
     def test_owned_service_handoff_uses_guest_metadata_without_reset_or_duplicate_end(self):
         import os

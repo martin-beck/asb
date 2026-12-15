@@ -202,6 +202,14 @@ class SubmissionRecoveryTests(unittest.TestCase):
             task.agent_environment({'PATH':'/custom/bin'}, preparation_budget=budget)
             self.assertEqual(len(calls), 2)
             self.assertTrue(all(call[1]['preparation_budget'] is budget for call in calls))
+            calls.clear()
+            task._asb_snapshot_supervisor = object()
+            task.agent_environment({'PATH':'/custom/bin', 'HOME':'/private', 'API_KEY':'secret',
+                                    'ASB_FS_REPLAY_SOCKET':'/opt/asb-private/snapshot.sock'})
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][1]['environment'], {'PATH':'/custom/bin'})
+            self.assertNotIn('environment', calls[1][1])
+            self.assertTrue(all(call[1]['private_gate'] is True for call in calls))
             task.checked = lambda *args, **kwargs: b'invalid'
             with self.assertRaises(task_module.ExecutionError):
                 task.agent_environment({})

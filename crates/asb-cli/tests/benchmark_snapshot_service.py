@@ -1,11 +1,13 @@
 """Offline tests for snapshot lifecycle and adapter marker protocol."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import io
 import errno
 import os
 from pathlib import Path, PurePosixPath
 import socket
+import shutil
 import struct
 import subprocess
 import sys
@@ -38,6 +40,153 @@ SCRATCH.mkdir(parents=True,exist_ok=True)
 
 
 class SnapshotServiceTest(unittest.TestCase):
+    def test_custody_check_rejects_dead_supervisors_and_container_reset(self):
+        state={'Running':True,'Pid':42,'StartedAt':'first'}
+        calls=[]
+        container=SimpleNamespace(id='fixture',attrs={'State':state},reload=lambda:None,
+                                  kill=lambda:calls.append('kill'),wait=lambda timeout:calls.append('wait'))
+        live=SimpleNamespace(poll=lambda:None)
+        dead=SimpleNamespace(poll=lambda:1)
+        check=asb_snapshot_control.check_custody
+        run=lambda *a, **k:(calls.append('probe') or SimpleNamespace(returncode=0))
+        with patch('asb_snapshot_control.subprocess.run',side_effect=run) as spawn:
+            check(container,(42,'first'),(live,),'/fixture/python',['docker'])
+        self.assertEqual(spawn.call_args.args[0][:10],
+                         ['docker','exec','--user','0','fixture','env','-i','/fixture/python','-B','-S'])
+        self.assertEqual(spawn.call_args.kwargs['timeout'],15)
+        self.assertEqual(calls,['probe'])
+        for processes in ((dead,), (live,dead)):
+            with self.assertRaisesRegex(ExecutionError,'custody was interrupted'):
+                check(container,(42,'first'),processes,'/fixture/python',['docker'])
+        state['StartedAt']='restarted'
+        with self.assertRaisesRegex(ExecutionError,'custody was interrupted'):
+            check(container,(42,'first'),(live,),'/fixture/python',['docker'])
+        state['StartedAt']='first'
+        with patch('asb_snapshot_control.subprocess.run',return_value=SimpleNamespace(returncode=1)):
+            with self.assertRaisesRegex(ExecutionError,'marker service is unavailable'):
+                check(container,(42,'first'),(live,),'/fixture/python',['docker'])
+        with patch('asb_snapshot_control.subprocess.run',side_effect=subprocess.TimeoutExpired('docker',15)):
+            with self.assertRaisesRegex(ExecutionError,'could not be checked'):
+                check(container,(42,'first'),(live,),'/fixture/python',['docker'])
+        self.assertEqual(calls[-2:],['kill','wait'])
+        with patch('asb_snapshot_control.subprocess.run',side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                check(container,(42,'first'),(live,),'/fixture/python',['docker'])
+        self.assertEqual(calls[-2:],['kill','wait'])
+        container.kill=lambda:(_ for _ in ()).throw(OSError('not stopped'))
+        with patch('asb_snapshot_control.subprocess.run',side_effect=subprocess.TimeoutExpired('docker',15)):
+            with self.assertRaisesRegex(ExecutionError,'cleanup is unconfirmed'):
+                check(container,(42,'first'),(live,),'/fixture/python',['docker'])
+        def reset_during_probe(*_args,**_kwargs):
+            state['StartedAt']='restarted'
+            return SimpleNamespace(returncode=0)
+        with patch('asb_snapshot_control.subprocess.run',side_effect=reset_during_probe):
+            with self.assertRaisesRegex(ExecutionError,'custody was interrupted'):
+                check(container,(42,'first'),(live,),'/fixture/python',['docker'])
+
+    def test_timed_out_health_probe_preserves_independent_forensic_settlement(self):
+        from asb_snapshot_independent import IndependentSnapshot
+        state={'Running':True,'Pid':42,'StartedAt':'first'}
+        events=[]
+        def kill():
+            state['Running']=False
+            events.append('kill')
+        container=SimpleNamespace(id='fixture',attrs={'State':state},reload=lambda:None,
+                                  kill=kill,wait=lambda timeout:events.append('wait'))
+        preparer=SimpleNamespace(poll=lambda:None if state['Running'] else 0)
+        custodian=SimpleNamespace(poll=lambda:None)
+        supervisor=object.__new__(IndependentSnapshot)
+        supervisor.task=SimpleNamespace(workspace=SimpleNamespace(container=container))
+        supervisor.initial=(42,'first');supervisor.python='/fixture/python'
+        supervisor.command=['docker'];supervisor.preparer=preparer;supervisor.process=custodian
+        supervisor.log=io.BytesIO()
+        supervisor._settle=lambda action:events.append(action)
+        supervisor._remove_sidecar=lambda:events.append('sidecar-removed')
+        supervisor.abort=lambda:self.fail('forensic custody was aborted prematurely')
+        with patch('asb_snapshot_control.subprocess.run',side_effect=subprocess.TimeoutExpired('docker',15)):
+            with self.assertRaisesRegex(ExecutionError,'could not be checked'):
+                with ExitStack() as stack:
+                    stack.push(lambda exc_type,exc,tb:settle_on_exit(supervisor,exc_type,exc,tb))
+                    supervisor.check()
+        self.assertEqual(events,['kill','wait',b'FORENSIC\n','sidecar-removed'])
+        self.assertTrue(supervisor.log.closed)
+
+    def test_guest_and_independent_custody_check_their_owned_processes(self):
+        from asb_snapshot_independent import IndependentSnapshot
+        container=object();preparer=object();custodian=object()
+        for cls, expected in ((GuestSnapshot,(custodian,)),
+                              (IndependentSnapshot,(preparer,custodian))):
+            supervisor=object.__new__(cls)
+            supervisor.task=SimpleNamespace(workspace=SimpleNamespace(container=container))
+            supervisor.initial=(42,'started');supervisor.python='/fixture/python'
+            supervisor.process=custodian
+            if cls is IndependentSnapshot:
+                supervisor.preparer=preparer;supervisor.command=['docker']
+            else:supervisor.docker_command=['docker']
+            with patch('asb_snapshot_control.check_custody') as guest_check, \
+                 patch('asb_snapshot_independent.check_custody') as independent_check:
+                supervisor.check()
+            check=guest_check if cls is GuestSnapshot else independent_check
+            check.assert_called_once_with(container,(42,'started'),expected,'/fixture/python',['docker'])
+
+    def test_record_and_replay_health_is_read_only_and_rejects_failed_service(self):
+        import socket
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory)
+            root_fd=os.open(root,os.O_RDONLY | os.O_DIRECTORY)
+            socket_root=Path(f'/proc/self/fd/{root_fd}')
+            record=SnapshotService(root/'workspace',root/'store',['unused'],
+                                   snapshot=lambda target:target.mkdir())
+            replay=SnapshotReplay([],lambda _:None)
+            for index,service in enumerate((record,replay)):
+                with self.subTest(service=type(service).__name__):
+                    server=MarkerServer(socket_root/f'marker-{index}.sock',service)
+                    thread=threading.Thread(target=server.serve_forever);thread.start()
+                    def probe():
+                        with socket.socket(socket.AF_UNIX) as client:
+                            client.settimeout(2);client.connect(str(socket_root/f'marker-{index}.sock'))
+                            client.sendall(b'health\n')
+                            return client.recv(16)
+                    try:
+                        self.assertEqual(probe(),b'READY\n')
+                        service.invalidate()
+                        with patch.object(asb_snapshot_service.sys,'stderr',io.StringIO()):
+                            self.assertEqual(probe(),b'')
+                    finally:
+                        server.shutdown();server.server_close();thread.join()
+            record.journal.close();record.events.close()
+            os.close(root_fd)
+
+    def test_health_probe_ignores_python_environment_and_writes_no_bytecode(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);socket_path=root/'marker.sock'
+            root_fd=os.open(root,os.O_RDONLY | os.O_DIRECTORY)
+            socket_path=Path(f'/proc/self/fd/{root_fd}/marker.sock')
+            fake=root/'fake';fake.mkdir()
+            (fake/'socket.py').write_text('raise RuntimeError("environment was used")\n')
+            (fake/'sitecustomize.py').write_text('raise RuntimeError("site was used")\n')
+            service=SnapshotReplay([],lambda _:None)
+            server=MarkerServer(socket_path,service)
+            thread=threading.Thread(target=server.serve_forever);thread.start()
+            state={'Running':True,'Pid':42,'StartedAt':'first'}
+            container=SimpleNamespace(id='fixture',attrs={'State':state},reload=lambda:None)
+            live=SimpleNamespace(poll=lambda:None)
+            run_process=subprocess.run
+            def execute_probe(arguments, **_kwargs):
+                self.assertEqual(arguments[5:10],['env','-i','/fixture/python','-B','-S'])
+                script=arguments[-1].replace('/opt/asb-private/snapshot.sock',str(socket_path))
+                return run_process(['env','-i',sys.executable,'-B','-S','-c',script],
+                    env={'PYTHONPATH':str(fake),'PYTHONPYCACHEPREFIX':str(root/'cache'),
+                         'PYTHONHOME':str(fake),'PYTHONUSERBASE':str(fake)},
+                    pass_fds=(root_fd,),capture_output=True,timeout=10)
+            try:
+                with patch('asb_snapshot_control.subprocess.run',side_effect=execute_probe):
+                    asb_snapshot_control.check_custody(container,(42,'first'),(live,),'/fixture/python',['docker'])
+                self.assertFalse((root/'cache').exists())
+                self.assertFalse((fake/'__pycache__').exists())
+            finally:
+                server.shutdown();server.server_close();thread.join();os.close(root_fd)
+
     def test_snapshot_sync_uses_staged_loader_without_a_shell(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory);program=root/'rsync';binary=root/'bin'/'rsync';loader=root/'lib'/'ld-linux-fixture.so'
@@ -425,9 +574,32 @@ class SnapshotServiceTest(unittest.TestCase):
             settle_on_exit(owner, None, None, None)
         self.assertFalse(settle_on_exit(SimpleNamespace(close=lambda:None), RuntimeError, RuntimeError('original'), None))
 
+    def test_guest_abort_then_exit_stack_preserves_original_failure(self):
+        process=subprocess.Popen([sys.executable,'-c','import sys; sys.stdin.buffer.read()'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        supervisor=object.__new__(GuestSnapshot)
+        supervisor.process=process;supervisor.log=io.BytesIO()
+        try:
+            with self.assertRaisesRegex(ExecutionError,'environment probe failed') as caught:
+                with ExitStack() as stack:
+                    stack.push(lambda exc_type,exc,tb:settle_on_exit(supervisor,exc_type,exc,tb))
+                    try:
+                        raise ExecutionError('environment probe failed')
+                    except BaseException:
+                        supervisor.abort()
+                        raise
+            self.assertNotIn('cleanup also failed',str(caught.exception))
+            self.assertIsNone(supervisor.process)
+            self.assertIsNotNone(process.poll())
+        finally:
+            if process.poll() is None:
+                process.kill();process.wait()
+            process.stdout.close()
+
     def test_guest_supervisor_uses_automatic_capacity_by_default(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
-            root=Path(directory);container=SimpleNamespace(id='fixture-container')
+            root=Path(directory);container=SimpleNamespace(id='fixture-container', reload=lambda:None,
+                attrs={'State':{'Running':True,'Pid':42,'StartedAt':'fixture'}})
             task=SimpleNamespace(artifacts=root,workspace=SimpleNamespace(container=container))
             process=SimpleNamespace(stdout=io.BytesIO(b'READY\n'))
             tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
@@ -444,7 +616,8 @@ class SnapshotServiceTest(unittest.TestCase):
 
     def test_guest_supervisor_forwards_extra_roots(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
-            root=Path(directory);container=SimpleNamespace(id='fixture-container')
+            root=Path(directory);container=SimpleNamespace(id='fixture-container', reload=lambda:None,
+                attrs={'State':{'Running':True,'Pid':42,'StartedAt':'fixture'}})
             task=SimpleNamespace(artifacts=root,workspace=SimpleNamespace(container=container))
             process=SimpleNamespace(stdout=io.BytesIO(b'READY\n'))
             tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
@@ -700,7 +873,8 @@ class SnapshotServiceTest(unittest.TestCase):
 
     def test_guest_snapshot_rejects_uncaptured_state_at_recording_readiness(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
-            root=Path(directory);container=SimpleNamespace(id='fixture-container')
+            root=Path(directory);container=SimpleNamespace(id='fixture-container', reload=lambda:None,
+                attrs={'State':{'Running':True,'Pid':42,'StartedAt':'fixture'}})
             task=SimpleNamespace(artifacts=root,workspace=SimpleNamespace(container=container))
             process=SimpleNamespace(stdout=io.BytesIO(b'READY\n'),poll=lambda:0)
             tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
@@ -1044,6 +1218,59 @@ class SnapshotServiceTest(unittest.TestCase):
             (workspace/'unrelated').write_text('extra')
             with self.assertRaisesRegex(ValueError,'unexpected files'):
                 SnapshotApplier(store,workspace,['rsync'])(2)
+
+    @unittest.skipUnless(shutil.which('rsync'), 'rsync is required for snapshot replay')
+    def test_recorded_task_effects_replay_with_private_gate_control(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);recorded=root/'recorded';recorded.mkdir()
+            for name in ('0','1','2'):(recorded/name).mkdir()
+            (recorded/'0'/'source.txt').write_text('before')
+            (recorded/'2'/'task-input').write_text('unchanged')
+            store=root/'snapshots'
+            service=SnapshotService(recorded,store,['unused'],snapshot=lambda target:shutil.copytree(recorded,target))
+            service.marker('begin','pi-0')
+            (recorded/'0'/'source.txt').write_text('after')
+            (recorded/'2'/'task-output').write_text('tool effect')
+            service.marker('end','pi-0')
+            service.finish()
+            boundaries=asb_snapshot_service.load_replay_boundaries(store)
+            replay=root/'replay';shutil.copytree(store/'snapshot-00000001',replay)
+            private_gate=root/'private-attempt';private_gate.mkdir()
+            (private_gate/('.asb-gate-release-'+'a'*32)).touch()
+            applier=SnapshotApplier(store,replay,['rsync'])
+            playback=SnapshotReplay(boundaries,applier,finalize=applier.apply_final)
+            self.assertEqual(playback.marker('end','pi-0'),2)
+            playback.finish()
+            self.assertEqual((replay/'0'/'source.txt').read_text(),'after')
+            self.assertEqual((replay/'2'/'task-output').read_text(),'tool effect')
+            self.assertTrue((private_gate/('.asb-gate-release-'+'a'*32)).exists())
+            bad=root/'unexpected';shutil.copytree(store/'snapshot-00000001',bad)
+            (bad/'2'/'unexpected-workload-file').write_text('extra')
+            with self.assertRaisesRegex(ValueError,'unexpected files'):
+                SnapshotApplier(store,bad,['rsync'])(2)
+
+    @unittest.skipUnless(shutil.which('rsync'), 'rsync is required for snapshot replay')
+    def test_metadata_gate_outside_captured_tmp_allows_final_settlement(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);recorded=root/'recorded';recorded.mkdir()
+            for name in ('0','1'):(recorded/name).mkdir()
+            (recorded/'1'/'recorded-tmp').write_text('task state')
+            store=root/'snapshots'
+            service=SnapshotService(recorded,store,['unused'],snapshot=lambda target:shutil.copytree(recorded,target))
+            service.marker('begin','pi-0');service.marker('end','pi-0');service.finish()
+            boundaries=asb_snapshot_service.load_replay_boundaries(store)
+            replay=root/'replay';shutil.copytree(store/'snapshot-00000001',replay)
+            private_gate=root/'private-attempt';private_gate.mkdir()
+            applier=SnapshotApplier(store,replay,['rsync'])
+            playback=SnapshotReplay(boundaries,applier,finalize=applier.apply_final)
+            self.assertEqual(playback.marker('end','pi-0'),2)
+            (private_gate/('.asb-gate-release-'+'a'*32)).touch()
+            playback.finish()
+            self.assertEqual(sorted(path.name for path in (replay/'1').iterdir()),['recorded-tmp'])
+            bad=root/'unexpected';shutil.copytree(store/'snapshot-00000002',bad)
+            (bad/'1'/('.asb-gate-release-'+'b'*32)).touch()
+            with self.assertRaisesRegex(ValueError,'unexpected files'):
+                SnapshotApplier(store,bad,['rsync'])(2)
 
     def test_snapshot_replay_rejects_preapplied_file_with_wrong_hardlinks(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:

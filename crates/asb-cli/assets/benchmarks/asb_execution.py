@@ -273,7 +273,8 @@ _GATE_TRANSPORT_START_ATTEMPTS = 5
 
 def release_gate(api, container, release_path):
     """Release one private gate through the existing Docker API, without exec."""
-    if not isinstance(release_path, str) or re.fullmatch(r"/tmp/\.asb-gate-release-[0-9a-f]{32}", release_path) is None:
+    if not isinstance(release_path, str) or re.fullmatch(
+            r"(?:/tmp|/opt/asb-private/attempt)/\.asb-gate-release-[0-9a-f]{32}", release_path) is None:
         raise ExecutionError("invalid container execution gate release path")
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as contents:
@@ -281,7 +282,7 @@ def release_gate(api, container, release_path):
         member.mode, member.mtime, member.size = 0o600, 0, 0
         contents.addfile(member)
     try:
-        accepted = api.put_archive(container.id, path="/tmp", data=archive.getvalue())
+        accepted = api.put_archive(container.id, path=str(Path(release_path).parent), data=archive.getvalue())
     except Exception as error:
         raise ExecutionError("cannot release container execution gate") from error
     if accepted is not True:
@@ -627,19 +628,19 @@ class ManagedDockerWorkspace:
     def execute(self, argv, environment=None, timeout=900, output_limit=256 * 1024, before_resume=None,
                 on_output=None, cancelled=None, gate="shell", preparation_timeout=None,
                 workload_owner=None, on_execution_end=None, transport_factory=None, on_preparation_failure=None,
-                on_release_accepted=None, on_activation_accepted=None):
+                on_release_accepted=None, on_activation_accepted=None, private_gate=False):
         if self.container is None:
             raise ExecutionError("workspace is not running")
         if not self.active.acquire(blocking=False):
             raise ExecutionError("one command is already running in this task workspace")
         try:
             return self._execute(argv, environment or {}, timeout, output_limit, before_resume, on_output, cancelled, gate, preparation_timeout,
-                                 workload_owner, on_execution_end, transport_factory, on_preparation_failure, on_release_accepted, on_activation_accepted)
+                                 workload_owner, on_execution_end, transport_factory, on_preparation_failure, on_release_accepted, on_activation_accepted, private_gate)
         finally:
             self.active.release()
 
     def _execute(self, argv, environment, timeout, output_limit, before_resume, on_output, cancelled, gate, preparation_timeout,
-                 workload_owner, on_execution_end, transport_factory, on_preparation_failure, on_release_accepted, on_activation_accepted):
+                 workload_owner, on_execution_end, transport_factory, on_preparation_failure, on_release_accepted, on_activation_accepted, private_gate):
         if (not isinstance(argv, list) or not argv or len(argv) > 10000
                 or any(not isinstance(value, str) or "\x00" in value for value in argv)
                 or not isinstance(environment, dict)
@@ -659,6 +660,8 @@ class ManagedDockerWorkspace:
             raise ExecutionError("execution was cancelled before starting")
         if gate not in ["shell", "application"]:
             raise ExecutionError("unknown execution gate protocol")
+        if type(private_gate) is not bool:
+            raise ExecutionError("invalid execution gate location")
         if transport_factory is not None and not callable(transport_factory):
             raise ExecutionError("execution transport factory is not callable")
         if workload_owner is not None:
@@ -713,7 +716,11 @@ class ManagedDockerWorkspace:
             release_path = None
             gate_environment = environment
             command = argv
-            release_path = "/tmp/.asb-gate-release-" + secrets.token_hex(16)
+            # Agent gates and workload environment probes can run after a
+            # snapshot has restored /tmp. Keep their volatile control files
+            # in the private attempt directory, outside captured task roots.
+            release_root = "/opt/asb-private/attempt" if private_gate else "/tmp"
+            release_path = release_root + "/.asb-gate-release-" + secrets.token_hex(16)
             gate_environment = environment
             if gate != "application":
                 gate_environment = dict(environment, ASB_GATE_RELEASE=release_path)

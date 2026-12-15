@@ -384,8 +384,9 @@ class TerminalBenchTask:
             self.__exit__(None, None, None)
             raise
 
-    def checked(self, argv, output_limit=256 * 1024):
-        result = self.workspace.execute(argv, timeout=60, output_limit=output_limit, cancelled=self.cancelled)
+    def checked(self, argv, output_limit=256 * 1024, private_gate=False):
+        options = {"private_gate": True} if private_gate else {}
+        result = self.workspace.execute(argv, timeout=60, output_limit=output_limit, cancelled=self.cancelled, **options)
         if result["exit_code"] != 0 or result["timed_out"] or result["cancelled"] or result["output_truncated"]:
             raise ExecutionError("task environment operation failed; inspect task artifacts")
         return result["stdout"]
