@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import io
+import errno
 import os
 from pathlib import Path, PurePosixPath
 import socket
@@ -351,26 +352,37 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual(unmounted,[str(target)]);self.assertEqual(closed,[True])
 
     def test_unmount_waits_for_transient_busy_without_forcing(self):
-        busy=subprocess.CalledProcessError(32, ['umount','/task'], stderr='umount: /task: target is busy.\n')
-        with patch.object(asb_snapshot_guest.subprocess, 'run', side_effect=[busy, None]) as run, \
+        busy=OSError(errno.EBUSY, 'Device or resource busy', '/task')
+        with patch.object(asb_snapshot_guest, 'unmount', side_effect=[busy, None]) as unmount, \
              patch.object(asb_snapshot_guest.time, 'sleep') as sleep:
             asb_snapshot_guest.unmount_when_idle('/task')
-        self.assertEqual(run.call_count, 2)
-        self.assertEqual(run.call_args.args[0], ['umount','/task'])
+        self.assertEqual(unmount.call_count, 2)
+        self.assertEqual(unmount.call_args.args[0], '/task')
         sleep.assert_called_once()
 
+    def test_unmount_uses_the_in_process_linux_syscall(self):
+        class Library:
+            def __init__(self):
+                self.umount2=lambda target, flags: calls.append((target,flags)) or 0
+        calls=[]
+        library=Library()
+        with patch.object(asb_snapshot_guest.ctypes, 'CDLL', return_value=library) as cdll:
+            asb_snapshot_guest.unmount('/task')
+        cdll.assert_called_once_with(None, use_errno=True)
+        self.assertEqual(calls,[(b'/task',0)])
+
     def test_unmount_does_not_retry_other_errors_or_unbounded_busy(self):
-        denied=subprocess.CalledProcessError(1, ['umount','/task'], stderr='permission denied\n')
-        busy=subprocess.CalledProcessError(32, ['umount','/task'], stderr='target is busy\n')
+        denied=OSError(errno.EPERM, 'Operation not permitted', '/task')
+        busy=OSError(errno.EBUSY, 'Device or resource busy', '/task')
         for error, times in ((denied, [0, 1]), (busy, [0, 26])):
-            with self.subTest(stderr=error.stderr), \
-                 patch.object(asb_snapshot_guest.subprocess, 'run', side_effect=error) as run, \
+            with self.subTest(errno=error.errno), \
+                 patch.object(asb_snapshot_guest, 'unmount', side_effect=error) as unmount, \
                  patch.object(asb_snapshot_guest.time, 'monotonic', side_effect=times), \
                  patch.object(asb_snapshot_guest.time, 'sleep') as sleep, \
                  patch.object(asb_snapshot_guest.sys, 'stderr', io.StringIO()):
-                with self.assertRaises(subprocess.CalledProcessError):
+                with self.assertRaises(OSError):
                     asb_snapshot_guest.unmount_when_idle('/task')
-                self.assertEqual(run.call_count, 1)
+                self.assertEqual(unmount.call_count, 1)
                 sleep.assert_not_called()
 
     def test_snapshot_cleanup_keeps_the_original_execution_failure(self):
@@ -882,6 +894,7 @@ class SnapshotServiceTest(unittest.TestCase):
                      patch.object(asb_snapshot_guest,'SnapshotApplier',return_value=Applier()), \
                      patch.object(asb_snapshot_guest,'SnapshotReplay',side_effect=replay), \
                      patch.object(asb_snapshot_guest.subprocess,'run'), \
+                     patch.object(asb_snapshot_guest,'unmount'), \
                      patch.object(asb_snapshot_guest.sys,'stdin',Input()):
                     with self.assertRaisesRegex(RuntimeError,'unconsumed or failed'):
                         asb_snapshot_guest.main(args)
@@ -910,6 +923,7 @@ class SnapshotServiceTest(unittest.TestCase):
                  patch.object(asb_snapshot_guest,'receive_archive',return_value=[]), \
                  patch.object(asb_snapshot_guest,'SnapshotApplier',return_value=Applier()), \
                  patch.object(asb_snapshot_guest.subprocess,'run'), \
+                 patch.object(asb_snapshot_guest,'unmount'), \
                  patch.object(asb_snapshot_guest.sys,'stdin',io.StringIO('STOP\n')), \
                  patch.object(asb_snapshot_guest.sys,'stdout',output):
                 asb_snapshot_guest.main(args)
