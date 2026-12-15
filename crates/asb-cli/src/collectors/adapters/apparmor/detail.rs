@@ -1,0 +1,657 @@
+//! Bounded complete AppArmor event pages. The ordinary turn document remains
+//! a bounded audit sample; these pages preserve every validated wire event.
+use super::{measurements, protocol, turns};
+use serde_json::{Value, json};
+use std::{io::Read, path::Path};
+
+const PAGE_EVENTS: usize = 512;
+const MAX_PAGES: usize = 4096;
+const MAX_DETAIL_BYTES: usize = 256 * 1024 * 1024;
+const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+const DETAIL_DIR: &str = "apparmor-event-details";
+
+fn check_page_limits(pages: usize, total_bytes: usize, next_bytes: usize) -> Result<usize, String> {
+    if next_bytes > MAX_PAGE_BYTES {
+        return Err("AppArmor event detail page exceeds the 2 MiB page bound; preserve raw capture and partial pages".into());
+    }
+    if pages >= MAX_PAGES {
+        return Err("AppArmor event details exceed the 4096-page bound; preserve raw capture and partial pages".into());
+    }
+    let total = total_bytes
+        .checked_add(next_bytes)
+        .ok_or("AppArmor detail byte count overflow")?;
+    if total > MAX_DETAIL_BYTES {
+        return Err("AppArmor event details exceed the 256 MiB detail bound; preserve raw capture and partial pages".into());
+    }
+    Ok(total)
+}
+
+pub(super) struct Published {
+    pub total: u64,
+    pub manifest: Value,
+}
+
+type IntervalAttribution = (Option<u64>, &'static str, Vec<u64>, Option<(u64, u64)>);
+
+struct AttributionIndex<'a> {
+    clock: &'a turns::KernelMonotonicClock,
+    turns: Vec<turns::Turn>,
+}
+
+impl<'a> AttributionIndex<'a> {
+    fn new(
+        boundaries: &turns::Boundaries,
+        clock: &'a turns::KernelMonotonicClock,
+    ) -> Result<Self, String> {
+        boundaries.validate(Some(boundaries.total_turns))?;
+        if boundaries.clock_domain != clock.domain {
+            return Err("AppArmor detail turn clock mismatch".into());
+        }
+        Ok(Self {
+            clock,
+            turns: boundaries.turns.clone(),
+        })
+    }
+}
+
+fn classify_interval(
+    start_kernel_ns: u64,
+    end_kernel_ns: u64,
+    attribution: Option<&AttributionIndex<'_>>,
+) -> Result<IntervalAttribution, String> {
+    if let Some(index) = attribution {
+        let start = index
+            .clock
+            .normalize(start_kernel_ns)
+            .ok_or("AppArmor detail entry clock overflow")?;
+        let end = index
+            .clock
+            .normalize(end_kernel_ns)
+            .ok_or("AppArmor detail exit clock overflow")?;
+        if end <= start {
+            return Err("AppArmor detail interval is empty after clock normalization".into());
+        }
+        let first = index.turns.partition_point(|turn| turn.end_ns <= start);
+        let last = index.turns.partition_point(|turn| turn.start_ns < end);
+        let overlapping = &index.turns[first..last];
+        let turn = overlapping
+            .first()
+            .and_then(|turn| (start >= turn.start_ns && end <= turn.end_ns).then_some(turn.index));
+        let adjacent = overlapping
+            .iter()
+            .map(|turn| turn.index)
+            .collect::<Vec<_>>();
+        let reason = if turn.is_some() {
+            "whole-interval-time-window"
+        } else if !adjacent.is_empty() {
+            "crosses-turn-boundary"
+        } else {
+            "outside-completed-turn"
+        };
+        Ok((turn, reason, adjacent, Some((start, end))))
+    } else {
+        Ok((None, "turn-clock-unavailable", Vec::new(), None))
+    }
+}
+
+fn detail_event(
+    event: &protocol::Event,
+    inventory: &[String],
+    attribution: Option<&AttributionIndex<'_>>,
+) -> Result<Value, String> {
+    let hook = if event.id == 0 {
+        "common_lsm_audit:apparmor"
+    } else {
+        inventory
+            .get(event.id as usize - 1)
+            .ok_or("AppArmor event hook is absent from the inventory")?
+    };
+    let (turn, reason, adjacent, normalized) =
+        classify_interval(event.entry_ns, event.exit_ns, attribution)?;
+    Ok(json!({
+        "id":event.sequence,"hook_id":event.id,"hook":hook,
+        "actor":{"pid":event.pid,"tid":event.tid,"start_ticks":event.start_ticks},
+        "entry_kernel_ns":event.entry_ns,"exit_kernel_ns":event.exit_ns,
+        "normalized_interval_ns":normalized,"turn":turn,"attribution":reason,"adjacent_turns":adjacent,
+        "causal_ownership":"unknown","wire_operation":event.operation,"flags":event.flags,
+        "observed_result":if event.id == 0 { None } else { Some(event.result) },
+        "audit_type_and_class":(event.id == 0).then_some(event.values[0]),
+        "requested_and_denied_masks":(event.id == 0).then_some(event.values[1]),
+        "operation_hash":(event.id == 0 && event.flags & 1 == 0).then(|| format!("{:016x}",event.values[2])),
+        "name_hash":(event.id == 0 && event.flags & 2 == 0).then(|| format!("{:016x}",event.values[3])),
+        "audit_operation":event.audit_op,"audit_object":event.audit_name,
+        "subject_profile":event.profile_name,"subject_namespace":event.profile_namespace,
+        "configured_profile_mode":event.profile_mode,
+        "rule_candidate":super::file_rule_candidate(event),
+    }))
+}
+
+pub(super) fn publish(
+    directory: &Path,
+    reader: impl Read,
+    inventory: &[String],
+    boundaries: Option<&turns::Boundaries>,
+    root_clock: Option<&turns::KernelMonotonicClock>,
+) -> Result<Published, String> {
+    let clock = boundaries.and_then(|boundary| {
+        turns::qualified_turn_clock(root_clock, boundary.kernel_monotonic_clock())
+    });
+    let attribution = boundaries
+        .zip(clock.as_ref())
+        .map(|(boundaries, clock)| AttributionIndex::new(boundaries, clock))
+        .transpose()?;
+    let details_dir = directory.join(DETAIL_DIR);
+    std::fs::create_dir(&details_dir).map_err(|error| {
+        format!(
+            "cannot create AppArmor event-detail directory {}: {error}; preserve existing evidence",
+            details_dir.display()
+        )
+    })?;
+    let mut page = Vec::with_capacity(PAGE_EVENTS);
+    let mut pages = Vec::new();
+    let mut counts = [0u64; 4];
+    let mut previous_sequence = 0u64;
+    let mut total_bytes = 0usize;
+    let mut flush = |page: &mut Vec<Value>| -> Result<(), String> {
+        if page.is_empty() {
+            return Ok(());
+        }
+        let target = details_dir.join(format!("page-{:05}.json", pages.len() + 1));
+        let name = format!("page-{:05}.json", pages.len() + 1);
+        let count = page.len();
+        let document = json!({"schema_version":1,"events":page});
+        let encoded = crate::evidence::json_bytes(&document)?;
+        total_bytes = check_page_limits(pages.len(), total_bytes, encoded.len())?;
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(&encoded));
+        measurements::write_json(&target, &document)?;
+        pages.push(json!({"file":name,"count":count,"sha256":digest}));
+        page.clear();
+        Ok(())
+    };
+    let stream = protocol::decode_reader_events(reader, |event| {
+        if event.sequence <= previous_sequence {
+            return Err("AppArmor event sequence is duplicated or out of order".into());
+        }
+        previous_sequence = event.sequence;
+        let event = detail_event(event, inventory, attribution.as_ref())?;
+        let bucket = match event["attribution"].as_str() {
+            Some("whole-interval-time-window") => 0,
+            Some("crosses-turn-boundary") => 1,
+            Some("outside-completed-turn") => 2,
+            _ => 3,
+        };
+        counts[bucket] += 1;
+        page.push(event);
+        if page.len() == PAGE_EVENTS {
+            flush(&mut page)?;
+        }
+        Ok(())
+    })?;
+    flush(&mut page)?;
+    let count = counts.iter().sum::<u64>();
+    if count != stream.total_events {
+        return Err("AppArmor event details failed the complete-stream partition check".into());
+    }
+    let manifest = json!({
+        "schema_version":1,"status":"complete-captured-events","directory":DETAIL_DIR,
+        "events":count,"page_events":PAGE_EVENTS,"pages":pages,"detail_bytes":total_bytes,
+        "attribution":{"inside":counts[0],"crossing":counts[1],"outside":counts[2],"clock_unavailable":counts[3]},
+        "limitations":"Captured hook events only; temporal turn membership does not establish causal ownership, syscall outcomes, or complete policy requirements."
+    });
+    Ok(Published {
+        total: count,
+        manifest,
+    })
+}
+
+pub(super) fn attribute_existing(
+    directory: &Path,
+    manifest: &Value,
+    boundaries: &turns::Boundaries,
+    clock: &turns::KernelMonotonicClock,
+) -> Result<Value, String> {
+    use sha2::{Digest, Sha256};
+    let attribution = AttributionIndex::new(boundaries, clock)?;
+    let pages = manifest["pages"]
+        .as_array()
+        .ok_or("AppArmor detail page manifest is malformed")?;
+    if pages.len() > MAX_PAGES {
+        return Err("AppArmor detail page count exceeds its bound".into());
+    }
+    let mut rewritten = Vec::new();
+    let staging_dir = directory.join("apparmor-attributed-event-details");
+    std::fs::create_dir(&staging_dir).map_err(|error| format!("cannot create attributed AppArmor detail directory: {error}; preserve existing evidence"))?;
+    let mut counts = [0u64; 4];
+    let mut total_bytes = 0usize;
+    let mut total_events = 0u64;
+    for (index, page) in pages.iter().enumerate() {
+        let expected = format!("page-{:05}.json", index + 1);
+        if page["file"] != expected {
+            return Err("AppArmor detail page name mismatch".into());
+        }
+        let text =
+            crate::compare::read_apparmor_detail_page(&directory.join(DETAIL_DIR), &expected)
+                .map_err(|error| error.to_string())?;
+        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+        if page["sha256"].as_str() != Some(digest.as_str()) {
+            return Err("AppArmor detail page checksum mismatch".into());
+        }
+        let mut document: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        let events = document["events"]
+            .as_array_mut()
+            .ok_or("AppArmor detail page events missing")?;
+        if events.len() > PAGE_EVENTS || page["count"].as_u64() != Some(events.len() as u64) {
+            return Err("AppArmor detail page event count mismatch".into());
+        }
+        total_events += events.len() as u64;
+        for event in events {
+            let start = event["entry_kernel_ns"]
+                .as_u64()
+                .ok_or("AppArmor detail entry missing")?;
+            let end = event["exit_kernel_ns"]
+                .as_u64()
+                .ok_or("AppArmor detail exit missing")?;
+            let (turn, reason, adjacent, normalized) =
+                classify_interval(start, end, Some(&attribution))?;
+            counts[match reason {
+                "whole-interval-time-window" => 0,
+                "crosses-turn-boundary" => 1,
+                _ => 2,
+            }] += 1;
+            event["turn"] = json!(turn);
+            event["attribution"] = json!(reason);
+            event["adjacent_turns"] = json!(adjacent);
+            event["normalized_interval_ns"] = json!(normalized);
+        }
+        let encoded = crate::evidence::json_bytes(&document)?;
+        total_bytes = check_page_limits(index, total_bytes, encoded.len())?;
+        measurements::write_json(&staging_dir.join(&expected), &document)?;
+        rewritten.push(json!({"file":expected,"count":page["count"],"sha256":format!("{:x}",Sha256::digest(&encoded))}));
+    }
+    if manifest["events"].as_u64() != Some(total_events) {
+        return Err("AppArmor detail event count mismatch".into());
+    }
+    let mut result = manifest.clone();
+    result["directory"] = json!("apparmor-attributed-event-details");
+    result["pages"] = json!(rewritten);
+    result["detail_bytes"] = json!(total_bytes);
+    result["attribution"] =
+        json!({"inside":counts[0],"crossing":counts[1],"outside":counts[2],"clock_unavailable":0});
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 32 + body.len()];
+        bytes[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
+        bytes[4..6].copy_from_slice(&4u16.to_le_bytes());
+        bytes[6..8].copy_from_slice(&kind.to_le_bytes());
+        bytes[8..12].copy_from_slice(&((32 + body.len()) as u32).to_le_bytes());
+        bytes[16..24].copy_from_slice(&sequence.to_le_bytes());
+        bytes[24..32].copy_from_slice(&100u64.to_le_bytes());
+        bytes[32..].copy_from_slice(body);
+        bytes
+    }
+
+    fn event(start: u64, end: u64) -> protocol::Event {
+        protocol::Event {
+            sequence: 84,
+            id: 1,
+            result: -13,
+            pid: 4,
+            tid: 5,
+            start_ticks: 6,
+            entry_ns: start,
+            exit_ns: end,
+            operation: 0,
+            flags: 0,
+            values: [0; 4],
+            audit_op: None,
+            audit_name: None,
+            profile_name: None,
+            profile_namespace: None,
+            profile_mode: None,
+        }
+    }
+
+    #[test]
+    fn captured_hook_attributes_and_unavailable_clock_are_explicit() {
+        let value = detail_event(&event(10, 20), &["file_open".into()], None).unwrap();
+        assert_eq!(value["hook"], "file_open");
+        assert_eq!(value["actor"]["tid"], 5);
+        assert_eq!(value["observed_result"], -13);
+        assert_eq!(value["attribution"], "turn-clock-unavailable");
+        assert!(value["turn"].is_null());
+        assert!(detail_event(&event(10, 20), &[], None).is_err());
+    }
+
+    #[test]
+    fn turn_partition_retains_edges_and_gaps_without_claiming_ownership() {
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "completed":true,"turn_end_events":2,"total_turns":2,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200},{"index":2,"start_ns":210,"end_ns":300}]
+        })).unwrap();
+        let inventory = ["file_open".into()];
+        let index = AttributionIndex::new(&boundaries, &clock).unwrap();
+        let classify =
+            |start, end| detail_event(&event(start, end), &inventory, Some(&index)).unwrap();
+        assert_eq!(classify(110, 120)["turn"], 1);
+        assert_eq!(classify(195, 205)["attribution"], "crosses-turn-boundary");
+        assert_eq!(classify(195, 220)["adjacent_turns"], json!([1, 2]));
+        assert_eq!(classify(200, 210)["attribution"], "outside-completed-turn");
+        assert!(detail_event(&event(110, 110), &inventory, Some(&index)).is_err());
+        assert_eq!(classify(110, 120)["causal_ownership"], "unknown");
+    }
+
+    #[test]
+    fn indexed_attribution_matches_linear_reference_at_all_edges() {
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "completed":true,"turn_end_events":3,"total_turns":3,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20},{"index":2,"start_ns":20,"end_ns":30},{"index":3,"start_ns":40,"end_ns":50}]
+        })).unwrap();
+        let index = AttributionIndex::new(&boundaries, &clock).unwrap();
+        for start in 1..55 {
+            for end in start + 1..56 {
+                let (turn, reason, adjacent, normalized) =
+                    classify_interval(start, end, Some(&index)).unwrap();
+                let expected = boundaries
+                    .attribution_turns()
+                    .into_iter()
+                    .filter(|turn| start < turn.end_ns && end > turn.start_ns)
+                    .map(|turn| turn.index)
+                    .collect::<Vec<_>>();
+                assert_eq!(turn, boundaries.interval_turn(&clock.domain, start, end));
+                assert_eq!(adjacent, expected);
+                assert_eq!(normalized, Some((start, end)));
+                assert_eq!(
+                    reason,
+                    if turn.is_some() {
+                        "whole-interval-time-window"
+                    } else if adjacent.is_empty() {
+                        "outside-completed-turn"
+                    } else {
+                        "crosses-turn-boundary"
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_envelope_does_not_assign_outside_logical_turn_events() {
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200}],
+            "edge_attribution_envelope":{"source":"pi-extension-active-phase-v1","start_ns":90,"end_ns":210}
+        })).unwrap();
+        let index = AttributionIndex::new(&boundaries, &clock).unwrap();
+        assert_eq!(
+            classify_interval(91, 95, Some(&index)).unwrap().1,
+            "outside-completed-turn"
+        );
+        assert_eq!(
+            classify_interval(205, 209, Some(&index)).unwrap().1,
+            "outside-completed-turn"
+        );
+        assert_eq!(
+            classify_interval(95, 105, Some(&index)).unwrap().1,
+            "crosses-turn-boundary"
+        );
+        assert_eq!(
+            classify_interval(100, 200, Some(&index)).unwrap().0,
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn invalid_or_truncated_stream_never_produces_a_complete_manifest() {
+        let root = std::env::temp_dir().join(format!(
+            "asb-apparmor-detail-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        assert!(publish(&root, &b"bad"[..], &[], None, None).is_err());
+        assert!(root.join(DETAIL_DIR).is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attribution_rejects_fifo_and_oversized_input_without_blocking() {
+        use std::{os::unix::fs::symlink, process::Command};
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}]
+        }))
+        .unwrap();
+        for kind in ["fifo", "oversized", "symlink"] {
+            let root = std::env::temp_dir().join(format!(
+                "asb-apparmor-bad-page-{}",
+                crate::tools::runtime::unique_id()
+            ));
+            let details = root.join(DETAIL_DIR);
+            std::fs::create_dir_all(&details).unwrap();
+            let page = details.join("page-00001.json");
+            match kind {
+                "fifo" => assert!(
+                    Command::new("mkfifo")
+                        .arg(&page)
+                        .status()
+                        .unwrap()
+                        .success()
+                ),
+                "oversized" => std::fs::write(&page, vec![b' '; MAX_PAGE_BYTES + 1]).unwrap(),
+                _ => symlink("missing", &page).unwrap(),
+            }
+            let manifest =
+                json!({"events":1,"pages":[{"file":"page-00001.json","count":1,"sha256":"00"}]});
+            let started = std::time::Instant::now();
+            assert!(attribute_existing(&root, &manifest, &boundaries, &clock).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn limits_fail_explicitly_without_a_partial_complete_receipt() {
+        assert_eq!(
+            check_page_limits(MAX_PAGES - 1, MAX_DETAIL_BYTES - 1, 1).unwrap(),
+            MAX_DETAIL_BYTES
+        );
+        assert!(
+            check_page_limits(MAX_PAGES, 0, 1)
+                .unwrap_err()
+                .contains("page bound")
+        );
+        assert!(
+            check_page_limits(0, MAX_DETAIL_BYTES, 1)
+                .unwrap_err()
+                .contains("detail bound")
+        );
+        assert!(
+            check_page_limits(0, usize::MAX, 1)
+                .unwrap_err()
+                .contains("overflow")
+        );
+        assert!(
+            check_page_limits(0, 0, MAX_PAGE_BYTES + 1)
+                .unwrap_err()
+                .contains("page bound")
+        );
+    }
+
+    #[test]
+    fn pages_cover_every_event_across_page_boundaries() {
+        let mut bytes = frame(1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(frame(4, id as u64 + 2, &receipt));
+        }
+        let mut event = [0u8; 80];
+        event[0..2].copy_from_slice(&1u16.to_le_bytes());
+        event[4..8].copy_from_slice(&12u32.to_le_bytes());
+        event[8..12].copy_from_slice(&12u32.to_le_bytes());
+        event[16..24].copy_from_slice(&1u64.to_le_bytes());
+        event[24..32].copy_from_slice(&10u64.to_le_bytes());
+        event[32..40].copy_from_slice(&11u64.to_le_bytes());
+        for index in 0..PAGE_EVENTS + 1 {
+            bytes.extend(frame(2, 84 + index as u64, &event));
+        }
+        bytes.extend(frame(3, 85 + PAGE_EVENTS as u64, &[0; 48]));
+        let root = std::env::temp_dir().join(format!(
+            "asb-apparmor-pages-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let published = publish(&root, &bytes[..], &["file_open".into()], None, None).unwrap();
+        assert_eq!(published.total, (PAGE_EVENTS + 1) as u64);
+        assert_eq!(published.manifest["pages"][0]["count"], PAGE_EVENTS);
+        assert_eq!(published.manifest["pages"][1]["count"], 1);
+        let last: Value = serde_json::from_slice(
+            &std::fs::read(root.join(DETAIL_DIR).join("page-00002.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(last["events"][0]["id"], 84 + PAGE_EVENTS as u64);
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}]
+        }))
+        .unwrap();
+        let attributed =
+            attribute_existing(&root, &published.manifest, &boundaries, &clock).unwrap();
+        assert_eq!(attributed["attribution"]["inside"], PAGE_EVENTS + 1);
+        assert_eq!(attributed["attribution"]["clock_unavailable"], 0);
+        let last: Value = serde_json::from_slice(
+            &std::fs::read(
+                root.join("apparmor-attributed-event-details")
+                    .join("page-00002.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(last["events"][0]["turn"], 1);
+        assert!(attribute_existing(&root, &published.manifest, &boundaries, &clock).is_err());
+        assert!(publish(&root, &bytes[..], &["file_open".into()], None, None).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opt_in_real_capture_retains_every_event() {
+        let Some(path) = std::env::var_os("ASB_TEST_APPARMOR_CAPTURE") else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "asb-apparmor-real-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let published = publish(
+            &root,
+            std::fs::File::open(path).unwrap(),
+            &super::super::hooks().unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            published.total,
+            published.manifest["events"].as_u64().unwrap()
+        );
+        assert_eq!(
+            published.total,
+            published.manifest["attribution"]["clock_unavailable"]
+                .as_u64()
+                .unwrap()
+        );
+        assert!(published.manifest["pages"].as_array().unwrap().len() > 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opt_in_real_capture_uses_recorded_logical_boundaries() {
+        let (Some(path), Some(boundary_path), Some(boot)) = (
+            std::env::var_os("ASB_TEST_APPARMOR_CAPTURE"),
+            std::env::var_os("ASB_TEST_APPARMOR_BOUNDARIES"),
+            std::env::var_os("ASB_TEST_APPARMOR_BOOT_ID"),
+        ) else {
+            return;
+        };
+        let boundaries: turns::Boundaries =
+            serde_json::from_slice(&std::fs::read(boundary_path).unwrap()).unwrap();
+        let clock = turns::KernelMonotonicClock::new(
+            &boot.to_string_lossy(),
+            boundaries.kernel_monotonic_offset_seconds.unwrap(),
+            boundaries.kernel_monotonic_offset_nanos.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(boundaries.clock_domain, clock.domain);
+        let root = std::env::temp_dir().join(format!(
+            "asb-apparmor-qualified-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let published = publish(
+            &root,
+            std::fs::File::open(path).unwrap(),
+            &super::super::hooks().unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        let manifest = attribute_existing(&root, &published.manifest, &boundaries, &clock).unwrap();
+        let mut counts = vec![0u64; boundaries.total_turns as usize];
+        for page in manifest["pages"].as_array().unwrap() {
+            let filename = page["file"].as_str().unwrap();
+            let data: Value = serde_json::from_str(
+                &crate::compare::read_apparmor_detail_page(
+                    &root.join("apparmor-attributed-event-details"),
+                    filename,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            for event in data["events"].as_array().unwrap() {
+                if let Some(turn) = event["turn"].as_u64() {
+                    counts[turn as usize - 1] += 1;
+                }
+            }
+        }
+        assert_eq!(published.total, 48750);
+        assert_eq!(
+            manifest["attribution"],
+            json!({"inside":17086,"crossing":0,"outside":31664,"clock_unavailable":0})
+        );
+        assert_eq!(
+            counts,
+            [
+                3378, 735, 567, 590, 628, 589, 1630, 591, 575, 682, 656, 1189, 1136, 1111, 584,
+                1150, 578, 634, 83
+            ]
+        );
+        eprintln!(
+            "Retained qualified AppArmor event pages: {}",
+            root.display()
+        );
+    }
+}

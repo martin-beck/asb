@@ -8,6 +8,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
+mod detail;
 mod protocol;
 
 pub(crate) struct AppArmorCollector;
@@ -35,6 +36,8 @@ struct State {
     turn_counts: Vec<turns::Observation>,
     timing_partition: Option<TimingPartition>,
     audit_events: u64,
+    detail_manifest: Option<serde_json::Value>,
+    detail_attribution_error: Option<String>,
     reason: Option<String>,
 }
 
@@ -374,6 +377,32 @@ impl CollectorAdapter for AppArmorCollector {
         if !state.attached || state.root_clock.is_none() || !state.profile_verified {
             return Err("AppArmor admission, reference clock, or running complain-mode profile was not established".into());
         }
+        let detail = detail::publish(
+            &session.dir,
+            context.stdout_reader()?,
+            &inventory,
+            boundaries.as_ref(),
+            state.root_clock.as_ref(),
+        )?;
+        if detail.total != stream.total_events {
+            return Err(
+                "AppArmor detail count does not match the validated capture; preserve raw evidence"
+                    .into(),
+            );
+        }
+        if let Some(counter) = counter.as_ref() {
+            let partition = &detail.manifest["attribution"];
+            if partition["inside"].as_u64() != Some(counter.partition.inside)
+                || partition["crossing"].as_u64() != Some(counter.partition.crossing)
+                || partition["outside"].as_u64() != Some(counter.partition.outside)
+                || partition["clock_unavailable"] != 0
+            {
+                return Err("AppArmor detailed turn partition disagrees with the full-stream counts; preserve raw evidence".into());
+            }
+        }
+        state.detail_manifest = Some(detail.manifest.clone());
+        state.detail_attribution_error = None;
+        state.events.clone_from(&stream.events);
         data.metrics
             .insert("apparmor.hook_events".into(), stream.total_events as f64);
         let hook_counts = stream
@@ -391,23 +420,21 @@ impl CollectorAdapter for AppArmorCollector {
             })
             .collect::<BTreeMap<_, _>>();
         state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
-        state.events = stream.events;
         state.forks = stream.forks;
         if let Some(counter) = counter {
             state.turn_counts = counter.observations(&inventory);
             state.timing_partition = Some(counter.partition);
         }
         state.reason = Some(format!(
-            "Audit event details retained: {} of {}; full-stream hook counts are time-window observations, not causal ownership. Process lineage does not prove causal ownership. Object-lifecycle coverage remains unqualified.",
-            state.events.len(),
-            state.audit_events
+            "All {} captured hook and audit details are stored in paged evidence; full-stream hook counts are time-window observations, not causal ownership. Process lineage does not prove causal ownership. Object-lifecycle coverage remains unqualified.",
+            detail.total
         ));
-        let candidate_rules = state
+        let candidate_rules = stream
             .events
             .iter()
             .filter_map(file_rule_candidate)
             .collect::<std::collections::BTreeSet<_>>();
-        let observations = state.events.iter().map(|event| {
+        let observations = stream.events.iter().map(|event| {
             let hook = if event.id == 0 { "common_lsm_audit:apparmor".to_owned() } else { inventory[event.id as usize - 1].clone() };
             serde_json::json!({"id":event.sequence,"hook":hook,"actor":{"pid":event.pid,"tid":event.tid,"start_ticks":event.start_ticks},
                 "entry_kernel_ns":event.entry_ns,"exit_kernel_ns":event.exit_ns,"operation":if event.id == 0 { "audit-attempt" } else { "hook-call" },
@@ -422,7 +449,7 @@ impl CollectorAdapter for AppArmorCollector {
         measurements::write_json(
             &session.dir.join("apparmor-analysis.json"),
             &serde_json::json!({
-                "schema_version":1,"collector":"apparmor","status":if state.audit_events > state.events.len() as u64 { "partial-audit-details" } else { "attached-symbol-observations" },
+                "schema_version":1,"collector":"apparmor","status":if state.audit_events > stream.events.len() as u64 { "partial-audit-details" } else { "attached-symbol-observations" },
                 "scope":"calls executed by verified agent process tree","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
                 "coverage":{"linux_release":"7.3.8","inventory_hooks":inventory.len(),
                     "attached_hook_and_audit_receipts":stream.receipts.len(),"transport_losses":stream.losses,
@@ -432,8 +459,9 @@ impl CollectorAdapter for AppArmorCollector {
                     "audit_subject":"simple readable subject labels are captured per audit attempt; configured profile mode is not effective global mode",
                     "rule_requirement_coverage":"unavailable: audit fields and hook returns cannot reconstruct a complete AppArmor policy"},
                 "captured_hook_events":stream.total_events,"hook_counts":hook_counts,
-                "audit_events":state.audit_events,"retained_audit_events":state.events.len(),
-                "audit_details_truncated":state.audit_events > state.events.len() as u64,
+                "complete_event_details":detail.manifest,
+                "audit_events":state.audit_events,"retained_audit_events":stream.events.len(),
+                "audit_details_truncated":state.audit_events > stream.events.len() as u64,
                 "turn_timing_partition":state.timing_partition.as_ref().map(|p| serde_json::json!({"inside":p.inside,"crossing":p.crossing,"outside":p.outside})),
                 "candidate_rules":candidate_rules,"candidate_rule_scope":"partial literal file-permission suggestions from retained audit details only; not a complete profile or proof of effective policy",
                 "observations":observations,
@@ -453,6 +481,8 @@ impl CollectorAdapter for AppArmorCollector {
             state.turn_counts.clear();
             state.timing_partition = None;
             state.audit_events = 0;
+            state.detail_manifest = None;
+            state.detail_attribution_error = None;
             state.reason =
                 Some("capture processing or stopped-source verification failed; observations are unavailable".into());
         }
@@ -499,9 +529,75 @@ impl CollectorAdapter for AppArmorCollector {
             boundaries.kernel_monotonic_clock(),
         );
         if state.turn_clock.is_some() {
+            if let Some(manifest) = &state.detail_manifest {
+                let path = session.dir.join("apparmor-analysis.json");
+                let mut document: serde_json::Value = match std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                {
+                    Some(document) => document,
+                    None => {
+                        state.reason = Some(
+                            "AppArmor detail analysis could not be reopened for turn attribution"
+                                .into(),
+                        );
+                        state.detail_attribution_error = state.reason.clone();
+                        return Vec::new();
+                    }
+                };
+                let updated = match detail::attribute_existing(
+                    &session.dir,
+                    manifest,
+                    boundaries,
+                    state.turn_clock.as_ref().unwrap(),
+                ) {
+                    Ok(updated) => updated,
+                    Err(error) => {
+                        state.reason =
+                            Some(format!("AppArmor paged turn attribution failed: {error}"));
+                        state.detail_attribution_error = state.reason.clone();
+                        document["status"] = serde_json::json!("unavailable");
+                        document["reason"] = serde_json::json!(state.reason);
+                        let _ = measurements::write_json(&path, &document);
+                        return Vec::new();
+                    }
+                };
+                if let Some(partition) = &state.timing_partition
+                    && (updated["attribution"]["inside"] != partition.inside
+                        || updated["attribution"]["crossing"] != partition.crossing
+                        || updated["attribution"]["outside"] != partition.outside)
+                {
+                    state.reason =
+                        Some("AppArmor page attribution disagrees with full-stream counts".into());
+                    state.detail_attribution_error = state.reason.clone();
+                    document["status"] = serde_json::json!("unavailable");
+                    let _ = measurements::write_json(&path, &document);
+                    return Vec::new();
+                }
+                state.detail_manifest = Some(updated.clone());
+                document["complete_event_details"] = updated;
+                if let Err(error) = measurements::write_json(&path, &document) {
+                    state.reason = Some(format!(
+                        "AppArmor detail receipt publication failed: {error}"
+                    ));
+                    state.detail_attribution_error = state.reason.clone();
+                    return Vec::new();
+                }
+            }
             state.turn_counts.clone()
         } else {
             Vec::new()
+        }
+    }
+    fn validate_turn_artifacts(&self, session: &mut measurements::Session) -> Result<(), String> {
+        match session
+            .state::<State>()
+            .borrow()
+            .detail_attribution_error
+            .as_ref()
+        {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
         }
     }
     fn turn_events(
@@ -665,6 +761,9 @@ fn attributed(
             state.root_pid,
         )
     };
+    if events.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
     let result: Result<_, String> = (|| {
         let clock = clock.ok_or("AppArmor turn clock proof unavailable")?;
         let inventory = hooks()?;

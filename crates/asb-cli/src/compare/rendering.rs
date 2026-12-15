@@ -64,6 +64,7 @@ struct AgentReportPlan {
 pub(super) fn agent_report_files(prepared: &PreparedReport) -> Vec<String> {
     std::iter::once("agent-turn-report.html".into())
         .chain(landlock_report_file(prepared))
+        .chain(apparmor_detail_files(prepared))
         .chain(turn_graph_files(prepared))
         .chain(agent_report_plans(prepared).into_iter().flat_map(|plan| {
             std::iter::once(plan.report_file).chain(
@@ -73,6 +74,152 @@ pub(super) fn agent_report_files(prepared: &PreparedReport) -> Vec<String> {
             )
         }))
         .collect()
+}
+
+pub(super) fn apparmor_detail_page_files(prepared: &PreparedReport) -> Vec<String> {
+    prepared
+        .data
+        .rows
+        .iter()
+        .enumerate()
+        .flat_map(|(row_index, row)| {
+            let failed = usable_collector_document(
+                &row.collector_documents,
+                "apparmor",
+                "apparmor-analysis",
+            )
+            .is_some_and(|document| {
+                matches!(document["status"].as_str(), Some("failed" | "unavailable"))
+            });
+            row.collector_documents
+                .get("apparmor-complete-event-details")
+                .filter(|_| !failed)
+                .and_then(|document| document["manifest"]["pages"].as_array())
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(move |(page_index, _)| {
+                    format!("apparmor-details-{row_index}-{page_index}.html")
+                })
+        })
+        .collect()
+}
+
+fn apparmor_detail_files(prepared: &PreparedReport) -> Vec<String> {
+    prepared
+        .data
+        .rows
+        .iter()
+        .enumerate()
+        .flat_map(|(row_index, row)| {
+            let failed = usable_collector_document(
+                &row.collector_documents,
+                "apparmor",
+                "apparmor-analysis",
+            )
+            .is_some_and(|document| {
+                matches!(document["status"].as_str(), Some("failed" | "unavailable"))
+            });
+            row.collector_documents
+                .get("apparmor-complete-event-details")
+                .filter(|_| !failed)
+                .filter(|document| {
+                    document["manifest"]["pages"]
+                        .as_array()
+                        .is_some_and(|pages| !pages.is_empty())
+                })
+                .into_iter()
+                .map(move |_| format!("apparmor-details-{row_index}-index.html"))
+        })
+        .collect()
+}
+
+fn write_apparmor_detail_pages(
+    stage: &Path,
+    row_index: usize,
+    document: &Value,
+) -> Result<(), Error> {
+    let manifest = &document["manifest"];
+    let directory = document["measurement_directory"]
+        .as_str()
+        .ok_or_else(|| Error::Input("AppArmor detail directory is missing".into()))?;
+    let detail_dir = manifest["directory"]
+        .as_str()
+        .ok_or_else(|| Error::Input("AppArmor detail directory is invalid".into()))?;
+    let pages = manifest["pages"]
+        .as_array()
+        .ok_or_else(|| Error::Input("AppArmor detail pages are invalid".into()))?;
+    let mut index_html = String::from(HTML_HEAD);
+    index_html.push_str("<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Claimed turn assignments are unverified against the original clock and boundaries. Individual pages can be filtered by claimed turn.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><ol>");
+    for (page_index, page) in pages.iter().enumerate() {
+        let filename = format!("page-{:05}.json", page_index + 1);
+        let text =
+            source::read_apparmor_detail_page(&Path::new(directory).join(detail_dir), &filename)?;
+        use sha2::{Digest, Sha256};
+        if page["file"] != filename
+            || page["sha256"].as_str()
+                != Some(format!("{:x}", Sha256::digest(text.as_bytes())).as_str())
+        {
+            return Err(Error::Input(
+                "AppArmor detail page changed after validation".into(),
+            ));
+        }
+        let data: Value = serde_json::from_str(&text)
+            .map_err(|error| Error::Input(format!("invalid AppArmor detail page: {error}")))?;
+        let events = data["events"]
+            .as_array()
+            .ok_or_else(|| Error::Input("invalid AppArmor detail events".into()))?;
+        if events.len() > 512 || page["count"].as_u64() != Some(events.len() as u64) {
+            return Err(Error::Input(
+                "AppArmor detail page count changed after validation".into(),
+            ));
+        }
+        let mut html = String::from(HTML_HEAD);
+        html.push_str("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Turn assignments below are unverified page claims, not independently validated against retained turn boundaries and clock. Time-window membership does not establish causal ownership.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>tr.apparmor-event-row[hidden]{display:none}</style><label>Filter this page by claimed turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label><table><thead><tr><th>ID</th><th>Claimed turn</th><th>Claimed attribution</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">");
+        for event in events {
+            html.push_str(&format!(
+                "<tr class=\"apparmor-event-row\" data-turn=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
+                event["turn"].as_u64().map(|turn| turn.to_string()).unwrap_or_default(),
+                report_u64(&event["id"]),
+                report_u64(&event["turn"]),
+                escape(&apparmor_value(event.get("attribution"))),
+                escape(&apparmor_value(event.get("hook"))),
+                escape(&serde_json::to_string(event).unwrap_or_default())
+            ));
+        }
+        html.push_str("</tbody></table><nav>");
+        if page_index > 0 {
+            html.push_str(&format!(
+                "<a href=\"apparmor-details-{row_index}-{}.html\">Previous page</a> ",
+                page_index - 1
+            ));
+        }
+        if page_index + 1 < pages.len() {
+            html.push_str(&format!(
+                "<a href=\"apparmor-details-{row_index}-{}.html\">Next page</a>",
+                page_index + 1
+            ));
+        }
+        html.push_str("</nav></main><script>document.getElementById('turn-filter').addEventListener('input',function(){const value=this.value;document.querySelectorAll('#event-rows tr').forEach(row=>row.hidden=value!==''&&row.dataset.turn!==value);});</script></body></html>");
+        fs::write(
+            stage.join(format!("apparmor-details-{row_index}-{page_index}.html")),
+            html,
+        )
+        .map_err(crate::io_error)?;
+        index_html.push_str(&format!(
+            "<li><a href=\"apparmor-details-{row_index}-{page_index}.html\">Page {}</a></li>",
+            page_index + 1
+        ));
+    }
+    index_html.push_str("</ol></main></body></html>");
+    if !pages.is_empty() {
+        fs::write(
+            stage.join(format!("apparmor-details-{row_index}-index.html")),
+            index_html,
+        )
+        .map_err(crate::io_error)?;
+    }
+    Ok(())
 }
 
 fn landlock_report_file(prepared: &PreparedReport) -> Option<String> {
@@ -336,7 +483,7 @@ pub(super) fn render(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         "results_directory": if single { json!(parent) } else { json!(sweep_results) },
         "comparison_directory": prepared.data.request.comparison_dir,
         "report": "report.html",
-        "agent_reports": agent_report_files(prepared).into_iter().filter(|name| name.ends_with(".html") && name != "agent-turn-report.html" && name != "landlock-analysis-report.html").collect::<Vec<_>>(),
+        "agent_reports": agent_report_files(prepared).into_iter().filter(|name| name.ends_with(".html") && name != "agent-turn-report.html" && name != "landlock-analysis-report.html" && !name.starts_with("apparmor-details-")).collect::<Vec<_>>(),
         "agent_turn_report": "agent-turn-report.html",
         "landlock_analysis_report": landlock_report_file(prepared),
         "concurrency_report": concurrency::REPORT_FILE,
@@ -398,7 +545,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
     } else {
         html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>AppArmor interface usage</h1><p>Observed AppArmor events and candidate rules are diagnostic evidence, not installed policy or enforcement verdicts.</p></header>");
     }
-    for row in &prepared.data.rows {
+    for (row_index, row) in prepared.data.rows.iter().enumerate() {
         let turn_document = row.collector_documents.get("turn-measurements");
         let apparmor =
             usable_collector_document(&row.collector_documents, "apparmor", "apparmor-analysis");
@@ -411,6 +558,12 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
         let apparmor_events = typed_apparmor
             .filter(|collector| collector["status"] == "partial")
             .and_then(|collector| collector["events"].as_array());
+        let complete_apparmor_details = (!apparmor_failed)
+            .then(|| {
+                row.collector_documents
+                    .get("apparmor-complete-event-details")
+            })
+            .flatten();
         let landlock =
             usable_collector_document(&row.collector_documents, "landlock", "landlock-analysis");
         let diagnostic = usable_collector_document(
@@ -552,6 +705,20 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             typed_apparmor,
             apparmor_events,
         ));
+        if let Some(document) = complete_apparmor_details {
+            write_apparmor_detail_pages(stage, row_index, document)?;
+            let manifest = &document["manifest"];
+            let pages = manifest["pages"]
+                .as_array()
+                .expect("validated detail pages");
+            html.push_str(&format!("<details><summary>All {} captured AppArmor events</summary><p>Page turn assignments are unverified claims; inspect the retained turn and clock evidence before relying on them.</p>", report_u64(&manifest["events"])));
+            if !pages.is_empty() {
+                html.push_str(&format!(
+                    "<a href=\"apparmor-details-{row_index}-index.html\">Browse event pages</a>"
+                ));
+            }
+            html.push_str("</details>");
+        }
         html.push_str("</section>");
     }
     html.push_str("</main></body></html>");
@@ -585,7 +752,7 @@ fn render_landlock_turn_section(
         return "<p>Per-turn semantic and interface attribution is unavailable: this run did not retain completed turn operation or attributed event evidence.</p>".into();
     }
     let mut html = String::from(
-        "<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories; Landlock elements and AppArmor events are independently observed. Audit attempts include the captured process tree and are counted in the completed turn containing the entire observation. The association does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Landlock events</th><th>Landlock-restrictable elements</th><th>AppArmor audit attempts (time window)</th><th>AppArmor retained details</th><th>AppArmor rule candidates</th></tr></thead><tbody>",
+        "<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories; Landlock elements and AppArmor events are independently observed. Audit attempts include the captured process tree and are counted in the completed turn containing the entire observation. The association does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Landlock events</th><th>Landlock-restrictable elements</th><th>AppArmor audit attempts (time window)</th><th>AppArmor retained events</th><th>AppArmor rule candidates</th></tr></thead><tbody>",
     );
     for summary in per_turn {
         let operations = if summary.operations.is_empty() {
