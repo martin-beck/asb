@@ -230,14 +230,14 @@ pub(super) fn attribute_existing(
         if page["file"] != expected {
             return Err("AppArmor detail page name mismatch".into());
         }
-        let path = directory.join(DETAIL_DIR).join(&expected);
-        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
-        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let text =
+            crate::compare::read_apparmor_detail_page(&directory.join(DETAIL_DIR), &expected)
+                .map_err(|error| error.to_string())?;
+        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
         if page["sha256"].as_str() != Some(digest.as_str()) {
             return Err("AppArmor detail page checksum mismatch".into());
         }
-        let mut document: Value =
-            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        let mut document: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
         let events = document["events"]
             .as_array_mut()
             .ok_or("AppArmor detail page events missing")?;
@@ -426,6 +426,46 @@ mod tests {
         assert!(publish(&root, &b"bad"[..], &[], None, None).is_err());
         assert!(root.join(DETAIL_DIR).is_dir());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attribution_rejects_fifo_and_oversized_input_without_blocking() {
+        use std::{os::unix::fs::symlink, process::Command};
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}]
+        }))
+        .unwrap();
+        for kind in ["fifo", "oversized", "symlink"] {
+            let root = std::env::temp_dir().join(format!(
+                "asb-apparmor-bad-page-{}",
+                crate::tools::runtime::unique_id()
+            ));
+            let details = root.join(DETAIL_DIR);
+            std::fs::create_dir_all(&details).unwrap();
+            let page = details.join("page-00001.json");
+            match kind {
+                "fifo" => assert!(
+                    Command::new("mkfifo")
+                        .arg(&page)
+                        .status()
+                        .unwrap()
+                        .success()
+                ),
+                "oversized" => std::fs::write(&page, vec![b' '; MAX_PAGE_BYTES + 1]).unwrap(),
+                _ => symlink("missing", &page).unwrap(),
+            }
+            let manifest =
+                json!({"events":1,"pages":[{"file":"page-00001.json","count":1,"sha256":"00"}]});
+            let started = std::time::Instant::now();
+            assert!(attribute_existing(&root, &manifest, &boundaries, &clock).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

@@ -28,6 +28,7 @@ mod source;
 use model::{ResultSource, RowId, ValidatedReport};
 use planning::PreparedReport;
 use series::TimeSeries;
+pub(crate) use source::read_apparmor_detail_page;
 use source::read_json;
 const PLOT_TOP: f64 = 70.0;
 const PLOT_BOTTOM: f64 = 390.0;

@@ -83,7 +83,7 @@ pub(super) fn read_json(path: &Path) -> Result<Value, Error> {
 }
 
 #[allow(unsafe_code)]
-pub(super) fn read_apparmor_detail_page(directory: &Path, name: &str) -> Result<String, Error> {
+pub(crate) fn read_apparmor_detail_page(directory: &Path, name: &str) -> Result<String, Error> {
     #[cfg(unix)]
     {
         use std::{
