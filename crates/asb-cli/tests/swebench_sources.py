@@ -176,6 +176,9 @@ class SourceContracts(unittest.TestCase):
                             'cache_material_sha256':material}
         self.assertEqual(verified_replay_material(baseline_receipt, material), material)
         self.assertIsNone(verified_replay_material(source_receipt, None))
+        self.assertIsNone(verified_replay_material({'source':'prebuilt-local'}, material))
+        with self.assertRaisesRegex(sources.CatalogError, 'expected verified material identity'):
+            verified_replay_material({'source':'prebuilt-local'}, 'C' * 64)
         with self.assertRaisesRegex(sources.CatalogError, 'expected verified material identity'):
             verified_replay_material(source_receipt, 'C' * 64)
         with self.assertRaisesRegex(sources.CatalogError, 'expected verified material identity'):
@@ -321,6 +324,82 @@ class SourceContracts(unittest.TestCase):
         self.assertEqual(receipt, {'source': 'prebuilt-local',
                                    'declared_image': 'swebench/sweb.eval.x86_64.fixture'})
         self.assertEqual(calls, [('get', 'swebench/sweb.eval.x86_64.fixture')])
+
+    def test_strict_replay_falls_back_to_local_prebuilt_without_network(self):
+        from asb_swebench_task import verified_replay_material
+        class DockerFailure(Exception): pass
+        class ImageNotFound(DockerFailure): pass
+        docker, errors = ModuleType('docker'), ModuleType('docker.errors')
+        requests, exceptions = ModuleType('requests'), ModuleType('requests.exceptions')
+        docker.errors, requests.exceptions = errors, exceptions
+        errors.DockerException, errors.ImageNotFound = DockerFailure, ImageNotFound
+        exceptions.RequestException = Exception
+        image = SimpleNamespace(id='sha256:' + 'b' * 64,
+                                attrs={'Architecture': 'amd64', 'Os': 'linux'})
+        def get(name):
+            if name == 'swebench/sweb.eval.x86_64.fixture':
+                return image
+            raise ImageNotFound()
+        def forbidden(*_args, **_kwargs):
+            raise AssertionError('offline replay must not access network or build')
+        client = SimpleNamespace(images=SimpleNamespace(get=get, list=lambda **_: [], pull=forbidden))
+        with patch.dict(sys.modules, {'docker': docker, 'docker.errors': errors,
+                                      'requests': requests, 'requests.exceptions': exceptions}):
+            found, receipt = sources.resolve_image(
+                client, 'swebench/sweb.eval.x86_64.fixture', forbidden,
+                host_arch='x86_64', offline=True, material_sha256='a' * 64,
+            )
+        self.assertIs(found, image)
+        self.assertEqual(receipt['source'], 'prebuilt-local')
+        self.assertIsNone(verified_replay_material(receipt, 'a' * 64))
+
+    def test_prebuilt_replay_prepares_without_reading_or_publishing_baseline_cache(self):
+        import asb_swebench_task as task_module
+        from asb_swebench_task import SweBenchTask
+        swebench = ModuleType('swebench')
+        harness = ModuleType('swebench.harness')
+        utils = ModuleType('swebench.harness.utils')
+        builder = ModuleType('swebench.image_builder')
+        constants = ModuleType('swebench.image_builder.constants')
+        utils.make_test_spec = lambda _row: SimpleNamespace(image='official:latest')
+        constants.CONTAINER_WORKDIR = '/testbed'
+        modules = {'swebench': swebench, 'swebench.harness': harness,
+                   'swebench.harness.utils': utils, 'swebench.image_builder': builder,
+                   'swebench.image_builder.constants': constants}
+        image = SimpleNamespace(id='sha256:' + 'b' * 64)
+        base = 'c' * 40
+        class Workspace:
+            def __init__(self, _client, workspace_image, *_args, **_kwargs):
+                self.image = workspace_image
+                self.image_identity = {'image_id': workspace_image.id}
+                self.container = SimpleNamespace()
+                self.limits = {}
+            def __enter__(self):
+                return self
+        def forbidden(*_args, **_kwargs):
+            raise AssertionError('unverified prebuilt replay must not touch the baseline cache')
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.dict(sys.modules, modules), \
+             patch.dict('os.environ', {'ASB_EXPECTED_MATERIAL_SHA256': 'a' * 64}), \
+             patch.object(task_module, 'sdk_identity', return_value={'revision':'fixture'}), \
+             patch.object(task_module, 'read_task', return_value=(
+                 {'workload':'swe-bench', 'dataset':DATASET},
+                 {'repo':'owner/repo', 'base_commit':base, 'problem_statement':'fixture'})), \
+             patch.object(task_module, 'ResourceJournal', return_value=SimpleNamespace()), \
+             patch.object(task_module, 'resolve_image', return_value=(image, {'source':'prebuilt-local'})), \
+             patch.object(task_module, 'ManagedDockerWorkspace', Workspace), \
+             patch.object(task_module, 'load_prepared_baseline', side_effect=forbidden), \
+             patch.object(task_module, 'prepared_baseline_lock_if_missing', side_effect=forbidden), \
+             patch.object(task_module, 'retain_prepared_baseline', side_effect=forbidden):
+            task = SweBenchTask(SimpleNamespace(), Path(temporary) / 'catalog.json',
+                                'owner__repo-1', Path(temporary) / 'attempt', tool_mode='replay')
+            task.checked = lambda argv, **_kwargs: (base + '\n').encode() if 'rev-parse' in argv else b''
+            task.prepare_base_history = lambda *_args: None
+            entered = task.__enter__()
+            self.assertIs(entered, task)
+            self.assertIsNone(task.verified_replay_material)
+            self.assertIsNone(task.invocation['prepared_baseline'])
+            self.assertEqual(task.material_source_image_id, image.id)
 
     def test_arm64_uses_only_native_upstream_images_without_x86_fallback(self):
         class DockerFailure(Exception): pass

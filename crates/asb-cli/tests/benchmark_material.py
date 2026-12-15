@@ -162,6 +162,11 @@ class MaterialTests(unittest.TestCase):
             asb_material.capture_task = original_capture
         self.assertEqual(archive_calls, 0)
         image_id = task.workspace.image_identity["image_id"]
+        task.material_source_image_id = "sha256:" + "e" * 64
+        self.assertNotEqual(before["sha256"], task.initial_material()["sha256"])
+        task.material_source_image_id = image_id
+        self.assertEqual(before, task.initial_material())
+        task.material_source_image_id = None
         task.workspace.image = SimpleNamespace(id=image_id,attrs={"Architecture":"amd64","Os":"linux",
             "RootFS":{"Type":"layers","Layers":["sha256:"+"d"*64]},
             "Config":{"Labels":dict(labels),"Env":["PATH=/bin"]}})
