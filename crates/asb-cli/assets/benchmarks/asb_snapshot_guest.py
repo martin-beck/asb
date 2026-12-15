@@ -1,5 +1,7 @@
 """Experimental guest-owned snapshot supervisor for a disposable task container."""
 import argparse
+import ctypes
+import errno
 import json
 from pathlib import Path
 import subprocess
@@ -17,19 +19,28 @@ from asb_snapshot_service import (MarkerServer, SnapshotService, SnapshotReplay,
 from asb_snapshot_workspace import SnapshotWorkspace, replay_roots
 
 
+def unmount(target):
+    """Unmount a guest path without executing a program from that path."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    operation = libc.umount2
+    operation.argtypes = (ctypes.c_char_p, ctypes.c_int)
+    operation.restype = ctypes.c_int
+    if operation(os.fsencode(target), 0) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), target)
+
+
 def unmount_when_idle(target, timeout=25):
     """Wait for short-lived readers; never force or lazily detach the mount."""
     deadline = time.monotonic() + timeout
     while True:
         try:
-            subprocess.run(['umount', target], check=True, timeout=60,
-                           capture_output=True, text=True, env=dict(os.environ, LC_ALL='C'))
+            unmount(target)
             return
-        except subprocess.CalledProcessError as error:
+        except OSError as error:
             remaining = deadline - time.monotonic()
-            if 'target is busy' not in (error.stderr or '') or remaining <= 0:
-                if error.stderr:
-                    print(error.stderr, end='', file=sys.stderr)
+            if error.errno != errno.EBUSY or remaining <= 0:
+                print(f'unmount {target}: {error}', file=sys.stderr)
                 raise
             time.sleep(min(0.2, remaining))
 
