@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+import dataclasses
 from pathlib import Path
 import tempfile
 import subprocess
@@ -32,6 +33,76 @@ def row(task_id="owner__repo-1"):
 
 
 class CatalogTests(unittest.TestCase):
+    def test_test_application_marker_tracks_actual_heredoc_exit_status(self):
+        @dataclasses.dataclass
+        class Spec:
+            eval_script_list: list
+
+        for succeeds in [True, False]:
+            with self.subTest(succeeds=succeeds), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                subprocess.run(["git", "init", "-q", str(root)], check=True)
+                (root / "example.txt").write_text("before\n")
+                subprocess.run(["git", "-C", str(root), "add", "example.txt"], check=True)
+                before = "before" if succeeds else "wrong"
+                spec = Spec([
+                    "git apply -v - <<'EOF_TEST'",
+                    "diff --git a/example.txt b/example.txt",
+                    "--- a/example.txt",
+                    "+++ b/example.txt",
+                    "@@ -1 +1 @@",
+                    f"-{before}",
+                    "+after",
+                    "EOF_TEST",
+                    ": 'START_OUTPUT'",
+                ])
+                instrumented = CATALOG.instrument_test_application(spec, "START_OUTPUT")
+                output = subprocess.run(["bash"], input="\n".join(instrumented.eval_script_list),
+                                        text=True, cwd=root, capture_output=True, check=True)
+                log = root / "test-output"
+                log.write_text(output.stdout)
+                self.assertEqual(CATALOG.test_application_applied(log), succeeds)
+
+    def test_test_application_instrumentation_rejects_unrecognized_boundaries(self):
+        @dataclasses.dataclass
+        class Spec:
+            eval_script_list: list
+
+        for lines in [
+            ["echo START_OUTPUT"],
+            ["git apply -v - <<'END'", "patch", "echo START_OUTPUT"],
+            ["git apply -v - <<'END'", "END", "echo START_OUTPUT", "echo START_OUTPUT"],
+        ]:
+            with self.subTest(lines=lines), self.assertRaises(CATALOG.CatalogError):
+                CATALOG.instrument_test_application(Spec(lines), "START_OUTPUT")
+
+    def test_test_application_scan_handles_large_logs_and_rejects_ambiguous_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "test-output"
+            marker = CATALOG.TEST_APPLICATION_MARKER.encode()
+            failed = CATALOG.TEST_APPLICATION_FAILED_MARKER.encode()
+            for content, expected in [
+                (b"x" * (200 * 1024) + b"\n" + marker + b"\n", True),
+                (b"x" * (200 * 1024) + b"\n" + failed + b"\n", False),
+                (b"x" * (200 * 1024) + b"\n", False),
+                (b"prefix " + marker + b" suffix\n", False),
+            ]:
+                log.write_bytes(content)
+                self.assertEqual(CATALOG.test_application_applied(log), expected)
+            log.write_bytes(marker + b"\n" + failed + b"\n")
+            with self.assertRaisesRegex(CATALOG.CatalogError, "ambiguous"):
+                CATALOG.test_application_applied(log)
+            old_limit = CATALOG.MAX_TEST_OUTPUT_SCAN_BYTES
+            try:
+                CATALOG.MAX_TEST_OUTPUT_SCAN_BYTES = 64
+                log.write_bytes(marker + b"\n" + b"x" * 64)
+                with self.assertRaisesRegex(CATALOG.CatalogError, "bounded scan limit"):
+                    CATALOG.test_application_applied(log)
+            finally:
+                CATALOG.MAX_TEST_OUTPUT_SCAN_BYTES = old_limit
+            with self.assertRaises(FileNotFoundError):
+                CATALOG.test_application_applied(Path(temporary) / "missing")
+
     def test_evaluator_start_checks_affinity_before_returning_to_harness(self):
         events = []
         container = SimpleNamespace(start=lambda: events.append('start'))
@@ -282,7 +353,7 @@ class EvaluationTests(unittest.TestCase):
                 self.assertEqual(result["outcome"], "evaluation_error")
                 self.assertEqual(result["reason"], reason)
 
-    def test_official_test_application_receipt_is_validated_or_derived(self):
+    def test_official_test_application_receipt_is_required_and_validated(self):
         with tempfile.TemporaryDirectory() as temporary:
             result = self.evaluate(temporary, self.executor(False, test_patch_applied=False))
             self.assertFalse(result["resolved"])
@@ -302,15 +373,9 @@ class EvaluationTests(unittest.TestCase):
             return result
         with tempfile.TemporaryDirectory() as temporary:
             result = self.evaluate(temporary, missing_receipt)
-            self.assertEqual(result["outcome"], "unresolved")
-            self.assertEqual(result["reason"], "official_tests_not_resolved")
-            receipt = json.loads((Path(temporary) / "evaluation" / CATALOG.TEST_APPLICATION_RECEIPT).read_text())
-            self.assertEqual(receipt, {
-                "schema_version": 1,
-                "harness_revision": CATALOG.HARNESS_REVISION,
-                "task_id": "owner__repo-1",
-                "official_test_patch_applied": True,
-            })
+            self.assertEqual(result["outcome"], "evaluation_error")
+            self.assertEqual(result["reason"], "official_test_application_missing")
+            self.assertFalse((Path(temporary) / "evaluation" / CATALOG.TEST_APPLICATION_RECEIPT).exists())
 
     def test_empty_submission_does_not_launch_the_harness_and_timeouts_are_explicit(self):
         def unexpected(*args):
