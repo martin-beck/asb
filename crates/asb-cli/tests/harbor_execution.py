@@ -118,6 +118,86 @@ class HarborTests(unittest.TestCase):
             with self.assertRaises(subject.ImageUnavailable):
                 subject.start_environment(Environment(),public,wait,600)
 
+    def test_native_platform_unavailable_is_limited_to_image_start_or_pull(self):
+        output = ("Error response from daemon: image with reference example:tag was found "
+                  "but does not provide the specified platform (linux/arm64)")
+        for command in ["up", "pull"]:
+            self.assertTrue(subject.unavailable_prebuilt_image(command, output))
+        for command in ["build", "down", "config"]:
+            self.assertFalse(subject.unavailable_prebuilt_image(command, output))
+        self.assertFalse(subject.unavailable_prebuilt_image("up", "network unavailable"))
+        self.assertFalse(subject.unavailable_prebuilt_image("up", "container crashed"))
+
+    def test_prebuilt_success_and_native_source_build_failure_are_distinct(self):
+        with tempfile.TemporaryDirectory() as directory:
+            public = Path(directory)
+            (public / "Dockerfile").write_text("FROM official")
+            loop = asyncio.new_event_loop()
+            self.addCleanup(loop.close)
+            def wait(operation, budget):
+                return loop.run_until_complete(operation)
+            class Environment:
+                _use_prebuilt = True
+                def __init__(self, fail):
+                    self.fail = fail
+                    self.calls = []
+                async def start(self, force_build):
+                    self.calls.append(force_build)
+                    if self.fail and not force_build:
+                        raise subject.ImageUnavailable("native platform unavailable")
+                    if self.fail:
+                        raise ExecutionError("native source build failed")
+                async def _run_docker_compose_command(self, arguments):
+                    self.calls.append(arguments)
+            successful = Environment(False)
+            self.assertEqual(subject.start_environment(successful, public, wait, 600), "prebuilt")
+            self.assertEqual(successful.calls, [False])
+            failed = Environment(True)
+            with self.assertRaisesRegex(ExecutionError, "native source build failed"):
+                subject.start_environment(failed, public, wait, 600)
+            self.assertEqual(failed.calls, [False, ["down", "--timeout", "2", "--volumes", "--remove-orphans"], True])
+
+    def test_compose_platform_failure_enters_source_fallback(self):
+        modules = {name: ModuleType(name) for name in [
+            "harbor", "harbor.environments", "harbor.environments.base",
+            "harbor.environments.docker", "harbor.environments.docker.docker",
+            "harbor.environments.docker.runtime",
+        ]}
+        modules["harbor.environments.base"].ExecResult = object
+        modules["harbor.environments.docker.docker"].DockerEnvironment = object
+        modules["harbor.environments.docker.runtime"].ContainerRuntime = object
+        failure = (b"Error response from daemon: image with reference example:tag was found "
+                   b"but does not provide the specified platform (linux/arm64)")
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, modules):
+            root = Path(directory)
+            (root / "Dockerfile").write_text("FROM official")
+            with patch.object(subject, "scoped_configuration", side_effect=lambda config, *args: config):
+                with patch.object(subject.subprocess, "run", side_effect=[
+                    SimpleNamespace(returncode=0, stdout=b'{"services":{"main":{}}}', stderr=b""),
+                    SimpleNamespace(returncode=1, stdout=b"", stderr=failure),
+                ]):
+                    owned = subject.environment_class(["docker"], "attempt", root)()
+                    owned.environment_dir = root
+                    owned._docker_compose_paths = []
+                    owned._compose_env_vars = lambda **kwargs: {}
+                    owned.task_env_config = SimpleNamespace(build_timeout_sec=60)
+                    owned._use_prebuilt = True
+                    async def start(force_build):
+                        if not force_build:
+                            await owned._run_docker_compose_command(["up"])
+                    owned.start = start
+                    owned._run_docker_compose_command_original = owned._run_docker_compose_command
+                    async def compose(arguments):
+                        if arguments[0] == "down":
+                            return None
+                        return await owned._run_docker_compose_command_original(arguments)
+                    owned._run_docker_compose_command = compose
+                    loop = asyncio.new_event_loop()
+                    self.addCleanup(loop.close)
+                    self.assertEqual(subject.start_environment(owned, root,
+                        lambda operation, budget: loop.run_until_complete(operation), 600),
+                        "original-source-build-fallback")
+
     def test_scoped_compose_preserves_task_resources_services_and_internal_ports(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
