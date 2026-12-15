@@ -1,12 +1,14 @@
 //! Lifecycle of one adapter-owned sibling service in the guest supervisor.
 use crate::Error;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub(crate) struct AuxiliaryService {
     child: Child,
     diagnostics: std::sync::mpsc::Receiver<Vec<u8>>,
+    diagnostic_path: Option<PathBuf>,
 }
 
 /// Validated adapter service command, held until collectors are attached.
@@ -17,13 +19,29 @@ impl AuxiliaryPlan {
         Self(command)
     }
 
+    #[cfg(test)]
     pub(crate) fn start(mut self) -> Result<AuxiliaryService, Error> {
         AuxiliaryService::start(&mut self.0)
+    }
+
+    pub(crate) fn start_with_diagnostic(
+        mut self,
+        diagnostic_path: &Path,
+    ) -> Result<AuxiliaryService, Error> {
+        AuxiliaryService::start_with_diagnostic(&mut self.0, Some(diagnostic_path.to_path_buf()))
     }
 }
 
 impl AuxiliaryService {
+    #[cfg(test)]
     pub(crate) fn start(command: &mut Command) -> Result<Self, Error> {
+        Self::start_with_diagnostic(command, None)
+    }
+
+    fn start_with_diagnostic(
+        command: &mut Command,
+        diagnostic_path: Option<PathBuf>,
+    ) -> Result<Self, Error> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -59,7 +77,11 @@ impl AuxiliaryService {
             let _ = std::io::copy(&mut stdout, &mut std::io::sink());
         });
         match receive.recv_timeout(Duration::from_secs(15)) {
-            Ok(Ok(line)) if line == "READY\n" => Ok(Self { child, diagnostics }),
+            Ok(Ok(line)) if line == "READY\n" => Ok(Self {
+                child,
+                diagnostics,
+                diagnostic_path,
+            }),
             result => {
                 let timed_out = matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
                 let _ = child.kill();
@@ -67,6 +89,7 @@ impl AuxiliaryService {
                 let diagnostic = diagnostics
                     .recv_timeout(Duration::from_secs(2))
                     .unwrap_or_default();
+                retain_diagnostic(diagnostic_path.as_deref(), &diagnostic);
                 let text = String::from_utf8_lossy(&diagnostic);
                 let reason = if timed_out {
                     "readiness timed out"
@@ -134,9 +157,12 @@ impl AuxiliaryService {
     }
 
     fn diagnostic(&self) -> Vec<u8> {
-        self.diagnostics
+        let diagnostic = self
+            .diagnostics
             .recv_timeout(Duration::from_secs(2))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        retain_diagnostic(self.diagnostic_path.as_deref(), &diagnostic);
+        diagnostic
     }
 
     fn settlement_write_failure(&mut self) -> Error {
@@ -152,6 +178,23 @@ impl AuxiliaryService {
             "adapter auxiliary service exited before settlement ({}; {reason})",
             termination(&status)
         ))
+    }
+}
+
+fn retain_diagnostic(path: Option<&Path>, diagnostic: &[u8]) {
+    if diagnostic.is_empty() {
+        return;
+    }
+    let Some(path) = path else { return };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(path) {
+        let _ = file.write_all(diagnostic);
     }
 }
 
@@ -244,6 +287,73 @@ mod tests {
         assert!(detail.contains("exit 42"));
         assert!(detail.contains("broken pipe"));
         assert!(!detail.contains("private-value"));
+    }
+
+    #[test]
+    fn failed_service_retains_bounded_private_diagnostic_without_public_disclosure() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "auxiliary-diagnostic")
+                .unwrap();
+        let path = root.join("error.log");
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'READY\\n'; printf 'Error: private-value\\n' >&2; exit 42",
+        ]);
+        let mut service =
+            super::AuxiliaryService::start_with_diagnostic(&mut command, Some(path.clone()))
+                .unwrap();
+        service.child().wait().unwrap();
+        let detail = service.early_exit().unwrap();
+        assert!(!detail.contains("private-value"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("private-value")
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn diagnostics_are_bounded_and_do_not_replace_existing_evidence() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "auxiliary-bound").unwrap();
+        let path = root.join("error.log");
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'READY\\n'; head -c 10000 /dev/zero >&2; exit 1",
+        ]);
+        let mut service =
+            super::AuxiliaryService::start_with_diagnostic(&mut command, Some(path.clone()))
+                .unwrap();
+        service.child().wait().unwrap();
+        service.early_exit().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+        super::retain_diagnostic(Some(&path), b"replacement");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+    }
+
+    #[test]
+    fn readiness_failure_retains_private_diagnostic() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "auxiliary-start").unwrap();
+        let path = root.join("error.log");
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "printf 'private-value' >&2; exit 1"]);
+        let error = match super::AuxiliaryService::start_with_diagnostic(
+            &mut command,
+            Some(path.clone()),
+        ) {
+            Ok(_) => panic!("service unexpectedly started"),
+            Err(error) => error.to_string(),
+        };
+        assert!(!error.contains("private-value"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"private-value");
     }
 
     #[test]
