@@ -201,4 +201,53 @@ mod tests {
         );
         assert_eq!(incomplete.status, "observed-incomplete");
     }
+
+    #[test]
+    fn core_analysis_status_and_unavailable_hooks_follow_coverage() {
+        use super::super::core_analysis_document;
+
+        let requested = ["file_open", "file_ioctl", "socket_bind"];
+        for (states, expected_status, unavailable) in [
+            (
+                [HookQualification::Attached; 3],
+                "observed-complete",
+                vec![],
+            ),
+            (
+                [
+                    HookQualification::Attached,
+                    HookQualification::Unsupported,
+                    HookQualification::Unsupported,
+                ],
+                "observed-partial",
+                vec!["file_ioctl", "socket_bind"],
+            ),
+            (
+                [
+                    HookQualification::Attached,
+                    HookQualification::AttachFailed,
+                    HookQualification::VerifierRejected,
+                ],
+                "observed-incomplete",
+                vec!["file_ioctl", "socket_bind"],
+            ),
+        ] {
+            let hooks = requested
+                .iter()
+                .zip(states)
+                .map(|(hook, state)| HookCoverage {
+                    hook: (*hook).into(),
+                    state,
+                })
+                .collect();
+            let coverage = Coverage::new(requested, hooks, complete_integrity(), "fixture");
+            let document = core_analysis_document(&coverage, 0, &[]);
+            assert_eq!(document["status"], expected_status);
+            assert_eq!(document["status"], document["coverage"]["status"]);
+            assert_eq!(
+                document["unavailable_hooks"],
+                serde_json::json!(unavailable)
+            );
+        }
+    }
 }

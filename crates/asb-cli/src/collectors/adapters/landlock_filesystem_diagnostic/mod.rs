@@ -196,29 +196,14 @@ impl CollectorAdapter for LandlockCoreCollector {
         let state = session.state::<CoreState>();
         let mut state = state.borrow_mut();
         state.events = events;
-        state.reason =
-            Some("complete bounded CO-RE receipt for the reviewed ABI-12 hook matrix".into());
+        state.reason = Some(if coverage.complete_for_declared_surface {
+            "complete bounded CO-RE receipt for the reviewed ABI-12 hook matrix".into()
+        } else {
+            "partial bounded CO-RE receipt: every available hook is attached, but unsupported hooks leave the declared ABI-12 surface incomplete".into()
+        });
         measurements::write_json(
             &session.dir.join("landlock-analysis.json"),
-            &serde_json::json!({
-                "schema_version": 1,
-                "collector": "landlock",
-                "status": "observed-complete",
-                "scope": "verified agent process tree",
-                "classification": "Landlock-restrictable interface checks; no policy verdict or syscall-success claim",
-                "coverage": coverage,
-                "captured_hook_events": stream.events.len(),
-                "candidate_interface_events": state.events.iter().map(|(id, usage)| serde_json::json!({
-                    "id": id,
-                    "dispatcher": usage.dispatcher,
-                    "usage": usage,
-                    "interfaces": usage.interfaces,
-                    "entry_kernel_ns": usage.entry_kernel_ns,
-                    "exit_kernel_ns": usage.exit_kernel_ns,
-                    "observed_result": usage.observed_result,
-                })).collect::<Vec<_>>(),
-                "unavailable_hooks": Vec::<String>::new(),
-            }),
+            &core_analysis_document(&coverage, stream.events.len(), &state.events),
         )?;
         Ok(data)
     }
@@ -258,6 +243,38 @@ impl CollectorAdapter for LandlockCoreCollector {
     ) -> Vec<turns::UnattributedEvent> {
         core_turn_unattributed_events(session, boundaries)
     }
+}
+
+fn core_analysis_document(
+    coverage: &coverage::Coverage,
+    captured_events: usize,
+    events: &[(u64, events::Usage)],
+) -> serde_json::Value {
+    let unavailable_hooks = coverage
+        .hooks
+        .iter()
+        .filter(|hook| hook.state != coverage::HookQualification::Attached)
+        .map(|hook| &hook.hook)
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "schema_version": 1,
+        "collector": "landlock",
+        "status": coverage.status,
+        "scope": "verified agent process tree",
+        "classification": "Landlock-restrictable interface checks; no policy verdict or syscall-success claim",
+        "coverage": coverage,
+        "captured_hook_events": captured_events,
+        "candidate_interface_events": events.iter().map(|(id, usage)| serde_json::json!({
+            "id": id,
+            "dispatcher": usage.dispatcher,
+            "usage": usage,
+            "interfaces": usage.interfaces,
+            "entry_kernel_ns": usage.entry_kernel_ns,
+            "exit_kernel_ns": usage.exit_kernel_ns,
+            "observed_result": usage.observed_result,
+        })).collect::<Vec<_>>(),
+        "unavailable_hooks": unavailable_hooks,
+    })
 }
 
 #[derive(Default)]
