@@ -500,6 +500,15 @@ class HarborTask:
         except Exception as error:
             raise ExecutionError("prepared material transport failed: " + type(error).__name__) from None
 
+    def snapshot_capture_roots(self):
+        """Declare Harbor task state required by native Terminal-Bench replay."""
+        if self.workspace is None or self.workspace.container is None:
+            raise ExecutionError("cannot prepare Harbor runtime state for native snapshot capture")
+        result = self.workspace.container.exec_run(["/bin/mkdir", "-p", "/run/adduser"])
+        if result.exit_code != 0:
+            raise ExecutionError("cannot prepare Harbor runtime state for native snapshot capture")
+        return ["/etc", "/usr", "/var", "/run/adduser"]
+
     def __init__(self, client, catalog, task, artifacts, workload=None):
         self.cpu_set = requested_cpu_set()
         self.workload = harbor_profile(workload) if workload is not None else None
