@@ -19,7 +19,7 @@ const dispatch = createNativeDispatcher(mode, socket, {
   decodeResult: decodePiNativeResult,
   ...recordBoundaries(marker, 'pi'),
   snapshotOrder: true,
-  ...(mode === 'replay' ? { beforeReplay: async ordinal => {
+  ...(mode === 'replay' ? { afterReplay: async ordinal => {
     if (!replayBase) throw new Error('Pi replay provider endpoint is missing');
     const response = await fetch(`${replayBase.replace(/\/+$/, '')}/__asb_native_tool_consumed`, {
       method: 'POST',

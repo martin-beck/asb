@@ -24,6 +24,24 @@ _MARKER = re.compile(rb'tool-(begin|end):([A-Za-z0-9_-]{1,80})(?::([0-9]+):([0-9
 REPLAY_ORDER_WAIT_SECONDS = 30
 
 
+def snapshot_sync_command(program):
+    """Use a staged rsync's bundled loader without requiring guest `/bin/sh`."""
+    executable = Path(program)
+    if not executable.is_absolute():
+        return [str(executable)]
+    root = executable.parent
+    binary, library = root/'bin'/executable.name, root/'lib'
+    staged = binary.exists() or library.exists()
+    if not staged:
+        return [str(executable)]
+    loaders = sorted(path for path in library.glob('ld-*.so*')
+                     if path.is_file() and not path.is_symlink())
+    if (not binary.is_file() or binary.is_symlink() or not library.is_dir()
+            or len(loaders) != 1):
+        raise ValueError('staged snapshot sync tool is invalid')
+    return [str(loaders[0]), '--library-path', str(library), str(binary)]
+
+
 class SnapshotService:
     def __init__(self, workspace, store, command, snapshot=None):
         self.workspace = Path(workspace)
@@ -268,8 +286,15 @@ class SnapshotApplier:
                                            str(after)+'/', str(self.workspace)+'/'],
                            check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
-        except (OSError, subprocess.SubprocessError) as error:
-            raise RuntimeError('snapshot replay sync failed; workspace may be partially updated') from error
+        except OSError as error:
+            code = error.errno if isinstance(error.errno, int) and error.errno >= 0 else 0
+            raise RuntimeError('snapshot replay sync command could not start (errno '+str(code)+
+                               '); workspace may be partially updated') from error
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError('snapshot replay sync command exited with status '+str(error.returncode)+
+                               '; workspace may be partially updated') from error
+        except subprocess.SubprocessError as error:
+            raise RuntimeError('snapshot replay sync command did not complete; workspace may be partially updated') from error
         self.previous = sequence
 
     def apply_final(self):

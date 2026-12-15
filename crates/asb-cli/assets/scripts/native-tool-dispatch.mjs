@@ -8,13 +8,13 @@ export function createNativeDispatcher(mode, socket, {
   encodeResult = value => value,
   decodeResult = value => value,
   invokeRecorded = (_token, invoke) => invoke(),
-  beforeReplay,
+  afterReplay,
   begin = async () => {},
   end = async () => {},
   snapshotOrder = false,
 } = {}) {
   if (!['record', 'replay'].includes(mode) || typeof socket !== 'string' || !socket ||
-      typeof isDelegation !== 'function' || typeof toRequest !== 'function' || typeof encodeResult !== 'function' || typeof decodeResult !== 'function' || typeof invokeRecorded !== 'function' || (beforeReplay !== undefined && typeof beforeReplay !== 'function') || typeof begin !== 'function' || typeof end !== 'function' || typeof snapshotOrder !== 'boolean') {
+      typeof isDelegation !== 'function' || typeof toRequest !== 'function' || typeof encodeResult !== 'function' || typeof decodeResult !== 'function' || typeof invokeRecorded !== 'function' || (afterReplay !== undefined && typeof afterReplay !== 'function') || typeof begin !== 'function' || typeof end !== 'function' || typeof snapshotOrder !== 'boolean') {
     throw new TypeError('native dispatcher configuration is invalid');
   }
   return async (call, context, invoke) => {
@@ -22,11 +22,15 @@ export function createNativeDispatcher(mode, socket, {
     if (isDelegation(call, context)) return invoke();
     const request = toRequest(call, context);
     if (mode === 'replay') {
-      if (!beforeReplay) return decodeResult((await brokerRequest(socket, { op: 'invoke', request })).value);
+      if (!afterReplay) return decodeResult((await brokerRequest(socket, { op: 'invoke', request })).value);
       const {token} = await brokerRequest(socket, {op:'reserve', request});
       const {ordinal} = await brokerRequest(socket, {op:'inspect', token});
-      await beforeReplay(ordinal);
-      return decodeResult((await brokerRequest(socket, {op:'release', token})).value);
+      // Releasing the reservation waits for the ordered snapshot effect.  Do
+      // not let the provider relay advance until the agent-visible workspace
+      // and its recorded tool result are both ready.
+      const {value} = await brokerRequest(socket, {op:'release', token});
+      await afterReplay(ordinal);
+      return decodeResult(value);
     }
     const { token } = await brokerRequest(socket, { op: 'start', request });
     // A failed boundary leaves workspace effects unaccounted for. Invalidate

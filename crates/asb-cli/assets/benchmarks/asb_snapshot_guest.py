@@ -15,7 +15,7 @@ import time
 
 from asb_snapshot_service import (MarkerServer, SnapshotService, SnapshotReplay,
                                   SnapshotApplier, export_snapshot_streams,
-                                  load_replay_boundaries)
+                                  load_replay_boundaries, snapshot_sync_command)
 from asb_snapshot_workspace import SnapshotWorkspace, replay_roots
 
 
@@ -135,8 +135,9 @@ def main(argv=None):
     parser.add_argument('--extra-root', action='append', default=[])
     args=parser.parse_args(argv)
     root=Path(args.root);root.mkdir(parents=True,exist_ok=False)
+    sync_command = snapshot_sync_command(args.rsync)
     workspace=SnapshotWorkspace(root/'workspace.img',root/'filesystem',args.size,
-                                [args.mkfs],[args.btrfs],[args.rsync])
+                                [args.mkfs],[args.btrfs],sync_command)
     bound=[];server=None;worker=None;service=None
     try:
         if args.replay_archive:
@@ -150,7 +151,7 @@ def main(argv=None):
             boundaries = receive_archive(args.replay_archive, store, [args.btrfs])
             roots = replay_roots(store/'snapshot-00000001', args.target, args.extra_root)
             mounted=workspace.restore_baseline(store/'snapshot-00000001')
-            applier = SnapshotApplier(store, mounted, [args.rsync])
+            applier = SnapshotApplier(store, mounted, sync_command)
             service = SnapshotReplay(boundaries, applier, finalize=applier.apply_final)
         for index, target in enumerate(roots):
             source = mounted/str(index) if len(roots) > 1 else mounted
@@ -191,7 +192,7 @@ def main(argv=None):
             for source,target in reversed(bound):
                 unmount_when_idle(target)
                 if args.apply_final:
-                    subprocess.run([args.rsync,'-aHAX','--inplace','--checksum','--delete',
+                    subprocess.run(sync_command+['-aHAX','--inplace','--checksum','--delete',
                                     str(source)+'/',target+'/'],check=True,timeout=300)
         finally:
             workspace.close()
