@@ -489,6 +489,13 @@ def verify_retained(retained, prefix=None, result=None):
     elif prefix:retained.verify_grading_cleanup(prefix)
 
 
+_HARBOR_SNAPSHOT_RUNTIME_ROOTS = {
+    # The official task writes debugger output at /tmp/pmars-debug.log.
+    # Capture its containing directory only for this declared task.
+    "build-pmars": ("/tmp",),
+}
+
+
 class HarborTask:
     def initial_material(self, binary=None):
         from asb_material import MaterialError, capture_task
@@ -507,7 +514,8 @@ class HarborTask:
         result = self.workspace.container.exec_run(["/bin/mkdir", "-p", "/run/adduser"])
         if result.exit_code != 0:
             raise ExecutionError("cannot prepare Harbor runtime state for native snapshot capture")
-        return ["/etc", "/usr", "/var", "/run/adduser"]
+        return ["/etc", "/usr", "/var", "/run/adduser", *
+                _HARBOR_SNAPSHOT_RUNTIME_ROOTS.get(self.task_id, ())]
 
     def __init__(self, client, catalog, task, artifacts, workload=None):
         self.cpu_set = requested_cpu_set()
