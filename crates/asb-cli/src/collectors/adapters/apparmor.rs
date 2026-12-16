@@ -3,3 +3,4 @@
 mod implementation;
 
 pub(crate) use implementation::ADAPTER;
+pub(crate) use implementation::verify_report_details;
