@@ -3,6 +3,39 @@ use super::*;
 use std::io::Read;
 mod campaign;
 
+pub(crate) fn open_apparmor_capture(directory: &Path) -> Result<fs::File, String> {
+    let path = directory.join("apparmor.stdout");
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(&path).map_err(|error| {
+        format!(
+            "cannot open retained AppArmor raw capture {}: {error}",
+            path.display()
+        )
+    })?;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    if !meta.is_file() || meta.len() > crate::measurements::MAX_PRODUCER_STREAM_BYTES {
+        return Err("AppArmor raw capture must be a regular file within the 256 MiB bound".into());
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_apparmor_evidence(
+    directory: &Path,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    let text =
+        read_text_limit_with_policy(&directory.join(name), "AppArmor turn evidence", limit, true)
+            .map_err(|error| error.to_string())?;
+    Ok(text.into_bytes())
+}
+
 /// Open once, reject nonregular sources, and bound the actual read even if the
 /// file grows after metadata inspection. Nonblocking open avoids FIFO hangs.
 pub(super) fn read_text(path: &Path, kind: &str) -> Result<String, Error> {
@@ -1658,6 +1691,10 @@ fn load_collectors(
                     "AppArmor detail page partition is incomplete".into(),
                 ));
             }
+            crate::collectors::adapters::apparmor::verify_report_details(measurement_dir, manifest)
+                .map_err(|reason| {
+                    Error::Input(format!("AppArmor report validation failed: {reason}"))
+                })?;
             documents.insert(
                 "apparmor-complete-event-details".into(),
                 serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir}),
