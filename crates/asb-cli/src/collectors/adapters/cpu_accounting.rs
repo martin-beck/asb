@@ -659,11 +659,28 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn lifecycle_stops_fallback_sampler_without_waiting_for_its_interval() {
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
         let dir = std::env::temp_dir()
             .join(crate::workloads::TaskIdentity::local("cpu-fallback-lifecycle", None).attempt_id);
+        // A dedicated child prevents unrelated parallel tests' descendants from
+        // entering the sampled tree and invalidating its initial snapshot.
+        let child = ChildGuard(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
         let mut session =
             Session::start_with_collectors(&dir, &["cpu-accounting".into()], None).unwrap();
-        session.attach_pid(std::process::id()).unwrap();
+        // The lifecycle test exercises fallback sampling, not cgroup setup.
+        session.cgroup_parent = Some(dir.join("no-delegated-cgroup"));
+        session.attach_pid(child.0.id()).unwrap();
         assert!(session.state::<State>().borrow().fallback_sampler.is_some());
         session.event(LifecycleEvent::AgentExecuteBegin).unwrap();
         session.event(LifecycleEvent::AgentExecuteEnd).unwrap();
