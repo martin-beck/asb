@@ -646,6 +646,9 @@ impl measurements::Session {
     }
 
     fn attach_apparmor(&mut self, pid: u32) -> Result<(), String> {
+        if !self.state::<State>().borrow().enabled {
+            return Ok(());
+        }
         let target = self
             .measurement_target()
             .ok_or("AppArmor collection requires a verified agent root")?;
@@ -657,9 +660,6 @@ impl measurements::Session {
             let mut state = state.borrow_mut();
             state.root_pid = Some(pid);
             state.root_clock = turns::KernelMonotonicClock::for_pid(pid);
-            if !state.enabled {
-                return Ok(());
-            }
             state
                 .object
                 .clone()
@@ -948,6 +948,28 @@ mod tests {
                 .reason
                 .unwrap()
                 .contains("not selected")
+        );
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disabled_collector_does_not_require_a_live_target_but_enabled_collector_does() {
+        let dir = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-disabled-apparmor-attach-",
+        )
+        .unwrap();
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        assert!(session.measurement_target().is_none());
+        assert!(session.attach_apparmor(u32::MAX).is_ok());
+        assert!(session.state::<State>().borrow().root_pid.is_none());
+        session.state::<State>().borrow_mut().enabled = true;
+        assert!(
+            session
+                .attach_apparmor(u32::MAX)
+                .unwrap_err()
+                .contains("verified agent root")
         );
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
