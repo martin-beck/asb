@@ -223,13 +223,14 @@ pub(crate) fn apply_python_path(
 }
 
 /// Let ASB-owned Node sidecars terminate their outbound subprocesses before
-/// forcing termination, without signalling unrelated process groups.
+/// forcing termination, without signalling unrelated process groups. Returns
+/// whether this function successfully sent a forced termination signal.
 pub fn stop_network_child(
     child: &mut std::process::Child,
     grace: std::time::Duration,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     if child.try_wait()?.is_some() {
-        return Ok(());
+        return Ok(false);
     }
     let signalled = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
@@ -241,13 +242,18 @@ pub fn stop_network_child(
         let deadline = std::time::Instant::now() + grace;
         while std::time::Instant::now() < deadline {
             if child.try_wait()?.is_some() {
-                return Ok(());
+                return Ok(false);
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    let _ = child.kill();
-    child.wait().map(|_| ())
+    match child.kill() {
+        Ok(()) => child.wait().map(|_| true),
+        Err(error) => match child.try_wait()? {
+            Some(_) => Ok(false),
+            None => Err(error),
+        },
+    }
 }
 
 impl Default for ProjectConfig {
