@@ -479,8 +479,6 @@ def apparmor_measurement_requested(snapshot=False):
     if requested not in ("0", "1"):
         raise ExecutionError("invalid AppArmor measurement profile request")
     if requested == "1":
-        if snapshot:
-            raise ExecutionError("AppArmor complain-mode collection is incompatible with the snapshot workspace's unconfined container")
         if os.environ.get("ASB_APPARMOR_DISPOSABLE") != "1":
             raise ExecutionError("AppArmor collection replaces Docker's default profile with complain mode. Only use an isolated disposable environment; set ASB_APPARMOR_DISPOSABLE=1 to acknowledge this and retry")
     return requested == "1"
@@ -488,6 +486,10 @@ def apparmor_measurement_requested(snapshot=False):
 
 def apply_compose_apparmor_profile(service, snapshot=False):
     if not apparmor_measurement_requested(snapshot):
+        return
+    if snapshot:
+        # Snapshot setup needs an unconfined container; the stopped agent
+        # transitions to the profile separately before collector attachment.
         return
     options = service.setdefault("security_opt", [])
     if not isinstance(options, list) or any(not isinstance(option, str) or option.startswith("apparmor=") for option in options):
@@ -510,7 +512,8 @@ class ManagedDockerWorkspace:
                         snapshot=snapshot, snapshot_storage=snapshot_storage)
         host = container.attrs.get("HostConfig", {})
         if apparmor_measurement_requested(snapshot):
-            if container.attrs.get("AppArmorProfile") != "asb-observe-complain":
+            expected_profile = "unconfined" if snapshot else "asb-observe-complain"
+            if container.attrs.get("AppArmorProfile") != expected_profile:
                 raise ExecutionError("official task container is not running under the requested asb-observe-complain profile")
         if host.get("PidMode") not in [None, "", "private"]:
             raise ExecutionError("task execution requires a private container PID namespace")
