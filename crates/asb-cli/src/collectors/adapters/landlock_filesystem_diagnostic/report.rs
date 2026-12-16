@@ -57,6 +57,17 @@ pub(crate) fn verify_report_details(
         }
         Ok(())
     })?;
+    let digest_required = analysis["candidate_event_pages"]["raw_digest_required"] == true;
+    if analysis["candidate_event_pages"]
+        .get("raw_digest_required")
+        .is_some()
+        && !digest_required
+    {
+        return Err("invalid Landlock raw capture digest requirement".into());
+    }
+    if digest_required && analysis.get("raw_capture_sha256").is_none() {
+        return Err("Landlock raw capture digest required by paged evidence is missing".into());
+    }
     if let Some(expected) = analysis.get("raw_capture_sha256") {
         let actual = format!(
             "{:x}",
