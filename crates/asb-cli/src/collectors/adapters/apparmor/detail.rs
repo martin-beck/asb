@@ -733,6 +733,14 @@ mod tests {
         );
         assert!(published.manifest["pages"].as_array().unwrap().len() > 8);
         verify_report(&root, &published.manifest, &["audit".into()]).unwrap();
+        measurements::write_json(
+            &root.join("apparmor-analysis.json"),
+            &json!({"captured_hook_events":published.total,"audit_events":published.manifest["audit_events"],"complete_event_details":published.manifest}),
+        )
+        .unwrap();
+        let report_dir = root.join("rendered");
+        std::fs::create_dir(&report_dir).unwrap();
+        assert!(crate::compare::test_render_apparmor_details(&root, &report_dir).unwrap());
         let mut forged = published.manifest.clone();
         forged["audit_events"] = json!(count - 1);
         assert!(
@@ -948,7 +956,7 @@ mod tests {
         verify_report(&root, &manifest, &inventory).unwrap();
         measurements::write_json(
             &root.join("apparmor-analysis.json"),
-            &json!({"captured_hook_events":published.total,"complete_event_details":manifest}),
+            &json!({"captured_hook_events":published.total,"audit_events":manifest["audit_events"],"complete_event_details":manifest}),
         )
         .unwrap();
         let report_dir = root.join("rendered");
