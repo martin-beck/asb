@@ -6,6 +6,7 @@
 #![allow(dead_code)] // Staged until the completed CO-RE adapter owns the helper.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 
 use super::classification::{Address, Classification, NetworkOperation, Operation};
 use super::events::{Object, ResultSemantics, SourceContext, TaskLifetime, Usage};
@@ -14,8 +15,8 @@ use super::inventory::{Inventory, Subsystem};
 const MAGIC: u32 = 0x4153_4c4c; // "ASLL"
 const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 32;
-// Keep decoded event storage bounded independently of the 64 MiB wire limit.
-// This accommodates paged evidence beyond the former 65,536-event limit.
+// The existing Vec-based publication path remains capped until all callers
+// use bounded page publication; `visit` itself does not accumulate events.
 const MAX_EVENTS: usize = 100_000;
 pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
 const EVENT_BYTES: usize = 80;
@@ -456,44 +457,90 @@ pub(super) struct Stream {
     pub integrity: Integrity,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct StreamReceipt {
+    pub event_count: usize,
+    pub hooks: Vec<HookReceipt>,
+    pub integrity: Integrity,
+}
+
 /// Decode only the helper's fixed schema. Unknown versions, frame kinds,
 /// malformed lengths, missing final receipts and reader-stream sequence gaps are a
 /// hard error: partial binary data must never become Landlock evidence.
 pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
-    if bytes.len() > MAX_BYTES {
-        return Err("Landlock CO-RE stream exceeds the 64 MiB evidence bound".into());
-    }
-    let mut offset = 0;
+    let mut events = Vec::new();
+    let receipt = visit(bytes, |event| {
+        if events.len() >= MAX_EVENTS {
+            return Err("Landlock CO-RE event limit exceeded".into());
+        }
+        events.push(event);
+        Ok(())
+    })?;
+    Ok(Stream {
+        events,
+        hooks: receipt.hooks,
+        integrity: receipt.integrity,
+    })
+}
+
+/// Visits fixed-size frames without retaining them. The visitor must stage its
+/// output until this function succeeds: a bad final receipt invalidates the
+/// entire capture, including events already visited.
+pub(super) fn visit(
+    mut reader: impl Read,
+    mut event_visitor: impl FnMut(Event) -> Result<(), String>,
+) -> Result<StreamReceipt, String> {
+    let mut total_bytes = 0usize;
     let mut ready = false;
     let mut final_receipt = None;
-    let mut events = Vec::new();
+    let mut event_count = 0usize;
     let mut hooks = BTreeMap::new();
     let mut sequence: u64 = 0;
-    while offset < bytes.len() {
-        if bytes.len().saturating_sub(offset) < HEADER_BYTES {
-            return Err("truncated Landlock CO-RE frame header".into());
+    loop {
+        let mut header = [0; HEADER_BYTES];
+        match reader.read(&mut header[..1]) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("cannot read Landlock CO-RE capture: {error}")),
         }
-        let header = &bytes[offset..offset + HEADER_BYTES];
-        let magic = u32_at(header, 0)?;
-        let version = u16_at(header, 4)?;
-        let kind = u16_at(header, 6)?;
-        let length = u32_at(header, 8)? as usize;
-        let stream = u32_at(header, 12)?;
-        let current_sequence = u64_at(header, 16)?;
-        let monotonic_ns = u64_at(header, 24)?;
+        reader
+            .read_exact(&mut header[1..])
+            .map_err(|_| "truncated Landlock CO-RE frame header")?;
+        let magic = u32_at(&header, 0)?;
+        let version = u16_at(&header, 4)?;
+        let kind = u16_at(&header, 6)?;
+        let length = u32_at(&header, 8)? as usize;
+        let stream = u32_at(&header, 12)?;
+        let current_sequence = u64_at(&header, 16)?;
+        let monotonic_ns = u64_at(&header, 24)?;
         if magic != MAGIC || version != VERSION || !(HEADER_BYTES..=MAX_BYTES).contains(&length) {
             return Err("unknown or malformed Landlock CO-RE frame".into());
         }
-        let end = offset
+        total_bytes = total_bytes
             .checked_add(length)
-            .filter(|end| *end <= bytes.len())
-            .ok_or("truncated Landlock CO-RE frame body")?;
+            .filter(|total| *total <= MAX_BYTES)
+            .ok_or("Landlock CO-RE stream exceeds the 64 MiB evidence bound")?;
         if stream != 0 || current_sequence != sequence.saturating_add(1) {
             return Err("Landlock CO-RE reader-stream sequence is missing or duplicated".into());
         }
         sequence = current_sequence;
-        let body = &bytes[offset + HEADER_BYTES..end];
-        match frame_kind(kind)? {
+        let kind = frame_kind(kind)?;
+        let expected = match kind {
+            FrameKind::Ready => 0,
+            FrameKind::HookReceipt => HOOK_RECEIPT_BYTES,
+            FrameKind::Event => EVENT_BYTES,
+            FrameKind::Final => FINAL_BYTES,
+        };
+        if length != HEADER_BYTES + expected {
+            return Err("invalid Landlock CO-RE frame order or payload length".into());
+        }
+        let mut buffer = [0; EVENT_BYTES];
+        let body = &mut buffer[..expected];
+        reader
+            .read_exact(body)
+            .map_err(|_| "truncated Landlock CO-RE frame body")?;
+        match kind {
             FrameKind::Ready if !ready && body.is_empty() && final_receipt.is_none() => {
                 ready = true
             }
@@ -514,17 +561,12 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     && hooks.len() == EXPECTED_HOOK_RECEIPTS
                     && body.len() == EVENT_BYTES =>
             {
-                if events.len() == MAX_EVENTS {
-                    return Err(format!(
-                        "Landlock CO-RE event limit exceeded ({MAX_EVENTS}); preserve the raw capture"
-                    ));
-                }
                 let entry_ns = u64_at(body, 24)?;
                 let exit_ns = u64_at(body, 32)?;
                 if monotonic_ns == 0 || entry_ns == 0 || exit_ns <= entry_ns {
                     return Err("Landlock CO-RE event has an invalid interval".into());
                 }
-                events.push(Event {
+                event_visitor(Event {
                     stream,
                     sequence: current_sequence,
                     monotonic_ns,
@@ -542,7 +584,10 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                         u64_at(body, 64)?,
                         u64_at(body, 72)?,
                     ],
-                });
+                })?;
+                event_count = event_count
+                    .checked_add(1)
+                    .ok_or("Landlock CO-RE event count overflow")?;
             }
             FrameKind::Final
                 if ready
@@ -560,7 +605,6 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
             }
             _ => return Err("invalid Landlock CO-RE frame order or payload length".into()),
         }
-        offset = end;
     }
     if hooks.len() != EXPECTED_HOOK_RECEIPTS {
         return Err("Landlock CO-RE stream does not receipt every ABI-12 hook".into());
@@ -575,8 +619,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     {
         return Err("Landlock CO-RE final integrity receipt is nonzero".into());
     }
-    Ok(Stream {
-        events,
+    Ok(StreamReceipt {
+        event_count,
         hooks: hooks
             .into_iter()
             .map(|(hook_id, status)| HookReceipt { hook_id, status })
@@ -703,28 +747,29 @@ mod tests {
     }
 
     #[test]
-    fn production_decoder_accepts_more_than_old_event_limit_and_rejects_excess() {
+    fn streaming_decoder_handles_more_than_vector_limit_with_wire_bound() {
         let mut bytes = frame(1, 0, 1, 1, &[]);
         let mut sequence = 1;
         bytes.extend(matrix(&mut sequence));
         let body = event();
-        for _ in 0..MAX_EVENTS {
+        for _ in 0..120_000 {
             sequence += 1;
             bytes.extend(frame(2, 0, sequence, 30, &body));
         }
-        let mut over_limit = bytes.clone();
-        over_limit.extend(frame(2, 0, sequence + 1, 30, &body));
-        over_limit.extend(frame(3, 0, sequence + 2, 31, &[0; FINAL_BYTES]));
-        assert!(
-            decode(&over_limit)
-                .unwrap_err()
-                .contains("event limit exceeded")
-        );
         sequence += 1;
         bytes.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
-        let decoded = decode(&bytes).unwrap();
-        assert_eq!(decoded.events.len(), MAX_EVENTS);
-        assert_eq!(decoded.events.last().unwrap().sequence, sequence - 1);
+        let mut last = 0;
+        let receipt = visit(bytes.as_slice(), |event| {
+            last = event.sequence;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(receipt.event_count, 120_000);
+        assert_eq!(last, sequence - 1);
+        assert!(decode(&bytes).unwrap_err().contains("event limit"));
+
+        bytes.truncate(bytes.len() - 1);
+        assert!(visit(bytes.as_slice(), |_| Ok(())).is_err());
     }
 
     #[test]
