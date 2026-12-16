@@ -1172,6 +1172,70 @@ mod tests {
     }
     static FAILING_EVENT_ADAPTER: FailingEventAdapter = FailingEventAdapter;
 
+    struct OrderedEventAdapter(&'static str, u64);
+    impl crate::collectors::CollectorAdapter for OrderedEventAdapter {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+        fn turn_source(&self, _: &mut super::super::Session) -> Source {
+            Source {
+                scope: "fixture".into(),
+                source: self.0.into(),
+                clock_domain: Some("a".repeat(64)),
+                events_observed: Some(1),
+                ..Default::default()
+            }
+        }
+        fn turn_events(&self, _: &mut super::super::Session, _: &Boundaries) -> Vec<Event> {
+            vec![Event {
+                id: self.1,
+                turn: 1,
+                start_ns: 11,
+                end_ns: 12,
+                name: "fixture".into(),
+                fields: Default::default(),
+            }]
+        }
+    }
+    static Z_ORDERED_EVENT: OrderedEventAdapter = OrderedEventAdapter("z-fixture", 1);
+    static A_ORDERED_EVENT: OrderedEventAdapter = OrderedEventAdapter("a-fixture", 1);
+
+    #[test]
+    fn publisher_preserves_reverse_alphabetical_nonempty_collector_order() {
+        let dir =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-turn-order-").unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.adapters = vec![&Z_ORDERED_EVENT, &A_ORDERED_EVENT];
+        session.state::<State>().borrow_mut().boundaries = Some(boundaries());
+        publish(&mut session, Some(2), &[]).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("turn-measurements.json")).unwrap())
+                .unwrap();
+        let operations: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("operation-events.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            operations["observed_collector_order"],
+            serde_json::json!(["z-fixture", "a-fixture"])
+        );
+        assert_eq!(
+            document["collectors"]["z-fixture"]["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            document["collectors"]["a-fixture"]["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(operations["observed_operations"][0]["id"], "observed-1");
+        assert_eq!(operations["observed_operations"][1]["id"], "observed-2");
+    }
+
     fn boundaries() -> Boundaries {
         Boundaries {
             schema_version: 1,

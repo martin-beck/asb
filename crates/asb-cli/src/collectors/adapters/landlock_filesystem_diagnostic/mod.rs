@@ -926,6 +926,49 @@ fn retained_large_capture_survives_production_paging_and_reconciliation() {
     use std::io::Write;
     use std::os::unix::process::ExitStatusExt;
 
+    struct ReverseOrderFixture;
+    impl crate::collectors::CollectorAdapter for ReverseOrderFixture {
+        fn id(&self) -> &'static str {
+            "z-fixture"
+        }
+
+        fn turn_source(&self, session: &mut measurements::Session) -> turns::Source {
+            let state = session.state::<turns::State>();
+            let clock_domain = state
+                .borrow()
+                .boundaries
+                .as_ref()
+                .unwrap()
+                .clock_domain
+                .clone();
+            turns::Source {
+                scope: "fixture".into(),
+                source: "fixture".into(),
+                clock_domain: Some(clock_domain),
+                events_observed: Some(1),
+                ..Default::default()
+            }
+        }
+
+        fn turn_events(
+            &self,
+            _: &mut measurements::Session,
+            boundaries: &turns::Boundaries,
+        ) -> Vec<turns::Event> {
+            let turn = &boundaries.turns[0];
+            assert!(turn.start_ns < turn.end_ns);
+            vec![turns::Event {
+                id: 1,
+                turn: turn.index,
+                start_ns: turn.start_ns,
+                end_ns: turn.start_ns + 1,
+                name: "fixture".into(),
+                fields: Default::default(),
+            }]
+        }
+    }
+    static REVERSE_ORDER_FIXTURE: ReverseOrderFixture = ReverseOrderFixture;
+
     let input = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_CORE_CAPTURE").unwrap());
     let boundaries_path = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_TURNS").unwrap());
     let window_path = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_WINDOW").unwrap());
@@ -939,7 +982,7 @@ fn retained_large_capture_survives_production_paging_and_reconciliation() {
     )
     .unwrap();
     let mut session = measurements::Session::start_with_collectors(&root, &[], None).unwrap();
-    session.set_test_adapters(vec![&CORE_ADAPTER]);
+    session.set_test_adapters(vec![&REVERSE_ORDER_FIXTURE, &CORE_ADAPTER]);
     let window: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&window_path).unwrap()).unwrap();
     session.restore_test_execution_phase(&window);
@@ -1006,6 +1049,26 @@ fn retained_large_capture_survives_production_paging_and_reconciliation() {
     let document: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("turn-measurements.json")).unwrap())
             .unwrap();
+    let operations: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("operation-events.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        operations["observed_collector_order"],
+        serde_json::json!(["z-fixture", "landlock"])
+    );
+    assert_eq!(
+        document["collectors"]["z-fixture"]["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        document["collectors"]["landlock"]["event_coverage"]["accepted_events"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     assert!(analysis.get("candidate_event_pages").is_some());
     assert!(
         document["collectors"]["landlock"]

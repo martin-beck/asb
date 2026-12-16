@@ -352,6 +352,14 @@ pub(crate) fn verify_report_details(
             "Landlock turn events do not exactly partition the raw candidate events".into(),
         );
     }
+    if collector["event_coverage"]["accepted_events"].as_u64() != Some(assigned_count as u64)
+        || collector["retained_event_coverage"]["accepted_events"].as_u64()
+            != Some(assigned_count as u64)
+    {
+        return Err(
+            "Landlock accepted event coverage differs from verified assigned events".into(),
+        );
+    }
     if collector.get("event_pages").is_some() {
         let text = crate::compare::read_apparmor_evidence(
             directory,
@@ -460,6 +468,8 @@ mod tests {
             "adapter_edge_attribution_envelope":null,"controller_execution_envelope":null,
             "attribution_edge_envelope":null,"phase_enrichment_applies_to":["landlock"],
             "collectors":{"landlock":{"events":[assigned],"unattributed_events":[],
+                "event_coverage":{"accepted_events":1},
+                "retained_event_coverage":{"accepted_events":1},
                 "source_evidence":{"clock_domain":boundaries.clock_domain,"events_observed":1}}}});
         (
             bytes,
@@ -602,6 +612,15 @@ mod tests {
             verify_report_details(&root, &analysis, Some(&document)).unwrap(),
             "verified"
         );
+        for field in ["event_coverage", "retained_event_coverage"] {
+            let mut changed = document.clone();
+            changed["collectors"]["landlock"][field]["accepted_events"] = json!(2);
+            assert!(
+                verify_report_details(&root, &analysis, Some(&changed))
+                    .unwrap_err()
+                    .contains("accepted event coverage")
+            );
+        }
         fs::write(
             root.join("operation-events.json"),
             json!({"observed_operation_pages":manifest,"observed_collector_order":["landlock","test-other"],"observed_operations":[{"id":"observed-1","turn":1,"kind":"other","evidence":"observed"}]}).to_string(),
