@@ -36,7 +36,20 @@ pub(crate) fn verify_operations(
     directory: &Path,
     manifest: &Value,
     assigned: impl IntoIterator<Item = Result<Value, String>>,
+    inline: &[Value],
 ) -> Result<(), String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for operation in inline {
+        let id = operation["id"]
+            .as_str()
+            .and_then(|id| id.strip_prefix("observed-"))
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|id| *id > 0)
+            .ok_or("invalid inline observed operation id")?;
+        if !ids.insert(id) {
+            return Err("duplicate inline observed operation id".into());
+        }
+    }
     let mut assigned = assigned.into_iter();
     let mut offset = 0usize;
     let mut first = None;
@@ -49,6 +62,11 @@ pub(crate) fn verify_operations(
                 .filter(|id| *id > 0)
                 .ok_or("invalid Landlock observed operation id")?;
             let first_id = *first.get_or_insert(id);
+            if !ids.insert(id) {
+                return Err(
+                    "duplicate observed operation id across inline and paged evidence".into(),
+                );
+            }
             let event = assigned
                 .next()
                 .ok_or("too many Landlock observed operations")??;
@@ -234,10 +252,10 @@ mod tests {
         assert_eq!(count, events.len());
         let operations = (0..events.len()).map(|index| json!({"id":format!("observed-{}", index + 1),"turn":1,"kind":"other","evidence":"observed"})).collect::<Vec<_>>();
         let manifest = publish_operations(&root, operations.iter().cloned()).unwrap();
-        verify_operations(&root, &manifest, events.iter().cloned().map(Ok)).unwrap();
+        verify_operations(&root, &manifest, events.iter().cloned().map(Ok), &[]).unwrap();
         let mut changed = events.clone();
         changed[100]["turn"] = json!(2);
-        assert!(verify_operations(&root, &manifest, changed.into_iter().map(Ok)).is_err());
+        assert!(verify_operations(&root, &manifest, changed.into_iter().map(Ok), &[]).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

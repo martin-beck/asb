@@ -363,7 +363,10 @@ pub(crate) fn verify_report_details(
             .get("observed_operation_pages")
             .filter(|value| !value.is_null())
             .ok_or("Landlock observed operation pages missing")?;
-        detail::verify_operations(directory, manifest, assigned_events())?;
+        let inline = operations["observed_operations"]
+            .as_array()
+            .ok_or("inline observed operations missing")?;
+        detail::verify_operations(directory, manifest, assigned_events(), inline)?;
     }
     Ok("verified")
 }
@@ -565,13 +568,26 @@ mod tests {
         let manifest = detail::publish_operations(&root, operations.iter().cloned()).unwrap();
         fs::write(
             root.join("operation-events.json"),
-            json!({"observed_operation_pages":manifest}).to_string(),
+            json!({"observed_operation_pages":manifest,"observed_operations":[{"id":"observed-2","turn":1,"kind":"other","evidence":"observed"}]}).to_string(),
         )
         .unwrap();
         assert_eq!(
             verify_report_details(&root, &analysis, Some(&document)).unwrap(),
             "verified"
         );
+        fs::write(
+            root.join("operation-events.json"),
+            json!({"observed_operation_pages":manifest,"observed_operations":[{"id":"observed-1","turn":1,"kind":"other","evidence":"observed"}]}).to_string(),
+        ).unwrap();
+        assert!(
+            verify_report_details(&root, &analysis, Some(&document))
+                .unwrap_err()
+                .contains("duplicate observed operation id")
+        );
+        fs::write(
+            root.join("operation-events.json"),
+            json!({"observed_operation_pages":manifest,"observed_operations":[{"id":"observed-2","turn":1,"kind":"other","evidence":"observed"}]}).to_string(),
+        ).unwrap();
         for directory in [
             "landlock-candidate-details",
             "landlock-turn-details",
