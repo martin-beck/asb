@@ -366,7 +366,10 @@ pub(crate) fn verify_report_details(
         let inline = operations["observed_operations"]
             .as_array()
             .ok_or("inline observed operations missing")?;
-        detail::verify_operations(directory, manifest, assigned_events(), inline)?;
+        let collectors = document["collectors"]
+            .as_object()
+            .ok_or("turn collectors missing")?;
+        detail::verify_operations(directory, manifest, assigned_events(), inline, collectors)?;
     }
     Ok("verified")
 }
@@ -564,6 +567,7 @@ mod tests {
         collector["event_pages"] = detail::publish_turns(&root, entries.into_iter()).unwrap();
         collector["events"] = json!([]);
         collector["unattributed_events"] = json!([]);
+        document["collectors"]["test-other"] = json!({"events":[{"turn":1}]});
         let operations = assigned.iter().enumerate().map(|(index, event)| json!({"id":format!("observed-{}", index + 1),"turn":event["turn"],"kind":"other","evidence":"observed"})).collect::<Vec<_>>();
         let manifest = detail::publish_operations(&root, operations.iter().cloned()).unwrap();
         fs::write(
@@ -588,6 +592,13 @@ mod tests {
             root.join("operation-events.json"),
             json!({"observed_operation_pages":manifest,"observed_operations":[{"id":"observed-2","turn":1,"kind":"other","evidence":"observed"}]}).to_string(),
         ).unwrap();
+        document["collectors"]["test-other"]["events"][0]["turn"] = json!(2);
+        assert!(
+            verify_report_details(&root, &analysis, Some(&document))
+                .unwrap_err()
+                .contains("differ from collector events")
+        );
+        document["collectors"]["test-other"]["events"][0]["turn"] = json!(1);
         for directory in [
             "landlock-candidate-details",
             "landlock-turn-details",

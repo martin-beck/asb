@@ -37,6 +37,7 @@ pub(crate) fn verify_operations(
     manifest: &Value,
     assigned: impl IntoIterator<Item = Result<Value, String>>,
     inline: &[Value],
+    collectors: &serde_json::Map<String, Value>,
 ) -> Result<(), String> {
     let mut ids = std::collections::BTreeSet::new();
     for operation in inline {
@@ -83,6 +84,30 @@ pub(crate) fn verify_operations(
     })?;
     if assigned.next().transpose()?.is_some() {
         return Err("Landlock observed operations incomplete".into());
+    }
+    if ids
+        .iter()
+        .enumerate()
+        .any(|(index, id)| *id != index as u64 + 1)
+    {
+        return Err("observed operation sequence has a gap".into());
+    }
+    let mut inline_turns = inline.iter().map(|operation| operation["turn"].clone());
+    for (name, collector) in collectors {
+        if name == "landlock" {
+            continue;
+        }
+        for event in collector["events"]
+            .as_array()
+            .ok_or("inline collector events missing")?
+        {
+            if inline_turns.next().as_ref() != Some(&event["turn"]) {
+                return Err("inline observed operations differ from collector events".into());
+            }
+        }
+    }
+    if inline_turns.next().is_some() {
+        return Err("inline observed operations differ from collector events".into());
     }
     Ok(())
 }
@@ -252,10 +277,26 @@ mod tests {
         assert_eq!(count, events.len());
         let operations = (0..events.len()).map(|index| json!({"id":format!("observed-{}", index + 1),"turn":1,"kind":"other","evidence":"observed"})).collect::<Vec<_>>();
         let manifest = publish_operations(&root, operations.iter().cloned()).unwrap();
-        verify_operations(&root, &manifest, events.iter().cloned().map(Ok), &[]).unwrap();
+        verify_operations(
+            &root,
+            &manifest,
+            events.iter().cloned().map(Ok),
+            &[],
+            &serde_json::Map::new(),
+        )
+        .unwrap();
         let mut changed = events.clone();
         changed[100]["turn"] = json!(2);
-        assert!(verify_operations(&root, &manifest, changed.into_iter().map(Ok), &[]).is_err());
+        assert!(
+            verify_operations(
+                &root,
+                &manifest,
+                changed.into_iter().map(Ok),
+                &[],
+                &serde_json::Map::new()
+            )
+            .is_err()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

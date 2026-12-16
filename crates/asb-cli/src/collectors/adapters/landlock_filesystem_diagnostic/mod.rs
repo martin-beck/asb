@@ -953,11 +953,44 @@ fn retained_large_capture_survives_production_paging_and_reconciliation() {
     session.state::<turns::State>().borrow_mut().boundaries = Some(boundaries.clone());
     std::fs::copy(window_path, root.join("execution-window.json")).unwrap();
     let mut stdout = crate::evidence::Capture::create(&root.join("landlock.stdout")).unwrap();
-    std::io::copy(
-        &mut std::fs::File::open(input).unwrap(),
-        &mut stdout.writer().unwrap(),
-    )
-    .unwrap();
+    let mut bytes = std::fs::read(input).unwrap();
+    if std::env::var_os("ASB_LANDLOCK_SYNTHETIC_MAX").is_some() {
+        // Duplicate real event frames only for stress testing; do not present
+        // the expanded stream as a genuine capture or alter the source file.
+        let mut frames = Vec::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let length =
+                u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            frames.push(bytes[offset..offset + length].to_vec());
+            offset += length;
+        }
+        let event_frames = frames
+            .iter()
+            .filter(|frame| u16::from_le_bytes(frame[6..8].try_into().unwrap()) == 2)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(!event_frames.is_empty());
+        let final_frame = frames.pop().unwrap();
+        assert_eq!(u16::from_le_bytes(final_frame[6..8].try_into().unwrap()), 3);
+        let mut sequence = frames.len() as u64;
+        for event in event_frames
+            .iter()
+            .cycle()
+            .take(100_000 - event_frames.len())
+        {
+            let mut frame = event.clone();
+            sequence += 1;
+            frame[16..24].copy_from_slice(&sequence.to_le_bytes());
+            frames.push(frame);
+        }
+        let mut final_frame = final_frame;
+        final_frame[16..24].copy_from_slice(&(sequence + 1).to_le_bytes());
+        frames.push(final_frame);
+        bytes = frames.concat();
+    }
+    stdout.writer().unwrap().write_all(&bytes).unwrap();
+    drop(bytes);
     stdout.freeze().unwrap();
     let mut stderr = crate::evidence::Capture::create(&root.join("landlock.stderr")).unwrap();
     stderr.writer().unwrap().flush().unwrap();
