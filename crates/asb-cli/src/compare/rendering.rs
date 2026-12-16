@@ -589,6 +589,29 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 "<h3>{}</h3>",
                 escape(document["collector"].as_str().unwrap_or("Landlock"))
             ));
+            if document["collector"] == "landlock" {
+                let status = row
+                    .collector_documents
+                    .get("landlock-raw-verification")
+                    .and_then(|value| value["status"].as_str())
+                    .unwrap_or("unavailable");
+                let explanation = match status {
+                    "verified" => {
+                        "Candidate events and their turn partition match the retained raw capture and recorded independent clock witnesses. Time-window membership does not establish causation; unsupported hooks remain unavailable."
+                    }
+                    "raw-capture-unavailable" => {
+                        "Raw capture unavailable; retained event and turn details cannot be independently reconciled against the original stream."
+                    }
+                    "turn-evidence-unavailable" => {
+                        "Raw capture and candidate events match, but turn-level reconciliation is unavailable because completed turn evidence or independent clock witnesses are unavailable."
+                    }
+                    _ => "Raw-capture verification unavailable.",
+                };
+                html.push_str(&format!(
+                    "<p><strong>Raw capture verification:</strong> {}</p>",
+                    escape(explanation)
+                ));
+            }
             let turn_collector = landlock_turn_collector(document);
             let failed = matches!(document["status"].as_str(), Some("failed" | "unavailable"));
             let typed_collector = (!failed)
@@ -646,6 +669,11 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 typed_collector,
                 turn_document,
                 turn_collector,
+                document["collector"] == "landlock"
+                    && row
+                        .collector_documents
+                        .get("landlock-raw-verification")
+                        .is_some_and(|verification| verification["status"] == "verified"),
             ));
             html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Subsystem</th><th>Object</th><th>Actor</th><th>Source provenance</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
             for event in events.into_iter().flatten() {
@@ -734,6 +762,7 @@ fn render_landlock_event_attribution(
     collector: Option<&Value>,
     document: Option<&Value>,
     collector_name: &str,
+    raw_verified: bool,
 ) -> String {
     let (Some(collector), Some(document)) = (collector, document) else {
         return String::new();
@@ -842,11 +871,16 @@ fn render_landlock_event_attribution(
         return "<p>Landlock event-level turn evidence is unavailable: event IDs or attribution fields are invalid or duplicated.</p>".into();
     }
     let mut html = format!(
-        "<details><summary>Landlock event-level turn evidence</summary><p>These are the recorded {} time-window associations, not proof of causal ownership. Events outside a completed turn or crossing a boundary remain unassigned. The recorded clock domain and intervals are checked for consistency, not independently revalidated against the raw capture. Missing collector events and unsupported hooks are not inferred.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Turn window</th><th>Attribution</th><th>Adjacent turns</th><th>Dispatcher</th><th>Start (ns)</th><th>End (ns)</th><th>Captured attributes</th></tr></thead><tbody>",
+        "<details><summary>Landlock event-level turn evidence</summary><p>These are the recorded {} time-window associations, not proof of causal ownership. Events outside a completed turn or crossing a boundary remain unassigned. {} Missing collector events and unsupported hooks are not inferred.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Turn window</th><th>Attribution</th><th>Adjacent turns</th><th>Dispatcher</th><th>Start (ns)</th><th>End (ns)</th><th>Captured attributes</th></tr></thead><tbody>",
         if phase_enriched {
             "phase-enriched"
         } else {
             "raw lifecycle"
+        },
+        if raw_verified {
+            "These rows were reconciled against the retained raw capture and independent clock witnesses."
+        } else {
+            "The recorded clock domain and intervals are checked for consistency, not independently revalidated against the raw capture."
         }
     );
     for (event, attribution) in assigned
@@ -1172,9 +1206,9 @@ fn render_apparmor_section(
 
 fn landlock_turn_qualification(status: &str, source: &serde_json::Value) -> &'static str {
     if status == "observed-complete" {
-        "This is complete bounded CO-RE evidence for the declared reviewed surface."
+        "The recorded receipt claims complete bounded CO-RE evidence for the declared reviewed surface; see raw capture verification for independent validation."
     } else if status == "partial" && source["events_observed"].as_u64().is_some() {
-        "This is verified partial bounded CO-RE evidence for the available reviewed surface; unavailable hooks cannot support zero-use claims."
+        "The recorded receipt claims partial bounded CO-RE evidence for the available reviewed surface; unavailable hooks cannot support zero-use claims. See raw capture verification for independent validation."
     } else {
         "This is a diagnostic collector, not complete Landlock coverage."
     }
@@ -1210,12 +1244,12 @@ fn landlock_qualification(
     if document["collector"].as_str() == Some("landlock")
         && coverage["status"].as_str() == Some("observed-complete")
     {
-        "This is complete bounded CO-RE evidence for the declared reviewed surface."
+        "The recorded receipt claims complete bounded CO-RE evidence for the declared reviewed surface; see raw capture verification for independent validation."
     } else if document["collector"].as_str() == Some("landlock")
         && coverage["status"].as_str() == Some("observed-partial")
         && coverage["complete_for_available_surface"].as_bool() == Some(true)
     {
-        "This is verified partial bounded CO-RE evidence for the available reviewed surface; unavailable hooks cannot support zero-use claims."
+        "The recorded receipt claims partial bounded CO-RE evidence for the available reviewed surface; unavailable hooks cannot support zero-use claims. See raw capture verification for independent validation."
     } else {
         "This is a diagnostic collector, not complete Landlock coverage."
     }
@@ -1813,13 +1847,19 @@ mod tests {
         let document = serde_json::json!({"clock_domain":"test-clock","total_turns":2,"turns":[
             {"index":1,"start_ns":1,"end_ns":20},{"index":2,"start_ns":20,"end_ns":40}
         ]});
-        let html = render_landlock_event_attribution(Some(&collector), Some(&document), "landlock");
+        let html =
+            render_landlock_event_attribution(Some(&collector), Some(&document), "landlock", false);
         assert!(html.contains("<td>7</td><td>1</td><td>whole-interval-time-window</td>"));
         assert!(html.contains("<td>8</td><td>Unavailable</td><td>crosses-turn-boundary</td>"));
         assert!(html.contains("<td>9</td><td>Unavailable</td><td>outside-completed-turn</td>"));
         assert!(html.contains("read&lt;script&gt;"));
         assert!(!html.contains("read<script>"));
         assert!(html.contains("not proof of causal ownership"));
+        assert!(html.contains("not independently revalidated"));
+        let verified =
+            render_landlock_event_attribution(Some(&collector), Some(&document), "landlock", true);
+        assert!(verified.contains("reconciled against the retained raw capture"));
+        assert!(!verified.contains("not independently revalidated"));
     }
 
     #[test]
@@ -1838,12 +1878,18 @@ mod tests {
                 + collector["unattributed_events"].as_array().unwrap().len();
             collector["source_evidence"] =
                 serde_json::json!({"clock_domain":"test-clock","events_observed":total});
-            let html =
-                render_landlock_event_attribution(Some(&collector), Some(&document), "landlock");
+            let html = render_landlock_event_attribution(
+                Some(&collector),
+                Some(&document),
+                "landlock",
+                false,
+            );
             assert!(html.contains("invalid or duplicated"));
             assert!(!html.contains("<table>"));
         }
-        assert!(render_landlock_event_attribution(None, Some(&document), "landlock").is_empty());
+        assert!(
+            render_landlock_event_attribution(None, Some(&document), "landlock", false).is_empty()
+        );
     }
 
     #[test]
@@ -1855,8 +1901,12 @@ mod tests {
             serde_json::json!({"events":[],"unattributed_events":[],"source_evidence":{"events_observed":1}}),
             serde_json::json!({"events":[],"unattributed_events":[],"source_evidence":{}}),
         ] {
-            let html =
-                render_landlock_event_attribution(Some(&collector), Some(&document), "landlock");
+            let html = render_landlock_event_attribution(
+                Some(&collector),
+                Some(&document),
+                "landlock",
+                false,
+            );
             assert!(html.contains("unavailable"));
             assert!(!html.contains("<table>"));
         }
@@ -1930,7 +1980,15 @@ mod tests {
         assert!(landlock_qualification(&diagnostic, &observed_complete).contains("diagnostic"));
         let observed_partial =
             serde_json::json!({"status":"observed-partial","complete_for_available_surface":true});
-        assert!(landlock_qualification(&complete, &observed_partial).contains("verified partial"));
+        assert!(
+            landlock_qualification(&complete, &observed_partial)
+                .contains("recorded receipt claims partial")
+        );
+        assert!(!landlock_qualification(&complete, &observed_partial).contains("verified"));
+        assert!(
+            !landlock_turn_qualification("partial", &serde_json::json!({"events_observed":1}))
+                .contains("verified")
+        );
         assert!(landlock_qualification(&diagnostic, &observed_partial).contains("diagnostic"));
         assert!(
             landlock_qualification(&complete, &serde_json::json!({"status":"observed-partial"}))
