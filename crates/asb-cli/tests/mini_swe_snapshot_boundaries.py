@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'crates/asb-cli/assets/benchmarks'))
 from asb_snapshot_service import MarkerServer, SnapshotService
 
-SCRATCH = None
+SCRATCH = Path(os.environ.get('ASB_SNAPSHOT_TEST_SCRATCH', ROOT / 'target/mini-swe-snapshot-tests'))
+SCRATCH.mkdir(parents=True, exist_ok=True)
 
 
 class SnapshotBoundaryTest(unittest.TestCase):

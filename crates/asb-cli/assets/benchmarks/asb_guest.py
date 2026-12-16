@@ -928,11 +928,20 @@ def prepare_agent(task, request, cancelled, resources=None, relays=None, prepara
             task=task, tools=auxiliary, owner=owner, transport=DockerSnapshotTransport(docker_command()),
             deadline=deadline, target=getattr(task.workspace, 'workdir', '/testbed'),
             replay=replay, extra_roots=tuple(extra_roots),
+            isolated_custody=os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1',
             independent_custody=os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_CUSTODY') == '1'))
+        if (os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1'
+                and guest.get('process_lifetime', 'quiesce') == 'through-evaluation'):
+            if not callable(getattr(task, 'defer_snapshot_cleanup', None)):
+                supervisor.abort()
+                raise ExecutionError('this workload cannot preserve isolated snapshots through evaluation')
+            supervisor.defer_cleanup = True
         resources.push(lambda exc_type, exc, traceback: settle_on_exit(supervisor, exc_type, exc, traceback))
         task._asb_snapshot_supervisor = supervisor
         environment['ASB_FS_REPLAY_SOCKET' if replay else 'ASB_FS_MARKER_SOCKET']='/opt/asb-private/snapshot.sock'
         guest['snapshot_private_mount'] = True
+        if os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1':
+            guest['snapshot_controller_custody'] = True
         if replay and prepare_environment is not None:
             if preparation_stage is not None:
                 preparation_stage[0] = 'agent-environment'

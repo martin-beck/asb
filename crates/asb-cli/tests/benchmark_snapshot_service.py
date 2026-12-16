@@ -35,10 +35,329 @@ from asb_snapshot_control import (GuestSnapshot, settle_on_exit, required_tools,
                                   runtime_identity, uncaptured_mutations)
 from asb_execution import ExecutionError
 
-SCRATCH=None
+SCRATCH=Path(os.environ.get('ASB_SNAPSHOT_TEST_SCRATCH', ROOT/'target'/'snapshot-service-tests'))
+SCRATCH.mkdir(parents=True,exist_ok=True)
 
 
 class SnapshotServiceTest(unittest.TestCase):
+    def test_namespace_cleanup_attempts_every_step_after_failures(self):
+        calls=[]
+        def action(name,fail=False):
+            def run():
+                calls.append(name)
+                if fail:raise OSError(name)
+            return run
+        with self.assertRaisesRegex(RuntimeError,'2 step'):
+            asb_snapshot_control._cleanup_actions([action('data',True),action('proc',True),action('scratch')])
+        self.assertEqual(calls,['data','proc','scratch'])
+
+    def test_isolated_scope_receipt_stays_pending_until_settlement(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+            isolated.scope_path=Path(directory)/'snapshot-scope.json'
+            isolated._write_scope(False)
+            receipt=json.loads(isolated.scope_path.read_text())
+            self.assertEqual(isolated.scope_path.stat().st_mode & 0o777,0o600)
+            self.assertEqual(receipt['status'],'pending')
+            self.assertEqual(receipt['checked'],[])
+            isolated._write_scope(True)
+            self.assertEqual(isolated.scope_path.stat().st_mode & 0o777,0o600)
+            receipt=json.loads(isolated.scope_path.read_text())
+            self.assertEqual(receipt['status'],'snapshot-settled-cleanup-pending')
+            self.assertIn('task-cgroup-freeze-and-thaw',receipt['checked'])
+            self.assertIn('no-in-flight-asynchronous-writes',receipt['assumed'])
+            isolated._write_scope(True,cleanup=True)
+            self.assertEqual(json.loads(isolated.scope_path.read_text())['status'],'settled')
+
+    def test_isolated_scope_does_not_claim_cleanup_when_abort_fails(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+            isolated.scope_path=Path(directory)/'snapshot-scope.json';isolated._write_scope(False)
+            isolated.process=SimpleNamespace(stdin=io.BytesIO(),stdout=io.BytesIO(b'SAVED\n'),
+                                             communicate=lambda *a,**k:(b'',None),returncode=0)
+            isolated.roots=();isolated.replay=True;isolated.baseline_path=None
+            class Selector:
+                def __enter__(self):return self
+                def __exit__(self,*_):pass
+                def register(self,*_):pass
+                def select(self,*_):return [True]
+            with patch.object(isolated,'_unmount'), \
+                 patch.object(isolated,'abort',side_effect=RuntimeError('cleanup failed')), \
+                 patch.object(asb_snapshot_control.selectors,'DefaultSelector',Selector):
+                with self.assertRaisesRegex(RuntimeError,'cleanup failed'):isolated.close()
+            self.assertEqual(json.loads(isolated.scope_path.read_text())['status'],
+                             'snapshot-settled-cleanup-pending')
+
+    def test_retained_snapshot_preserves_mount_until_task_stops(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+            isolated.scope_path=Path(directory)/'snapshot-scope.json';isolated._write_scope(False)
+            isolated.process=SimpleNamespace(stdin=io.BytesIO(),stdout=io.BytesIO(b'SAVED\n'),
+                                             communicate=lambda *a,**k:(b'',None),returncode=0)
+            isolated.roots=();isolated.replay=True;isolated.baseline_path=None
+            isolated.defer_cleanup=True;isolated.awaiting_task_cleanup=False
+            container=SimpleNamespace(attrs={'State':{'Running':True}},reload=lambda:None)
+            registered=[]
+            isolated.task=SimpleNamespace(workspace=SimpleNamespace(container=container),
+                                          defer_snapshot_cleanup=registered.append)
+            class Selector:
+                def __enter__(self):return self
+                def __exit__(self,*_):pass
+                def register(self,*_):pass
+                def select(self,*_):return [True]
+            with patch.object(isolated,'_unmount') as unmount, \
+                 patch.object(isolated,'abort') as abort, \
+                 patch.object(asb_snapshot_control.selectors,'DefaultSelector',Selector):
+                isolated.close()
+                unmount.assert_not_called();abort.assert_not_called()
+                self.assertEqual(registered,[isolated])
+                self.assertEqual(json.loads(isolated.scope_path.read_text())['status'],
+                                 'snapshot-settled-cleanup-pending')
+                with self.assertRaisesRegex(ExecutionError,'still running'):
+                    isolated.finish_retained()
+                container.attrs['State']['Running']=False
+                isolated.finish_retained()
+                unmount.assert_called_once();abort.assert_called_once()
+                self.assertEqual(json.loads(isolated.scope_path.read_text())['status'],'settled')
+
+    def test_retained_snapshot_cleanup_failure_keeps_receipt_pending(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+            isolated.scope_path=Path(directory)/'snapshot-scope.json';isolated._write_scope(True)
+            isolated.awaiting_task_cleanup=True
+            isolated.task=SimpleNamespace(workspace=SimpleNamespace(container=
+                SimpleNamespace(attrs={'State':{'Running':False}},reload=lambda:None)))
+            with patch.object(isolated,'_unmount',side_effect=RuntimeError('cleanup failed')):
+                with self.assertRaisesRegex(RuntimeError,'cleanup failed'):isolated.finish_retained()
+            self.assertEqual(json.loads(isolated.scope_path.read_text())['status'],
+                             'snapshot-settled-cleanup-pending')
+
+    def test_controller_freeze_protocol_reports_completion(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            path=str(Path(directory)/'socket');calls=[]
+            class Guard:
+                def __init__(self,*_):pass
+                def __enter__(self):calls.append('freeze');return self
+                def check(self):calls.append('check')
+                def __exit__(self,*_):calls.append('thaw')
+            with patch.object(asb_snapshot_control,'PrivilegedFrozenTask',Guard), \
+                 patch.object(asb_snapshot_control,'_validate_owned_writers'):
+                server=asb_snapshot_control.FreezeServer(path,directory,lambda:calls.append('identity'))
+                worker=threading.Thread(target=server.serve_forever);worker.start()
+                try:
+                    with asb_snapshot_handoff.BoundaryGuard(path) as boundary:boundary.check()
+                finally:server.shutdown();server.server_close();worker.join()
+            self.assertEqual(calls,['identity','freeze','identity','check','identity','thaw'])
+
+    def test_controller_freeze_protocol_rejects_failed_thaw(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            path=str(Path(directory)/'socket')
+            class Guard:
+                def __init__(self,*_):pass
+                def __enter__(self):return self
+                def check(self):raise RuntimeError('expired')
+                def __exit__(self,*_):pass
+            with patch.object(asb_snapshot_control,'PrivilegedFrozenTask',Guard), \
+                 patch.object(asb_snapshot_control,'_validate_owned_writers'):
+                server=asb_snapshot_control.FreezeServer(path,directory,lambda:None)
+                worker=threading.Thread(target=server.serve_forever);worker.start()
+                try:
+                    with self.assertRaisesRegex(RuntimeError,'expired or thaw failed'):
+                        with asb_snapshot_handoff.BoundaryGuard(path):pass
+                finally:server.shutdown();server.server_close();worker.join()
+
+    def test_record_boundary_guard_precedes_journal_and_ack(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);workspace=root/'workspace';workspace.mkdir();calls=[]
+            class Guard:
+                def __enter__(self):calls.append('freeze');return self
+                def check(self):calls.append('check')
+                def __exit__(self,*_):calls.append('thaw')
+            def capture(path):calls.append('capture');path.mkdir()
+            service=SnapshotService(workspace,root/'store',['btrfs'],snapshot=capture,boundary=Guard)
+            self.assertEqual(calls,['freeze','capture','check','thaw'])
+            service.marker('begin','x');service.marker('end','x');service.finish()
+            self.assertEqual(calls.count('freeze'),3)
+
+    def test_record_boundary_guard_failure_cannot_create_complete_journal(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);workspace=root/'workspace';workspace.mkdir();guards=[]
+            class Guard:
+                def __enter__(self):guards.append(self);return self
+                def check(self):
+                    if len(guards)>1:raise RuntimeError('freeze expired')
+                def __exit__(self,*_):pass
+            service=SnapshotService(workspace,root/'store',['btrfs'],snapshot=lambda path:path.mkdir(),boundary=Guard)
+            service.marker('begin','x')
+            with self.assertRaisesRegex(RuntimeError,'expired'):service.marker('end','x')
+            with self.assertRaisesRegex(RuntimeError,'unfinished'):service.finish()
+            with self.assertRaisesRegex(ValueError,'incomplete'):asb_snapshot_service.load_replay_boundaries(root/'store')
+
+    def test_replay_waits_for_order_before_entering_freezer(self):
+        calls=[]
+        class Guard:
+            def __enter__(self):calls.append('freeze');return self
+            def check(self):calls.append('check')
+            def __exit__(self,*_):calls.append('thaw')
+        service=SnapshotReplay([('first',2),('second',3)],lambda sequence:calls.append(sequence),boundary=Guard)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            later=pool.submit(service.marker,'end','second')
+            deadline=time.monotonic()+2
+            while not service.waiting and time.monotonic()<deadline:time.sleep(.01)
+            self.assertEqual(calls,[])
+            service.marker('end','first')
+            self.assertEqual(later.result(timeout=2),3)
+        service.finish()
+        self.assertEqual(calls,['freeze',2,'check','thaw','freeze',3,'check','thaw'])
+
+    def test_freezer_state_rejects_missing_or_ambiguous_values(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            state=Path(directory)/'cgroup.events'
+            state.write_text('populated 1\nfrozen 0\n',encoding='ascii')
+            self.assertEqual(asb_snapshot_control._cgroup_state(directory)['frozen'],0)
+            for content in ('populated 1\n','frozen 1\nfrozen 0\n','frozen unknown\n'):
+                state.write_text(content,encoding='ascii')
+                with self.assertRaises(ValueError):
+                    asb_snapshot_control._cgroup_state(directory)
+
+    def test_freezer_wait_is_bounded(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            (Path(directory)/'cgroup.events').write_text('frozen 0\n',encoding='ascii')
+            with self.assertRaises(TimeoutError):
+                asb_snapshot_control._wait_frozen(directory,1,time.monotonic())
+
+    def test_freezer_timeout_must_be_bounded(self):
+        for timeout in (-1,0,601,float('nan')):
+            with self.assertRaises(ValueError):
+                asb_snapshot_control.FrozenTask('/unused',timeout)
+        with self.assertRaisesRegex(ValueError,'host root'):
+            asb_snapshot_control.FrozenTask('/sys/fs/cgroup').__enter__()
+
+    def test_writer_scan_rejects_external_holder_and_inside_supervisor(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);group=root/'group';group.mkdir()
+            proc=root/'proc';proc.mkdir();workspace=root/'workspace';workspace.mkdir()
+            (group/'cgroup.procs').write_text('12\n',encoding='ascii')
+            holder=proc/'13'/'fd';holder.mkdir(parents=True)
+            (holder.parent/'maps').write_text('',encoding='ascii')
+            (holder/'4').symlink_to(workspace)
+            with self.assertRaisesRegex(ValueError,'external file holder'):
+                asb_snapshot_control._validate_owned_writers(group,[workspace],14,proc=proc)
+            with self.assertRaisesRegex(ValueError,'outside'):
+                asb_snapshot_control._validate_owned_writers(group,[workspace],12,proc=proc)
+            (holder/'4').unlink()
+            asb_snapshot_control._validate_owned_writers(group,[workspace],14,proc=proc)
+
+    def test_isolated_transport_selection_is_explicit(self):
+        from asb_snapshot_backend import DockerSnapshotTransport, SnapshotRequest
+        transport = DockerSnapshotTransport(['docker'])
+        request = SnapshotRequest(task=object(), tools={}, owner=(0,0), transport=transport,
+                                  deadline=1, isolated_custody=True, independent_custody=True)
+        with patch('asb_snapshot_control.IsolatedSnapshot') as isolated:
+            self.assertIs(transport.start_btrfs(request), isolated.return_value)
+        isolated.assert_called_once()
+
+    def test_isolated_transport_requires_explicit_opt_in_and_controller(self):
+        with patch.dict(os.environ,{},clear=True):
+            with self.assertRaisesRegex(ExecutionError,'explicit experimental opt-in'):
+                asb_snapshot_control.IsolatedSnapshot(None,{},None,[],0)
+        with self.assertRaisesRegex(RuntimeError,'freeze coordination'):
+            asb_snapshot_handoff.isolated(SimpleNamespace(freeze_socket=None))
+
+    def test_isolated_transfer_rejects_unexpected_grading_baseline(self):
+        isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+        with self.assertRaisesRegex(ExecutionError,'unexpected grading baseline'):
+            isolated._transfer_baseline(None,None,'/unowned/baseline','/tmp')
+
+    def test_isolated_namespace_copy_rejects_invalid_paths_before_privilege(self):
+        for request in (['1','2','/ok','/ok'], ['2','3','/../../etc','/ok'],
+                        ['2','3','relative','/ok'], ['2','x','/ok','/ok']):
+            with self.subTest(request=request), self.assertRaisesRegex(ValueError,'invalid snapshot'):
+                asb_snapshot_control._namespace_copy(request)
+
+    def test_isolated_mount_is_tracked_before_post_handoff_check(self):
+        isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+        isolated.mounted=[]
+        isolated.initial=(43,'first');isolated.initial_ticks=10;isolated.side_ticks=11;isolated.side_initial=(42,'first')
+        isolated.log=io.BytesIO()
+        with patch.object(isolated,'_check_generation',side_effect=[None,ExecutionError('custody died')]), \
+             patch.object(isolated,'_path_identity',side_effect=[{'mount':1,'device':1,'inode':1},{'mount':2,'device':2,'inode':2}]), \
+             patch('asb_snapshot_control.subprocess.run',return_value=SimpleNamespace(returncode=0,stdout=b'MOUNTED\n')):
+            with self.assertRaisesRegex(ExecutionError,'custody died'):
+                isolated._helper('42','43','/source','/target',mounted_path='/target')
+        self.assertEqual(isolated.mounted,['/target'])
+
+    def test_interrupted_handoff_reconciles_matching_mount(self):
+        isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+        isolated.mounted=[];isolated.initial=(42,'first');isolated.initial_ticks=10
+        source={'mount':9,'device':4,'inode':8};before={'mount':2,'device':3,'inode':7}
+        observed={'mount':3,'device':4,'inode':8}
+        with patch.object(isolated,'_check_task_generation'),patch.object(isolated,'_path_identity',return_value=observed):
+            isolated._reconcile_mount('/target',source,before)
+        self.assertEqual(isolated.mounted,['/target'])
+
+    def test_interrupted_handoff_rejects_unrelated_or_unchanged_mount(self):
+        isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+        isolated.mounted=[];isolated.initial=(42,'first');isolated.initial_ticks=10
+        source={'mount':9,'device':4,'inode':8};before={'mount':2,'device':3,'inode':7}
+        with patch.object(isolated,'_check_task_generation'),patch.object(isolated,'_path_identity',return_value=before):
+            isolated._reconcile_mount('/target',source,before)
+        self.assertEqual(isolated.mounted,[])
+        with patch.object(isolated,'_check_task_generation'), \
+             patch.object(isolated,'_path_identity',return_value={'mount':3,'device':4,'inode':99}):
+            with self.assertRaisesRegex(ExecutionError,'ambiguous'):
+                isolated._reconcile_mount('/target',source,before)
+
+    def test_interrupted_helper_records_successful_mount_without_ack(self):
+        isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+        isolated.mounted=[];isolated.initial=(43,'first');isolated.initial_ticks=10
+        isolated.side_initial=(42,'first');isolated.side_ticks=11;isolated.log=io.BytesIO()
+        source={'mount':9,'device':4,'inode':8};before={'mount':2,'device':3,'inode':7}
+        after={'mount':3,'device':4,'inode':8}
+        with patch.object(isolated,'_check_generation'),patch.object(isolated,'_check_task_generation'), \
+             patch.object(isolated,'_path_identity',side_effect=[source,before,after]), \
+             patch('asb_snapshot_control.subprocess.run',return_value=SimpleNamespace(returncode=-9,stdout=b'')):
+            with self.assertRaisesRegex(ExecutionError,'handoff failed'):
+                isolated._helper('42','43','/source','/target',mounted_path='/target')
+        self.assertEqual(isolated.mounted,['/target'])
+
+    def test_isolated_unmount_does_not_depend_on_custodian_liveness(self):
+        isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+        state={'Running':True,'Pid':42,'StartedAt':'first'}
+        container=SimpleNamespace(attrs={'State':state},reload=lambda:None)
+        isolated.task=SimpleNamespace(workspace=SimpleNamespace(container=container))
+        isolated.initial=(42,'first');isolated.initial_ticks=10;isolated.mounted=['/target'];isolated.log=io.BytesIO()
+        with patch.object(isolated,'_check_generation',side_effect=AssertionError('dead custodian checked')), \
+             patch('asb_snapshot_control._process_start_ticks',return_value=10), \
+             patch('asb_snapshot_control.subprocess.run',return_value=SimpleNamespace(returncode=0)) as run:
+            isolated._unmount()
+        self.assertEqual(isolated.mounted,[])
+        self.assertIn('--umount',run.call_args.args[0])
+
+    def test_isolated_unmount_never_touches_replaced_container(self):
+        isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+        state={'Running':True,'Pid':43,'StartedAt':'second'}
+        isolated.task=SimpleNamespace(workspace=SimpleNamespace(container=SimpleNamespace(attrs={'State':state},reload=lambda:None)))
+        isolated.initial=(42,'first');isolated.mounted=['/target']
+        with patch('asb_snapshot_control.subprocess.run') as run:
+            isolated._unmount()
+        run.assert_not_called()
+        self.assertEqual(isolated.mounted,[])
+
+    def test_isolated_unmount_tracks_completion_before_post_check(self):
+        isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+        isolated.mounted=['/target'];isolated.initial_ticks=10;isolated.log=io.BytesIO()
+        with patch.object(isolated,'_check_task_generation',side_effect=[None,ExecutionError('task replaced')]), \
+             patch('asb_snapshot_control.subprocess.run',return_value=SimpleNamespace(returncode=0)):
+            with self.assertRaisesRegex(ExecutionError,'task replaced'):
+                isolated._helper('--umount','42','/target',unmounting=True)
+        self.assertEqual(isolated.mounted,[])
+
+    def test_isolated_handoff_rejects_reused_pid_identity(self):
+        with patch('asb_snapshot_control._process_start_ticks',return_value=9):
+            with self.assertRaisesRegex(ValueError,'identity changed'):
+                asb_snapshot_control._verify_process_ticks(42,8)
+
     def test_custody_check_rejects_dead_supervisors_and_container_reset(self):
         state={'Running':True,'Pid':42,'StartedAt':'first'}
         calls=[]
@@ -448,7 +767,7 @@ class SnapshotServiceTest(unittest.TestCase):
 
     def test_guest_binds_all_roots_and_unmounts_in_reverse_order(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
-            root=Path(directory).resolve();mounted=root/'mounted';mounted.mkdir()
+            root=Path(directory);mounted=root/'mounted';mounted.mkdir()
             (mounted/'0').mkdir();(mounted/'1').mkdir()
             target=root/'task';extra=root/'temporary';target.mkdir();extra.mkdir()
             socket_path=root/'marker.sock';calls=[];closed=[]

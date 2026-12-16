@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 
 _MARKER = re.compile(rb'tool-(begin|end):([A-Za-z0-9_-]{1,80})(?::([0-9]+):([0-9]+))?\n')
 # A native replay callback that arrives ahead of its recorded predecessor must
@@ -43,7 +44,7 @@ def snapshot_sync_command(program):
 
 
 class SnapshotService:
-    def __init__(self, workspace, store, command, snapshot=None):
+    def __init__(self, workspace, store, command, snapshot=None, boundary=None):
         self.workspace = Path(workspace)
         self.store = Path(store)
         self.command = list(command)
@@ -59,6 +60,7 @@ class SnapshotService:
         self.journal = (self.store / 'boundaries.jsonl').open('x', encoding='utf-8', buffering=1)
         self.events = (self.store / 'markers.jsonl').open('x', encoding='utf-8', buffering=1)
         self.snapshot = snapshot or self._snapshot
+        self.boundary = boundary or nullcontext
         try:
             self._capture('baseline', None)
         except BaseException:
@@ -77,7 +79,9 @@ class SnapshotService:
     def _capture(self, kind, alias):
         sequence = self.sequence + 1
         target = self.store / f'snapshot-{sequence:08d}'
-        self.snapshot(target)
+        with self.boundary() as guard:
+            self.snapshot(target)
+            if guard is not None:guard.check()
         entry = {'sequence': sequence, 'kind': kind, 'alias': alias, 'snapshot': target.name}
         self.journal.write(json.dumps(entry, separators=(',', ':')) + '\n')
         self.journal.flush()
@@ -308,7 +312,7 @@ class SnapshotReplay:
     The caller owns snapshot verification, initial workspace restoration and
     the actual application mechanism. This protocol is an offline prototype.
     """
-    def __init__(self, boundaries, apply, order_wait_seconds=REPLAY_ORDER_WAIT_SECONDS, finalize=None):
+    def __init__(self, boundaries, apply, order_wait_seconds=REPLAY_ORDER_WAIT_SECONDS, finalize=None, boundary=None):
         self.boundaries = list(boundaries)
         if any(not isinstance(item, tuple) or len(item) != 2 or
                not isinstance(item[0], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', item[0]) or
@@ -320,6 +324,7 @@ class SnapshotReplay:
             raise ValueError('snapshot replay ordering wait is invalid')
         self.apply = apply
         self.finalize = finalize
+        self.boundary = boundary or nullcontext
         self.order_wait_seconds = order_wait_seconds
         self.position = 0
         self.waiting = {}
@@ -353,7 +358,9 @@ class SnapshotReplay:
                     self.changed.wait(remaining)
                 sequence = self.boundaries[self.position][1]
                 try:
-                    self.apply(sequence)
+                    with self.boundary() as guard:
+                        self.apply(sequence)
+                        if guard is not None:guard.check()
                 except BaseException:
                     self.failed = True
                     self.changed.notify_all()
@@ -380,7 +387,13 @@ class SnapshotReplay:
             if self.failed or self.position != len(self.boundaries):
                 raise RuntimeError('snapshot replay has unconsumed or failed boundaries')
             if self.finalize is not None:
-                self.finalize()
+                try:
+                    with self.boundary() as guard:
+                        self.finalize()
+                        if guard is not None:guard.check()
+                except BaseException:
+                    self.failed = True
+                    raise
 
 
 class _Handler(socketserver.StreamRequestHandler):

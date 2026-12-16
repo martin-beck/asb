@@ -277,7 +277,8 @@ class SweBenchTask:
         self.journal = None
 
     def submission_git_dir(self):
-        return '/asb-snapshot-storage/baseline.git' if self.snapshot else SUBMISSION_GIT_DIR
+        isolated = os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1'
+        return '/asb-snapshot-storage/baseline.git' if self.snapshot and not isolated else SUBMISSION_GIT_DIR
 
     def __enter__(self):
         from swebench.harness.utils import make_test_spec
