@@ -49,6 +49,22 @@ if (normalizationEvidencePath && !isAbsolute(normalizationEvidencePath)) {
 }
 const customPolicy = customPolicyPath ? JSON.parse(readFileSync(customPolicyPath, "utf8")) : null;
 const readyFile = process.env.ASB_TAPE_READY_FILE;
+const shutdownDiagnostic = process.env.ASB_TAPE_SHUTDOWN_DIAGNOSTIC;
+delete process.env.ASB_TAPE_SHUTDOWN_DIAGNOSTIC;
+if (shutdownDiagnostic && !isAbsolute(shutdownDiagnostic)) {
+  throw new Error("invalid private shutdown diagnostic destination");
+}
+function shutdownStatus(phase, category) {
+  if (!shutdownDiagnostic) return;
+  try {
+    writeFileSync(shutdownDiagnostic, JSON.stringify({ schema_version: 1, phase, category }),
+      { encoding: "utf8", mode: 0o600 });
+  } catch { /* diagnostic failure never changes capture authority */ }
+}
+function shutdownCategory(error) {
+  const allowed = ["EACCES", "EPERM", "ENOSPC", "EDQUOT", "EIO", "EROFS", "EEXIST", "ENOENT", "EMFILE", "ENFILE"];
+  return allowed.includes(error?.code) ? error.code : "other";
+}
 if (customPolicy && !/^[0-9a-f]{64}$/.test(customPolicy.sha256 || "")) {
   throw new Error("invalid frozen normalizer policy identity");
 }
@@ -1341,6 +1357,8 @@ async function waitCaptures(milliseconds) {
 async function shutdown() {
   if (stopping) return;
   stopping = true;
+  let phase = "drain";
+  shutdownStatus(phase, "in-progress");
   requestTracing.close();
   capture?.drain();
   server.close();
@@ -1356,12 +1374,16 @@ async function shutdown() {
       server.closeAllConnections();
       await Promise.all([quiesceNetworkRequests(), waitCaptures(300)]);
       if (activeCaptures.size !== 0) throw new Error("recording handlers did not quiesce");
+      phase = "finalize";
+      shutdownStatus(phase, "in-progress");
       capture.finalize(captureReceipt);
-      if (!capture.publicationCleanupConfirmed) throw new Error("capture receipt cleanup unconfirmed");
+      if (!capture.publicationCleanupConfirmed) throw capture.publicationCleanupError || new Error("capture receipt cleanup unconfirmed");
     } else {
       server.closeAllConnections();
       await quiesceNetworkRequests();
     }
+    phase = "normalizers";
+    shutdownStatus(phase, "in-progress");
     if (normalizationEvidencePath && customSupervisor) {
       writeFileSync(normalizationEvidencePath, JSON.stringify({ schema_version: 1, ...normalizationEvidence(true) }),
         { encoding: "utf8", mode: 0o600, flag: "wx" });
@@ -1369,8 +1391,10 @@ async function shutdown() {
     await customSupervisor?.close();
     await Promise.all(discoveredNormalizers.map(({supervisor}) => supervisor.close()));
     if (replayEvidenceFailure) throw new Error("replay evidence publication failed");
+    shutdownStatus("complete", "none");
     process.exit(0);
-  } catch {
+  } catch (error) {
+    shutdownStatus(phase === "finalize" ? capture?.finalizationPhase || phase : phase, shutdownCategory(error));
     try { capture?.close(); } catch { /* sticky uncertainty: never report cleanup success */ }
     process.exit(2);
   }

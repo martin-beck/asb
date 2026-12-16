@@ -5,6 +5,12 @@ drain and durable capture receipt publication. A nonzero exit, forced stop,
 or missing receipt still leaves the capture incomplete and its evidence
 retained. The shutdown tests exercise slow success and expired deadlines;
 they do not guarantee that any particular storage completes within the bound.
+On unsuccessful shutdown, private scratch state retains only a bounded,
+allowlisted phase and error category when available; the parent distinguishes
+forced termination from unsuccessful exit. A missing diagnostic is not proof
+of any phase, and an in-progress phase is only the last reported boundary, not
+necessarily the syscall executing at termination. Neither it nor a temporary receipt establishes
+successful cleanup or recording completeness.
 
 For an opt-in retained Landlock replay regression, set
 `ASB_LANDLOCK_CORE_CAPTURE` to a completed loss-free CO-RE capture and

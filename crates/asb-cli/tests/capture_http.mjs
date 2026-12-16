@@ -289,6 +289,7 @@ async function fixture(t, upstreamHandler, options = {}) {
   const ready = join(root, "ready.json");
   const output = join(root, "trace.jsonl");
   const receipt = join(root, "receipt.json");
+  const shutdownDiagnostic = join(root, "shutdown.json");
   const policy = join(root, "policy.json");
   const normalizationEvidence = join(root, "normalization.json");
   if (options.policy) fs.writeFileSync(policy, JSON.stringify(options.policy));
@@ -315,6 +316,8 @@ async function fixture(t, upstreamHandler, options = {}) {
     env: { PATH: path, HOME: root, ASB_TAPE_OWNER_PIPE: "1", ASB_TAPE_READY_FILE: ready,
       ...(options.curl ? { http_proxy: "http://127.0.0.1:1", no_proxy: "127.0.0.1" } : {}),
       ASB_TAPE_CAPTURE_RECEIPT: receipt, ASB_TAPE_CAPTURE_NONCE: "fixture-private-invocation",
+      ASB_TAPE_SHUTDOWN_DIAGNOSTIC: shutdownDiagnostic,
+      ...(options.nodeOptions ? { NODE_OPTIONS: options.nodeOptions } : {}),
       ...(options.policy ? { ASB_TAPE_CUSTOM_NORMALIZERS: policy, ASB_TAPE_NORMALIZATION_EVIDENCE: normalizationEvidence } : {}),
       ...(options.agentNormalizer ? { ASB_TAPE_AGENT_NORMALIZER: agentNormalizer } : {}),
       ...(options.workspace ? { ASB_TAPE_WORKSPACE: options.workspace } : {}) },
@@ -344,7 +347,7 @@ async function fixture(t, upstreamHandler, options = {}) {
     child.stdin.end();
     const result = await Promise.race([
       exited,
-      delay(2500, undefined, { ref: false }).then(() => { throw new Error(`sidecar shutdown timeout: ${stderr}`); }),
+      delay(options.shutdownTimeout ?? 2500, undefined, { ref: false }).then(() => { throw new Error(`sidecar shutdown timeout: ${stderr}`); }),
     ]);
     assert.deepEqual(result, { code: 0, signal: null }, stderr);
     const value = JSON.parse(fs.readFileSync(receipt));
@@ -357,8 +360,57 @@ async function fixture(t, upstreamHandler, options = {}) {
     assert.equal(value.accepted, value.completed + value.failed);
     return { value, bytes };
   }
-  return { port, stop, child, curlMarker, output, normalizationEvidence };
+  return { port, stop, child, exited, curlMarker, output, receipt, shutdownDiagnostic, normalizationEvidence };
 }
+
+for (const failure of ["sync", "link"]) test(`shutdown retains sanitized ${failure} failure`, { timeout: 10000 }, async (t) => {
+  // Node's test-only preload wraps the real filesystem calls made by the proxy.
+  const preload = join(process.cwd(), "target", `tape-fault-${process.pid}-${failure}.cjs`);
+  fs.mkdirSync(join(process.cwd(), "target"), { recursive: true });
+  fs.writeFileSync(preload, `const fs=require('node:fs');let syncs=0;const original=fs.${failure === "sync" ? "fsyncSync" : "linkSync"};fs.${failure === "sync" ? "fsyncSync" : "linkSync"}=function(...args){if(${failure === "sync" ? "++syncs===2" : "true"}){const e=new Error('secret request contents');e.code='EIO';throw e;}return original.apply(this,args)};require('node:module').syncBuiltinESMExports();`);
+  t.after(() => fs.unlinkSync(preload));
+  const session = await fixture(t, (_req, res) => res.end("ok"), { nodeOptions: `--require=${preload}` });
+  assert.equal((await request(session.port)).status, 200);
+  session.child.stdin.end();
+  assert.deepEqual(await session.exited, { code: 2, signal: null });
+  assert.equal(fs.existsSync(session.receipt), false);
+  const diagnostic = fs.readFileSync(session.shutdownDiagnostic, "utf8");
+  assert.deepEqual(JSON.parse(diagnostic), { schema_version: 1, phase: failure === "sync" ? "receipt-sync" : "receipt-link", category: "EIO" });
+  assert.ok(!diagnostic.includes("secret"));
+});
+
+test("real proxy permits slow receipt sync before publishing", { timeout: 15000 }, async (t) => {
+  const preload = join(process.cwd(), "target", `tape-delay-${process.pid}.cjs`);
+  fs.mkdirSync(join(process.cwd(), "target"), { recursive: true });
+  fs.writeFileSync(preload, "const fs=require('node:fs');let n=0;const sync=fs.fsyncSync;fs.fsyncSync=function(...a){if(++n===2)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2200);return sync.apply(this,a)};require('node:module').syncBuiltinESMExports();");
+  t.after(() => fs.unlinkSync(preload));
+  const session = await fixture(t, (_req, res) => res.end("ok"), { nodeOptions: `--require=${preload}`, shutdownTimeout: 5000 });
+  assert.equal((await request(session.port)).status, 200);
+  const started = performance.now();
+  const { value } = await session.stop();
+  assert.ok(performance.now() - started >= 2000);
+  assert.equal(value.complete, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(session.shutdownDiagnostic)), { schema_version: 1, phase: "complete", category: "none" });
+});
+
+test("forced termination during receipt sync never publishes a receipt", { timeout: 10000 }, async (t) => {
+  const preload = join(process.cwd(), "target", `tape-block-${process.pid}.cjs`);
+  fs.mkdirSync(join(process.cwd(), "target"), { recursive: true });
+  fs.writeFileSync(preload, "const fs=require('node:fs');let n=0;const sync=fs.fsyncSync;fs.fsyncSync=function(...a){if(++n===2)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5000);return sync.apply(this,a)};require('node:module').syncBuiltinESMExports();");
+  t.after(() => fs.unlinkSync(preload));
+  const session = await fixture(t, (_req, res) => res.end("ok"), { nodeOptions: `--require=${preload}` });
+  assert.equal((await request(session.port)).status, 200);
+  session.child.stdin.end();
+  const until = performance.now() + 2000;
+  while (!fs.existsSync(`${session.receipt}.${session.child.pid}.tmp`)) {
+    assert.ok(performance.now() < until);
+    await delay(10);
+  }
+  session.child.kill("SIGKILL");
+  assert.deepEqual(await session.exited, { code: null, signal: "SIGKILL" });
+  assert.equal(fs.existsSync(session.receipt), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(session.shutdownDiagnostic)), { schema_version: 1, phase: "finalize", category: "in-progress" });
+});
 
 test("recording stores original requests and responses without invoking normalizers", { timeout: 10000 }, async (t) => {
   let forwarded = "";
