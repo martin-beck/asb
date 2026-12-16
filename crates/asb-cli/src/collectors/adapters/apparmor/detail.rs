@@ -846,13 +846,25 @@ mod tests {
             &json!({"captured_hook_events":published.total,"complete_event_details":manifest}),
         )
         .unwrap();
-        assert!(crate::compare::test_load_apparmor_details(&root).unwrap());
+        let report_dir = root.join("rendered");
+        std::fs::create_dir(&report_dir).unwrap();
+        assert!(crate::compare::test_render_apparmor_details(&root, &report_dir).unwrap());
+        let mut html_bytes = 0u64;
+        let mut html_files = 0usize;
+        for entry in std::fs::read_dir(&report_dir).unwrap() {
+            let entry = entry.unwrap();
+            html_bytes += entry.metadata().unwrap().len();
+            html_files += 1;
+        }
+        assert_eq!(html_files, manifest["pages"].as_array().unwrap().len() + 1);
         eprintln!(
-            "validated {} events across {} pages, {} detail bytes; attribution {}",
+            "validated {} events across {} pages, {} detail bytes; attribution {}; rendered {} HTML files, {} bytes",
             published.total,
             manifest["pages"].as_array().unwrap().len(),
             manifest["detail_bytes"],
-            manifest["attribution"]
+            manifest["attribution"],
+            html_files,
+            html_bytes,
         );
         std::fs::remove_dir_all(root).unwrap();
     }

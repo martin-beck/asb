@@ -29,9 +29,16 @@ use model::{ResultSource, RowId, ValidatedReport};
 use planning::PreparedReport;
 use series::TimeSeries;
 #[cfg(test)]
-pub(crate) fn test_load_apparmor_details(path: &std::path::Path) -> Result<bool, Error> {
+pub(crate) fn test_render_apparmor_details(
+    path: &std::path::Path,
+    output: &std::path::Path,
+) -> Result<bool, Error> {
     let (_, _, _, documents) = source::load_collectors(path, true, &mut BTreeMap::new())?;
-    Ok(documents.contains_key("apparmor-complete-event-details"))
+    let Some(document) = documents.get("apparmor-complete-event-details") else {
+        return Ok(false);
+    };
+    rendering::write_apparmor_detail_pages(output, 0, document)?;
+    Ok(true)
 }
 use source::read_json;
 pub(crate) use source::{
