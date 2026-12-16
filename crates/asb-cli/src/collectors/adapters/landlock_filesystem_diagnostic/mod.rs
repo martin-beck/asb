@@ -18,12 +18,35 @@ mod classification;
 mod core_protocol;
 mod coverage;
 mod decoder;
+mod detail;
 mod events;
 mod inventory;
 mod program;
 mod report;
 
 pub(crate) use report::verify_report_details;
+
+pub(crate) fn publish_turn_pages(
+    directory: &Path,
+    events: impl Iterator<Item = serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    detail::publish_turns(directory, events)
+}
+
+pub(crate) fn publish_operation_pages(
+    directory: &Path,
+    events: impl Iterator<Item = serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    detail::publish_operations(directory, events)
+}
+
+pub(crate) fn visit_pages(
+    directory: &Path,
+    manifest: &serde_json::Value,
+    visit: impl FnMut(&[serde_json::Value]) -> Result<(), String>,
+) -> Result<(), String> {
+    detail::for_each_page(directory, manifest, visit)
+}
 
 pub(crate) struct LandlockCollector;
 pub(crate) static ADAPTER: LandlockCollector = LandlockCollector;
@@ -180,6 +203,7 @@ impl CollectorAdapter for LandlockCoreCollector {
             return Err("Landlock CO-RE capture exceeds the 64 MiB evidence bound".into());
         }
         let stream = core_protocol::decode(&bytes)?;
+        drop(bytes);
         let inventory = inventory::Inventory::bundled()?;
         let mut events = Vec::with_capacity(stream.events.len());
         for event in &stream.events {
@@ -208,10 +232,29 @@ impl CollectorAdapter for LandlockCoreCollector {
         } else {
             "partial bounded CO-RE receipt: every available hook is attached, but unsupported hooks leave the declared ABI-12 surface incomplete".into()
         });
-        measurements::write_json(
-            &session.dir.join("landlock-analysis.json"),
-            &core_analysis_document(&coverage, stream.events.len(), &state.events),
-        )?;
+        let many_events = state.events.len() > 1024;
+        let mut document = core_analysis_document(
+            &coverage,
+            stream.events.len(),
+            if many_events { &[] } else { &state.events },
+        );
+        let should_page = many_events
+            || match crate::evidence::json_bytes(&document) {
+                Ok(bytes) => bytes.len() > 2 * 1024 * 1024,
+                Err(error) if error.contains("exceeds 16 MiB") => true,
+                Err(error) => return Err(error),
+            };
+        if should_page {
+            document["candidate_event_pages"] = detail::publish(
+                &session.dir,
+                state
+                    .events
+                    .iter()
+                    .map(|(id, usage)| candidate_event(*id, usage)),
+            )?;
+            document["candidate_interface_events"] = serde_json::json!([]);
+        }
+        measurements::write_json(&session.dir.join("landlock-analysis.json"), &document)?;
         Ok(data)
     }
     fn invalidate_processed_capture(
@@ -282,16 +325,20 @@ fn core_analysis_document(
         "classification": "Landlock-restrictable interface checks; no policy verdict or syscall-success claim",
         "coverage": coverage,
         "captured_hook_events": captured_events,
-        "candidate_interface_events": events.iter().map(|(id, usage)| serde_json::json!({
-            "id": id,
-            "dispatcher": usage.dispatcher,
-            "usage": usage,
-            "interfaces": usage.interfaces,
-            "entry_kernel_ns": usage.entry_kernel_ns,
-            "exit_kernel_ns": usage.exit_kernel_ns,
-            "observed_result": usage.observed_result,
-        })).collect::<Vec<_>>(),
+        "candidate_interface_events": events.iter().map(|(id, usage)| candidate_event(*id, usage)).collect::<Vec<_>>(),
         "unavailable_hooks": unavailable_hooks,
+    })
+}
+
+fn candidate_event(id: u64, usage: &events::Usage) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "dispatcher": usage.dispatcher,
+        "usage": usage,
+        "interfaces": usage.interfaces,
+        "entry_kernel_ns": usage.entry_kernel_ns,
+        "exit_kernel_ns": usage.exit_kernel_ns,
+        "observed_result": usage.observed_result,
     })
 }
 
@@ -872,27 +919,193 @@ pub(crate) fn set_test_turn_fixture(
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "opt-in retained Landlock capture publication qualification"]
+fn retained_large_capture_survives_production_paging_and_reconciliation() {
+    use std::io::Write;
+    use std::os::unix::process::ExitStatusExt;
+
+    struct ReverseOrderFixture;
+    impl crate::collectors::CollectorAdapter for ReverseOrderFixture {
+        fn id(&self) -> &'static str {
+            "z-fixture"
+        }
+
+        fn turn_source(&self, session: &mut measurements::Session) -> turns::Source {
+            let state = session.state::<turns::State>();
+            let clock_domain = state
+                .borrow()
+                .boundaries
+                .as_ref()
+                .unwrap()
+                .clock_domain
+                .clone();
+            turns::Source {
+                scope: "fixture".into(),
+                source: "fixture".into(),
+                clock_domain: Some(clock_domain),
+                events_observed: Some(1),
+                ..Default::default()
+            }
+        }
+
+        fn turn_events(
+            &self,
+            _: &mut measurements::Session,
+            boundaries: &turns::Boundaries,
+        ) -> Vec<turns::Event> {
+            let turn = &boundaries.turns[0];
+            assert!(turn.start_ns < turn.end_ns);
+            vec![turns::Event {
+                id: 1,
+                turn: turn.index,
+                start_ns: turn.start_ns,
+                end_ns: turn.start_ns + 1,
+                name: "fixture".into(),
+                fields: Default::default(),
+            }]
+        }
+    }
+    static REVERSE_ORDER_FIXTURE: ReverseOrderFixture = ReverseOrderFixture;
+
+    let input = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_CORE_CAPTURE").unwrap());
+    let boundaries_path = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_TURNS").unwrap());
+    let window_path = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_WINDOW").unwrap());
+    let root = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_OUTPUT").unwrap());
+    let boundaries: turns::Boundaries =
+        serde_json::from_slice(&std::fs::read(boundaries_path).unwrap()).unwrap();
+    let clock = turns::KernelMonotonicClock::from_recorded_domain(
+        boundaries.clock_domain.clone(),
+        boundaries.kernel_monotonic_offset_seconds.unwrap(),
+        boundaries.kernel_monotonic_offset_nanos.unwrap(),
+    )
+    .unwrap();
+    let mut session = measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+    session.set_test_adapters(vec![&REVERSE_ORDER_FIXTURE, &CORE_ADAPTER]);
+    let window: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&window_path).unwrap()).unwrap();
+    session.restore_test_execution_phase(&window);
+    {
+        let state = session.state::<CoreState>();
+        let mut state = state.borrow_mut();
+        state.enabled = true;
+        state.attached = true;
+        state.clock = Some(clock);
+    }
+    session.state::<turns::State>().borrow_mut().boundaries = Some(boundaries.clone());
+    std::fs::copy(window_path, root.join("execution-window.json")).unwrap();
+    let mut stdout = crate::evidence::Capture::create(&root.join("landlock.stdout")).unwrap();
+    let mut bytes = std::fs::read(input).unwrap();
+    if std::env::var_os("ASB_LANDLOCK_SYNTHETIC_MAX").is_some() {
+        // Duplicate real event frames only for stress testing; do not present
+        // the expanded stream as a genuine capture or alter the source file.
+        let mut frames = Vec::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let length =
+                u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            frames.push(bytes[offset..offset + length].to_vec());
+            offset += length;
+        }
+        let event_frames = frames
+            .iter()
+            .filter(|frame| u16::from_le_bytes(frame[6..8].try_into().unwrap()) == 2)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(!event_frames.is_empty());
+        let final_frame = frames.pop().unwrap();
+        assert_eq!(u16::from_le_bytes(final_frame[6..8].try_into().unwrap()), 3);
+        let mut sequence = frames.len() as u64;
+        for event in event_frames
+            .iter()
+            .cycle()
+            .take(100_000 - event_frames.len())
+        {
+            let mut frame = event.clone();
+            sequence += 1;
+            frame[16..24].copy_from_slice(&sequence.to_le_bytes());
+            frames.push(frame);
+        }
+        let mut final_frame = final_frame;
+        final_frame[16..24].copy_from_slice(&(sequence + 1).to_le_bytes());
+        frames.push(final_frame);
+        bytes = frames.concat();
+    }
+    stdout.writer().unwrap().write_all(&bytes).unwrap();
+    drop(bytes);
+    stdout.freeze().unwrap();
+    let mut stderr = crate::evidence::Capture::create(&root.join("landlock.stderr")).unwrap();
+    stderr.writer().unwrap().flush().unwrap();
+    stderr.freeze().unwrap();
+    let status = std::process::ExitStatus::from_raw(0);
+    let context =
+        crate::collectors::ProcessContext::new("landlock", &status, ["", ""], [&stdout, &stderr]);
+    CORE_ADAPTER.process(&mut session, &context).unwrap();
+    turns::publish(&mut session, Some(boundaries.total_turns), &[]).unwrap();
+    let analysis: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("landlock-analysis.json")).unwrap())
+            .unwrap();
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("turn-measurements.json")).unwrap())
+            .unwrap();
+    let operations: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("operation-events.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        operations["observed_collector_order"],
+        serde_json::json!(["z-fixture", "landlock"])
+    );
+    assert_eq!(
+        document["collectors"]["z-fixture"]["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        document["collectors"]["landlock"]["event_coverage"]["accepted_events"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(analysis.get("candidate_event_pages").is_some());
+    assert!(
+        document["collectors"]["landlock"]
+            .get("event_pages")
+            .is_some()
+    );
+    assert_eq!(
+        report::verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+        "verified"
+    );
+    eprintln!(
+        "verified production paging: {} candidates, {} assigned, {} retained",
+        analysis["candidate_event_pages"]["events"],
+        document["collectors"]["landlock"]["retained_event_coverage"]["accepted_events"],
+        document["collectors"]["landlock"]["retained_event_coverage"]["non_exclusive_events"]
+    );
+}
+
 fn core_turn_events(
     session: &mut measurements::Session,
     boundaries: &turns::Boundaries,
 ) -> Vec<turns::Event> {
-    let (events, clock) = {
-        let state = session.state::<CoreState>();
-        let mut state = state.borrow_mut();
-        if !state.enabled {
-            return Vec::new();
-        }
-        let clock =
-            turns::qualified_turn_clock(state.clock.as_ref(), boundaries.kernel_monotonic_clock());
-        state.turn_clock = clock.clone();
-        (state.events.clone(), clock)
-    };
+    let state = session.state::<CoreState>();
+    let mut state = state.borrow_mut();
+    if !state.enabled {
+        return Vec::new();
+    }
+    let clock =
+        turns::qualified_turn_clock(state.clock.as_ref(), boundaries.kernel_monotonic_clock());
+    state.turn_clock = clock.clone();
     let Some(clock) = clock else {
         return Vec::new();
     };
     let result: Result<Vec<_>, String> = (|| {
         let inventory = inventory::Inventory::bundled()?;
-        events
+        state
+            .events
             .iter()
             .filter_map(|(id, usage)| {
                 usage
@@ -905,8 +1118,6 @@ fn core_turn_events(
     match result {
         Ok(events) => events,
         Err(error) => {
-            let state = session.state::<CoreState>();
-            let mut state = state.borrow_mut();
             state.turn_attribution_error = Some(format!("turn attribution incomplete: {error}"));
             Vec::new()
         }
@@ -917,23 +1128,21 @@ fn core_turn_unattributed_events(
     session: &mut measurements::Session,
     boundaries: &turns::Boundaries,
 ) -> Vec<turns::UnattributedEvent> {
-    let (events, clock) = {
-        let state = session.state::<CoreState>();
-        let mut state = state.borrow_mut();
-        if !state.enabled {
-            return Vec::new();
-        }
-        let clock =
-            turns::qualified_turn_clock(state.clock.as_ref(), boundaries.kernel_monotonic_clock());
-        state.turn_clock = clock.clone();
-        (state.events.clone(), clock)
-    };
+    let state = session.state::<CoreState>();
+    let mut state = state.borrow_mut();
+    if !state.enabled {
+        return Vec::new();
+    }
+    let clock =
+        turns::qualified_turn_clock(state.clock.as_ref(), boundaries.kernel_monotonic_clock());
+    state.turn_clock = clock.clone();
     let Some(clock) = clock else {
         return Vec::new();
     };
     let result: Result<Vec<_>, String> = (|| {
         let inventory = inventory::Inventory::bundled()?;
-        events
+        state
+            .events
             .iter()
             .filter_map(|(id, usage)| {
                 usage
@@ -946,8 +1155,6 @@ fn core_turn_unattributed_events(
     match result {
         Ok(events) => events,
         Err(error) => {
-            let state = session.state::<CoreState>();
-            let mut state = state.borrow_mut();
             if state.turn_attribution_error.is_none() {
                 state.turn_attribution_error =
                     Some(format!("retained-event attribution incomplete: {error}"));

@@ -57,6 +57,15 @@ struct CounterClock {
 }
 
 impl Window {
+    #[cfg(test)]
+    pub(super) fn restore_test_phase(&mut self, document: &serde_json::Value) {
+        self.phase_domain = document["clock_domain"].as_str().map(str::to_owned);
+        self.phase_begin = document["release_bound_ns"].as_u64();
+        self.phase_end = document["exit_bound_ns"].as_u64();
+        self.phase_clock_begin = serde_json::from_value(document["phase_clock_begin"].clone()).ok();
+        self.phase_clock_end = serde_json::from_value(document["phase_clock_end"].clone()).ok();
+        self.completed = true;
+    }
     fn record(&mut self, before: u64, after: u64) {
         if after < before || self.last_after.is_some_and(|last| before < last) {
             self.invalid = true;
