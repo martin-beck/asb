@@ -4,10 +4,10 @@ use super::{measurements, protocol, turns};
 use serde_json::{Value, json};
 use std::{io::Read, path::Path};
 
-const PAGE_EVENTS: usize = 512;
-const MAX_PAGES: usize = 4096;
-const MAX_DETAIL_BYTES: usize = 256 * 1024 * 1024;
-const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+const PAGE_EVENTS: usize = super::DETAIL_PAGE_EVENTS;
+const MAX_PAGES: usize = super::DETAIL_MAX_PAGES;
+const MAX_DETAIL_BYTES: usize = super::DETAIL_MAX_BYTES;
+const MAX_PAGE_BYTES: usize = super::DETAIL_MAX_PAGE_BYTES;
 const DETAIL_DIR: &str = "apparmor-event-details";
 
 fn check_page_limits(pages: usize, total_bytes: usize, next_bytes: usize) -> Result<usize, String> {
@@ -15,13 +15,18 @@ fn check_page_limits(pages: usize, total_bytes: usize, next_bytes: usize) -> Res
         return Err("AppArmor event detail page exceeds the 2 MiB page bound; preserve raw capture and partial pages".into());
     }
     if pages >= MAX_PAGES {
-        return Err("AppArmor event details exceed the 4096-page bound; preserve raw capture and partial pages".into());
+        return Err(format!(
+            "AppArmor event details exceed the {MAX_PAGES}-page capture-derived bound; preserve raw capture and partial pages"
+        ));
     }
     let total = total_bytes
         .checked_add(next_bytes)
         .ok_or("AppArmor detail byte count overflow")?;
     if total > MAX_DETAIL_BYTES {
-        return Err("AppArmor event details exceed the 256 MiB detail bound; preserve raw capture and partial pages".into());
+        return Err(format!(
+            "AppArmor event details exceed the {} MiB capture-derived bound; preserve raw capture and partial pages",
+            MAX_DETAIL_BYTES / (1024 * 1024)
+        ));
     }
     Ok(total)
 }
@@ -611,12 +616,12 @@ mod tests {
         assert!(
             check_page_limits(MAX_PAGES, 0, 1)
                 .unwrap_err()
-                .contains("page bound")
+                .contains("page capture-derived bound")
         );
         assert!(
             check_page_limits(0, MAX_DETAIL_BYTES, 1)
                 .unwrap_err()
-                .contains("detail bound")
+                .contains("capture-derived bound")
         );
         assert!(
             check_page_limits(0, usize::MAX, 1)
@@ -628,6 +633,19 @@ mod tests {
                 .unwrap_err()
                 .contains("page bound")
         );
+    }
+
+    #[test]
+    fn limits_allow_json_expansion_of_the_entire_bounded_wire_capture() {
+        let previous_limit = 256 * 1024 * 1024;
+        assert_eq!(
+            check_page_limits(1120, previous_limit, 1).unwrap(),
+            previous_limit + 1
+        );
+        let maximum_events = protocol::MAX_BYTES / 112;
+        assert!(MAX_PAGES * PAGE_EVENTS >= maximum_events);
+        assert_eq!(MAX_DETAIL_BYTES, MAX_PAGES * MAX_PAGE_BYTES);
+        assert!(check_page_limits(4096, 0, 1).is_ok());
     }
 
     #[test]
@@ -780,6 +798,62 @@ mod tests {
                 .unwrap()
         );
         assert!(published.manifest["pages"].as_array().unwrap().len() > 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opt_in_large_capture_validates_every_attributed_page() {
+        let Some(directory) = std::env::var_os("ASB_TEST_APPARMOR_LARGE_CAPTURE_DIR") else {
+            return;
+        };
+        let source = std::path::PathBuf::from(directory);
+        let boundaries: turns::Boundaries =
+            serde_json::from_slice(&std::fs::read(source.join("agent-turns.json")).unwrap())
+                .unwrap();
+        let clock = turns::KernelMonotonicClock::from_recorded_domain(
+            boundaries.clock_domain.clone(),
+            boundaries.kernel_monotonic_offset_seconds.unwrap(),
+            boundaries.kernel_monotonic_offset_nanos.unwrap(),
+        )
+        .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "asb-apparmor-large-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let inventory = super::super::hooks().unwrap();
+        let published = publish(
+            &root,
+            std::fs::File::open(source.join("apparmor.stdout")).unwrap(),
+            &inventory,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(published.manifest["detail_bytes"].as_u64().unwrap() > 256 * 1024 * 1024);
+        let manifest = attribute_existing(&root, &published.manifest, &boundaries, &clock).unwrap();
+        for name in [
+            "apparmor.stdout",
+            "agent-turns.json",
+            "turn-measurements.json",
+            "execution-window.json",
+        ] {
+            std::fs::copy(source.join(name), root.join(name)).unwrap();
+        }
+        verify_report(&root, &manifest, &inventory).unwrap();
+        measurements::write_json(
+            &root.join("apparmor-analysis.json"),
+            &json!({"captured_hook_events":published.total,"complete_event_details":manifest}),
+        )
+        .unwrap();
+        assert!(crate::compare::test_load_apparmor_details(&root).unwrap());
+        eprintln!(
+            "validated {} events across {} pages, {} detail bytes; attribution {}",
+            published.total,
+            manifest["pages"].as_array().unwrap().len(),
+            manifest["detail_bytes"],
+            manifest["attribution"]
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -28,6 +28,11 @@ mod source;
 use model::{ResultSource, RowId, ValidatedReport};
 use planning::PreparedReport;
 use series::TimeSeries;
+#[cfg(test)]
+pub(crate) fn test_load_apparmor_details(path: &std::path::Path) -> Result<bool, Error> {
+    let (_, _, _, documents) = source::load_collectors(path, true, &mut BTreeMap::new())?;
+    Ok(documents.contains_key("apparmor-complete-event-details"))
+}
 use source::read_json;
 pub(crate) use source::{
     open_apparmor_capture, read_apparmor_detail_page, read_apparmor_evidence, read_landlock_capture,

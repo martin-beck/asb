@@ -11,6 +11,13 @@ use std::{
 mod detail;
 mod protocol;
 
+// Every hook event consumes at least 112 bytes in the bounded wire stream.
+// JSON pages can be considerably larger than the binary capture they describe.
+pub(crate) const DETAIL_PAGE_EVENTS: usize = 512;
+pub(crate) const DETAIL_MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const DETAIL_MAX_PAGES: usize = (protocol::MAX_BYTES / 112).div_ceil(DETAIL_PAGE_EVENTS);
+pub(crate) const DETAIL_MAX_BYTES: usize = DETAIL_MAX_PAGES * DETAIL_MAX_PAGE_BYTES;
+
 pub(crate) fn verify_report_details(
     directory: &Path,
     manifest: &serde_json::Value,

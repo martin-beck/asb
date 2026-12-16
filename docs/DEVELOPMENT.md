@@ -451,6 +451,16 @@ Keep adapter-specific unit tests in the owning adapter module (or beside its
 implementation helper). Shared modules keep registry, dispatch, and
 cross-adapter tests; provider preparation cases belong to their providers.
 
+For an offline large-AppArmor-capture qualification, set
+`ASB_TEST_APPARMOR_LARGE_CAPTURE_DIR` to a directory containing the retained
+`apparmor.stdout`, `agent-turns.json`, `turn-measurements.json`, and
+`execution-window.json`, and run
+`cargo test -p asb-cli --lib opt_in_large_capture_validates_every_attributed_page -- --nocapture`.
+The test needs free temporary space for two complete JSON page sets and a raw
+capture copy. It validates the recorded turn clock and the complete page
+partition against the wire stream through the report loader; it does not claim
+that time-window attribution establishes causal ownership.
+
 Use the pinned Rust toolchain and run:
 
 Offline tests require Node.js22 and a genuine Python3.12 or3.13 executable
