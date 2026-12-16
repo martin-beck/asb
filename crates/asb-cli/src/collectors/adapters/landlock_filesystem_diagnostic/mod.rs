@@ -964,4 +964,35 @@ mod disabled_turn_tests {
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn disabled_collectors_do_not_require_a_live_target_but_enabled_ones_do() {
+        let dir = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-disabled-landlock-attach-",
+        )
+        .unwrap();
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        assert!(session.measurement_target().is_none());
+        assert!(session.attach_landlock_core(u32::MAX).is_ok());
+        assert!(session.attach_landlock(u32::MAX).is_ok());
+        assert!(session.state::<CoreState>().borrow().clock.is_none());
+        assert!(session.state::<State>().borrow().clock.is_none());
+        session.state::<CoreState>().borrow_mut().enabled = true;
+        assert!(
+            session
+                .attach_landlock_core(u32::MAX)
+                .unwrap_err()
+                .contains("verified agent root")
+        );
+        session.state::<State>().borrow_mut().enabled = true;
+        assert!(
+            session
+                .attach_landlock(u32::MAX)
+                .unwrap_err()
+                .contains("verified agent root")
+        );
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
