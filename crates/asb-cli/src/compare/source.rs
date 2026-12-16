@@ -3,6 +3,40 @@ use super::*;
 use std::io::Read;
 mod campaign;
 
+pub(crate) fn read_landlock_capture(directory: &Path) -> Result<Option<Vec<u8>>, String> {
+    let path = directory.join("landlock.stdout");
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "cannot open Landlock raw capture {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return Err("Landlock raw capture must be a regular file within the 64 MiB bound".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("Landlock raw capture grew beyond the 64 MiB bound".into());
+    }
+    Ok(Some(bytes))
+}
+
 pub(crate) fn open_apparmor_capture(directory: &Path) -> Result<fs::File, String> {
     let path = directory.join("apparmor.stdout");
     let mut options = fs::OpenOptions::new();
@@ -1755,6 +1789,20 @@ fn load_collectors(
                 )?;
             }
         }
+    }
+    if let Some(analysis) = documents.get("landlock-analysis")
+        && !matches!(analysis["status"].as_str(), Some("failed" | "unavailable"))
+    {
+        let status = crate::collectors::adapters::landlock::verify_report_details(
+            measurement_dir,
+            analysis,
+            documents.get("turn-measurements"),
+        )
+        .map_err(|error| Error::Input(format!("Landlock report validation failed: {error}")))?;
+        documents.insert(
+            "landlock-raw-verification".into(),
+            serde_json::json!({"status":status}),
+        );
     }
     Ok((series, host_metadata, components, documents))
 }

@@ -589,6 +589,29 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 "<h3>{}</h3>",
                 escape(document["collector"].as_str().unwrap_or("Landlock"))
             ));
+            if document["collector"] == "landlock" {
+                let status = row
+                    .collector_documents
+                    .get("landlock-raw-verification")
+                    .and_then(|value| value["status"].as_str())
+                    .unwrap_or("unavailable");
+                let explanation = match status {
+                    "verified" => {
+                        "Candidate events and their turn partition match the retained raw capture and recorded independent clock witnesses. Time-window membership does not establish causation; unsupported hooks remain unavailable."
+                    }
+                    "raw-capture-unavailable" => {
+                        "Raw capture unavailable; retained event and turn details cannot be independently reconciled against the original stream."
+                    }
+                    "turn-evidence-unavailable" => {
+                        "Raw capture and candidate events match, but turn-level reconciliation is unavailable because completed turn evidence or independent clock witnesses are unavailable."
+                    }
+                    _ => "Raw-capture verification unavailable.",
+                };
+                html.push_str(&format!(
+                    "<p><strong>Raw capture verification:</strong> {}</p>",
+                    escape(explanation)
+                ));
+            }
             let turn_collector = landlock_turn_collector(document);
             let failed = matches!(document["status"].as_str(), Some("failed" | "unavailable"));
             let typed_collector = (!failed)

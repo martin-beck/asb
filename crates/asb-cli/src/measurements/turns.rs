@@ -369,7 +369,10 @@ impl Boundaries {
         turns
     }
 
-    fn with_edge_attribution_envelope(&self, envelope: Option<EdgeAttributionEnvelope>) -> Self {
+    pub(crate) fn with_edge_attribution_envelope(
+        &self,
+        envelope: Option<EdgeAttributionEnvelope>,
+    ) -> Self {
         let mut copy = self.clone();
         copy.edge_attribution_envelope = envelope;
         copy
@@ -960,7 +963,7 @@ fn controller_execution_envelope(
     controller_execution_envelope_from_document(&document, boundaries)
 }
 
-fn controller_execution_envelope_from_document(
+pub(crate) fn controller_execution_envelope_from_document(
     document: &serde_json::Value,
     boundaries: &Boundaries,
 ) -> Option<EdgeAttributionEnvelope> {

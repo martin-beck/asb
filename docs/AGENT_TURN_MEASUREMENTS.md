@@ -143,6 +143,14 @@ missing witnesses leave this report validation unavailable.
 Missing or inconsistent evidence stops report generation; neither matching
 records nor a time-window assignment proves causality or capture completeness.
 
+Successful Landlock CO-RE runs retain their bounded `landlock.stdout` stream.
+Comparison re-decodes it, checks hook receipts and every normalized candidate
+event, and recomputes the assigned and unassigned partition from recorded turn
+boundaries and independent execution-clock witnesses. Unsupported hooks remain
+unavailable; matching a turn window does not prove causal ownership. Older runs
+that did not retain the raw stream remain readable but are explicitly marked
+unverified. Their missing raw evidence cannot be reconstructed.
+
 Ordinary comparison creates `agent-turn-report.html`, linked from
 `report.html`. It contains collector-specific turn tables and shared SVG plus
 interactive charts comparing every turn and execution with the same scope,
