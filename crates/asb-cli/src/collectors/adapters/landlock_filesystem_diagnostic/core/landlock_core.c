@@ -16,7 +16,8 @@
 #define VERSION 1U
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
-#define MAX_LINKS (5U + HOOK_COUNT * 2U)
+#define FALLBACK_COUNT 4U
+#define MAX_LINKS (5U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
 
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; } __attribute__((packed));
@@ -26,7 +27,7 @@ struct task_lifetime { uint32_t tgid; uint64_t start_ticks; };
 struct time_base { uint64_t ticks_per_second; };
 struct mmap_minimum { uint64_t value, known; };
 struct hook_spec { uint16_t id; const char *name; };
-struct hook_state { struct hook_spec spec; uint8_t status; };
+struct hook_state { struct hook_spec spec; uint8_t status; uint8_t fallback; };
 struct reader { uint64_t truncations; };
 struct instance {
   struct bpf_object *object;
@@ -48,6 +49,9 @@ static const struct hook_spec hooks[HOOK_COUNT] = {
   {24, "ptrace_traceme"}, {25, "task_kill"}, {26, "unix_may_send"},
   {27, "unix_stream_connect"}, {28, "capable"}, {29, "capset"}, {30, "mmap_addr"},
   {31, "vm_enough_memory"}, {32, "namespace_init"}, {33, "namespace_install"},
+};
+static const char *fallbacks[FALLBACK_COUNT] = {
+  "security_capable", "security_capset", "security_mmap_addr", "security_vm_enough_memory_mm"
 };
 
 static volatile sig_atomic_t stop;
@@ -90,10 +94,13 @@ static int read_start_ticks(const char *pid, uint64_t *value) {
   }
   return -1;
 }
+static bool has_function(const struct btf *btf, const char *name) {
+  return btf__find_by_name_kind(btf, name, BTF_KIND_FUNC) >= 0;
+}
 static bool has_hook(const struct btf *btf, const char *name) {
   char target[128];
   snprintf(target, sizeof(target), "hook_%s", name);
-  return btf__find_by_name_kind(btf, target, BTF_KIND_FUNC) >= 0;
+  return has_function(btf, target);
 }
 static bool lifecycle_name(const char *name) {
   return !strcmp(name, "landlock_admit_fork") || !strcmp(name, "landlock_admit_exec") ||
@@ -108,6 +115,12 @@ static bool hook_name(const char *name, const char *hook) {
   snprintf(exit, sizeof(exit), "landlock_hook_%s_exit", hook);
   return !strcmp(name, enter) || !strcmp(name, exit);
 }
+static bool fallback_name(const char *name, const char *fallback) {
+  char enter[128], exit[128];
+  snprintf(enter, sizeof(enter), "landlock_%s_enter", fallback);
+  snprintf(exit, sizeof(exit), "landlock_%s_exit", fallback);
+  return !strcmp(name, enter) || !strcmp(name, exit);
+}
 static int configure_autoload(struct bpf_object *object, const struct hook_state states[HOOK_COUNT], bool owner_tracking) {
   struct bpf_program *program;
   bpf_object__for_each_program(program, object) {
@@ -115,6 +128,8 @@ static int configure_autoload(struct bpf_object *object, const struct hook_state
     bool enabled = lifecycle_name(name) || (owner_tracking && auxiliary_name(name));
     for (size_t index = 0; !enabled && index < HOOK_COUNT; index++)
       enabled = states[index].status == HOOK_ATTACHED && hook_name(name, states[index].spec.name);
+    for (size_t index = 0; !enabled && index < FALLBACK_COUNT; index++)
+      enabled = states[27 + index].fallback && fallback_name(name, fallbacks[index]);
     if (bpf_program__set_autoload(program, enabled)) return -1;
   }
   return 0;
@@ -175,12 +190,15 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   for (size_t index = 0; index < HOOK_COUNT; index++) {
     states[index].spec = hooks[index];
     states[index].status = HOOK_VERIFIER_REJECTED;
+    states[index].fallback = 0;
   }
   struct btf *btf = btf__parse("/sys/kernel/btf/vmlinux", NULL);
   if (!btf || libbpf_get_error(btf)) return -1;
   for (size_t index = 0; index < HOOK_COUNT; index++) {
     states[index].status = has_hook(btf, hooks[index].name) ? HOOK_ATTACHED : HOOK_UNSUPPORTED;
   }
+  for (size_t index = 0; index < FALLBACK_COUNT; index++)
+    states[27 + index].fallback = states[27 + index].status == HOOK_UNSUPPORTED && has_function(btf, fallbacks[index]);
   bool owner_tracking = has_hook(btf, "file_set_fowner") && has_hook(btf, "file_free_security");
   /* SIGIO provenance is part of hook_file_send_sigiotask evidence. Without
    * both owner lifecycle hooks we must not certify a zero-use result. */
@@ -220,6 +238,18 @@ static int load(const char *path, const struct task_lifetime *root, const struct
         attach_program(instance, bpf_object__find_program_by_name(instance->object, exit))) {
       while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
       states[index].status = HOOK_ATTACH_FAILED;
+    }
+  }
+  for (size_t index = 0; index < FALLBACK_COUNT; index++) {
+    if (!states[27 + index].fallback) continue;
+    char enter[128], exit[128];
+    snprintf(enter, sizeof(enter), "landlock_%s_enter", fallbacks[index]);
+    snprintf(exit, sizeof(exit), "landlock_%s_exit", fallbacks[index]);
+    size_t before = instance->links_count;
+    if (attach_program(instance, bpf_object__find_program_by_name(instance->object, enter)) ||
+        attach_program(instance, bpf_object__find_program_by_name(instance->object, exit))) {
+      while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
+      states[27 + index].fallback = 0;
     }
   }
   struct bpf_map *map = bpf_object__find_map_by_name(instance->object, "events");
@@ -275,7 +305,8 @@ int main(int argc, char **argv) {
   if (load(argv[1], &root, &base, &minimum, &reader, states, &instance)) reader.truncations++;
   if (emit(1, NULL, 0)) goto fail;
   for (size_t index = 0; index < HOOK_COUNT; index++) {
-    struct hook_receipt receipt = { .hook_id = states[index].spec.id, .status = states[index].status };
+    struct hook_receipt receipt = { .hook_id = states[index].spec.id, .status = states[index].status,
+                                    .reserved = { states[index].fallback } };
     if (emit(4, &receipt, sizeof(receipt))) goto fail;
   }
   signal(SIGINT, halt); signal(SIGTERM, halt);

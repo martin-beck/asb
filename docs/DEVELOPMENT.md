@@ -1,5 +1,15 @@
 # Development
 
+When a direct Landlock implementation hook is absent from kernel BTF, the
+CO-RE collector can attach separate generic security-dispatcher probes for
+capability checks, capability-set changes, mmap-address checks, and memory
+accounting. The direct hook remains unsupported in the coverage receipt;
+`generic_probe` identifies these fallback observations in coverage and event
+fields. Dispatcher results combine security modules and are not Landlock policy
+verdicts. The memory result also includes kernel allocation accounting.
+Namespace hooks have no generic fallback. A zero transport-loss receipt does
+not establish coverage of unavailable hooks or a policy decision.
+
 The embedded tape proxy has a bounded 30-second shutdown grace for network
 drain and durable capture receipt publication. A nonzero exit, forced stop,
 or missing receipt still leaves the capture incomplete and its evidence

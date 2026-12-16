@@ -66,6 +66,7 @@ pub(super) enum HookStatus {
 pub(super) struct HookReceipt {
     pub hook_id: u16,
     pub status: HookStatus,
+    pub generic_dispatcher: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -321,6 +322,14 @@ impl Event {
         Ok(Some(Usage {
             subsystem,
             dispatcher: dispatcher(self.hook_id)?.into(),
+            generic_probe: match self.hook_id {
+                34 => Some("security_capable"),
+                35 => Some("security_capset"),
+                36 => Some("security_mmap_addr"),
+                37 => Some("security_vm_enough_memory_mm"),
+                _ => None,
+            }
+            .map(str::to_owned),
             actor: TaskLifetime {
                 pid: self.pid,
                 tid: self.tid,
@@ -330,7 +339,7 @@ impl Event {
             entry_kernel_ns: self.entry_ns,
             exit_kernel_ns: self.exit_ns,
             observed_result: self.outcome.into(),
-            result_semantics: if self.hook_id == 31 {
+            result_semantics: if matches!(self.hook_id, 31 | 37) {
                 ResultSemantics::MemoryAllocationAccounting
             } else {
                 ResultSemantics::GenericSecurityDispatcher
@@ -382,6 +391,10 @@ fn dispatcher(hook_id: u16) -> Result<&'static str, String> {
         31 => Ok("vm_enough_memory"),
         32 => Ok("namespace_init"),
         33 => Ok("namespace_install"),
+        34 => Ok("capable"),
+        35 => Ok("capset"),
+        36 => Ok("mmap_addr"),
+        37 => Ok("vm_enough_memory"),
         _ => Err("unknown Landlock CO-RE hook identifier".into()),
     }
 }
@@ -427,6 +440,7 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
             let status = hook_status(body[2])?;
             if u16_at(body, 0)? != expected
                 || !matches!(status, HookStatus::Attached | HookStatus::Unsupported)
+                || !valid_fallback_receipt(expected, status, &body[3..])
             {
                 return Err("Landlock CO-RE hook attachment is unavailable or failed".into());
             }
@@ -499,9 +513,11 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                 if ready && final_receipt.is_none() && body.len() == HOOK_RECEIPT_BYTES =>
             {
                 let hook_id = u16_at(body, 0)?;
+                let status = hook_status(body[2])?;
                 if hook_id == 0
+                    || !valid_fallback_receipt(hook_id, status, &body[3..])
                     || hooks.len() == MAX_FRAMES
-                    || hooks.insert(hook_id, hook_status(body[2])?).is_some()
+                    || hooks.insert(hook_id, (status, body[3] == 1)).is_some()
                 {
                     return Err("invalid or duplicate Landlock CO-RE hook receipt".into());
                 }
@@ -571,14 +587,40 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     {
         return Err("Landlock CO-RE final integrity receipt is nonzero".into());
     }
+    for event in &events {
+        let (direct, fallback) = if (34..=37).contains(&event.hook_id) {
+            (event.hook_id - 6, true)
+        } else {
+            (event.hook_id, false)
+        };
+        match hooks.get(&direct) {
+            Some((HookStatus::Unsupported, true)) if fallback => {}
+            Some((HookStatus::Attached, false)) if !fallback => {}
+            _ => return Err("Landlock event probe source differs from attachment receipt".into()),
+        }
+    }
     Ok(Stream {
         events,
         hooks: hooks
             .into_iter()
-            .map(|(hook_id, status)| HookReceipt { hook_id, status })
+            .map(|(hook_id, (status, generic_dispatcher))| HookReceipt {
+                hook_id,
+                status,
+                generic_dispatcher,
+            })
             .collect(),
         integrity,
     })
+}
+
+fn valid_fallback_receipt(hook_id: u16, status: HookStatus, reserved: &[u8]) -> bool {
+    reserved.len() == 5
+        && reserved[1..].iter().all(|byte| *byte == 0)
+        && match reserved[0] {
+            0 => true,
+            1 => (28..=31).contains(&hook_id) && status == HookStatus::Unsupported,
+            _ => false,
+        }
 }
 
 fn frame_kind(value: u16) -> Result<FrameKind, String> {
@@ -684,7 +726,8 @@ mod tests {
             stream.hooks[6],
             HookReceipt {
                 hook_id: 7,
-                status: HookStatus::Attached
+                status: HookStatus::Attached,
+                generic_dispatcher: false,
             }
         );
         assert_eq!(stream.events[0].hook_id, 7);
@@ -696,6 +739,43 @@ mod tests {
             Some(Operation::Capability(12))
         );
         assert_eq!(stream.integrity.ring_buffer_drops, 0);
+    }
+
+    #[test]
+    fn generic_dispatcher_receipts_bind_only_matching_fallback_events() {
+        let make_stream = |receipt_hook: u16, status: u8, fallback: u8, event_hook: u16| {
+            let mut bytes = frame(1, 0, 1, 1, &[]);
+            let mut sequence = 1u64;
+            for id in 1..=EXPECTED_HOOK_RECEIPTS as u16 {
+                let mut receipt = hook(id, if id == receipt_hook { status } else { 1 });
+                if id == receipt_hook {
+                    receipt[3] = fallback;
+                }
+                sequence += 1;
+                bytes.extend(frame(4, 0, sequence, sequence, &receipt));
+            }
+            let mut payload = event();
+            payload[0..2].copy_from_slice(&event_hook.to_le_bytes());
+            sequence += 1;
+            bytes.extend(frame(2, 0, sequence, 30, &payload));
+            sequence += 1;
+            bytes.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
+            bytes
+        };
+        let bytes = make_stream(28, 2, 1, 34);
+        assert!(startup_ready(&bytes).unwrap());
+        let stream = decode(&bytes).unwrap();
+        assert!(stream.hooks[27].generic_dispatcher);
+        let usage = stream.events[0]
+            .usage(&Inventory::bundled().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage.generic_probe.as_deref(), Some("security_capable"));
+        assert!(decode(&make_stream(28, 2, 0, 34)).is_err());
+        assert!(decode(&make_stream(28, 1, 1, 34)).is_err());
+        assert!(decode(&make_stream(32, 2, 1, 34)).is_err());
+        assert!(decode(&make_stream(28, 2, 1, 28)).is_err());
+        assert!(decode(&make_stream(28, 2, 2, 34)).is_err());
     }
 
     #[test]

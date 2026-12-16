@@ -1,5 +1,11 @@
 # Architecture
 
+Landlock CO-RE observations retain the distinction between direct
+implementation hooks and optional generic security-dispatcher fallback probes.
+Fallback events carry their actual source and do not qualify an unavailable
+direct hook or establish a Landlock policy verdict. Memory-accounting results
+are explicitly distinct from aggregate security-dispatcher results.
+
 Adapters can publish completed turn boundaries through
 `measurements::turns`. Collectors own same-clock interval attribution and
 source scope; comparison publishes a separate `agent-turn-report.html` through

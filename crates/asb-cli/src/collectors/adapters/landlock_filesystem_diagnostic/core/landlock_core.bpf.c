@@ -512,6 +512,52 @@ SEC("fexit/hook_vm_enough_memory")
 int BPF_PROG(landlock_hook_vm_enough_memory_exit, struct mm_struct *mm, long pages, int result)
 { return exit_hook(31, result); }
 
+/* Generic security dispatchers are fallback observations, not individual LSM
+ * hook verdicts. The distinct IDs retain the actual probe source on the wire. */
+SEC("fentry/security_capable")
+int BPF_PROG(landlock_security_capable_enter, const struct cred *cred,
+             struct user_namespace *ns, int cap, unsigned int opts)
+{ return enter_hook(34, OPERATION_CAPABILITY, (__u64)(__s64)cap, 0, 0, 0); }
+SEC("fexit/security_capable")
+int BPF_PROG(landlock_security_capable_exit, const struct cred *cred,
+             struct user_namespace *ns, int cap, unsigned int opts, int result)
+{ return exit_hook(34, result); }
+
+SEC("fentry/security_capset")
+int BPF_PROG(landlock_security_capset_enter, struct cred *new, const struct cred *old,
+             const kernel_cap_t *effective, const kernel_cap_t *inheritable,
+             const kernel_cap_t *permitted)
+{
+    return enter_hook(35, OPERATION_CAPSET, capability_set(inheritable),
+                      old ? BPF_CORE_READ(old, cap_inheritable.val) : 0,
+                      old ? BPF_CORE_READ(old, cap_permitted.val) : 0, 0);
+}
+SEC("fexit/security_capset")
+int BPF_PROG(landlock_security_capset_exit, struct cred *new, const struct cred *old,
+             const kernel_cap_t *effective, const kernel_cap_t *inheritable,
+             const kernel_cap_t *permitted, int result)
+{ return exit_hook(35, result); }
+
+SEC("fentry/security_mmap_addr")
+int BPF_PROG(landlock_security_mmap_addr_enter, unsigned long addr)
+{
+    __u32 index = ROOT_SLOT;
+    struct mmap_minimum *minimum = bpf_map_lookup_elem(&mmap_minimum, &index);
+    return enter_hook(36, OPERATION_MMAP_ADDRESS, addr,
+                      minimum ? minimum->value : 0,
+                      minimum ? minimum->known : 0, 0);
+}
+SEC("fexit/security_mmap_addr")
+int BPF_PROG(landlock_security_mmap_addr_exit, unsigned long addr, int result)
+{ return exit_hook(36, result); }
+
+SEC("fentry/security_vm_enough_memory_mm")
+int BPF_PROG(landlock_security_vm_enough_memory_mm_enter, struct mm_struct *mm, long pages)
+{ return enter_hook(37, OPERATION_MEMORY_RESERVE, pages, 0, 0, 0); }
+SEC("fexit/security_vm_enough_memory_mm")
+int BPF_PROG(landlock_security_vm_enough_memory_mm_exit, struct mm_struct *mm, long pages, int result)
+{ return exit_hook(37, result); }
+
 SEC("fentry/hook_ptrace_access_check")
 int BPF_PROG(landlock_hook_ptrace_access_check_enter, struct task_struct *child, unsigned int mode)
 { return enter_hook(23, OPERATION_PTRACE_ACCESS, 0, 0, 0, 0); }
