@@ -738,10 +738,19 @@ fn render_landlock_event_attribution(
     let (Some(collector), Some(document)) = (collector, document) else {
         return String::new();
     };
-    let assigned = collector["events"].as_array();
-    let unassigned = collector["unattributed_events"].as_array();
-    if assigned.is_none() && unassigned.is_none() {
-        return String::new();
+    let (Some(assigned), Some(unassigned)) = (
+        collector["events"].as_array(),
+        collector["unattributed_events"].as_array(),
+    ) else {
+        return "<p>Landlock event-level turn evidence is unavailable: the assigned or unassigned event array is missing or malformed.</p>".into();
+    };
+    if collector["source_evidence"]["events_observed"].as_u64()
+        != assigned
+            .len()
+            .checked_add(unassigned.len())
+            .map(|n| n as u64)
+    {
+        return "<p>Landlock event-level turn evidence is unavailable: the event partition does not match the recorded count.</p>".into();
     }
     let phase_enriched = document["phase_enrichment_applies_to"]
         .as_array()
@@ -786,7 +795,7 @@ fn render_landlock_event_attribution(
         })
         .collect::<Vec<_>>();
     let mut ids = std::collections::BTreeSet::new();
-    let valid = assigned.into_iter().flatten().all(|event| {
+    let valid = assigned.iter().all(|event| {
         event["id"]
             .as_u64()
             .is_some_and(|id| id > 0 && ids.insert(id))
@@ -800,7 +809,7 @@ fn render_landlock_event_attribution(
                             Some(*turn) == event["turn"].as_u64() && start >= *a && end <= *b
                         })
                 })
-    }) && unassigned.into_iter().flatten().all(|event| {
+    }) && unassigned.iter().all(|event| {
         event["id"]
             .as_u64()
             .is_some_and(|id| id > 0 && ids.insert(id))
@@ -841,13 +850,11 @@ fn render_landlock_event_attribution(
         }
     );
     for (event, attribution) in assigned
-        .into_iter()
-        .flatten()
+        .iter()
         .map(|event| (event, "whole-interval-time-window"))
         .chain(
             unassigned
-                .into_iter()
-                .flatten()
+                .iter()
                 .map(|event| (event, event["reason"].as_str().unwrap_or("unavailable"))),
         )
     {
@@ -1802,7 +1809,7 @@ mod tests {
              "reason":"crosses-turn-boundary","adjacent_turns":[1,2],"fields":{"actor":{"pid":42}}},
             {"id":9,"name":"socket_bind","start_ns":40,"end_ns":41,
              "reason":"outside-completed-turn","adjacent_turns":[],"fields":{}}
-        ],"source_evidence":{"clock_domain":"test-clock"}});
+        ],"source_evidence":{"clock_domain":"test-clock","events_observed":3}});
         let document = serde_json::json!({"clock_domain":"test-clock","total_turns":2,"turns":[
             {"index":1,"start_ns":1,"end_ns":20},{"index":2,"start_ns":20,"end_ns":40}
         ]});
@@ -1822,18 +1829,37 @@ mod tests {
         ]});
         for mut collector in [
             serde_json::json!({"events":[{"id":1,"turn":1,"start_ns":2,"end_ns":3}],"unattributed_events":[{"id":1,"start_ns":20,"end_ns":21,"reason":"outside-completed-turn","adjacent_turns":[]}]}),
-            serde_json::json!({"events":[{"id":1,"turn":0,"start_ns":2,"end_ns":3}]}),
-            serde_json::json!({"unattributed_events":[{"id":2,"turn":1,"start_ns":20,"end_ns":21,"reason":"outside-completed-turn","adjacent_turns":[]}]}),
-            serde_json::json!({"unattributed_events":[{"id":2,"start_ns":20,"end_ns":21,"reason":"invented","adjacent_turns":[]}]}),
-            serde_json::json!({"events":[{"id":3,"turn":1,"start_ns":19,"end_ns":21}]}),
+            serde_json::json!({"events":[{"id":1,"turn":0,"start_ns":2,"end_ns":3}],"unattributed_events":[]}),
+            serde_json::json!({"events":[],"unattributed_events":[{"id":2,"turn":1,"start_ns":20,"end_ns":21,"reason":"outside-completed-turn","adjacent_turns":[]}]}),
+            serde_json::json!({"events":[],"unattributed_events":[{"id":2,"start_ns":20,"end_ns":21,"reason":"invented","adjacent_turns":[]}]}),
+            serde_json::json!({"events":[{"id":3,"turn":1,"start_ns":19,"end_ns":21}],"unattributed_events":[]}),
         ] {
-            collector["source_evidence"] = serde_json::json!({"clock_domain":"test-clock"});
+            let total = collector["events"].as_array().unwrap().len()
+                + collector["unattributed_events"].as_array().unwrap().len();
+            collector["source_evidence"] =
+                serde_json::json!({"clock_domain":"test-clock","events_observed":total});
             let html =
                 render_landlock_event_attribution(Some(&collector), Some(&document), "landlock");
             assert!(html.contains("invalid or duplicated"));
             assert!(!html.contains("<table>"));
         }
         assert!(render_landlock_event_attribution(None, Some(&document), "landlock").is_empty());
+    }
+
+    #[test]
+    fn landlock_turn_details_require_complete_counted_partition() {
+        let document = serde_json::json!({"clock_domain":"test-clock","total_turns":1,"turns":[{"index":1,"start_ns":1,"end_ns":20}]});
+        for collector in [
+            serde_json::json!({"events":[],"source_evidence":{"events_observed":0}}),
+            serde_json::json!({"events":[],"unattributed_events":null,"source_evidence":{"events_observed":0}}),
+            serde_json::json!({"events":[],"unattributed_events":[],"source_evidence":{"events_observed":1}}),
+            serde_json::json!({"events":[],"unattributed_events":[],"source_evidence":{}}),
+        ] {
+            let html =
+                render_landlock_event_attribution(Some(&collector), Some(&document), "landlock");
+            assert!(html.contains("unavailable"));
+            assert!(!html.contains("<table>"));
+        }
     }
 
     #[test]
