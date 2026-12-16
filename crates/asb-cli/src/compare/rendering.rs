@@ -2078,6 +2078,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opt_in_apparmor_browser_fixture() {
+        let Some(output) = std::env::var_os("ASB_TEST_APPARMOR_BROWSER_FIXTURE") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(output);
+        let details = root.join("details");
+        std::fs::create_dir_all(&details).unwrap();
+        let events = [
+            serde_json::json!({"id":1,"hook_id":0,"turn":null,"adjacent_turns":[1,2],"attribution":"crosses-turn-boundary","hook":"audit"}),
+            serde_json::json!({"id":2,"hook_id":0,"turn":null,"adjacent_turns":[],"attribution":"outside-completed-turn","hook":"audit"}),
+            serde_json::json!({"id":3,"hook_id":1,"turn":1,"adjacent_turns":[],"attribution":"whole-interval-time-window","hook":"file_open"}),
+        ];
+        let mut pages = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            use sha2::{Digest, Sha256};
+            let name = format!("page-{:05}.json", index + 1);
+            let text = serde_json::to_string(&serde_json::json!({"events":[event]})).unwrap();
+            std::fs::write(details.join(&name), &text).unwrap();
+            pages.push(serde_json::json!({"file":name,"count":1,"sha256":format!("{:x}", Sha256::digest(text.as_bytes()))}));
+        }
+        write_apparmor_detail_pages(&root, 0, &serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":pages}})).unwrap();
+    }
+
+    #[test]
     fn apparmor_turn_filters_include_crossing_adjacent_turns() {
         assert_eq!(
             apparmor_event_turns(&serde_json::json!({"turn":null,"adjacent_turns":[1,2]})),
