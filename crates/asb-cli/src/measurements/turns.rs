@@ -1128,6 +1128,114 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_publication_distinguishes_unavailable_clocks_and_invalid_events() {
+        use crate::collectors::adapters::landlock::{
+            CORE_ADAPTER, DIAGNOSTIC_ADAPTER, implementation::set_test_turn_fixture,
+        };
+
+        let current = KernelMonotonicClock::for_pid(std::process::id()).unwrap();
+        let other = KernelMonotonicClock::from_recorded_domain("a".repeat(64), 0, 0).unwrap();
+        let evidence = current_monotonic_clock_evidence().unwrap();
+        for (core, adapter) in [
+            (
+                true,
+                &CORE_ADAPTER as &dyn crate::collectors::CollectorAdapter,
+            ),
+            (
+                false,
+                &DIAGNOSTIC_ADAPTER as &dyn crate::collectors::CollectorAdapter,
+            ),
+        ] {
+            for (clock, invalid, outcome) in [
+                (None, None, "unavailable"),
+                (None, Some(false), "unavailable"),
+                (Some(other.clone()), Some(false), "unavailable"),
+                (Some(current.clone()), Some(false), "partial"),
+                (Some(current.clone()), Some(true), "invalid"),
+            ] {
+                let dir = crate::fixture_namespace::allocate(
+                    &std::env::temp_dir(),
+                    "asb-landlock-publication-",
+                )
+                .unwrap();
+                let mut session =
+                    super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+                session.adapters = vec![adapter];
+                set_test_turn_fixture(&mut session, core, clock, invalid);
+                let mut one_turn = boundaries();
+                one_turn.clock_domain = current.domain.clone();
+                one_turn.kernel_monotonic_offset_seconds = Some(evidence.offset_seconds);
+                one_turn.kernel_monotonic_offset_nanos = Some(evidence.offset_nanos);
+                one_turn.turns.truncate(1);
+                one_turn.total_turns = 1;
+                one_turn.turn_end_events = 1;
+                {
+                    let state = session.state::<State>();
+                    let mut state = state.borrow_mut();
+                    state.boundaries = Some(one_turn);
+                    state.operations = vec![
+                        SemanticOperation {
+                            id: "turn-1".into(),
+                            turn: 1,
+                            parent: None,
+                            kind: "agent.turn".into(),
+                            source: PI_OPERATION_SOURCE.into(),
+                        },
+                        SemanticOperation {
+                            id: "turn-1-model".into(),
+                            turn: 1,
+                            parent: Some("turn-1".into()),
+                            kind: "model.response".into(),
+                            source: PI_OPERATION_SOURCE.into(),
+                        },
+                    ];
+                }
+                let result = publish(&mut session, Some(1), &[]);
+                if outcome == "invalid" {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .contains("event 1: unclassified Landlock candidate")
+                    );
+                    assert!(!dir.join("turn-measurements.json").exists());
+                } else {
+                    result.unwrap();
+                    let document: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(dir.join("turn-measurements.json")).unwrap(),
+                    )
+                    .unwrap();
+                    let collector = &document["collectors"][adapter.id()];
+                    assert_eq!(collector["status"], outcome);
+                    if outcome == "unavailable" {
+                        assert!(collector["source_evidence"]["events_observed"].is_null());
+                        assert!(
+                            collector["source_evidence"]["reason"]
+                                .as_str()
+                                .unwrap()
+                                .contains("clock is unavailable or does not match")
+                        );
+                        assert_eq!(collector["events"].as_array().unwrap().len(), 0);
+                        assert_eq!(
+                            collector["unattributed_events"].as_array().unwrap().len(),
+                            0
+                        );
+                        assert_eq!(
+                            collector["source_evidence"]["intervals_observed"],
+                            usize::from(invalid.is_some())
+                        );
+                    } else {
+                        assert_eq!(collector["events"].as_array().unwrap().len(), 1);
+                        assert_eq!(collector["events"][0]["turn"], 1);
+                    }
+                }
+                drop(session);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn turn_clock_requires_independent_matching_root_witness() {
         let boot = "12345678-1234-1234-1234-123456789abc";

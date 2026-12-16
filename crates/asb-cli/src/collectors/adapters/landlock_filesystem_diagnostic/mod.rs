@@ -303,6 +303,7 @@ struct State {
     unavailable_hooks: Vec<String>,
     attached: bool,
     clock: Option<turns::KernelMonotonicClock>,
+    turn_clock: Option<turns::KernelMonotonicClock>,
     events: Vec<(u64, events::Usage)>,
     reason: Option<String>,
     turn_attribution_error: Option<String>,
@@ -525,11 +526,14 @@ impl CollectorAdapter for LandlockCollector {
             scope: "verified agent process tree, filesystem LSM hooks".into(),
             source: "bpftrace kprobe/kretprobe pairs with per-CPU sequence diagnostics; text transport is not loss-authoritative"
                 .into(),
-            clock_domain: state.clock.as_ref().map(|clock| clock.domain.clone()),
+            clock_domain: state.turn_clock.as_ref().map(|clock| clock.domain.clone()),
             intervals_observed: state.events.len(),
-            events_observed: state.enabled.then_some(state.events.len()),
+            events_observed: (state.enabled && state.turn_clock.is_some())
+                .then_some(state.events.len()),
             reason: if !state.enabled {
                 Some("landlock collector was not selected".into())
+            } else if state.turn_clock.is_none() {
+                Some(unavailable_turn_clock_reason(state.reason.as_deref()))
             } else {
                 state.reason.clone()
             },
@@ -556,15 +560,23 @@ impl CollectorAdapter for LandlockCollector {
     ) -> Vec<turns::Event> {
         let (events, clock) = {
             let state = session.state::<State>();
-            let state = state.borrow();
+            let mut state = state.borrow_mut();
             if !state.enabled {
                 return Vec::new();
             }
-            (state.events.clone(), state.clock.clone())
+            let clock = state
+                .clock
+                .as_ref()
+                .filter(|clock| clock.domain == boundaries.clock_domain)
+                .cloned();
+            state.turn_clock = clock.clone();
+            (state.events.clone(), clock)
+        };
+        let Some(clock) = clock else {
+            return Vec::new();
         };
         let result: Result<Vec<turns::Event>, String> = (|| {
             let inventory = inventory::Inventory::bundled()?;
-            let clock = clock.ok_or("reference agent monotonic clock is unavailable")?;
             events
                 .iter()
                 .filter_map(|(id, usage)| {
@@ -590,15 +602,23 @@ impl CollectorAdapter for LandlockCollector {
     ) -> Vec<turns::UnattributedEvent> {
         let (events, clock) = {
             let state = session.state::<State>();
-            let state = state.borrow();
+            let mut state = state.borrow_mut();
             if !state.enabled {
                 return Vec::new();
             }
-            (state.events.clone(), state.clock.clone())
+            let clock = state
+                .clock
+                .as_ref()
+                .filter(|clock| clock.domain == boundaries.clock_domain)
+                .cloned();
+            state.turn_clock = clock.clone();
+            (state.events.clone(), clock)
+        };
+        let Some(clock) = clock else {
+            return Vec::new();
         };
         let result: Result<Vec<turns::UnattributedEvent>, String> = (|| {
             let inventory = inventory::Inventory::bundled()?;
-            let clock = clock.ok_or("reference agent monotonic clock is unavailable")?;
             events
                 .iter()
                 .filter_map(|(id, usage)| {
@@ -795,9 +815,62 @@ fn core_turn_source(session: &mut measurements::Session) -> turns::Source {
             .then_some(state.events.len()),
         reason: if !state.enabled {
             Some("landlock collector was not selected".into())
+        } else if state.turn_clock.is_none() {
+            Some(unavailable_turn_clock_reason(state.reason.as_deref()))
         } else {
             state.reason.clone()
         },
+    }
+}
+
+fn unavailable_turn_clock_reason(existing: Option<&str>) -> String {
+    let clock = "reference agent monotonic clock is unavailable or does not match the turn clock; raw events are not attributed";
+    match existing {
+        Some(reason) => format!("{reason}; {clock}"),
+        None => clock.into(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_turn_fixture(
+    session: &mut measurements::Session,
+    core: bool,
+    clock: Option<turns::KernelMonotonicClock>,
+    invalid: Option<bool>,
+) {
+    let events = invalid
+        .map(|invalid| {
+            let interface = if invalid {
+                "landlock_access_fs_read_file"
+            } else {
+                "landlock_access_fs_resolve_unix"
+            };
+            let usage = serde_json::from_value(serde_json::json!({
+                "subsystem":"ipc","dispatcher":"unix_find",
+                "actor":{"pid":10,"tid":11,"start_ticks":12},
+                "source_context":{"kind":"admitted-agent-tree"},
+                "entry_kernel_ns":12,"exit_kernel_ns":18,"observed_result":0,
+                "result_semantics":"generic-security-dispatcher",
+                "interfaces":[interface],
+                "object":{"kind":"socket","family":1,"protocol":0,
+                          "port":null,"local_port":null,"inode":null,"peer_inode":null}
+            }))
+            .unwrap();
+            vec![(1, usage)]
+        })
+        .unwrap_or_default();
+    if core {
+        let state = session.state::<CoreState>();
+        let mut state = state.borrow_mut();
+        state.enabled = true;
+        state.clock = clock;
+        state.events = events;
+    } else {
+        let state = session.state::<State>();
+        let mut state = state.borrow_mut();
+        state.enabled = true;
+        state.clock = clock;
+        state.events = events;
     }
 }
 
@@ -816,9 +889,11 @@ fn core_turn_events(
         state.turn_clock = clock.clone();
         (state.events.clone(), clock)
     };
+    let Some(clock) = clock else {
+        return Vec::new();
+    };
     let result: Result<Vec<_>, String> = (|| {
         let inventory = inventory::Inventory::bundled()?;
-        let clock = clock.ok_or("reference agent monotonic clock is unavailable")?;
         events
             .iter()
             .filter_map(|(id, usage)| {
@@ -855,9 +930,11 @@ fn core_turn_unattributed_events(
         state.turn_clock = clock.clone();
         (state.events.clone(), clock)
     };
+    let Some(clock) = clock else {
+        return Vec::new();
+    };
     let result: Result<Vec<_>, String> = (|| {
         let inventory = inventory::Inventory::bundled()?;
-        let clock = clock.ok_or("reference agent monotonic clock is unavailable")?;
         events
             .iter()
             .filter_map(|(id, usage)| {
