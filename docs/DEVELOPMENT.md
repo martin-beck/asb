@@ -952,6 +952,14 @@ cleanup pending, and verified cleanup. The opt-in real-Docker fixture
 `crates/asb-cli/tests/fixtures/fs_snapshot/isolated_retained.py` exercises a
 retained working-directory holder and requires an installed snapshot toolchain,
 a writable `ASB_SNAPSHOT_TEST_SCRATCH`, and `ASB_SNAPSHOT_IMAGE`.
+The AppArmor observation profile includes `attach_disconnected` because the
+isolated custodian passes a socket across mount namespaces. Without it Linux
+can return `EACCES` for the disconnected socket path even in complain mode.
+After updating ASB, reinstall `apparmor-core` and, after checking ownership of
+the existing profile, replace the loaded profile with
+`sudo apparmor_parser -r -K <project-tools>/apparmor-core/asb-observe-complain.profile`.
+The kernel profile listing reports complain mode but does not show this flag;
+an older loaded profile must not be assumed to have been updated.
 Selective v3 census tests additionally cover image-anchor/selector bounds,
 cross-root hardlink closure, mixed full/selective roots, exact directory and
 symlink selection and replacement before deferred reads. Selective mode still

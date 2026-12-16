@@ -228,4 +228,10 @@ mod tests {
         assert!(hook_header("{}").is_err());
         assert!(hook_header(&INVENTORY.replace("7.3.8", "7.4.0")).is_err());
     }
+
+    #[test]
+    fn observation_profile_handles_disconnected_socket_paths() {
+        assert!(PROFILE.contains("flags=(complain,attach_disconnected)"));
+        assert!(PROFILE.contains("/** ix,"));
+    }
 }
