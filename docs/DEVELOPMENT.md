@@ -1,5 +1,11 @@
 # Development
 
+The embedded tape proxy has a bounded 30-second shutdown grace for network
+drain and durable capture receipt publication. A nonzero exit, forced stop,
+or missing receipt still leaves the capture incomplete and its evidence
+retained. The shutdown tests exercise slow success and expired deadlines;
+they do not guarantee that any particular storage completes within the bound.
+
 For an opt-in retained Landlock replay regression, set
 `ASB_LANDLOCK_CORE_CAPTURE` to a completed loss-free CO-RE capture and
 `ASB_LANDLOCK_TURNS` to its matching `agent-turns.json`, then run
