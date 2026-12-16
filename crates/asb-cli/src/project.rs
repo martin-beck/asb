@@ -224,7 +224,10 @@ pub(crate) fn apply_python_path(
 
 /// Let ASB-owned Node sidecars terminate their outbound subprocesses before
 /// forcing termination, without signalling unrelated process groups.
-pub fn stop_network_child(child: &mut std::process::Child) -> std::io::Result<()> {
+pub fn stop_network_child(
+    child: &mut std::process::Child,
+    grace: std::time::Duration,
+) -> std::io::Result<()> {
     if child.try_wait()?.is_some() {
         return Ok(());
     }
@@ -235,7 +238,7 @@ pub fn stop_network_child(child: &mut std::process::Child) -> std::io::Result<()
         .status()
         .is_ok_and(|status| status.success());
     if signalled {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + grace;
         while std::time::Instant::now() < deadline {
             if child.try_wait()?.is_some() {
                 return Ok(());
