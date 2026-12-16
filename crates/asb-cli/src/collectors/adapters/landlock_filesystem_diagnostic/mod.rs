@@ -509,6 +509,8 @@ impl CollectorAdapter for LandlockCollector {
                 .iter()
                 .map(|probe| coverage::HookCoverage {
                     hook: (*probe).into(),
+                    generic_probe: None,
+                    generic_probe_status: None,
                     state: if state.probes.iter().any(|attached| attached.hook == *probe) {
                         coverage::HookQualification::Unqualified
                     } else {
@@ -802,7 +804,7 @@ fn core_coverage(
     let receipt_by_id = stream
         .hooks
         .iter()
-        .map(|receipt| (receipt.hook_id, receipt.status))
+        .map(|receipt| (receipt.hook_id, receipt))
         .collect::<BTreeMap<_, _>>();
     let states = hooks
         .iter()
@@ -813,7 +815,18 @@ fn core_coverage(
                 .ok_or("Landlock CO-RE receipt omitted a declared hook")?;
             Ok(coverage::HookCoverage {
                 hook: (*hook).into(),
-                state: match status {
+                generic_probe: (status.generic_dispatcher != 0).then(|| {
+                    match hook_id {
+                        28 => "security_capable",
+                        29 => "security_capset",
+                        30 => "security_mmap_addr",
+                        31 => "security_vm_enough_memory_mm",
+                        _ => unreachable!("validated fallback receipt"),
+                    }
+                    .to_owned()
+                }),
+                generic_probe_status: status.generic_status().map(str::to_owned),
+                state: match status.status {
                     core_protocol::HookStatus::Attached => coverage::HookQualification::Attached,
                     core_protocol::HookStatus::Unsupported => {
                         coverage::HookQualification::Unsupported
@@ -1290,7 +1303,11 @@ mod disabled_turn_tests {
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-landlock-turn-error-")
                 .unwrap();
         let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
-        let clock = turns::KernelMonotonicClock::for_pid(std::process::id()).unwrap();
+        let Ok(boot) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") else {
+            // Attribution is intentionally unavailable without an independent boot witness.
+            return;
+        };
+        let clock = turns::KernelMonotonicClock::new(boot.trim(), 0, 0).unwrap();
         let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
             "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
             "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,

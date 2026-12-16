@@ -14,6 +14,38 @@ inventory = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(inventory)
 CORE = ROOT / "crates/asb-cli/src/collectors/adapters/landlock_filesystem_diagnostic/core/landlock_core.bpf.c"
 INVENTORY = ROOT / "crates/asb-cli/src/collectors/adapters/landlock_filesystem_diagnostic/inventory.json"
+GENERIC_FALLBACKS = {
+    "security_capable": (34, "OPERATION_CAPABILITY"),
+    "security_capset": (35, "OPERATION_CAPSET"),
+    "security_mmap_addr": (36, "OPERATION_MMAP_ADDRESS"),
+    "security_vm_enough_memory_mm": (37, "OPERATION_MEMORY_RESERVE"),
+}
+
+
+def validate_generic_fallbacks(document):
+    """Allow only explicitly reviewed paired generic probes and wire IDs."""
+    sections = re.findall(r'SEC\("f(entry|exit)/(security_[a-z_]+)"\)', document)
+    expected = [(direction, name) for name in GENERIC_FALLBACKS
+                for direction in ("entry", "exit")]
+    if sorted(sections) != sorted(expected):
+        raise ValueError("unexpected, missing, or duplicate generic security probe")
+    for name, (identifier, operation) in GENERIC_FALLBACKS.items():
+        for direction in ("enter", "exit"):
+            section = "entry" if direction == "enter" else "exit"
+            pattern = (rf'SEC\("f{section}/{name}"\)\s*int\s+'
+                       rf'BPF_PROG\(landlock_{name}_{direction}\b[^{{]*\)\s*'
+                       rf'\{{([^{{}}]*)\}}')
+            matches = re.findall(pattern, document, re.S)
+            if len(matches) != 1:
+                raise ValueError("generic security probe has missing or mismatched program")
+            expected_call = (f"enter_hook({identifier}, {operation}," if direction == "enter"
+                             else f"exit_hook({identifier}, result)")
+            if expected_call not in matches[0]:
+                raise ValueError("generic security probe uses unexpected wire ID or operation")
+    # No extra generic security symbols may be smuggled outside their sections.
+    symbols = set(re.findall(r'\bsecurity_[a-z_]+\b', document))
+    if symbols != set(GENERIC_FALLBACKS):
+        raise ValueError("unreviewed generic security symbol")
 
 
 class InventoryTests(unittest.TestCase):
@@ -149,7 +181,21 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("sched_process_fork", document)
         self.assertIn("sched_process_exec", document)
         self.assertIn("sched_process_exit", document)
-        self.assertNotIn("security_", document)
+        validate_generic_fallbacks(document)
+
+    def test_generic_probe_policy_rejects_unreviewed_or_incomplete_fallbacks(self):
+        document = CORE.read_text()
+        validate_generic_fallbacks(document)
+        for altered in [
+            document + '\nSEC("fentry/security_unreviewed") int extra(void) { return 0; }\n',
+            document.replace('SEC("fexit/security_capset")', 'SEC("fexit/security_unreviewed")'),
+            document.replace('return exit_hook(34, result);', 'return exit_hook(35, result);'),
+            document.replace('landlock_security_capable_enter', 'landlock_security_capable_extra'),
+            document + '\n/* security_unreviewed */\n',
+        ]:
+            with self.subTest(altered=altered[-120:]):
+                with self.assertRaises(ValueError):
+                    validate_generic_fallbacks(altered)
 
     def test_core_protocol_flushes_each_frame_for_a_waiting_parent(self):
         document = (CORE.parent / "landlock_core.c").read_text()
