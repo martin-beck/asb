@@ -133,6 +133,16 @@ the default one-second sampler; set
 `ASB_MEASURE_INTERVAL_MS=100` before execution when that overhead is acceptable.
 Bounds and observations are validated before publication.
 
+For AppArmor's complete captured-event pages, comparison re-decodes the
+retained bounded `apparmor.stdout` stream and checks every page event and
+assignment against the recorded raw lifecycle windows and clock offset.
+It also requires the recorded collector and turn clock domains to agree, and
+the turn boot identity and monotonic offset to match both independently
+recorded controller execution-clock witnesses. Different time namespaces or
+missing witnesses leave this report validation unavailable.
+Missing or inconsistent evidence stops report generation; neither matching
+records nor a time-window assignment proves causality or capture completeness.
+
 Ordinary comparison creates `agent-turn-report.html`, linked from
 `report.html`. It contains collector-specific turn tables and shared SVG plus
 interactive charts comparing every turn and execution with the same scope,

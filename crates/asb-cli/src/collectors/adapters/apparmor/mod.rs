@@ -11,6 +11,13 @@ use std::{
 mod detail;
 mod protocol;
 
+pub(crate) fn verify_report_details(
+    directory: &Path,
+    manifest: &serde_json::Value,
+) -> Result<(), String> {
+    detail::verify_report(directory, manifest, &hooks()?)
+}
+
 pub(crate) struct AppArmorCollector;
 pub(crate) static ADAPTER: AppArmorCollector = AppArmorCollector;
 const PROFILE: &str = "asb-observe-complain";

@@ -71,6 +71,15 @@ pub(crate) struct KernelMonotonicClock {
 }
 
 impl KernelMonotonicClock {
+    pub(crate) fn from_recorded_domain(domain: String, seconds: i64, nanos: u32) -> Option<Self> {
+        (domain.len() == 64
+            && domain.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && nanos < 1_000_000_000)
+            .then_some(Self {
+                domain,
+                offset_ns: seconds as i128 * 1_000_000_000 + nanos as i128,
+            })
+    }
     #[cfg(test)]
     pub(crate) fn new(boot: &str, seconds: i64, nanos: u32) -> Result<Self, String> {
         Self::from_evidence(boot, &format!("monotonic {seconds} {nanos}"))

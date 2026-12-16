@@ -150,7 +150,7 @@ fn write_apparmor_detail_pages(
         .as_array()
         .ok_or_else(|| Error::Input("AppArmor detail pages are invalid".into()))?;
     let mut index_html = String::from(HTML_HEAD);
-    index_html.push_str("<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Claimed turn assignments are unverified against the original clock and boundaries. Individual pages can be filtered by claimed turn.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><ol>");
+    index_html.push_str("<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Individual pages can be filtered by turn.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><ol>");
     for (page_index, page) in pages.iter().enumerate() {
         let filename = format!("page-{:05}.json", page_index + 1);
         let text =
@@ -175,7 +175,7 @@ fn write_apparmor_detail_pages(
             ));
         }
         let mut html = String::from(HTML_HEAD);
-        html.push_str("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Turn assignments below are unverified page claims, not independently validated against retained turn boundaries and clock. Time-window membership does not establish causal ownership.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>tr.apparmor-event-row[hidden]{display:none}</style><label>Filter this page by claimed turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label><table><thead><tr><th>ID</th><th>Claimed turn</th><th>Claimed attribution</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">");
+        html.push_str("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>tr.apparmor-event-row[hidden]{display:none}</style><label>Filter this page by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label><table><thead><tr><th>ID</th><th>Turn window</th><th>Temporal attribution</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">");
         for event in events {
             html.push_str(&format!(
                 "<tr class=\"apparmor-event-row\" data-turn=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
@@ -711,7 +711,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             let pages = manifest["pages"]
                 .as_array()
                 .expect("validated detail pages");
-            html.push_str(&format!("<details><summary>All {} captured AppArmor events</summary><p>Page turn assignments are unverified claims; inspect the retained turn and clock evidence before relying on them.</p>", report_u64(&manifest["events"])));
+            html.push_str(&format!("<details><summary>All {} captured AppArmor events</summary><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Temporal membership does not establish causal ownership.</p>", report_u64(&manifest["events"])));
             if !pages.is_empty() {
                 html.push_str(&format!(
                     "<a href=\"apparmor-details-{row_index}-index.html\">Browse event pages</a>"
