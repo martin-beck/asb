@@ -767,7 +767,7 @@ class SnapshotServiceTest(unittest.TestCase):
 
     def test_guest_binds_all_roots_and_unmounts_in_reverse_order(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
-            root=Path(directory).resolve();mounted=root/'mounted';mounted.mkdir()
+            root=Path(directory);mounted=root/'mounted';mounted.mkdir()
             (mounted/'0').mkdir();(mounted/'1').mkdir()
             target=root/'task';extra=root/'temporary';target.mkdir();extra.mkdir()
             socket_path=root/'marker.sock';calls=[];closed=[]

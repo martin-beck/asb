@@ -311,7 +311,7 @@ class HarborTests(unittest.TestCase):
             self.assertNotIn('volumes',main)
 
     def test_snapshot_storage_is_attempt_scoped_and_replay_root_is_explicit(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
             root = Path(directory).resolve()
             artifacts = root / "artifacts"
             artifacts.mkdir(mode=0o700)
@@ -327,7 +327,7 @@ class HarborTests(unittest.TestCase):
             self.assertEqual(receipt["scope"], "experimental-retained-replay-scratch")
 
     def test_snapshot_storage_rejects_shared_or_symlinked_roots(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
             root = Path(directory).resolve()
             artifacts = root / "artifacts"
             artifacts.mkdir(mode=0o700)

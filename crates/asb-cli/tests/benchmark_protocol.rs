@@ -245,6 +245,22 @@ fn python_protocol(test: &str) {
         std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o700))
             .expect("protect Python test scratch");
     }
+    // Linux Unix-socket paths have a 108-byte limit. CI can set TMPDIR to a
+    // much longer project-local path; a pinned directory FD supplies a short
+    // alias while keeping the actual test files in that configured directory.
+    #[cfg(target_os = "linux")]
+    let (scratch, directory) = {
+        use std::os::fd::AsRawFd;
+        let directory = std::fs::File::open(&temporary).expect("pin Python test scratch");
+        let alias = std::path::PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            directory.as_raw_fd()
+        ));
+        (alias, directory)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let scratch = temporary.clone();
     let output = std::process::Command::new("python3")
         .arg(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -255,10 +271,12 @@ fn python_protocol(test: &str) {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("TMPDIR", &temporary)
-        .env("ASB_SNAPSHOT_TEST_SCRATCH", &temporary)
+        .env("ASB_SNAPSHOT_TEST_SCRATCH", &scratch)
         .env("ASB_TEST_HOST_ASB", env!("CARGO_BIN_EXE_asb"))
         .output()
         .expect("run standard-library-only catalog tests");
+    #[cfg(target_os = "linux")]
+    drop(directory);
     std::fs::remove_dir_all(&temporary).expect("remove owned Python test scratch");
     assert!(
         output.status.success(),
