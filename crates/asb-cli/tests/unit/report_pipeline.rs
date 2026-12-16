@@ -338,7 +338,8 @@ fn partial_landlock_core_report_names_unavailable_hooks() {
     )
     .unwrap();
     assert!(html.contains("Coverage status:</strong> observed-partial"));
-    assert!(html.contains("verified partial bounded CO-RE evidence"));
+    assert!(html.contains("recorded receipt claims partial bounded CO-RE evidence"));
+    assert!(!html.contains("verified partial bounded CO-RE evidence"));
     assert!(html.contains("Unavailable hooks on this kernel:</strong> socket_bind"));
     assert!(!html.contains("complete bounded CO-RE evidence for the declared"));
 }
@@ -433,7 +434,8 @@ fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_on
     assert!(html.contains("Captured hook events: 3. Candidate interface events: 1."));
     assert!(html.contains("path_mkdir"));
     assert!(html.contains("landlock_access_fs_make_dir"));
-    assert!(html.contains("verified partial bounded CO-RE evidence"));
+    assert!(html.contains("recorded receipt claims partial bounded CO-RE evidence"));
+    assert!(!html.contains("verified partial bounded CO-RE evidence"));
     assert!(html.contains("Landlock event-level turn evidence"));
     assert!(html.contains("<td>7</td><td>1</td><td>whole-interval-time-window</td>"));
     assert!(html.contains("<td>8</td><td>Unavailable</td><td>outside-completed-turn</td>"));
