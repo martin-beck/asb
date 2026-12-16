@@ -476,6 +476,7 @@ impl ProxyAdapter for LlmtapeAdapter {
         command.env_remove("ASB_TAPE_OWNER_PIPE");
         command.env_remove("ASB_TAPE_CAPTURE_RECEIPT");
         command.env_remove("ASB_TAPE_CAPTURE_NONCE");
+        command.env_remove("ASB_TAPE_SHUTDOWN_DIAGNOSTIC");
         command.env_remove("ASB_TAPE_MISMATCH_EVIDENCE");
         command.env_remove("ASB_TAPE_DISCOVERY_CATALOG");
         command.env_remove("ASB_TAPE_DISCOVERY_STORE");
@@ -552,6 +553,10 @@ impl ProxyAdapter for LlmtapeAdapter {
         }
         if builtin {
             command.env("ASB_TAPE_READY_FILE", &ready_file);
+            command.env(
+                "ASB_TAPE_SHUTDOWN_DIAGNOSTIC",
+                scratch.path.join("shutdown.json"),
+            );
             // The parent retains the write end in Child.stdin. CLOEXEC keeps
             // other launched programs from extending this lifetime lease.
             command.env("ASB_TAPE_OWNER_PIPE", "1");
@@ -910,8 +915,17 @@ impl ProxySession for RunningLlmtape {
             self._scratch.retain = true;
         }
         stopped.map_err(|error| {
+            let diagnostic = if self.builtin {
+                read_shutdown_diagnostic(&self._scratch.path.join("shutdown.json"))
+                    .map(|(phase, category)| {
+                        format!("; last reported shutdown phase {phase}, category {category}")
+                    })
+                    .unwrap_or_else(|| "; shutdown phase unavailable".to_owned())
+            } else {
+                String::new()
+            };
             Error::Run(format!(
-                "could not stop proxy adapter: {error}; retained recorder state at {}",
+                "could not stop proxy adapter: {error}{diagnostic}; retained recorder state at {}",
                 self._scratch.path.display()
             ))
         })?;
@@ -1349,17 +1363,86 @@ fn stop_proxy(child: &mut Child, builtin: bool) -> std::io::Result<()> {
 }
 
 fn stop_proxy_with_grace(child: &mut Child, builtin: bool, grace: Duration) -> std::io::Result<()> {
-    crate::project::stop_network_child(child, grace)?;
+    let forced = crate::project::stop_network_child(child, grace)?;
     let status = child.try_wait()?;
     // The built-in proxy handles TERM and exits successfully only after its
     // shutdown completes. An error exit or forced kill cannot confirm cleanup,
     // even when the proxy was running when shutdown was requested.
-    if builtin && !status.is_some_and(|status| status.success()) {
-        return Err(std::io::Error::other(
-            "embedded tape proxy exited without confirming owned subprocess cleanup; inspect retained attempt artifacts",
-        ));
+    if builtin && (forced || !status.is_some_and(|status| status.success())) {
+        return Err(std::io::Error::other(if forced {
+            "embedded tape proxy required forced termination; owned subprocess cleanup is unconfirmed"
+        } else {
+            "embedded tape proxy exited unsuccessfully; owned subprocess cleanup is unconfirmed"
+        }));
     }
     Ok(())
+}
+
+fn read_shutdown_diagnostic(path: &Path) -> Option<(&'static str, &'static str)> {
+    (1..=4).rev().find_map(|sequence| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".{sequence}"));
+        read_shutdown_diagnostic_record(Path::new(&name))
+    })
+}
+
+fn read_shutdown_diagnostic_record(path: &Path) -> Option<(&'static str, &'static str)> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 1024 {
+        return None;
+    }
+    file.take(1025).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let object = value.as_object()?;
+    if object.len() != 3 || value["schema_version"] != 1 {
+        return None;
+    }
+    let phase = match value["phase"].as_str()? {
+        "drain" => "drain",
+        "finalize" => "finalize",
+        "normalizers" => "normalizers",
+        "complete" => "complete",
+        "payload-sync" => "payload-sync",
+        "output-close" => "output-close",
+        "receipt-open" => "receipt-open",
+        "receipt-write" => "receipt-write",
+        "receipt-sync" => "receipt-sync",
+        "receipt-close" => "receipt-close",
+        "receipt-link" => "receipt-link",
+        "receipt-cleanup" => "receipt-cleanup",
+        "published" => "published",
+        _ => return None,
+    };
+    let category = match value["category"].as_str()? {
+        "in-progress" => "in-progress",
+        "none" => "none",
+        "other" => "other",
+        "EACCES" => "EACCES",
+        "EPERM" => "EPERM",
+        "ENOSPC" => "ENOSPC",
+        "EDQUOT" => "EDQUOT",
+        "EIO" => "EIO",
+        "EROFS" => "EROFS",
+        "EEXIST" => "EEXIST",
+        "ENOENT" => "ENOENT",
+        "EMFILE" => "EMFILE",
+        "ENFILE" => "ENFILE",
+        _ => return None,
+    };
+    Some((phase, category))
 }
 
 impl Drop for RunningLlmtape {
@@ -1879,6 +1962,75 @@ mod tests {
                 .is_ok(),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn shutdown_diagnostic_accepts_only_bounded_known_values() {
+        let root = test_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("shutdown.json");
+        let record = root.join("shutdown.json.1");
+        for (text, expected) in [
+            (
+                r#"{"schema_version":1,"phase":"receipt-sync","category":"EIO"}"#,
+                Some(("receipt-sync", "EIO")),
+            ),
+            (
+                r#"{"schema_version":1,"phase":"secret","category":"EIO"}"#,
+                None,
+            ),
+            (
+                r#"{"schema_version":1,"phase":"finalize","category":"secret"}"#,
+                None,
+            ),
+            (
+                r#"{"schema_version":1,"phase":"finalize","category":"other","extra":"secret"}"#,
+                None,
+            ),
+        ] {
+            std::fs::write(&record, text).unwrap();
+            assert_eq!(super::read_shutdown_diagnostic(&path), expected);
+        }
+        std::fs::write(&record, vec![b'x'; 1025]).unwrap();
+        assert_eq!(super::read_shutdown_diagnostic(&path), None);
+        #[cfg(unix)]
+        {
+            let link = root.join("shutdown.json.4");
+            std::os::unix::fs::symlink(&record, &link).unwrap();
+            assert_eq!(super::read_shutdown_diagnostic(&path), None);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn builtin_shutdown_reports_exited_and_forced_separately() {
+        use std::io::BufRead;
+        use std::process::Stdio;
+        for (handler, expected) in [
+            ("process.exit(2)", "exited unsuccessfully"),
+            ("{}", "required forced termination"),
+        ] {
+            let script = format!(
+                "process.on('SIGTERM', () => {handler}); console.log('ready'); setInterval(() => {{}}, 1000);"
+            );
+            let mut child = std::process::Command::new("node")
+                .args(["-e", &script])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim(), "ready");
+            let error = super::stop_proxy_with_grace(
+                &mut child,
+                true,
+                std::time::Duration::from_millis(100),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 
