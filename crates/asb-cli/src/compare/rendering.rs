@@ -198,6 +198,20 @@ fn apparmor_detail_files(prepared: &PreparedReport) -> Vec<String> {
         .collect()
 }
 
+fn apparmor_event_turns(event: &Value) -> std::collections::BTreeSet<u64> {
+    event["turn"]
+        .as_u64()
+        .into_iter()
+        .chain(
+            event["adjacent_turns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64),
+        )
+        .collect()
+}
+
 pub(super) fn write_apparmor_detail_pages(
     stage: &Path,
     row_index: usize,
@@ -214,7 +228,7 @@ pub(super) fn write_apparmor_detail_pages(
         .as_array()
         .ok_or_else(|| Error::Input("AppArmor detail pages are invalid".into()))?;
     let mut index_html = String::from(HTML_HEAD);
-    index_html.push_str("<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Individual pages can be filtered by turn.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><ol>");
+    index_html.push_str("<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>li.apparmor-page[hidden]{display:none}</style><label>Filter pages by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned events only</label><ol id=\"event-pages\">");
     for (page_index, page) in pages.iter().enumerate() {
         let filename = format!("page-{:05}.json", page_index + 1);
         let text =
@@ -239,11 +253,43 @@ pub(super) fn write_apparmor_detail_pages(
             ));
         }
         let mut html = String::from(HTML_HEAD);
-        html.push_str("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>tr.apparmor-event-row[hidden]{display:none}</style><label>Filter this page by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label><table><thead><tr><th>ID</th><th>Turn window</th><th>Temporal attribution</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">");
+        html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style><label>Filter this page by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned events only</label><table><thead><tr><th>ID</th><th>Turn window</th><th>Temporal attribution</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">"));
+        let mut turns = std::collections::BTreeSet::new();
+        let mut audit_turns = std::collections::BTreeSet::new();
+        let mut unassigned_turns = std::collections::BTreeSet::new();
+        let mut unassigned_audit_turns = std::collections::BTreeSet::new();
+        let mut audit_count = 0usize;
+        let mut unassigned_count = 0usize;
+        let mut unassigned_audit_count = 0usize;
         for event in events {
+            let audit = event["hook_id"] == 0;
+            if audit {
+                audit_count += 1;
+            }
+            let event_turns = apparmor_event_turns(event);
+            turns.extend(&event_turns);
+            if audit {
+                audit_turns.extend(&event_turns);
+            }
+            let unassigned = event["turn"].is_null();
+            if unassigned {
+                unassigned_count += 1;
+                unassigned_turns.extend(&event_turns);
+                if audit {
+                    unassigned_audit_count += 1;
+                    unassigned_audit_turns.extend(&event_turns);
+                }
+            }
+            let event_turns = event_turns
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
             html.push_str(&format!(
-                "<tr class=\"apparmor-event-row\" data-turn=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
-                event["turn"].as_u64().map(|turn| turn.to_string()).unwrap_or_default(),
+                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-unassigned=\"{}\" data-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
+                audit,
+                unassigned,
+                event_turns,
                 report_u64(&event["id"]),
                 report_u64(&event["turn"]),
                 escape(&apparmor_value(event.get("attribution"))),
@@ -254,28 +300,35 @@ pub(super) fn write_apparmor_detail_pages(
         html.push_str("</tbody></table><nav>");
         if page_index > 0 {
             html.push_str(&format!(
-                "<a href=\"apparmor-details-{row_index}-{}.html\">Previous page</a> ",
+                "<a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-{}.html\">Previous page</a> ",
                 page_index - 1
             ));
         }
         if page_index + 1 < pages.len() {
             html.push_str(&format!(
-                "<a href=\"apparmor-details-{row_index}-{}.html\">Next page</a>",
+                "<a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-{}.html\">Next page</a>",
                 page_index + 1
             ));
         }
-        html.push_str("</nav></main><script>document.getElementById('turn-filter').addEventListener('input',function(){const value=this.value;document.querySelectorAll('#event-rows tr').forEach(row=>row.hidden=value!==''&&row.dataset.turn!==value);});</script></body></html>");
+        html.push_str("</nav></main><script>function filterEvents(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked,unassigned=document.getElementById('unassigned-filter').checked;document.querySelectorAll('#event-rows tr').forEach(row=>row.hidden=(turn!==''&&!row.dataset.turns.split(',').includes(turn))||(audit&&row.dataset.audit!=='true')||(unassigned&&row.dataset.unassigned!=='true'));document.querySelectorAll('a.apparmor-navigation').forEach(link=>{const url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');if(unassigned)url.searchParams.set('unassigned','1');else url.searchParams.delete('unassigned');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterEvents);document.getElementById('audit-filter').addEventListener('change',filterEvents);document.getElementById('unassigned-filter').addEventListener('change',filterEvents);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';document.getElementById('unassigned-filter').checked=params.get('unassigned')==='1';filterEvents();</script></body></html>");
         fs::write(
             stage.join(format!("apparmor-details-{row_index}-{page_index}.html")),
             html,
         )
         .map_err(crate::io_error)?;
+        let turn_list = |values: &std::collections::BTreeSet<u64>| {
+            values
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         index_html.push_str(&format!(
-            "<li><a href=\"apparmor-details-{row_index}-{page_index}.html\">Page {}</a></li>",
-            page_index + 1
+            "<li class=\"apparmor-page\" data-turns=\"{}\" data-audit-turns=\"{}\" data-unassigned-turns=\"{}\" data-unassigned-audit-turns=\"{}\" data-audit-count=\"{audit_count}\" data-unassigned-count=\"{unassigned_count}\" data-unassigned-audit-count=\"{unassigned_audit_count}\"><a href=\"apparmor-details-{row_index}-{page_index}.html\">Page {}</a> ({} events, {audit_count} audit)</li>",
+            turn_list(&turns), turn_list(&audit_turns), turn_list(&unassigned_turns), turn_list(&unassigned_audit_turns), page_index + 1, events.len()
         ));
     }
-    index_html.push_str("</ol></main></body></html>");
+    index_html.push_str("</ol></main><script>function filterPages(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked,unassigned=document.getElementById('unassigned-filter').checked;document.querySelectorAll('#event-pages li').forEach(row=>{const turns=(unassigned?(audit?row.dataset.unassignedAuditTurns:row.dataset.unassignedTurns):(audit?row.dataset.auditTurns:row.dataset.turns)).split(','),count=unassigned?(audit?row.dataset.unassignedAuditCount:row.dataset.unassignedCount):(audit?row.dataset.auditCount:null);row.hidden=count==='0'||(turn!==''&&!turns.includes(turn));const link=row.querySelector('a'),url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');if(unassigned)url.searchParams.set('unassigned','1');else url.searchParams.delete('unassigned');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterPages);document.getElementById('audit-filter').addEventListener('change',filterPages);document.getElementById('unassigned-filter').addEventListener('change',filterPages);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';document.getElementById('unassigned-filter').checked=params.get('unassigned')==='1';filterPages();</script></body></html>");
     if !pages.is_empty() {
         fs::write(
             stage.join(format!("apparmor-details-{row_index}-index.html")),
@@ -871,7 +924,10 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             let pages = manifest["pages"]
                 .as_array()
                 .expect("validated detail pages");
-            html.push_str(&format!("<details><summary>All {} captured AppArmor events</summary><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Temporal membership does not establish causal ownership.</p>", report_u64(&manifest["events"])));
+            html.push_str(&format!("<details><summary>All {} captured AppArmor events</summary><p>Pages include captured audit attributes and are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Temporal membership does not establish causal ownership; unavailable or truncated source fields cannot be reconstructed.</p>", report_u64(&manifest["events"])));
+            if let Some(audit) = manifest["audit_events"].as_u64() {
+                html.push_str(&format!("<p>Captured audit records: {audit}; inside completed turn windows: {}; outside: {}; crossing: {}; clock unavailable: {}.</p>", report_u64(&manifest["audit_attribution"]["inside"]), report_u64(&manifest["audit_attribution"]["outside"]), report_u64(&manifest["audit_attribution"]["crossing"]), report_u64(&manifest["audit_attribution"]["clock_unavailable"])));
+            }
             if !pages.is_empty() {
                 html.push_str(&format!(
                     "<a href=\"apparmor-details-{row_index}-index.html\">Browse event pages</a>"
@@ -1303,7 +1359,7 @@ fn render_apparmor_section(
     ));
     if let Some(value) = document.filter(|value| value["audit_details_truncated"] == true) {
         html.push_str(&format!(
-            "<p><strong>Partial audit details:</strong> {} of {} audit events retained; retained-detail counts exclude omitted events; full-stream time-window totals remain separate.</p>",
+            "<p><strong>Inline audit sample:</strong> {} of {} audit events; inline counts exclude the remaining events. Complete captured event details, when verified and available, are browsable separately below. Captured fields may themselves be unavailable or truncated.</p>",
             report_count(&value["retained_audit_events"]).map_or_else(|| "Unavailable".into(), |n| n.to_string()),
             report_count(&value["audit_events"]).map_or_else(|| "Unavailable".into(), |n| n.to_string())
         ));
@@ -2022,6 +2078,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opt_in_apparmor_browser_fixture() {
+        let Some(output) = std::env::var_os("ASB_TEST_APPARMOR_BROWSER_FIXTURE") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(output);
+        let details = root.join("details");
+        std::fs::create_dir_all(&details).unwrap();
+        let events = [
+            serde_json::json!({"id":1,"hook_id":0,"turn":null,"adjacent_turns":[1,2],"attribution":"crosses-turn-boundary","hook":"audit"}),
+            serde_json::json!({"id":2,"hook_id":0,"turn":null,"adjacent_turns":[],"attribution":"outside-completed-turn","hook":"audit"}),
+            serde_json::json!({"id":3,"hook_id":1,"turn":1,"adjacent_turns":[],"attribution":"whole-interval-time-window","hook":"file_open"}),
+        ];
+        let mut pages = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            use sha2::{Digest, Sha256};
+            let name = format!("page-{:05}.json", index + 1);
+            let text = serde_json::to_string(&serde_json::json!({"events":[event]})).unwrap();
+            std::fs::write(details.join(&name), &text).unwrap();
+            pages.push(serde_json::json!({"file":name,"count":1,"sha256":format!("{:x}", Sha256::digest(text.as_bytes()))}));
+        }
+        write_apparmor_detail_pages(&root, 0, &serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":pages}})).unwrap();
+    }
+
+    #[test]
+    fn apparmor_turn_filters_include_crossing_adjacent_turns() {
+        assert_eq!(
+            apparmor_event_turns(&serde_json::json!({"turn":null,"adjacent_turns":[1,2]})),
+            [1, 2].into_iter().collect()
+        );
+        assert_eq!(
+            apparmor_event_turns(&serde_json::json!({"turn":3,"adjacent_turns":[]})),
+            [3].into_iter().collect()
+        );
+        assert!(
+            apparmor_event_turns(&serde_json::json!({"turn":null,"adjacent_turns":[]})).is_empty()
+        );
+    }
+
+    #[test]
     fn landlock_turn_details_keep_unassigned_events_and_escape_fields() {
         let collector = serde_json::json!({"events":[
             {"id":7,"turn":1,"name":"file_open","start_ns":10,"end_ns":12,
@@ -2137,11 +2232,12 @@ mod tests {
             "retained_audit_events":4096, "audit_events":5000
         });
         let html = render_apparmor_section(Some(&partial), None, None);
-        assert!(html.contains("4096 of 5000 audit events retained"));
-        assert!(html.contains("retained-detail counts exclude omitted events; full-stream time-window totals remain separate"));
+        assert!(html.contains("4096 of 5000 audit events"));
+        assert!(html.contains("inline counts exclude the remaining events"));
+        assert!(html.contains("when verified and available"));
         let complete = serde_json::json!({"audit_details_truncated":false});
         assert!(
-            !render_apparmor_section(Some(&complete), None, None).contains("Partial audit details")
+            !render_apparmor_section(Some(&complete), None, None).contains("Inline audit sample")
         );
     }
 
