@@ -398,10 +398,11 @@ fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_on
         "sweep-results/000-0/measurements/turn-measurements.json",
         json!({
             "schema_version": 1, "status": "observed", "turn_end_events": 1, "total_turns": 1,
+            "clock_domain":"test-clock",
             "turns": [{"index": 1, "start_ns": 1, "end_ns": 20}],
             "collectors": {"landlock": {
                 "status": "partial",
-                "source_evidence": {"events_observed": 2, "scope": "verified agent process tree"},
+                "source_evidence": {"events_observed": 2, "scope": "verified agent process tree", "clock_domain":"test-clock"},
                 "events": [{
                     "id": 7, "turn": 1, "name": "path_mkdir", "start_ns": 10, "end_ns": 12,
                     "fields": {
@@ -412,6 +413,11 @@ fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_on
                         "source_context": {"kind": "admitted-agent-tree"},
                         "observed_result": 0
                     }
+                }],
+                "unattributed_events": [{
+                    "id":8,"name":"socket_bind","start_ns":19,"end_ns":21,
+                    "reason":"outside-completed-turn","adjacent_turns":[1],
+                    "fields":{"interfaces":["landlock_access_net_bind_tcp"],"actor":{"pid":11}}
                 }]
             }}
         })
@@ -428,6 +434,10 @@ fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_on
     assert!(html.contains("path_mkdir"));
     assert!(html.contains("landlock_access_fs_make_dir"));
     assert!(html.contains("verified partial bounded CO-RE evidence"));
+    assert!(html.contains("Landlock event-level turn evidence"));
+    assert!(html.contains("<td>7</td><td>1</td><td>whole-interval-time-window</td>"));
+    assert!(html.contains("<td>8</td><td>Unavailable</td><td>outside-completed-turn</td>"));
+    assert!(html.contains("landlock_access_net_bind_tcp"));
 }
 
 #[test]

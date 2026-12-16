@@ -151,6 +151,13 @@ Charts retain unavailable entries and use the standard hover, legend, zoom
 and enlarge interactions. Existing whole-run reports and continuation
 identities are preserved.
 
+The Landlock interface report also lists each retained candidate event with its
+recorded turn window or an explicit unassigned reason and adjacent turns. It
+checks the stored clock-domain, interval, and event-ID consistency before
+displaying that table and identifies raw versus phase-enriched windows. It does
+not independently re-decode the Landlock raw stream or prove causation; missing
+events and unsupported hooks remain unavailable.
+
 ## Validation and extension
 
 Offline tests cover actual Pi extension callbacks and durable marks before

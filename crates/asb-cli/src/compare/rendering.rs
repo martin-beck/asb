@@ -642,6 +642,11 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 typed_apparmor.and_then(|collector| collector["observations"].as_array()),
                 row.collector_documents.get("operation-events"),
             ));
+            html.push_str(&render_landlock_event_attribution(
+                typed_collector,
+                turn_document,
+                turn_collector,
+            ));
             html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Subsystem</th><th>Object</th><th>Actor</th><th>Source provenance</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
             for event in events.into_iter().flatten() {
                 let fields = event.get("fields").unwrap_or(event);
@@ -723,6 +728,146 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
     }
     html.push_str("</main></body></html>");
     fs::write(stage.join("landlock-analysis-report.html"), html).map_err(crate::io_error)
+}
+
+fn render_landlock_event_attribution(
+    collector: Option<&Value>,
+    document: Option<&Value>,
+    collector_name: &str,
+) -> String {
+    let (Some(collector), Some(document)) = (collector, document) else {
+        return String::new();
+    };
+    let (Some(assigned), Some(unassigned)) = (
+        collector["events"].as_array(),
+        collector["unattributed_events"].as_array(),
+    ) else {
+        return "<p>Landlock event-level turn evidence is unavailable: the assigned or unassigned event array is missing or malformed.</p>".into();
+    };
+    if collector["source_evidence"]["events_observed"].as_u64()
+        != assigned
+            .len()
+            .checked_add(unassigned.len())
+            .map(|n| n as u64)
+    {
+        return "<p>Landlock event-level turn evidence is unavailable: the event partition does not match the recorded count.</p>".into();
+    }
+    let phase_enriched = document["phase_enrichment_applies_to"]
+        .as_array()
+        .is_some_and(|names| {
+            names
+                .iter()
+                .any(|name| name.as_str() == Some(collector_name))
+        });
+    let Some(turns) = document[if phase_enriched {
+        "phase_enriched_turns"
+    } else {
+        "turns"
+    }]
+    .as_array() else {
+        return "<p>Landlock event-level turn evidence is unavailable: the recorded turn windows are missing.</p>".into();
+    };
+    let mut previous_end = 0;
+    let valid_windows = turns.iter().enumerate().all(|(index, turn)| {
+        let valid = turn["index"].as_u64() == Some(index as u64 + 1)
+            && turn["start_ns"]
+                .as_u64()
+                .zip(turn["end_ns"].as_u64())
+                .is_some_and(|(start, end)| start > 0 && start >= previous_end && end > start);
+        previous_end = turn["end_ns"].as_u64().unwrap_or(0);
+        valid
+    });
+    if !valid_windows
+        || document["total_turns"].as_u64() != Some(turns.len() as u64)
+        || document["clock_domain"].as_str().is_none_or(str::is_empty)
+        || document["clock_domain"] != collector["source_evidence"]["clock_domain"]
+    {
+        return "<p>Landlock event-level turn evidence is unavailable: the recorded windows or clock domain are invalid.</p>".into();
+    }
+    let intervals = turns
+        .iter()
+        .map(|turn| {
+            (
+                turn["index"].as_u64().unwrap(),
+                turn["start_ns"].as_u64().unwrap(),
+                turn["end_ns"].as_u64().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut ids = std::collections::BTreeSet::new();
+    let valid = assigned.iter().all(|event| {
+        event["id"]
+            .as_u64()
+            .is_some_and(|id| id > 0 && ids.insert(id))
+            && event["turn"].as_u64().is_some_and(|turn| turn > 0)
+            && event["start_ns"]
+                .as_u64()
+                .zip(event["end_ns"].as_u64())
+                .is_some_and(|(start, end)| {
+                    end > start
+                        && intervals.iter().any(|(turn, a, b)| {
+                            Some(*turn) == event["turn"].as_u64() && start >= *a && end <= *b
+                        })
+                })
+    }) && unassigned.iter().all(|event| {
+        event["id"]
+            .as_u64()
+            .is_some_and(|id| id > 0 && ids.insert(id))
+            && event["turn"].is_null()
+            && event["start_ns"]
+                .as_u64()
+                .zip(event["end_ns"].as_u64())
+                .is_some_and(|(start, end)| {
+                    let adjacent = intervals
+                        .iter()
+                        .filter(|(_, a, b)| start < *b && end > *a)
+                        .map(|(turn, _, _)| *turn)
+                        .collect::<Vec<_>>();
+                    end > start
+                        && !intervals.iter().any(|(_, a, b)| start >= *a && end <= *b)
+                        && event["adjacent_turns"].as_array().is_some_and(|actual| {
+                            actual
+                                .iter()
+                                .map(Value::as_u64)
+                                .eq(adjacent.iter().copied().map(Some))
+                        })
+                        && matches!(
+                            (event["reason"].as_str(), adjacent.len()),
+                            (Some("crosses-turn-boundary"), 2..)
+                                | (Some("outside-completed-turn"), 0..=1)
+                        )
+                })
+    });
+    if !valid {
+        return "<p>Landlock event-level turn evidence is unavailable: event IDs or attribution fields are invalid or duplicated.</p>".into();
+    }
+    let mut html = format!(
+        "<details><summary>Landlock event-level turn evidence</summary><p>These are the recorded {} time-window associations, not proof of causal ownership. Events outside a completed turn or crossing a boundary remain unassigned. The recorded clock domain and intervals are checked for consistency, not independently revalidated against the raw capture. Missing collector events and unsupported hooks are not inferred.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Turn window</th><th>Attribution</th><th>Adjacent turns</th><th>Dispatcher</th><th>Start (ns)</th><th>End (ns)</th><th>Captured attributes</th></tr></thead><tbody>",
+        if phase_enriched {
+            "phase-enriched"
+        } else {
+            "raw lifecycle"
+        }
+    );
+    for (event, attribution) in assigned
+        .iter()
+        .map(|event| (event, "whole-interval-time-window"))
+        .chain(
+            unassigned
+                .iter()
+                .map(|event| (event, event["reason"].as_str().unwrap_or("unavailable"))),
+        )
+    {
+        html.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
+            report_u64(&event["id"]), report_u64(&event["turn"]), escape(attribution),
+            escape(&report_json(event.get("adjacent_turns"))), escape(&apparmor_value(event.get("name"))),
+            report_u64(&event["start_ns"]), report_u64(&event["end_ns"]),
+            escape(&report_json(event.get("fields")))
+        ));
+    }
+    html.push_str("</tbody></table></div></details>");
+    html
 }
 
 #[derive(Default)]
@@ -1653,6 +1798,69 @@ fn write_histogram_svg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landlock_turn_details_keep_unassigned_events_and_escape_fields() {
+        let collector = serde_json::json!({"events":[
+            {"id":7,"turn":1,"name":"file_open","start_ns":10,"end_ns":12,
+             "fields":{"interfaces":["read<script>"]}}
+        ],"unattributed_events":[
+            {"id":8,"name":"path_mkdir","start_ns":19,"end_ns":21,
+             "reason":"crosses-turn-boundary","adjacent_turns":[1,2],"fields":{"actor":{"pid":42}}},
+            {"id":9,"name":"socket_bind","start_ns":40,"end_ns":41,
+             "reason":"outside-completed-turn","adjacent_turns":[],"fields":{}}
+        ],"source_evidence":{"clock_domain":"test-clock","events_observed":3}});
+        let document = serde_json::json!({"clock_domain":"test-clock","total_turns":2,"turns":[
+            {"index":1,"start_ns":1,"end_ns":20},{"index":2,"start_ns":20,"end_ns":40}
+        ]});
+        let html = render_landlock_event_attribution(Some(&collector), Some(&document), "landlock");
+        assert!(html.contains("<td>7</td><td>1</td><td>whole-interval-time-window</td>"));
+        assert!(html.contains("<td>8</td><td>Unavailable</td><td>crosses-turn-boundary</td>"));
+        assert!(html.contains("<td>9</td><td>Unavailable</td><td>outside-completed-turn</td>"));
+        assert!(html.contains("read&lt;script&gt;"));
+        assert!(!html.contains("read<script>"));
+        assert!(html.contains("not proof of causal ownership"));
+    }
+
+    #[test]
+    fn landlock_turn_details_reject_ambiguous_or_malformed_attribution() {
+        let document = serde_json::json!({"clock_domain":"test-clock","total_turns":1,"turns":[
+            {"index":1,"start_ns":1,"end_ns":20}
+        ]});
+        for mut collector in [
+            serde_json::json!({"events":[{"id":1,"turn":1,"start_ns":2,"end_ns":3}],"unattributed_events":[{"id":1,"start_ns":20,"end_ns":21,"reason":"outside-completed-turn","adjacent_turns":[]}]}),
+            serde_json::json!({"events":[{"id":1,"turn":0,"start_ns":2,"end_ns":3}],"unattributed_events":[]}),
+            serde_json::json!({"events":[],"unattributed_events":[{"id":2,"turn":1,"start_ns":20,"end_ns":21,"reason":"outside-completed-turn","adjacent_turns":[]}]}),
+            serde_json::json!({"events":[],"unattributed_events":[{"id":2,"start_ns":20,"end_ns":21,"reason":"invented","adjacent_turns":[]}]}),
+            serde_json::json!({"events":[{"id":3,"turn":1,"start_ns":19,"end_ns":21}],"unattributed_events":[]}),
+        ] {
+            let total = collector["events"].as_array().unwrap().len()
+                + collector["unattributed_events"].as_array().unwrap().len();
+            collector["source_evidence"] =
+                serde_json::json!({"clock_domain":"test-clock","events_observed":total});
+            let html =
+                render_landlock_event_attribution(Some(&collector), Some(&document), "landlock");
+            assert!(html.contains("invalid or duplicated"));
+            assert!(!html.contains("<table>"));
+        }
+        assert!(render_landlock_event_attribution(None, Some(&document), "landlock").is_empty());
+    }
+
+    #[test]
+    fn landlock_turn_details_require_complete_counted_partition() {
+        let document = serde_json::json!({"clock_domain":"test-clock","total_turns":1,"turns":[{"index":1,"start_ns":1,"end_ns":20}]});
+        for collector in [
+            serde_json::json!({"events":[],"source_evidence":{"events_observed":0}}),
+            serde_json::json!({"events":[],"unattributed_events":null,"source_evidence":{"events_observed":0}}),
+            serde_json::json!({"events":[],"unattributed_events":[],"source_evidence":{"events_observed":1}}),
+            serde_json::json!({"events":[],"unattributed_events":[],"source_evidence":{}}),
+        ] {
+            let html =
+                render_landlock_event_attribution(Some(&collector), Some(&document), "landlock");
+            assert!(html.contains("unavailable"));
+            assert!(!html.contains("<table>"));
+        }
+    }
 
     #[test]
     fn failed_collector_receipt_suppresses_stale_analysis() {
