@@ -228,7 +228,7 @@ pub(super) fn write_apparmor_detail_pages(
         .as_array()
         .ok_or_else(|| Error::Input("AppArmor detail pages are invalid".into()))?;
     let mut index_html = String::from(HTML_HEAD);
-    index_html.push_str("<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>li.apparmor-page[hidden]{display:none}</style><label>Filter pages by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label><ol id=\"event-pages\">");
+    index_html.push_str("<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>li.apparmor-page[hidden]{display:none}</style><label>Filter pages by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned events only</label><ol id=\"event-pages\">");
     for (page_index, page) in pages.iter().enumerate() {
         let filename = format!("page-{:05}.json", page_index + 1);
         let text =
@@ -253,10 +253,14 @@ pub(super) fn write_apparmor_detail_pages(
             ));
         }
         let mut html = String::from(HTML_HEAD);
-        html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style><label>Filter this page by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label><table><thead><tr><th>ID</th><th>Turn window</th><th>Temporal attribution</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">"));
+        html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style><label>Filter this page by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned events only</label><table><thead><tr><th>ID</th><th>Turn window</th><th>Temporal attribution</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">"));
         let mut turns = std::collections::BTreeSet::new();
         let mut audit_turns = std::collections::BTreeSet::new();
+        let mut unassigned_turns = std::collections::BTreeSet::new();
+        let mut unassigned_audit_turns = std::collections::BTreeSet::new();
         let mut audit_count = 0usize;
+        let mut unassigned_count = 0usize;
+        let mut unassigned_audit_count = 0usize;
         for event in events {
             let audit = event["hook_id"] == 0;
             if audit {
@@ -267,14 +271,24 @@ pub(super) fn write_apparmor_detail_pages(
             if audit {
                 audit_turns.extend(&event_turns);
             }
+            let unassigned = event["turn"].is_null();
+            if unassigned {
+                unassigned_count += 1;
+                unassigned_turns.extend(&event_turns);
+                if audit {
+                    unassigned_audit_count += 1;
+                    unassigned_audit_turns.extend(&event_turns);
+                }
+            }
             let event_turns = event_turns
                 .iter()
                 .map(u64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
             html.push_str(&format!(
-                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
+                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-unassigned=\"{}\" data-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
                 audit,
+                unassigned,
                 event_turns,
                 report_u64(&event["id"]),
                 report_u64(&event["turn"]),
@@ -286,17 +300,17 @@ pub(super) fn write_apparmor_detail_pages(
         html.push_str("</tbody></table><nav>");
         if page_index > 0 {
             html.push_str(&format!(
-                "<a href=\"apparmor-details-{row_index}-{}.html\">Previous page</a> ",
+                "<a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-{}.html\">Previous page</a> ",
                 page_index - 1
             ));
         }
         if page_index + 1 < pages.len() {
             html.push_str(&format!(
-                "<a href=\"apparmor-details-{row_index}-{}.html\">Next page</a>",
+                "<a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-{}.html\">Next page</a>",
                 page_index + 1
             ));
         }
-        html.push_str("</nav></main><script>function filterEvents(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked;document.querySelectorAll('#event-rows tr').forEach(row=>row.hidden=(turn!==''&&!row.dataset.turns.split(',').includes(turn))||(audit&&row.dataset.audit!=='true'));document.querySelectorAll('nav a').forEach(link=>{const url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterEvents);document.getElementById('audit-filter').addEventListener('change',filterEvents);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';filterEvents();</script></body></html>");
+        html.push_str("</nav></main><script>function filterEvents(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked,unassigned=document.getElementById('unassigned-filter').checked;document.querySelectorAll('#event-rows tr').forEach(row=>row.hidden=(turn!==''&&!row.dataset.turns.split(',').includes(turn))||(audit&&row.dataset.audit!=='true')||(unassigned&&row.dataset.unassigned!=='true'));document.querySelectorAll('a.apparmor-navigation').forEach(link=>{const url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');if(unassigned)url.searchParams.set('unassigned','1');else url.searchParams.delete('unassigned');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterEvents);document.getElementById('audit-filter').addEventListener('change',filterEvents);document.getElementById('unassigned-filter').addEventListener('change',filterEvents);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';document.getElementById('unassigned-filter').checked=params.get('unassigned')==='1';filterEvents();</script></body></html>");
         fs::write(
             stage.join(format!("apparmor-details-{row_index}-{page_index}.html")),
             html,
@@ -310,11 +324,11 @@ pub(super) fn write_apparmor_detail_pages(
                 .join(",")
         };
         index_html.push_str(&format!(
-            "<li class=\"apparmor-page\" data-turns=\"{}\" data-audit-turns=\"{}\" data-audit-count=\"{audit_count}\"><a href=\"apparmor-details-{row_index}-{page_index}.html\">Page {}</a> ({} events, {audit_count} audit)</li>",
-            turn_list(&turns), turn_list(&audit_turns), page_index + 1, events.len()
+            "<li class=\"apparmor-page\" data-turns=\"{}\" data-audit-turns=\"{}\" data-unassigned-turns=\"{}\" data-unassigned-audit-turns=\"{}\" data-audit-count=\"{audit_count}\" data-unassigned-count=\"{unassigned_count}\" data-unassigned-audit-count=\"{unassigned_audit_count}\"><a href=\"apparmor-details-{row_index}-{page_index}.html\">Page {}</a> ({} events, {audit_count} audit)</li>",
+            turn_list(&turns), turn_list(&audit_turns), turn_list(&unassigned_turns), turn_list(&unassigned_audit_turns), page_index + 1, events.len()
         ));
     }
-    index_html.push_str("</ol></main><script>function filterPages(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked;document.querySelectorAll('#event-pages li').forEach(row=>{const turns=(audit?row.dataset.auditTurns:row.dataset.turns).split(',');row.hidden=(audit&&row.dataset.auditCount==='0')||(turn!==''&&!turns.includes(turn));const link=row.querySelector('a'),url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterPages);document.getElementById('audit-filter').addEventListener('change',filterPages);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';filterPages();</script></body></html>");
+    index_html.push_str("</ol></main><script>function filterPages(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked,unassigned=document.getElementById('unassigned-filter').checked;document.querySelectorAll('#event-pages li').forEach(row=>{const turns=(unassigned?(audit?row.dataset.unassignedAuditTurns:row.dataset.unassignedTurns):(audit?row.dataset.auditTurns:row.dataset.turns)).split(','),count=unassigned?(audit?row.dataset.unassignedAuditCount:row.dataset.unassignedCount):(audit?row.dataset.auditCount:null);row.hidden=count==='0'||(turn!==''&&!turns.includes(turn));const link=row.querySelector('a'),url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');if(unassigned)url.searchParams.set('unassigned','1');else url.searchParams.delete('unassigned');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterPages);document.getElementById('audit-filter').addEventListener('change',filterPages);document.getElementById('unassigned-filter').addEventListener('change',filterPages);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';document.getElementById('unassigned-filter').checked=params.get('unassigned')==='1';filterPages();</script></body></html>");
     if !pages.is_empty() {
         fs::write(
             stage.join(format!("apparmor-details-{row_index}-index.html")),
