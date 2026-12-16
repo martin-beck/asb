@@ -149,7 +149,9 @@ export class CaptureSession {
     if (this.pending.size !== 0) throw new Error("recording handlers have not quiesced");
     this.publicationAttempted = true;
     // A failed sync/close can never publish positive finalization evidence.
+    this.finalizationPhase = "payload-sync";
     this.io.fsyncSync(this.fd);
+    this.finalizationPhase = "output-close";
     this.closeOutput();
     const value = {
       schema_version: 1,
@@ -169,24 +171,33 @@ export class CaptureSession {
       complete: !this.poisoned && this.failed === 0 && this.completed === this.recorded,
     };
     const temporary = `${receipt}.${this.identity.pid}.tmp`;
+    this.finalizationPhase = "receipt-open";
     const fd = this.io.openSync(temporary, "wx", 0o600);
+    let receiptWritten = false;
     try {
+      this.finalizationPhase = "receipt-write";
       this.io.writeFileSync(fd, JSON.stringify(value));
+      this.finalizationPhase = "receipt-sync";
       this.io.fsyncSync(fd);
+      receiptWritten = true;
     } finally {
+      if (receiptWritten) this.finalizationPhase = "receipt-close";
       this.io.closeSync(fd);
     }
     // Atomic no-clobber publication, including a racing destination.
+    this.finalizationPhase = "receipt-link";
     this.io.linkSync(temporary, receipt);
     this.finalized = true;
     // Receipt publication is authoritative even if removing its owned temporary
     // hard link fails. Callers must report cleanup separately, never republish.
     try {
+      this.finalizationPhase = "receipt-cleanup";
       this.io.unlinkSync(temporary);
       this.publicationCleanupConfirmed = true;
     } catch (error) {
       this.publicationCleanupError = error;
     }
+    if (this.publicationCleanupConfirmed) this.finalizationPhase = "published";
     if (!value.complete && this.deliveryFailures.length > 0) {
       // This sidecar is private recorder scratch. It exists only for a
       // failed/incomplete capture, so normal recordings retain no additional

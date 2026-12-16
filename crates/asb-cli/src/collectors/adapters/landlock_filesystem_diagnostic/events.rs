@@ -19,6 +19,8 @@ pub(super) struct TaskLifetime {
 pub(super) struct Usage {
     pub subsystem: Subsystem,
     pub dispatcher: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generic_probe: Option<String>,
     pub actor: TaskLifetime,
     pub source_context: SourceContext,
     pub entry_kernel_ns: u64,
@@ -66,6 +68,15 @@ impl Usage {
             || self.exit_kernel_ns <= self.entry_kernel_ns
             || !object_matches
             || self.interfaces.is_empty()
+            || self.generic_probe.as_deref().is_some_and(|probe| {
+                !matches!(
+                    (self.dispatcher.as_str(), probe),
+                    ("capable", "security_capable")
+                        | ("capset", "security_capset")
+                        | ("mmap_addr", "security_mmap_addr")
+                        | ("vm_enough_memory", "security_vm_enough_memory_mm")
+                )
+            })
             || self.interfaces.iter().any(|id| {
                 !ids.insert(id)
                     || !inventory.interfaces.iter().any(|entry| {
@@ -182,7 +193,7 @@ impl Usage {
     pub fn event_fields(
         &self,
     ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, String> {
-        Ok(std::collections::BTreeMap::from([
+        let mut fields = std::collections::BTreeMap::from([
             (
                 "subsystem".into(),
                 serde_json::to_value(self.subsystem).map_err(|error| error.to_string())?,
@@ -212,7 +223,11 @@ impl Usage {
                 "classification".into(),
                 serde_json::json!("potential-landlock-interface-check; no policy verdict"),
             ),
-        ]))
+        ]);
+        if let Some(probe) = &self.generic_probe {
+            fields.insert("generic_probe".into(), serde_json::json!(probe));
+        }
+        Ok(fields)
     }
 }
 
@@ -281,6 +296,7 @@ mod tests {
         Usage {
             subsystem: Subsystem::Network,
             dispatcher: "socket_sendmsg".into(),
+            generic_probe: None,
             actor: TaskLifetime {
                 pid: 42,
                 tid: 43,

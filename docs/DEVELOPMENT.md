@@ -1,10 +1,30 @@
 # Development
 
+When a direct Landlock implementation hook is absent from kernel BTF, the
+CO-RE collector can attach separate generic security-dispatcher probes for
+capability checks, capability-set changes, mmap-address checks, and memory
+accounting. The direct hook remains unsupported in the coverage receipt;
+`generic_probe` identifies these fallback observations in coverage and event
+fields; `generic_probe_status` distinguishes attachment, disabled-after-load-failure, and
+attachment failure. If loading fails, optional fallbacks are disabled one at a
+time and the object is retried, without disabling direct probes. A fallback
+marked disabled-after-load-failure was disabled after a failed combined load; it is not proof
+that that particular program caused the failure. Dispatcher results combine security modules and are not Landlock policy
+verdicts. The memory result also includes kernel allocation accounting.
+Namespace hooks have no generic fallback. A zero transport-loss receipt does
+not establish coverage of unavailable hooks or a policy decision.
+
 The embedded tape proxy has a bounded 30-second shutdown grace for network
 drain and durable capture receipt publication. A nonzero exit, forced stop,
 or missing receipt still leaves the capture incomplete and its evidence
 retained. The shutdown tests exercise slow success and expired deadlines;
 they do not guarantee that any particular storage completes within the bound.
+On unsuccessful shutdown, private scratch state retains only bounded,
+create-only allowlisted phase and error-category records when available; the parent distinguishes
+forced termination from unsuccessful exit. A missing diagnostic is not proof
+of any phase, and an in-progress phase is only the last reported boundary, not
+necessarily the syscall executing at termination. Neither it nor a temporary receipt establishes
+successful cleanup or recording completeness.
 
 For an opt-in retained Landlock replay regression, set
 `ASB_LANDLOCK_CORE_CAPTURE` to a completed loss-free CO-RE capture and
