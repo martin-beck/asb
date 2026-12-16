@@ -1,5 +1,13 @@
 # Development
 
+For a Terminal-Bench Harbor task, a prebuilt image that Docker reports as
+unavailable for the native platform falls back to the unchanged official task
+Dockerfile when one exists. The result retains `original-source-build-fallback`
+and the actual image identity; it is not the published prebuilt image. ASB
+does not enable CPU emulation, and source builds still need a working Docker
+build network. `harbor_execution.py` tests the real Compose error classification,
+fallback budget, and failure paths without a live daemon.
+
 [Agent turn measurements](AGENT_TURN_MEASUREMENTS.md) describes the lifecycle
 markers, collector attribution rules, namespace evidence, coverage and separate
 turn comparison report. Per-turn tests must reject clock/scope ambiguity and

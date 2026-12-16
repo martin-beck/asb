@@ -53,6 +53,17 @@ class ImageUnavailable(ExecutionError):
     pass
 
 
+def unavailable_prebuilt_image(command, output):
+    if command not in ("up", "pull"):
+        return False
+    output = output.lower()
+    return any(reason in output for reason in [
+        "pull access denied", "manifest unknown", "failed to resolve reference",
+        "failed to authorize", "no matching manifest", "toomanyrequests",
+        "does not provide the specified platform",
+    ])
+
+
 def start_environment(environment, public, wait, budget):
     """Use the official source only when its prebuilt image cannot be obtained."""
     started = time.monotonic()
@@ -230,9 +241,7 @@ def environment_class(command, attempt, artifacts, journal=None, cpu_set=None, s
                 log = artifacts / ("harbor-compose-" + arguments[0] + ".log")
                 log.write_text(stdout + stderr)
                 log.chmod(0o600)
-                if arguments[0] in ["up", "pull"] and any(reason in (stdout + stderr).lower() for reason in [
-                        "pull access denied", "manifest unknown", "failed to resolve reference",
-                        "failed to authorize", "no matching manifest", "toomanyrequests"]):
+                if unavailable_prebuilt_image(arguments[0], stdout + stderr):
                     raise ImageUnavailable("official prebuilt task image is unavailable; original source build is needed")
                 raise ExecutionError("official Harbor Compose " + arguments[0] + " failed; inspect private task artifacts")
             if on_output is not None:
