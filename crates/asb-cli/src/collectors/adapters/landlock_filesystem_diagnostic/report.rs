@@ -10,6 +10,15 @@ pub(crate) fn verify_report_details(
     turn_document: Option<&Value>,
 ) -> Result<&'static str, String> {
     let Some(bytes) = crate::compare::read_landlock_capture(directory)? else {
+        if analysis.get("candidate_event_pages").is_some()
+            || turn_document
+                .is_some_and(|doc| doc["collectors"]["landlock"].get("event_pages").is_some())
+        {
+            return Err(
+                "Landlock paged evidence requires the retained raw capture for reconciliation"
+                    .into(),
+            );
+        }
         return Ok("raw-capture-unavailable");
     };
     let stream = core_protocol::decode(&bytes)?;
@@ -27,32 +36,39 @@ pub(crate) fn verify_report_details(
     if analysis["captured_hook_events"].as_u64() != Some(stream.events.len() as u64) {
         return Err("Landlock raw capture event count differs from analysis".into());
     }
-    let expected = events
+    let mut expected = events
         .iter()
-        .map(|(id, usage)| {
-            json!({
-                "id": id, "dispatcher": usage.dispatcher, "usage": usage,
-                "interfaces": usage.interfaces, "entry_kernel_ns": usage.entry_kernel_ns,
-                "exit_kernel_ns": usage.exit_kernel_ns, "observed_result": usage.observed_result,
-            })
-        })
-        .collect::<Vec<_>>();
-    let candidates = if let Some(manifest) = analysis.get("candidate_event_pages") {
+        .map(|(id, usage)| super::candidate_event(*id, usage));
+    if let Some(manifest) = analysis.get("candidate_event_pages") {
         if analysis["candidate_interface_events"]
             .as_array()
             .is_none_or(|items| !items.is_empty())
         {
             return Err("Landlock candidate evidence mixes inline and paged events".into());
         }
-        detail::read(directory, manifest)?
+        detail::for_each_page_in(
+            directory,
+            manifest,
+            Some("landlock-candidate-details"),
+            |page| {
+                for event in page {
+                    if expected.next().as_ref() != Some(event) {
+                        return Err("Landlock candidate events differ from raw capture".into());
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if expected.next().is_some() {
+            return Err("Landlock candidate events differ from raw capture".into());
+        }
     } else {
-        analysis["candidate_interface_events"]
+        let actual = analysis["candidate_interface_events"]
             .as_array()
-            .cloned()
-            .ok_or("Landlock candidate events missing")?
-    };
-    if candidates != expected {
-        return Err("Landlock candidate events differ from raw capture".into());
+            .ok_or("Landlock candidate events missing")?;
+        if !actual.iter().cloned().eq(expected.by_ref()) {
+            return Err("Landlock candidate events differ from raw capture".into());
+        }
     }
     let hooks = analysis["coverage"]["hooks"]
         .as_array()
@@ -156,6 +172,19 @@ pub(crate) fn verify_report_details(
     let Some(document) = turn_document.filter(|doc| doc["status"] == "observed") else {
         return Ok("turn-evidence-unavailable");
     };
+    let has_turn_pages = document["collectors"]["landlock"]
+        .get("event_pages")
+        .is_some();
+    let unavailable = || {
+        if has_turn_pages {
+            Err(
+                "Landlock paged turn evidence requires complete independent clock witnesses"
+                    .to_owned(),
+            )
+        } else {
+            Ok("turn-evidence-unavailable")
+        }
+    };
     let text = crate::compare::read_apparmor_evidence(directory, "agent-turns.json", 1024 * 1024)?;
     let boundaries: Boundaries = serde_json::from_slice(&text)
         .map_err(|error| format!("invalid Landlock turn boundaries: {error}"))?;
@@ -165,14 +194,14 @@ pub(crate) fn verify_report_details(
         boundaries.kernel_monotonic_offset_nanos,
         &boundaries.kernel_monotonic_boot_domain,
     ) else {
-        return Ok("turn-evidence-unavailable");
+        return unavailable();
     };
     let clock =
         KernelMonotonicClock::from_recorded_domain(boundaries.clock_domain.clone(), seconds, nanos)
             .ok_or("Landlock turn clock offset invalid")?;
     match std::fs::symlink_metadata(directory.join("execution-window.json")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok("turn-evidence-unavailable");
+            return unavailable();
         }
         Err(error) => {
             return Err(format!(
@@ -189,7 +218,7 @@ pub(crate) fn verify_report_details(
         "offset_seconds":boundaries.kernel_monotonic_offset_seconds,
         "offset_nanos":boundaries.kernel_monotonic_offset_nanos});
     if execution["phase_clock_begin"].is_null() || execution["phase_clock_end"].is_null() {
-        return Ok("turn-evidence-unavailable");
+        return unavailable();
     }
     if execution["phase_clock_begin"] != witness || execution["phase_clock_end"] != witness {
         return Err(
@@ -217,6 +246,7 @@ pub(crate) fn verify_report_details(
     {
         return Err("Landlock turn windows, envelope or clock evidence differs from independently recorded boundaries".into());
     }
+    drop(expected);
     let mut assigned = Vec::new();
     let mut unassigned = Vec::new();
     for (id, usage) in &events {
@@ -228,14 +258,72 @@ pub(crate) fn verify_report_details(
         }
     }
     let collector = &document["collectors"]["landlock"];
-    if collector["events"].as_array() != Some(&assigned)
+    let derived_event_count = events.len();
+    drop(events);
+    drop(stream);
+    if let Some(manifest) = collector.get("event_pages") {
+        if collector["events"]
+            .as_array()
+            .is_none_or(|items| !items.is_empty())
+            || collector["unattributed_events"]
+                .as_array()
+                .is_none_or(|items| !items.is_empty())
+        {
+            return Err("Landlock turn evidence mixes inline and paged events".into());
+        }
+        let mut assigned_offset = 0usize;
+        let mut retained_offset = 0usize;
+        let mut retained_started = false;
+        detail::for_each_page_in(directory, manifest, Some("landlock-turn-details"), |page| {
+            for entry in page {
+                match entry["partition"].as_str() {
+                    Some("assigned") if !retained_started => {
+                        if assigned.get(assigned_offset) != Some(&entry["event"]) {
+                            return Err("Landlock assigned event differs from raw capture".into());
+                        }
+                        assigned_offset += 1;
+                    }
+                    Some("retained") => {
+                        retained_started = true;
+                        if unassigned.get(retained_offset) != Some(&entry["event"]) {
+                            return Err("Landlock retained event differs from raw capture".into());
+                        }
+                        retained_offset += 1;
+                    }
+                    _ => return Err("invalid Landlock turn page partition or order".into()),
+                }
+            }
+            Ok(())
+        })?;
+        if assigned_offset != assigned.len() || retained_offset != unassigned.len() {
+            return Err("Landlock paged partition incomplete".into());
+        }
+    } else if collector["events"].as_array() != Some(&assigned)
         || collector["unattributed_events"].as_array() != Some(&unassigned)
-        || collector["source_evidence"]["events_observed"].as_u64() != Some(events.len() as u64)
-        || assigned.len() + unassigned.len() != events.len()
     {
         return Err(
             "Landlock turn events do not exactly partition the raw candidate events".into(),
         );
+    }
+    if collector["source_evidence"]["events_observed"].as_u64() != Some(derived_event_count as u64)
+        || assigned.len() + unassigned.len() != derived_event_count
+    {
+        return Err(
+            "Landlock turn events do not exactly partition the raw candidate events".into(),
+        );
+    }
+    if collector.get("event_pages").is_some() {
+        let text = crate::compare::read_apparmor_evidence(
+            directory,
+            "operation-events.json",
+            8 * 1024 * 1024,
+        )?;
+        let operations: Value = serde_json::from_slice(&text).map_err(|error| error.to_string())?;
+        let manifest = operations
+            .get("observed_operation_pages")
+            .filter(|value| !value.is_null())
+            .ok_or("Landlock observed operation pages missing")?;
+        detail::verify_operations(directory, manifest, &assigned)?;
     }
     Ok("verified")
 }
@@ -391,6 +479,76 @@ mod tests {
         assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
         fs::write(root.join("landlock.stdout"), &bytes[..bytes.len() - 1]).unwrap();
         assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn verifies_paged_candidate_turn_and_operation_evidence() {
+        let root = std::env::temp_dir().join(format!(
+            "asb-landlock-paged-reconcile-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let (bytes, mut analysis, boundaries, execution, mut document) = fixture();
+        fs::write(root.join("landlock.stdout"), bytes).unwrap();
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        let candidates = analysis["candidate_interface_events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        analysis["candidate_event_pages"] =
+            detail::publish(&root, candidates.iter().cloned()).unwrap();
+        analysis["candidate_interface_events"] = json!([]);
+        let assigned = document["collectors"]["landlock"]["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let retained = document["collectors"]["landlock"]["unattributed_events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let entries = assigned
+            .iter()
+            .map(|event| json!({"partition":"assigned","event":event}))
+            .chain(
+                retained
+                    .iter()
+                    .map(|event| json!({"partition":"retained","event":event})),
+            )
+            .collect::<Vec<_>>();
+        let collector = &mut document["collectors"]["landlock"];
+        collector["event_pages"] = detail::publish_turns(&root, entries.into_iter()).unwrap();
+        collector["events"] = json!([]);
+        collector["unattributed_events"] = json!([]);
+        let operations = assigned.iter().enumerate().map(|(index, event)| json!({"id":format!("observed-{}", index + 1),"turn":event["turn"],"kind":"other","evidence":"observed"})).collect::<Vec<_>>();
+        let manifest = detail::publish_operations(&root, operations.iter().cloned()).unwrap();
+        fs::write(
+            root.join("operation-events.json"),
+            json!({"observed_operation_pages":manifest}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "verified"
+        );
+        for directory in [
+            "landlock-candidate-details",
+            "landlock-turn-details",
+            "landlock-observed-operations",
+        ] {
+            let page = root.join(directory).join("page-00001.json");
+            let original = fs::read(&page).unwrap();
+            fs::write(&page, "{}").unwrap();
+            assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
+            fs::remove_file(&page).unwrap();
+            assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
+            fs::write(page, original).unwrap();
+        }
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "verified"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

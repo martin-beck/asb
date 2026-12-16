@@ -26,11 +26,26 @@ mod report;
 
 pub(crate) use report::verify_report_details;
 
-pub(crate) fn read_candidate_pages(
+pub(crate) fn publish_turn_pages(
+    directory: &Path,
+    events: impl Iterator<Item = serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    detail::publish_turns(directory, events)
+}
+
+pub(crate) fn publish_operation_pages(
+    directory: &Path,
+    events: impl Iterator<Item = serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    detail::publish_operations(directory, events)
+}
+
+pub(crate) fn visit_pages(
     directory: &Path,
     manifest: &serde_json::Value,
-) -> Result<Vec<serde_json::Value>, String> {
-    detail::read(directory, manifest)
+    visit: impl FnMut(&[serde_json::Value]) -> Result<(), String>,
+) -> Result<(), String> {
+    detail::for_each_page(directory, manifest, visit)
 }
 
 pub(crate) struct LandlockCollector;
@@ -216,12 +231,26 @@ impl CollectorAdapter for LandlockCoreCollector {
         } else {
             "partial bounded CO-RE receipt: every available hook is attached, but unsupported hooks leave the declared ABI-12 surface incomplete".into()
         });
-        let mut document = core_analysis_document(&coverage, stream.events.len(), &state.events);
-        if crate::evidence::json_bytes(&document).is_err() {
-            let candidates = document["candidate_interface_events"]
-                .as_array()
-                .ok_or("Landlock candidate evidence is malformed")?;
-            document["candidate_event_pages"] = detail::publish(&session.dir, candidates)?;
+        let many_events = state.events.len() > 1024;
+        let mut document = core_analysis_document(
+            &coverage,
+            stream.events.len(),
+            if many_events { &[] } else { &state.events },
+        );
+        let should_page = many_events
+            || match crate::evidence::json_bytes(&document) {
+                Ok(bytes) => bytes.len() > 2 * 1024 * 1024,
+                Err(error) if error.contains("exceeds 16 MiB") => true,
+                Err(error) => return Err(error),
+            };
+        if should_page {
+            document["candidate_event_pages"] = detail::publish(
+                &session.dir,
+                state
+                    .events
+                    .iter()
+                    .map(|(id, usage)| candidate_event(*id, usage)),
+            )?;
             document["candidate_interface_events"] = serde_json::json!([]);
         }
         measurements::write_json(&session.dir.join("landlock-analysis.json"), &document)?;
@@ -295,16 +324,20 @@ fn core_analysis_document(
         "classification": "Landlock-restrictable interface checks; no policy verdict or syscall-success claim",
         "coverage": coverage,
         "captured_hook_events": captured_events,
-        "candidate_interface_events": events.iter().map(|(id, usage)| serde_json::json!({
-            "id": id,
-            "dispatcher": usage.dispatcher,
-            "usage": usage,
-            "interfaces": usage.interfaces,
-            "entry_kernel_ns": usage.entry_kernel_ns,
-            "exit_kernel_ns": usage.exit_kernel_ns,
-            "observed_result": usage.observed_result,
-        })).collect::<Vec<_>>(),
+        "candidate_interface_events": events.iter().map(|(id, usage)| candidate_event(*id, usage)).collect::<Vec<_>>(),
         "unavailable_hooks": unavailable_hooks,
+    })
+}
+
+fn candidate_event(id: u64, usage: &events::Usage) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "dispatcher": usage.dispatcher,
+        "usage": usage,
+        "interfaces": usage.interfaces,
+        "entry_kernel_ns": usage.entry_kernel_ns,
+        "exit_kernel_ns": usage.exit_kernel_ns,
+        "observed_result": usage.observed_result,
     })
 }
 

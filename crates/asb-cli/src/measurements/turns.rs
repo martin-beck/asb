@@ -459,10 +459,24 @@ fn validate_events(
     boundaries: &Boundaries,
     source: &Source,
 ) -> Result<(), String> {
+    validate_events_with_limit(events, boundaries, source, 8 * 1024 * 1024)
+}
+
+fn validate_events_with_limit(
+    events: &[Event],
+    boundaries: &Boundaries,
+    source: &Source,
+    byte_limit: usize,
+) -> Result<(), String> {
     let mut bytes = 0usize;
     let mut ids = std::collections::BTreeSet::new();
-    if events.len() > 65_536 {
-        return Err("more than 65536 attributed events".into());
+    let event_limit = if byte_limit > 8 * 1024 * 1024 {
+        1_000_000
+    } else {
+        65_536
+    };
+    if events.len() > event_limit {
+        return Err(format!("more than {event_limit} attributed events"));
     }
     for event in events {
         let payload = serde_json::to_string(&event.fields).map_err(|error| error.to_string())?;
@@ -485,8 +499,10 @@ fn validate_events(
             return Err("malformed, excessive or uncorrelated attributed event".into());
         }
         bytes += event.name.len() + payload.len();
-        if bytes > 8 * 1024 * 1024 {
-            return Err("attributed event details exceed 8 MiB".into());
+        if bytes > byte_limit {
+            return Err(format!(
+                "attributed event details exceed {byte_limit} bytes"
+            ));
         }
     }
     Ok(())
@@ -497,6 +513,15 @@ fn validate_unattributed_events(
     boundaries: &Boundaries,
     source: &Source,
 ) -> Result<(), String> {
+    validate_unattributed_events_with_limit(events, boundaries, source, 8 * 1024 * 1024)
+}
+
+fn validate_unattributed_events_with_limit(
+    events: &[UnattributedEvent],
+    boundaries: &Boundaries,
+    source: &Source,
+    byte_limit: usize,
+) -> Result<(), String> {
     if !events.is_empty()
         && source.clock_domain.as_deref() != Some(boundaries.clock_domain.as_str())
     {
@@ -504,8 +529,15 @@ fn validate_unattributed_events(
     }
     let mut bytes = 0usize;
     let mut ids = std::collections::BTreeSet::new();
-    if events.len() > 65_536 {
-        return Err("more than 65536 retained non-exclusive events".into());
+    let event_limit = if byte_limit > 8 * 1024 * 1024 {
+        1_000_000
+    } else {
+        65_536
+    };
+    if events.len() > event_limit {
+        return Err(format!(
+            "more than {event_limit} retained non-exclusive events"
+        ));
     }
     for event in events {
         let payload = serde_json::to_string(&event.fields).map_err(|error| error.to_string())?;
@@ -537,8 +569,10 @@ fn validate_unattributed_events(
             return Err("malformed or falsely classified retained non-exclusive event".into());
         }
         bytes += event.name.len() + payload.len();
-        if bytes > 8 * 1024 * 1024 {
-            return Err("retained non-exclusive event details exceed 8 MiB".into());
+        if bytes > byte_limit {
+            return Err(format!(
+                "retained non-exclusive event details exceed {byte_limit} bytes"
+            ));
         }
     }
     Ok(())
@@ -670,6 +704,8 @@ pub(super) fn publish(
     super::write_json(&session.dir.join("agent-turns.json"), &raw_boundaries)?;
     let mut collectors = std::collections::BTreeMap::new();
     let mut observed_operations = Vec::new();
+    let mut operation_pages = None;
+    let mut operation_sequence = 0usize;
     for adapter in session.adapters.clone() {
         let boundaries = if adapter.supports_phase_enriched_turn_attribution() {
             &phase_boundaries
@@ -686,19 +722,71 @@ pub(super) fn publish(
             .validate_turn_artifacts(session)
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
         let source = adapter.turn_source(session);
-        validate_events(&events, boundaries, &source)
+        let total_event_bytes = events
+            .iter()
+            .try_fold(0usize, |total, event| {
+                let size = serde_json::to_vec(event)
+                    .map_err(|error| error.to_string())?
+                    .len();
+                total
+                    .checked_add(size)
+                    .ok_or_else(|| "turn event size overflow".to_owned())
+            })?
+            .checked_add(
+                unattributed_events
+                    .iter()
+                    .try_fold(0usize, |total, event| {
+                        let size = serde_json::to_vec(event)
+                            .map_err(|error| error.to_string())?
+                            .len();
+                        total
+                            .checked_add(size)
+                            .ok_or_else(|| "turn event size overflow".to_owned())
+                    })?,
+            )
+            .ok_or("turn event size overflow")?;
+        let paged = adapter.id() == "landlock"
+            && (events.len() + unattributed_events.len() > 1024
+                || total_event_bytes > 2 * 1024 * 1024);
+        if paged {
+            validate_events_with_limit(&events, boundaries, &source, 256 * 1024 * 1024)
+                .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
+            validate_unattributed_events_with_limit(
+                &unattributed_events,
+                boundaries,
+                &source,
+                256 * 1024 * 1024,
+            )
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
-        validate_unattributed_events(&unattributed_events, boundaries, &source)
-            .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
+        } else {
+            validate_events(&events, boundaries, &source)
+                .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
+            validate_unattributed_events(&unattributed_events, boundaries, &source)
+                .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
+        }
         validate_event_partition(&events, &unattributed_events, &source)
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
-        for event in &events {
-            observed_operations.push(serde_json::json!({
-                "id":format!("observed-{}", observed_operations.len() + 1),
+        let first_operation = operation_sequence;
+        operation_sequence = operation_sequence
+            .checked_add(events.len())
+            .ok_or("observed operation count overflow")?;
+        let operations = events.iter().enumerate().map(|(index, event)| {
+            serde_json::json!({
+                "id":format!("observed-{}", first_operation + index + 1),
                 "turn":event.turn,
                 "kind":"other",
                 "evidence":"observed",
-            }));
+            })
+        });
+        if paged {
+            operation_pages = Some(
+                crate::collectors::adapters::landlock::implementation::publish_operation_pages(
+                    &session.dir,
+                    operations,
+                )?,
+            );
+        } else {
+            observed_operations.extend(operations);
         }
         let accepted = observations
             .iter()
@@ -732,15 +820,36 @@ pub(super) fn publish(
                 adapter.id()
             ));
         }
-        collectors.insert(adapter.id(), serde_json::json!({
+        let mut collector = serde_json::json!({
             "status":if observations.is_empty() && events.is_empty() && unattributed_events.is_empty() {"unavailable"} else {"partial"},
-            "observations":observations,"events":events,"unattributed_events":unattributed_events,
+            "observations":observations,
             "source_evidence":source,
             "event_coverage":{"accepted_events":events.len(),"turns_with_events":events.iter().map(|event|event.turn).collect::<std::collections::BTreeSet<_>>().len()},
             "retained_event_coverage":{"decoded_events":source.events_observed,"accepted_events":events.len(),"non_exclusive_events":unattributed_events.len(),"crosses_turn_boundary":unattributed_events.iter().filter(|event|matches!(event.reason,UnattributedReason::CrossesTurnBoundary)).count()},
             "coverage":{"accepted_intervals":if adapter.turn_observations_are_aggregated() {None} else {Some(accepted)},"unattributed_intervals":unattributed_interval_count(adapter.turn_observations_are_aggregated(), source.intervals_observed, accepted),"turns_with_observations":turns_seen,"total_turns":boundaries.total_turns},
             "limitations":"Only complete same-clock intervals wholly inside a raw lifecycle turn or a validated adapter-declared outer edge envelope are exclusive per-turn evidence. Crossing or interior-gap events are retained separately without invented allocation; absent observations are unavailable, never zero.",
-        }));
+        });
+        if paged {
+            let entries = events
+                .iter()
+                .map(|event| serde_json::json!({"partition":"assigned","event":event}))
+                .chain(
+                    unattributed_events
+                        .iter()
+                        .map(|event| serde_json::json!({"partition":"retained","event":event})),
+                );
+            collector["event_pages"] =
+                crate::collectors::adapters::landlock::implementation::publish_turn_pages(
+                    &session.dir,
+                    entries,
+                )?;
+            collector["events"] = serde_json::json!([]);
+            collector["unattributed_events"] = serde_json::json!([]);
+        } else {
+            collector["events"] = serde_json::json!(events);
+            collector["unattributed_events"] = serde_json::json!(unattributed_events);
+        }
+        collectors.insert(adapter.id(), collector);
     }
     super::write_json(
         &session.dir.join("turn-measurements.json"),
@@ -781,6 +890,7 @@ pub(super) fn publish(
             "status":"partial",
             "semantic_operations":semantic_operations,
             "observed_operations":observed_operations,
+            "observed_operation_pages":operation_pages,
             "unassigned_proxy_observations":proxy_observations,
             "limitations":"Semantic operations are emitted only by an adapter. Collector events are observed effects, and provider-proxy wall-clock observations remain unassigned unless an adapter supplied an explicit causal link. This document does not establish intent, completeness, isolation, or task correctness.",
         }),

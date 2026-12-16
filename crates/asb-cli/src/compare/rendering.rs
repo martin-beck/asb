@@ -65,6 +65,7 @@ pub(super) fn agent_report_files(prepared: &PreparedReport) -> Vec<String> {
     std::iter::once("agent-turn-report.html".into())
         .chain(landlock_report_file(prepared))
         .chain(apparmor_detail_files(prepared))
+        .chain(landlock_detail_files(prepared))
         .chain(turn_graph_files(prepared))
         .chain(agent_report_plans(prepared).into_iter().flat_map(|plan| {
             std::iter::once(plan.report_file).chain(
@@ -74,6 +75,69 @@ pub(super) fn agent_report_files(prepared: &PreparedReport) -> Vec<String> {
             )
         }))
         .collect()
+}
+
+fn landlock_detail_files(prepared: &PreparedReport) -> Vec<String> {
+    let mut files = Vec::new();
+    for (row_index, row) in prepared.data.rows.iter().enumerate() {
+        if usable_collector_document(&row.collector_documents, "landlock", "landlock-analysis")
+            .is_none_or(|document| {
+                document["collector"] != "landlock"
+                    || matches!(document["status"].as_str(), Some("failed" | "unavailable"))
+            })
+            || !row
+                .collector_documents
+                .contains_key("landlock-page-directory")
+        {
+            continue;
+        }
+        for (kind, manifest) in [
+            (
+                "candidate",
+                row.collector_documents
+                    .get("landlock-analysis")
+                    .and_then(|value| value.get("candidate_event_pages")),
+            ),
+            (
+                "turn",
+                row.collector_documents
+                    .get("turn-measurements")
+                    .and_then(|value| value["collectors"]["landlock"].get("event_pages")),
+            ),
+        ] {
+            if let Some(pages) = manifest.and_then(|value| value["pages"].as_array()) {
+                for page in 0..pages.len() {
+                    files.push(format!("landlock-{kind}-{row_index}-{page}.html"));
+                }
+            }
+        }
+    }
+    files
+}
+
+fn write_landlock_detail_pages(
+    stage: &Path,
+    row_index: usize,
+    kind: &str,
+    directory: &Path,
+    manifest: &Value,
+) -> Result<(), Error> {
+    let mut page_index = 0usize;
+    crate::collectors::adapters::landlock::implementation::visit_pages(directory, manifest, |events| {
+        let mut html = String::from(HTML_HEAD);
+        html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Time-window attribution does not establish causality.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Partition</th><th>Turn</th><th>Event evidence</th></tr></thead><tbody>");
+        for entry in events {
+            let event = entry.get("event").unwrap_or(entry);
+            html.push_str(&format!("<tr><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>", escape(entry["partition"].as_str().unwrap_or("candidate")), report_u64(&event["turn"]), escape(&serde_json::to_string(event).unwrap_or_default())));
+        }
+        html.push_str("</tbody></table><nav>");
+        if page_index > 0 { html.push_str(&format!("<a href=\"landlock-{kind}-{row_index}-{}.html\">Previous page</a> ", page_index - 1)); }
+        if page_index + 1 < manifest["pages"].as_array().map_or(0, Vec::len) { html.push_str(&format!("<a href=\"landlock-{kind}-{row_index}-{}.html\">Next page</a>", page_index + 1)); }
+        html.push_str("</nav></main></body></html>");
+        fs::write(stage.join(format!("landlock-{kind}-{row_index}-{page_index}.html")), html).map_err(|error| error.to_string())?;
+        page_index += 1;
+        Ok(())
+    }).map_err(Error::Input)
 }
 
 pub(super) fn apparmor_detail_page_files(prepared: &PreparedReport) -> Vec<String> {
@@ -483,7 +547,7 @@ pub(super) fn render(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         "results_directory": if single { json!(parent) } else { json!(sweep_results) },
         "comparison_directory": prepared.data.request.comparison_dir,
         "report": "report.html",
-        "agent_reports": agent_report_files(prepared).into_iter().filter(|name| name.ends_with(".html") && name != "agent-turn-report.html" && name != "landlock-analysis-report.html" && !name.starts_with("apparmor-details-")).collect::<Vec<_>>(),
+        "agent_reports": agent_report_files(prepared).into_iter().filter(|name| name.ends_with(".html") && name != "agent-turn-report.html" && name != "landlock-analysis-report.html" && !name.starts_with("apparmor-details-") && !name.starts_with("landlock-candidate-") && !name.starts_with("landlock-turn-")).collect::<Vec<_>>(),
         "agent_turn_report": "agent-turn-report.html",
         "landlock_analysis_report": landlock_report_file(prepared),
         "concurrency_report": concurrency::REPORT_FILE,
@@ -589,6 +653,38 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 "<h3>{}</h3>",
                 escape(document["collector"].as_str().unwrap_or("Landlock"))
             ));
+            if document["collector"] == "landlock"
+                && !matches!(document["status"].as_str(), Some("failed" | "unavailable"))
+                && let Some(directory) = row
+                    .collector_documents
+                    .get("landlock-page-directory")
+                    .and_then(Value::as_str)
+            {
+                for (kind, manifest) in [
+                    ("candidate", document.get("candidate_event_pages")),
+                    (
+                        "turn",
+                        turn_document
+                            .and_then(|value| value["collectors"]["landlock"].get("event_pages")),
+                    ),
+                ] {
+                    if let Some(manifest) = manifest {
+                        write_landlock_detail_pages(
+                            stage,
+                            row_index,
+                            kind,
+                            Path::new(directory),
+                            manifest,
+                        )?;
+                        if manifest["pages"]
+                            .as_array()
+                            .is_some_and(|pages| !pages.is_empty())
+                        {
+                            html.push_str(&format!("<p><a href=\"landlock-{kind}-{row_index}-0.html\">Browse all {kind} event pages</a> ({} events).</p>", report_u64(&manifest["events"])));
+                        }
+                    }
+                }
+            }
             if document["collector"] == "landlock" {
                 let status = row
                     .collector_documents
@@ -621,7 +717,21 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 })
                 .flatten();
             let legacy_events = document["candidate_interface_events"].as_array();
-            let typed_events = typed_collector.and_then(|collector| collector["events"].as_array());
+            let typed_events = typed_collector
+                .filter(|collector| collector.get("event_pages").is_none())
+                .and_then(|collector| collector["events"].as_array());
+            let paged_turn_summary = match (
+                typed_collector.and_then(|collector| collector.get("event_pages")),
+                row.collector_documents
+                    .get("landlock-page-directory")
+                    .and_then(Value::as_str),
+            ) {
+                (Some(manifest), Some(directory)) => Some(landlock_paged_turn_summaries(
+                    Path::new(directory),
+                    manifest,
+                )?),
+                _ => None,
+            };
             // Older collector receipts contain a richer standalone event document.
             // Current core receipts publish the typed, per-turn event document instead.
             let events = legacy_events
@@ -638,7 +748,10 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             html.push_str(&format!(
                 "<p>Captured hook events: {}. Candidate interface events: {}.</p>",
                 captured_events.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
-                events.map_or(0, Vec::len)
+                document["candidate_event_pages"]["events"]
+                    .as_u64()
+                    .map(|n| n as usize)
+                    .unwrap_or_else(|| events.map_or(0, Vec::len))
             ));
             if let Some(coverage) = document.get("coverage") {
                 let qualification = landlock_qualification(document, coverage);
@@ -669,17 +782,20 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 apparmor_events,
                 typed_apparmor.and_then(|collector| collector["observations"].as_array()),
                 row.collector_documents.get("operation-events"),
+                paged_turn_summary,
             ));
-            html.push_str(&render_landlock_event_attribution(
-                typed_collector,
-                turn_document,
-                turn_collector,
-                document["collector"] == "landlock"
-                    && row
-                        .collector_documents
-                        .get("landlock-raw-verification")
-                        .is_some_and(|verification| verification["status"] == "verified"),
-            ));
+            if typed_collector.is_none_or(|collector| collector.get("event_pages").is_none()) {
+                html.push_str(&render_landlock_event_attribution(
+                    typed_collector,
+                    turn_document,
+                    turn_collector,
+                    document["collector"] == "landlock"
+                        && row
+                            .collector_documents
+                            .get("landlock-raw-verification")
+                            .is_some_and(|verification| verification["status"] == "verified"),
+                ));
+            }
             html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Subsystem</th><th>Object</th><th>Actor</th><th>Source provenance</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
             for event in events.into_iter().flatten() {
                 let fields = event.get("fields").unwrap_or(event);
@@ -726,8 +842,13 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             ));
             }
             html.push_str("</tbody></table></div>");
-            if let Some(turns) = typed_events {
-                html.push_str(&format!("<p>Exclusively attributed completed-turn events: {}. See agent-turn-report.html for full per-turn and retained boundary evidence.</p>", turns.len()));
+            if let Some(collector) = typed_collector {
+                let count = collector["event_coverage"]["accepted_events"]
+                    .as_u64()
+                    .or_else(|| typed_events.map(|turns| turns.len() as u64));
+                if let Some(count) = count {
+                    html.push_str(&format!("<p>Exclusively attributed completed-turn events: {count}. See agent-turn-report.html for per-turn and retained boundary evidence.</p>"));
+                }
             }
         }
         if landlock.is_none() && diagnostic.is_none() {
@@ -736,6 +857,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 apparmor_events,
                 typed_apparmor.and_then(|collector| collector["observations"].as_array()),
                 row.collector_documents.get("operation-events"),
+                None,
             ));
         }
         html.push_str(&render_apparmor_section(
@@ -920,18 +1042,38 @@ struct LandlockTurnSummary {
     apparmor_rules: BTreeMap<String, usize>,
 }
 
+type PagedTurnSummary = BTreeMap<u64, (usize, BTreeMap<String, usize>)>;
+
 fn render_landlock_turn_section(
     events: Option<&Vec<serde_json::Value>>,
     apparmor_events: Option<&Vec<serde_json::Value>>,
     apparmor_observations: Option<&Vec<serde_json::Value>>,
     operation_document: Option<&serde_json::Value>,
+    paged_turn_summary: Option<PagedTurnSummary>,
 ) -> String {
-    let per_turn = landlock_turn_summaries(
+    let mut per_turn = landlock_turn_summaries(
         events,
         apparmor_events,
         apparmor_observations,
         operation_document,
     );
+    let has_events = paged_turn_summary.is_some() || events.is_some();
+    if let Some(paged) = paged_turn_summary {
+        for (turn, (event_count, elements)) in paged {
+            if let Some(summary) = per_turn.iter_mut().find(|summary| summary.turn == turn) {
+                summary.event_count = event_count;
+                summary.elements = elements;
+            } else {
+                per_turn.push(LandlockTurnSummary {
+                    turn,
+                    event_count,
+                    elements,
+                    ..Default::default()
+                });
+            }
+        }
+        per_turn.sort_by_key(|summary| summary.turn);
+    }
     if per_turn.is_empty() {
         return "<p>Per-turn semantic and interface attribution is unavailable: this run did not retain completed turn operation or attributed event evidence.</p>".into();
     }
@@ -949,7 +1091,7 @@ fn render_landlock_turn_section(
                 .collect::<Vec<_>>()
                 .join(" &rarr; ")
         };
-        let elements = if events.is_none() {
+        let elements = if !has_events {
             "Unavailable".into()
         } else if summary.elements.is_empty() {
             "None observed".into()
@@ -973,13 +1115,48 @@ fn render_landlock_turn_section(
         };
         html.push_str(&format!(
             "<tr><td>{}</td><td>{operations}</td><td>{}</td><td>{elements}</td><td>{}</td><td>{}</td><td>{rules}</td></tr>",
-            summary.turn, if events.is_some() { summary.event_count.to_string() } else { "Unavailable".into() },
+            summary.turn, if has_events { summary.event_count.to_string() } else { "Unavailable".into() },
             summary.apparmor_audit_attempts.map_or_else(|| "Unavailable".into(), |count| count.to_string()),
             summary.apparmor_events.map_or_else(|| "Unavailable".into(), |count| count.to_string())
         ));
     }
     html.push_str("</tbody></table></div>");
     html
+}
+
+fn landlock_paged_turn_summaries(
+    directory: &Path,
+    manifest: &Value,
+) -> Result<PagedTurnSummary, Error> {
+    let mut summaries = BTreeMap::<u64, (usize, BTreeMap<String, usize>)>::new();
+    crate::collectors::adapters::landlock::implementation::visit_pages(
+        directory,
+        manifest,
+        |entries| {
+            for entry in entries
+                .iter()
+                .filter(|entry| entry["partition"] == "assigned")
+            {
+                let event = &entry["event"];
+                let turn = event["turn"]
+                    .as_u64()
+                    .ok_or("paged Landlock event turn missing")?;
+                let summary = summaries.entry(turn).or_default();
+                summary.0 += 1;
+                for element in event["fields"]["interfaces"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    *summary.1.entry(element.to_owned()).or_default() += 1;
+                }
+            }
+            Ok(())
+        },
+    )
+    .map_err(Error::Input)?;
+    Ok(summaries)
 }
 
 fn landlock_turn_summaries(
@@ -1362,6 +1539,9 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                     .map(Vec::as_slice)
                     .unwrap_or_default();
                 html.push_str(&format!("<h3>{}</h3>", escape(collector)));
+                if data.get("event_pages").is_some() {
+                    html.push_str("<p>Complete validated event details are available as pages in the Landlock interface analysis report.</p>");
+                }
                 html.push_str(&format!(
                     "<p>Status: {}. Source and coverage: {}</p>",
                     escape(data["status"].as_str().unwrap_or("unavailable")),
@@ -1372,7 +1552,8 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                         .unwrap_or_default()
                     )
                 ));
-                if samples.is_empty()
+                if data.get("event_pages").is_none()
+                    && samples.is_empty()
                     && data["events"].as_array().is_none_or(Vec::is_empty)
                     && data["unattributed_events"]
                         .as_array()
@@ -1381,7 +1562,9 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                     html.push_str(
                         "<p>Unavailable: no uniquely attributed observations or events.</p>",
                     );
-                } else if samples.is_empty() && data["events"].as_array().is_none_or(Vec::is_empty)
+                } else if data.get("event_pages").is_none()
+                    && samples.is_empty()
+                    && data["events"].as_array().is_none_or(Vec::is_empty)
                 {
                     html.push_str("<p>Exclusive per-turn attribution is unavailable; retained non-exclusive collector evidence is available below.</p>");
                 }
@@ -2117,11 +2300,38 @@ mod tests {
             ],
             "unassigned_proxy_observations":[{"kind":"tool.call"}]
         });
-        let html = render_landlock_turn_section(Some(&events), None, None, Some(&operations));
+        let html = render_landlock_turn_section(Some(&events), None, None, Some(&operations), None);
         assert!(html.contains("Per-turn semantic operations and Landlock-restrictable elements"));
         assert!(html.contains("<code>filesystem.read</code>"));
         assert!(html.contains("<code>landlock_access_fs_read_file</code> (1)"));
         assert!(!html.contains("tool.call"));
+    }
+
+    #[test]
+    fn paged_landlock_turn_summary_keeps_semantics_and_does_not_count_retained_events() {
+        let root = std::env::temp_dir().join(format!(
+            "asb-paged-report-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let entries = vec![
+            json!({"partition":"assigned","event":{"turn":7,"fields":{"interfaces":["landlock_access_fs_read_file"]}}}),
+            json!({"partition":"assigned","event":{"turn":7,"fields":{"interfaces":["landlock_access_fs_read_file"]}}}),
+            json!({"partition":"retained","event":{"turn":7,"fields":{"interfaces":["landlock_access_fs_write_file"]}}}),
+        ];
+        let manifest = crate::collectors::adapters::landlock::implementation::publish_turn_pages(
+            &root,
+            entries.into_iter(),
+        )
+        .unwrap();
+        let summary = landlock_paged_turn_summaries(&root, &manifest).unwrap();
+        let operations =
+            json!({"status":"partial","semantic_operations":[{"turn":7,"kind":"filesystem.read"}]});
+        let html = render_landlock_turn_section(None, None, None, Some(&operations), Some(summary));
+        assert!(html.contains("<code>filesystem.read</code>"));
+        assert!(html.contains("<code>landlock_access_fs_read_file</code> (2)"));
+        assert!(!html.contains("landlock_access_fs_write_file"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2141,7 +2351,7 @@ mod tests {
         assert_eq!(summaries[0].apparmor_rules["/tmp/* r,"], 1);
         assert_eq!(summaries[1].event_count, 0);
         assert_eq!(summaries[1].apparmor_rules["/tmp/* w,"], 1);
-        let html = render_landlock_turn_section(Some(&landlock), Some(&apparmor), None, None);
+        let html = render_landlock_turn_section(Some(&landlock), Some(&apparmor), None, None, None);
         assert!(html.contains("<code>landlock_access_fs_read_file</code> (1)"));
         assert!(html.contains("<code>/tmp/* r,</code> (1)"));
     }
@@ -2155,7 +2365,8 @@ mod tests {
         let summaries = landlock_turn_summaries(None, Some(&details), Some(&observations), None);
         assert_eq!(summaries[0].apparmor_events, Some(1));
         assert_eq!(summaries[0].apparmor_audit_attempts, Some(52));
-        let html = render_landlock_turn_section(None, Some(&details), Some(&observations), None);
+        let html =
+            render_landlock_turn_section(None, Some(&details), Some(&observations), None, None);
         assert!(html.contains("AppArmor audit attempts (time window)"));
         assert!(html.contains("<td>52</td><td>1</td>"));
     }
