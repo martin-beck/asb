@@ -1303,7 +1303,10 @@ mod disabled_turn_tests {
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-landlock-turn-error-")
                 .unwrap();
         let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let Ok(boot) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") else {
+            // Attribution is intentionally unavailable without an independent boot witness.
+            return;
+        };
         let clock = turns::KernelMonotonicClock::new(boot.trim(), 0, 0).unwrap();
         let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
             "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
