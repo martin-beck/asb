@@ -16,6 +16,9 @@ the complain-mode profile and therefore may weaken confinement. Only perform
 such runs inside an isolated disposable environment, and explicitly acknowledge
 that choice with `ASB_APPARMOR_DISPOSABLE=1`. This collector is measurement,
 not a sandbox or security boundary.
+For snapshot workloads the container remains unconfined for snapshot setup;
+the stopped agent principal transitions to the complain profile separately,
+and collection fails if the running principal's profile cannot be verified.
 The root profile is checked once at launch. Later task transitions, replacement
 of loaded policy, and global mode changes are not continuously verified. The
 loaded profile's rules are not attested by its name; an administrator must not
