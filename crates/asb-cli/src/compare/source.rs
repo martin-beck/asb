@@ -1800,15 +1800,27 @@ pub(super) fn load_collectors(
             }
         }
     }
-    if let Some(analysis) = documents.get("landlock-analysis")
+    if let Some(analysis) = documents.get("landlock-analysis").cloned()
         && !matches!(analysis["status"].as_str(), Some("failed" | "unavailable"))
     {
         let status = crate::collectors::adapters::landlock::verify_report_details(
             measurement_dir,
-            analysis,
+            &analysis,
             documents.get("turn-measurements"),
         )
         .map_err(|error| Error::Input(format!("Landlock report validation failed: {error}")))?;
+        if analysis.get("candidate_event_pages").is_some()
+            || documents.get("turn-measurements").is_some_and(|document| {
+                document["collectors"]["landlock"]
+                    .get("event_pages")
+                    .is_some()
+            })
+        {
+            documents.insert(
+                "landlock-page-directory".into(),
+                serde_json::json!(measurement_dir),
+            );
+        }
         documents.insert(
             "landlock-raw-verification".into(),
             serde_json::json!({"status":status}),
