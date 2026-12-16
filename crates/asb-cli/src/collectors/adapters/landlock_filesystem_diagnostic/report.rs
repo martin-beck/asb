@@ -369,7 +369,17 @@ pub(crate) fn verify_report_details(
         let collectors = document["collectors"]
             .as_object()
             .ok_or("turn collectors missing")?;
-        detail::verify_operations(directory, manifest, assigned_events(), inline, collectors)?;
+        let order = operations["observed_collector_order"]
+            .as_array()
+            .ok_or("observed collector order missing")?;
+        detail::verify_operations(
+            directory,
+            manifest,
+            assigned_events(),
+            inline,
+            collectors,
+            order,
+        )?;
     }
     Ok("verified")
 }
@@ -570,9 +580,22 @@ mod tests {
         document["collectors"]["test-other"] = json!({"events":[{"turn":1}]});
         let operations = assigned.iter().enumerate().map(|(index, event)| json!({"id":format!("observed-{}", index + 1),"turn":event["turn"],"kind":"other","evidence":"observed"})).collect::<Vec<_>>();
         let manifest = detail::publish_operations(&root, operations.iter().cloned()).unwrap();
+        document["collectors"]["z-first"] = json!({"events":[]});
         fs::write(
             root.join("operation-events.json"),
-            json!({"observed_operation_pages":manifest,"observed_operations":[{"id":"observed-2","turn":1,"kind":"other","evidence":"observed"}]}).to_string(),
+            json!({"observed_operation_pages":manifest,"observed_collector_order":["z-first","landlock","test-other"],"observed_operations":[{"id":"observed-2","turn":1,"kind":"other","evidence":"observed"}]}).to_string(),
+        ).unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "verified"
+        );
+        document["collectors"]
+            .as_object_mut()
+            .unwrap()
+            .remove("z-first");
+        fs::write(
+            root.join("operation-events.json"),
+            json!({"observed_operation_pages":manifest,"observed_collector_order":["landlock","test-other"],"observed_operations":[{"id":"observed-2","turn":1,"kind":"other","evidence":"observed"}]}).to_string(),
         )
         .unwrap();
         assert_eq!(
@@ -581,7 +604,7 @@ mod tests {
         );
         fs::write(
             root.join("operation-events.json"),
-            json!({"observed_operation_pages":manifest,"observed_operations":[{"id":"observed-1","turn":1,"kind":"other","evidence":"observed"}]}).to_string(),
+            json!({"observed_operation_pages":manifest,"observed_collector_order":["landlock","test-other"],"observed_operations":[{"id":"observed-1","turn":1,"kind":"other","evidence":"observed"}]}).to_string(),
         ).unwrap();
         assert!(
             verify_report_details(&root, &analysis, Some(&document))
@@ -590,7 +613,7 @@ mod tests {
         );
         fs::write(
             root.join("operation-events.json"),
-            json!({"observed_operation_pages":manifest,"observed_operations":[{"id":"observed-2","turn":1,"kind":"other","evidence":"observed"}]}).to_string(),
+            json!({"observed_operation_pages":manifest,"observed_collector_order":["landlock","test-other"],"observed_operations":[{"id":"observed-2","turn":1,"kind":"other","evidence":"observed"}]}).to_string(),
         ).unwrap();
         document["collectors"]["test-other"]["events"][0]["turn"] = json!(2);
         assert!(

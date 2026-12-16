@@ -38,6 +38,7 @@ pub(crate) fn verify_operations(
     assigned: impl IntoIterator<Item = Result<Value, String>>,
     inline: &[Value],
     collectors: &serde_json::Map<String, Value>,
+    order: &[Value],
 ) -> Result<(), String> {
     let mut ids = std::collections::BTreeSet::new();
     for operation in inline {
@@ -49,6 +50,9 @@ pub(crate) fn verify_operations(
             .ok_or("invalid inline observed operation id")?;
         if !ids.insert(id) {
             return Err("duplicate inline observed operation id".into());
+        }
+        if operation["kind"] != "other" || operation["evidence"] != "observed" {
+            return Err("invalid inline observed operation fields".into());
         }
     }
     let mut assigned = assigned.into_iter();
@@ -92,21 +96,44 @@ pub(crate) fn verify_operations(
     {
         return Err("observed operation sequence has a gap".into());
     }
-    let mut inline_turns = inline.iter().map(|operation| operation["turn"].clone());
-    for (name, collector) in collectors {
+    let mut inline_operations = inline.iter();
+    let mut collector_names = std::collections::BTreeSet::new();
+    let mut expected_id = 1u64;
+    for name in order {
+        let name = name.as_str().ok_or("invalid observed collector order")?;
+        if !collector_names.insert(name) {
+            return Err("duplicate observed collector order entry".into());
+        }
+        let collector = collectors
+            .get(name)
+            .ok_or("observed collector order references unknown collector")?;
         if name == "landlock" {
+            if first.is_some_and(|id| id != expected_id) {
+                return Err("Landlock observed operations are out of collector order".into());
+            }
+            expected_id = expected_id
+                .checked_add(offset as u64)
+                .ok_or("observed operation count overflow")?;
             continue;
         }
         for event in collector["events"]
             .as_array()
             .ok_or("inline collector events missing")?
         {
-            if inline_turns.next().as_ref() != Some(&event["turn"]) {
+            let operation = inline_operations
+                .next()
+                .ok_or("inline observed operations incomplete")?;
+            if operation["turn"] != event["turn"]
+                || operation["id"] != format!("observed-{expected_id}")
+            {
                 return Err("inline observed operations differ from collector events".into());
             }
+            expected_id = expected_id
+                .checked_add(1)
+                .ok_or("observed operation count overflow")?;
         }
     }
-    if inline_turns.next().is_some() {
+    if collector_names.len() != collectors.len() || inline_operations.next().is_some() {
         return Err("inline observed operations differ from collector events".into());
     }
     Ok(())
@@ -282,7 +309,8 @@ mod tests {
             &manifest,
             events.iter().cloned().map(Ok),
             &[],
-            &serde_json::Map::new(),
+            &serde_json::Map::from_iter([("landlock".into(), json!({}))]),
+            &[json!("landlock")],
         )
         .unwrap();
         let mut changed = events.clone();
@@ -293,7 +321,8 @@ mod tests {
                 &manifest,
                 changed.into_iter().map(Ok),
                 &[],
-                &serde_json::Map::new()
+                &serde_json::Map::from_iter([("landlock".into(), json!({}))]),
+                &[json!("landlock")]
             )
             .is_err()
         );

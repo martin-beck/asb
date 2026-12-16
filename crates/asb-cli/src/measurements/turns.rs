@@ -704,9 +704,11 @@ pub(crate) fn publish(
     super::write_json(&session.dir.join("agent-turns.json"), &raw_boundaries)?;
     let mut collectors = std::collections::BTreeMap::new();
     let mut observed_operations = Vec::new();
+    let mut collector_order = Vec::new();
     let mut operation_pages = None;
     let mut operation_sequence = 0usize;
     for adapter in session.adapters.clone() {
+        collector_order.push(adapter.id());
         let boundaries = if adapter.supports_phase_enriched_turn_attribution() {
             &phase_boundaries
         } else {
@@ -891,6 +893,7 @@ pub(crate) fn publish(
             "semantic_operations":semantic_operations,
             "observed_operations":observed_operations,
             "observed_operation_pages":operation_pages,
+            "observed_collector_order":collector_order,
             "unassigned_proxy_observations":proxy_observations,
             "limitations":"Semantic operations are emitted only by an adapter. Collector events are observed effects, and provider-proxy wall-clock observations remain unassigned unless an adapter supplied an explicit causal link. This document does not establish intent, completeness, isolation, or task correctness.",
         }),
