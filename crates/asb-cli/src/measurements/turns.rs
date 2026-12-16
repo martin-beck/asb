@@ -668,7 +668,7 @@ fn unattributed_interval_count(
     (!aggregated).then(|| observed.saturating_sub(accepted))
 }
 
-pub(super) fn publish(
+pub(crate) fn publish(
     session: &mut super::Session,
     reported: Option<u64>,
     tool_calls: &[crate::proxy::tool_calls::ToolCall],

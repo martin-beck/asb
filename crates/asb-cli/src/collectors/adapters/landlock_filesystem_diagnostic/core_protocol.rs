@@ -14,7 +14,9 @@ use super::inventory::{Inventory, Subsystem};
 const MAGIC: u32 = 0x4153_4c4c; // "ASLL"
 const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 32;
-const MAX_FRAMES: usize = 65_536;
+// Keep decoded event storage bounded independently of the 64 MiB wire limit.
+// This accommodates paged evidence beyond the former 65,536-event limit.
+const MAX_EVENTS: usize = 100_000;
 pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
 const EVENT_BYTES: usize = 80;
 const FINAL_BYTES: usize = 48;
@@ -500,7 +502,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
             {
                 let hook_id = u16_at(body, 0)?;
                 if hook_id == 0
-                    || hooks.len() == MAX_FRAMES
+                    || hooks.len() == EXPECTED_HOOK_RECEIPTS
                     || hooks.insert(hook_id, hook_status(body[2])?).is_some()
                 {
                     return Err("invalid or duplicate Landlock CO-RE hook receipt".into());
@@ -512,8 +514,10 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     && hooks.len() == EXPECTED_HOOK_RECEIPTS
                     && body.len() == EVENT_BYTES =>
             {
-                if events.len() == MAX_FRAMES {
-                    return Err("Landlock CO-RE event limit exceeded".into());
+                if events.len() == MAX_EVENTS {
+                    return Err(format!(
+                        "Landlock CO-RE event limit exceeded ({MAX_EVENTS}); preserve the raw capture"
+                    ));
                 }
                 let entry_ns = u64_at(body, 24)?;
                 let exit_ns = u64_at(body, 32)?;
@@ -696,6 +700,31 @@ mod tests {
             Some(Operation::Capability(12))
         );
         assert_eq!(stream.integrity.ring_buffer_drops, 0);
+    }
+
+    #[test]
+    fn production_decoder_accepts_more_than_old_event_limit_and_rejects_excess() {
+        let mut bytes = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        let body = event();
+        for _ in 0..MAX_EVENTS {
+            sequence += 1;
+            bytes.extend(frame(2, 0, sequence, 30, &body));
+        }
+        let mut over_limit = bytes.clone();
+        over_limit.extend(frame(2, 0, sequence + 1, 30, &body));
+        over_limit.extend(frame(3, 0, sequence + 2, 31, &[0; FINAL_BYTES]));
+        assert!(
+            decode(&over_limit)
+                .unwrap_err()
+                .contains("event limit exceeded")
+        );
+        sequence += 1;
+        bytes.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(decoded.events.len(), MAX_EVENTS);
+        assert_eq!(decoded.events.last().unwrap().sequence, sequence - 1);
     }
 
     #[test]

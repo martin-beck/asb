@@ -35,8 +35,9 @@ pub(crate) fn publish_operations(
 pub(crate) fn verify_operations(
     directory: &Path,
     manifest: &Value,
-    assigned: &[Value],
+    assigned: impl IntoIterator<Item = Result<Value, String>>,
 ) -> Result<(), String> {
+    let mut assigned = assigned.into_iter();
     let mut offset = 0usize;
     let mut first = None;
     for_each_page_in(directory, manifest, Some(OPERATION_DIRECTORY), |page| {
@@ -49,8 +50,8 @@ pub(crate) fn verify_operations(
                 .ok_or("invalid Landlock observed operation id")?;
             let first_id = *first.get_or_insert(id);
             let event = assigned
-                .get(offset)
-                .ok_or("too many Landlock observed operations")?;
+                .next()
+                .ok_or("too many Landlock observed operations")??;
             if first_id.checked_add(offset as u64) != Some(id)
                 || operation["turn"] != event["turn"]
                 || operation["kind"] != "other"
@@ -62,7 +63,7 @@ pub(crate) fn verify_operations(
         }
         Ok(())
     })?;
-    if offset != assigned.len() {
+    if assigned.next().transpose()?.is_some() {
         return Err("Landlock observed operations incomplete".into());
     }
     Ok(())
@@ -233,10 +234,10 @@ mod tests {
         assert_eq!(count, events.len());
         let operations = (0..events.len()).map(|index| json!({"id":format!("observed-{}", index + 1),"turn":1,"kind":"other","evidence":"observed"})).collect::<Vec<_>>();
         let manifest = publish_operations(&root, operations.iter().cloned()).unwrap();
-        verify_operations(&root, &manifest, &events).unwrap();
+        verify_operations(&root, &manifest, events.iter().cloned().map(Ok)).unwrap();
         let mut changed = events.clone();
         changed[100]["turn"] = json!(2);
-        assert!(verify_operations(&root, &manifest, &changed).is_err());
+        assert!(verify_operations(&root, &manifest, changed.into_iter().map(Ok)).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

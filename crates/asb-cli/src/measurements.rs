@@ -573,6 +573,19 @@ mod lifecycle_fault_tests;
 mod collector_custody_tests;
 
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn set_test_adapters(
+        &mut self,
+        adapters: Vec<&'static dyn collectors::CollectorAdapter>,
+    ) {
+        self.adapters = adapters;
+    }
+    #[cfg(test)]
+    pub(crate) fn restore_test_execution_phase(&mut self, document: &serde_json::Value) {
+        self.execution_window
+            .borrow_mut()
+            .restore_test_phase(document);
+    }
     pub fn started_unix_ms(&self) -> u128 {
         self.started_unix_ms
     }

@@ -22,6 +22,7 @@ pub(crate) fn verify_report_details(
         return Ok("raw-capture-unavailable");
     };
     let stream = core_protocol::decode(&bytes)?;
+    drop(bytes);
     let inventory = inventory::Inventory::bundled()?;
     let events = stream
         .events
@@ -247,20 +248,36 @@ pub(crate) fn verify_report_details(
         return Err("Landlock turn windows, envelope or clock evidence differs from independently recorded boundaries".into());
     }
     drop(expected);
-    let mut assigned = Vec::new();
-    let mut unassigned = Vec::new();
-    for (id, usage) in &events {
-        if let Some(event) = usage.turn_event(*id, &inventory, &clock, &phase)? {
-            assigned.push(serde_json::to_value(event).map_err(|error| error.to_string())?);
-        }
-        if let Some(event) = usage.retained_turn_event(*id, &inventory, &clock, &phase)? {
-            unassigned.push(serde_json::to_value(event).map_err(|error| error.to_string())?);
-        }
-    }
+    let assigned_events = || {
+        events.iter().filter_map(|(id, usage)| {
+            usage
+                .turn_event(*id, &inventory, &clock, &phase)
+                .transpose()
+                .map(|event| {
+                    event.and_then(|event| {
+                        serde_json::to_value(event).map_err(|error| error.to_string())
+                    })
+                })
+        })
+    };
+    let retained_events = || {
+        events.iter().filter_map(|(id, usage)| {
+            usage
+                .retained_turn_event(*id, &inventory, &clock, &phase)
+                .transpose()
+                .map(|event| {
+                    event.and_then(|event| {
+                        serde_json::to_value(event).map_err(|error| error.to_string())
+                    })
+                })
+        })
+    };
     let collector = &document["collectors"]["landlock"];
     let derived_event_count = events.len();
-    drop(events);
-    drop(stream);
+    let mut assigned = assigned_events();
+    let mut unassigned = retained_events();
+    let mut assigned_count = 0usize;
+    let mut retained_count = 0usize;
     if let Some(manifest) = collector.get("event_pages") {
         if collector["events"]
             .as_array()
@@ -271,42 +288,65 @@ pub(crate) fn verify_report_details(
         {
             return Err("Landlock turn evidence mixes inline and paged events".into());
         }
-        let mut assigned_offset = 0usize;
-        let mut retained_offset = 0usize;
         let mut retained_started = false;
         detail::for_each_page_in(directory, manifest, Some("landlock-turn-details"), |page| {
             for entry in page {
                 match entry["partition"].as_str() {
                     Some("assigned") if !retained_started => {
-                        if assigned.get(assigned_offset) != Some(&entry["event"]) {
+                        if assigned.next().transpose()?.as_ref() != Some(&entry["event"]) {
                             return Err("Landlock assigned event differs from raw capture".into());
                         }
-                        assigned_offset += 1;
+                        assigned_count += 1;
                     }
                     Some("retained") => {
                         retained_started = true;
-                        if unassigned.get(retained_offset) != Some(&entry["event"]) {
+                        if unassigned.next().transpose()?.as_ref() != Some(&entry["event"]) {
                             return Err("Landlock retained event differs from raw capture".into());
                         }
-                        retained_offset += 1;
+                        retained_count += 1;
                     }
                     _ => return Err("invalid Landlock turn page partition or order".into()),
                 }
             }
             Ok(())
         })?;
-        if assigned_offset != assigned.len() || retained_offset != unassigned.len() {
+        if assigned.next().transpose()?.is_some() || unassigned.next().transpose()?.is_some() {
             return Err("Landlock paged partition incomplete".into());
         }
-    } else if collector["events"].as_array() != Some(&assigned)
-        || collector["unattributed_events"].as_array() != Some(&unassigned)
-    {
-        return Err(
-            "Landlock turn events do not exactly partition the raw candidate events".into(),
-        );
+    } else {
+        for (name, expected, count) in [
+            (
+                "events",
+                &mut assigned as &mut dyn Iterator<Item = Result<Value, String>>,
+                &mut assigned_count,
+            ),
+            (
+                "unattributed_events",
+                &mut unassigned as &mut dyn Iterator<Item = Result<Value, String>>,
+                &mut retained_count,
+            ),
+        ] {
+            for entry in collector[name]
+                .as_array()
+                .ok_or("Landlock inline turn events missing")?
+            {
+                if expected.next().transpose()?.as_ref() != Some(entry) {
+                    return Err(
+                        "Landlock turn events do not exactly partition the raw candidate events"
+                            .into(),
+                    );
+                }
+                *count += 1;
+            }
+            if expected.next().transpose()?.is_some() {
+                return Err(
+                    "Landlock turn events do not exactly partition the raw candidate events".into(),
+                );
+            }
+        }
     }
     if collector["source_evidence"]["events_observed"].as_u64() != Some(derived_event_count as u64)
-        || assigned.len() + unassigned.len() != derived_event_count
+        || assigned_count + retained_count != derived_event_count
     {
         return Err(
             "Landlock turn events do not exactly partition the raw candidate events".into(),
@@ -323,7 +363,7 @@ pub(crate) fn verify_report_details(
             .get("observed_operation_pages")
             .filter(|value| !value.is_null())
             .ok_or("Landlock observed operation pages missing")?;
-        detail::verify_operations(directory, manifest, &assigned)?;
+        detail::verify_operations(directory, manifest, assigned_events())?;
     }
     Ok("verified")
 }
