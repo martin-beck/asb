@@ -1,5 +1,6 @@
 """Network/runtime provenance and exact generated-file transformations."""
 import copy
+import io
 from pathlib import Path
 import sys
 import time
@@ -58,6 +59,24 @@ class RuntimeTests(unittest.TestCase):
             attrs,raw,canonical,_ = self.network()
             mutate(attrs)
             with self.subTest(mutation=mutate),self.assertRaises(MaterialError):
+                runtime.configuration(attrs,"main",raw["service_intent"]["main"],(raw,canonical))
+
+    def test_custom_daemon_exec_root_requires_matching_visible_network_namespace_mount(self):
+        attrs,raw,canonical,_ = self.network()
+        sandbox = "d" * 64
+        key = "/tmp/private-docker/exec/netns/" + sandbox[:12]
+        attrs["NetworkSettings"].update(SandboxID=sandbox,SandboxKey=key)
+        line = "275 30 0:7 net:[4026532196] " + key + " rw - nsfs nsfs rw\n"
+        with patch("builtins.open",return_value=io.StringIO(line)):
+            result = runtime.configuration(attrs,"main",raw["service_intent"]["main"],(raw,canonical))
+        self.assertEqual(result["network"]["SandboxKey"],{"owned_sandbox":"main"})
+        for candidate in [line.replace("net:[", "mnt:["),line.replace(" - nsfs nsfs", " - ext4 ext4"),
+                          line.replace(key, key + "-other"), ""]:
+            with self.subTest(candidate=candidate), patch("builtins.open",return_value=io.StringIO(candidate)):
+                with self.assertRaises(MaterialError):
+                    runtime.configuration(attrs,"main",raw["service_intent"]["main"],(raw,canonical))
+        with patch("builtins.open",side_effect=PermissionError):
+            with self.assertRaises(MaterialError):
                 runtime.configuration(attrs,"main",raw["service_intent"]["main"],(raw,canonical))
 
     def test_only_own_generated_host_line_gets_a_typed_address(self):
