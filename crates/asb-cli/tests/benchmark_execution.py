@@ -608,10 +608,11 @@ class ExecutionTests(unittest.TestCase):
 
         snapshot, _, _, snapshot_creation = self.workspace()
         snapshot.snapshot = True
-        with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"1"}):
-            with self.assertRaisesRegex(RUNTIME.ExecutionError, "incompatible"):
-                snapshot.__enter__()
-        self.assertEqual(snapshot_creation, [])
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot.snapshot_storage = Path(directory)
+            with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"1", "ASB_APPARMOR_DISPOSABLE":"1"}):
+                with snapshot: pass
+        self.assertEqual(snapshot_creation[0]["security_opt"], ["apparmor=unconfined"])
 
     def test_compose_apparmor_profile_requires_acknowledgment_and_no_conflicts(self):
         with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"1"}, clear=True):
@@ -624,8 +625,9 @@ class ExecutionTests(unittest.TestCase):
             for options in [["apparmor=unconfined"], ["apparmor=other"], "invalid"]:
                 with self.assertRaisesRegex(RUNTIME.ExecutionError, "conflicting"):
                     RUNTIME.apply_compose_apparmor_profile({"security_opt":options})
-            with self.assertRaisesRegex(RUNTIME.ExecutionError, "incompatible"):
-                RUNTIME.apply_compose_apparmor_profile({}, snapshot=True)
+            snapshot = {}
+            RUNTIME.apply_compose_apparmor_profile(snapshot, snapshot=True)
+            self.assertEqual(snapshot, {})
         with patch.dict(os.environ, {"ASB_APPARMOR_COMPLAIN_CONTAINER":"0"}, clear=True):
             service = {}
             RUNTIME.apply_compose_apparmor_profile(service)

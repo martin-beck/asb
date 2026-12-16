@@ -17,3 +17,7 @@ warnings = "deny"
 
 [workspace.lints.clippy]
 all = "deny"
+
+# Keep test-built binaries within the runtime bundler limit while retaining line tables.
+[profile.test]
+debug = 1

@@ -337,6 +337,18 @@ class HarborTests(unittest.TestCase):
             self.assertNotIn('device_cgroup_rules',main)
             self.assertNotIn('volumes',main)
 
+    def test_isolated_snapshot_with_apparmor_keeps_container_unconfined_for_setup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            storage = root / 'snapshot-storage'
+            storage.mkdir(mode=0o700)
+            env = {'ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED':'1',
+                   'ASB_APPARMOR_COMPLAIN_CONTAINER':'1', 'ASB_APPARMOR_DISPOSABLE':'1'}
+            with patch.dict('os.environ', env, clear=True):
+                result = subject.scoped_configuration({'services':{'main':{'image':'official'}}},
+                                                      'asb-fixture',root,root,snapshot_storage=storage)
+            self.assertEqual(result['services']['main']['security_opt'], ['apparmor=unconfined'])
+
     def test_snapshot_storage_is_attempt_scoped_and_replay_root_is_explicit(self):
         with tempfile.TemporaryDirectory(dir='/tmp') as directory:
             root = Path(directory).resolve()
