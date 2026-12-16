@@ -1,0 +1,449 @@
+//! Reconcile retained candidate and turn evidence against the bounded wire stream.
+use super::{core_protocol, coverage, inventory};
+use crate::measurements::turns::{self, Boundaries, KernelMonotonicClock};
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub(crate) fn verify_report_details(
+    directory: &Path,
+    analysis: &Value,
+    turn_document: Option<&Value>,
+) -> Result<&'static str, String> {
+    let Some(bytes) = crate::compare::read_landlock_capture(directory)? else {
+        return Ok("raw-capture-unavailable");
+    };
+    let stream = core_protocol::decode(&bytes)?;
+    let inventory = inventory::Inventory::bundled()?;
+    let events = stream
+        .events
+        .iter()
+        .filter_map(|event| {
+            event
+                .usage(&inventory)
+                .transpose()
+                .map(|result| result.map(|usage| (event.sequence, usage)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if analysis["captured_hook_events"].as_u64() != Some(stream.events.len() as u64) {
+        return Err("Landlock raw capture event count differs from analysis".into());
+    }
+    let expected = events
+        .iter()
+        .map(|(id, usage)| {
+            json!({
+                "id": id, "dispatcher": usage.dispatcher, "usage": usage,
+                "interfaces": usage.interfaces, "entry_kernel_ns": usage.entry_kernel_ns,
+                "exit_kernel_ns": usage.exit_kernel_ns, "observed_result": usage.observed_result,
+            })
+        })
+        .collect::<Vec<_>>();
+    if analysis["candidate_interface_events"].as_array() != Some(&expected) {
+        return Err("Landlock candidate events differ from raw capture".into());
+    }
+    let hooks = analysis["coverage"]["hooks"]
+        .as_array()
+        .ok_or("Landlock coverage hook receipts are missing")?;
+    if hooks.len() != stream.hooks.len() {
+        return Err("Landlock hook receipt count differs from raw capture".into());
+    }
+    for receipt in &stream.hooks {
+        let hook = hooks
+            .iter()
+            .find(|hook| {
+                hook["hook"]
+                    .as_str()
+                    .and_then(|name| core_protocol::hook_id(name).ok())
+                    == Some(receipt.hook_id)
+            })
+            .ok_or("Landlock hook coverage differs from raw capture")?;
+        let status = match receipt.status {
+            core_protocol::HookStatus::Attached => "attached",
+            core_protocol::HookStatus::Unsupported => "unsupported",
+            core_protocol::HookStatus::AttachFailed => "attach-failed",
+            core_protocol::HookStatus::VerifierRejected => "verifier-rejected",
+        };
+        if hook["state"] != status {
+            return Err("Landlock hook state differs from raw capture".into());
+        }
+    }
+    let unavailable = hooks
+        .iter()
+        .filter(|hook| hook["state"] != "attached")
+        .map(|hook| hook["hook"].clone())
+        .collect::<Vec<_>>();
+    if analysis["unavailable_hooks"].as_array() != Some(&unavailable) {
+        return Err("Landlock unavailable hook list differs from capture receipts".into());
+    }
+    let integrity = &analysis["coverage"]["integrity"];
+    for field in [
+        "ring_buffer_drops",
+        "correlation_overflows",
+        "unmatched_entries",
+        "lifecycle_gaps",
+        "reader_truncations",
+    ] {
+        if integrity[field].as_u64() != Some(0) {
+            return Err("Landlock integrity evidence differs from loss-free raw receipt".into());
+        }
+    }
+    let declared = inventory.declared_hooks();
+    let qualified_hooks = declared
+        .iter()
+        .map(|name| {
+            let id = core_protocol::hook_id(name)?;
+            let receipt = stream
+                .hooks
+                .iter()
+                .find(|receipt| receipt.hook_id == id)
+                .ok_or("Landlock declared hook is absent from raw receipts")?;
+            let state = match receipt.status {
+                core_protocol::HookStatus::Attached => coverage::HookQualification::Attached,
+                core_protocol::HookStatus::Unsupported => coverage::HookQualification::Unsupported,
+                core_protocol::HookStatus::AttachFailed => {
+                    coverage::HookQualification::AttachFailed
+                }
+                core_protocol::HookStatus::VerifierRejected => {
+                    coverage::HookQualification::VerifierRejected
+                }
+            };
+            Ok(coverage::HookCoverage {
+                hook: (*name).into(),
+                state,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let qualification = coverage::Coverage::new(
+        declared,
+        qualified_hooks,
+        coverage::Integrity {
+            ring_buffer_drops: Some(stream.integrity.ring_buffer_drops),
+            correlation_overflows: Some(stream.integrity.correlation_overflows),
+            unmatched_entries: Some(stream.integrity.unmatched_entries),
+            lifecycle_gaps: Some(stream.integrity.lifecycle_gaps),
+            reader_truncations: Some(stream.integrity.reader_truncations),
+            admission_precedes_execution: integrity["admission_precedes_execution"] == true,
+            root_clock_proven: integrity["root_clock_proven"] == true,
+            reader_drained: integrity["reader_drained"] == true,
+            classification_complete: integrity["classification_complete"] == true,
+        },
+        "",
+    );
+    if analysis["coverage"]["requested_hooks"] != json!(qualification.requested_hooks)
+        || analysis["coverage"]["hooks"] != json!(qualification.hooks)
+        || analysis["coverage"]["status"] != qualification.status
+        || analysis["status"] != qualification.status
+        || analysis["coverage"]["complete_for_declared_surface"]
+            != qualification.complete_for_declared_surface
+        || analysis["coverage"]["complete_for_available_surface"]
+            != qualification.complete_for_available_surface
+    {
+        return Err("Landlock coverage completeness or status differs from capture receipts and integrity evidence".into());
+    }
+    let Some(document) = turn_document.filter(|doc| doc["status"] == "observed") else {
+        return Ok("turn-evidence-unavailable");
+    };
+    let text = crate::compare::read_apparmor_evidence(directory, "agent-turns.json", 1024 * 1024)?;
+    let boundaries: Boundaries = serde_json::from_slice(&text)
+        .map_err(|error| format!("invalid Landlock turn boundaries: {error}"))?;
+    boundaries.validate(Some(boundaries.total_turns))?;
+    let (Some(seconds), Some(nanos), Some(_)) = (
+        boundaries.kernel_monotonic_offset_seconds,
+        boundaries.kernel_monotonic_offset_nanos,
+        &boundaries.kernel_monotonic_boot_domain,
+    ) else {
+        return Ok("turn-evidence-unavailable");
+    };
+    let clock =
+        KernelMonotonicClock::from_recorded_domain(boundaries.clock_domain.clone(), seconds, nanos)
+            .ok_or("Landlock turn clock offset invalid")?;
+    match std::fs::symlink_metadata(directory.join("execution-window.json")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok("turn-evidence-unavailable");
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect Landlock execution clock witness: {error}"
+            ));
+        }
+        Ok(_) => {}
+    }
+    let text =
+        crate::compare::read_apparmor_evidence(directory, "execution-window.json", 1024 * 1024)?;
+    let execution: Value = serde_json::from_slice(&text)
+        .map_err(|error| format!("invalid Landlock independent clock witness: {error}"))?;
+    let witness = json!({"boot_domain":boundaries.kernel_monotonic_boot_domain,
+        "offset_seconds":boundaries.kernel_monotonic_offset_seconds,
+        "offset_nanos":boundaries.kernel_monotonic_offset_nanos});
+    if execution["phase_clock_begin"].is_null() || execution["phase_clock_end"].is_null() {
+        return Ok("turn-evidence-unavailable");
+    }
+    if execution["phase_clock_begin"] != witness || execution["phase_clock_end"] != witness {
+        return Err(
+            "Landlock turn clock does not match independent execution clock witnesses".into(),
+        );
+    }
+    let controller = turns::controller_execution_envelope_from_document(&execution, &boundaries);
+    let envelope = controller
+        .clone()
+        .or_else(|| boundaries.edge_attribution_envelope.clone());
+    let phase = boundaries.with_edge_attribution_envelope(envelope.clone());
+    phase.validate(Some(boundaries.total_turns))?;
+    if document["clock_domain"] != boundaries.clock_domain
+        || document["collectors"]["landlock"]["source_evidence"]["clock_domain"]
+            != boundaries.clock_domain
+        || document["turns"] != json!(boundaries.turns)
+        || document["phase_enriched_turns"] != json!(phase.attribution_turns())
+        || document["adapter_edge_attribution_envelope"]
+            != json!(boundaries.edge_attribution_envelope)
+        || document["controller_execution_envelope"] != json!(controller)
+        || document["attribution_edge_envelope"] != json!(envelope)
+        || !document["phase_enrichment_applies_to"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "landlock"))
+    {
+        return Err("Landlock turn windows, envelope or clock evidence differs from independently recorded boundaries".into());
+    }
+    let mut assigned = Vec::new();
+    let mut unassigned = Vec::new();
+    for (id, usage) in &events {
+        if let Some(event) = usage.turn_event(*id, &inventory, &clock, &phase)? {
+            assigned.push(serde_json::to_value(event).map_err(|error| error.to_string())?);
+        }
+        if let Some(event) = usage.retained_turn_event(*id, &inventory, &clock, &phase)? {
+            unassigned.push(serde_json::to_value(event).map_err(|error| error.to_string())?);
+        }
+    }
+    let collector = &document["collectors"]["landlock"];
+    if collector["events"].as_array() != Some(&assigned)
+        || collector["unattributed_events"].as_array() != Some(&unassigned)
+        || collector["source_evidence"]["events_observed"].as_u64() != Some(events.len() as u64)
+        || assigned.len() + unassigned.len() != events.len()
+    {
+        return Err(
+            "Landlock turn events do not exactly partition the raw candidate events".into(),
+        );
+    }
+    Ok("verified")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(0x4153_4c4cu32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(kind.to_le_bytes());
+        bytes.extend(((32 + body.len()) as u32).to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(sequence.to_le_bytes());
+        bytes.extend(sequence.to_le_bytes());
+        bytes.extend(body);
+        bytes
+    }
+
+    fn fixture() -> (Vec<u8>, Value, Value, Value, Value) {
+        let inventory = inventory::Inventory::bundled().unwrap();
+        let mut bytes = frame(1, 1, &[]);
+        for id in 1..=33u16 {
+            let mut receipt = [0u8; 8];
+            receipt[..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(frame(4, u64::from(id) + 1, &receipt));
+        }
+        let mut event = [0u8; 80];
+        event[..2].copy_from_slice(&28u16.to_le_bytes());
+        event[2..4].copy_from_slice(&(-13i16).to_le_bytes());
+        event[4..8].copy_from_slice(&10u32.to_le_bytes());
+        event[8..12].copy_from_slice(&11u32.to_le_bytes());
+        event[16..24].copy_from_slice(&12u64.to_le_bytes());
+        event[24..32].copy_from_slice(&20u64.to_le_bytes());
+        event[32..40].copy_from_slice(&30u64.to_le_bytes());
+        event[40..42].copy_from_slice(&1u16.to_le_bytes());
+        event[48..56].copy_from_slice(&12u64.to_le_bytes());
+        bytes.extend(frame(2, 35, &event));
+        bytes.extend(frame(3, 36, &[0; 48]));
+        let stream = core_protocol::decode(&bytes).unwrap();
+        let usage = stream.events[0].usage(&inventory).unwrap().unwrap();
+        let hooks = inventory
+            .declared_hooks()
+            .into_iter()
+            .map(|hook| json!({"hook":hook,"state":"attached"}))
+            .collect::<Vec<_>>();
+        let analysis = json!({"status":"observed-complete","captured_hook_events":1,"coverage":{
+            "status":"observed-complete","requested_hooks":inventory.declared_hooks(),"hooks":hooks,
+            "complete_for_declared_surface":true,"complete_for_available_surface":true,"integrity":{
+            "ring_buffer_drops":0,"correlation_overflows":0,"unmatched_entries":0,
+            "lifecycle_gaps":0,"reader_truncations":0,"admission_precedes_execution":true,
+            "root_clock_proven":true,"reader_drained":true,"classification_complete":true}},"unavailable_hooks":[],
+            "candidate_interface_events":[{"id":35,"dispatcher":usage.dispatcher,"usage":usage,
+                "interfaces":usage.interfaces,"entry_kernel_ns":usage.entry_kernel_ns,
+                "exit_kernel_ns":usage.exit_kernel_ns,"observed_result":usage.observed_result}]});
+        let boundaries: Boundaries =
+            serde_json::from_value(json!({"schema_version":1,"clock":"CLOCK_MONOTONIC",
+            "clock_domain":"a".repeat(64),"kernel_monotonic_boot_domain":"b".repeat(64),
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":100}]}))
+            .unwrap();
+        let clock =
+            KernelMonotonicClock::from_recorded_domain(boundaries.clock_domain.clone(), 0, 0)
+                .unwrap();
+        let assigned = usage
+            .turn_event(35, &inventory, &clock, &boundaries)
+            .unwrap()
+            .unwrap();
+        let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":0,"offset_nanos":0});
+        let execution = json!({"phase_clock_begin":witness,"phase_clock_end":witness});
+        let document = json!({"status":"observed","clock_domain":boundaries.clock_domain,
+            "turns":boundaries.turns,"phase_enriched_turns":boundaries.turns,
+            "adapter_edge_attribution_envelope":null,"controller_execution_envelope":null,
+            "attribution_edge_envelope":null,"phase_enrichment_applies_to":["landlock"],
+            "collectors":{"landlock":{"events":[assigned],"unattributed_events":[],
+                "source_evidence":{"clock_domain":boundaries.clock_domain,"events_observed":1}}}});
+        (
+            bytes,
+            analysis,
+            serde_json::to_value(boundaries).unwrap(),
+            execution,
+            document,
+        )
+    }
+
+    #[test]
+    fn reconciles_capture_and_rejects_tampering_and_missing_evidence() {
+        let root = std::env::temp_dir().join(format!(
+            "asb-landlock-reconcile-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let (bytes, analysis, boundaries, execution, document) = fixture();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "raw-capture-unavailable"
+        );
+        fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, None).unwrap(),
+            "turn-evidence-unavailable"
+        );
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "verified"
+        );
+        let mut changed = document.clone();
+        changed["collectors"]["landlock"]["events"][0]["turn"] = json!(2);
+        assert!(verify_report_details(&root, &analysis, Some(&changed)).is_err());
+        changed = document.clone();
+        changed["collectors"]["landlock"]["events"] = json!([]);
+        assert!(verify_report_details(&root, &analysis, Some(&changed)).is_err());
+        let mut changed_analysis = analysis.clone();
+        changed_analysis["candidate_interface_events"][0]["observed_result"] = json!(0);
+        assert!(verify_report_details(&root, &changed_analysis, Some(&document)).is_err());
+        changed_analysis = analysis.clone();
+        changed_analysis["coverage"]["hooks"][0]["state"] = json!("unsupported");
+        assert!(verify_report_details(&root, &changed_analysis, Some(&document)).is_err());
+        changed_analysis = analysis.clone();
+        changed_analysis["coverage"]["status"] = json!("observed-partial");
+        assert!(verify_report_details(&root, &changed_analysis, Some(&document)).is_err());
+        changed_analysis = analysis.clone();
+        changed_analysis["coverage"]["complete_for_declared_surface"] = json!(false);
+        assert!(verify_report_details(&root, &changed_analysis, Some(&document)).is_err());
+        fs::remove_file(root.join("execution-window.json")).unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "turn-evidence-unavailable"
+        );
+        fs::write(
+            root.join("execution-window.json"),
+            json!({"phase_clock_begin":null,"phase_clock_end":null}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "turn-evidence-unavailable"
+        );
+        let mut changed_execution = execution.clone();
+        changed_execution["phase_clock_end"]["offset_seconds"] = json!(1);
+        fs::write(
+            root.join("execution-window.json"),
+            changed_execution.to_string(),
+        )
+        .unwrap();
+        assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
+        fs::write(root.join("landlock.stdout"), &bytes[..bytes.len() - 1]).unwrap();
+        assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unsupported_hook_cannot_claim_complete_declared_coverage() {
+        let root = std::env::temp_dir().join(format!(
+            "asb-landlock-unsupported-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let (mut bytes, mut analysis, boundaries, execution, document) = fixture();
+        bytes[32 + 32 + 2] = 2;
+        let hook_id = 1u16;
+        let hooks = analysis["coverage"]["hooks"].as_array_mut().unwrap();
+        let hook = hooks
+            .iter_mut()
+            .find(|hook| core_protocol::hook_id(hook["hook"].as_str().unwrap()).unwrap() == hook_id)
+            .unwrap();
+        hook["state"] = json!("unsupported");
+        analysis["unavailable_hooks"] = json!([hook["hook"].clone()]);
+        analysis["status"] = json!("observed-partial");
+        analysis["coverage"]["status"] = json!("observed-partial");
+        analysis["coverage"]["complete_for_declared_surface"] = json!(false);
+        fs::write(root.join("landlock.stdout"), bytes).unwrap();
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "verified"
+        );
+        analysis["status"] = json!("observed-complete");
+        analysis["coverage"]["status"] = json!("observed-complete");
+        analysis["coverage"]["complete_for_declared_surface"] = json!(true);
+        assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retains_and_verifies_events_outside_turns() {
+        let root = std::env::temp_dir().join(format!(
+            "asb-landlock-unassigned-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let (bytes, analysis, mut boundaries, execution, mut document) = fixture();
+        boundaries["turns"][0]["start_ns"] = json!(40);
+        document["turns"][0]["start_ns"] = json!(40);
+        document["phase_enriched_turns"][0]["start_ns"] = json!(40);
+        let event = document["collectors"]["landlock"]["events"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let mut unassigned = event;
+        unassigned.as_object_mut().unwrap().remove("turn");
+        unassigned["reason"] = json!("outside-completed-turn");
+        unassigned["adjacent_turns"] = json!([]);
+        document["collectors"]["landlock"]["unattributed_events"] = json!([unassigned]);
+        fs::write(root.join("landlock.stdout"), bytes).unwrap();
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "verified"
+        );
+        document["collectors"]["landlock"]["unattributed_events"][0]["reason"] =
+            json!("crosses-turn-boundary");
+        assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

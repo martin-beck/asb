@@ -21,6 +21,9 @@ mod decoder;
 mod events;
 mod inventory;
 mod program;
+mod report;
+
+pub(crate) use report::verify_report_details;
 
 pub(crate) struct LandlockCollector;
 pub(crate) static ADAPTER: LandlockCollector = LandlockCollector;
@@ -146,6 +149,9 @@ impl CollectorAdapter for LandlockCoreCollector {
         }
     }
     fn retain_raw_on_processing_failure(&self) -> bool {
+        true
+    }
+    fn retain_raw_on_success(&self) -> bool {
         true
     }
     fn retain_stdout_diagnostic(&self) -> bool {
