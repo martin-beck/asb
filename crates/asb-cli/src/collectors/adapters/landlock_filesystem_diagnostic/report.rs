@@ -96,6 +96,23 @@ pub(crate) fn verify_report_details(
         if hook["state"] != status {
             return Err("Landlock hook state differs from raw capture".into());
         }
+        let fallback = match receipt.hook_id {
+            28 => "security_capable",
+            29 => "security_capset",
+            30 => "security_mmap_addr",
+            31 => "security_vm_enough_memory_mm",
+            _ => "",
+        };
+        if receipt.generic_dispatcher != 0 {
+            if hook["generic_probe"] != fallback
+                || hook["generic_probe_status"] != receipt.generic_status().unwrap()
+            {
+                return Err("Landlock generic probe differs from raw receipt".into());
+            }
+        } else if hook.get("generic_probe").is_some() || hook.get("generic_probe_status").is_some()
+        {
+            return Err("Landlock generic probe differs from raw receipt".into());
+        }
     }
     let unavailable = hooks
         .iter()
@@ -140,6 +157,17 @@ pub(crate) fn verify_report_details(
             Ok(coverage::HookCoverage {
                 hook: (*name).into(),
                 state,
+                generic_probe: (receipt.generic_dispatcher != 0).then(|| {
+                    match id {
+                        28 => "security_capable",
+                        29 => "security_capset",
+                        30 => "security_mmap_addr",
+                        31 => "security_vm_enough_memory_mm",
+                        _ => unreachable!("validated fallback receipt"),
+                    }
+                    .to_owned()
+                }),
+                generic_probe_status: receipt.generic_status().map(str::to_owned),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;

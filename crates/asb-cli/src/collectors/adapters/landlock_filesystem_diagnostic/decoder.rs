@@ -243,6 +243,7 @@ fn usage_for(record: &CapturedEvent, inventory: &Inventory) -> Result<Option<Usa
     let usage = Usage {
         subsystem: record.probe.subsystem,
         dispatcher: record.probe.hook.into(),
+        generic_probe: None,
         actor: TaskLifetime {
             pid: record.pid,
             tid: record.tid,

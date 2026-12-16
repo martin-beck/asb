@@ -18,6 +18,10 @@ pub(super) enum HookQualification {
 pub(super) struct HookCoverage {
     pub hook: String,
     pub state: HookQualification,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generic_probe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generic_probe_status: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -142,6 +146,8 @@ mod tests {
             .iter()
             .map(|hook| HookCoverage {
                 hook: (*hook).into(),
+                generic_probe: None,
+                generic_probe_status: None,
                 state: HookQualification::Attached,
             })
             .collect();
@@ -155,10 +161,14 @@ mod tests {
             vec![
                 HookCoverage {
                     hook: "hook_one".into(),
+                    generic_probe: None,
+                    generic_probe_status: None,
                     state: HookQualification::Attached,
                 },
                 HookCoverage {
                     hook: "hook_two".into(),
+                    generic_probe: None,
+                    generic_probe_status: None,
                     state: HookQualification::Unsupported,
                 },
             ],
@@ -169,15 +179,34 @@ mod tests {
         assert!(!partial.complete_for_declared_surface);
         assert!(partial.complete_for_available_surface);
 
+        let fallback = Coverage::new(
+            ["capable"],
+            vec![HookCoverage {
+                hook: "capable".into(),
+                state: HookQualification::Unsupported,
+                generic_probe: Some("security_capable".into()),
+                generic_probe_status: Some("attached".into()),
+            }],
+            complete_integrity(),
+            "generic observation only",
+        );
+        assert!(!fallback.complete_for_declared_surface);
+        assert!(!fallback.complete_for_available_surface);
+        assert_eq!(fallback.status, "observed-incomplete");
+
         let incomplete = Coverage::new(
             requested,
             vec![
                 HookCoverage {
                     hook: "hook_one".into(),
+                    generic_probe: None,
+                    generic_probe_status: None,
                     state: HookQualification::Attached,
                 },
                 HookCoverage {
                     hook: "hook_two".into(),
+                    generic_probe: None,
+                    generic_probe_status: None,
                     state: HookQualification::VerifierRejected,
                 },
             ],
@@ -194,6 +223,8 @@ mod tests {
             ["hook_one"],
             vec![HookCoverage {
                 hook: "hook_one".into(),
+                generic_probe: None,
+                generic_probe_status: None,
                 state: HookQualification::Attached,
             }],
             loss,
@@ -237,6 +268,8 @@ mod tests {
                 .zip(states)
                 .map(|(hook, state)| HookCoverage {
                     hook: (*hook).into(),
+                    generic_probe: None,
+                    generic_probe_status: None,
                     state,
                 })
                 .collect();
