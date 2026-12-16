@@ -235,14 +235,7 @@ fn python_protocol(test: &str) {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let fixture = std::path::Path::new(test)
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .expect("protocol fixture has a UTF-8 file stem");
-    let temporary = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/benchmark-protocol-tmp");
-    let temporary = temporary.join(fixture);
-    std::fs::create_dir_all(&temporary).expect("create project-local Python test scratch");
+    let temporary = std::env::temp_dir();
     let output = std::process::Command::new("python3")
         .arg(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

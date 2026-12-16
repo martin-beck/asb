@@ -35,8 +35,7 @@ from asb_snapshot_control import (GuestSnapshot, settle_on_exit, required_tools,
                                   runtime_identity, uncaptured_mutations)
 from asb_execution import ExecutionError
 
-SCRATCH=ROOT/'target'/'snapshot-service-tests'
-SCRATCH.mkdir(parents=True,exist_ok=True)
+SCRATCH=None
 
 
 class SnapshotServiceTest(unittest.TestCase):

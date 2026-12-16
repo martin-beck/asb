@@ -12,8 +12,7 @@ from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / 'crates/asb-cli/src/agents/adapters/openjiuwen/usage_compat.py'
-SCRATCH = ROOT / 'target/openjiuwen-snapshot-tests'
-SCRATCH.mkdir(parents=True, exist_ok=True)
+SCRATCH = None
 module = ast.parse(SOURCE.read_text())
 helper = next(node for node in module.body if isinstance(node, ast.AsyncFunctionDef) and node.name == '_snapshot_boundary')
 namespace = {'asyncio': asyncio, 'os': os, 'socket': socket, 'threading': threading}
