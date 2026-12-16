@@ -592,6 +592,9 @@ impl CollectorAdapter for LandlockCollector {
 
 impl measurements::Session {
     fn attach_landlock_core(&mut self, pid: u32) -> Result<(), String> {
+        if !self.state::<CoreState>().borrow().enabled {
+            return Ok(());
+        }
         let target = self
             .measurement_target()
             .ok_or("Landlock CO-RE collection requires a verified agent root process")?;
@@ -604,9 +607,6 @@ impl measurements::Session {
             let state = self.state::<CoreState>();
             let mut state = state.borrow_mut();
             state.clock = turns::KernelMonotonicClock::for_pid(pid);
-            if !state.enabled {
-                return Ok(());
-            }
             state
                 .object
                 .clone()
@@ -643,6 +643,9 @@ impl measurements::Session {
     }
 
     fn attach_landlock(&mut self, pid: u32) -> Result<(), String> {
+        if !self.state::<State>().borrow().enabled {
+            return Ok(());
+        }
         let target = self
             .measurement_target()
             .ok_or("Landlock analysis requires a verified agent root process")?;
@@ -651,15 +654,12 @@ impl measurements::Session {
                 "Landlock analysis root PID differs from the verified measurement target".into(),
             );
         }
-        let (enabled, probes) = {
+        let probes = {
             let state = self.state::<State>();
             let mut state = state.borrow_mut();
             state.clock = turns::KernelMonotonicClock::for_pid(pid);
-            (state.enabled, state.probes.clone())
+            state.probes.clone()
         };
-        if !enabled {
-            return Ok(());
-        }
         let hz = self
             .clock_ticks_per_second()
             .ok_or("Landlock analysis requires a valid kernel clock tick rate")?;
@@ -900,6 +900,34 @@ fn hook_attachable(executable: &Path, hook: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod disabled_turn_tests {
     use super::*;
+
+    #[test]
+    fn disabled_collectors_do_not_require_a_disappeared_target() {
+        let dir = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-disabled-landlock-attach-",
+        )
+        .unwrap();
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        assert!(session.attach_landlock_core(u32::MAX).is_ok());
+        assert!(session.attach_landlock(u32::MAX).is_ok());
+        session.state::<CoreState>().borrow_mut().enabled = true;
+        session.state::<State>().borrow_mut().enabled = true;
+        assert!(
+            session
+                .attach_landlock_core(u32::MAX)
+                .unwrap_err()
+                .contains("verified agent root")
+        );
+        assert!(
+            session
+                .attach_landlock(u32::MAX)
+                .unwrap_err()
+                .contains("verified agent root")
+        );
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn disabled_collectors_do_not_invent_attribution_failures() {

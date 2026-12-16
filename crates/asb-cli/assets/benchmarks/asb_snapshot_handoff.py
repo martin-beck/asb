@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import threading
@@ -16,7 +17,36 @@ from asb_snapshot_guest import receive_archive, unmount_when_idle
 from asb_snapshot_service import (MarkerServer, SnapshotApplier, SnapshotReplay,
                                   SnapshotService, export_snapshot_streams,
                                   load_replay_boundaries, snapshot_sync_command)
-from asb_snapshot_workspace import SnapshotWorkspace, replay_roots
+from asb_snapshot_workspace import SnapshotWorkspace, replay_roots, recorded_root_names
+
+
+class BoundaryGuard:
+    """Controller-mediated freeze; complete only after verified thaw."""
+    def __init__(self,path):self.path=path;self.socket=None;self.reader=None
+    def __enter__(self):
+        self.socket=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        self.socket.settimeout(310)
+        try:
+            self.socket.connect(self.path)
+            self.reader=self.socket.makefile('rb')
+            self.socket.sendall(b'FREEZE\n')
+            if self.reader.readline(32) != b'FROZEN\n':raise RuntimeError('snapshot task freeze was not confirmed')
+            return self
+        except BaseException:
+            if self.reader:self.reader.close()
+            self.socket.close();raise
+    def check(self):
+        # A release performs the actual controller-side watchdog and identity
+        # check; the surrounding context must finish before journal or ack.
+        if self.socket is None:raise RuntimeError('snapshot boundary is not active')
+    def __exit__(self,kind,value,traceback):
+        try:
+            if kind is None:
+                self.socket.sendall(b'RELEASE\n')
+                if self.reader.readline(32) != b'THAWED\n':
+                    raise RuntimeError('snapshot task freeze expired or thaw failed')
+        finally:
+            self.reader.close();self.socket.close();self.socket=None
 
 
 def prepare(args):
@@ -54,6 +84,93 @@ def prepare(args):
         finally:
             workspace.close()
     print('CLEANED', flush=True)
+
+
+def isolated(args):
+    """Keep Btrfs history separate from the task-visible overlay workspace."""
+    # Scope is regular filesystem state at ordered tool boundaries, assuming
+    # a trusted host/custodian and no uncontrolled external or async writers.
+    # Existing descriptors and mappings are not transparently restored.
+    if not args.freeze_socket:
+        raise RuntimeError('isolated snapshot custody requires controller freeze coordination')
+    root = Path(args.root)
+    root.mkdir(parents=True, exist_ok=False)
+    source = Path(args.source_root)
+    names = [args.target, *args.extra_root]
+    sources = [source/str(index) for index in range(len(names))] if not args.replay_archive else [source/'0']
+    if not sources or any(not item.is_dir() or item.is_symlink() for item in sources):
+        raise ValueError('snapshot input roots are unavailable')
+    workspace = SnapshotWorkspace(root/'workspace.img', root/'filesystem', args.size,
+                                  [args.mkfs], [args.btrfs], snapshot_sync_command(args.rsync))
+    service = server = worker = None
+    overlay_mounted = False
+    live = root/'live'
+    upper = root/'upper'
+    work = root/'work'
+    lower = root/'lower'
+    try:
+        mounted = workspace.prepare(sources[0], sources[1:], seed=not bool(args.replay_archive),
+                                    root_names=names if not args.replay_archive and len(names) > 1 else None,
+                                    workspace_name='snapshot-staging')
+        store = root/'filesystem/snapshots'
+        if args.replay_archive:
+            boundaries = receive_archive(args.replay_archive, store, [args.btrfs])
+            recorded = recorded_root_names(store/'snapshot-00000001', args.target, args.extra_root)
+            if args.extra_root and recorded != names:
+                raise ValueError('snapshot archive roots differ from mounted task roots')
+            names = recorded
+            mounted = workspace.restore_baseline(store/'snapshot-00000001', workspace_name='snapshot-staging')
+        # The lower Btrfs tree and all history remain private. Overlayfs is
+        # the only filesystem exposed to the task, so Btrfs ioctls cannot
+        # target the history filesystem through the live workspace.
+        for directory in (live,upper,work,lower):directory.mkdir(mode=0o700)
+        subprocess.run(snapshot_sync_command(args.rsync)+['-aHAX',str(mounted)+'/',str(lower)+'/'],
+                       check=True,stdin=subprocess.DEVNULL,timeout=300)
+        subprocess.run(['mount','-t','overlay','overlay','-o',
+                        f'lowerdir={lower},upperdir={upper},workdir={work}',str(live)],
+                       check=True,stdin=subprocess.DEVNULL,timeout=60)
+        overlay_mounted=True
+        if args.replay_archive:
+            applier = SnapshotApplier(store, live, snapshot_sync_command(args.rsync))
+            service = SnapshotReplay(boundaries, applier, finalize=applier.apply_final,
+                                     boundary=lambda:BoundaryGuard(args.freeze_socket))
+        else:
+            def capture(destination):
+                subprocess.run(snapshot_sync_command(args.rsync)+['-aHAX','--inplace','--checksum','--delete',
+                               str(live)+'/',str(mounted)+'/'],check=True,stdin=subprocess.DEVNULL,timeout=300)
+                subprocess.run([args.btrfs,'subvolume','snapshot','-r',str(mounted),str(destination)],
+                               check=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,timeout=300)
+            service = SnapshotService(live, store, [args.btrfs], snapshot=capture,
+                                      boundary=lambda:BoundaryGuard(args.freeze_socket))
+        server = MarkerServer(args.socket,service)
+        worker = threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+        print('READY:'+json.dumps(names,separators=(',',':')),flush=True)
+        if sys.stdin.readline() != 'STOP\n':
+            service.invalidate()
+            raise RuntimeError('snapshot custody control ended unexpectedly')
+        server.shutdown()
+        service.finish()
+        server.interrupt_clients();server.server_close();worker.join();server=None
+        Path(args.socket).unlink(missing_ok=True)
+        service = None
+        if not args.replay_archive:
+            export_snapshot_streams(store,args.output,[args.btrfs])
+        print('SAVED',flush=True)
+        if sys.stdin.readline() != 'CLEANUP\n':
+            raise RuntimeError('snapshot custody cleanup was not confirmed')
+    finally:
+        if server is not None:
+            if service is not None:service.invalidate()
+            server.shutdown();server.interrupt_clients();server.server_close();worker.join()
+            Path(args.socket).unlink(missing_ok=True)
+        if service is not None:
+            service.invalidate()
+            try:service.finish()
+            except RuntimeError:pass
+        try:
+            if overlay_mounted:unmount_when_idle(live)
+        finally:
+            workspace.close()
 
 
 def custody(args):
@@ -130,7 +247,7 @@ def custody(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--role', choices=('prepare', 'custody'), required=True)
+    parser.add_argument('--role', choices=('prepare', 'custody', 'isolated'), required=True)
     for name in ('target', 'root', 'socket', 'output', 'btrfs', 'mkfs', 'rsync'):
         parser.add_argument('--'+name, required=True)
     parser.add_argument('--size', type=int)
@@ -138,8 +255,10 @@ def main():
     parser.add_argument('--verify-mount', action='store_true')
     parser.add_argument('--replay-archive')
     parser.add_argument('--extra-root', action='append', default=[])
+    parser.add_argument('--source-root')
+    parser.add_argument('--freeze-socket')
     args = parser.parse_args()
-    (prepare if args.role == 'prepare' else custody)(args)
+    {'prepare':prepare,'custody':custody,'isolated':isolated}[args.role](args)
 
 
 if __name__ == '__main__':

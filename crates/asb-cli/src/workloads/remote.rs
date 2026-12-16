@@ -1119,6 +1119,11 @@ fn launch_inner(
     {
         command.env("ASB_EXPERIMENTAL_SNAPSHOT_CUSTODY", "1");
     }
+    if std::env::var_os("ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        command.env("ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED", "1");
+    }
     command.arg(tool.join(helper));
     if let Some(operation) = operation {
         command.arg(operation);
