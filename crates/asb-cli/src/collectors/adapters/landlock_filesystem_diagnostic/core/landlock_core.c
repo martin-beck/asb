@@ -38,6 +38,7 @@ struct instance {
 };
 
 enum hook_status { HOOK_ATTACHED = 1, HOOK_UNSUPPORTED = 2, HOOK_ATTACH_FAILED = 3, HOOK_VERIFIER_REJECTED = 4 };
+enum fallback_status { FALLBACK_NONE = 0, FALLBACK_ATTACHED = 1, FALLBACK_LOAD_FAILED = 2, FALLBACK_ATTACH_FAILED = 3 };
 
 static const struct hook_spec hooks[HOOK_COUNT] = {
   {1, "file_open"}, {2, "file_truncate"}, {3, "file_ioctl"}, {4, "file_ioctl_compat"},
@@ -129,7 +130,7 @@ static int configure_autoload(struct bpf_object *object, const struct hook_state
     for (size_t index = 0; !enabled && index < HOOK_COUNT; index++)
       enabled = states[index].status == HOOK_ATTACHED && hook_name(name, states[index].spec.name);
     for (size_t index = 0; !enabled && index < FALLBACK_COUNT; index++)
-      enabled = states[27 + index].fallback && fallback_name(name, fallbacks[index]);
+      enabled = states[27 + index].fallback == FALLBACK_ATTACHED && fallback_name(name, fallbacks[index]);
     if (bpf_program__set_autoload(program, enabled)) return -1;
   }
   return 0;
@@ -205,10 +206,22 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   if (!owner_tracking)
     states[21].status = HOOK_UNSUPPORTED;
   btf__free(btf);
-  instance->object = bpf_object__open_file(path, NULL);
-  if (!instance->object || libbpf_get_error(instance->object)) { instance->object = NULL; mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1; }
-  if (configure_autoload(instance->object, states, owner_tracking) || bpf_object__load(instance->object)) {
-    mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1;
+  /* If an optional probe rejects the whole object, retry from a fresh object
+   * with fallbacks removed one at a time; direct probes are never disabled. */
+  for (;;) {
+    instance->object = bpf_object__open_file(path, NULL);
+    if (!instance->object || libbpf_get_error(instance->object)) { instance->object = NULL; mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1; }
+    if (!configure_autoload(instance->object, states, owner_tracking) && !bpf_object__load(instance->object)) break;
+    bpf_object__close(instance->object);
+    instance->object = NULL;
+    size_t index;
+    for (index = 0; index < FALLBACK_COUNT; index++) {
+      if (states[27 + index].fallback == FALLBACK_ATTACHED) {
+        states[27 + index].fallback = FALLBACK_LOAD_FAILED;
+        break;
+      }
+    }
+    if (index == FALLBACK_COUNT) { mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1; }
   }
   if (seed(instance->object, root, base, minimum)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
   const char *lifecycle[] = { "landlock_admit_fork", "landlock_admit_exec", "landlock_release_exit" };
@@ -241,7 +254,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     }
   }
   for (size_t index = 0; index < FALLBACK_COUNT; index++) {
-    if (!states[27 + index].fallback) continue;
+    if (states[27 + index].fallback != FALLBACK_ATTACHED) continue;
     char enter[128], exit[128];
     snprintf(enter, sizeof(enter), "landlock_%s_enter", fallbacks[index]);
     snprintf(exit, sizeof(exit), "landlock_%s_exit", fallbacks[index]);
@@ -249,7 +262,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, enter)) ||
         attach_program(instance, bpf_object__find_program_by_name(instance->object, exit))) {
       while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
-      states[27 + index].fallback = 0;
+      states[27 + index].fallback = FALLBACK_ATTACH_FAILED;
     }
   }
   struct bpf_map *map = bpf_object__find_map_by_name(instance->object, "events");

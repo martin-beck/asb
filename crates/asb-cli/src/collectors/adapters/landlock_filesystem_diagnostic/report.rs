@@ -103,11 +103,14 @@ pub(crate) fn verify_report_details(
             31 => "security_vm_enough_memory_mm",
             _ => "",
         };
-        if receipt.generic_dispatcher {
-            if hook["generic_probe"] != fallback {
+        if receipt.generic_dispatcher != 0 {
+            if hook["generic_probe"] != fallback
+                || hook["generic_probe_status"] != receipt.generic_status().unwrap()
+            {
                 return Err("Landlock generic probe differs from raw receipt".into());
             }
-        } else if hook.get("generic_probe").is_some() {
+        } else if hook.get("generic_probe").is_some() || hook.get("generic_probe_status").is_some()
+        {
             return Err("Landlock generic probe differs from raw receipt".into());
         }
     }
@@ -154,7 +157,7 @@ pub(crate) fn verify_report_details(
             Ok(coverage::HookCoverage {
                 hook: (*name).into(),
                 state,
-                generic_probe: receipt.generic_dispatcher.then(|| {
+                generic_probe: (receipt.generic_dispatcher != 0).then(|| {
                     match id {
                         28 => "security_capable",
                         29 => "security_capset",
@@ -164,6 +167,7 @@ pub(crate) fn verify_report_details(
                     }
                     .to_owned()
                 }),
+                generic_probe_status: receipt.generic_status().map(str::to_owned),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;

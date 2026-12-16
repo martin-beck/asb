@@ -68,7 +68,18 @@ pub(super) enum HookStatus {
 pub(super) struct HookReceipt {
     pub hook_id: u16,
     pub status: HookStatus,
-    pub generic_dispatcher: bool,
+    pub generic_dispatcher: u8,
+}
+
+impl HookReceipt {
+    pub(super) fn generic_status(&self) -> Option<&'static str> {
+        match self.generic_dispatcher {
+            1 => Some("attached"),
+            2 => Some("load-failed"),
+            3 => Some("attach-failed"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -519,7 +530,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                 if hook_id == 0
                     || !valid_fallback_receipt(hook_id, status, &body[3..])
                     || hooks.len() == EXPECTED_HOOK_RECEIPTS
-                    || hooks.insert(hook_id, (status, body[3] == 1)).is_some()
+                    || hooks.insert(hook_id, (status, body[3])).is_some()
                 {
                     return Err("invalid or duplicate Landlock CO-RE hook receipt".into());
                 }
@@ -598,8 +609,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
             (event.hook_id, false)
         };
         match hooks.get(&direct) {
-            Some((HookStatus::Unsupported, true)) if fallback => {}
-            Some((HookStatus::Attached, false)) if !fallback => {}
+            Some((HookStatus::Unsupported, 1)) if fallback => {}
+            Some((HookStatus::Attached, 0)) if !fallback => {}
             _ => return Err("Landlock event probe source differs from attachment receipt".into()),
         }
     }
@@ -622,7 +633,7 @@ fn valid_fallback_receipt(hook_id: u16, status: HookStatus, reserved: &[u8]) -> 
         && reserved[1..].iter().all(|byte| *byte == 0)
         && match reserved[0] {
             0 => true,
-            1 => (28..=31).contains(&hook_id) && status == HookStatus::Unsupported,
+            1..=3 => (28..=31).contains(&hook_id) && status == HookStatus::Unsupported,
             _ => false,
         }
 }
@@ -731,7 +742,7 @@ mod tests {
             HookReceipt {
                 hook_id: 7,
                 status: HookStatus::Attached,
-                generic_dispatcher: false,
+                generic_dispatcher: 0,
             }
         );
         assert_eq!(stream.events[0].hook_id, 7);
@@ -769,7 +780,7 @@ mod tests {
         let bytes = make_stream(28, 2, 1, 34);
         assert!(startup_ready(&bytes).unwrap());
         let stream = decode(&bytes).unwrap();
-        assert!(stream.hooks[27].generic_dispatcher);
+        assert_eq!(stream.hooks[27].generic_dispatcher, 1);
         let usage = stream.events[0]
             .usage(&Inventory::bundled().unwrap())
             .unwrap()
@@ -780,6 +791,13 @@ mod tests {
         assert!(decode(&make_stream(32, 2, 1, 34)).is_err());
         assert!(decode(&make_stream(28, 2, 1, 28)).is_err());
         assert!(decode(&make_stream(28, 2, 2, 34)).is_err());
+        assert!(decode(&make_stream(28, 2, 3, 34)).is_err());
+        assert!(decode(&make_stream(28, 2, 4, 34)).is_err());
+        for fallback in [2, 3] {
+            let stream = decode(&make_stream(28, 2, fallback, 7)).unwrap();
+            assert_eq!(stream.hooks[27].generic_dispatcher, fallback);
+            assert_eq!(stream.events[0].hook_id, 7);
+        }
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub(super) struct HookCoverage {
     pub state: HookQualification,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generic_probe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generic_probe_status: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -145,6 +147,7 @@ mod tests {
             .map(|hook| HookCoverage {
                 hook: (*hook).into(),
                 generic_probe: None,
+                generic_probe_status: None,
                 state: HookQualification::Attached,
             })
             .collect();
@@ -159,11 +162,13 @@ mod tests {
                 HookCoverage {
                     hook: "hook_one".into(),
                     generic_probe: None,
+                    generic_probe_status: None,
                     state: HookQualification::Attached,
                 },
                 HookCoverage {
                     hook: "hook_two".into(),
                     generic_probe: None,
+                    generic_probe_status: None,
                     state: HookQualification::Unsupported,
                 },
             ],
@@ -180,6 +185,7 @@ mod tests {
                 hook: "capable".into(),
                 state: HookQualification::Unsupported,
                 generic_probe: Some("security_capable".into()),
+                generic_probe_status: Some("attached".into()),
             }],
             complete_integrity(),
             "generic observation only",
@@ -194,11 +200,13 @@ mod tests {
                 HookCoverage {
                     hook: "hook_one".into(),
                     generic_probe: None,
+                    generic_probe_status: None,
                     state: HookQualification::Attached,
                 },
                 HookCoverage {
                     hook: "hook_two".into(),
                     generic_probe: None,
+                    generic_probe_status: None,
                     state: HookQualification::VerifierRejected,
                 },
             ],
@@ -216,6 +224,7 @@ mod tests {
             vec![HookCoverage {
                 hook: "hook_one".into(),
                 generic_probe: None,
+                generic_probe_status: None,
                 state: HookQualification::Attached,
             }],
             loss,
@@ -260,6 +269,7 @@ mod tests {
                 .map(|(hook, state)| HookCoverage {
                     hook: (*hook).into(),
                     generic_probe: None,
+                    generic_probe_status: None,
                     state,
                 })
                 .collect();

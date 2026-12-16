@@ -510,6 +510,7 @@ impl CollectorAdapter for LandlockCollector {
                 .map(|probe| coverage::HookCoverage {
                     hook: (*probe).into(),
                     generic_probe: None,
+                    generic_probe_status: None,
                     state: if state.probes.iter().any(|attached| attached.hook == *probe) {
                         coverage::HookQualification::Unqualified
                     } else {
@@ -814,7 +815,7 @@ fn core_coverage(
                 .ok_or("Landlock CO-RE receipt omitted a declared hook")?;
             Ok(coverage::HookCoverage {
                 hook: (*hook).into(),
-                generic_probe: status.generic_dispatcher.then(|| {
+                generic_probe: (status.generic_dispatcher != 0).then(|| {
                     match hook_id {
                         28 => "security_capable",
                         29 => "security_capset",
@@ -824,6 +825,7 @@ fn core_coverage(
                     }
                     .to_owned()
                 }),
+                generic_probe_status: status.generic_status().map(str::to_owned),
                 state: match status.status {
                     core_protocol::HookStatus::Attached => coverage::HookQualification::Attached,
                     core_protocol::HookStatus::Unsupported => {
