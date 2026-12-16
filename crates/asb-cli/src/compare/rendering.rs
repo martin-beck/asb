@@ -198,6 +198,20 @@ fn apparmor_detail_files(prepared: &PreparedReport) -> Vec<String> {
         .collect()
 }
 
+fn apparmor_event_turns(event: &Value) -> std::collections::BTreeSet<u64> {
+    event["turn"]
+        .as_u64()
+        .into_iter()
+        .chain(
+            event["adjacent_turns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64),
+        )
+        .collect()
+}
+
 pub(super) fn write_apparmor_detail_pages(
     stage: &Path,
     row_index: usize,
@@ -248,16 +262,20 @@ pub(super) fn write_apparmor_detail_pages(
             if audit {
                 audit_count += 1;
             }
-            if let Some(turn) = event["turn"].as_u64() {
-                turns.insert(turn);
-                if audit {
-                    audit_turns.insert(turn);
-                }
+            let event_turns = apparmor_event_turns(event);
+            turns.extend(&event_turns);
+            if audit {
+                audit_turns.extend(&event_turns);
             }
+            let event_turns = event_turns
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
             html.push_str(&format!(
-                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-turn=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
+                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
                 audit,
-                event["turn"].as_u64().map(|turn| turn.to_string()).unwrap_or_default(),
+                event_turns,
                 report_u64(&event["id"]),
                 report_u64(&event["turn"]),
                 escape(&apparmor_value(event.get("attribution"))),
@@ -278,7 +296,7 @@ pub(super) fn write_apparmor_detail_pages(
                 page_index + 1
             ));
         }
-        html.push_str("</nav></main><script>function filterEvents(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked;document.querySelectorAll('#event-rows tr').forEach(row=>row.hidden=(turn!==''&&row.dataset.turn!==turn)||(audit&&row.dataset.audit!=='true'));}document.getElementById('turn-filter').addEventListener('input',filterEvents);document.getElementById('audit-filter').addEventListener('change',filterEvents);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';filterEvents();</script></body></html>");
+        html.push_str("</nav></main><script>function filterEvents(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked;document.querySelectorAll('#event-rows tr').forEach(row=>row.hidden=(turn!==''&&!row.dataset.turns.split(',').includes(turn))||(audit&&row.dataset.audit!=='true'));document.querySelectorAll('nav a').forEach(link=>{const url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterEvents);document.getElementById('audit-filter').addEventListener('change',filterEvents);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';filterEvents();</script></body></html>");
         fs::write(
             stage.join(format!("apparmor-details-{row_index}-{page_index}.html")),
             html,
@@ -296,7 +314,7 @@ pub(super) fn write_apparmor_detail_pages(
             turn_list(&turns), turn_list(&audit_turns), page_index + 1, events.len()
         ));
     }
-    index_html.push_str("</ol></main><script>function filterPages(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked;document.querySelectorAll('#event-pages li').forEach(row=>{const turns=(audit?row.dataset.auditTurns:row.dataset.turns).split(',');row.hidden=(audit&&row.dataset.auditCount==='0')||(turn!==''&&!turns.includes(turn));const link=row.querySelector('a'),url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterPages);document.getElementById('audit-filter').addEventListener('change',filterPages);</script></body></html>");
+    index_html.push_str("</ol></main><script>function filterPages(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked;document.querySelectorAll('#event-pages li').forEach(row=>{const turns=(audit?row.dataset.auditTurns:row.dataset.turns).split(',');row.hidden=(audit&&row.dataset.auditCount==='0')||(turn!==''&&!turns.includes(turn));const link=row.querySelector('a'),url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterPages);document.getElementById('audit-filter').addEventListener('change',filterPages);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';filterPages();</script></body></html>");
     if !pages.is_empty() {
         fs::write(
             stage.join(format!("apparmor-details-{row_index}-index.html")),
@@ -2044,6 +2062,21 @@ fn write_histogram_svg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apparmor_turn_filters_include_crossing_adjacent_turns() {
+        assert_eq!(
+            apparmor_event_turns(&serde_json::json!({"turn":null,"adjacent_turns":[1,2]})),
+            [1, 2].into_iter().collect()
+        );
+        assert_eq!(
+            apparmor_event_turns(&serde_json::json!({"turn":3,"adjacent_turns":[]})),
+            [3].into_iter().collect()
+        );
+        assert!(
+            apparmor_event_turns(&serde_json::json!({"turn":null,"adjacent_turns":[]})).is_empty()
+        );
+    }
 
     #[test]
     fn landlock_turn_details_keep_unassigned_events_and_escape_fields() {

@@ -601,7 +601,11 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
     assert!(details.contains("Time-window membership does not establish causal ownership"));
     assert!(details.contains("turn-clock-unavailable"));
     assert!(details.contains("data-audit=\"false\""));
+    assert!(details.contains("data-turns=\"\""));
     assert!(details.contains("id=\"audit-filter\""));
+    assert!(details.contains("document.querySelectorAll('nav a')"));
+    assert!(details.contains("url.searchParams.set('turn',turn)"));
+    assert!(details.contains("url.searchParams.set('audit','1')"));
     let index = fs::read_to_string(
         fixture
             .0
@@ -611,6 +615,7 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
     assert!(index.contains("data-audit-count=\"0\""));
     assert!(index.contains("data-audit-turns=\"\""));
     assert!(index.contains("Filter pages by turn"));
+    assert!(index.contains("new URLSearchParams(location.search)"));
     fs::remove_file(raw).unwrap();
     let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
     assert!(
