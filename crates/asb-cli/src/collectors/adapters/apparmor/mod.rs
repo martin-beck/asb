@@ -434,6 +434,11 @@ impl CollectorAdapter for AppArmorCollector {
             })
             .collect::<BTreeMap<_, _>>();
         state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
+        if detail.manifest["audit_events"].as_u64() != Some(state.audit_events) {
+            return Err(
+                "AppArmor audit pages do not cover the raw capture; preserve evidence".into(),
+            );
+        }
         state.forks = stream.forks;
         if let Some(counter) = counter {
             state.turn_counts = counter.observations(&inventory);
@@ -476,6 +481,7 @@ impl CollectorAdapter for AppArmorCollector {
                 "complete_event_details":detail.manifest,
                 "audit_events":state.audit_events,"retained_audit_events":stream.events.len(),
                 "audit_details_truncated":state.audit_events > stream.events.len() as u64,
+                "audit_detail_scope":"inline observations are a bounded sample; complete captured audit records are in complete_event_details pages",
                 "turn_timing_partition":state.timing_partition.as_ref().map(|p| serde_json::json!({"inside":p.inside,"crossing":p.crossing,"outside":p.outside})),
                 "candidate_rules":candidate_rules,"candidate_rule_scope":"partial literal file-permission suggestions from retained audit details only; not a complete profile or proof of effective policy",
                 "observations":observations,

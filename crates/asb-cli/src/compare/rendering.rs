@@ -214,7 +214,7 @@ pub(super) fn write_apparmor_detail_pages(
         .as_array()
         .ok_or_else(|| Error::Input("AppArmor detail pages are invalid".into()))?;
     let mut index_html = String::from(HTML_HEAD);
-    index_html.push_str("<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Individual pages can be filtered by turn.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><ol>");
+    index_html.push_str("<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>li.apparmor-page[hidden]{display:none}</style><label>Filter pages by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label><ol id=\"event-pages\">");
     for (page_index, page) in pages.iter().enumerate() {
         let filename = format!("page-{:05}.json", page_index + 1);
         let text =
@@ -239,10 +239,24 @@ pub(super) fn write_apparmor_detail_pages(
             ));
         }
         let mut html = String::from(HTML_HEAD);
-        html.push_str("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>tr.apparmor-event-row[hidden]{display:none}</style><label>Filter this page by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label><table><thead><tr><th>ID</th><th>Turn window</th><th>Temporal attribution</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">");
+        html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style><label>Filter this page by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label><table><thead><tr><th>ID</th><th>Turn window</th><th>Temporal attribution</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">"));
+        let mut turns = std::collections::BTreeSet::new();
+        let mut audit_turns = std::collections::BTreeSet::new();
+        let mut audit_count = 0usize;
         for event in events {
+            let audit = event["hook_id"] == 0;
+            if audit {
+                audit_count += 1;
+            }
+            if let Some(turn) = event["turn"].as_u64() {
+                turns.insert(turn);
+                if audit {
+                    audit_turns.insert(turn);
+                }
+            }
             html.push_str(&format!(
-                "<tr class=\"apparmor-event-row\" data-turn=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
+                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-turn=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
+                audit,
                 event["turn"].as_u64().map(|turn| turn.to_string()).unwrap_or_default(),
                 report_u64(&event["id"]),
                 report_u64(&event["turn"]),
@@ -264,18 +278,25 @@ pub(super) fn write_apparmor_detail_pages(
                 page_index + 1
             ));
         }
-        html.push_str("</nav></main><script>document.getElementById('turn-filter').addEventListener('input',function(){const value=this.value;document.querySelectorAll('#event-rows tr').forEach(row=>row.hidden=value!==''&&row.dataset.turn!==value);});</script></body></html>");
+        html.push_str("</nav></main><script>function filterEvents(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked;document.querySelectorAll('#event-rows tr').forEach(row=>row.hidden=(turn!==''&&row.dataset.turn!==turn)||(audit&&row.dataset.audit!=='true'));}document.getElementById('turn-filter').addEventListener('input',filterEvents);document.getElementById('audit-filter').addEventListener('change',filterEvents);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';filterEvents();</script></body></html>");
         fs::write(
             stage.join(format!("apparmor-details-{row_index}-{page_index}.html")),
             html,
         )
         .map_err(crate::io_error)?;
+        let turn_list = |values: &std::collections::BTreeSet<u64>| {
+            values
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         index_html.push_str(&format!(
-            "<li><a href=\"apparmor-details-{row_index}-{page_index}.html\">Page {}</a></li>",
-            page_index + 1
+            "<li class=\"apparmor-page\" data-turns=\"{}\" data-audit-turns=\"{}\" data-audit-count=\"{audit_count}\"><a href=\"apparmor-details-{row_index}-{page_index}.html\">Page {}</a> ({} events, {audit_count} audit)</li>",
+            turn_list(&turns), turn_list(&audit_turns), page_index + 1, events.len()
         ));
     }
-    index_html.push_str("</ol></main></body></html>");
+    index_html.push_str("</ol></main><script>function filterPages(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked;document.querySelectorAll('#event-pages li').forEach(row=>{const turns=(audit?row.dataset.auditTurns:row.dataset.turns).split(',');row.hidden=(audit&&row.dataset.auditCount==='0')||(turn!==''&&!turns.includes(turn));const link=row.querySelector('a'),url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterPages);document.getElementById('audit-filter').addEventListener('change',filterPages);</script></body></html>");
     if !pages.is_empty() {
         fs::write(
             stage.join(format!("apparmor-details-{row_index}-index.html")),
@@ -871,7 +892,10 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             let pages = manifest["pages"]
                 .as_array()
                 .expect("validated detail pages");
-            html.push_str(&format!("<details><summary>All {} captured AppArmor events</summary><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Temporal membership does not establish causal ownership.</p>", report_u64(&manifest["events"])));
+            html.push_str(&format!("<details><summary>All {} captured AppArmor events</summary><p>Pages include captured audit attributes and are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Temporal membership does not establish causal ownership; unavailable or truncated source fields cannot be reconstructed.</p>", report_u64(&manifest["events"])));
+            if let Some(audit) = manifest["audit_events"].as_u64() {
+                html.push_str(&format!("<p>Captured audit records: {audit}; inside completed turn windows: {}; outside: {}; crossing: {}; clock unavailable: {}.</p>", report_u64(&manifest["audit_attribution"]["inside"]), report_u64(&manifest["audit_attribution"]["outside"]), report_u64(&manifest["audit_attribution"]["crossing"]), report_u64(&manifest["audit_attribution"]["clock_unavailable"])));
+            }
             if !pages.is_empty() {
                 html.push_str(&format!(
                     "<a href=\"apparmor-details-{row_index}-index.html\">Browse event pages</a>"
@@ -1303,7 +1327,7 @@ fn render_apparmor_section(
     ));
     if let Some(value) = document.filter(|value| value["audit_details_truncated"] == true) {
         html.push_str(&format!(
-            "<p><strong>Partial audit details:</strong> {} of {} audit events retained; retained-detail counts exclude omitted events; full-stream time-window totals remain separate.</p>",
+            "<p><strong>Inline audit sample:</strong> {} of {} audit events; inline counts exclude the remaining events. Complete captured event details, when verified and available, are browsable separately below. Captured fields may themselves be unavailable or truncated.</p>",
             report_count(&value["retained_audit_events"]).map_or_else(|| "Unavailable".into(), |n| n.to_string()),
             report_count(&value["audit_events"]).map_or_else(|| "Unavailable".into(), |n| n.to_string())
         ));
@@ -2137,11 +2161,12 @@ mod tests {
             "retained_audit_events":4096, "audit_events":5000
         });
         let html = render_apparmor_section(Some(&partial), None, None);
-        assert!(html.contains("4096 of 5000 audit events retained"));
-        assert!(html.contains("retained-detail counts exclude omitted events; full-stream time-window totals remain separate"));
+        assert!(html.contains("4096 of 5000 audit events"));
+        assert!(html.contains("inline counts exclude the remaining events"));
+        assert!(html.contains("when verified and available"));
         let complete = serde_json::json!({"audit_details_truncated":false});
         assert!(
-            !render_apparmor_section(Some(&complete), None, None).contains("Partial audit details")
+            !render_apparmor_section(Some(&complete), None, None).contains("Inline audit sample")
         );
     }
 

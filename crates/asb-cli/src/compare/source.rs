@@ -1650,6 +1650,7 @@ pub(super) fn load_collectors(
             let mut total_bytes = 0usize;
             let mut last_id = 0u64;
             let mut counts = [0u64; 4];
+            let mut audit_counts = [0u64; 4];
             for (index, page) in pages.iter().enumerate() {
                 let expected = format!("page-{:05}.json", index + 1);
                 if page["file"] != expected {
@@ -1714,6 +1715,9 @@ pub(super) fn load_collectors(
                         }
                     };
                     counts[bucket] += 1;
+                    if event["hook_id"] == 0 {
+                        audit_counts[bucket] += 1;
+                    }
                 }
                 event_count += entries.len() as u64;
             }
@@ -1726,6 +1730,18 @@ pub(super) fn load_collectors(
                     .any(|(index, key)| {
                         manifest["attribution"][*key].as_u64() != Some(counts[index])
                     })
+                || (manifest.get("audit_events").is_some()
+                    != manifest.get("audit_attribution").is_some())
+                || (manifest.get("audit_events").is_some()
+                    && (manifest["audit_events"].as_u64() != Some(audit_counts.iter().sum())
+                        || ["inside", "crossing", "outside", "clock_unavailable"]
+                            .iter()
+                            .enumerate()
+                            .any(|(index, key)| {
+                                manifest["audit_attribution"][*key].as_u64()
+                                    != Some(audit_counts[index])
+                            })
+                        || manifest["audit_events"] != collector["audit_events"]))
                 || event_count
                     > (crate::collectors::adapters::apparmor::DETAIL_MAX_PAGES
                         * crate::collectors::adapters::apparmor::DETAIL_PAGE_EVENTS)
