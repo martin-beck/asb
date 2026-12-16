@@ -548,9 +548,11 @@ pub(super) fn visit<R: Read>(
             FrameKind::Ready if !ready && final_receipt.is_none() => ready = true,
             FrameKind::HookReceipt if ready && final_receipt.is_none() => {
                 let hook_id = u16_at(body, 0)?;
+                let status = hook_status(body[2])?;
                 if hook_id == 0
+                    || !valid_fallback_receipt(hook_id, status, &body[3..])
                     || hooks.len() == EXPECTED_HOOK_RECEIPTS
-                    || hooks.insert(hook_id, hook_status(body[2])?).is_some()
+                    || hooks.insert(hook_id, (status, body[3])).is_some()
                 {
                     return Err("invalid or duplicate Landlock CO-RE hook receipt".into());
                 }
@@ -563,6 +565,21 @@ pub(super) fn visit<R: Read>(
                 if monotonic_ns == 0 || entry_ns == 0 || exit_ns <= entry_ns {
                     return Err("Landlock CO-RE event has an invalid interval".into());
                 }
+                let hook_id = u16_at(body, 0)?;
+                let (direct, fallback) = if (34..=37).contains(&hook_id) {
+                    (hook_id - 6, true)
+                } else {
+                    (hook_id, false)
+                };
+                match hooks.get(&direct) {
+                    Some((HookStatus::Unsupported, 1)) if fallback => {}
+                    Some((HookStatus::Attached, 0)) if !fallback => {}
+                    _ => {
+                        return Err(
+                            "Landlock event probe source differs from attachment receipt".into(),
+                        );
+                    }
+                }
                 event_count = event_count
                     .checked_add(1)
                     .ok_or("Landlock CO-RE event count overflow")?;
@@ -570,7 +587,7 @@ pub(super) fn visit<R: Read>(
                     stream,
                     sequence: current_sequence,
                     monotonic_ns,
-                    hook_id: u16_at(body, 0)?,
+                    hook_id,
                     outcome: i16_at(body, 2)?,
                     pid: u32_at(body, 4)?,
                     tid: u32_at(body, 8)?,
@@ -617,7 +634,11 @@ pub(super) fn visit<R: Read>(
         event_count,
         hooks: hooks
             .into_iter()
-            .map(|(hook_id, status)| HookReceipt { hook_id, status })
+            .map(|(hook_id, (status, generic_dispatcher))| HookReceipt {
+                hook_id,
+                status,
+                generic_dispatcher,
+            })
             .collect(),
         integrity,
     })
