@@ -1,5 +1,5 @@
 //! Reconcile retained candidate and turn evidence against the bounded wire stream.
-use super::{core_protocol, coverage, inventory};
+use super::{core_protocol, coverage, detail, inventory};
 use crate::measurements::turns::{self, Boundaries, KernelMonotonicClock};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -37,7 +37,21 @@ pub(crate) fn verify_report_details(
             })
         })
         .collect::<Vec<_>>();
-    if analysis["candidate_interface_events"].as_array() != Some(&expected) {
+    let candidates = if let Some(manifest) = analysis.get("candidate_event_pages") {
+        if analysis["candidate_interface_events"]
+            .as_array()
+            .is_none_or(|items| !items.is_empty())
+        {
+            return Err("Landlock candidate evidence mixes inline and paged events".into());
+        }
+        detail::read(directory, manifest)?
+    } else {
+        analysis["candidate_interface_events"]
+            .as_array()
+            .cloned()
+            .ok_or("Landlock candidate events missing")?
+    };
+    if candidates != expected {
         return Err("Landlock candidate events differ from raw capture".into());
     }
     let hooks = analysis["coverage"]["hooks"]

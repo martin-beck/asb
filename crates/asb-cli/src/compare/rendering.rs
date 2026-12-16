@@ -626,6 +626,11 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             // Current core receipts publish the typed, per-turn event document instead.
             let events = legacy_events
                 .filter(|events| !events.is_empty())
+                .or_else(|| {
+                    row.collector_documents
+                        .get("landlock-candidate-events")
+                        .and_then(|value| value.as_array())
+                })
                 .or(typed_events);
             let captured_events = document["captured_hook_events"]
                 .as_u64()

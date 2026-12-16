@@ -18,12 +18,20 @@ mod classification;
 mod core_protocol;
 mod coverage;
 mod decoder;
+mod detail;
 mod events;
 mod inventory;
 mod program;
 mod report;
 
 pub(crate) use report::verify_report_details;
+
+pub(crate) fn read_candidate_pages(
+    directory: &Path,
+    manifest: &serde_json::Value,
+) -> Result<Vec<serde_json::Value>, String> {
+    detail::read(directory, manifest)
+}
 
 pub(crate) struct LandlockCollector;
 pub(crate) static ADAPTER: LandlockCollector = LandlockCollector;
@@ -208,10 +216,15 @@ impl CollectorAdapter for LandlockCoreCollector {
         } else {
             "partial bounded CO-RE receipt: every available hook is attached, but unsupported hooks leave the declared ABI-12 surface incomplete".into()
         });
-        measurements::write_json(
-            &session.dir.join("landlock-analysis.json"),
-            &core_analysis_document(&coverage, stream.events.len(), &state.events),
-        )?;
+        let mut document = core_analysis_document(&coverage, stream.events.len(), &state.events);
+        if crate::evidence::json_bytes(&document).is_err() {
+            let candidates = document["candidate_interface_events"]
+                .as_array()
+                .ok_or("Landlock candidate evidence is malformed")?;
+            document["candidate_event_pages"] = detail::publish(&session.dir, candidates)?;
+            document["candidate_interface_events"] = serde_json::json!([]);
+        }
+        measurements::write_json(&session.dir.join("landlock-analysis.json"), &document)?;
         Ok(data)
     }
     fn invalidate_processed_capture(

@@ -1799,6 +1799,17 @@ fn load_collectors(
             documents.get("turn-measurements"),
         )
         .map_err(|error| Error::Input(format!("Landlock report validation failed: {error}")))?;
+        if let Some(manifest) = analysis.get("candidate_event_pages") {
+            let candidates = crate::collectors::adapters::landlock::implementation::read_candidate_pages(
+                measurement_dir,
+                manifest,
+            )
+            .map_err(|error| Error::Input(format!("Landlock candidate pages invalid: {error}")))?;
+            documents.insert(
+                "landlock-candidate-events".into(),
+                serde_json::json!(candidates),
+            );
+        }
         documents.insert(
             "landlock-raw-verification".into(),
             serde_json::json!({"status":status}),
