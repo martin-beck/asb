@@ -451,6 +451,27 @@ Keep adapter-specific unit tests in the owning adapter module (or beside its
 implementation helper). Shared modules keep registry, dispatch, and
 cross-adapter tests; provider preparation cases belong to their providers.
 
+For an offline large-AppArmor-capture qualification, set
+`ASB_TEST_APPARMOR_LARGE_CAPTURE_DIR` to a directory containing the retained
+`apparmor.stdout`, `agent-turns.json`, `turn-measurements.json`, and
+`execution-window.json`, and run
+`cargo test -p asb-cli --lib opt_in_large_capture_validates_every_attributed_page -- --nocapture`.
+The test needs free temporary space for two complete JSON page sets, rendered
+HTML pages, and a raw capture copy. It validates the recorded turn clock and
+the complete page partition against the wire stream through the report loader,
+then renders the individual event pages. Time-window attribution does not
+establish causal ownership.
+For a retained 404,843-event, 82 MiB Pi capture, a debug-build qualification
+on the development host took 2m11s and peaked at 45,152 KiB RSS. Its 791
+attributed JSON pages totaled 378,312,244 bytes; the 792 rendered HTML files
+totaled 457,625,250 bytes. These are observations, not resource guarantees:
+event content and host conditions vary. The publisher limits the wire stream
+to 256 MiB, each JSON page to 512 events and 2 MiB, and the number of pages
+to the maximum possible under the smallest valid wire-event frame. Report
+rendering holds one page and its HTML at a time, plus bounded page-name and
+index metadata; staging and atomic report replacement still require disk
+space for the new generation in addition to retained evidence and any old one.
+
 Use the pinned Rust toolchain and run:
 
 Offline tests require Node.js22 and a genuine Python3.12 or3.13 executable

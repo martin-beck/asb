@@ -134,7 +134,7 @@ fn apparmor_detail_files(prepared: &PreparedReport) -> Vec<String> {
         .collect()
 }
 
-fn write_apparmor_detail_pages(
+pub(super) fn write_apparmor_detail_pages(
     stage: &Path,
     row_index: usize,
     document: &Value,
