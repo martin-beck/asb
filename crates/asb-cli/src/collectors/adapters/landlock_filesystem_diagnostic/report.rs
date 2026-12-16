@@ -57,14 +57,9 @@ pub(crate) fn verify_report_details(
         }
         Ok(())
     })?;
-    let digest_required = analysis["candidate_event_pages"]["raw_digest_required"] == true;
-    if analysis["candidate_event_pages"]
-        .get("raw_digest_required")
-        .is_some()
-        && !digest_required
-    {
-        return Err("invalid Landlock raw capture digest requirement".into());
-    }
+    let digest_required = analysis.get("candidate_event_pages").is_some()
+        || turn_document
+            .is_some_and(|doc| doc["collectors"]["landlock"].get("event_pages").is_some());
     if digest_required && analysis.get("raw_capture_sha256").is_none() {
         return Err("Landlock raw capture digest required by paged evidence is missing".into());
     }
@@ -593,7 +588,9 @@ mod tests {
         ));
         fs::create_dir(&root).unwrap();
         let (bytes, mut analysis, boundaries, execution, mut document) = fixture();
-        fs::write(root.join("landlock.stdout"), bytes).unwrap();
+        fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+        use sha2::{Digest, Sha256};
+        analysis["raw_capture_sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
         fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
         fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
         let candidates = analysis["candidate_interface_events"]
@@ -603,6 +600,16 @@ mod tests {
         analysis["candidate_event_pages"] =
             detail::publish(&root, candidates.iter().cloned()).unwrap();
         analysis["candidate_interface_events"] = json!([]);
+        let mut missing_digest = analysis.clone();
+        missing_digest
+            .as_object_mut()
+            .unwrap()
+            .remove("raw_capture_sha256");
+        assert!(
+            verify_report_details(&root, &missing_digest, Some(&document))
+                .unwrap_err()
+                .contains("digest required")
+        );
         let assigned = document["collectors"]["landlock"]["events"]
             .as_array()
             .unwrap()

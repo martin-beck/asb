@@ -257,7 +257,6 @@ impl CollectorAdapter for LandlockCoreCollector {
                 return Err("Landlock capture changed between validation passes".into());
             }
             document["candidate_event_pages"] = writer.finish()?;
-            document["candidate_event_pages"]["raw_digest_required"] = serde_json::json!(true);
             document["candidate_interface_events"] = serde_json::json!([]);
         }
         document["raw_capture_sha256"] = serde_json::json!(format!(
