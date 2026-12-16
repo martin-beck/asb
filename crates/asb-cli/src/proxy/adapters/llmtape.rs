@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 // Replay may normalize a long retained conversation before publishing ready.
 const REPLAY_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+// Shutdown also drains in-flight requests and synchronizes recorder evidence.
+// Keep it bounded, but allow slow storage more than the network drain budget.
+const BUILTIN_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+const OVERRIDE_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const BUILTIN_PROXY: &str = include_str!("../../../assets/scripts/llmtape.mjs");
 const NETWORK_FETCH: &str = include_str!("../../../assets/scripts/network-fetch.mjs");
 const CAPTURE_SESSION: &str = include_str!("../../../assets/scripts/capture-session.mjs");
@@ -1336,7 +1340,16 @@ fn replay_string_feature_context(
 }
 
 fn stop_proxy(child: &mut Child, builtin: bool) -> std::io::Result<()> {
-    crate::project::stop_network_child(child)?;
+    let grace = if builtin {
+        BUILTIN_SHUTDOWN_GRACE
+    } else {
+        OVERRIDE_SHUTDOWN_GRACE
+    };
+    stop_proxy_with_grace(child, builtin, grace)
+}
+
+fn stop_proxy_with_grace(child: &mut Child, builtin: bool, grace: Duration) -> std::io::Result<()> {
+    crate::project::stop_network_child(child, grace)?;
     let status = child.try_wait()?;
     // The built-in proxy handles TERM and exits successfully only after its
     // shutdown completes. An error exit or forced kill cannot confirm cleanup,
@@ -1831,7 +1844,41 @@ mod tests {
                 .read_line(&mut line)
                 .unwrap();
             assert_eq!(line.trim(), "ready");
-            assert_eq!(super::stop_proxy(&mut child, true).is_ok(), expected);
+            assert_eq!(
+                super::stop_proxy_with_grace(&mut child, true, std::time::Duration::from_secs(2))
+                    .is_ok(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_shutdown_allows_slow_finalization_but_rejects_timeout() {
+        use std::io::BufRead;
+        use std::process::Stdio;
+        for (delay, grace, expected) in [(2200, 4000, true), (600, 100, false)] {
+            let script = format!(
+                "process.on('SIGTERM', () => setTimeout(() => process.exit(0), {delay})); console.log('ready'); setInterval(() => {{}}, 1000);"
+            );
+            let mut child = std::process::Command::new("node")
+                .args(["-e", &script])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim(), "ready");
+            assert_eq!(
+                super::stop_proxy_with_grace(
+                    &mut child,
+                    true,
+                    std::time::Duration::from_millis(grace)
+                )
+                .is_ok(),
+                expected
+            );
         }
     }
 
