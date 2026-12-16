@@ -8,6 +8,18 @@ The test partitions each decoded candidate exactly once using the recorded
 clock domain and requires a UNIX lookup. It checks retained inputs only; it
 does not independently prove their clock provenance or a successful benchmark.
 
+The AppArmor CO-RE reader batches event frames in a bounded 256 KiB output
+buffer and uses a 32 MiB kernel ring to absorb bursts. Readiness receipts and
+the final integrity frame are flushed explicitly; ring drops and output errors
+still invalidate the capture. `apparmor_core_test.c` exercises mixed-frame
+buffering, immediate readiness, and output failure. On a disposable supported
+Linux 7.3.8 host with AppArmor and the project-local helper installed, run
+`sudo python3 crates/asb-cli/tests/fixtures/apparmor/burst_qualification.py
+--helper <helper> --object <object> --output <new-project-local-directory>`
+to attach before a profiled file-access burst and verify the full wire stream
+and zero integrity counters. This is a focused transport test, not proof that
+all workloads or rates avoid loss.
+
 For a Terminal-Bench Harbor task, a prebuilt image that Docker reports as
 unavailable for the native platform falls back to the unchanged official task
 Dockerfile when one exists. The result retains `original-source-build-fallback`

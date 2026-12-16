@@ -229,6 +229,50 @@ mod tests {
         assert!(hook_header(&INVENTORY.replace("7.3.8", "7.4.0")).is_err());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_helper_burst_and_output_failures() {
+        if !Path::new("/usr/include/bpf/libbpf.h").is_file() {
+            eprintln!("skipping native AppArmor helper tests: libbpf headers unavailable");
+            return;
+        }
+        let Some(cc) = host_executable(Path::new("cc")) else {
+            eprintln!("skipping native AppArmor helper tests: C compiler unavailable");
+            return;
+        };
+        let dir = std::env::temp_dir()
+            .join(crate::workloads::TaskIdentity::local("apparmor-core-test", None).attempt_id);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("apparmor_hooks.h"),
+            hook_header(INVENTORY).unwrap(),
+        )
+        .unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/collectors/adapters/apparmor/core/apparmor_core_test.c");
+        let binary = dir.join("apparmor-core-test");
+        let compiled = std::process::Command::new(cc)
+            .args(["-O2", "-Wall", "-Wextra", "-Werror"])
+            .arg("-I")
+            .arg(&dir)
+            .arg(source)
+            .args(["-lbpf", "-lelf", "-lz", "-o"])
+            .arg(&binary)
+            .status()
+            .unwrap();
+        assert!(
+            compiled.success(),
+            "native AppArmor helper test did not compile"
+        );
+        assert!(
+            std::process::Command::new(binary)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn observation_profile_handles_disconnected_socket_paths() {
         assert!(PROFILE.contains("flags=(complain,attach_disconnected)"));
