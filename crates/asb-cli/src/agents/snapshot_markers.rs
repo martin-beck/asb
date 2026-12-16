@@ -22,13 +22,32 @@ pub(super) fn verify_markers_with_identities(
     expected: &[String],
     identities: Option<&BTreeMap<String, Vec<u8>>>,
 ) -> Result<(), Error> {
+    let length = snapshot.metadata().map_err(|_| invalid())?.len();
+    verify_markers_reader(snapshot, length, expected, identities)
+}
+
+fn verify_markers_reader<R: Read + Seek>(
+    snapshot: &mut R,
+    length: u64,
+    expected: &[String],
+    identities: Option<&BTreeMap<String, Vec<u8>>>,
+) -> Result<(), Error> {
     snapshot.seek(SeekFrom::Start(0)).map_err(|_| invalid())?;
     let mut archive = tar::Archive::new(snapshot);
     let mut names = BTreeSet::new();
     let mut boundaries = None;
     let mut markers = None;
-    for entry in archive.entries().map_err(|_| invalid())? {
+    for entry in archive.entries_with_seek().map_err(|_| invalid())? {
         let entry = entry.map_err(|_| invalid())?;
+        // Seeking past EOF succeeds, so check the full padded entry explicitly.
+        let padded = entry.size().checked_add(511).ok_or_else(invalid)? / 512 * 512;
+        if entry
+            .raw_file_position()
+            .checked_add(padded)
+            .is_none_or(|end| end > length)
+        {
+            return Err(invalid());
+        }
         let name = entry
             .path()
             .map_err(|_| invalid())?
@@ -159,7 +178,78 @@ pub(super) fn verify_markers_with_identities(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Cursor, Write};
+
+    struct Counted {
+        input: Cursor<Vec<u8>>,
+        bytes_read: usize,
+        seeks: usize,
+    }
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.input.read(buf)?;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    impl Seek for Counted {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.seeks += 1;
+            self.input.seek(pos)
+        }
+    }
+
+    #[test]
+    fn snapshot_payloads_are_skipped_but_truncation_is_rejected() {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut add = |name: &str, bytes: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            tar.append_data(&mut header, name, bytes).unwrap();
+        };
+        add("boundaries.jsonl", concat!(
+            "{\"sequence\":1,\"kind\":\"baseline\",\"alias\":null,\"snapshot\":\"snapshot-00000001\"}\n",
+            "{\"sequence\":2,\"kind\":\"tool-end\",\"alias\":\"pi-0\",\"snapshot\":\"snapshot-00000002\"}\n",
+            "{\"sequence\":3,\"kind\":\"final\",\"alias\":null,\"snapshot\":\"snapshot-00000003\"}\n",
+        ).as_bytes());
+        add(
+            "markers.jsonl",
+            concat!(
+                "{\"sequence\":1,\"kind\":\"begin\",\"alias\":\"pi-0\",\"snapshot_sequence\":1}\n",
+                "{\"sequence\":2,\"kind\":\"end\",\"alias\":\"pi-0\",\"snapshot_sequence\":2}\n",
+            )
+            .as_bytes(),
+        );
+        let payload = vec![42; 4 * 1024 * 1024];
+        add("snapshot-00000001.btrfs", &payload);
+        add("snapshot-00000002.btrfs", &payload);
+        add("snapshot-00000003.btrfs", &payload);
+        let bytes = tar.into_inner().unwrap();
+        let length = bytes.len() as u64;
+        let mut input = Counted {
+            input: Cursor::new(bytes.clone()),
+            bytes_read: 0,
+            seeks: 0,
+        };
+        let expected = vec!["pi-0".to_owned()];
+        assert!(verify_markers_reader(&mut input, length, &expected, None).is_ok());
+        assert!(
+            input.bytes_read < 32 * 1024,
+            "read {} bytes",
+            input.bytes_read
+        );
+        assert!(input.seeks > 1);
+        let mut truncated = Counted {
+            input: Cursor::new(bytes),
+            bytes_read: 0,
+            seeks: 0,
+        };
+        assert!(verify_markers_reader(&mut truncated, length / 2, &expected, None).is_err());
+    }
 
     fn archive(path: &std::path::Path, overlap: bool) {
         let mut tar = tar::Builder::new(File::create(path).unwrap());

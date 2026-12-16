@@ -28,6 +28,48 @@ fn candidate(root: &Path) -> PathBuf {
 }
 
 #[test]
+#[ignore = "synthetic large-artifact publication benchmark"]
+fn benchmark_snapshot_publication() {
+    let fixture = Fixture::new();
+    let destination = fixture.0.join("trials.zip");
+    let mut journal =
+        RecordingJournal::create(&destination, manifest(0), 1, Limits::default()).unwrap();
+    journal.begin(1, 1).unwrap();
+    let mut state = 0x1234_5678u64;
+    let mut data = vec![0u8; 64 * 1024 * 1024];
+    for byte in &mut data {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+    let mut input = data.as_slice();
+    journal
+        .commit_with_artifacts(
+            manifest(1).tracks.remove(0),
+            &mut &b"{}\n"[..],
+            vec![ArtifactInput {
+                artifact: Artifact {
+                    kind: "workspace-snapshots".into(),
+                    bytes: data.len() as u64,
+                    sha256: digest(&data),
+                },
+                source: &mut input,
+            }],
+        )
+        .unwrap();
+    let start = std::time::Instant::now();
+    let published = journal.finalize().unwrap();
+    eprintln!(
+        "snapshot publication {} bytes in {:?}; archive {} bytes",
+        data.len(),
+        start.elapsed(),
+        published.archive_bytes
+    );
+    assert!(published.cleanup_complete);
+}
+
+#[test]
 fn failed_complete_and_incomplete_attempts_publish_and_recover_after_cleanup() {
     let fixture = Fixture::new();
     let destination = fixture.0.join("trials.zip");
