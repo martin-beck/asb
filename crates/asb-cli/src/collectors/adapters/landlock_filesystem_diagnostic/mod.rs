@@ -10,7 +10,6 @@ use crate::collectors::{
 use crate::measurements;
 use crate::measurements::turns;
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -66,6 +65,9 @@ struct CoreState {
     clock: Option<turns::KernelMonotonicClock>,
     turn_clock: Option<turns::KernelMonotonicClock>,
     events: Vec<(u64, events::Usage)>,
+    capture: Option<crate::evidence::Capture>,
+    candidate_count: usize,
+    capture_summary: Option<core_protocol::StreamSummary>,
     reason: Option<String>,
     turn_attribution_error: Option<String>,
 }
@@ -193,24 +195,21 @@ impl CollectorAdapter for LandlockCoreCollector {
         if data.status != "completed" {
             return Err("Landlock CO-RE collector did not complete; no interface-use evidence is authorized".into());
         }
-        let mut bytes = Vec::new();
-        context
-            .stdout_reader()?
-            .take((core_protocol::MAX_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("cannot read Landlock CO-RE capture: {error}"))?;
-        if bytes.len() > core_protocol::MAX_BYTES {
-            return Err("Landlock CO-RE capture exceeds the 64 MiB evidence bound".into());
-        }
-        let stream = core_protocol::decode(&bytes)?;
-        drop(bytes);
         let inventory = inventory::Inventory::bundled()?;
-        let mut events = Vec::with_capacity(stream.events.len());
-        for event in &stream.events {
+        let capture = context.retain_stdout()?;
+        let mut events = Vec::new();
+        let mut count = 0usize;
+        let stream = core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
             if let Some(usage) = event.usage(&inventory)? {
-                events.push((event.sequence, usage));
+                usage.validate(&inventory)?;
+                count += 1;
+                if count <= 1024 {
+                    events.push((event.sequence, usage));
+                }
             }
-        }
+            Ok(())
+        })?;
+        capture.verify_stopped()?;
         let coverage = core_coverage(session, &inventory, &stream, true)?;
         if !coverage.complete_for_available_surface {
             return Err(format!(
@@ -219,23 +218,22 @@ impl CollectorAdapter for LandlockCoreCollector {
             ));
         }
         data.metrics
-            .insert("landlock.candidate_events".into(), events.len() as f64);
-        data.metrics.insert(
-            "landlock.captured_events".into(),
-            stream.events.len() as f64,
-        );
+            .insert("landlock.candidate_events".into(), count as f64);
+        data.metrics
+            .insert("landlock.captured_events".into(), stream.event_count as f64);
         let state = session.state::<CoreState>();
         let mut state = state.borrow_mut();
         state.events = events;
+        state.candidate_count = count;
         state.reason = Some(if coverage.complete_for_declared_surface {
             "complete bounded CO-RE receipt for the reviewed ABI-12 hook matrix".into()
         } else {
             "partial bounded CO-RE receipt: every available hook is attached, but unsupported hooks leave the declared ABI-12 surface incomplete".into()
         });
-        let many_events = state.events.len() > 1024;
+        let many_events = count > 1024;
         let mut document = core_analysis_document(
             &coverage,
-            stream.events.len(),
+            stream.event_count,
             if many_events { &[] } else { &state.events },
         );
         let should_page = many_events
@@ -245,15 +243,28 @@ impl CollectorAdapter for LandlockCoreCollector {
                 Err(error) => return Err(error),
             };
         if should_page {
-            document["candidate_event_pages"] = detail::publish(
-                &session.dir,
-                state
-                    .events
-                    .iter()
-                    .map(|(id, usage)| candidate_event(*id, usage)),
-            )?;
+            let mut writer = detail::PageWriter::candidates(&session.dir)?;
+            let replayed =
+                core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
+                    if let Some(usage) = event.usage(&inventory)? {
+                        usage.validate(&inventory)?;
+                        writer.push(candidate_event(event.sequence, &usage))?;
+                    }
+                    Ok(())
+                })?;
+            capture.verify_stopped()?;
+            if replayed != stream {
+                return Err("Landlock capture changed between validation passes".into());
+            }
+            document["candidate_event_pages"] = writer.finish()?;
             document["candidate_interface_events"] = serde_json::json!([]);
         }
+        document["raw_capture_sha256"] = serde_json::json!(format!(
+            "{:x}",
+            sha2::digest::Output::<sha2::Sha256>::from(stream.sha256)
+        ));
+        state.capture = Some(capture);
+        state.capture_summary = Some(stream);
         measurements::write_json(&session.dir.join("landlock-analysis.json"), &document)?;
         Ok(data)
     }
@@ -265,6 +276,9 @@ impl CollectorAdapter for LandlockCoreCollector {
             let state = session.state::<CoreState>();
             let mut state = state.borrow_mut();
             state.events.clear();
+            state.capture = None;
+            state.candidate_count = 0;
+            state.capture_summary = None;
             state.reason =
                 Some("capture processing or stopped-source verification failed; observations are unavailable".into());
         }
@@ -278,6 +292,92 @@ impl CollectorAdapter for LandlockCoreCollector {
     }
     fn supports_phase_enriched_turn_attribution(&self) -> bool {
         true
+    }
+    fn publish_streamed_turn_events(
+        &self,
+        session: &mut measurements::Session,
+        boundaries: &turns::Boundaries,
+        first_operation: usize,
+    ) -> Result<Option<turns::StreamedEvents>, String> {
+        let state = session.state::<CoreState>();
+        let mut state = state.borrow_mut();
+        if state.candidate_count <= 1024 || state.capture.is_none() {
+            return Ok(None);
+        }
+        let clock =
+            turns::qualified_turn_clock(state.clock.as_ref(), boundaries.kernel_monotonic_clock());
+        state.turn_clock = clock.clone();
+        let Some(clock) = clock else {
+            return Ok(None);
+        };
+        let inventory = inventory::Inventory::bundled()?;
+        let capture = state.capture.as_ref().expect("checked capture");
+        let mut pages = detail::PageWriter::turns(&session.dir)?;
+        let mut operations = detail::PageWriter::operations(&session.dir)?;
+        let mut assigned = 0usize;
+        let mut retained = 0usize;
+        let mut crossing = 0usize;
+        let mut observed_turns = std::collections::BTreeSet::new();
+        let mut first_summary = None;
+        for is_assigned in [true, false] {
+            let summary = core_protocol::visit(
+                std::io::BufReader::new(capture.reader()?),
+                |event| {
+                    let Some(usage) = event.usage(&inventory)? else {
+                        return Ok(());
+                    };
+                    if is_assigned {
+                        if let Some(value) =
+                            usage.turn_event(event.sequence, &inventory, &clock, boundaries)?
+                        {
+                            assigned = assigned
+                                .checked_add(1)
+                                .ok_or("Landlock assigned count overflow")?;
+                            let number = first_operation
+                                .checked_add(assigned)
+                                .ok_or("observed operation count overflow")?;
+                            observed_turns.insert(value.turn);
+                            operations.push(serde_json::json!({"id":format!("observed-{number}"),"turn":value.turn,"kind":"other","evidence":"observed"}))?;
+                            pages
+                                .push(serde_json::json!({"partition":"assigned","event":value}))?;
+                        }
+                    } else if let Some(value) =
+                        usage.retained_turn_event(event.sequence, &inventory, &clock, boundaries)?
+                    {
+                        retained = retained
+                            .checked_add(1)
+                            .ok_or("Landlock retained count overflow")?;
+                        if matches!(value.reason, turns::UnattributedReason::CrossesTurnBoundary) {
+                            crossing += 1;
+                        }
+                        pages.push(serde_json::json!({"partition":"retained","event":value}))?;
+                    }
+                    Ok(())
+                },
+            )?;
+            capture.verify_stopped()?;
+            if state.capture_summary.as_ref() != Some(&summary) {
+                return Err("Landlock raw capture changed after collection".into());
+            }
+            if first_summary
+                .as_ref()
+                .is_some_and(|first| first != &summary)
+            {
+                return Err("Landlock capture changed between turn attribution passes".into());
+            }
+            first_summary = Some(summary);
+        }
+        if assigned.checked_add(retained) != Some(state.candidate_count) {
+            return Err("Landlock streamed turn partition is incomplete".into());
+        }
+        Ok(Some(turns::StreamedEvents {
+            event_pages: pages.finish()?,
+            operation_pages: operations.finish()?,
+            assigned,
+            retained,
+            crossing,
+            turns: observed_turns,
+        }))
     }
     fn turn_events(
         &self,
@@ -318,7 +418,7 @@ fn core_analysis_document(
         .map(|hook| &hook.hook)
         .collect::<Vec<_>>();
     serde_json::json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "collector": "landlock",
         "status": coverage.status,
         "scope": "verified agent process tree",
@@ -797,7 +897,7 @@ impl measurements::Session {
 fn core_coverage(
     session: &mut measurements::Session,
     inventory: &inventory::Inventory,
-    stream: &core_protocol::Stream,
+    stream: &core_protocol::StreamSummary,
     classification_complete: bool,
 ) -> Result<coverage::Coverage, String> {
     let hooks = inventory.declared_hooks();
@@ -868,9 +968,9 @@ fn core_turn_source(session: &mut measurements::Session) -> turns::Source {
         scope: "verified agent process tree, Landlock CO-RE LSM hooks".into(),
         source: "bounded CO-RE fentry/fexit pairs with exact hook receipts".into(),
         clock_domain: state.turn_clock.as_ref().map(|clock| clock.domain.clone()),
-        intervals_observed: state.events.len(),
+        intervals_observed: state.candidate_count,
         events_observed: (state.enabled && state.turn_clock.is_some())
-            .then_some(state.events.len()),
+            .then_some(state.candidate_count),
         reason: if !state.enabled {
             Some("landlock collector was not selected".into())
         } else if state.turn_clock.is_none() {
@@ -922,6 +1022,7 @@ pub(crate) fn set_test_turn_fixture(
         let mut state = state.borrow_mut();
         state.enabled = true;
         state.clock = clock;
+        state.candidate_count = events.len();
         state.events = events;
     } else {
         let state = session.state::<State>();
@@ -1091,6 +1192,22 @@ fn retained_large_capture_survives_production_paging_and_reconciliation() {
     assert_eq!(
         report::verify_report_details(&root, &analysis, Some(&document)).unwrap(),
         "verified"
+    );
+    let mut wrong_digest = analysis.clone();
+    wrong_digest["raw_capture_sha256"] = serde_json::json!("0".repeat(64));
+    assert!(
+        report::verify_report_details(&root, &wrong_digest, Some(&document))
+            .unwrap_err()
+            .contains("digest")
+    );
+    wrong_digest
+        .as_object_mut()
+        .unwrap()
+        .remove("raw_capture_sha256");
+    assert!(
+        report::verify_report_details(&root, &wrong_digest, Some(&document))
+            .unwrap_err()
+            .contains("digest required")
     );
     eprintln!(
         "verified production paging: {} candidates, {} assigned, {} retained",
@@ -1292,6 +1409,47 @@ mod disabled_turn_tests {
         }
         assert!(session.state::<CoreState>().borrow().reason.is_none());
         assert!(session.state::<State>().borrow().reason.is_none());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn large_capture_with_unavailable_clock_never_invents_turn_events() {
+        let dir =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-landlock-no-clock-")
+                .unwrap();
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        let path = dir.join("retained.stdout");
+        let mut capture = crate::evidence::Capture::create(&path).unwrap();
+        capture.freeze().unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200}]
+        }))
+        .unwrap();
+        {
+            let state = session.state::<CoreState>();
+            let mut state = state.borrow_mut();
+            state.enabled = true;
+            state.candidate_count = 1025;
+            state.capture = Some(capture);
+        }
+        assert!(
+            CORE_ADAPTER
+                .publish_streamed_turn_events(&mut session, &boundaries, 0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            CORE_ADAPTER
+                .turn_events(&mut session, &boundaries)
+                .is_empty()
+        );
+        let source = CORE_ADAPTER.turn_source(&mut session);
+        assert!(source.events_observed.is_none());
+        assert!(source.reason.unwrap().contains("clock"));
+        assert!(!dir.join("landlock-turn-details").exists());
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }

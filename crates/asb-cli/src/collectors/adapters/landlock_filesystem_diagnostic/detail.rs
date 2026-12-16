@@ -7,10 +7,12 @@ const DIRECTORY: &str = "landlock-candidate-details";
 const TURN_DIRECTORY: &str = "landlock-turn-details";
 const OPERATION_DIRECTORY: &str = "landlock-observed-operations";
 const PAGE_EVENTS: usize = 64;
-const MAX_PAGES: usize = 4096;
+// Count capacity covers the wire bound; encoded details have a separate byte bound.
+const MAX_PAGES: usize = (super::core_protocol::MAX_BYTES / 112).div_ceil(PAGE_EVENTS);
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
+#[cfg(test)]
 pub(super) fn publish(
     directory: &Path,
     events: impl Iterator<Item = Value>,
@@ -32,6 +34,7 @@ pub(crate) fn publish_operations(
     publish_pages_iter(directory, OPERATION_DIRECTORY, events)
 }
 
+#[cfg(test)]
 pub(crate) fn verify_operations(
     directory: &Path,
     manifest: &Value,
@@ -139,45 +142,201 @@ pub(crate) fn verify_operations(
     Ok(())
 }
 
-fn publish_pages_iter(
+pub(super) fn verify_operations_streamed(
     directory: &Path,
-    name: &str,
-    events: impl Iterator<Item = Value>,
-) -> Result<Value, String> {
-    let details = directory.join(name);
-    std::fs::create_dir(&details).map_err(|error| {
-        format!("cannot create Landlock candidate details: {error}; preserve existing evidence")
+    manifest: &Value,
+    inline: &[Value],
+    collectors: &serde_json::Map<String, Value>,
+    order: &[Value],
+    visit_assigned: impl FnOnce(&mut dyn FnMut(Value) -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut cursor = PageCursor::new(directory, manifest, OPERATION_DIRECTORY)?;
+    let mut inline_operations = inline.iter();
+    let mut names = std::collections::BTreeSet::new();
+    let mut inline_ids = std::collections::BTreeSet::new();
+    let mut expected = 1u64;
+    let mut first_landlock = None;
+    let mut landlock_count = 0u64;
+    for name in order {
+        let name = name.as_str().ok_or("invalid observed collector order")?;
+        if !names.insert(name) {
+            return Err("duplicate observed collector order entry".into());
+        }
+        let collector = collectors
+            .get(name)
+            .ok_or("observed collector order references unknown collector")?;
+        if name == "landlock" {
+            let count = collector["event_coverage"]["accepted_events"]
+                .as_u64()
+                .ok_or("Landlock accepted count missing")?;
+            first_landlock = Some(expected);
+            landlock_count = count;
+            expected = expected
+                .checked_add(count)
+                .ok_or("observed operation count overflow")?;
+        } else {
+            for event in collector["events"]
+                .as_array()
+                .ok_or("inline collector events missing")?
+            {
+                let operation = inline_operations
+                    .next()
+                    .ok_or("inline observed operations incomplete")?;
+                let id = operation["id"]
+                    .as_str()
+                    .ok_or("invalid inline observed operation id")?;
+                if !inline_ids.insert(id) {
+                    return Err("duplicate inline observed operation id".into());
+                }
+                if let Some(first) = first_landlock
+                    && id
+                        .strip_prefix("observed-")
+                        .and_then(|id| id.parse::<u64>().ok())
+                        .is_some_and(|id| id >= first && id < first.saturating_add(landlock_count))
+                {
+                    return Err(
+                        "duplicate observed operation id across inline and paged evidence".into(),
+                    );
+                }
+                if operation["turn"] != event["turn"]
+                    || operation["id"] != format!("observed-{expected}")
+                    || operation["kind"] != "other"
+                    || operation["evidence"] != "observed"
+                {
+                    return Err("inline observed operations differ from collector events".into());
+                }
+                expected = expected
+                    .checked_add(1)
+                    .ok_or("observed operation count overflow")?;
+            }
+        }
+    }
+    if names.len() != collectors.len() || inline_operations.next().is_some() {
+        return Err("inline observed operations differ from collector events".into());
+    }
+    let first = first_landlock.ok_or("Landlock observed collector order missing")?;
+    let mut count = 0u64;
+    visit_assigned(&mut |event| {
+        let operation = cursor
+            .next()?
+            .ok_or("Landlock observed operations incomplete")?;
+        if operation["id"]
+            .as_str()
+            .is_some_and(|id| inline_ids.contains(id))
+        {
+            return Err("duplicate observed operation id across inline and paged evidence".into());
+        }
+        let id = first
+            .checked_add(count)
+            .ok_or("observed operation count overflow")?;
+        if operation["id"] != format!("observed-{id}")
+            || operation["turn"] != event["turn"]
+            || operation["kind"] != "other"
+            || operation["evidence"] != "observed"
+        {
+            return Err("Landlock operation pages do not match verified turn events".into());
+        }
+        count += 1;
+        Ok(())
     })?;
-    let mut pages = Vec::new();
-    let mut total_bytes = 0usize;
-    let mut total_events = 0usize;
-    let mut events = events.peekable();
-    while events.peek().is_some() {
-        let index = pages.len();
-        let chunk = events.by_ref().take(PAGE_EVENTS).collect::<Vec<_>>();
-        total_events += chunk.len();
+    if count != landlock_count || cursor.next()?.is_some() {
+        return Err("Landlock observed operations incomplete".into());
+    }
+    Ok(())
+}
+
+pub(super) struct PageWriter {
+    details: std::path::PathBuf,
+    name: &'static str,
+    pages: Vec<Value>,
+    chunk: Vec<Value>,
+    total_bytes: usize,
+    total_events: usize,
+}
+
+impl PageWriter {
+    pub(super) fn candidates(directory: &Path) -> Result<Self, String> {
+        Self::new(directory, DIRECTORY)
+    }
+
+    pub(super) fn turns(directory: &Path) -> Result<Self, String> {
+        Self::new(directory, TURN_DIRECTORY)
+    }
+
+    pub(super) fn operations(directory: &Path) -> Result<Self, String> {
+        Self::new(directory, OPERATION_DIRECTORY)
+    }
+
+    fn new(directory: &Path, name: &'static str) -> Result<Self, String> {
+        let details = directory.join(name);
+        std::fs::create_dir(&details).map_err(|error| {
+            format!("cannot create Landlock candidate details: {error}; preserve existing evidence")
+        })?;
+        Ok(Self {
+            details,
+            name,
+            pages: Vec::new(),
+            chunk: Vec::with_capacity(PAGE_EVENTS),
+            total_bytes: 0,
+            total_events: 0,
+        })
+    }
+
+    pub(super) fn push(&mut self, event: Value) -> Result<(), String> {
+        self.chunk.push(event);
+        if self.chunk.len() == PAGE_EVENTS {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        if self.chunk.is_empty() {
+            return Ok(());
+        }
+        let index = self.pages.len();
         if index >= MAX_PAGES {
             return Err(
                 "Landlock candidate details exceed the page count limit; preserve evidence".into(),
             );
         }
-        let document = json!({"schema_version":1,"events":&chunk});
+        let document = json!({"schema_version":1,"events":&self.chunk});
         let encoded = crate::evidence::json_bytes(&document)?;
-        total_bytes = total_bytes
+        self.total_bytes = self
+            .total_bytes
             .checked_add(encoded.len())
             .ok_or("Landlock detail size overflow")?;
-        if encoded.len() > MAX_PAGE_BYTES || total_bytes > MAX_BYTES {
+        if encoded.len() > MAX_PAGE_BYTES || self.total_bytes > MAX_BYTES {
             return Err(
                 "Landlock candidate details exceed the byte limit; preserve evidence".into(),
             );
         }
-        let name = format!("page-{:05}.json", index + 1);
-        crate::evidence::write_json(&details.join(&name), &document)?;
-        pages.push(json!({"file":name,"count":chunk.len(),"sha256":format!("{:x}", Sha256::digest(&encoded))}));
+        let filename = format!("page-{:05}.json", index + 1);
+        crate::evidence::write_json(&self.details.join(&filename), &document)?;
+        self.total_events += self.chunk.len();
+        self.pages.push(json!({"file":filename,"count":self.chunk.len(),"sha256":format!("{:x}", Sha256::digest(&encoded))}));
+        self.chunk.clear();
+        Ok(())
     }
-    Ok(
-        json!({"schema_version":1,"directory":name,"events":total_events,"detail_bytes":total_bytes,"pages":pages}),
-    )
+
+    pub(super) fn finish(mut self) -> Result<Value, String> {
+        self.flush()?;
+        Ok(
+            json!({"schema_version":1,"directory":self.name,"events":self.total_events,"detail_bytes":self.total_bytes,"pages":self.pages}),
+        )
+    }
+}
+
+fn publish_pages_iter(
+    directory: &Path,
+    name: &'static str,
+    events: impl Iterator<Item = Value>,
+) -> Result<Value, String> {
+    let mut writer = PageWriter::new(directory, name)?;
+    for event in events {
+        writer.push(event)?;
+    }
+    writer.finish()
 }
 
 pub(crate) fn for_each_page(
@@ -249,6 +408,96 @@ pub(crate) fn for_each_page_in(
     Ok(())
 }
 
+/// A checked page cursor for reconciling streamed raw events without
+/// materializing the full page set.
+pub(super) struct PageCursor<'a> {
+    directory: &'a Path,
+    manifest: &'a Value,
+    name: &'static str,
+    index: usize,
+    entries: std::vec::IntoIter<Value>,
+    bytes: usize,
+    events: usize,
+}
+
+impl<'a> PageCursor<'a> {
+    pub(super) fn new(
+        directory: &'a Path,
+        manifest: &'a Value,
+        name: &'static str,
+    ) -> Result<Self, String> {
+        if !matches!(name, DIRECTORY | TURN_DIRECTORY | OPERATION_DIRECTORY)
+            || manifest["directory"] != name
+            || manifest["schema_version"] != 1
+            || manifest["pages"]
+                .as_array()
+                .is_none_or(|pages| pages.len() > MAX_PAGES)
+        {
+            return Err("invalid Landlock page manifest".into());
+        }
+        Ok(Self {
+            directory,
+            manifest,
+            name,
+            index: 0,
+            entries: Vec::new().into_iter(),
+            bytes: 0,
+            events: 0,
+        })
+    }
+
+    pub(super) fn next(&mut self) -> Result<Option<Value>, String> {
+        if let Some(value) = self.entries.next() {
+            return Ok(Some(value));
+        }
+        let pages = self.manifest["pages"].as_array().expect("checked manifest");
+        let Some(page) = pages.get(self.index) else {
+            if self.manifest["events"].as_u64() != Some(self.events as u64)
+                || self.manifest["detail_bytes"].as_u64() != Some(self.bytes as u64)
+            {
+                return Err("Landlock page totals mismatch".into());
+            }
+            return Ok(None);
+        };
+        let filename = format!("page-{:05}.json", self.index + 1);
+        if page["file"] != filename {
+            return Err("Landlock page name or order mismatch".into());
+        }
+        let text =
+            crate::compare::read_apparmor_detail_page(&self.directory.join(self.name), &filename)
+                .map_err(|error| error.to_string())?;
+        self.bytes = self
+            .bytes
+            .checked_add(text.len())
+            .ok_or("Landlock detail size overflow")?;
+        if self.bytes > MAX_BYTES
+            || page["sha256"].as_str()
+                != Some(format!("{:x}", Sha256::digest(text.as_bytes())).as_str())
+        {
+            return Err("Landlock page size or checksum mismatch".into());
+        }
+        let mut document: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        if document["schema_version"] != 1 {
+            return Err("Landlock page schema mismatch".into());
+        }
+        let entries = document["events"]
+            .take()
+            .as_array_mut()
+            .map(std::mem::take)
+            .ok_or("Landlock page events missing")?;
+        if entries.is_empty()
+            || entries.len() > PAGE_EVENTS
+            || page["count"].as_u64() != Some(entries.len() as u64)
+        {
+            return Err("Landlock page count or schema mismatch".into());
+        }
+        self.events += entries.len();
+        self.index += 1;
+        self.entries = entries.into_iter();
+        Ok(self.entries.next())
+    }
+}
+
 #[cfg(test)]
 fn read_pages(directory: &Path, name: &str, manifest: &Value) -> Result<Vec<Value>, String> {
     let mut events = Vec::new();
@@ -262,6 +511,11 @@ fn read_pages(directory: &Path, name: &str, manifest: &Value) -> Result<Vec<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_count_covers_every_possible_wire_event() {
+        const { assert!(MAX_PAGES * PAGE_EVENTS >= super::super::core_protocol::MAX_BYTES / 112) };
+    }
 
     #[test]
     fn pages_round_trip_and_reject_missing_tampered_or_reordered_evidence() {

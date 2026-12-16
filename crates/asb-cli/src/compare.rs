@@ -42,7 +42,7 @@ pub(crate) fn test_render_apparmor_details(
 }
 use source::read_json;
 pub(crate) use source::{
-    open_apparmor_capture, read_apparmor_detail_page, read_apparmor_evidence, read_landlock_capture,
+    open_apparmor_capture, open_landlock_capture, read_apparmor_detail_page, read_apparmor_evidence,
 };
 const PLOT_TOP: f64 = 70.0;
 const PLOT_BOTTOM: f64 = 390.0;

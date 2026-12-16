@@ -62,6 +62,9 @@ impl<'a> ProcessContext<'a> {
     pub fn stdout_reader(&self) -> Result<impl std::io::Read + '_, String> {
         self.sources[0].reader()
     }
+    pub fn retain_stdout(&self) -> Result<crate::evidence::Capture, String> {
+        self.sources[0].retain_stopped()
+    }
     pub fn stderr_reader(&self) -> Result<impl std::io::Read + '_, String> {
         self.sources[1].reader()
     }
@@ -421,6 +424,15 @@ pub(crate) trait CollectorAdapter: Sync {
     /// their coverage partition must be published by the owning adapter.
     fn turn_observations_are_aggregated(&self) -> bool {
         false
+    }
+    /// Optional collector-owned streaming event publication for large captures.
+    fn publish_streamed_turn_events(
+        &self,
+        _: &mut crate::measurements::Session,
+        _: &crate::measurements::turns::Boundaries,
+        _: usize,
+    ) -> Result<Option<crate::measurements::turns::StreamedEvents>, String> {
+        Ok(None)
     }
     /// Attribute only observations whose native clock and complete interval
     /// are proved to belong to one adapter-observed agent turn.

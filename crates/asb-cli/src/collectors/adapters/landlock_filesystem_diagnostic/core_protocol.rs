@@ -5,7 +5,9 @@
 //! must satisfy before it can replace the non-authoritative bpftrace stream.
 #![allow(dead_code)] // Staged until the completed CO-RE adapter owns the helper.
 
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::Read;
 
 use super::classification::{Address, Classification, NetworkOperation, Operation};
 use super::events::{Object, ResultSemantics, SourceContext, TaskLifetime, Usage};
@@ -481,6 +483,173 @@ pub(super) struct Stream {
     pub integrity: Integrity,
 }
 
+/// Summary of a fully validated stream without retaining its event payloads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct StreamSummary {
+    pub event_count: usize,
+    pub hooks: Vec<HookReceipt>,
+    pub integrity: Integrity,
+    pub sha256: [u8; 32],
+}
+
+/// Decode fixed-width frames with constant event-memory usage. Callers must
+/// treat visited events as provisional until this function returns successfully:
+/// the final receipt can still invalidate the entire stream.
+pub(super) fn visit<R: Read>(
+    mut reader: R,
+    mut event: impl FnMut(Event) -> Result<(), String>,
+) -> Result<StreamSummary, String> {
+    let mut consumed = 0usize;
+    let mut ready = false;
+    let mut final_receipt = None;
+    let mut event_count = 0usize;
+    let mut hooks = BTreeMap::new();
+    let mut sequence = 0u64;
+    let mut digest = Sha256::new();
+    loop {
+        let mut header = [0u8; HEADER_BYTES];
+        let first = reader
+            .read(&mut header[..1])
+            .map_err(|error| format!("cannot read Landlock CO-RE stream: {error}"))?;
+        if first == 0 {
+            break;
+        }
+        reader
+            .read_exact(&mut header[1..])
+            .map_err(|_| "truncated Landlock CO-RE frame header")?;
+        digest.update(header);
+        let length = u32_at(&header, 8)? as usize;
+        consumed = consumed
+            .checked_add(length)
+            .filter(|total| *total <= MAX_BYTES)
+            .ok_or("Landlock CO-RE stream exceeds the 64 MiB evidence bound")?;
+        let kind = frame_kind(u16_at(&header, 6)?)?;
+        let expected = match kind {
+            FrameKind::Ready => 0,
+            FrameKind::Event => EVENT_BYTES,
+            FrameKind::Final => FINAL_BYTES,
+            FrameKind::HookReceipt => HOOK_RECEIPT_BYTES,
+        };
+        if u32_at(&header, 0)? != MAGIC
+            || u16_at(&header, 4)? != VERSION
+            || length != HEADER_BYTES + expected
+        {
+            return Err("unknown or malformed Landlock CO-RE frame".into());
+        }
+        let stream = u32_at(&header, 12)?;
+        let current_sequence = u64_at(&header, 16)?;
+        let monotonic_ns = u64_at(&header, 24)?;
+        if stream != 0 || current_sequence != sequence.saturating_add(1) {
+            return Err("Landlock CO-RE reader-stream sequence is missing or duplicated".into());
+        }
+        sequence = current_sequence;
+        let mut buffer = [0u8; EVENT_BYTES];
+        reader
+            .read_exact(&mut buffer[..expected])
+            .map_err(|_| "truncated Landlock CO-RE frame body")?;
+        let body = &buffer[..expected];
+        digest.update(body);
+        match kind {
+            FrameKind::Ready if !ready && final_receipt.is_none() => ready = true,
+            FrameKind::HookReceipt if ready && final_receipt.is_none() => {
+                let hook_id = u16_at(body, 0)?;
+                let status = hook_status(body[2])?;
+                if hook_id == 0
+                    || !valid_fallback_receipt(hook_id, status, &body[3..])
+                    || hooks.len() == EXPECTED_HOOK_RECEIPTS
+                    || hooks.insert(hook_id, (status, body[3])).is_some()
+                {
+                    return Err("invalid or duplicate Landlock CO-RE hook receipt".into());
+                }
+            }
+            FrameKind::Event
+                if ready && final_receipt.is_none() && hooks.len() == EXPECTED_HOOK_RECEIPTS =>
+            {
+                let entry_ns = u64_at(body, 24)?;
+                let exit_ns = u64_at(body, 32)?;
+                if monotonic_ns == 0 || entry_ns == 0 || exit_ns <= entry_ns {
+                    return Err("Landlock CO-RE event has an invalid interval".into());
+                }
+                let hook_id = u16_at(body, 0)?;
+                let (direct, fallback) = if (34..=37).contains(&hook_id) {
+                    (hook_id - 6, true)
+                } else {
+                    (hook_id, false)
+                };
+                match hooks.get(&direct) {
+                    Some((HookStatus::Unsupported, 1)) if fallback => {}
+                    Some((HookStatus::Attached, 0)) if !fallback => {}
+                    _ => {
+                        return Err(
+                            "Landlock event probe source differs from attachment receipt".into(),
+                        );
+                    }
+                }
+                event_count = event_count
+                    .checked_add(1)
+                    .ok_or("Landlock CO-RE event count overflow")?;
+                event(Event {
+                    stream,
+                    sequence: current_sequence,
+                    monotonic_ns,
+                    hook_id,
+                    outcome: i16_at(body, 2)?,
+                    pid: u32_at(body, 4)?,
+                    tid: u32_at(body, 8)?,
+                    start_ticks: u64_at(body, 16)?,
+                    entry_ns,
+                    exit_ns,
+                    operation: u16_at(body, 40)?,
+                    values: [
+                        u64_at(body, 48)?,
+                        u64_at(body, 56)?,
+                        u64_at(body, 64)?,
+                        u64_at(body, 72)?,
+                    ],
+                })?;
+            }
+            FrameKind::Final
+                if ready && final_receipt.is_none() && hooks.len() == EXPECTED_HOOK_RECEIPTS =>
+            {
+                final_receipt = Some(Integrity {
+                    ring_buffer_drops: u64_at(body, 0)?,
+                    correlation_overflows: u64_at(body, 8)?,
+                    unmatched_entries: u64_at(body, 16)?,
+                    lifecycle_gaps: u64_at(body, 24)?,
+                    reader_truncations: u64_at(body, 32)?,
+                });
+            }
+            _ => return Err("invalid Landlock CO-RE frame order or payload length".into()),
+        }
+    }
+    if hooks.len() != EXPECTED_HOOK_RECEIPTS {
+        return Err("Landlock CO-RE stream does not receipt every ABI-12 hook".into());
+    }
+    let integrity = final_receipt
+        .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".to_string())?;
+    if integrity.ring_buffer_drops != 0
+        || integrity.correlation_overflows != 0
+        || integrity.unmatched_entries != 0
+        || integrity.lifecycle_gaps != 0
+        || integrity.reader_truncations != 0
+    {
+        return Err("Landlock CO-RE final integrity receipt is nonzero".into());
+    }
+    Ok(StreamSummary {
+        event_count,
+        sha256: digest.finalize().into(),
+        hooks: hooks
+            .into_iter()
+            .map(|(hook_id, (status, generic_dispatcher))| HookReceipt {
+                hook_id,
+                status,
+                generic_dispatcher,
+            })
+            .collect(),
+        integrity,
+    })
+}
+
 /// Decode only the helper's fixed schema. Unknown versions, frame kinds,
 /// malformed lengths, missing final receipts and reader-stream sequence gaps are a
 /// hard error: partial binary data must never become Landlock evidence.
@@ -793,6 +962,9 @@ mod tests {
         assert!(decode(&make_stream(28, 2, 2, 34)).is_err());
         assert!(decode(&make_stream(28, 2, 3, 34)).is_err());
         assert!(decode(&make_stream(28, 2, 4, 34)).is_err());
+        assert!(visit(make_stream(28, 2, 1, 34).as_slice(), |_| Ok(())).is_ok());
+        assert!(visit(make_stream(28, 2, 2, 34).as_slice(), |_| Ok(())).is_err());
+        assert!(visit(make_stream(28, 2, 1, 28).as_slice(), |_| Ok(())).is_err());
         for fallback in [2, 3] {
             let stream = decode(&make_stream(28, 2, fallback, 7)).unwrap();
             assert_eq!(stream.hooks[27].generic_dispatcher, fallback);
@@ -823,6 +995,56 @@ mod tests {
         let decoded = decode(&bytes).unwrap();
         assert_eq!(decoded.events.len(), MAX_EVENTS);
         assert_eq!(decoded.events.last().unwrap().sequence, sequence - 1);
+    }
+
+    #[test]
+    fn streaming_decoder_processes_large_stream_and_rejects_invalid_receipts() {
+        let mut bytes = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        let body = event();
+        for _ in 0..100_001 {
+            sequence += 1;
+            bytes.extend(frame(2, 0, sequence, 30, &body));
+        }
+        sequence += 1;
+        bytes.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
+        let mut visited = 0usize;
+        let summary = visit(bytes.as_slice(), |event| {
+            visited += 1;
+            assert_eq!(event.sequence, visited as u64 + 34);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(summary.event_count, 100_001);
+        assert_eq!(visited, 100_001);
+        assert_eq!(summary.hooks.len(), EXPECTED_HOOK_RECEIPTS);
+        // A valid same-length event mutation must not compare equal merely
+        // because counts, hook receipts, and final integrity still match.
+        let event_start =
+            HEADER_BYTES + EXPECTED_HOOK_RECEIPTS * (HEADER_BYTES + HOOK_RECEIPT_BYTES);
+        bytes[event_start + HEADER_BYTES + 2] ^= 1;
+        let changed = visit(bytes.as_slice(), |_| Ok(())).unwrap();
+        assert_eq!(summary.event_count, changed.event_count);
+        assert_eq!(summary.hooks, changed.hooks);
+        assert_eq!(summary.integrity, changed.integrity);
+        assert_ne!(summary.sha256, changed.sha256);
+        bytes[event_start + HEADER_BYTES + 2] ^= 1;
+        assert!(visit(&bytes[..bytes.len() - 1], |_| Ok(())).is_err());
+        let last = bytes.len() - FINAL_BYTES;
+        bytes[last] = 1;
+        assert!(
+            visit(bytes.as_slice(), |_| Ok(()))
+                .unwrap_err()
+                .contains("integrity")
+        );
+        bytes[last] = 0;
+        bytes[16] = 2;
+        assert!(
+            visit(bytes.as_slice(), |_| Ok(()))
+                .unwrap_err()
+                .contains("sequence")
+        );
     }
 
     #[test]

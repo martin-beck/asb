@@ -73,6 +73,20 @@ impl Capture {
             length,
         })
     }
+    /// Retain the admitted stopped object for later bounded processing without
+    /// resolving its pathname again.
+    pub(crate) fn retain_stopped(&self) -> Result<Self, String> {
+        self.verify_stopped()?;
+        Ok(Self {
+            path: self.path.clone(),
+            file: self.file.try_clone().map_err(|error| error.to_string())?,
+            #[cfg(windows)]
+            reader_file: independent_windows_reader(&self.file)
+                .map_err(|error| error.to_string())?,
+            metadata: self.metadata.clone(),
+            stopped: self.stopped.clone(),
+        })
+    }
     /// Startup acknowledgements also come from the admitted handle, while its
     /// producer is still running. This prefix is not a complete result reader.
     pub(crate) fn startup_bytes(&self, limit: usize) -> Result<Vec<u8>, String> {
