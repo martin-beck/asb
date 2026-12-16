@@ -715,6 +715,8 @@ mod tests {
         unassigned["reason"] = json!("outside-completed-turn");
         unassigned["adjacent_turns"] = json!([]);
         document["collectors"]["landlock"]["unattributed_events"] = json!([unassigned]);
+        document["collectors"]["landlock"]["event_coverage"]["accepted_events"] = json!(0);
+        document["collectors"]["landlock"]["retained_event_coverage"]["accepted_events"] = json!(0);
         fs::write(root.join("landlock.stdout"), bytes).unwrap();
         fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
         fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
