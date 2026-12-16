@@ -34,6 +34,16 @@ The test partitions each decoded candidate exactly once using the recorded
 clock domain and requires a UNIX lookup. It checks retained inputs only; it
 does not independently prove their clock provenance or a successful benchmark.
 
+Large Landlock captures are decoded and reconciled as bounded streams. Their
+candidate, turn, and observed-operation pages are checksum verified, and the
+raw capture digest must agree across collection and reporting. The 64 MiB
+wire bound and the separate 256 MiB encoded-detail bound remain fail-closed;
+exceeding either preserves raw evidence rather than truncating it. To exercise
+the production publisher against a retained capture in its original boot
+domain, also set `ASB_LANDLOCK_WINDOW` to `execution-window.json` and
+`ASB_LANDLOCK_OUTPUT` to an empty owned directory, then run
+`cargo test -p asb-cli --lib retained_large_capture_survives_production_paging_and_reconciliation -- --ignored --nocapture`.
+
 The AppArmor CO-RE reader batches event frames in a bounded 256 KiB output
 buffer and uses a 32 MiB kernel ring to absorb bursts. Readiness receipts and
 the final integrity frame are flushed explicitly; ring drops and output errors

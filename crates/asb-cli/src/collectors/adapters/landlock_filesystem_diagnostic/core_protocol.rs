@@ -5,6 +5,7 @@
 //! must satisfy before it can replace the non-authoritative bpftrace stream.
 #![allow(dead_code)] // Staged until the completed CO-RE adapter owns the helper.
 
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 
@@ -488,6 +489,7 @@ pub(super) struct StreamSummary {
     pub event_count: usize,
     pub hooks: Vec<HookReceipt>,
     pub integrity: Integrity,
+    pub sha256: [u8; 32],
 }
 
 /// Decode fixed-width frames with constant event-memory usage. Callers must
@@ -503,6 +505,7 @@ pub(super) fn visit<R: Read>(
     let mut event_count = 0usize;
     let mut hooks = BTreeMap::new();
     let mut sequence = 0u64;
+    let mut digest = Sha256::new();
     loop {
         let mut header = [0u8; HEADER_BYTES];
         let first = reader
@@ -514,6 +517,7 @@ pub(super) fn visit<R: Read>(
         reader
             .read_exact(&mut header[1..])
             .map_err(|_| "truncated Landlock CO-RE frame header")?;
+        digest.update(header);
         let length = u32_at(&header, 8)? as usize;
         consumed = consumed
             .checked_add(length)
@@ -544,6 +548,7 @@ pub(super) fn visit<R: Read>(
             .read_exact(&mut buffer[..expected])
             .map_err(|_| "truncated Landlock CO-RE frame body")?;
         let body = &buffer[..expected];
+        digest.update(body);
         match kind {
             FrameKind::Ready if !ready && final_receipt.is_none() => ready = true,
             FrameKind::HookReceipt if ready && final_receipt.is_none() => {
@@ -632,6 +637,7 @@ pub(super) fn visit<R: Read>(
     }
     Ok(StreamSummary {
         event_count,
+        sha256: digest.finalize().into(),
         hooks: hooks
             .into_iter()
             .map(|(hook_id, (status, generic_dispatcher))| HookReceipt {
@@ -956,6 +962,9 @@ mod tests {
         assert!(decode(&make_stream(28, 2, 2, 34)).is_err());
         assert!(decode(&make_stream(28, 2, 3, 34)).is_err());
         assert!(decode(&make_stream(28, 2, 4, 34)).is_err());
+        assert!(visit(make_stream(28, 2, 1, 34).as_slice(), |_| Ok(())).is_ok());
+        assert!(visit(make_stream(28, 2, 2, 34).as_slice(), |_| Ok(())).is_err());
+        assert!(visit(make_stream(28, 2, 1, 28).as_slice(), |_| Ok(())).is_err());
         for fallback in [2, 3] {
             let stream = decode(&make_stream(28, 2, fallback, 7)).unwrap();
             assert_eq!(stream.hooks[27].generic_dispatcher, fallback);
@@ -1010,6 +1019,17 @@ mod tests {
         assert_eq!(summary.event_count, 100_001);
         assert_eq!(visited, 100_001);
         assert_eq!(summary.hooks.len(), EXPECTED_HOOK_RECEIPTS);
+        // A valid same-length event mutation must not compare equal merely
+        // because counts, hook receipts, and final integrity still match.
+        let event_start =
+            HEADER_BYTES + EXPECTED_HOOK_RECEIPTS * (HEADER_BYTES + HOOK_RECEIPT_BYTES);
+        bytes[event_start + HEADER_BYTES + 2] ^= 1;
+        let changed = visit(bytes.as_slice(), |_| Ok(())).unwrap();
+        assert_eq!(summary.event_count, changed.event_count);
+        assert_eq!(summary.hooks, changed.hooks);
+        assert_eq!(summary.integrity, changed.integrity);
+        assert_ne!(summary.sha256, changed.sha256);
+        bytes[event_start + HEADER_BYTES + 2] ^= 1;
         assert!(visit(&bytes[..bytes.len() - 1], |_| Ok(())).is_err());
         let last = bytes.len() - FINAL_BYTES;
         bytes[last] = 1;

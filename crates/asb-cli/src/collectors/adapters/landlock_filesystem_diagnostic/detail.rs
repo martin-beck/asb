@@ -7,7 +7,8 @@ const DIRECTORY: &str = "landlock-candidate-details";
 const TURN_DIRECTORY: &str = "landlock-turn-details";
 const OPERATION_DIRECTORY: &str = "landlock-observed-operations";
 const PAGE_EVENTS: usize = 64;
-const MAX_PAGES: usize = 4096;
+// Count capacity covers the wire bound; encoded details have a separate byte bound.
+const MAX_PAGES: usize = (super::core_protocol::MAX_BYTES / 112).div_ceil(PAGE_EVENTS);
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -510,6 +511,11 @@ fn read_pages(directory: &Path, name: &str, manifest: &Value) -> Result<Vec<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_count_covers_every_possible_wire_event() {
+        const { assert!(MAX_PAGES * PAGE_EVENTS >= super::super::core_protocol::MAX_BYTES / 112) };
+    }
 
     #[test]
     fn pages_round_trip_and_reject_missing_tampered_or_reordered_evidence() {

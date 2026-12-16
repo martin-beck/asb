@@ -67,6 +67,7 @@ struct CoreState {
     events: Vec<(u64, events::Usage)>,
     capture: Option<crate::evidence::Capture>,
     candidate_count: usize,
+    capture_summary: Option<core_protocol::StreamSummary>,
     reason: Option<String>,
     turn_attribution_error: Option<String>,
 }
@@ -258,7 +259,12 @@ impl CollectorAdapter for LandlockCoreCollector {
             document["candidate_event_pages"] = writer.finish()?;
             document["candidate_interface_events"] = serde_json::json!([]);
         }
+        document["raw_capture_sha256"] = serde_json::json!(format!(
+            "{:x}",
+            sha2::digest::Output::<sha2::Sha256>::from(stream.sha256)
+        ));
         state.capture = Some(capture);
+        state.capture_summary = Some(stream);
         measurements::write_json(&session.dir.join("landlock-analysis.json"), &document)?;
         Ok(data)
     }
@@ -272,6 +278,7 @@ impl CollectorAdapter for LandlockCoreCollector {
             state.events.clear();
             state.capture = None;
             state.candidate_count = 0;
+            state.capture_summary = None;
             state.reason =
                 Some("capture processing or stopped-source verification failed; observations are unavailable".into());
         }
@@ -349,6 +356,9 @@ impl CollectorAdapter for LandlockCoreCollector {
                 },
             )?;
             capture.verify_stopped()?;
+            if state.capture_summary.as_ref() != Some(&summary) {
+                return Err("Landlock raw capture changed after collection".into());
+            }
             if first_summary
                 .as_ref()
                 .is_some_and(|first| first != &summary)
@@ -1183,6 +1193,13 @@ fn retained_large_capture_survives_production_paging_and_reconciliation() {
         report::verify_report_details(&root, &analysis, Some(&document)).unwrap(),
         "verified"
     );
+    let mut wrong_digest = analysis.clone();
+    wrong_digest["raw_capture_sha256"] = serde_json::json!("0".repeat(64));
+    assert!(
+        report::verify_report_details(&root, &wrong_digest, Some(&document))
+            .unwrap_err()
+            .contains("digest")
+    );
     eprintln!(
         "verified production paging: {} candidates, {} assigned, {} retained",
         analysis["candidate_event_pages"]["events"],
@@ -1383,6 +1400,47 @@ mod disabled_turn_tests {
         }
         assert!(session.state::<CoreState>().borrow().reason.is_none());
         assert!(session.state::<State>().borrow().reason.is_none());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn large_capture_with_unavailable_clock_never_invents_turn_events() {
+        let dir =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-landlock-no-clock-")
+                .unwrap();
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        let path = dir.join("retained.stdout");
+        let mut capture = crate::evidence::Capture::create(&path).unwrap();
+        capture.freeze().unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200}]
+        }))
+        .unwrap();
+        {
+            let state = session.state::<CoreState>();
+            let mut state = state.borrow_mut();
+            state.enabled = true;
+            state.candidate_count = 1025;
+            state.capture = Some(capture);
+        }
+        assert!(
+            CORE_ADAPTER
+                .publish_streamed_turn_events(&mut session, &boundaries, 0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            CORE_ADAPTER
+                .turn_events(&mut session, &boundaries)
+                .is_empty()
+        );
+        let source = CORE_ADAPTER.turn_source(&mut session);
+        assert!(source.events_observed.is_none());
+        assert!(source.reason.unwrap().contains("clock"));
+        assert!(!dir.join("landlock-turn-details").exists());
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }

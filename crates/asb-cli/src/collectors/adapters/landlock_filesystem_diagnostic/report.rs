@@ -57,6 +57,15 @@ pub(crate) fn verify_report_details(
         }
         Ok(())
     })?;
+    if let Some(expected) = analysis.get("raw_capture_sha256") {
+        let actual = format!(
+            "{:x}",
+            sha2::digest::Output::<sha2::Sha256>::from(stream.sha256)
+        );
+        if expected.as_str() != Some(actual.as_str()) {
+            return Err("Landlock raw capture digest differs from collection".into());
+        }
+    }
     if analysis["captured_hook_events"].as_u64() != Some(stream.event_count as u64) {
         return Err("Landlock raw capture event count differs from analysis".into());
     }
@@ -315,16 +324,13 @@ pub(crate) fn verify_report_details(
             };
             if let Some(expected) = expected {
                 let actual = match pages.as_mut() {
-                    Some(cursor) => cursor
-                        .next()?
-                        .map(|entry| {
-                            if entry["partition"] == partition {
-                                Some(entry["event"].clone())
-                            } else {
-                                None
-                            }
-                        })
-                        .flatten(),
+                    Some(cursor) => cursor.next()?.and_then(|entry| {
+                        if entry["partition"] == partition {
+                            Some(entry["event"].clone())
+                        } else {
+                            None
+                        }
+                    }),
                     None => inline.next().cloned(),
                 };
                 if actual != Some(expected) {
@@ -344,9 +350,8 @@ pub(crate) fn verify_report_details(
             );
         }
     }
-    if pages
-        .as_mut()
-        .is_some_and(|cursor| cursor.next().map_or(true, |entry| entry.is_some()))
+    if let Some(cursor) = pages.as_mut()
+        && cursor.next()?.is_some()
     {
         return Err("Landlock paged partition incomplete".into());
     }
