@@ -151,6 +151,9 @@ pub(crate) struct GuestRequest {
     /// while retaining the independently mounted task workspace.
     #[serde(default)]
     pub snapshot_private_mount: bool,
+    /// Snapshot history is held in an independent controller-owned namespace.
+    #[serde(default)]
+    pub snapshot_controller_custody: bool,
     #[serde(default)]
     pub snapshot_archive_sha256: Option<String>,
     /// Exact provider-tape path forwarded by the owning runner.  It is never
@@ -946,7 +949,12 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
     )?;
     // Establish this before preparation or collectors can start threads;
     // Linux cannot unshare the filesystem context after it is shared.
-    if request.snapshot_private_mount {
+    if request.snapshot_controller_custody && !request.snapshot_private_mount {
+        return Err(Error::Run(
+            "snapshot controller custody requires snapshot markers".into(),
+        ));
+    }
+    if request.snapshot_private_mount && !request.snapshot_controller_custody {
         hide_snapshot_storage()?;
     }
     let retained =

@@ -34,11 +34,11 @@ def configure_loop(node, image, number):
     return device
 
 
-def replay_roots(baseline, target, extras):
+def replay_roots(baseline, target, extras, validate_paths=True):
     """Restore the recorded root layout, or validate an explicit override."""
     baseline = Path(baseline)
     marker = baseline / '.asb-snapshot-roots.json'
-    configured = [str(Path(item).resolve()) for item in [target, *extras]]
+    configured = [str(Path(item).resolve()) if validate_paths else str(Path(item)) for item in [target, *extras]]
     if not marker.exists():
         if extras:
             raise ValueError('snapshot archive does not describe its captured roots')
@@ -53,10 +53,16 @@ def replay_roots(baseline, target, extras):
             or not all((baseline / str(i)).is_dir() for i in range(len(recorded)))):
         raise ValueError('snapshot archive does not match the configured roots')
     paths = [Path(item) for item in recorded]
-    if (any(path.is_symlink() or not path.is_dir() or str(path.resolve()) != str(path) for path in paths)
+    if ((validate_paths and any(path.is_symlink() or not path.is_dir() or str(path.resolve()) != str(path) for path in paths))
+            or any('..' in path.parts or str(path) != value for path,value in zip(paths,recorded))
             or any(a == b or a in b.parents or b in a.parents for i, a in enumerate(paths) for b in paths[i+1:])):
         raise ValueError('snapshot archive roots are unavailable or overlap')
     return recorded
+
+
+def recorded_root_names(baseline, target, extras=()):
+    """Inspect an archive's root layout without resolving paths in custody."""
+    return replay_roots(baseline, target, extras, validate_paths=False)
 
 
 class SnapshotWorkspace:
@@ -68,12 +74,17 @@ class SnapshotWorkspace:
             raise ValueError('snapshot workspace configuration is invalid')
         self.loop = None
         self.mounted = False
-    def prepare(self, source, extra_sources=(), seed=True):
+    def prepare(self, source, extra_sources=(), seed=True, root_names=None, workspace_name='workspace'):
         source = Path(source)
+        if workspace_name not in ('workspace','snapshot-staging'):
+            raise ValueError('snapshot workspace name is invalid')
         if not source.is_dir():
             raise ValueError('snapshot workspace source is unavailable')
         extras = [Path(item) for item in extra_sources]
         roots = [source] + extras
+        if root_names is not None and (len(root_names) != len(roots) or
+                any(not isinstance(name,str) or not name.startswith('/') for name in root_names)):
+            raise ValueError('snapshot root names are invalid')
         if extras:
             resolved = [item.resolve() for item in roots]
             if any(not item.is_absolute() or item.is_symlink() or not item.is_dir() for item in roots):
@@ -135,7 +146,7 @@ class SnapshotWorkspace:
                 self.mounted = True
             finally:
                 os.close(device)
-            workspace = self.mountpoint/'workspace'
+            workspace = self.mountpoint/workspace_name
             if not seed:
                 return workspace
             subprocess.run(self.btrfs + ['subvolume', 'create', str(workspace)], check=True,
@@ -148,11 +159,12 @@ class SnapshotWorkspace:
                     destination.mkdir()
                     subprocess.run(self.rsync + ['-aHAX', str(root)+'/', str(destination)+'/'],
                                    check=True, stdout=subprocess.DEVNULL, timeout=300)
-                (workspace/'.asb-snapshot-roots.json').write_text(
-                    json.dumps([str(item.resolve()) for item in roots]), encoding='utf-8')
             else:
                 subprocess.run(self.rsync + ['-aHAX', str(source)+'/', str(workspace)+'/'], check=True,
                                stdout=subprocess.DEVNULL, timeout=300)
+            if extras:
+                (workspace/'.asb-snapshot-roots.json').write_text(
+                    json.dumps(root_names or [str(item.resolve()) for item in roots]), encoding='utf-8')
             return workspace
         except BaseException as error:
             try:
@@ -163,9 +175,11 @@ class SnapshotWorkspace:
                 raise RuntimeError('snapshot workspace preparation failed; retained image') from error
             raise
 
-    def restore_baseline(self, baseline):
+    def restore_baseline(self, baseline, workspace_name='workspace'):
         """Create a writable, shared-data workspace from a received snapshot."""
-        workspace = self.mountpoint/'workspace'
+        if workspace_name not in ('workspace','snapshot-staging'):
+            raise ValueError('snapshot workspace name is invalid')
+        workspace = self.mountpoint/workspace_name
         if not self.mounted or not Path(baseline).is_dir() or workspace.exists():
             raise ValueError('snapshot replay baseline or workspace is unavailable')
         try:

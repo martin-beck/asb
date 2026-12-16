@@ -154,13 +154,15 @@ def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None, 
             raise ExecutionError("official Harbor task conflicts with the reserved snapshot mount")
         if any(key in main for key in ["cap_add", "device_cgroup_rules", "security_opt"]):
             raise ExecutionError("official Harbor task conflicts with reserved snapshot capabilities")
-        main.setdefault("volumes", []).append({"type": "bind", "source": str(storage),
-                                                 "target": "/asb-snapshot-storage", "read_only": False})
+        isolated = os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1'
+        if not isolated:
+            main.setdefault("volumes", []).append({"type": "bind", "source": str(storage),
+                                                     "target": "/asb-snapshot-storage", "read_only": False})
+            main["devices"] = ["/dev/loop-control:/dev/loop-control:rwm"]
+            main["device_cgroup_rules"] = ["b 7:* rwm", "c 10:229 rwm"]
         main["cap_add"] = ["SYS_ADMIN", "SYS_PTRACE"]
-        main["devices"] = ["/dev/loop-control:/dev/loop-control:rwm"]
-        main["device_cgroup_rules"] = ["b 7:* rwm", "c 10:229 rwm"]
         main["security_opt"] = ["apparmor=unconfined"]
-        main.setdefault("labels", {})["asb.snapshot"] = "native-v1"
+        main.setdefault("labels", {})["asb.snapshot"] = "isolated-v1" if isolated else "native-v1"
     for category in ["networks", "volumes"]:
         for name, resource in config.get(category, {}).items():
             if resource.get("external"):
@@ -516,8 +518,11 @@ class HarborTask:
         result = self.workspace.container.exec_run(["/bin/mkdir", "-p", "/run/adduser"])
         if result.exit_code != 0:
             raise ExecutionError("cannot prepare Harbor runtime state for native snapshot capture")
-        return ["/etc", "/usr", "/var", "/run/adduser", *
-                _HARBOR_SNAPSHOT_RUNTIME_ROOTS.get(self.task_id, ())]
+        roots = ["/etc", "/usr", "/var", "/run/adduser", *
+                 _HARBOR_SNAPSHOT_RUNTIME_ROOTS.get(self.task_id, ())]
+        if os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1' and '/tmp' not in roots:
+            roots.append('/tmp')
+        return roots
 
     def __init__(self, client, catalog, task, artifacts, workload=None):
         self.cpu_set = requested_cpu_set()
@@ -531,8 +536,14 @@ class HarborTask:
         self.tool_mode = os.environ.get("ASB_WORKLOAD_TOOL_MODE", "none")
         self.snapshot = os.environ.get("ASB_EXPERIMENTAL_SNAPSHOT") == "1"
         self.snapshot_storage = None
+        self._retained_snapshot = None
         self.loop = asyncio.new_event_loop()
         self.journal = None
+
+    def defer_snapshot_cleanup(self, supervisor):
+        if self._retained_snapshot is not None:
+            raise ExecutionError('workload already owns a retained snapshot')
+        self._retained_snapshot = supervisor
 
     def wait(self, operation, timeout):
         pending = self.loop.create_task(asyncio.wait_for(operation, timeout=timeout))
@@ -694,6 +705,13 @@ class HarborTask:
                     status = "removed-before-agent"
                 else:
                     status = "preservation_failed"
+                    if self._retained_snapshot is not None:
+                        # The custodian belongs to the same resource journal.
+                        # Stop only the task first, then settle custody before
+                        # the general preservation path stops every container.
+                        self.wait(self.environment._run_docker_compose_command(
+                            ["stop", "--timeout", "2"]), 120)
+                        self._retained_snapshot.finish_retained()
                     self.journal.preserve(self.client)
                     status = "stopped-preserved"
             elif self.environment is not None:
@@ -701,6 +719,12 @@ class HarborTask:
                 # Do not use SDK stop(delete=True): it removes shared local
                 # build images. Remove only this unique Compose project.
                 self.wait(self.environment.prepare_logs_for_host(), 60)
+                if self._retained_snapshot is not None:
+                    # Keep the container object until custody has confirmed
+                    # that its original mount namespace is gone.
+                    self.wait(self.environment._run_docker_compose_command(
+                        ["stop", "--timeout", "2"]), 120)
+                    self._retained_snapshot.finish_retained()
                 self.wait(self.environment._run_docker_compose_command(
                     ["down", "--timeout", "2", "--volumes", "--remove-orphans"]), 120)
                 if self.client.containers.list(all=True, filters={"label":"com.docker.compose.project=" + self.attempt}):

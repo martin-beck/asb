@@ -521,15 +521,18 @@ class ManagedDockerWorkspace:
             storage = str(workspace.snapshot_storage)
             binds = host.get("Binds") or []
             expected_bind = storage + ":/asb-snapshot-storage:rw"
-            if expected_bind not in binds:
+            if not workspace.isolated_snapshot and expected_bind not in binds:
                 raise ExecutionError("attached snapshot workspace is missing its private storage mount")
             devices = host.get("Devices") or []
             has_loop = any(isinstance(device, dict) and device.get("PathOnHost") == "/dev/loop-control"
                            and device.get("PathInContainer") == "/dev/loop-control"
                            and device.get("CgroupPermissions") == "rwm" for device in devices)
             capabilities = {str(value).removeprefix("CAP_") for value in (host.get("CapAdd") or [])}
-            if (not has_loop or not {"SYS_ADMIN", "SYS_PTRACE"}.issubset(capabilities)
-                    or not {"b 7:* rwm", "c 10:229 rwm"}.issubset(set(host.get("DeviceCgroupRules") or []))
+            rules = set(host.get("DeviceCgroupRules") or [])
+            invalid_device = (has_loop or any(rule.startswith(('b 7:', 'c 10:229')) for rule in rules)
+                              or any(':/asb-snapshot-storage:' in bind for bind in binds)) if workspace.isolated_snapshot else (
+                                  not has_loop or not {"b 7:* rwm", "c 10:229 rwm"}.issubset(rules))
+            if (invalid_device or not {"SYS_ADMIN", "SYS_PTRACE"}.issubset(capabilities)
                     or "apparmor=unconfined" not in (host.get("SecurityOpt") or [])):
                 raise ExecutionError("attached snapshot workspace is missing required private snapshot capabilities")
         workspace.container, workspace.cleanup_status = container, "pending"
@@ -549,6 +552,7 @@ class ManagedDockerWorkspace:
             raise ExecutionError("workspace image must resolve to a content identity")
         self.client, self.image, self.attempt, self.workdir = client, image, attempt, workdir
         self.snapshot = snapshot
+        self.isolated_snapshot = snapshot and os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1'
         if cpu_set is not None:
             if (not isinstance(cpu_set, (list, tuple)) or not cpu_set or len(cpu_set) > 65536
                     or any(type(cpu) is not int or not 0 <= cpu <= 1048575 for cpu in cpu_set)):
@@ -595,9 +599,11 @@ class ManagedDockerWorkspace:
             # retain their existing container configuration.
             if self.snapshot_storage is None or not self.snapshot_storage.is_dir():
                 raise ExecutionError('snapshot workspace requires an owned project storage directory')
-            creation.update(volumes={str(self.snapshot_storage): {'bind':'/asb-snapshot-storage','mode':'rw'}},
-                            cap_add=['SYS_ADMIN', 'SYS_PTRACE'], devices=['/dev/loop-control:/dev/loop-control:rwm'],
-                            device_cgroup_rules=['b 7:* rwm','c 10:229 rwm'], security_opt=['apparmor=unconfined'])
+            creation.update(cap_add=['SYS_ADMIN', 'SYS_PTRACE'], security_opt=['apparmor=unconfined'])
+            if not self.isolated_snapshot:
+                creation.update(volumes={str(self.snapshot_storage): {'bind':'/asb-snapshot-storage','mode':'rw'}},
+                                devices=['/dev/loop-control:/dev/loop-control:rwm'],
+                                device_cgroup_rules=['b 7:* rwm','c 10:229 rwm'])
         if self.journal is not None:
             self.journal.direct_container(creation)
         try:

@@ -927,6 +927,23 @@ for binary names/values, bounded probes, OverlayFS filtering, two-pass mutation,
 shared budgets and symlink replacement tests. The census additionally checks
 attribute changes and root-level symlink target isolation. ASB does not request
 extra privileges to enumerate hidden attributes; that coverage stays unclaimed.
+
+Experimental isolated snapshot custody is opt-in via
+`ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED=1` alongside the existing experimental
+snapshot setting. It keeps Btrfs history in a controller-owned sidecar and
+exposes overlay workspaces to the task. Ordered tool boundaries freeze the
+owned task cgroup while filesystem state is captured or restored. This assumes
+a trusted host and custodian, no uncontrolled external writers, and no
+in-flight asynchronous writes; it does not restore arbitrary open descriptors
+or memory mappings. An individual trial's grade and offline replay must be
+verified rather than treating those assumptions as universal equivalence.
+For workloads retaining processes through evaluation, final capture precedes
+grading but mounts and custody remain live until the owned task is stopped.
+`snapshot-scope.json` distinguishes pending capture, completed capture with
+cleanup pending, and verified cleanup. The opt-in real-Docker fixture
+`crates/asb-cli/tests/fixtures/fs_snapshot/isolated_retained.py` exercises a
+retained working-directory holder and requires an installed snapshot toolchain,
+a writable `ASB_SNAPSHOT_TEST_SCRATCH`, and `ASB_SNAPSHOT_IMAGE`.
 Selective v3 census tests additionally cover image-anchor/selector bounds,
 cross-root hardlink closure, mixed full/selective roots, exact directory and
 symlink selection and replacement before deferred reads. Selective mode still
