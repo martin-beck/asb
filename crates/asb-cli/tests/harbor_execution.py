@@ -15,6 +15,47 @@ from asb_execution import ExecutionError
 
 
 class HarborTests(unittest.TestCase):
+    def test_retained_snapshot_cleanup_follows_stopping_before_removing_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            task = subject.HarborTask(Mock(),"catalog","instance",Path(directory))
+            task.workspace = SimpleNamespace(container=object(),cleanup_status="pending",join_held_executions=Mock())
+            calls = []
+            class Environment:
+                async def prepare_logs_for_host(self):calls.append("logs")
+                async def _run_docker_compose_command(self,arguments):calls.append(arguments[0])
+            task.environment = Environment()
+            task._retained_snapshot = SimpleNamespace(finish_retained=lambda:calls.append("snapshot"))
+            task.client.containers.list.return_value = []
+            task.__exit__(None,None,None)
+            self.assertEqual(calls,["logs","stop","snapshot","down"])
+
+    def test_retained_snapshot_cleanup_failure_does_not_remove_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            task = subject.HarborTask(Mock(),"catalog","instance",Path(directory))
+            task.workspace = SimpleNamespace(container=object(),cleanup_status="pending",join_held_executions=Mock())
+            calls = []
+            class Environment:
+                async def prepare_logs_for_host(self):pass
+                async def _run_docker_compose_command(self,arguments):calls.append(arguments[0])
+            task.environment = Environment()
+            task._retained_snapshot = SimpleNamespace(finish_retained=Mock(side_effect=ExecutionError("custody failed")))
+            with self.assertRaisesRegex(ExecutionError,"custody failed"):task.__exit__(None,None,None)
+            self.assertEqual(calls,["stop"])
+            self.assertEqual(task.workspace.cleanup_status,"cleanup_failed")
+
+    def test_interrupted_retained_snapshot_settles_before_general_preservation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            task = subject.HarborTask(Mock(),"catalog","instance",Path(directory))
+            task.workspace = SimpleNamespace(container=object(),cleanup_status="pending",join_held_executions=Mock())
+            calls = []
+            class Environment:
+                async def _run_docker_compose_command(self,arguments):calls.append(arguments[0])
+            task.environment = Environment()
+            task._retained_snapshot = SimpleNamespace(finish_retained=lambda:calls.append("snapshot"))
+            task.journal = SimpleNamespace(preserve=lambda _client:calls.append("preserve"),close=lambda:None)
+            task.__exit__(RuntimeError,RuntimeError("interrupted"),None)
+            self.assertEqual(calls,["stop","snapshot","preserve"])
+
     def test_signal_interruption_drains_sdk_operation_before_cleanup(self):
         task = subject.HarborTask(None,"catalog","instance",Path("unused"))
         self.addCleanup(task.loop.close)
@@ -255,8 +296,22 @@ class HarborTests(unittest.TestCase):
                     {"type": "bind", "source": str(root), "target": "/asb-snapshot-storage"}]}}},
                                              "asb-fixture", root, root, snapshot_storage=storage)
 
-    def test_snapshot_storage_is_attempt_scoped_and_replay_root_is_explicit(self):
+    def test_isolated_snapshot_never_grants_task_loop_access_or_storage(self):
         with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            storage = root / 'snapshot-storage'
+            storage.mkdir(mode=0o700)
+            with patch.dict('os.environ', {'ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED':'1'}):
+                result = subject.scoped_configuration({'services':{'main':{'image':'official'}}},
+                                                      'asb-fixture',root,root,snapshot_storage=storage)
+            main=result['services']['main']
+            self.assertEqual(main['cap_add'],['SYS_ADMIN','SYS_PTRACE'])
+            self.assertNotIn('devices',main)
+            self.assertNotIn('device_cgroup_rules',main)
+            self.assertNotIn('volumes',main)
+
+    def test_snapshot_storage_is_attempt_scoped_and_replay_root_is_explicit(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
             root = Path(directory).resolve()
             artifacts = root / "artifacts"
             artifacts.mkdir(mode=0o700)
@@ -272,7 +327,7 @@ class HarborTests(unittest.TestCase):
             self.assertEqual(receipt["scope"], "experimental-retained-replay-scratch")
 
     def test_snapshot_storage_rejects_shared_or_symlinked_roots(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
             root = Path(directory).resolve()
             artifacts = root / "artifacts"
             artifacts.mkdir(mode=0o700)

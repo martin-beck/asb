@@ -30,6 +30,7 @@ class SnapshotRequest:
     replay: bool = False
     extra_roots: tuple = ()
     independent_custody: bool = False
+    isolated_custody: bool = False
 
 
 class SnapshotBackend(Protocol):
@@ -48,7 +49,10 @@ class DockerSnapshotTransport:
         self.command = list(docker_command)
 
     def start_btrfs(self, request):
-        if request.independent_custody:
+        if request.isolated_custody:
+            from asb_snapshot_control import IsolatedSnapshot
+            supervisor = IsolatedSnapshot
+        elif request.independent_custody:
             from asb_snapshot_independent import IndependentSnapshot
             supervisor = IndependentSnapshot
         else:

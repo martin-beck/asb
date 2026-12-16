@@ -143,12 +143,16 @@ def configuration(attributes, role, declaration, network=None):
         and devices == [{"PathOnHost":"/dev/loop-control","PathInContainer":"/dev/loop-control","CgroupPermissions":"rwm"}]
         and sorted(host.get("DeviceCgroupRules") or []) == ["b 7:* rwm","c 10:229 rwm"]
         and sorted(host.get("SecurityOpt") or []) == ["apparmor=unconfined"])
+    isolated_snapshot = (labels.get("asb.snapshot") == "isolated-v1"
+        and capabilities == ["SYS_ADMIN","SYS_PTRACE"] and not devices
+        and not host.get("DeviceCgroupRules")
+        and sorted(host.get("SecurityOpt") or []) == ["apparmor=unconfined"])
     for key in ["Privileged","DeviceRequests","VolumesFrom","Links",
                 "PortBindings","PublishAllPorts","ContainerIDFile"]:
         if host.get(key):
             raise MaterialError("prepared environment has uncovered external devices, ports or dependencies")
     if (host.get("CapAdd") or host.get("Devices") or host.get("DeviceCgroupRules")
-            or host.get("SecurityOpt")) and not native_snapshot:
+            or host.get("SecurityOpt")) and not (native_snapshot or isolated_snapshot):
         raise MaterialError("prepared environment has uncovered external devices, ports or dependencies")
     networks = attributes.get("NetworkSettings",{}).get("Networks")
     if not isinstance(networks,dict) or (network is None and set(networks)-{"none"}):

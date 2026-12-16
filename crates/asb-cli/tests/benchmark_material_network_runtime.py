@@ -130,6 +130,20 @@ class RuntimeTests(unittest.TestCase):
             changed["HostConfig"][key] = value
             with self.subTest(key=key,value=value), self.assertRaises(MaterialError):
                 runtime.configuration(changed,"main",raw["service_intent"]["main"],(raw,canonical))
+
+    def test_isolated_snapshot_accepts_only_its_exact_capability_profile(self):
+        attrs,raw,canonical,_ = self.network()
+        attrs["Config"]["Labels"]["asb.snapshot"] = "isolated-v1"
+        attrs["HostConfig"].update(CapAdd=["CAP_SYS_ADMIN","CAP_SYS_PTRACE"],
+            Devices=[],DeviceCgroupRules=[],SecurityOpt=["apparmor=unconfined"])
+        runtime.configuration(attrs,"main",raw["service_intent"]["main"],(raw,canonical))
+        for key,value in [("CapAdd",["CAP_SYS_ADMIN"]),
+                          ("Devices",[{"PathOnHost":"/dev/loop-control"}]),
+                          ("DeviceCgroupRules",["b 7:* rwm"]),
+                          ("SecurityOpt",[])]:
+            changed=copy.deepcopy(attrs);changed["HostConfig"][key]=value
+            with self.subTest(key=key),self.assertRaises(MaterialError):
+                runtime.configuration(changed,"main",raw["service_intent"]["main"],(raw,canonical))
         for key,value in [("CapAdd", ["CAP_SYS_ADMIN"]), ("SecurityOpt", ["apparmor=unconfined"])]:
             changed = copy.deepcopy(attrs)
             changed["Config"]["Labels"].pop("asb.snapshot")

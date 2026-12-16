@@ -902,6 +902,34 @@ mod disabled_turn_tests {
     use super::*;
 
     #[test]
+    fn disabled_collectors_do_not_require_a_disappeared_target() {
+        let dir = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-disabled-landlock-attach-",
+        )
+        .unwrap();
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        assert!(session.attach_landlock_core(u32::MAX).is_ok());
+        assert!(session.attach_landlock(u32::MAX).is_ok());
+        session.state::<CoreState>().borrow_mut().enabled = true;
+        session.state::<State>().borrow_mut().enabled = true;
+        assert!(
+            session
+                .attach_landlock_core(u32::MAX)
+                .unwrap_err()
+                .contains("verified agent root")
+        );
+        assert!(
+            session
+                .attach_landlock(u32::MAX)
+                .unwrap_err()
+                .contains("verified agent root")
+        );
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn disabled_collectors_do_not_invent_attribution_failures() {
         let dir =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-disabled-landlock-")

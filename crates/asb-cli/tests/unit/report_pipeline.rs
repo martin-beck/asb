@@ -506,10 +506,47 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
 fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);
-    let page = json!({"schema_version":1,"events":[
-        {"id":84,"turn":9999,"attribution":"whole-interval-time-window","hook":"file_open<script>","observed_result":0},
-        {"id":85,"turn":null,"attribution":"outside-completed-turn","hook":"file_free","observed_result":0}
-    ]});
+    fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 32 + body.len()];
+        bytes[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
+        bytes[4..6].copy_from_slice(&4u16.to_le_bytes());
+        bytes[6..8].copy_from_slice(&kind.to_le_bytes());
+        bytes[8..12].copy_from_slice(&((32 + body.len()) as u32).to_le_bytes());
+        bytes[16..24].copy_from_slice(&sequence.to_le_bytes());
+        bytes[24..32].copy_from_slice(&100u64.to_le_bytes());
+        bytes[32..].copy_from_slice(body);
+        bytes
+    }
+    let mut capture = frame(1, 1, &[]);
+    for id in 0..82u16 {
+        let mut receipt = [0; 8];
+        receipt[0..2].copy_from_slice(&id.to_le_bytes());
+        receipt[2] = 1;
+        capture.extend(frame(4, id as u64 + 2, &receipt));
+    }
+    let mut event = [0u8; 80];
+    event[0..2].copy_from_slice(&1u16.to_le_bytes());
+    event[4..8].copy_from_slice(&12u32.to_le_bytes());
+    event[8..12].copy_from_slice(&12u32.to_le_bytes());
+    event[16..24].copy_from_slice(&1u64.to_le_bytes());
+    event[24..32].copy_from_slice(&10u64.to_le_bytes());
+    event[32..40].copy_from_slice(&11u64.to_le_bytes());
+    capture.extend(frame(2, 84, &event));
+    capture.extend(frame(3, 85, &[0; 48]));
+    let inventory = serde_json::from_str::<serde_json::Value>(include_str!(
+        "../../src/collectors/adapters/apparmor/inventory.json"
+    ))
+    .unwrap();
+    let hook = inventory["hooks"][0]["hook"].as_str().unwrap();
+    let page = json!({"schema_version":1,"events":[{
+        "id":84,"hook_id":1,"hook":hook,"actor":{"pid":12,"tid":12,"start_ticks":1},
+        "entry_kernel_ns":10,"exit_kernel_ns":11,"normalized_interval_ns":null,"turn":null,
+        "attribution":"turn-clock-unavailable","adjacent_turns":[],"causal_ownership":"unknown",
+        "wire_operation":0,"flags":0,"observed_result":0,"audit_type_and_class":null,
+        "requested_and_denied_masks":null,"operation_hash":null,"name_hash":null,
+        "audit_operation":null,"audit_object":null,"subject_profile":null,"subject_namespace":null,
+        "configured_profile_mode":null,"rule_candidate":null
+    }]});
     let text = serde_json::to_string_pretty(&page).unwrap();
     let digest = {
         use sha2::{Digest, Sha256};
@@ -522,14 +559,18 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
     fixture.write(
         "sweep-results/000-0/measurements/apparmor-analysis.json",
         json!({
-            "status":"attached-symbol-observations","captured_hook_events":2,
+            "status":"attached-symbol-observations","captured_hook_events":1,
             "complete_event_details":{"schema_version":1,"status":"complete-captured-events",
-                "directory":"apparmor-event-details","events":2,"detail_bytes":text.len(),
-            "pages":[{"file":"page-00001.json","count":2,"sha256":digest}],
-                "attribution":{"inside":1,"crossing":0,"outside":1,"clock_unavailable":0}}
+                "directory":"apparmor-event-details","events":1,"detail_bytes":text.len(),
+            "pages":[{"file":"page-00001.json","count":1,"sha256":digest}],
+                "attribution":{"inside":0,"crossing":0,"outside":0,"clock_unavailable":1}}
         })
         .to_string(),
     );
+    let raw = fixture
+        .0
+        .join("sweep-results/000-0/measurements/apparmor.stdout");
+    fs::write(&raw, capture).unwrap();
     run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
     let html = fs::read_to_string(
         fixture
@@ -537,24 +578,26 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
             .join("results/sweep-comparison/landlock-analysis-report.html"),
     )
     .unwrap();
-    assert!(html.contains("All 2 captured AppArmor events"));
-    assert!(html.contains("unverified claims"));
-    assert!(html.contains("apparmor-details-0-index.html"));
-    assert!(!html.contains("file_open&lt;script&gt;"));
+    assert!(html.contains("All 1 captured AppArmor events"));
+    assert!(html.contains("raw lifecycle turn windows"));
     let details = fs::read_to_string(
         fixture
             .0
             .join("results/sweep-comparison/apparmor-details-0-0.html"),
     )
     .unwrap();
-    assert!(details.contains("file_open&lt;script&gt;"));
-    assert!(details.contains("outside-completed-turn"));
-    assert!(details.contains("unverified page claims"));
-    assert!(details.contains("9999"));
-    assert!(details.contains("turn-filter"));
+    assert!(details.contains("Time-window membership does not establish causal ownership"));
+    assert!(details.contains("turn-clock-unavailable"));
+    fs::remove_file(raw).unwrap();
+    let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("AppArmor report validation failed")
+    );
     fixture.write(
         "sweep-results/000-0/measurements/apparmor-event-details/page-00001.json",
-        text.replace("file_free", "file_fake"),
+        text.replace(hook, "file_fake"),
     );
     assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
     fs::remove_file(

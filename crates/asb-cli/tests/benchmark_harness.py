@@ -129,6 +129,19 @@ class HarnessTests(unittest.TestCase):
         finally:
             task.loop.close()
 
+    def test_isolated_harbor_snapshot_captures_tmp_once(self):
+        for task_id in ('task', 'build-pmars'):
+            task = harbor.HarborTask(Mock(),Path('catalog.json'),task_id,Path('artifacts'),'terminal-bench-2.1')
+            container = Mock()
+            container.exec_run.return_value = Mock(exit_code=0,output=b'')
+            task.workspace = Mock(container=container)
+            try:
+                with patch.dict('os.environ',{'ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED':'1'}):
+                    roots=task.snapshot_capture_roots()
+                self.assertEqual(roots.count('/tmp'),1)
+            finally:
+                task.loop.close()
+
     def test_harbor_snapshot_roots_fail_closed_when_runtime_preparation_fails(self):
         task = harbor.HarborTask(Mock(), Path("catalog.json"), "task", Path("artifacts"), "terminal-bench-2.1")
         container = Mock()
