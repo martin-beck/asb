@@ -217,7 +217,7 @@ pub(crate) fn read_apparmor_detail_page(directory: &Path, name: &str) -> Result<
             ));
         }
         let mut bytes = Vec::new();
-        const PAGE_LIMIT: u64 = 2 * 1024 * 1024;
+        const PAGE_LIMIT: u64 = crate::collectors::adapters::apparmor::DETAIL_MAX_PAGE_BYTES as u64;
         page.take(PAGE_LIMIT + 1)
             .read_to_end(&mut bytes)
             .map_err(crate::io_error)?;
@@ -243,7 +243,12 @@ pub(crate) fn read_apparmor_detail_page(directory: &Path, name: &str) -> Result<
                 ));
             }
         }
-        read_text_limit_with_policy(&path, "AppArmor event detail page", 2 * 1024 * 1024, true)
+        read_text_limit_with_policy(
+            &path,
+            "AppArmor event detail page",
+            crate::collectors::adapters::apparmor::DETAIL_MAX_PAGE_BYTES as u64,
+            true,
+        )
     }
 }
 pub(super) fn read_svg(path: &Path, artifact: &str) -> Result<String, Error> {
@@ -1595,7 +1600,7 @@ type CollectorRecords = (
     Option<Value>,
     BTreeMap<String, Value>,
 );
-fn load_collectors(
+pub(super) fn load_collectors(
     measurement_dir: &Path,
     measured: bool,
     metrics: &mut BTreeMap<String, f64>,
@@ -1636,7 +1641,7 @@ fn load_collectors(
                     manifest["directory"].as_str(),
                     Some("apparmor-event-details" | "apparmor-attributed-event-details")
                 )
-                || pages.len() > 4096
+                || pages.len() > crate::collectors::adapters::apparmor::DETAIL_MAX_PAGES
             {
                 return Err(Error::Input("invalid AppArmor detail page manifest".into()));
             }
@@ -1662,9 +1667,9 @@ fn load_collectors(
                 total_bytes = total_bytes
                     .checked_add(text.len())
                     .ok_or_else(|| Error::Input("AppArmor detail byte count overflow".into()))?;
-                if total_bytes > 256 * 1024 * 1024 {
+                if total_bytes > crate::collectors::adapters::apparmor::DETAIL_MAX_BYTES {
                     return Err(Error::Input(
-                        "AppArmor event details exceed the 256 MiB detail bound".into(),
+                        "AppArmor event details exceed the capture-derived detail bound".into(),
                     ));
                 }
                 let value: Value = serde_json::from_str(&text).map_err(|error| {
@@ -1675,8 +1680,10 @@ fn load_collectors(
                     .ok_or_else(|| Error::Input("invalid AppArmor detail page events".into()))?;
                 if value["schema_version"] != 1
                     || entries.is_empty()
-                    || entries.len() > 512
-                    || (index + 1 != pages.len() && entries.len() != 512)
+                    || entries.len() > crate::collectors::adapters::apparmor::DETAIL_PAGE_EVENTS
+                    || (index + 1 != pages.len()
+                        && entries.len()
+                            != crate::collectors::adapters::apparmor::DETAIL_PAGE_EVENTS)
                     || page["count"].as_u64() != Some(entries.len() as u64)
                 {
                     return Err(Error::Input("invalid AppArmor detail page count".into()));
@@ -1719,7 +1726,10 @@ fn load_collectors(
                     .any(|(index, key)| {
                         manifest["attribution"][*key].as_u64() != Some(counts[index])
                     })
-                || event_count > 4096 * 512
+                || event_count
+                    > (crate::collectors::adapters::apparmor::DETAIL_MAX_PAGES
+                        * crate::collectors::adapters::apparmor::DETAIL_PAGE_EVENTS)
+                        as u64
             {
                 return Err(Error::Input(
                     "AppArmor detail page partition is incomplete".into(),
