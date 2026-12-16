@@ -1,5 +1,13 @@
 # Development
 
+AppArmor audit operation and object detail pages retain a bounded UTF-8
+prefix and a field status. `complete` is the only status that supplies the
+legacy full-value fields or eligible literal rule candidates. The wire flag
+`read_error_or_full_buffer` cannot distinguish a read error from an exact fit
+or truncation. Empty/unavailable and invalid UTF-8 values remain unknown; a
+missing suffix cannot be recovered from the bounded capture. Legacy pages
+without field details remain verifiable against their original wire data.
+
 When a direct Landlock implementation hook is absent from kernel BTF, the
 CO-RE collector can attach separate generic security-dispatcher probes for
 capability checks, capability-set changes, mmap-address checks, and memory
