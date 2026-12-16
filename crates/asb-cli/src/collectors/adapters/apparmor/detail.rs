@@ -126,6 +126,7 @@ pub(super) fn verify_report(
     let mut position = 0usize;
     let mut entries = Vec::<Value>::new();
     let mut validated = 0u64;
+    let mut audit_counts = [0u64; 4];
     let stream = protocol::decode_reader_events(raw, |event| {
         if position == entries.len() {
             let page = pages
@@ -163,6 +164,15 @@ pub(super) fn verify_report(
                 event.sequence
             ));
         }
+        if event.id == 0 {
+            let bucket = match expected["attribution"].as_str() {
+                Some("whole-interval-time-window") => 0,
+                Some("crosses-turn-boundary") => 1,
+                Some("outside-completed-turn") => 2,
+                _ => 3,
+            };
+            audit_counts[bucket] += 1;
+        }
         position += 1;
         validated += 1;
         Ok(())
@@ -173,6 +183,20 @@ pub(super) fn verify_report(
         || validated != stream.total_events
     {
         return Err("AppArmor detail pages do not cover the retained raw capture exactly".into());
+    }
+    if manifest.get("audit_events").is_some() != manifest.get("audit_attribution").is_some() {
+        return Err("AppArmor audit page partition is incomplete".into());
+    }
+    if manifest.get("audit_events").is_some()
+        && (manifest["audit_events"].as_u64() != Some(audit_counts.iter().sum())
+            || ["inside", "crossing", "outside", "clock_unavailable"]
+                .iter()
+                .enumerate()
+                .any(|(index, key)| {
+                    manifest["audit_attribution"][*key].as_u64() != Some(audit_counts[index])
+                }))
+    {
+        return Err("AppArmor audit page partition differs from raw capture".into());
     }
     Ok(())
 }
@@ -289,6 +313,8 @@ pub(super) fn publish(
     let mut page = Vec::with_capacity(PAGE_EVENTS);
     let mut pages = Vec::new();
     let mut counts = [0u64; 4];
+    let mut audit_counts = [0u64; 4];
+    let mut audit_total = 0u64;
     let mut previous_sequence = 0u64;
     let mut total_bytes = 0usize;
     let mut flush = |page: &mut Vec<Value>| -> Result<(), String> {
@@ -313,6 +339,7 @@ pub(super) fn publish(
             return Err("AppArmor event sequence is duplicated or out of order".into());
         }
         previous_sequence = event.sequence;
+        let is_audit = event.id == 0;
         let event = detail_event(event, inventory, attribution.as_ref())?;
         let bucket = match event["attribution"].as_str() {
             Some("whole-interval-time-window") => 0,
@@ -321,6 +348,10 @@ pub(super) fn publish(
             _ => 3,
         };
         counts[bucket] += 1;
+        if is_audit {
+            audit_total += 1;
+            audit_counts[bucket] += 1;
+        }
         page.push(event);
         if page.len() == PAGE_EVENTS {
             flush(&mut page)?;
@@ -336,6 +367,8 @@ pub(super) fn publish(
         "schema_version":1,"status":"complete-captured-events","directory":DETAIL_DIR,
         "events":count,"page_events":PAGE_EVENTS,"pages":pages,"detail_bytes":total_bytes,
         "attribution":{"inside":counts[0],"crossing":counts[1],"outside":counts[2],"clock_unavailable":counts[3]},
+        "audit_events":audit_total,
+        "audit_attribution":{"inside":audit_counts[0],"crossing":audit_counts[1],"outside":audit_counts[2],"clock_unavailable":audit_counts[3]},
         "limitations":"Captured hook events only; temporal turn membership does not establish causal ownership, syscall outcomes, or complete policy requirements."
     });
     Ok(Published {
@@ -362,6 +395,8 @@ pub(super) fn attribute_existing(
     let staging_dir = directory.join("apparmor-attributed-event-details");
     std::fs::create_dir(&staging_dir).map_err(|error| format!("cannot create attributed AppArmor detail directory: {error}; preserve existing evidence"))?;
     let mut counts = [0u64; 4];
+    let mut audit_counts = [0u64; 4];
+    let mut audit_total = 0u64;
     let mut total_bytes = 0usize;
     let mut total_events = 0u64;
     for (index, page) in pages.iter().enumerate() {
@@ -393,11 +428,16 @@ pub(super) fn attribute_existing(
                 .ok_or("AppArmor detail exit missing")?;
             let (turn, reason, adjacent, normalized) =
                 classify_interval(start, end, Some(&attribution))?;
-            counts[match reason {
+            let bucket = match reason {
                 "whole-interval-time-window" => 0,
                 "crosses-turn-boundary" => 1,
                 _ => 2,
-            }] += 1;
+            };
+            counts[bucket] += 1;
+            if event["hook_id"] == 0 {
+                audit_total += 1;
+                audit_counts[bucket] += 1;
+            }
             event["turn"] = json!(turn);
             event["attribution"] = json!(reason);
             event["adjacent_turns"] = json!(adjacent);
@@ -411,12 +451,19 @@ pub(super) fn attribute_existing(
     if manifest["events"].as_u64() != Some(total_events) {
         return Err("AppArmor detail event count mismatch".into());
     }
+    if manifest.get("audit_events").is_some()
+        && manifest["audit_events"].as_u64() != Some(audit_total)
+    {
+        return Err("AppArmor detail audit count mismatch".into());
+    }
     let mut result = manifest.clone();
     result["directory"] = json!("apparmor-attributed-event-details");
     result["pages"] = json!(rewritten);
     result["detail_bytes"] = json!(total_bytes);
     result["attribution"] =
         json!({"inside":counts[0],"crossing":counts[1],"outside":counts[2],"clock_unavailable":0});
+    result["audit_events"] = json!(audit_total);
+    result["audit_attribution"] = json!({"inside":audit_counts[0],"crossing":audit_counts[1],"outside":audit_counts[2],"clock_unavailable":0});
     Ok(result)
 }
 
@@ -649,6 +696,72 @@ mod tests {
     }
 
     #[test]
+    fn complete_pages_reconcile_more_audit_events_than_the_inline_sample() {
+        let mut bytes = frame(1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(frame(4, id as u64 + 2, &receipt));
+        }
+        let mut audit = [0u8; 632];
+        audit[4..8].copy_from_slice(&12u32.to_le_bytes());
+        audit[8..12].copy_from_slice(&13u32.to_le_bytes());
+        audit[16..24].copy_from_slice(&3u64.to_le_bytes());
+        audit[24..32].copy_from_slice(&12u64.to_le_bytes());
+        audit[32..40].copy_from_slice(&13u64.to_le_bytes());
+        audit[40..42].copy_from_slice(&1u16.to_le_bytes());
+        audit[80..84].copy_from_slice(b"open");
+        let count = 4_096 + 5;
+        for index in 0..count {
+            bytes.extend(frame(2, 84 + index as u64, &audit));
+        }
+        bytes.extend(frame(3, 84 + count as u64, &[0; 48]));
+        let root = std::env::temp_dir().join(format!(
+            "asb-apparmor-audit-pages-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let stream = protocol::decode_reader(&bytes[..]).unwrap();
+        assert_eq!(stream.events.len(), 4_096);
+        let published = publish(&root, &bytes[..], &["audit".into()], None, None).unwrap();
+        assert_eq!(published.manifest["audit_events"], count);
+        assert_eq!(
+            published.manifest["audit_attribution"]["clock_unavailable"],
+            count
+        );
+        assert!(published.manifest["pages"].as_array().unwrap().len() > 8);
+        verify_report(&root, &published.manifest, &["audit".into()]).unwrap();
+        measurements::write_json(
+            &root.join("apparmor-analysis.json"),
+            &json!({"captured_hook_events":published.total,"audit_events":published.manifest["audit_events"],"complete_event_details":published.manifest}),
+        )
+        .unwrap();
+        let report_dir = root.join("rendered");
+        std::fs::create_dir(&report_dir).unwrap();
+        assert!(crate::compare::test_render_apparmor_details(&root, &report_dir).unwrap());
+        let mut forged = published.manifest.clone();
+        forged["audit_events"] = json!(count - 1);
+        assert!(
+            verify_report(&root, &forged, &["audit".into()])
+                .unwrap_err()
+                .contains("audit page partition")
+        );
+        let mut incomplete = published.manifest.clone();
+        incomplete
+            .as_object_mut()
+            .unwrap()
+            .remove("audit_attribution");
+        assert!(
+            verify_report(&root, &incomplete, &["audit".into()])
+                .unwrap_err()
+                .contains("incomplete")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn pages_cover_every_event_across_page_boundaries() {
         let mut bytes = frame(1, 1, &[]);
         for id in 0..82u16 {
@@ -843,7 +956,7 @@ mod tests {
         verify_report(&root, &manifest, &inventory).unwrap();
         measurements::write_json(
             &root.join("apparmor-analysis.json"),
-            &json!({"captured_hook_events":published.total,"complete_event_details":manifest}),
+            &json!({"captured_hook_events":published.total,"audit_events":manifest["audit_events"],"complete_event_details":manifest}),
         )
         .unwrap();
         let report_dir = root.join("rendered");
