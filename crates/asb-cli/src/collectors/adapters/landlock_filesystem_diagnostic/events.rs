@@ -70,7 +70,11 @@ impl Usage {
                 !ids.insert(id)
                     || !inventory.interfaces.iter().any(|entry| {
                         &entry.id == id
-                            && entry.subsystem == self.subsystem
+                            && (entry.subsystem == self.subsystem
+                                || (self.subsystem == Subsystem::Ipc
+                                    && self.dispatcher == "unix_find"
+                                    && entry.id == "landlock_access_fs_resolve_unix"
+                                    && entry.subsystem == Subsystem::Filesystem))
                             && entry.hooks.iter().any(|candidate| candidate == hook)
                     })
             })
@@ -154,7 +158,7 @@ impl Usage {
             .normalize(self.exit_kernel_ns)
             .ok_or("Landlock exit clock overflow")?;
         let adjacent_turns = boundaries
-            .turns
+            .attribution_turns()
             .iter()
             .filter(|turn| start_ns < turn.end_ns && end_ns > turn.start_ns)
             .map(|turn| turn.index)
@@ -403,6 +407,30 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn crossing_outer_envelope_uses_phase_enriched_adjacent_turns() {
+        let inventory = Inventory::bundled().unwrap();
+        let clock = ReferenceClock::new(BOOT, 1, 0).unwrap();
+        let mut boundaries = boundaries(&clock);
+        boundaries.edge_attribution_envelope = Some(
+            serde_json::from_value(serde_json::json!({
+                "source":"pi-extension-active-phase-v1",
+                "start_ns":1000000005u64,
+                "end_ns":1000000045u64
+            }))
+            .unwrap(),
+        );
+        let retained = event(4, 6)
+            .retained_turn_event(1, &inventory, &clock, &boundaries)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.adjacent_turns, vec![1]);
+        assert!(matches!(
+            retained.reason,
+            crate::measurements::turns::UnattributedReason::OutsideCompletedTurn
+        ));
     }
 
     #[test]

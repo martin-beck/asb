@@ -682,6 +682,9 @@ pub(super) fn publish(
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
         let events = adapter.turn_events(session, boundaries);
         let unattributed_events = adapter.turn_unattributed_events(session, boundaries);
+        adapter
+            .validate_turn_artifacts(session)
+            .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
         let source = adapter.turn_source(session);
         validate_events(&events, boundaries, &source)
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
@@ -1032,6 +1035,30 @@ mod tests {
     }
     use super::*;
 
+    #[derive(Default)]
+    struct AttributionFailure(bool);
+    struct FailingEventAdapter;
+    impl crate::collectors::CollectorAdapter for FailingEventAdapter {
+        fn id(&self) -> &'static str {
+            "failing-event-fixture"
+        }
+        fn turn_events(&self, session: &mut super::super::Session, _: &Boundaries) -> Vec<Event> {
+            session.state::<AttributionFailure>().borrow_mut().0 = true;
+            Vec::new()
+        }
+        fn validate_turn_artifacts(
+            &self,
+            session: &mut super::super::Session,
+        ) -> Result<(), String> {
+            if session.state::<AttributionFailure>().borrow().0 {
+                Err("specific event conversion failure".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    static FAILING_EVENT_ADAPTER: FailingEventAdapter = FailingEventAdapter;
+
     fn boundaries() -> Boundaries {
         Boundaries {
             schema_version: 1,
@@ -1058,6 +1085,167 @@ mod tests {
                     ..Default::default()
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn publication_propagates_errors_created_during_event_attribution() {
+        let dir =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-turn-error-").unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.adapters = vec![&FAILING_EVENT_ADAPTER];
+        let mut one_turn = boundaries();
+        one_turn.turns.truncate(1);
+        one_turn.total_turns = 1;
+        one_turn.turn_end_events = 1;
+        let state = session.state::<State>();
+        {
+            let mut state = state.borrow_mut();
+            state.boundaries = Some(one_turn);
+            state.operations = vec![
+                SemanticOperation {
+                    id: "turn-1".into(),
+                    turn: 1,
+                    parent: None,
+                    kind: "agent.turn".into(),
+                    source: PI_OPERATION_SOURCE.into(),
+                },
+                SemanticOperation {
+                    id: "turn-1-model".into(),
+                    turn: 1,
+                    parent: Some("turn-1".into()),
+                    kind: "model.response".into(),
+                    source: PI_OPERATION_SOURCE.into(),
+                },
+            ];
+        }
+        assert_eq!(
+            publish(&mut session, Some(1), &[]).unwrap_err(),
+            "collector failing-event-fixture: specific event conversion failure"
+        );
+        assert!(!dir.join("turn-measurements.json").exists());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_publication_distinguishes_unavailable_clocks_and_invalid_events() {
+        use crate::collectors::adapters::landlock::{
+            CORE_ADAPTER, DIAGNOSTIC_ADAPTER, implementation::set_test_turn_fixture,
+        };
+
+        let current = KernelMonotonicClock::for_pid(std::process::id()).unwrap();
+        let other = KernelMonotonicClock::from_recorded_domain("a".repeat(64), 0, 0).unwrap();
+        let evidence = current_monotonic_clock_evidence().unwrap();
+        for (core, adapter) in [
+            (
+                true,
+                &CORE_ADAPTER as &dyn crate::collectors::CollectorAdapter,
+            ),
+            (
+                false,
+                &DIAGNOSTIC_ADAPTER as &dyn crate::collectors::CollectorAdapter,
+            ),
+        ] {
+            for (clock, invalid, witness, outcome) in [
+                (None, None, "matching", "unavailable"),
+                (None, Some(false), "matching", "unavailable"),
+                (Some(other.clone()), Some(false), "matching", "unavailable"),
+                (Some(current.clone()), Some(false), "missing", "unavailable"),
+                (
+                    Some(current.clone()),
+                    Some(false),
+                    "inconsistent",
+                    "unavailable",
+                ),
+                (Some(current.clone()), Some(false), "matching", "partial"),
+                (Some(current.clone()), Some(true), "matching", "invalid"),
+            ] {
+                let dir = crate::fixture_namespace::allocate(
+                    &std::env::temp_dir(),
+                    "asb-landlock-publication-",
+                )
+                .unwrap();
+                let mut session =
+                    super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+                session.adapters = vec![adapter];
+                set_test_turn_fixture(&mut session, core, clock, invalid);
+                let mut one_turn = boundaries();
+                one_turn.clock_domain = current.domain.clone();
+                one_turn.kernel_monotonic_offset_seconds = Some(evidence.offset_seconds);
+                one_turn.kernel_monotonic_offset_nanos = Some(evidence.offset_nanos);
+                if witness == "missing" {
+                    one_turn.kernel_monotonic_offset_seconds = None;
+                    one_turn.kernel_monotonic_offset_nanos = None;
+                } else if witness == "inconsistent" {
+                    one_turn.kernel_monotonic_offset_seconds = Some(evidence.offset_seconds + 1);
+                }
+                one_turn.turns.truncate(1);
+                one_turn.total_turns = 1;
+                one_turn.turn_end_events = 1;
+                {
+                    let state = session.state::<State>();
+                    let mut state = state.borrow_mut();
+                    state.boundaries = Some(one_turn);
+                    state.operations = vec![
+                        SemanticOperation {
+                            id: "turn-1".into(),
+                            turn: 1,
+                            parent: None,
+                            kind: "agent.turn".into(),
+                            source: PI_OPERATION_SOURCE.into(),
+                        },
+                        SemanticOperation {
+                            id: "turn-1-model".into(),
+                            turn: 1,
+                            parent: Some("turn-1".into()),
+                            kind: "model.response".into(),
+                            source: PI_OPERATION_SOURCE.into(),
+                        },
+                    ];
+                }
+                let result = publish(&mut session, Some(1), &[]);
+                if outcome == "invalid" {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .contains("event 1: unclassified Landlock candidate")
+                    );
+                    assert!(!dir.join("turn-measurements.json").exists());
+                } else {
+                    result.unwrap();
+                    let document: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(dir.join("turn-measurements.json")).unwrap(),
+                    )
+                    .unwrap();
+                    let collector = &document["collectors"][adapter.id()];
+                    assert_eq!(collector["status"], outcome);
+                    if outcome == "unavailable" {
+                        assert!(collector["source_evidence"]["events_observed"].is_null());
+                        assert!(
+                            collector["source_evidence"]["reason"]
+                                .as_str()
+                                .unwrap()
+                                .contains("clock is unavailable or does not match")
+                        );
+                        assert_eq!(collector["events"].as_array().unwrap().len(), 0);
+                        assert_eq!(
+                            collector["unattributed_events"].as_array().unwrap().len(),
+                            0
+                        );
+                        assert_eq!(
+                            collector["source_evidence"]["intervals_observed"],
+                            usize::from(invalid.is_some())
+                        );
+                    } else {
+                        assert_eq!(collector["events"].as_array().unwrap().len(), 1);
+                        assert_eq!(collector["events"][0]["turn"], 1);
+                    }
+                }
+                drop(session);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
         }
     }
 
