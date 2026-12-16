@@ -75,7 +75,7 @@ impl HookReceipt {
     pub(super) fn generic_status(&self) -> Option<&'static str> {
         match self.generic_dispatcher {
             1 => Some("attached"),
-            2 => Some("load-failed"),
+            2 => Some("disabled-after-load-failure"),
             3 => Some("attach-failed"),
             _ => None,
         }
