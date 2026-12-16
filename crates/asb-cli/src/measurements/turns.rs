@@ -447,6 +447,15 @@ pub(crate) struct UnattributedEvent {
     pub adjacent_turns: Vec<u64>,
 }
 
+pub(crate) struct StreamedEvents {
+    pub event_pages: serde_json::Value,
+    pub operation_pages: serde_json::Value,
+    pub assigned: usize,
+    pub retained: usize,
+    pub crossing: usize,
+    pub turns: std::collections::BTreeSet<u64>,
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum UnattributedReason {
@@ -718,6 +727,52 @@ pub(crate) fn publish(
         adapter
             .validate_turn_artifacts(session)
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
+        if let Some(streamed) = adapter
+            .publish_streamed_turn_events(session, boundaries, operation_sequence)
+            .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?
+        {
+            if operation_pages.is_some() {
+                return Err("multiple streamed operation page sets are not supported".into());
+            }
+            operation_sequence = operation_sequence
+                .checked_add(streamed.assigned)
+                .ok_or("observed operation count overflow")?;
+            operation_pages = Some(streamed.operation_pages);
+            let source = adapter.turn_source(session);
+            if source.events_observed != streamed.assigned.checked_add(streamed.retained) {
+                return Err(format!(
+                    "collector {}: streamed event partition differs from source",
+                    adapter.id()
+                ));
+            }
+            let accepted = observations
+                .iter()
+                .map(|value| (value.start_ns, value.end_ns))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            let turns_seen = observations
+                .iter()
+                .map(|value| value.turn)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            if !observations.is_empty() {
+                return Err(format!(
+                    "collector {}: streamed event collectors cannot yet publish scalar observations",
+                    adapter.id()
+                ));
+            }
+            collectors.insert(adapter.id(), serde_json::json!({
+                "status":if streamed.assigned + streamed.retained == 0 {"unavailable"} else {"partial"},
+                "observations":observations,
+                "source_evidence":source,
+                "event_coverage":{"accepted_events":streamed.assigned,"turns_with_events":streamed.turns.len()},
+                "retained_event_coverage":{"decoded_events":source.events_observed,"accepted_events":streamed.assigned,"non_exclusive_events":streamed.retained,"crosses_turn_boundary":streamed.crossing},
+                "coverage":{"accepted_intervals":if adapter.turn_observations_are_aggregated() {None} else {Some(accepted)},"unattributed_intervals":unattributed_interval_count(adapter.turn_observations_are_aggregated(), source.intervals_observed, accepted),"turns_with_observations":turns_seen,"total_turns":boundaries.total_turns},
+                "limitations":"Only complete same-clock intervals wholly inside a raw lifecycle turn or a validated adapter-declared outer edge envelope are exclusive per-turn evidence. Crossing or interior-gap events are retained separately without invented allocation; absent observations are unavailable, never zero.",
+                "event_pages":streamed.event_pages,"events":[],"unattributed_events":[]
+            }));
+            continue;
+        }
         let events = adapter.turn_events(session, boundaries);
         let unattributed_events = adapter.turn_unattributed_events(session, boundaries);
         adapter

@@ -3,7 +3,7 @@ use super::*;
 use std::io::Read;
 mod campaign;
 
-pub(crate) fn read_landlock_capture(directory: &Path) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn open_landlock_capture(directory: &Path) -> Result<Option<fs::File>, String> {
     let path = directory.join("landlock.stdout");
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -27,14 +27,7 @@ pub(crate) fn read_landlock_capture(directory: &Path) -> Result<Option<Vec<u8>>,
     if !metadata.is_file() || metadata.len() > LIMIT {
         return Err("Landlock raw capture must be a regular file within the 64 MiB bound".into());
     }
-    let mut bytes = Vec::new();
-    file.take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    if bytes.len() as u64 > LIMIT {
-        return Err("Landlock raw capture grew beyond the 64 MiB bound".into());
-    }
-    Ok(Some(bytes))
+    Ok(Some(file))
 }
 
 pub(crate) fn open_apparmor_capture(directory: &Path) -> Result<fs::File, String> {

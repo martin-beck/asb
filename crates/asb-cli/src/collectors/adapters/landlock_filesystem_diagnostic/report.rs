@@ -2,6 +2,7 @@
 use super::{core_protocol, coverage, detail, inventory};
 use crate::measurements::turns::{self, Boundaries, KernelMonotonicClock};
 use serde_json::{Value, json};
+use std::io::{BufReader, Seek, SeekFrom};
 use std::path::Path;
 
 pub(crate) fn verify_report_details(
@@ -9,7 +10,7 @@ pub(crate) fn verify_report_details(
     analysis: &Value,
     turn_document: Option<&Value>,
 ) -> Result<&'static str, String> {
-    let Some(bytes) = crate::compare::read_landlock_capture(directory)? else {
+    let Some(mut raw) = crate::compare::open_landlock_capture(directory)? else {
         if analysis.get("candidate_event_pages").is_some()
             || turn_document
                 .is_some_and(|doc| doc["collectors"]["landlock"].get("event_pages").is_some())
@@ -21,55 +22,49 @@ pub(crate) fn verify_report_details(
         }
         return Ok("raw-capture-unavailable");
     };
-    let stream = core_protocol::decode(&bytes)?;
-    drop(bytes);
     let inventory = inventory::Inventory::bundled()?;
-    let events = stream
-        .events
-        .iter()
-        .filter_map(|event| {
-            event
-                .usage(&inventory)
-                .transpose()
-                .map(|result| result.map(|usage| (event.sequence, usage)))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if analysis["captured_hook_events"].as_u64() != Some(stream.events.len() as u64) {
-        return Err("Landlock raw capture event count differs from analysis".into());
-    }
-    let mut expected = events
-        .iter()
-        .map(|(id, usage)| super::candidate_event(*id, usage));
-    if let Some(manifest) = analysis.get("candidate_event_pages") {
+    let mut pages = if let Some(manifest) = analysis.get("candidate_event_pages") {
         if analysis["candidate_interface_events"]
             .as_array()
             .is_none_or(|items| !items.is_empty())
         {
             return Err("Landlock candidate evidence mixes inline and paged events".into());
         }
-        detail::for_each_page_in(
+        Some(detail::PageCursor::new(
             directory,
             manifest,
-            Some("landlock-candidate-details"),
-            |page| {
-                for event in page {
-                    if expected.next().as_ref() != Some(event) {
-                        return Err("Landlock candidate events differ from raw capture".into());
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        if expected.next().is_some() {
-            return Err("Landlock candidate events differ from raw capture".into());
-        }
+            "landlock-candidate-details",
+        )?)
     } else {
-        let actual = analysis["candidate_interface_events"]
-            .as_array()
-            .ok_or("Landlock candidate events missing")?;
-        if !actual.iter().cloned().eq(expected.by_ref()) {
-            return Err("Landlock candidate events differ from raw capture".into());
+        None
+    };
+    let mut inline = analysis["candidate_interface_events"]
+        .as_array()
+        .ok_or("Landlock candidate events missing")?
+        .iter();
+    let mut derived_event_count = 0usize;
+    let stream = core_protocol::visit(BufReader::new(&mut raw), |event| {
+        if let Some(usage) = event.usage(&inventory)? {
+            usage.validate(&inventory)?;
+            derived_event_count += 1;
+            let actual = match pages.as_mut() {
+                Some(cursor) => cursor.next()?,
+                None => inline.next().cloned(),
+            };
+            if actual != Some(super::candidate_event(event.sequence, &usage)) {
+                return Err("Landlock candidate events differ from raw capture".into());
+            }
         }
+        Ok(())
+    })?;
+    if analysis["captured_hook_events"].as_u64() != Some(stream.event_count as u64) {
+        return Err("Landlock raw capture event count differs from analysis".into());
+    }
+    if match pages.as_mut() {
+        Some(cursor) => cursor.next()?.is_some(),
+        None => inline.next().is_some(),
+    } {
+        return Err("Landlock candidate events differ from raw capture".into());
     }
     let hooks = analysis["coverage"]["hooks"]
         .as_array()
@@ -247,38 +242,10 @@ pub(crate) fn verify_report_details(
     {
         return Err("Landlock turn windows, envelope or clock evidence differs from independently recorded boundaries".into());
     }
-    drop(expected);
-    let assigned_events = || {
-        events.iter().filter_map(|(id, usage)| {
-            usage
-                .turn_event(*id, &inventory, &clock, &phase)
-                .transpose()
-                .map(|event| {
-                    event.and_then(|event| {
-                        serde_json::to_value(event).map_err(|error| error.to_string())
-                    })
-                })
-        })
-    };
-    let retained_events = || {
-        events.iter().filter_map(|(id, usage)| {
-            usage
-                .retained_turn_event(*id, &inventory, &clock, &phase)
-                .transpose()
-                .map(|event| {
-                    event.and_then(|event| {
-                        serde_json::to_value(event).map_err(|error| error.to_string())
-                    })
-                })
-        })
-    };
     let collector = &document["collectors"]["landlock"];
-    let derived_event_count = events.len();
-    let mut assigned = assigned_events();
-    let mut unassigned = retained_events();
     let mut assigned_count = 0usize;
     let mut retained_count = 0usize;
-    if let Some(manifest) = collector.get("event_pages") {
+    let mut pages = if let Some(manifest) = collector.get("event_pages") {
         if collector["events"]
             .as_array()
             .is_none_or(|items| !items.is_empty())
@@ -288,62 +255,72 @@ pub(crate) fn verify_report_details(
         {
             return Err("Landlock turn evidence mixes inline and paged events".into());
         }
-        let mut retained_started = false;
-        detail::for_each_page_in(directory, manifest, Some("landlock-turn-details"), |page| {
-            for entry in page {
-                match entry["partition"].as_str() {
-                    Some("assigned") if !retained_started => {
-                        if assigned.next().transpose()?.as_ref() != Some(&entry["event"]) {
-                            return Err("Landlock assigned event differs from raw capture".into());
-                        }
-                        assigned_count += 1;
-                    }
-                    Some("retained") => {
-                        retained_started = true;
-                        if unassigned.next().transpose()?.as_ref() != Some(&entry["event"]) {
-                            return Err("Landlock retained event differs from raw capture".into());
-                        }
-                        retained_count += 1;
-                    }
-                    _ => return Err("invalid Landlock turn page partition or order".into()),
+        Some(detail::PageCursor::new(
+            directory,
+            manifest,
+            "landlock-turn-details",
+        )?)
+    } else {
+        None
+    };
+    for (name, partition) in [("events", "assigned"), ("unattributed_events", "retained")] {
+        let mut inline = collector[name]
+            .as_array()
+            .ok_or("Landlock inline turn events missing")?
+            .iter();
+        raw.seek(SeekFrom::Start(0))
+            .map_err(|error| error.to_string())?;
+        let verified = core_protocol::visit(BufReader::new(&mut raw), |event| {
+            let Some(usage) = event.usage(&inventory)? else {
+                return Ok(());
+            };
+            let expected = if partition == "assigned" {
+                usage
+                    .turn_event(event.sequence, &inventory, &clock, &phase)?
+                    .map(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
+                    .transpose()?
+            } else {
+                usage
+                    .retained_turn_event(event.sequence, &inventory, &clock, &phase)?
+                    .map(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
+                    .transpose()?
+            };
+            if let Some(expected) = expected {
+                let actual = match pages.as_mut() {
+                    Some(cursor) => cursor
+                        .next()?
+                        .map(|entry| {
+                            if entry["partition"] == partition {
+                                Some(entry["event"].clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .flatten(),
+                    None => inline.next().cloned(),
+                };
+                if actual != Some(expected) {
+                    return Err("Landlock turn event differs from raw capture".into());
+                }
+                if partition == "assigned" {
+                    assigned_count += 1;
+                } else {
+                    retained_count += 1;
                 }
             }
             Ok(())
         })?;
-        if assigned.next().transpose()?.is_some() || unassigned.next().transpose()?.is_some() {
-            return Err("Landlock paged partition incomplete".into());
+        if verified != stream || inline.next().is_some() {
+            return Err(
+                "Landlock raw capture or turn partition changed during reconciliation".into(),
+            );
         }
-    } else {
-        for (name, expected, count) in [
-            (
-                "events",
-                &mut assigned as &mut dyn Iterator<Item = Result<Value, String>>,
-                &mut assigned_count,
-            ),
-            (
-                "unattributed_events",
-                &mut unassigned as &mut dyn Iterator<Item = Result<Value, String>>,
-                &mut retained_count,
-            ),
-        ] {
-            for entry in collector[name]
-                .as_array()
-                .ok_or("Landlock inline turn events missing")?
-            {
-                if expected.next().transpose()?.as_ref() != Some(entry) {
-                    return Err(
-                        "Landlock turn events do not exactly partition the raw candidate events"
-                            .into(),
-                    );
-                }
-                *count += 1;
-            }
-            if expected.next().transpose()?.is_some() {
-                return Err(
-                    "Landlock turn events do not exactly partition the raw candidate events".into(),
-                );
-            }
-        }
+    }
+    if pages
+        .as_mut()
+        .is_some_and(|cursor| cursor.next().map_or(true, |entry| entry.is_some()))
+    {
+        return Err("Landlock paged partition incomplete".into());
     }
     if collector["source_evidence"]["events_observed"].as_u64() != Some(derived_event_count as u64)
         || assigned_count + retained_count != derived_event_count
@@ -380,13 +357,29 @@ pub(crate) fn verify_report_details(
         let order = operations["observed_collector_order"]
             .as_array()
             .ok_or("observed collector order missing")?;
-        detail::verify_operations(
+        detail::verify_operations_streamed(
             directory,
             manifest,
-            assigned_events(),
             inline,
             collectors,
             order,
+            |visit| {
+                raw.seek(SeekFrom::Start(0))
+                    .map_err(|error| error.to_string())?;
+                let verified = core_protocol::visit(BufReader::new(&mut raw), |event| {
+                    if let Some(usage) = event.usage(&inventory)?
+                        && let Some(value) =
+                            usage.turn_event(event.sequence, &inventory, &clock, &phase)?
+                    {
+                        visit(serde_json::to_value(value).map_err(|error| error.to_string())?)?;
+                    }
+                    Ok(())
+                })?;
+                if verified != stream {
+                    return Err("Landlock raw capture changed during operation verification".into());
+                }
+                Ok(())
+            },
         )?;
     }
     Ok("verified")
