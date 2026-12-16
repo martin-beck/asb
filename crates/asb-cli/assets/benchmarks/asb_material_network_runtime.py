@@ -1,8 +1,31 @@
 """Bind canonical owned topology into complete inspected runtime settings."""
 import copy
+import os
 import re
 
 from asb_material import MaterialError
+
+
+def custom_sandbox_key(key, sandbox):
+    """Accept only a visible nsfs network mount for this exact sandbox ID."""
+    if (not isinstance(key,str) or not key.startswith('/') or len(key) > 4096
+            or os.path.normpath(key) != key or any(character.isspace() or character == '\\' for character in key)
+            or not key.endswith('/netns/' + sandbox[:12])):
+        return False
+    try:
+        with open('/proc/self/mountinfo', encoding='utf-8') as mountinfo:
+            for index,line in enumerate(mountinfo):
+                if index >= 65536 or len(line) > 65536:
+                    return False
+                left,separator,right = line.partition(' - ')
+                fields,filesystem = left.split(),right.split()
+                if (separator and len(fields) >= 5 and len(filesystem) >= 2
+                        and fields[4] == key and filesystem[:2] == ['nsfs','nsfs']
+                        and re.fullmatch(r'net:\[[0-9]+\]',fields[3])):
+                    return True
+    except (OSError,UnicodeError):
+        return False
+    return False
 
 
 def validate_sandboxes(services):
@@ -57,7 +80,8 @@ def integrate(value, attributes, role, network):
     require(bool(sandbox) or not observed)
     if sandbox:
         require(isinstance(sandbox,str) and re.fullmatch(r"[0-9a-f]{64}",sandbox) is not None)
-        require(isinstance(key,str) and key in ["/var/run/docker/netns/"+sandbox[:12],"/run/docker/netns/"+sandbox[:12]])
+        require(isinstance(key,str) and (key in ["/var/run/docker/netns/"+sandbox[:12],"/run/docker/netns/"+sandbox[:12]]
+            or custom_sandbox_key(key,sandbox)))
         settings["SandboxID"] = {"owned_sandbox":role}
         settings["SandboxKey"] = {"owned_sandbox":role}
     else:
