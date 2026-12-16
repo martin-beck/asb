@@ -290,6 +290,7 @@ async function fixture(t, upstreamHandler, options = {}) {
   const output = join(root, "trace.jsonl");
   const receipt = join(root, "receipt.json");
   const shutdownDiagnostic = join(root, "shutdown.json");
+  if (options.setupDiagnostic) options.setupDiagnostic(shutdownDiagnostic, root);
   const policy = join(root, "policy.json");
   const normalizationEvidence = join(root, "normalization.json");
   if (options.policy) fs.writeFileSync(policy, JSON.stringify(options.policy));
@@ -374,7 +375,7 @@ for (const failure of ["sync", "link"]) test(`shutdown retains sanitized ${failu
   session.child.stdin.end();
   assert.deepEqual(await session.exited, { code: 2, signal: null });
   assert.equal(fs.existsSync(session.receipt), false);
-  const diagnostic = fs.readFileSync(session.shutdownDiagnostic, "utf8");
+  const diagnostic = fs.readFileSync(`${session.shutdownDiagnostic}.3`, "utf8");
   assert.deepEqual(JSON.parse(diagnostic), { schema_version: 1, phase: failure === "sync" ? "receipt-sync" : "receipt-link", category: "EIO" });
   assert.ok(!diagnostic.includes("secret"));
 });
@@ -390,7 +391,7 @@ test("real proxy permits slow receipt sync before publishing", { timeout: 15000 
   const { value } = await session.stop();
   assert.ok(performance.now() - started >= 2000);
   assert.equal(value.complete, true);
-  assert.deepEqual(JSON.parse(fs.readFileSync(session.shutdownDiagnostic)), { schema_version: 1, phase: "complete", category: "none" });
+  assert.deepEqual(JSON.parse(fs.readFileSync(`${session.shutdownDiagnostic}.4`)), { schema_version: 1, phase: "complete", category: "none" });
 });
 
 test("forced termination during receipt sync never publishes a receipt", { timeout: 10000 }, async (t) => {
@@ -409,7 +410,27 @@ test("forced termination during receipt sync never publishes a receipt", { timeo
   session.child.kill("SIGKILL");
   assert.deepEqual(await session.exited, { code: null, signal: "SIGKILL" });
   assert.equal(fs.existsSync(session.receipt), false);
-  assert.deepEqual(JSON.parse(fs.readFileSync(session.shutdownDiagnostic)), { schema_version: 1, phase: "finalize", category: "in-progress" });
+  assert.deepEqual(JSON.parse(fs.readFileSync(`${session.shutdownDiagnostic}.2`)), { schema_version: 1, phase: "finalize", category: "in-progress" });
+});
+
+for (const collision of ["symlink", "existing-file"]) test(`shutdown diagnostics preserve ${collision} destinations`, { timeout: 10000 }, async (t) => {
+  let sentinel;
+  const session = await fixture(t, (_req, res) => res.end("ok"), { setupDiagnostic(path, root) {
+    sentinel = join(root, "sentinel");
+    fs.writeFileSync(sentinel, "preserve me");
+    for (let sequence = 1; sequence <= 4; sequence++) {
+      if (collision === "symlink") fs.symlinkSync(sentinel, `${path}.${sequence}`);
+      else fs.writeFileSync(`${path}.${sequence}`, "preserve existing");
+    }
+  } });
+  assert.equal((await request(session.port)).status, 200);
+  assert.equal((await session.stop()).value.complete, true);
+  assert.equal(fs.readFileSync(sentinel, "utf8"), "preserve me");
+  for (let sequence = 1; sequence <= 4; sequence++) {
+    const path = `${session.shutdownDiagnostic}.${sequence}`;
+    if (collision === "symlink") assert.ok(fs.lstatSync(path).isSymbolicLink());
+    else assert.equal(fs.readFileSync(path, "utf8"), "preserve existing");
+  }
 });
 
 test("recording stores original requests and responses without invoking normalizers", { timeout: 10000 }, async (t) => {

@@ -54,11 +54,13 @@ delete process.env.ASB_TAPE_SHUTDOWN_DIAGNOSTIC;
 if (shutdownDiagnostic && !isAbsolute(shutdownDiagnostic)) {
   throw new Error("invalid private shutdown diagnostic destination");
 }
+let shutdownSequence = 0;
 function shutdownStatus(phase, category) {
   if (!shutdownDiagnostic) return;
   try {
-    writeFileSync(shutdownDiagnostic, JSON.stringify({ schema_version: 1, phase, category }),
-      { encoding: "utf8", mode: 0o600 });
+    const sequence = ++shutdownSequence;
+    writeFileSync(`${shutdownDiagnostic}.${sequence}`, JSON.stringify({ schema_version: 1, phase, category }),
+      { encoding: "utf8", mode: 0o600, flag: "wx" });
   } catch { /* diagnostic failure never changes capture authority */ }
 }
 function shutdownCategory(error) {

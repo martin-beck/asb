@@ -1379,6 +1379,14 @@ fn stop_proxy_with_grace(child: &mut Child, builtin: bool, grace: Duration) -> s
 }
 
 fn read_shutdown_diagnostic(path: &Path) -> Option<(&'static str, &'static str)> {
+    (1..=4).rev().find_map(|sequence| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".{sequence}"));
+        read_shutdown_diagnostic_record(Path::new(&name))
+    })
+}
+
+fn read_shutdown_diagnostic_record(path: &Path) -> Option<(&'static str, &'static str)> {
     use std::io::Read;
     let mut bytes = Vec::new();
     let mut options = std::fs::OpenOptions::new();
@@ -1962,6 +1970,7 @@ mod tests {
         let root = test_root();
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("shutdown.json");
+        let record = root.join("shutdown.json.1");
         for (text, expected) in [
             (
                 r#"{"schema_version":1,"phase":"receipt-sync","category":"EIO"}"#,
@@ -1980,11 +1989,17 @@ mod tests {
                 None,
             ),
         ] {
-            std::fs::write(&path, text).unwrap();
+            std::fs::write(&record, text).unwrap();
             assert_eq!(super::read_shutdown_diagnostic(&path), expected);
         }
-        std::fs::write(&path, vec![b'x'; 1025]).unwrap();
+        std::fs::write(&record, vec![b'x'; 1025]).unwrap();
         assert_eq!(super::read_shutdown_diagnostic(&path), None);
+        #[cfg(unix)]
+        {
+            let link = root.join("shutdown.json.4");
+            std::os::unix::fs::symlink(&record, &link).unwrap();
+            assert_eq!(super::read_shutdown_diagnostic(&path), None);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
