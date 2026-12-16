@@ -81,6 +81,24 @@ pub(super) fn verify_report(
     if let Some(boundaries) = &boundaries {
         let text = crate::compare::read_apparmor_evidence(
             directory,
+            "execution-window.json",
+            1024 * 1024,
+        )?;
+        let execution: Value = serde_json::from_slice(&text)
+            .map_err(|error| format!("invalid AppArmor independent clock witness: {error}"))?;
+        let expected = json!({
+            "boot_domain": boundaries.kernel_monotonic_boot_domain,
+            "offset_seconds": boundaries.kernel_monotonic_offset_seconds,
+            "offset_nanos": boundaries.kernel_monotonic_offset_nanos,
+        });
+        if expected["boot_domain"].is_null()
+            || execution["phase_clock_begin"] != expected
+            || execution["phase_clock_end"] != expected
+        {
+            return Err("AppArmor recorded turn clock offset does not match the independent execution clock witnesses".into());
+        }
+        let text = crate::compare::read_apparmor_evidence(
+            directory,
             "turn-measurements.json",
             64 * 1024 * 1024,
         )?;
@@ -653,6 +671,7 @@ mod tests {
         let boundaries: turns::Boundaries = serde_json::from_value(json!({
             "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
             "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "kernel_monotonic_boot_domain":"b".repeat(64),
             "completed":true,"turn_end_events":1,"total_turns":1,
             "turns":[{"index":1,"start_ns":1,"end_ns":20}]
         }))
@@ -665,7 +684,31 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("turn-measurements.json"), serde_json::to_vec(&json!({"clock_domain":clock.domain,"collectors":{"apparmor":{"source_evidence":{"clock_domain":clock.domain}}}})).unwrap()).unwrap();
+        let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":0,"offset_nanos":0});
+        std::fs::write(
+            root.join("execution-window.json"),
+            serde_json::to_vec(&json!({"phase_clock_begin":witness,"phase_clock_end":witness}))
+                .unwrap(),
+        )
+        .unwrap();
         verify_report(&root, &attributed, &["file_open".into()]).unwrap();
+        let mut changed_offset = boundaries.clone();
+        changed_offset.kernel_monotonic_offset_seconds = Some(1);
+        std::fs::write(
+            root.join("agent-turns.json"),
+            serde_json::to_vec(&changed_offset).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            verify_report(&root, &attributed, &["file_open".into()])
+                .unwrap_err()
+                .contains("independent execution clock witnesses")
+        );
+        std::fs::write(
+            root.join("agent-turns.json"),
+            serde_json::to_vec(&boundaries).unwrap(),
+        )
+        .unwrap();
         assert_eq!(attributed["attribution"]["inside"], PAGE_EVENTS + 1);
         assert_eq!(attributed["attribution"]["clock_unavailable"], 0);
         let last: Value = serde_json::from_slice(
@@ -776,6 +819,8 @@ mod tests {
         std::fs::copy(&boundary_path, root.join("agent-turns.json")).unwrap();
         if let Some(turn_measurements) = std::env::var_os("ASB_TEST_APPARMOR_TURN_MEASUREMENTS") {
             std::fs::copy(turn_measurements, root.join("turn-measurements.json")).unwrap();
+            let execution = std::env::var_os("ASB_TEST_APPARMOR_EXECUTION_WINDOW").unwrap();
+            std::fs::copy(execution, root.join("execution-window.json")).unwrap();
             verify_report(&root, &manifest, &super::super::hooks().unwrap()).unwrap();
         }
         let mut counts = vec![0u64; boundaries.total_turns as usize];
