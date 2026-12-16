@@ -38,6 +38,140 @@ struct AttributionIndex<'a> {
     turns: Vec<turns::Turn>,
 }
 
+/// Verify pages against the retained wire stream and the recorded raw lifecycle
+/// windows. This establishes internal consistency, not a causal relationship.
+pub(super) fn verify_report(
+    directory: &Path,
+    manifest: &Value,
+    inventory: &[String],
+) -> Result<(), String> {
+    let pages = manifest["pages"]
+        .as_array()
+        .ok_or("AppArmor page manifest missing")?;
+    let detail_dir = manifest["directory"]
+        .as_str()
+        .ok_or("AppArmor page directory missing")?;
+    let clock_unavailable = manifest["attribution"]["clock_unavailable"]
+        .as_u64()
+        .ok_or("AppArmor clock partition missing")?;
+    let boundaries = if clock_unavailable
+        == manifest["events"]
+            .as_u64()
+            .ok_or("AppArmor event count missing")?
+    {
+        None
+    } else {
+        let text =
+            crate::compare::read_apparmor_evidence(directory, "agent-turns.json", 1024 * 1024)?;
+        let boundaries: turns::Boundaries = serde_json::from_slice(&text)
+            .map_err(|error| format!("invalid AppArmor raw turn boundaries: {error}"))?;
+        boundaries.validate(Some(boundaries.total_turns))?;
+        Some(boundaries)
+    };
+    let clock = boundaries.as_ref().and_then(|value| {
+        turns::KernelMonotonicClock::from_recorded_domain(
+            value.clock_domain.clone(),
+            value.kernel_monotonic_offset_seconds?,
+            value.kernel_monotonic_offset_nanos?,
+        )
+    });
+    if boundaries.is_some() && clock.is_none() {
+        return Err("AppArmor recorded turn clock offset is unavailable".into());
+    }
+    if let Some(boundaries) = &boundaries {
+        let text = crate::compare::read_apparmor_evidence(
+            directory,
+            "execution-window.json",
+            1024 * 1024,
+        )?;
+        let execution: Value = serde_json::from_slice(&text)
+            .map_err(|error| format!("invalid AppArmor independent clock witness: {error}"))?;
+        let expected = json!({
+            "boot_domain": boundaries.kernel_monotonic_boot_domain,
+            "offset_seconds": boundaries.kernel_monotonic_offset_seconds,
+            "offset_nanos": boundaries.kernel_monotonic_offset_nanos,
+        });
+        if expected["boot_domain"].is_null()
+            || execution["phase_clock_begin"] != expected
+            || execution["phase_clock_end"] != expected
+        {
+            return Err("AppArmor recorded turn clock offset does not match the independent execution clock witnesses".into());
+        }
+        let text = crate::compare::read_apparmor_evidence(
+            directory,
+            "turn-measurements.json",
+            64 * 1024 * 1024,
+        )?;
+        let turns: Value = serde_json::from_slice(&text)
+            .map_err(|error| format!("invalid AppArmor turn measurement evidence: {error}"))?;
+        if turns["clock_domain"] != boundaries.clock_domain
+            || turns["collectors"]["apparmor"]["source_evidence"]["clock_domain"]
+                != boundaries.clock_domain
+        {
+            return Err("AppArmor recorded collector and turn clock domains do not match".into());
+        }
+    }
+    let attribution = boundaries
+        .as_ref()
+        .zip(clock.as_ref())
+        .map(|(boundaries, clock)| AttributionIndex::new(boundaries, clock))
+        .transpose()?;
+    let raw = crate::compare::open_apparmor_capture(directory)?;
+    let mut page_index = 0usize;
+    let mut position = 0usize;
+    let mut entries = Vec::<Value>::new();
+    let mut validated = 0u64;
+    let stream = protocol::decode_reader_events(raw, |event| {
+        if position == entries.len() {
+            let page = pages
+                .get(page_index)
+                .ok_or("AppArmor raw capture contains additional events")?;
+            let name = format!("page-{:05}.json", page_index + 1);
+            let text =
+                crate::compare::read_apparmor_detail_page(&directory.join(detail_dir), &name)
+                    .map_err(|error| error.to_string())?;
+            use sha2::{Digest, Sha256};
+            if page["file"] != name
+                || page["sha256"].as_str()
+                    != Some(format!("{:x}", Sha256::digest(text.as_bytes())).as_str())
+            {
+                return Err("AppArmor detail page changed during raw capture validation".into());
+            }
+            let document: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+            entries = document["events"]
+                .as_array()
+                .ok_or("AppArmor detail events missing")?
+                .clone();
+            if entries.is_empty()
+                || entries.len() > PAGE_EVENTS
+                || page["count"].as_u64() != Some(entries.len() as u64)
+            {
+                return Err("AppArmor detail page count mismatch".into());
+            }
+            page_index += 1;
+            position = 0;
+        }
+        let expected = detail_event(event, inventory, attribution.as_ref())?;
+        if entries[position] != expected {
+            return Err(format!(
+                "AppArmor detail event {} does not match raw capture and raw turn windows",
+                event.sequence
+            ));
+        }
+        position += 1;
+        validated += 1;
+        Ok(())
+    })?;
+    if page_index != pages.len()
+        || position != entries.len()
+        || Some(validated) != manifest["events"].as_u64()
+        || validated != stream.total_events
+    {
+        return Err("AppArmor detail pages do not cover the retained raw capture exactly".into());
+    }
+    Ok(())
+}
+
 impl<'a> AttributionIndex<'a> {
     fn new(
         boundaries: &turns::Boundaries,
@@ -521,7 +655,9 @@ mod tests {
             crate::tools::runtime::unique_id()
         ));
         std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
         let published = publish(&root, &bytes[..], &["file_open".into()], None, None).unwrap();
+        verify_report(&root, &published.manifest, &["file_open".into()]).unwrap();
         assert_eq!(published.total, (PAGE_EVENTS + 1) as u64);
         assert_eq!(published.manifest["pages"][0]["count"], PAGE_EVENTS);
         assert_eq!(published.manifest["pages"][1]["count"], 1);
@@ -534,12 +670,45 @@ mod tests {
             turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
         let boundaries: turns::Boundaries = serde_json::from_value(json!({
             "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "kernel_monotonic_boot_domain":"b".repeat(64),
             "completed":true,"turn_end_events":1,"total_turns":1,
             "turns":[{"index":1,"start_ns":1,"end_ns":20}]
         }))
         .unwrap();
         let attributed =
             attribute_existing(&root, &published.manifest, &boundaries, &clock).unwrap();
+        std::fs::write(
+            root.join("agent-turns.json"),
+            serde_json::to_vec(&boundaries).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("turn-measurements.json"), serde_json::to_vec(&json!({"clock_domain":clock.domain,"collectors":{"apparmor":{"source_evidence":{"clock_domain":clock.domain}}}})).unwrap()).unwrap();
+        let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":0,"offset_nanos":0});
+        std::fs::write(
+            root.join("execution-window.json"),
+            serde_json::to_vec(&json!({"phase_clock_begin":witness,"phase_clock_end":witness}))
+                .unwrap(),
+        )
+        .unwrap();
+        verify_report(&root, &attributed, &["file_open".into()]).unwrap();
+        let mut changed_offset = boundaries.clone();
+        changed_offset.kernel_monotonic_offset_seconds = Some(1);
+        std::fs::write(
+            root.join("agent-turns.json"),
+            serde_json::to_vec(&changed_offset).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            verify_report(&root, &attributed, &["file_open".into()])
+                .unwrap_err()
+                .contains("independent execution clock witnesses")
+        );
+        std::fs::write(
+            root.join("agent-turns.json"),
+            serde_json::to_vec(&boundaries).unwrap(),
+        )
+        .unwrap();
         assert_eq!(attributed["attribution"]["inside"], PAGE_EVENTS + 1);
         assert_eq!(attributed["attribution"]["clock_unavailable"], 0);
         let last: Value = serde_json::from_slice(
@@ -551,6 +720,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(last["events"][0]["turn"], 1);
+        std::fs::write(root.join("turn-measurements.json"), br#"{"clock_domain":"wrong","collectors":{"apparmor":{"source_evidence":{"clock_domain":"wrong"}}}}"#).unwrap();
+        assert!(
+            verify_report(&root, &attributed, &["file_open".into()])
+                .unwrap_err()
+                .contains("clock domains")
+        );
+        std::fs::write(root.join("turn-measurements.json"), serde_json::to_vec(&json!({"clock_domain":clock.domain,"collectors":{"apparmor":{"source_evidence":{"clock_domain":clock.domain}}}})).unwrap()).unwrap();
+        let page_path = root.join("apparmor-attributed-event-details/page-00002.json");
+        let mut altered = last;
+        altered["events"][0]["turn"] = json!(9999);
+        let encoded = crate::evidence::json_bytes(&altered).unwrap();
+        std::fs::write(&page_path, &encoded).unwrap();
+        use sha2::{Digest, Sha256};
+        let mut forged = attributed.clone();
+        forged["pages"][1]["sha256"] = json!(format!("{:x}", Sha256::digest(&encoded)));
+        assert!(
+            verify_report(&root, &forged, &["file_open".into()])
+                .unwrap_err()
+                .contains("raw capture and raw turn windows")
+        );
+        std::fs::remove_file(root.join("apparmor.stdout")).unwrap();
+        assert!(
+            verify_report(&root, &published.manifest, &["file_open".into()])
+                .unwrap_err()
+                .contains("raw capture")
+        );
         assert!(attribute_existing(&root, &published.manifest, &boundaries, &clock).is_err());
         assert!(publish(&root, &bytes[..], &["file_open".into()], None, None).is_err());
         std::fs::remove_dir_all(root).unwrap();
@@ -598,7 +793,7 @@ mod tests {
             return;
         };
         let boundaries: turns::Boundaries =
-            serde_json::from_slice(&std::fs::read(boundary_path).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(&boundary_path).unwrap()).unwrap();
         let clock = turns::KernelMonotonicClock::new(
             &boot.to_string_lossy(),
             boundaries.kernel_monotonic_offset_seconds.unwrap(),
@@ -613,13 +808,21 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let published = publish(
             &root,
-            std::fs::File::open(path).unwrap(),
+            std::fs::File::open(&path).unwrap(),
             &super::super::hooks().unwrap(),
             None,
             None,
         )
         .unwrap();
         let manifest = attribute_existing(&root, &published.manifest, &boundaries, &clock).unwrap();
+        std::fs::copy(&path, root.join("apparmor.stdout")).unwrap();
+        std::fs::copy(&boundary_path, root.join("agent-turns.json")).unwrap();
+        if let Some(turn_measurements) = std::env::var_os("ASB_TEST_APPARMOR_TURN_MEASUREMENTS") {
+            std::fs::copy(turn_measurements, root.join("turn-measurements.json")).unwrap();
+            let execution = std::env::var_os("ASB_TEST_APPARMOR_EXECUTION_WINDOW").unwrap();
+            std::fs::copy(execution, root.join("execution-window.json")).unwrap();
+            verify_report(&root, &manifest, &super::super::hooks().unwrap()).unwrap();
+        }
         let mut counts = vec![0u64; boundaries.total_turns as usize];
         for page in manifest["pages"].as_array().unwrap() {
             let filename = page["file"].as_str().unwrap();
