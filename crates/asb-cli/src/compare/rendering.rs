@@ -748,6 +748,9 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     "verified" => {
                         "Candidate events and their turn partition match the retained raw capture and recorded independent clock witnesses. Time-window membership does not establish causation; unsupported hooks remain unavailable."
                     }
+                    "legacy-unbound" => {
+                        "Legacy evidence matches the retained raw capture and independent clock witnesses, but has no collection-time capture digest. Its original capture identity cannot be verified; time-window membership does not establish causation."
+                    }
                     "raw-capture-unavailable" => {
                         "Raw capture unavailable; retained event and turn details cannot be independently reconciled against the original stream."
                     }

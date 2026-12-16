@@ -39,9 +39,11 @@ candidate, turn, and observed-operation pages are checksum verified, and the
 raw capture digest must agree across collection and reporting. The 64 MiB
 wire bound and the separate 256 MiB encoded-detail bound remain fail-closed;
 JSON expansion can reach the detail bound before the raw wire bound, and
-exceeding either preserves raw evidence rather than truncating it. Legacy inline
-evidence may omit the digest; paged evidence without it is
-rejected rather than silently downgraded. To exercise
+exceeding either preserves raw evidence rather than truncating it. Schema 2
+requires the collection-time digest. Schema 1 legacy evidence without a digest
+is reconciled against the retained capture but marked `legacy-unbound`, not
+verified, because its original identity cannot be established. Changing a
+version cannot promote digestless data to verified status. To exercise
 the production publisher against a retained capture in its original boot
 domain, also set `ASB_LANDLOCK_WINDOW` to `execution-window.json` and
 `ASB_LANDLOCK_OUTPUT` to an empty owned directory, then run

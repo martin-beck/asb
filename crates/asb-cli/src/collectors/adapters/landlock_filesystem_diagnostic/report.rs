@@ -57,11 +57,13 @@ pub(crate) fn verify_report_details(
         }
         Ok(())
     })?;
-    let digest_required = analysis.get("candidate_event_pages").is_some()
-        || turn_document
-            .is_some_and(|doc| doc["collectors"]["landlock"].get("event_pages").is_some());
-    if digest_required && analysis.get("raw_capture_sha256").is_none() {
-        return Err("Landlock raw capture digest required by paged evidence is missing".into());
+    let version = analysis.get("schema_version");
+    let legacy = version.is_none() || version == Some(&json!(1));
+    if !legacy && version != Some(&json!(2)) {
+        return Err("unsupported Landlock analysis schema version".into());
+    }
+    if !legacy && analysis.get("raw_capture_sha256").is_none() {
+        return Err("Landlock raw capture digest required by schema 2 is missing".into());
     }
     if let Some(expected) = analysis.get("raw_capture_sha256") {
         let actual = format!(
@@ -421,7 +423,11 @@ pub(crate) fn verify_report_details(
             },
         )?;
     }
-    Ok("verified")
+    Ok(if analysis.get("raw_capture_sha256").is_some() {
+        "verified"
+    } else {
+        "legacy-unbound"
+    })
 }
 
 #[cfg(test)]
@@ -533,7 +539,7 @@ mod tests {
         fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
         assert_eq!(
             verify_report_details(&root, &analysis, Some(&document)).unwrap(),
-            "verified"
+            "legacy-unbound"
         );
         let mut changed = document.clone();
         changed["collectors"]["landlock"]["events"][0]["turn"] = json!(2);
@@ -590,6 +596,7 @@ mod tests {
         let (bytes, mut analysis, boundaries, execution, mut document) = fixture();
         fs::write(root.join("landlock.stdout"), &bytes).unwrap();
         use sha2::{Digest, Sha256};
+        analysis["schema_version"] = json!(2);
         analysis["raw_capture_sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
         fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
         fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
@@ -609,6 +616,17 @@ mod tests {
             verify_report_details(&root, &missing_digest, Some(&document))
                 .unwrap_err()
                 .contains("digest required")
+        );
+        missing_digest["schema_version"] = json!(1);
+        assert_eq!(
+            verify_report_details(&root, &missing_digest, Some(&document)).unwrap(),
+            "legacy-unbound"
+        );
+        missing_digest["schema_version"] = json!(3);
+        assert!(
+            verify_report_details(&root, &missing_digest, Some(&document))
+                .unwrap_err()
+                .contains("schema version")
         );
         let assigned = document["collectors"]["landlock"]["events"]
             .as_array()
@@ -642,6 +660,16 @@ mod tests {
         assert_eq!(
             verify_report_details(&root, &analysis, Some(&document)).unwrap(),
             "verified"
+        );
+        let mut legacy_paged = analysis.clone();
+        legacy_paged["schema_version"] = json!(1);
+        legacy_paged
+            .as_object_mut()
+            .unwrap()
+            .remove("raw_capture_sha256");
+        assert_eq!(
+            verify_report_details(&root, &legacy_paged, Some(&document)).unwrap(),
+            "legacy-unbound"
         );
         document["collectors"]
             .as_object_mut()
@@ -730,7 +758,7 @@ mod tests {
         fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
         assert_eq!(
             verify_report_details(&root, &analysis, Some(&document)).unwrap(),
-            "verified"
+            "legacy-unbound"
         );
         analysis["status"] = json!("observed-complete");
         analysis["coverage"]["status"] = json!("observed-complete");
@@ -766,7 +794,7 @@ mod tests {
         fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
         assert_eq!(
             verify_report_details(&root, &analysis, Some(&document)).unwrap(),
-            "verified"
+            "legacy-unbound"
         );
         document["collectors"]["landlock"]["unattributed_events"][0]["reason"] =
             json!("crosses-turn-boundary");

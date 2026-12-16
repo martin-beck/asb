@@ -418,7 +418,7 @@ fn core_analysis_document(
         .map(|hook| &hook.hook)
         .collect::<Vec<_>>();
     serde_json::json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "collector": "landlock",
         "status": coverage.status,
         "scope": "verified agent process tree",
