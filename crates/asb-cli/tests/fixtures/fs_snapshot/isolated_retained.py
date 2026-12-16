@@ -43,8 +43,33 @@ try:
                         'artifacts':directory,'attempt':attempt,'checked':staticmethod(checked),
                         'defer_snapshot_cleanup':staticmethod(retained.append)})()
     paths=stage_auxiliary_tools(task,tools,(0,0))
+    if os.environ.get('ASB_SNAPSHOT_TEST_APPARMOR') == '1':
+        # This is the same Node client used by the Pi adapter, not merely the
+        # unconfined Python health probe performed by the custody controller.
+        node=os.environ['ASB_SNAPSHOT_TEST_NODE']
+        node_source=(ROOT/'crates/asb-cli/assets/scripts/native-snapshot-boundary.mjs').read_bytes()
+        import io
+        import tarfile
+        with tempfile.TemporaryFile(dir=directory) as archive:
+            with tarfile.open(fileobj=archive,mode='w') as stream:
+                for name,data in [('native-snapshot-boundary.mjs',node_source),
+                                  ('node',Path(node).read_bytes())]:
+                    entry=tarfile.TarInfo(name);entry.size=len(data);entry.mode=0o755 if name=='node' else 0o644
+                    stream.addfile(entry,io.BytesIO(data))
+            archive.seek(0)
+            if not container.put_archive('/opt/asb-private',archive):raise RuntimeError('fixture upload failed')
     supervisor=IsolatedSnapshot(task,paths,(0,0),['docker'],time.monotonic()+300)
     supervisor.defer_cleanup=True
+    if os.environ.get('ASB_SNAPSHOT_TEST_APPARMOR') == '1':
+        # Transition before exec matches the measured principal, while keeping
+        # the controller outside the agent's profile.
+        launcher=('import os; f=open("/proc/self/attr/apparmor/current","w");'
+                  'f.write("changeprofile asb-observe-complain");f.close();'
+                  'os.execv("/opt/asb-private/node",["/opt/asb-private/node","--input-type=module","-e",'
+                  '"import {snapshotBoundary} from \'/opt/asb-private/native-snapshot-boundary.mjs\'; "'
+                  '"await snapshotBoundary(\'/opt/asb-private/snapshot.sock\',\'record\',\'begin\',0,\'pi\'); "'
+                  '"await snapshotBoundary(\'/opt/asb-private/snapshot.sock\',\'record\',\'end\',0,\'pi\');"])')
+        checked(['python3','-c',launcher])
     marker=('import socket,pathlib; '
             's=socket.socket(socket.AF_UNIX);s.connect("/opt/asb-private/snapshot.sock");'
             's.sendall(b"tool-begin:fixture\\n");assert s.makefile("rb").readline().strip().isdigit();s.close();'
