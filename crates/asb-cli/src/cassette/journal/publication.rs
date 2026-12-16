@@ -50,6 +50,38 @@ pub(super) fn publication_capacity(recording_id: &str, limits: Limits) -> Result
     crate::cassette::serialization::encoded_size(&marker, MAX_RECORD_BYTES)
 }
 
+// Hash exactly the bytes written into the archive, avoiding a separate staged
+// file pass while preserving the frozen length and digest checks.
+fn copy_verified(
+    path: &Path,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    output: &mut impl Write,
+) -> Result<(), Error> {
+    let mut source = open_regular(path, expected_bytes)?.take(expected_bytes.saturating_add(1));
+    let mut hash = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = source.read(&mut buffer).map_err(io_error)?;
+        if count == 0 {
+            break;
+        }
+        bytes = bytes
+            .checked_add(count as u64)
+            .ok_or_else(|| Error("staged payload length overflow".into()))?;
+        if bytes > expected_bytes {
+            return Err(Error("staged payload changed while building ZIP".into()));
+        }
+        hash.update(&buffer[..count]);
+        output.write_all(&buffer[..count]).map_err(io_error)?;
+    }
+    if bytes != expected_bytes || format!("{:x}", hash.finalize()) != expected_sha256 {
+        return Err(Error("staged payload changed while building ZIP".into()));
+    }
+    Ok(())
+}
+
 impl RecordingJournal {
     /// Whether recovery verified an existing immutable finalization manifest.
     /// This is publication state, not agent cleanup or retry permission.
@@ -298,9 +330,6 @@ impl RecordingJournal {
     }
 
     fn build_candidate(&self, manifest: &Manifest) -> Result<Prepared, Error> {
-        for track in &manifest.tracks {
-            self.verify_staged_track(track)?;
-        }
         self.publication_fault.check("before-zip-create")?;
         let (name, file) = self.new_candidate()?;
         let mut writer = ZipWriter::new(BoundedFile {
@@ -325,15 +354,8 @@ impl RecordingJournal {
                 .map_err(zip_error)?;
             let path = self.payload_path(track.id);
             if exists(&path)? {
-                let copied = std::io::copy(
-                    &mut open_regular(&path, track.bytes)?.take(track.bytes.saturating_add(1)),
-                    &mut writer,
-                )
-                .map_err(io_error)?;
-                if copied != track.bytes {
-                    return Err(Error("staged payload changed while building ZIP".into()));
-                }
-            } else if track.bytes != 0 {
+                copy_verified(&path, track.bytes, &track.sha256, &mut writer)?;
+            } else if track.bytes != 0 || track.sha256 != digest(b"") {
                 return Err(Error(
                     "staged payload is missing during ZIP publication".into(),
                 ));
@@ -343,17 +365,12 @@ impl RecordingJournal {
                 writer
                     .start_file(track.native_entry_name(), options)
                     .map_err(zip_error)?;
-                let copied = std::io::copy(
-                    &mut open_regular(&self.native_path(track.id), native.bytes)?
-                        .take(native.bytes.saturating_add(1)),
+                copy_verified(
+                    &self.native_path(track.id),
+                    native.bytes,
+                    &native.sha256,
                     &mut writer,
-                )
-                .map_err(io_error)?;
-                if copied != native.bytes {
-                    return Err(Error(
-                        "staged native sidecar changed while building ZIP".into(),
-                    ));
-                }
+                )?;
             }
             for artifact in &track.artifacts {
                 self.publication_fault.check("before-zip-artifact")?;
@@ -366,17 +383,7 @@ impl RecordingJournal {
                     )
                     .map_err(zip_error)?;
                 let path = self.artifact_path(track.id, &artifact.kind);
-                let copied = std::io::copy(
-                    &mut open_regular(&path, artifact.bytes)?
-                        .take(artifact.bytes.saturating_add(1)),
-                    &mut writer,
-                )
-                .map_err(io_error)?;
-                if copied != artifact.bytes {
-                    return Err(Error(
-                        "staged auxiliary artifact changed while building ZIP".into(),
-                    ));
-                }
+                copy_verified(&path, artifact.bytes, &artifact.sha256, &mut writer)?;
             }
         }
         self.publication_fault.check("before-zip-finish")?;
@@ -771,5 +778,35 @@ impl Seek for BoundedFile {
             ));
         }
         Ok(position)
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    fn checked_copy_rejects_truncation_growth_and_same_length_mutation() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "cassette-checked-copy")
+                .unwrap();
+        let path = root.join("payload");
+        let expected = b"original payload";
+        let checksum = digest(expected);
+        fs::write(&path, expected).unwrap();
+        let mut output = Vec::new();
+        copy_verified(&path, expected.len() as u64, &checksum, &mut output).unwrap();
+        assert_eq!(output, expected);
+        for bad in [
+            &b"short"[..],
+            &b"original payload!"[..],
+            &b"modified payload"[..],
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(
+                copy_verified(&path, expected.len() as u64, &checksum, &mut Vec::new()).is_err()
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

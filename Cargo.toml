@@ -18,6 +18,14 @@ warnings = "deny"
 [workspace.lints.clippy]
 all = "deny"
 
+# Snapshot recordings can be hundreds of megabytes. Keep development builds
+# debuggable while avoiding prohibitively slow per-byte hashing and DEFLATE.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
 # Keep test-built binaries within the runtime bundler limit while retaining line tables.
 [profile.test]
 debug = 1
