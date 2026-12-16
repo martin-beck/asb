@@ -120,6 +120,7 @@ class HarborTests(unittest.TestCase):
                     calls.append(arguments)
             task.environment = Environment()
             task.journal = Mock()
+            task.journal.record = {"resources":[{"kind":"networks","name":"owned"}]}
             task.client.containers.list.return_value = []
 
             task.__exit__(RuntimeError, RuntimeError("startup failed"), None)
@@ -129,6 +130,32 @@ class HarborTests(unittest.TestCase):
             task.journal.preserve.assert_not_called()
             self.assertEqual(json.loads((root / "task-cleanup.json").read_text())["status"], "removed-before-agent")
             self.assertTrue(task.loop.is_closed())
+
+    def test_predeclaration_rejection_does_not_repeat_failed_compose_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = subject.HarborTask(Mock(), "catalog", "instance", root)
+            task.interrupted = True
+            task.environment = SimpleNamespace(_run_docker_compose_command=Mock(side_effect=AssertionError("must not retry")))
+            task.journal = Mock()
+            task.journal.record = {"resources":[]}
+            task.client.containers.list.return_value = []
+            task.__exit__(RuntimeError, RuntimeError("rejected"), None)
+            task.environment._run_docker_compose_command.assert_not_called()
+            self.assertEqual(json.loads((root / "task-cleanup.json").read_text())["status"], "removed-before-agent")
+
+    def test_predeclaration_rejection_never_claims_cleanup_with_existing_container(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = subject.HarborTask(Mock(), "catalog", "instance", root)
+            task.interrupted = True
+            task.environment = SimpleNamespace(_run_docker_compose_command=Mock())
+            task.journal = Mock()
+            task.journal.record = {"resources":[]}
+            task.client.containers.list.return_value = [object()]
+            with self.assertRaisesRegex(ExecutionError, "could not be completely removed"):
+                task.__exit__(RuntimeError, RuntimeError("rejected"), None)
+            self.assertEqual(json.loads((root / "task-cleanup.json").read_text())["status"], "cleanup_failed")
 
     def test_unavailable_prebuilt_image_uses_original_source_with_one_shared_budget(self):
         with tempfile.TemporaryDirectory() as directory:

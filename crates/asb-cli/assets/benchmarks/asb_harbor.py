@@ -706,8 +706,12 @@ class HarborTask:
                 # Docker's default address pools across failed starts.
                 if self.environment is not None and self.workspace is None and self.invocation is None:
                     status = "cleanup_failed"
-                    self.wait(self.environment._run_docker_compose_command(
-                        ["down", "--timeout", "2", "--volumes", "--remove-orphans"]), 120)
+                    # The adapter journals the complete Compose declaration
+                    # before invoking its mutating command. A validation error
+                    # before that point must not rerun the same validation.
+                    if self.journal.record["resources"]:
+                        self.wait(self.environment._run_docker_compose_command(
+                            ["down", "--timeout", "2", "--volumes", "--remove-orphans"]), 120)
                     if self.client.containers.list(all=True, filters={"label":"com.docker.compose.project=" + self.attempt}):
                         raise ExecutionError("official Harbor startup containers could not be completely removed")
                     self.journal.cleanup_images(self.client)
