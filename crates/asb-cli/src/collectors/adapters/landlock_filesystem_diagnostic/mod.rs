@@ -564,11 +564,10 @@ impl CollectorAdapter for LandlockCollector {
             if !state.enabled {
                 return Vec::new();
             }
-            let clock = state
-                .clock
-                .as_ref()
-                .filter(|clock| clock.domain == boundaries.clock_domain)
-                .cloned();
+            let clock = turns::qualified_turn_clock(
+                state.clock.as_ref(),
+                boundaries.kernel_monotonic_clock(),
+            );
             state.turn_clock = clock.clone();
             (state.events.clone(), clock)
         };
@@ -606,11 +605,10 @@ impl CollectorAdapter for LandlockCollector {
             if !state.enabled {
                 return Vec::new();
             }
-            let clock = state
-                .clock
-                .as_ref()
-                .filter(|clock| clock.domain == boundaries.clock_domain)
-                .cloned();
+            let clock = turns::qualified_turn_clock(
+                state.clock.as_ref(),
+                boundaries.kernel_monotonic_clock(),
+            );
             state.turn_clock = clock.clone();
             (state.events.clone(), clock)
         };

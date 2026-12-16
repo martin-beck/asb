@@ -1148,12 +1148,19 @@ mod tests {
                 &DIAGNOSTIC_ADAPTER as &dyn crate::collectors::CollectorAdapter,
             ),
         ] {
-            for (clock, invalid, outcome) in [
-                (None, None, "unavailable"),
-                (None, Some(false), "unavailable"),
-                (Some(other.clone()), Some(false), "unavailable"),
-                (Some(current.clone()), Some(false), "partial"),
-                (Some(current.clone()), Some(true), "invalid"),
+            for (clock, invalid, witness, outcome) in [
+                (None, None, "matching", "unavailable"),
+                (None, Some(false), "matching", "unavailable"),
+                (Some(other.clone()), Some(false), "matching", "unavailable"),
+                (Some(current.clone()), Some(false), "missing", "unavailable"),
+                (
+                    Some(current.clone()),
+                    Some(false),
+                    "inconsistent",
+                    "unavailable",
+                ),
+                (Some(current.clone()), Some(false), "matching", "partial"),
+                (Some(current.clone()), Some(true), "matching", "invalid"),
             ] {
                 let dir = crate::fixture_namespace::allocate(
                     &std::env::temp_dir(),
@@ -1168,6 +1175,12 @@ mod tests {
                 one_turn.clock_domain = current.domain.clone();
                 one_turn.kernel_monotonic_offset_seconds = Some(evidence.offset_seconds);
                 one_turn.kernel_monotonic_offset_nanos = Some(evidence.offset_nanos);
+                if witness == "missing" {
+                    one_turn.kernel_monotonic_offset_seconds = None;
+                    one_turn.kernel_monotonic_offset_nanos = None;
+                } else if witness == "inconsistent" {
+                    one_turn.kernel_monotonic_offset_seconds = Some(evidence.offset_seconds + 1);
+                }
                 one_turn.turns.truncate(1);
                 one_turn.total_turns = 1;
                 one_turn.turn_end_events = 1;
