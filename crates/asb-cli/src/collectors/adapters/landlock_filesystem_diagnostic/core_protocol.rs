@@ -971,6 +971,60 @@ mod tests {
     }
 
     #[test]
+    fn captured_unix_find_frame_retains_filesystem_right_and_socket_attribution() {
+        use crate::measurements::turns::{Boundaries, KernelMonotonicClock};
+
+        let mut bytes = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        let mut body = event();
+        body[0..2].copy_from_slice(&18u16.to_le_bytes());
+        body[2..4].copy_from_slice(&0i16.to_le_bytes());
+        body[40..42].copy_from_slice(&OPERATION_RESOLVE_UNIX.to_le_bytes());
+        body[48..80].fill(0);
+        sequence += 1;
+        bytes.extend(frame(2, 0, sequence, 30, &body));
+        sequence += 1;
+        bytes.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
+        let stream = decode(&bytes).unwrap();
+        let inventory = Inventory::bundled().unwrap();
+        let usage = stream.events[0].usage(&inventory).unwrap().unwrap();
+        assert_eq!(usage.subsystem, Subsystem::Ipc);
+        assert!(matches!(usage.object, Object::Socket { family: 1, .. }));
+        assert_eq!(usage.interfaces, ["landlock_access_fs_resolve_unix"]);
+        let clock =
+            KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":40}]
+        }))
+        .unwrap();
+        let event = usage
+            .turn_event(stream.events[0].sequence, &inventory, &clock, &boundaries)
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.turn, 1);
+        assert_eq!(event.name, "unix_find");
+        assert!(
+            usage
+                .retained_turn_event(event.id, &inventory, &clock, &boundaries)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut wrong_hook = usage.clone();
+        wrong_hook.dispatcher = "unix_may_send".into();
+        assert!(wrong_hook.validate(&inventory).is_err());
+        let mut wrong_right = usage.clone();
+        wrong_right.interfaces = vec!["landlock_access_fs_read_file".into()];
+        assert!(wrong_right.validate(&inventory).is_err());
+        let mut wrong_subsystem = usage;
+        wrong_subsystem.subsystem = Subsystem::Network;
+        assert!(wrong_subsystem.validate(&inventory).is_err());
+    }
+
+    #[test]
     fn every_declared_inventory_hook_has_exactly_one_core_receipt_identifier() {
         let inventory = Inventory::bundled().unwrap();
         let declared = inventory.declared_hooks();
@@ -997,6 +1051,58 @@ mod tests {
                 .iter()
                 .all(|receipt| receipt.hook_id > 0
                     && receipt.hook_id <= EXPECTED_HOOK_RECEIPTS as u16)
+        );
+    }
+
+    #[test]
+    #[ignore = "opt-in retained Landlock capture and turn attribution qualification"]
+    fn reconciles_real_capture_turn_partition() {
+        use crate::measurements::turns::{Boundaries, KernelMonotonicClock};
+
+        let capture = std::env::var_os("ASB_LANDLOCK_CORE_CAPTURE").unwrap();
+        let turns = std::env::var_os("ASB_LANDLOCK_TURNS").unwrap();
+        let bytes = std::fs::read(capture).unwrap();
+        let stream = decode(&bytes).unwrap();
+        let boundaries: Boundaries =
+            serde_json::from_slice(&std::fs::read(turns).unwrap()).unwrap();
+        boundaries.validate(Some(boundaries.total_turns)).unwrap();
+        let clock = KernelMonotonicClock::from_recorded_domain(
+            boundaries.clock_domain.clone(),
+            boundaries.kernel_monotonic_offset_seconds.unwrap(),
+            boundaries.kernel_monotonic_offset_nanos.unwrap(),
+        )
+        .unwrap();
+        let inventory = Inventory::bundled().unwrap();
+        let mut candidates = 0;
+        let mut unix = 0;
+        let mut exclusive = 0;
+        let mut retained = 0;
+        for event in stream.events {
+            let Some(usage) = event.usage(&inventory).unwrap() else {
+                continue;
+            };
+            candidates += 1;
+            unix += usize::from(usage.dispatcher == "unix_find");
+            let assigned = usage
+                .turn_event(event.sequence, &inventory, &clock, &boundaries)
+                .unwrap()
+                .is_some();
+            let unassigned = usage
+                .retained_turn_event(event.sequence, &inventory, &clock, &boundaries)
+                .unwrap()
+                .is_some();
+            assert_ne!(
+                assigned, unassigned,
+                "event {} must occur in exactly one partition",
+                event.sequence
+            );
+            exclusive += usize::from(assigned);
+            retained += usize::from(unassigned);
+        }
+        assert!(unix > 0, "capture must exercise unix_find");
+        assert_eq!(candidates, exclusive + retained);
+        eprintln!(
+            "verified {candidates} candidate events: {unix} unix_find, {exclusive} exclusive, {retained} retained"
         );
     }
 }

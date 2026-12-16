@@ -44,6 +44,7 @@ struct CoreState {
     turn_clock: Option<turns::KernelMonotonicClock>,
     events: Vec<(u64, events::Usage)>,
     reason: Option<String>,
+    turn_attribution_error: Option<String>,
 }
 
 impl CollectorAdapter for LandlockCoreCollector {
@@ -249,6 +250,17 @@ impl CollectorAdapter for LandlockCoreCollector {
     ) -> Vec<turns::UnattributedEvent> {
         core_turn_unattributed_events(session, boundaries)
     }
+    fn validate_turn_artifacts(&self, session: &mut measurements::Session) -> Result<(), String> {
+        match session
+            .state::<CoreState>()
+            .borrow()
+            .turn_attribution_error
+            .as_ref()
+        {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
 }
 
 fn core_analysis_document(
@@ -293,6 +305,7 @@ struct State {
     clock: Option<turns::KernelMonotonicClock>,
     events: Vec<(u64, events::Usage)>,
     reason: Option<String>,
+    turn_attribution_error: Option<String>,
 }
 
 impl CollectorAdapter for LandlockCollector {
@@ -525,6 +538,17 @@ impl CollectorAdapter for LandlockCollector {
     fn supports_phase_enriched_turn_attribution(&self) -> bool {
         true
     }
+    fn validate_turn_artifacts(&self, session: &mut measurements::Session) -> Result<(), String> {
+        match session
+            .state::<State>()
+            .borrow()
+            .turn_attribution_error
+            .as_ref()
+        {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
     fn turn_events(
         &self,
         session: &mut measurements::Session,
@@ -546,6 +570,7 @@ impl CollectorAdapter for LandlockCollector {
                 .filter_map(|(id, usage)| {
                     usage
                         .turn_event(*id, &inventory, &clock, boundaries)
+                        .map_err(|error| format!("event {id}: {error}"))
                         .transpose()
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -579,6 +604,7 @@ impl CollectorAdapter for LandlockCollector {
                 .filter_map(|(id, usage)| {
                     usage
                         .retained_turn_event(*id, &inventory, &clock, boundaries)
+                        .map_err(|error| format!("event {id}: {error}"))
                         .transpose()
                 })
                 .collect()
@@ -798,6 +824,7 @@ fn core_turn_events(
             .filter_map(|(id, usage)| {
                 usage
                     .turn_event(*id, &inventory, &clock, boundaries)
+                    .map_err(|error| format!("event {id}: {error}"))
                     .transpose()
             })
             .collect()
@@ -807,7 +834,7 @@ fn core_turn_events(
         Err(error) => {
             let state = session.state::<CoreState>();
             let mut state = state.borrow_mut();
-            state.reason = Some(format!("turn attribution incomplete: {error}"));
+            state.turn_attribution_error = Some(format!("turn attribution incomplete: {error}"));
             Vec::new()
         }
     }
@@ -836,6 +863,7 @@ fn core_turn_unattributed_events(
             .filter_map(|(id, usage)| {
                 usage
                     .retained_turn_event(*id, &inventory, &clock, boundaries)
+                    .map_err(|error| format!("event {id}: {error}"))
                     .transpose()
             })
             .collect()
@@ -845,7 +873,10 @@ fn core_turn_unattributed_events(
         Err(error) => {
             let state = session.state::<CoreState>();
             let mut state = state.borrow_mut();
-            state.reason = Some(format!("retained-event attribution incomplete: {error}"));
+            if state.turn_attribution_error.is_none() {
+                state.turn_attribution_error =
+                    Some(format!("retained-event attribution incomplete: {error}"));
+            }
             Vec::new()
         }
     }
@@ -881,10 +912,9 @@ fn wait_for_core_ready(
 fn append_reason(session: &mut measurements::Session, reason: String) {
     let state = session.state::<State>();
     let mut state = state.borrow_mut();
-    state.reason = Some(match state.reason.take() {
-        Some(previous) => format!("{previous}; {reason}"),
-        None => reason,
-    });
+    if state.turn_attribution_error.is_none() {
+        state.turn_attribution_error = Some(reason);
+    }
 }
 
 fn hook_attachable(executable: &Path, hook: &str) -> Result<bool, String> {
@@ -967,6 +997,59 @@ mod disabled_turn_tests {
         }
         assert!(session.state::<CoreState>().borrow().reason.is_none());
         assert!(session.state::<State>().borrow().reason.is_none());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn core_attribution_error_reports_original_invalid_event() {
+        let dir =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-landlock-turn-error-")
+                .unwrap();
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        let clock = turns::KernelMonotonicClock::for_pid(std::process::id()).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":40}]
+        }))
+        .unwrap();
+        let usage: events::Usage = serde_json::from_value(serde_json::json!({
+            "subsystem":"ipc","dispatcher":"unix_find",
+            "actor":{"pid":10,"tid":11,"start_ticks":12},
+            "source_context":{"kind":"admitted-agent-tree"},
+            "entry_kernel_ns":20,"exit_kernel_ns":30,"observed_result":0,
+            "result_semantics":"generic-security-dispatcher",
+            "interfaces":["landlock_access_fs_read_file"],
+            "object":{"kind":"socket","family":1,"protocol":0,
+                      "port":null,"local_port":null,"inode":null,"peer_inode":null}
+        }))
+        .unwrap();
+        {
+            let state = session.state::<CoreState>();
+            let mut state = state.borrow_mut();
+            state.enabled = true;
+            state.clock = Some(clock);
+            state.events.push((1, usage));
+        }
+        assert!(
+            CORE_ADAPTER
+                .turn_events(&mut session, &boundaries)
+                .is_empty()
+        );
+        assert!(
+            CORE_ADAPTER
+                .turn_unattributed_events(&mut session, &boundaries)
+                .is_empty()
+        );
+        assert!(
+            CORE_ADAPTER
+                .validate_turn_artifacts(&mut session)
+                .unwrap_err()
+                .contains("turn attribution incomplete: event 1: unclassified Landlock candidate")
+        );
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }
