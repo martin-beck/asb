@@ -4,6 +4,7 @@
 #undef main
 #include <assert.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 
 static int poll_results[8];
 static size_t poll_count, poll_index;
@@ -38,8 +39,83 @@ static bool check_offsets(const char *text)
     fclose(stream);
     return result;
 }
+static void check_buffered_burst(void)
+{
+    FILE *capture = tmpfile();
+    assert(capture);
+    int saved = dup(STDOUT_FILENO);
+    assert(saved >= 0 && dup2(fileno(capture), STDOUT_FILENO) >= 0);
+    assert(setvbuf(stdout, (char *)output_buffer, _IOFBF, sizeof(output_buffer)) == 0);
+    sequence = 0;
+    assert(emit(1, NULL, 0) == 0);
+    for (unsigned i = 0; i <= APPARMOR_HOOK_COUNT; i++) {
+        struct receipt item = { .id = i, .status = 1 };
+        assert(emit(4, &item, sizeof(item)) == 0);
+    }
+    assert(fflush(stdout) == 0);
+    struct stat visible;
+    assert(fstat(fileno(capture), &visible) == 0);
+    assert(visible.st_size == 32 + 82 * 40);
+    struct event hook = { .id = 1 }, audit = { .id = 0 };
+    struct fork_event forked = {};
+    for (unsigned i = 0; i < 100000; i++) {
+        assert(receive(NULL, i % 2 ? &audit : &hook, sizeof(hook)) == 0);
+        if (i % 100 == 0) assert(receive(NULL, &forked, sizeof(forked)) == 0);
+    }
+    struct final final = {};
+    assert(emit(3, &final, sizeof(final)) == 0 && fflush(stdout) == 0);
+    assert(fseek(capture, 0, SEEK_END) == 0);
+    long length = ftell(capture);
+    assert(length > 0);
+    const unsigned char *data = mmap(NULL, length, PROT_READ, MAP_PRIVATE, fileno(capture), 0);
+    assert(data != MAP_FAILED);
+    size_t pos = 0;
+    uint64_t expected = 1;
+    while (pos < (size_t)length) {
+        assert((size_t)length - pos >= sizeof(struct header));
+        struct header header;
+        memcpy(&header, data + pos, sizeof(header));
+        assert(header.magic == 0x41534c4cU && header.version == 4 && header.sequence == expected++);
+        assert(header.length >= sizeof(header) && header.length <= (size_t)length - pos);
+        pos += header.length;
+    }
+    assert(pos == (size_t)length && expected == 101085);
+    assert(munmap((void *)data, length) == 0);
+    assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+    assert(fclose(capture) == 0);
+}
+static void check_flush_failure(void)
+{
+    FILE *full = fopen("/dev/full", "w");
+    assert(full);
+    int saved = dup(STDOUT_FILENO);
+    assert(saved >= 0 && dup2(fileno(full), STDOUT_FILENO) >= 0);
+    clearerr(stdout);
+    assert(emit(1, NULL, 0) == 0);
+    assert(fflush(stdout) != 0);
+    clearerr(stdout);
+    assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+    assert(fclose(full) == 0);
+}
+static ssize_t fail_write(void *cookie, const char *data, size_t size)
+{
+    (void)cookie; (void)data; (void)size;
+    errno = EIO;
+    return -1;
+}
+static void check_immediate_write_failure(void)
+{
+    cookie_io_functions_t callbacks = { .write = fail_write };
+    FILE *stream = fopencookie(NULL, "w", callbacks);
+    assert(stream && setvbuf(stream, NULL, _IONBF, 0) == 0);
+    assert(emit_to(stream, 1, NULL, 0) != 0);
+    fclose(stream);
+}
 int main(void)
 {
+    check_buffered_burst();
+    check_flush_failure();
+    check_immediate_write_failure();
     assert(supported_release_name("7.3.8"));
     assert(supported_release_name("7.3.8-custom"));
     assert(supported_release_name("7.3.8+local"));

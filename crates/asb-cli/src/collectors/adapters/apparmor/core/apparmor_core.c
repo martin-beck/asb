@@ -54,6 +54,8 @@ _Static_assert(sizeof(struct final) == 48 && sizeof(struct receipt) == 8, "wire 
 static volatile sig_atomic_t stopping;
 static uint64_t sequence, reader_errors;
 static unsigned libbpf_lines, attach_error_reports;
+/* Keep event framing buffered to avoid a write syscall per ring callback. */
+static unsigned char output_buffer[256 * 1024];
 static int libbpf_message(enum libbpf_print_level level, const char *format, va_list args)
 {
     if (level > LIBBPF_WARN || libbpf_lines >= 12) return 0;
@@ -73,13 +75,18 @@ static void failure(const char *stage, int error)
 }
 static void halt(int signum) { (void)signum; stopping = 1; }
 static uint64_t now(void) { struct timespec ts; return clock_gettime(CLOCK_MONOTONIC, &ts) ? 0 : (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec; }
-static int emit(uint16_t kind, const void *body, uint32_t size)
+static int emit_to(FILE *output, uint16_t kind, const void *body, uint32_t size)
 {
     uint64_t stamp = now();
     if (!stamp) return -1;
     struct header h = { 0x41534c4cU, 4, kind, sizeof(h) + size, 0, ++sequence, stamp };
-    return fwrite(&h, sizeof(h), 1, stdout) == 1 && (!size || fwrite(body, size, 1, stdout) == 1)
-        && fflush(stdout) == 0 ? 0 : -1;
+    return fwrite(&h, sizeof(h), 1, output) == 1 && (!size || fwrite(body, size, 1, output) == 1)
+        && !ferror(output)
+        ? 0 : -1;
+}
+static int emit(uint16_t kind, const void *body, uint32_t size)
+{
+    return emit_to(stdout, kind, body, size);
 }
 static int receive(void *context, void *data, size_t size)
 {
@@ -446,6 +453,10 @@ static struct final settle(struct instance *in)
 }
 int main(int argc, char **argv)
 {
+    if (setvbuf(stdout, (char *)output_buffer, _IOFBF, sizeof(output_buffer))) {
+        fprintf(stderr, "apparmor-core: could not configure bounded output buffering\n");
+        return 1;
+    }
     libbpf_set_print(libbpf_message);
     if (argc == 2 && !strcmp(argv[1], "--check-profile")) {
         if (complain_profile_loaded()) return 0;
@@ -476,13 +487,16 @@ int main(int argc, char **argv)
         struct receipt item = { .id = i, .status = status[i] };
         if (emit(4, &item, sizeof(item))) goto io_failure;
     }
+    /* The controller must see all receipts before allowing the agent to run. */
+    if (fflush(stdout)) goto io_failure;
     while (!failed && !stopping) {
         int polled = ring_buffer__poll(in.ring, 100);
         if (polled < 0 && polled != -EINTR) { reader_errors++; break; }
+        if (fflush(stdout)) { reader_errors++; break; }
     }
     struct final total = settle(&in);
     if (failed) total.reader_truncations++;
-    if (emit(3, &total, sizeof(total))) goto io_failure;
+    if (emit(3, &total, sizeof(total)) || fflush(stdout)) goto io_failure;
     close_instance(&in);
     return failed ? 1 : 0;
 io_failure:
