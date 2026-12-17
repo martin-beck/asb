@@ -156,11 +156,20 @@ fn install(
         .stdin(Stdio::null());
     let dump = scope.run(dump)?;
     if !dump.status.success() || dump.stdout.is_empty() {
-        return Err(
-            Error::Io("could not generate AppArmor CO-RE header from kernel BTF".into()).into(),
-        );
+        return Err(Error::Io(super::btf_header::failure(
+            &bpftool,
+            "apparmor",
+            dump.status.success(),
+            dump.stdout.is_empty(),
+        ))
+        .into());
     }
-    fs::write(root.join("vmlinux.h"), dump.stdout).map_err(crate::io_error)?;
+    fs::write(root.join("vmlinux.h"), dump.stdout).map_err(|error| {
+        Error::Io(format!(
+            "{}: {error}",
+            super::btf_header::failure(&bpftool, "apparmor", true, false)
+        ))
+    })?;
     progress(50, crate::install::ProgressStage::Building);
     let object = root.join("apparmor_core.bpf.o");
     let mut bpf = scope.prepare(&clang, Purpose::Build, "AppArmor CO-RE BPF compilation")?;
