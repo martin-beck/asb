@@ -237,6 +237,17 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("Some kernels expose these symbols in BTF but cannot fentry-attach", reader)
         self.assertIn("while (instance->links_count > before) bpf_link__destroy", reader)
 
+    def test_map_keys_have_explicit_initialized_padding(self):
+        program = CORE.read_text()
+        for name, members in {
+            "depth_key": ("__u32 reserved0;", "__u16 reserved1;", "__u32 reserved2;"),
+            "pending_key": ("__u32 reserved0;", "__u8 reserved1;", "__u32 reserved2;"),
+        }.items():
+            with self.subTest(key=name):
+                declaration = program.split(f"struct {name} {{", 1)[1].split("};", 1)[0]
+                for member in members:
+                    self.assertIn(member, declaration)
+
     def test_core_ignores_execs_outside_the_admitted_process_tree(self):
         program = CORE.read_text()
         start = program.index('int BPF_PROG(landlock_admit_exec')

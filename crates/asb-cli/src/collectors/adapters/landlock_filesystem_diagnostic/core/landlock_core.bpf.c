@@ -58,14 +58,20 @@ struct mmap_minimum {
 };
 struct depth_key {
     __u32 tid;
+    __u32 reserved0;
     __u64 start_ticks;
     __u16 hook_id;
+    __u16 reserved1;
+    __u32 reserved2;
 };
 struct pending_key {
     __u32 tid;
+    __u32 reserved0;
     __u64 start_ticks;
     __u16 hook_id;
     __u8 depth;
+    __u8 reserved1;
+    __u32 reserved2;
 };
 struct pending {
     __u64 entry_ns;
