@@ -1230,6 +1230,9 @@ class IsolatedSnapshot:
     def _prepare_legacy_root(self,container):
         backup='.asb-legacy-'+secrets.token_hex(16)
         self._check_generation()
+        # A transport failure can hide a successful rename. Keep the known
+        # backup identity on the owner until an exact restore is confirmed.
+        self.task._asb_legacy_root_ambiguous=backup
         result=container.exec_run([self.python,'-B','-S','/opt/asb-private/asb_snapshot_entry.py',
                                    'prepare',backup,'-'],user='0')
         if result.exit_code:
@@ -1265,6 +1268,7 @@ class IsolatedSnapshot:
             raise ExecutionError('legacy snapshot root cleanup failed; preserve the task container and original entry')
         self.legacy_root=None
         self.legacy_root_outcome='restored'
+        self.task._asb_legacy_root_ambiguous=None
 
     def _transfer_entry(self,restore):
         source_pid,target_pid=(self.side_initial[0],self.initial[0]) if restore else (self.initial[0],self.side_initial[0])

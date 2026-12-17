@@ -376,8 +376,25 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual(isolated.legacy_root,(backup,receipt))
             isolated._restore_legacy_root()
         self.assertIsNone(isolated.legacy_root)
+        self.assertIsNone(isolated.task._asb_legacy_root_ambiguous)
         self.assertEqual([call[0][4] for call in calls],['prepare','restore','restore'])
         self.assertTrue(all(call[1] == {'user':'0'} for call in calls))
+
+    def test_legacy_prepare_ambiguity_pins_owner_before_mutating_command(self):
+        for outcome in ('transport','nonzero','malformed'):
+            with self.subTest(outcome=outcome):
+                isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+                isolated.python='/private/python';isolated.legacy_root=None
+                isolated.task=SimpleNamespace(_asb_legacy_root_ambiguous=None)
+                def execute(args,**_kwargs):
+                    self.assertEqual(isolated.task._asb_legacy_root_ambiguous,args[-2])
+                    if outcome == 'transport':raise OSError('fixture transport lost')
+                    return SimpleNamespace(exit_code=int(outcome == 'nonzero'),output=b'not-json')
+                with patch.object(isolated,'_check_generation'):
+                    with self.assertRaises((ExecutionError,OSError)):
+                        isolated._prepare_legacy_root(SimpleNamespace(exec_run=execute))
+                self.assertRegex(isolated.task._asb_legacy_root_ambiguous,r'^\.asb-legacy-[0-9a-f]{32}$')
+                self.assertIsNone(isolated.legacy_root)
 
     def test_retained_legacy_cleanup_does_not_exec_into_stopped_task(self):
         for kind in ('missing','directory','preserved'):

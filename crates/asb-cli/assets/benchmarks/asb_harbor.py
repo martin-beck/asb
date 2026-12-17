@@ -549,6 +549,7 @@ class HarborTask:
         self.snapshot = os.environ.get("ASB_EXPERIMENTAL_SNAPSHOT") == "1"
         self.snapshot_storage = None
         self._retained_snapshot = None
+        self._asb_legacy_root_ambiguous = None
         self.loop = asyncio.new_event_loop()
         self.journal = None
 
@@ -707,7 +708,8 @@ class HarborTask:
                 # to preserve until the main workspace and invocation exist;
                 # keeping that empty network would eventually exhaust
                 # Docker's default address pools across failed starts.
-                if self.environment is not None and self.workspace is None and self.invocation is None:
+                if (self.environment is not None and self.workspace is None and self.invocation is None
+                        and not self._asb_legacy_root_ambiguous):
                     status = "cleanup_failed"
                     # The adapter journals the complete Compose declaration
                     # before invoking its mutating command. A validation error
@@ -741,12 +743,13 @@ class HarborTask:
                     self.wait(self.environment._run_docker_compose_command(
                         ["stop", "--timeout", "2"]), 120)
                     self._retained_snapshot.finish_retained()
-                    if getattr(self._retained_snapshot, "legacy_root_preservation_required", False):
-                        if self.journal is None:
-                            raise ExecutionError("legacy snapshot entry requires the stopped task container to be preserved")
-                        self.journal.preserve(self.client)
-                        status = "stopped-preserved"
-                        return
+                if (self._asb_legacy_root_ambiguous or
+                        getattr(self._retained_snapshot, "legacy_root_preservation_required", False)):
+                    if self.journal is None:
+                        raise ExecutionError("legacy snapshot entry requires the stopped task container to be preserved")
+                    self.journal.preserve(self.client)
+                    status = "stopped-preserved"
+                    return
                 self.wait(self.environment._run_docker_compose_command(
                     ["down", "--timeout", "2", "--volumes", "--remove-orphans"]), 120)
                 if self.client.containers.list(all=True, filters={"label":"com.docker.compose.project=" + self.attempt}):
