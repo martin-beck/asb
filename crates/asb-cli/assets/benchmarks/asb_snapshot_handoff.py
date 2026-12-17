@@ -17,9 +17,8 @@ from asb_snapshot_guest import receive_archive, unmount_when_idle
 from asb_snapshot_service import (MarkerServer, SnapshotApplier, SnapshotReplay,
                                   SnapshotService, export_snapshot_streams,
                                   load_replay_boundaries, snapshot_sync_command)
-from asb_snapshot_workspace import (SnapshotWorkspace, replay_roots, recorded_root_names,
-                                    has_typed_entry_layout, write_typed_entry_layout,
-                                    reconcile_workload_entry_roots)
+from asb_snapshot_workspace import (SnapshotWorkspace, replay_roots, write_typed_entry_layout,
+                                    reconcile_isolated_replay_roots)
 
 
 class BoundaryGuard:
@@ -127,15 +126,8 @@ def isolated(args):
         if args.replay_archive:
             boundaries = receive_archive(args.replay_archive, store, [args.btrfs])
             baseline=store/'snapshot-00000001'
-            recorded = recorded_root_names(baseline, args.target, ())
-            recorded_typed=has_typed_entry_layout(baseline)
-            if args.typed_entry:
-                names=reconcile_workload_entry_roots(recorded,names,recorded_typed)
-                args.typed_entry=recorded_typed
-            elif recorded != names:
-                raise ValueError('snapshot archive roots differ from mounted task roots')
-            elif recorded_typed:
-                raise ValueError('snapshot archive requires typed entry custody')
+            names,args.typed_entry = reconcile_isolated_replay_roots(
+                baseline, args.target, args.extra_root, args.typed_entry)
             mounted = workspace.restore_baseline(baseline, workspace_name='snapshot-staging')
         elif args.typed_entry:
             (mounted/'.asb-entry').mkdir(mode=0o700)
