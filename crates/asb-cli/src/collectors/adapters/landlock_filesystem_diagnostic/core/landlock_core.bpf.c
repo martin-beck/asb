@@ -397,7 +397,7 @@ static __always_inline void release_task(struct task_struct *task)
     }
     /* Bounded cleanup makes task exit a settlement boundary, not a map leak. */
 #pragma unroll
-    for (hook = 1; hook <= 33; hook++) {
+    for (hook = 1; hook <= 37; hook++) {
         struct depth_key depth_key = { .tid = tid, .start_ticks = start_ticks, .hook_id = hook };
         __u8 depth;
 #pragma unroll

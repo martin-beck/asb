@@ -215,6 +215,11 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         program = CORE.read_text()
         reader = (CORE.parent / "landlock_core.c").read_text()
         self.assertIn("release_task(task);", program)
+        cleanup = program[program.index("static __always_inline void release_task"):]
+        cleanup = cleanup[:cleanup.index('SEC("tp_btf/sched_process_fork")')]
+        bound = re.search(r"for \(hook = 1; hook <= (\d+); hook\+\+\)", cleanup)
+        self.assertIsNotNone(bound, "task exit cleanup must have an explicit bounded hook range")
+        self.assertGreaterEqual(int(bound.group(1)), max(identifier for identifier, _ in GENERIC_FALLBACKS.values()))
         self.assertIn("landlock_file_owner_register", program)
         self.assertIn("landlock_file_owner_release", program)
         self.assertIn("file_owners", program)
