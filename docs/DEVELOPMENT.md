@@ -1,5 +1,12 @@
 # Development
 
+When a SWE-bench source build needs passwordless sudo and an absolute
+`DOCKER_CONFIG` provides `cli-plugins/docker-buildx`, the build creates an
+attempt-local Docker configuration containing only that plugin. It does not
+forward registry credentials, credential helpers, contexts, or unrelated
+environment variables to the elevated Docker process. Buildx state created by
+root stays in that attempt; normal direct Docker use remains unchanged.
+
 AppArmor audit operation and object detail pages retain a bounded UTF-8
 prefix and a field status. `complete` is the only status that supplies the
 legacy full-value fields or eligible literal rule candidates. The wire flag
