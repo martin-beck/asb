@@ -15,6 +15,7 @@ pub(crate) struct RecordingRequest<'a> {
     pub mode: crate::tape::Mode,
     pub recorder: Option<&'a str>,
     pub cassette: &'a std::path::Path,
+    pub replay_receipt_dir: Option<&'a std::path::Path>,
     pub respect_record_timings: bool,
     pub ignore_provider_mismatch: bool,
     pub ignore_provider_unconsumed: bool,
@@ -697,6 +698,7 @@ mod tests {
         let second = RecordingFixture("second");
         let registry: &[&dyn ProxyAdapter] = &[&first, &second];
         let request = RecordingRequest {
+            replay_receipt_dir: None,
             cpu_affinity: None,
             strip_proxy_v1: false,
             recorder: Some("second"),
@@ -852,6 +854,7 @@ mod tests {
         assert_eq!(selected.name(), "other-recorder");
         let cassette = std::path::Path::new("fixture.jsonl");
         let request = RecordingRequest {
+            replay_receipt_dir: None,
             cpu_affinity: None,
             strip_proxy_v1: false,
             ignore_provider_mismatch: false,
