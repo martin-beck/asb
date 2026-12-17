@@ -439,14 +439,34 @@ if (process.argv[2] === 'duplicate') handlers.turn_end(event);
 await new Promise(resolve => setTimeout(resolve, 3));
 handlers.agent_end({messages:[]});
 "#).unwrap();
-        for mode in ["normal", "duplicate", "overflow"] {
-            let turns = root.join("turns.json");
-            let summary = root.join("summary.json");
+        // A test-only copy points clock reads at nonexistent files, exercising
+        // the extension's real failure path even on a fully configured host.
+        let unavailable = super::SUMMARY_EXTENSION
+            .replace("/proc/sys/kernel/random/boot_id", "/asb-test-no-boot-id")
+            .replace("/proc/self/timens_offsets", "/asb-test-no-timens-offsets");
+        std::fs::write(root.join("extension-unavailable.mjs"), unavailable).unwrap();
+        let harness = std::fs::read_to_string(root.join("test.mjs")).unwrap();
+        std::fs::write(
+            root.join("test-unavailable.mjs"),
+            harness.replace("./extension.mjs", "./extension-unavailable.mjs"),
+        )
+        .unwrap();
+        for (mode, force_unavailable) in ["normal", "duplicate", "overflow"]
+            .into_iter()
+            .flat_map(|mode| [(mode, false), (mode, true)])
+        {
+            let turns = root.join(format!("turns-{mode}-{force_unavailable}.json"));
+            let summary = root.join(format!("summary-{mode}-{force_unavailable}.json"));
             let clock_domain = crate::measurements::turns::clock_domain();
+            let expect_clock = !force_unavailable && clock_domain.is_some();
             let output = std::process::Command::new("node")
-                .arg(root.join("test.mjs"))
+                .arg(root.join(if force_unavailable {
+                    "test-unavailable.mjs"
+                } else {
+                    "test.mjs"
+                }))
                 .arg(mode)
-                .arg(if clock_domain.is_some() {
+                .arg(if expect_clock {
                     "clock-available"
                 } else {
                     "clock-unavailable"
@@ -462,13 +482,13 @@ handlers.agent_end({messages:[]});
             );
             let summary: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(summary).unwrap()).unwrap();
-            if clock_domain.is_none() {
+            if !expect_clock {
                 assert!(
                     !turns.exists(),
                     "unqualified turn evidence must not be written"
                 );
                 assert!(summary.get("turn_boundaries").is_none());
-                assert_eq!(summary["steps"], 2);
+                assert_eq!(summary["steps"], if mode == "duplicate" { 3 } else { 2 });
                 continue;
             }
             let boundaries: crate::measurements::turns::Boundaries =
