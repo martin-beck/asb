@@ -659,7 +659,9 @@ impl Session {
                 } else if !completion.capture_complete {
                     Some("capture became incomplete; raw capture retained".into())
                 } else if collector.adapter.must_run_during_execution(&collector.name)
-                    && completion.stop_preceded_terminal_observation != Some(true)
+                    && !(completion.stop_preceded_terminal_observation == Some(true)
+                        && completion.interruption_requested
+                        && completion.interruption_acknowledged)
                 {
                     Some(format!(
                         "continuous producer ended without an observed execution-end stop request: {:?}; target/collector exit ordering is unconfirmed; raw capture retained",
@@ -1583,7 +1585,9 @@ impl Session {
             if execution_only
                 && completion.capture_complete
                 && collector.adapter.must_run_during_execution(&collector.name)
-                && completion.stop_preceded_terminal_observation != Some(true)
+                && !(completion.stop_preceded_terminal_observation == Some(true)
+                    && completion.interruption_requested
+                    && completion.interruption_acknowledged)
             {
                 completion.capture_complete = false;
                 completion.error = Some("continuous producer ended before its execution-end stop was observed; target/collector exit ordering is unconfirmed; raw capture retained".into());
@@ -2448,8 +2452,13 @@ mod tests {
             }
         }
         static ADAPTER: Continuous = Continuous;
-        for (observed, should_succeed) in [(Some(true), true), (Some(false), false), (None, false)]
-        {
+        for (observed, requested, acknowledged, should_succeed) in [
+            (Some(true), true, true, true),
+            (Some(true), false, false, false),
+            (Some(true), true, false, false),
+            (Some(false), true, true, false),
+            (None, true, true, false),
+        ] {
             let dir =
                 crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-collector-order-")
                     .unwrap();
@@ -2461,7 +2470,8 @@ mod tests {
             let mut collector = Collector::fixture(ADAPTER.id(), &ADAPTER, captures);
             collector.producer = Producer::observed(
                 ProducerCompletion::test_completed(std::process::ExitStatus::from_raw(0))
-                    .with_stop_observation(observed),
+                    .with_stop_observation(observed)
+                    .with_interruption(requested, acknowledged),
             );
             session.collectors.push(collector);
             session.process_identity = Some(ProcessIdentity {

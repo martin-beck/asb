@@ -68,6 +68,12 @@ impl Completion {
         self.stop_preceded_terminal_observation = before;
         self
     }
+    #[cfg(test)]
+    pub(super) fn with_interruption(mut self, requested: bool, acknowledged: bool) -> Self {
+        self.interruption_requested = requested;
+        self.interruption_acknowledged = acknowledged;
+        self
+    }
 }
 
 pub(crate) const MAX_STREAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
