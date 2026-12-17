@@ -728,6 +728,45 @@ fn traced_principal_interrupt_acknowledges_only_a_live_pinned_process() {
 }
 
 #[test]
+fn interrupt_after_principal_exit_never_acknowledges_liveness() {
+    for traced in [false, true] {
+        let root = root();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let (mut command, route) = command(&binary, "/bin/true", &[]);
+        let _channel = if traced {
+            std::fs::create_dir_all(root.join("native-trace")).unwrap();
+            Some(crate::agents::native_trace::prepare_gate_channel(&mut command, &root).unwrap())
+        } else {
+            None
+        };
+        let mut gate =
+            Admission::with_principal_control(route.validate_gate(&mut command).unwrap())
+                .unwrap()
+                .spawn()
+                .unwrap();
+        gate.resume().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while gate.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "principal did not exit, traced={traced}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(gate.principal_exit().unwrap().status().success());
+        assert!(gate.interrupt_principal(deadline).is_err());
+        assert!(!gate.interruption_acknowledged(), "traced={traced}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn failed_keeper_creation_never_spawns_a_launcher() {
     let scope = test_support::Scope::new();
     test_support::set_creation_failure(true);

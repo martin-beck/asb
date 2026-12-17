@@ -501,9 +501,7 @@ impl Owner {
                 let _ = control.acknowledge();
             }
             Ok(())
-        } else if result == 0 {
-            Ok(())
-        } else if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        } else if result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
