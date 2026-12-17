@@ -1074,6 +1074,11 @@ class SnapshotServiceTest(unittest.TestCase):
         self.assertEqual(uncaptured_mutations(before, after, ['/app']),
                          [PurePosixPath('/usr/local/lib/task-package')])
 
+    def test_typed_entry_audit_scope_does_not_authorize_siblings(self):
+        after={PurePosixPath('/run/adduser'): 'C',PurePosixPath('/run/other'): 'A'}
+        self.assertEqual(uncaptured_mutations({},after,['/app','/run/adduser']),
+                         [PurePosixPath('/run/other')])
+
     def test_native_snapshot_mutation_audit_rejects_malformed_docker_output(self):
         with self.assertRaisesRegex(ExecutionError,'invalid container state'):
             _parse_mutation_line(b'X relative-path')

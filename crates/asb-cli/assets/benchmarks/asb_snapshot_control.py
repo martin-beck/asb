@@ -1172,9 +1172,10 @@ class IsolatedSnapshot:
                 raise ExecutionError('snapshot custody returned invalid task roots')
             self.typed_entry=layout['typed_entry']
             self.roots=tuple(names)
+            self.audit_roots=(*self.roots, '/run/adduser') if self.typed_entry else self.roots
             self._check_generation()
             if not replay:
-                self.mutation_baseline=capture_mutation_baseline(self.command,container.id,self.roots)
+                self.mutation_baseline=capture_mutation_baseline(self.command,container.id,self.audit_roots)
                 self.runtime_identity_key=secrets.token_bytes(32)
                 self.runtime_identity_witness=_new_identity_witness()
                 self.runtime_identity=runtime_identity(self.command,container.id,self.runtime_identity_key,self.runtime_identity_witness)
@@ -1395,7 +1396,7 @@ class IsolatedSnapshot:
                     raise ExecutionError('snapshot workspace cleanup did not settle')
                 self.process=None
             if not self.replay:
-                require_captured_container_state(self.command,self.task.workspace.container.id,self.roots,'changed',self.mutation_baseline)
+                require_captured_container_state(self.command,self.task.workspace.container.id,self.audit_roots,'changed',self.mutation_baseline)
                 require_runtime_identity(self.command,self.task.workspace.container.id,self.runtime_identity,self.runtime_identity_key,self.runtime_identity_witness)
                 destination=self.task.workspace.snapshot_storage/'snapshot-streams'
                 with tarfile.open(self.task.artifacts/'snapshot-streams.tar','x') as archive:
