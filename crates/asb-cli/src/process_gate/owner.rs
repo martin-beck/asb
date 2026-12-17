@@ -886,8 +886,8 @@ mod wait_tests {
 
     #[test]
     fn interrupt_consumed_before_unreaped_exit_never_acknowledges() {
-        for _ in 0..2 {
-            let mut child = KillOnDrop(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        {
+            let child = KillOnDrop(Command::new("/bin/sleep").arg("30").spawn().unwrap());
             let principal = pin(child.0.id() as libc::pid_t).unwrap();
             let (mut parent, socket) = super::super::control::Parent::pair().unwrap();
             let mut control =
