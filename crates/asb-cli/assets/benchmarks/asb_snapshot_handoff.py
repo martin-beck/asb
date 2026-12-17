@@ -17,7 +17,9 @@ from asb_snapshot_guest import receive_archive, unmount_when_idle
 from asb_snapshot_service import (MarkerServer, SnapshotApplier, SnapshotReplay,
                                   SnapshotService, export_snapshot_streams,
                                   load_replay_boundaries, snapshot_sync_command)
-from asb_snapshot_workspace import SnapshotWorkspace, replay_roots, recorded_root_names
+from asb_snapshot_workspace import (SnapshotWorkspace, replay_roots, recorded_root_names,
+                                    has_typed_entry_layout, write_typed_entry_layout,
+                                    reconcile_workload_entry_roots)
 
 
 class BoundaryGuard:
@@ -98,10 +100,14 @@ def isolated(args):
     # Existing descriptors and mappings are not transparently restored.
     if not args.freeze_socket:
         raise RuntimeError('isolated snapshot custody requires controller freeze coordination')
+    names = [args.target, *args.extra_root]
+    # Typed-entry metadata must not become visible inside a single bound task
+    # root; the multi-root layout keeps it beside the individually bound roots.
+    if args.typed_entry and len(names) < 2:
+        raise ValueError('typed snapshot entry requires multiple isolated task roots')
     root = Path(args.root)
     root.mkdir(parents=True, exist_ok=False)
     source = Path(args.source_root)
-    names = [args.target, *args.extra_root]
     sources = [source/str(index) for index in range(len(names))] if not args.replay_archive else [source/'0']
     if not sources or any(not item.is_dir() or item.is_symlink() for item in sources):
         raise ValueError('snapshot input roots are unavailable')
@@ -120,11 +126,20 @@ def isolated(args):
         store = root/'filesystem/snapshots'
         if args.replay_archive:
             boundaries = receive_archive(args.replay_archive, store, [args.btrfs])
-            recorded = recorded_root_names(store/'snapshot-00000001', args.target, args.extra_root)
-            if args.extra_root and recorded != names:
+            baseline=store/'snapshot-00000001'
+            recorded = recorded_root_names(baseline, args.target, ())
+            recorded_typed=has_typed_entry_layout(baseline)
+            if args.typed_entry:
+                names=reconcile_workload_entry_roots(recorded,names,recorded_typed)
+                args.typed_entry=recorded_typed
+            elif recorded != names:
                 raise ValueError('snapshot archive roots differ from mounted task roots')
-            names = recorded
-            mounted = workspace.restore_baseline(store/'snapshot-00000001', workspace_name='snapshot-staging')
+            elif recorded_typed:
+                raise ValueError('snapshot archive requires typed entry custody')
+            mounted = workspace.restore_baseline(baseline, workspace_name='snapshot-staging')
+        elif args.typed_entry:
+            (mounted/'.asb-entry').mkdir(mode=0o700)
+            write_typed_entry_layout(mounted)
         # The lower Btrfs tree and all history remain private. Overlayfs is
         # the only filesystem exposed to the task, so Btrfs ioctls cannot
         # target the history filesystem through the live workspace.
@@ -138,7 +153,8 @@ def isolated(args):
         if args.replay_archive:
             applier = SnapshotApplier(store, live, snapshot_sync_command(args.rsync))
             service = SnapshotReplay(boundaries, applier, finalize=applier.apply_final,
-                                     boundary=lambda:BoundaryGuard(args.freeze_socket))
+                                     boundary=lambda:BoundaryGuard(args.freeze_socket),
+                                     after_apply=(lambda guard:guard.transfer_entry(restore=True)) if args.typed_entry else None)
         else:
             def capture(destination):
                 subprocess.run(snapshot_sync_command(args.rsync)+['-aHAX','--inplace','--checksum','--delete',
@@ -146,10 +162,11 @@ def isolated(args):
                 subprocess.run([args.btrfs,'subvolume','snapshot','-r',str(mounted),str(destination)],
                                check=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,timeout=300)
             service = SnapshotService(live, store, [args.btrfs], snapshot=capture,
-                                      boundary=lambda:BoundaryGuard(args.freeze_socket))
+                                      boundary=lambda:BoundaryGuard(args.freeze_socket),
+                                      before_snapshot=(lambda guard:guard.transfer_entry()) if args.typed_entry else None)
         server = MarkerServer(args.socket,service)
         worker = threading.Thread(target=server.serve_forever,daemon=True);worker.start()
-        print('READY:'+json.dumps(names,separators=(',',':')),flush=True)
+        print('READY:'+json.dumps({'roots':names,'typed_entry':args.typed_entry},separators=(',',':')),flush=True)
         if sys.stdin.readline() != 'STOP\n':
             service.invalidate()
             raise RuntimeError('snapshot custody control ended unexpectedly')
@@ -262,6 +279,7 @@ def main():
     parser.add_argument('--extra-root', action='append', default=[])
     parser.add_argument('--source-root')
     parser.add_argument('--freeze-socket')
+    parser.add_argument('--typed-entry', action='store_true')
     args = parser.parse_args()
     {'prepare':prepare,'custody':custody,'isolated':isolated}[args.role](args)
 

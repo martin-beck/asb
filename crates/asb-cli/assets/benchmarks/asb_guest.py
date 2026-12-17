@@ -928,6 +928,7 @@ def prepare_agent(task, request, cancelled, resources=None, relays=None, prepara
             task=task, tools=auxiliary, owner=owner, transport=DockerSnapshotTransport(docker_command()),
             deadline=deadline, target=getattr(task.workspace, 'workdir', '/testbed'),
             replay=replay, extra_roots=tuple(extra_roots),
+            typed_entry=getattr(task,'_asb_snapshot_typed_entry',False),
             isolated_custody=os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1',
             independent_custody=os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_CUSTODY') == '1'))
         if (os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1'
