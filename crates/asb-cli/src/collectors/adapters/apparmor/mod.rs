@@ -51,8 +51,19 @@ struct State {
     timing_partition: Option<TimingPartition>,
     audit_events: u64,
     detail_manifest: Option<serde_json::Value>,
+    detail_attribution: Option<(turns::Boundaries, turns::KernelMonotonicClock)>,
     detail_attribution_error: Option<String>,
     reason: Option<String>,
+}
+
+fn detail_attribution_matches(
+    original: Option<&(turns::Boundaries, turns::KernelMonotonicClock)>,
+    boundaries: &turns::Boundaries,
+    clock: Option<&turns::KernelMonotonicClock>,
+) -> bool {
+    original.is_some_and(|(original_boundaries, original_clock)| {
+        original_boundaries == boundaries && Some(original_clock) == clock
+    })
 }
 
 #[derive(Default)]
@@ -415,6 +426,13 @@ impl CollectorAdapter for AppArmorCollector {
             }
         }
         state.detail_manifest = Some(detail.manifest.clone());
+        state.detail_attribution = boundaries.as_ref().and_then(|boundaries| {
+            turns::qualified_turn_clock(
+                state.root_clock.as_ref(),
+                boundaries.kernel_monotonic_clock(),
+            )
+            .map(|clock| (boundaries.with_edge_attribution_envelope(None), clock))
+        });
         state.detail_attribution_error = None;
         state.events.clone_from(&stream.events);
         data.metrics
@@ -504,6 +522,7 @@ impl CollectorAdapter for AppArmorCollector {
             state.timing_partition = None;
             state.audit_events = 0;
             state.detail_manifest = None;
+            state.detail_attribution = None;
             state.detail_attribution_error = None;
             state.reason =
                 Some("capture processing or stopped-source verification failed; observations are unavailable".into());
@@ -567,12 +586,22 @@ impl CollectorAdapter for AppArmorCollector {
                         return Vec::new();
                     }
                 };
-                let updated = match detail::attribute_existing(
-                    &session.dir,
-                    manifest,
+                let reuse = detail_attribution_matches(
+                    state.detail_attribution.as_ref(),
                     boundaries,
-                    state.turn_clock.as_ref().unwrap(),
-                ) {
+                    state.turn_clock.as_ref(),
+                );
+                let attributed = if reuse {
+                    Ok(manifest.clone())
+                } else {
+                    detail::attribute_existing(
+                        &session.dir,
+                        manifest,
+                        boundaries,
+                        state.turn_clock.as_ref().unwrap(),
+                    )
+                };
+                let updated = match attributed {
                     Ok(updated) => updated,
                     Err(error) => {
                         state.reason =
@@ -946,6 +975,44 @@ fn attributed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_details_are_reused_only_for_identical_turns_and_clock() {
+        let clock =
+            turns::KernelMonotonicClock::from_recorded_domain("a".repeat(64), 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200}]
+        }))
+        .unwrap();
+        let original = (boundaries.clone(), clock.clone());
+        assert!(detail_attribution_matches(
+            Some(&original),
+            &boundaries,
+            Some(&clock)
+        ));
+        assert!(!detail_attribution_matches(None, &boundaries, Some(&clock)));
+        assert!(!detail_attribution_matches(
+            Some(&original),
+            &boundaries,
+            None
+        ));
+        let mut changed = boundaries.clone();
+        changed.turns[0].end_ns += 1;
+        assert!(!detail_attribution_matches(
+            Some(&original),
+            &changed,
+            Some(&clock)
+        ));
+        let changed_clock =
+            turns::KernelMonotonicClock::from_recorded_domain("a".repeat(64), 1, 0).unwrap();
+        assert!(!detail_attribution_matches(
+            Some(&original),
+            &boundaries,
+            Some(&changed_clock)
+        ));
+    }
 
     #[test]
     fn disabled_collector_does_not_invent_attribution_failure() {
