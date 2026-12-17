@@ -7,6 +7,7 @@ use std::path::Path;
 mod agentsysperf;
 mod apparmor_core;
 pub(crate) mod bpftrace;
+mod btf_header;
 mod btrfs;
 mod cli2key;
 mod flamegraph;
