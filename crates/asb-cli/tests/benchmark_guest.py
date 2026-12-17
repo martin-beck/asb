@@ -52,6 +52,11 @@ class SnapshotBackendTests(unittest.TestCase):
             self.assertIs(BTRFS.start(replace(request, independent_custody=True)), separate.return_value)
             separate.assert_called_once_with(task, request.tools, (1, 2), transport, 123,
                                              target='/workspace/task', replay=True, extra_roots=['/tmp'])
+            with patch('asb_snapshot_control.IsolatedSnapshot') as isolated:
+                typed=replace(request,isolated_custody=True,typed_entry=True)
+                self.assertIs(BTRFS.start(typed),isolated.return_value)
+                isolated.assert_called_once_with(task,request.tools,(1,2),transport,123,
+                    target='/workspace/task',replay=True,extra_roots=['/tmp'],typed_entry=True)
 
     def test_alternate_transport_receives_backend_request_without_docker(self):
         from asb_snapshot_backend import BTRFS, SnapshotRequest
@@ -254,9 +259,13 @@ class GuestBootstrapTests(unittest.TestCase):
             request = {"binary": str(binary), "project_root": str(root),
                        "tools_root": str(root / "tools"), "measure_target": False,
                        "bootstrap": {"runtime_tools": [], "assets": []},
-                       "request": {"config": {"agent": "pi"}}, "preparation_seconds": 1800}
+                       "request": {"config": {"agent": "pi"}, "observation_key": "2a" * 32}, "preparation_seconds": 1800}
             execute_agent(task, request, None, None, None)
             self.assertEqual(captured[-1]["shared_launch_seconds"], 1800)
+            self.assertEqual(captured[-1]["observation_key"], "2a" * 32)
+            for path in root.rglob("*"):
+                if path.is_file() and path != binary:
+                    self.assertNotIn(("2a" * 32).encode(), path.read_bytes())
             request["preparation_seconds"] = 7201
             with self.assertRaisesRegex(ExecutionError, "shared launch preparation budget"):
                 execute_agent(task, request, None, None, None)

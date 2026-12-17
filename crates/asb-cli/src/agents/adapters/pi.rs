@@ -53,6 +53,7 @@ pub(super) static ADAPTER: StaticAdapter = StaticAdapter::new(
 .with_deferred_native_recording(finalize_native_recording)
 .with_native_snapshot_check(snapshot::verify)
 .with_collection(collect)
+.with_observation_key()
 .with_artifact_specs(&[
     super::super::ArtifactSpec {
         namespace: "pi",
@@ -429,7 +430,7 @@ await new Promise(resolve => setTimeout(resolve, 3));
 for (let i=0;i<2;i++) {
   handlers.turn_start();
   await new Promise(resolve => setTimeout(resolve, 2));
-  handlers.turn_end({...event,...(i===0 ? {toolResults:overflow ? Array.from({length:65}, () => ({toolName:'bash'})) : [{toolName:'bash'},{toolName:'read'}]} : {})});
+  handlers.turn_end({...event,...(i===0 ? {message:{...event.message,content:[{type:'toolCall',id:'call-one'},{type:'toolCall',id:'call-one'}]},toolResults:overflow ? Array.from({length:65}, () => ({toolName:'bash'})) : [{toolName:'bash',toolCallId:'call-one'},{toolName:'read',toolCallId:'call-two'}]} : {})});
   if (clockAvailable) {
     const saved = JSON.parse(readFileSync(process.env.ASB_AGENT_TURNS_PATH));
     if (!overflow && (saved.turn_end_events !== i+1 || saved.turns.length !== i+1 || saved.completed)) throw new Error('turn end was not marked during execution');
@@ -451,15 +452,21 @@ handlers.agent_end({messages:[]});
             harness.replace("./extension.mjs", "./extension-unavailable.mjs"),
         )
         .unwrap();
-        for (mode, force_unavailable) in ["normal", "duplicate", "overflow"]
+        for (mode, force_unavailable, key_mode) in ["normal", "duplicate", "overflow"]
             .into_iter()
             .flat_map(|mode| [(mode, false), (mode, true)])
+            .flat_map(|(mode, unavailable)| {
+                ["valid", "missing", "malformed"].map(move |key_mode| (mode, unavailable, key_mode))
+            })
         {
-            let turns = root.join(format!("turns-{mode}-{force_unavailable}.json"));
-            let summary = root.join(format!("summary-{mode}-{force_unavailable}.json"));
+            let turns = root.join(format!("turns-{mode}-{force_unavailable}-{key_mode}.json"));
+            let summary = root.join(format!(
+                "summary-{mode}-{force_unavailable}-{key_mode}.json"
+            ));
             let clock_domain = crate::measurements::turns::clock_domain();
             let expect_clock = !force_unavailable && clock_domain.is_some();
-            let output = std::process::Command::new("node")
+            let mut command = std::process::Command::new("node");
+            command
                 .arg(root.join(if force_unavailable {
                     "test-unavailable.mjs"
                 } else {
@@ -472,9 +479,19 @@ handlers.agent_end({messages:[]});
                     "clock-unavailable"
                 })
                 .env("ASB_AGENT_TURNS_PATH", &turns)
-                .env("ASB_PI_SUMMARY_PATH", &summary)
-                .output()
-                .unwrap();
+                .env("ASB_PI_SUMMARY_PATH", &summary);
+            match key_mode {
+                "valid" => {
+                    command.env("ASB_PI_CALL_JOIN_KEY", "2a".repeat(32));
+                }
+                "malformed" => {
+                    command.env("ASB_PI_CALL_JOIN_KEY", "not-a-key");
+                }
+                _ => {
+                    command.env_remove("ASB_PI_CALL_JOIN_KEY");
+                }
+            }
+            let output = command.output().unwrap();
             assert!(
                 output.status.success(),
                 "{}",
@@ -526,6 +543,20 @@ handlers.agent_end({messages:[]});
                         .iter()
                         .all(|operation| operation.get("arguments").is_none())
                 );
+                let key = [42; 32];
+                let expected = crate::measurements::turns::proxy_call_hmac(&key, b"call-one");
+                let operation = operations
+                    .iter()
+                    .find(|operation| operation["id"] == "turn-1-tool-1")
+                    .unwrap();
+                if key_mode == "valid" {
+                    assert_eq!(operation["proxy_call_id_sha256"], expected);
+                } else {
+                    assert!(operation.get("proxy_call_id_sha256").is_none());
+                }
+                assert!(!summary.to_string().contains("call-one"));
+                assert!(summary.get("proxy_call_key").is_none());
+                assert!(!summary.to_string().contains(&"2a".repeat(32)));
                 let envelope = boundaries.edge_attribution_envelope.as_ref().unwrap();
                 assert_eq!(envelope.source, "pi-extension-active-phase-v1");
                 assert!(envelope.start_ns < boundaries.turns[0].start_ns);
@@ -534,6 +565,77 @@ handlers.agent_end({messages:[]});
                 assert_eq!(boundaries.clock_domain, clock_domain.unwrap());
             }
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn generated_summary_keeps_join_key_out_of_frozen_and_failed_handoff_evidence() {
+        use crate::agents::{ArtifactFormat, ArtifactOwner, ArtifactSpec, FrozenArtifacts};
+
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-private-").unwrap();
+        std::fs::write(root.join("extension.mjs"), super::SUMMARY_EXTENSION).unwrap();
+        std::fs::write(root.join("test.mjs"), r#"
+import extension from './extension.mjs';
+const handlers = {};
+extension({on(name, callback) { handlers[name] = callback; }});
+handlers.turn_start();
+handlers.turn_end({message:{role:'assistant',usage:{input:1,output:2,cacheRead:0,cacheWrite:0},content:[{type:'toolCall',id:'private-call'}]},toolResults:[{toolName:'bash',toolCallId:'private-call'}]});
+handlers.agent_end({messages:[]});
+"#).unwrap();
+        let spec = [ArtifactSpec {
+            namespace: "pi",
+            filename: "pi-summary.json",
+            format: ArtifactFormat::Json,
+        }];
+        for fail_handoff in [false, true] {
+            let run = root.join(format!("run-{fail_handoff}"));
+            let mut owner = ArtifactOwner::prepare(&run, &spec).unwrap();
+            let source = run.join("pi/pi-summary.json");
+            let key = "2a".repeat(32);
+            let output = std::process::Command::new("node")
+                .arg(root.join("test.mjs"))
+                .env("ASB_PI_SUMMARY_PATH", &source)
+                .env("ASB_PI_CALL_JOIN_KEY", &key)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let original = std::fs::read(&source).unwrap();
+            let assert_private = |bytes: &[u8]| {
+                let text = std::str::from_utf8(bytes).unwrap();
+                assert!(!text.contains(&key));
+                assert!(!text.contains("private-call"));
+                assert!(!text.contains("proxy_call_key"));
+            };
+            assert_private(&original);
+            let frozen = owner.freeze();
+            assert!(!frozen.error);
+            assert_private(frozen.bytes("pi-summary.json").unwrap());
+            let restored = FrozenArtifacts::from_deferred_collection_bytes(
+                &frozen.deferred_collection_bytes().unwrap(),
+            )
+            .unwrap();
+            assert_private(restored.bytes("pi-summary.json").unwrap());
+            let destination = run.join("pi/frozen-pi-summary.json");
+            if fail_handoff {
+                std::fs::write(&destination, "foreign").unwrap();
+            }
+            let settlement = owner.handoff_and_settle();
+            if fail_handoff {
+                assert!(settlement.error.is_some());
+                assert_eq!(std::fs::read(&source).unwrap(), original);
+                assert_private(&std::fs::read(&source).unwrap());
+                assert_eq!(std::fs::read_to_string(destination).unwrap(), "foreign");
+            } else {
+                assert!(settlement.error.is_none());
+                assert_private(&std::fs::read(destination).unwrap());
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -703,6 +805,11 @@ fn prepare_adapter(context: &mut PreparationContext<'_>) -> Result<(), Error> {
 }
 
 fn prepare_summary(context: &mut PreparationContext<'_>) -> Result<(), Error> {
+    if let Some(key) = context.observation_key {
+        context.command.env("ASB_PI_CALL_JOIN_KEY", key);
+    } else {
+        context.command.env_remove("ASB_PI_CALL_JOIN_KEY");
+    }
     // Keep executable setup outside the sealed artifact namespace. Only the
     // compact JSON summary below is owned, frozen, and retained as evidence.
     let extension = context.runtime_dir.join("pi/asb-summary.mjs");
@@ -730,7 +837,7 @@ fn prepare_summary(context: &mut PreparationContext<'_>) -> Result<(), Error> {
 
 const SUMMARY_EXTENSION: &str = r#"
 import { mkdirSync, renameSync, writeFileSync, openSync, closeSync, fsyncSync, readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { dirname } from "node:path";
 
 const phaseStartedAt = process.hrtime.bigint();
@@ -744,6 +851,9 @@ let usageComplete = true;
 const turnDestination = process.env.ASB_AGENT_TURNS_PATH;
 const turns = [];
 const semanticOperations = [];
+const proxyCallKeyText = process.env.ASB_PI_CALL_JOIN_KEY;
+delete process.env.ASB_PI_CALL_JOIN_KEY;
+const proxyCallKey = /^[0-9a-f]{64}$/.test(proxyCallKeyText || '') ? Buffer.from(proxyCallKeyText, 'hex') : undefined;
 const MAX_SEMANTIC_OPERATIONS = 65536;
 let turnStart;
 let turnEndEvents = 0;
@@ -794,6 +904,11 @@ function toolName(value) {
   return typeof candidate === 'string' && candidate.length > 0 && candidate.length <= 96
     && /^[A-Za-z0-9_.-]+$/.test(candidate) ? candidate.toLowerCase() : undefined;
 }
+function proxyCallDigest(value) {
+  const id = value?.toolCallId;
+  if (!proxyCallKey || typeof id !== 'string' || Buffer.byteLength(id, 'utf8') === 0 || Buffer.byteLength(id, 'utf8') > 256) return undefined;
+  return createHmac('sha256', proxyCallKey).update(id, 'utf8').digest('hex');
+}
 function toolKind(name) {
   if (!name) return 'tool.call';
   if (['read','read_file','cat','grep','find','glob','list','ls'].includes(name)) return 'filesystem.read';
@@ -815,7 +930,8 @@ function appendOperations(turn, toolResults) {
   semanticOperations.push({id:`${root}-model`,turn,parent:root,kind:'model.response',source:'pi-extension-turn-end-v1'});
   if (!Array.isArray(toolResults)) return true;
   for (let ordinal = 0; ordinal < toolResults.length; ordinal += 1) {
-    semanticOperations.push({id:`${root}-tool-${ordinal + 1}`,turn,parent:root,kind:toolKind(toolName(toolResults[ordinal])),source:'pi-extension-turn-end-v1'});
+    const digest = proxyCallDigest(toolResults[ordinal]);
+    semanticOperations.push({id:`${root}-tool-${ordinal + 1}`,turn,parent:root,kind:toolKind(toolName(toolResults[ordinal])),source:'pi-extension-turn-end-v1',...(digest ? {proxy_call_id_sha256:digest} : {})});
   }
   return true;
 }
@@ -1366,6 +1482,50 @@ if (JSON.stringify(wrong('2026-11-08')) === JSON.stringify(wrong('2026-11-09')))
     }
 
     #[test]
+    fn observation_key_is_supplied_only_when_present() {
+        for enabled in [false, true] {
+            let root =
+                crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-key-").unwrap();
+            let connection = crate::endpoint::Connection {
+                interface: crate::endpoint::Interface::OpenAiResponses,
+                base_url: "http://127.0.0.1:4321/v1".into(),
+                credential: None,
+                authentication: crate::endpoint::Authentication::None,
+            };
+            let key = "2a".repeat(32);
+            let mut command = std::process::Command::new("pi");
+            super::prepare_summary(&mut PreparationContext {
+                observation_key: enabled.then_some(key.as_str()),
+                command: &mut command,
+                model: "test-model",
+                connection: &connection,
+                workspace: &root,
+                runtime_dir: &root,
+                run_dir: &root,
+                mcp_servers: &[],
+                mcp_tape: None,
+                tape: None,
+            })
+            .unwrap();
+            let value = command
+                .get_envs()
+                .find(|(name, _)| *name == "ASB_PI_CALL_JOIN_KEY")
+                .unwrap()
+                .1;
+            assert_eq!(
+                value.and_then(|value| value.to_str()),
+                enabled.then_some(key.as_str())
+            );
+            assert!(
+                !std::fs::read_to_string(root.join("pi/asb-summary.mjs"))
+                    .unwrap()
+                    .contains(&key)
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn generic_deterministic_extension_is_initialized_once() {
         let root = std::env::temp_dir().join(format!(
             "asb-pi-determinism-{}-{}",
@@ -1384,6 +1544,7 @@ if (JSON.stringify(wrong('2026-11-08')) === JSON.stringify(wrong('2026-11-09')))
         let mut command = std::process::Command::new("pi");
         ADAPTER
             .prepare(&mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "test-model",
                 connection: &connection,
@@ -1426,6 +1587,7 @@ if (JSON.stringify(wrong('2026-11-08')) === JSON.stringify(wrong('2026-11-09')))
         let mut command = std::process::Command::new("pi");
         prepare_tool_replay(
             &mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "test-model",
                 connection: &connection,

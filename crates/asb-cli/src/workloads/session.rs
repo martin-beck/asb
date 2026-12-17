@@ -303,6 +303,7 @@ impl Drop for LaunchFailureGuard<'_> {
 
 /// The runner provides negotiated connections, never workload/agent dispatch.
 pub(crate) struct ExecutionContext<'a> {
+    pub observation_key: Option<&'a str>,
     pub launch: Option<&'a dyn LaunchReadiness>,
     /// The final pre-Resume cohort boundary. It is reached only after the
     /// selected collector set has attached to this stopped target.

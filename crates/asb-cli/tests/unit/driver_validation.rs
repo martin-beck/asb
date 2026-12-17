@@ -79,6 +79,7 @@ impl Fixture {
         )
         .unwrap();
         GuestRequest {
+            observation_key: None,
             ignore_tool_mismatch: false,
             ignore_mcp_mismatch: false,
             owned_instrumentation: None,
@@ -130,6 +131,20 @@ impl Fixture {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn guest_request_preserves_optional_observation_key() {
+    let fixture = Fixture::new();
+    let mut request = fixture.request();
+    request.observation_key = Some("2a".repeat(32));
+    let encoded = serde_json::to_vec(&request).unwrap();
+    let decoded: GuestRequest = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded.observation_key, request.observation_key);
+    let mut without = serde_json::to_value(request).unwrap();
+    without.as_object_mut().unwrap().remove("observation_key");
+    let decoded: GuestRequest = serde_json::from_value(without).unwrap();
+    assert!(decoded.observation_key.is_none());
 }
 
 #[test]
@@ -341,6 +356,7 @@ fn selected_adapter_replaces_removed_parent_alias_with_its_fresh_configuration()
     crate::agents::find("codex")
         .unwrap()
         .prepare(&mut crate::agents::PreparationContext {
+            observation_key: None,
             command: &mut command,
             model: "fixture",
             connection: &request.connection,

@@ -968,6 +968,7 @@ mod tests {
             authentication: crate::endpoint::Authentication::Bearer,
         };
         prepare_adapter(&mut PreparationContext {
+            observation_key: None,
             command: &mut command,
             model: "test-model",
             connection: &connection,
@@ -997,6 +998,7 @@ mod tests {
             authentication: crate::endpoint::Authentication::Bearer,
         };
         prepare_adapter(&mut PreparationContext {
+            observation_key: None,
             command: &mut command,
             model: "test-model",
             connection: &connection,
@@ -1027,6 +1029,7 @@ mod tests {
             )
             .unwrap();
             prepare_adapter(&mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "test-model",
                 connection: &connection,
@@ -1071,6 +1074,7 @@ mod tests {
         std::fs::write(&transcript, "{\"schema_version\":1,\"events\":[]}\n").unwrap();
         ADAPTER
             .prepare(&mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "test-model",
                 connection: &connection,
