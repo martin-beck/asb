@@ -1841,6 +1841,15 @@ and requires only Node.js; it does not use or install an external recorder
 package. ASB never falls back to an unqualified host `PATH` lookup; set
 `ASB_LLM_TAPE` explicitly to use another compatible executable for the llmtape
 adapter.
+After a successful built-in provider replay, a private, content-free
+`.asb-tape-<session>.replay-success.json` is retained beside the session's
+input cassette. It records validated consumed, total, rejected, ignored and
+omitted-optional-probe counts, not request or response content. It proves only
+the proxy's cursor accounting: the cursor may advance over omitted optional
+probes or exchanges owned by a completed native tool, rather than a directly
+replayed provider request. It does not prove offline isolation, native-tool replay,
+collector correctness or workload grading. Approximate, failed and external
+recorder sessions do not publish this receipt.
 The built-in proxy binds an operating-system-selected loopback port itself and
 atomically publishes a bounded readiness receipt in its private session directory.
 ASB checks that receipt's child PID, loopback host and nonzero port before
