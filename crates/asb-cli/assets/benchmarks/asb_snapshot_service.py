@@ -237,11 +237,12 @@ class SnapshotApplier:
         self.workspace = Path(workspace)
         self.command = list(rsync_command)
         self.previous = 1
+        self.previous_inventory = None
         if not self.command or not self.workspace.is_dir():
             raise ValueError('snapshot replay workspace or sync command is unavailable')
 
     def __call__(self, sequence):
-        from asb_snapshot_topology import (regular_files, directories,
+        from asb_snapshot_topology import (tree_inventory,
                                            plan_tree_transitions, apply_tree_transitions)
         if sequence != self.previous + 1:
             raise ValueError('snapshot replay sequence is out of order')
@@ -249,10 +250,9 @@ class SnapshotApplier:
         after = self.store / f'snapshot-{sequence:08d}'
         if not before.is_dir() or not after.is_dir():
             raise ValueError('snapshot replay image is unavailable')
-        before_files, after_files = regular_files(before), regular_files(after)
-        replica_files = regular_files(self.workspace)
-        before_dirs, after_dirs = directories(before), directories(after)
-        replica_dirs = directories(self.workspace)
+        before_files, before_dirs = self.previous_inventory or tree_inventory(before)
+        after_files, after_dirs = tree_inventory(after)
+        replica_files, replica_dirs = tree_inventory(self.workspace)
         # A native file-writing tool may have already created the exact file
         # represented by this boundary. Account for those additions while
         # retaining the ordinary before-state and topology checks for every
@@ -300,6 +300,7 @@ class SnapshotApplier:
         except subprocess.SubprocessError as error:
             raise RuntimeError('snapshot replay sync command did not complete; workspace may be partially updated') from error
         self.previous = sequence
+        self.previous_inventory = (after_files, after_dirs)
 
     def apply_final(self):
         """Apply the recorded post-agent snapshot after all tool boundaries."""
