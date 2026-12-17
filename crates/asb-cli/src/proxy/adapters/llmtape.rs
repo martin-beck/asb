@@ -207,6 +207,7 @@ struct Settings {
     strip_proxy_v1: bool,
     mode: Mode,
     cassette: PathBuf,
+    replay_receipt_dir: Option<PathBuf>,
     respect_record_timings: bool,
     ignore_provider_mismatch: bool,
     ignore_provider_unconsumed: bool,
@@ -239,6 +240,8 @@ struct RunningLlmtape {
     ignore_provider_mismatch: bool,
     ignore_provider_unconsumed: bool,
     normalization_evidence: Option<PathBuf>,
+    replay_receipt_dir: Option<PathBuf>,
+    replay_success_receipt: Option<PathBuf>,
     cassette: PathBuf,
     mode: Mode,
     cleanup_confirmed: bool,
@@ -323,6 +326,7 @@ impl ProxyAdapter for LlmtapeAdapter {
             strip_proxy_v1: request.strip_proxy_v1,
             mode: request.mode,
             cassette: request.cassette.to_path_buf(),
+            replay_receipt_dir: request.replay_receipt_dir.map(Path::to_path_buf),
             respect_record_timings: request.respect_record_timings,
             ignore_provider_mismatch: request.ignore_provider_mismatch,
             ignore_provider_unconsumed: request.ignore_provider_unconsumed,
@@ -703,6 +707,8 @@ impl ProxyAdapter for LlmtapeAdapter {
             capture_request,
             capture: None,
             _scratch: scratch,
+            replay_receipt_dir: request.replay_receipt_dir.clone(),
+            replay_success_receipt: None,
         }))
     }
 }
@@ -871,6 +877,7 @@ impl ProxySession for RunningLlmtape {
         outputs.extend(self.retained_mismatch_evidence.iter().cloned());
         outputs.extend(self.retained_mismatch_journal.iter().cloned());
         outputs.extend(self.retained_normalizer_suggestions.iter().cloned());
+        outputs.extend(self.replay_success_receipt.iter().cloned());
         outputs
     }
     fn cleanup_confirmed(&self) -> bool {
@@ -1235,7 +1242,10 @@ impl ProxySession for RunningLlmtape {
                 && ignored == 0
                 && consumed == total
             {
-                self._scratch.retain_replay_success(&value)?;
+                self.replay_success_receipt = Some(
+                    self._scratch
+                        .retain_replay_success(&value, self.replay_receipt_dir.as_deref())?,
+                );
             }
         }
         Ok(())
@@ -1588,7 +1598,11 @@ struct Scratch {
 
 impl Scratch {
     /// Retain only validated counters, never requests, responses or paths.
-    fn retain_replay_success(&self, progress: &serde_json::Value) -> Result<PathBuf, Error> {
+    fn retain_replay_success(
+        &self,
+        progress: &serde_json::Value,
+        directory: Option<&Path>,
+    ) -> Result<PathBuf, Error> {
         use std::io::Write;
         let counter = |name| {
             progress[name]
@@ -1614,9 +1628,24 @@ impl Scratch {
             .path
             .file_name()
             .ok_or_else(|| Error::Run("cannot derive replay success receipt name".into()))?;
-        let destination = self
-            .path
-            .with_file_name(format!("{}.replay-success.json", name.to_string_lossy()));
+        let directory =
+            directory.unwrap_or_else(|| self.path.parent().unwrap_or_else(|| Path::new(".")));
+        if let Ok(metadata) = std::fs::symlink_metadata(directory)
+            && !metadata.is_dir()
+        {
+            return Err(Error::Run(
+                "replay receipt directory must be a directory".into(),
+            ));
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(directory).map_err(crate::io_error)?;
+        let destination = directory.join(format!("{}.replay-success.json", name.to_string_lossy()));
         let receipt = serde_json::json!({
             "schema_version": 1,
             "kind": "provider-replay-consumption",
@@ -1633,8 +1662,9 @@ impl Scratch {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let temporary = self.path.join("replay-success.json");
-        let mut file = options.open(&temporary).map_err(|error| {
+        let temporary = Scratch::create(directory)?;
+        let temporary_file = temporary.path.join("replay-success.json");
+        let mut file = options.open(&temporary_file).map_err(|error| {
             Error::Run(format!(
                 "cannot create replay success receipt {}: {error}",
                 destination.display()
@@ -1654,7 +1684,7 @@ impl Scratch {
                     destination.display()
                 ))
             })?;
-        std::fs::hard_link(&temporary, &destination).map_err(|error| {
+        std::fs::hard_link(&temporary_file, &destination).map_err(|error| {
             Error::Run(format!(
                 "cannot publish replay success receipt {}: {error}",
                 destination.display()
@@ -1890,6 +1920,7 @@ mod tests {
             None,
             false,
             crate::tape::AgentContext {
+                replay_receipt_dir: None,
                 cpu_affinity: None,
                 strip_proxy_v1: false,
                 ignore_provider_mismatch: false,
@@ -1925,6 +1956,7 @@ mod tests {
     fn registry_recording_settings_preserve_invocation_context() {
         use crate::proxy::ProxyAdapter;
         let request = crate::proxy::RecordingRequest {
+            replay_receipt_dir: None,
             cpu_affinity: None,
             strip_proxy_v1: false,
             ignore_provider_mismatch: false,
@@ -1962,6 +1994,8 @@ mod tests {
                 .unwrap();
             child.wait().unwrap();
             let mut session = super::RunningLlmtape {
+                replay_receipt_dir: None,
+                replay_success_receipt: None,
                 launch_cpu_affinity: None,
                 ignore_provider_mismatch: false,
                 ignore_provider_unconsumed: false,
@@ -2130,6 +2164,8 @@ mod tests {
                 std::fs::write(&evidence, "{}").unwrap();
             }
             let mut session = super::RunningLlmtape {
+                replay_receipt_dir: None,
+                replay_success_receipt: None,
                 launch_cpu_affinity: None,
                 ignore_provider_mismatch: false,
                 ignore_provider_unconsumed: false,
@@ -2246,6 +2282,7 @@ mod tests {
             None,
             false,
             crate::tape::AgentContext {
+                replay_receipt_dir: None,
                 cpu_affinity: Some(&affinity),
                 strip_proxy_v1: false,
                 workspace: &root,
@@ -2309,6 +2346,7 @@ mod tests {
             None,
             false,
             crate::tape::AgentContext {
+                replay_receipt_dir: None,
                 cpu_affinity: Some(&affinity),
                 strip_proxy_v1: false,
                 workspace: &root,
@@ -2525,6 +2563,46 @@ mod tests {
     }
 
     #[test]
+    fn replay_success_receipt_is_published_outside_cassette_inputs() {
+        let root = test_root();
+        let inputs = root.join("inputs");
+        let results = root.join("results/private");
+        std::fs::create_dir(&inputs).unwrap();
+        let cassette = cassette(&inputs);
+        let session = Session::start_for_agent_at(
+            Mode::Replay,
+            &cassette,
+            None,
+            false,
+            crate::tape::AgentContext {
+                replay_receipt_dir: Some(&results),
+                cpu_affinity: None,
+                strip_proxy_v1: false,
+                workspace: &root,
+                ignore_provider_mismatch: false,
+                ignore_provider_unconsumed: false,
+                agent: None,
+                workload: None,
+                task: None,
+                custom_normalization: None,
+                recorder: None,
+                invocation_dir: &root,
+                perfetto_observer: None,
+                perfetto_trace_id: None,
+                perfetto_report: None,
+            },
+        )
+        .unwrap();
+        let body = r#"{"model":"m","messages":[{"content":"work in <asb-workspace>"}],"tools":[{"type":"function"}]}"#;
+        assert!(request(&session, body).contains("200 OK"));
+        session.stop().unwrap();
+        assert!(replay_success_receipts(&inputs).is_empty());
+        assert_eq!(std::fs::read_dir(&inputs).unwrap().count(), 1);
+        assert_eq!(replay_success_receipts(&results).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn replay_success_receipt_rejects_bad_counts_and_existing_destination() {
         let root = test_root();
         let scratch = super::Scratch::create(&root).unwrap();
@@ -2540,14 +2618,14 @@ mod tests {
         ] {
             let mut bad = good.clone();
             bad[field] = value;
-            assert!(scratch.retain_replay_success(&bad).is_err());
+            assert!(scratch.retain_replay_success(&bad, None).is_err());
         }
         let name = scratch.path.file_name().unwrap().to_string_lossy();
         let destination = scratch
             .path
             .with_file_name(format!("{name}.replay-success.json"));
         std::fs::write(&destination, "existing").unwrap();
-        assert!(scratch.retain_replay_success(&good).is_err());
+        assert!(scratch.retain_replay_success(&good, None).is_err());
         assert_eq!(std::fs::read_to_string(destination).unwrap(), "existing");
         drop(scratch);
         std::fs::remove_dir_all(root).unwrap();
@@ -5253,6 +5331,7 @@ mod tests {
             None,
             false,
             crate::tape::AgentContext {
+                replay_receipt_dir: None,
                 cpu_affinity: None,
                 strip_proxy_v1: false,
                 ignore_provider_mismatch: false,
@@ -5310,6 +5389,7 @@ mod tests {
             None,
             false,
             crate::tape::AgentContext {
+                replay_receipt_dir: None,
                 cpu_affinity: None,
                 strip_proxy_v1: false,
                 ignore_provider_mismatch: false,
@@ -5379,6 +5459,7 @@ mod tests {
             None,
             false,
             crate::tape::AgentContext {
+                replay_receipt_dir: None,
                 cpu_affinity: None,
                 strip_proxy_v1: false,
                 ignore_provider_mismatch: false,
