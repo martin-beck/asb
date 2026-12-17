@@ -580,11 +580,11 @@ def _namespace_copy(argv, delete=False, entry=None):
         source_fd,target_fd=descriptors[1],descriptors[3]
         if entry is not None:
             from asb_snapshot_entry import _descriptor_mount_id, _validate_tree
-            selected=Path(f'/proc/self/fd/{source_fd}')/entry
-            try:selected.lstat()
-            except FileNotFoundError:pass
-            else:
-                try:_validate_tree(selected,os.fstat(source_fd).st_dev,_descriptor_mount_id(source_fd))
+            for descriptor in (source_fd,target_fd):
+                selected=Path(f'/proc/self/fd/{descriptor}')/entry
+                try:selected.lstat()
+                except FileNotFoundError:continue
+                try:_validate_tree(selected,os.fstat(descriptor).st_dev,_descriptor_mount_id(descriptor))
                 except FileNotFoundError:
                     raise ValueError('snapshot entry changed while being inspected') from None
         namespace=os.open(f'/proc/{target_pid}/ns/mnt',os.O_RDONLY | os.O_CLOEXEC)

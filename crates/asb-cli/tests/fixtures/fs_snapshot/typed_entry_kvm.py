@@ -1,0 +1,76 @@
+"""Opt-in disposable Docker qualification for a typed runtime snapshot entry."""
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+import uuid
+
+import docker
+
+sys.path.insert(0, os.environ['ASB_SNAPSHOT_MODULES'])
+from asb_execution import ManagedDockerWorkspace
+from asb_guest import stage_auxiliary_tools
+from asb_resources import ResourceJournal
+from asb_snapshot_control import IsolatedSnapshot
+
+if os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') != '1':
+    raise SystemExit('isolated snapshot custody must be enabled')
+scratch=Path(os.environ['ASB_SNAPSHOT_TEST_SCRATCH']).resolve(strict=True)
+tools={'btrfs':'/usr/bin/btrfs','mkfs.btrfs':'/usr/sbin/mkfs.btrfs',
+       'rsync':'/usr/bin/rsync','python3':'/usr/bin/python3.12'}
+client=docker.from_env(timeout=60)
+directory=Path(tempfile.mkdtemp(prefix='typed-entry-',dir=scratch))
+directory.chmod(0o700)
+print('evidence='+str(directory),flush=True)
+
+
+def attempt(replay, archive=None):
+    location=directory/('replay' if replay else 'record');location.mkdir(mode=0o700)
+    storage=location/'storage';storage.mkdir(mode=0o700)
+    if archive is not None:shutil.copyfile(archive,storage/'workspace-snapshots.tar')
+    identity='asb-'+uuid.uuid4().hex
+    journal=ResourceJournal(client,location,identity)
+    workspace=ManagedDockerWorkspace(client,client.images.get(os.environ['ASB_SNAPSHOT_IMAGE']),
+        identity,'/testbed',snapshot=True,snapshot_storage=storage,journal=journal,offline=True)
+    supervisor=None
+    try:
+        workspace.__enter__()
+        container=workspace.container
+        def checked(command):
+            result=container.exec_run(command,user='0')
+            if result.exit_code:raise RuntimeError('fixture command failed: '+repr(command)+' '+repr(result.output[-2000:]))
+            return result.output
+        checked(['mkdir','-p','/opt/asb-private','/opt/asb-project','/opt/asb-runtime','/testbed'])
+        checked(['/bin/sh','-c','printf fixture-before > /run/adduser; printf sentinel > /run/other'])
+        task=type('Task',(),{'workspace':workspace,'client':client,'journal':journal,
+                            'artifacts':location,'attempt':identity,'checked':staticmethod(checked)})()
+        paths=stage_auxiliary_tools(task,tools,(0,0))
+        supervisor=IsolatedSnapshot(task,paths,(0,0),['docker'],time.monotonic()+300,
+                                    replay=replay,extra_roots=['/etc','/usr','/var'],typed_entry=True)
+        marker=('import socket; s=socket.socket(socket.AF_UNIX);'
+                's.connect("/opt/asb-private/snapshot.sock");'
+                's.sendall(b"tool-%s:fixture\\n");'
+                'assert s.makefile("rb").readline().strip().isdigit()')
+        if not replay:
+            checked(['python3','-c',marker % 'begin'])
+            checked(['/bin/sh','-c','printf fixture-after > /run/adduser'])
+        checked(['python3','-c',marker % 'end'])
+        if checked(['cat','/run/adduser']) != b'fixture-after':raise AssertionError('wrong entry state')
+        if checked(['cat','/run/other']) != b'sentinel':raise AssertionError('sibling changed')
+        supervisor.close();supervisor=None
+        return location/'snapshot-streams.tar'
+    finally:
+        if supervisor is not None:
+            try:supervisor.abort()
+            except Exception:pass
+        workspace.close();journal.close()
+
+
+try:
+    tape=attempt(False)
+    attempt(True,tape)
+    print('typed_record_and_replay=passed',flush=True)
+finally:
+    client.close()
