@@ -487,10 +487,15 @@ mod tests {
     #[test]
     fn matching_turns_reuse_one_tree_and_remain_raw_verifiable() {
         use crate::collectors::CollectorAdapter;
-        let clock =
-            turns::KernelMonotonicClock::from_recorded_domain("a".repeat(64), 0, 0).unwrap();
+        use sha2::Digest;
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        let _boot = turns::TestBoundaryBoot::new(boot);
+        let clock = turns::KernelMonotonicClock::new(boot, 0, 0).unwrap();
         let witness = turns::MonotonicClockEvidence {
-            boot_domain: "b".repeat(64),
+            boot_domain: format!(
+                "{:x}",
+                sha2::Sha256::digest(format!("asb-turn-boot-v1\0{boot}"))
+            ),
             offset_seconds: 0,
             offset_nanos: 0,
         };
