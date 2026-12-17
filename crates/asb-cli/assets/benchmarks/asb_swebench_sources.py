@@ -184,6 +184,34 @@ def buildx_unavailable(command):
         return True
 
 
+def buildx_command(command, artifacts):
+    """Give elevated Docker only a private Buildx plugin configuration.
+
+    Sudo strips DOCKER_CONFIG. Do not pass the caller's config.json, registry
+    credentials, credential helpers, contexts, or other environment to root.
+    The private directory also prevents root-owned Buildx state from breaking
+    later unprivileged builds in the caller's configuration.
+    """
+    config = os.environ.get("DOCKER_CONFIG")
+    if not config or not os.path.isabs(config) or not command or os.path.basename(command[0]) != "sudo":
+        return command
+    plugin = Path(config) / "cli-plugins" / "docker-buildx"
+    if not plugin.is_file() or not os.access(plugin, os.X_OK):
+        return command
+    try:
+        separator = command.index("--")
+        if separator + 1 >= len(command):
+            raise ValueError("missing Docker executable")
+        private = Path(artifacts) / "buildx-docker-config"
+        private.mkdir(mode=0o700)
+        plugins = private / "cli-plugins"
+        plugins.mkdir(mode=0o700)
+        (plugins / "docker-buildx").symlink_to(plugin)
+    except (OSError, ValueError) as error:
+        raise CatalogError("cannot prepare isolated elevated Buildx configuration; preserve attempt evidence") from error
+    return command[:separator + 2] + ["--config", str(private)] + command[separator + 2:]
+
+
 def arm64_dockerfile(original):
     """Translate only the known pinned x86 task definition to a native ARM build.
 
@@ -242,6 +270,7 @@ def build_image(client, row, dataset, artifacts, attempt, cancelled=None,
     if command is None:
         from asb_docker import docker_command
         command = docker_command()
+    command = buildx_command(command, artifacts)
     tag = "asb-swebench:" + attempt
     labels = journal.declare("images",tag) if journal is not None else {"asb.owner":"asb","asb.attempt":attempt}
     receipt = {"source": "https://github.com/SWE-bench/swe-bench-tasks",

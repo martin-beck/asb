@@ -227,8 +227,16 @@ pub(super) fn write_apparmor_detail_pages(
     let pages = manifest["pages"]
         .as_array()
         .ok_or_else(|| Error::Input("AppArmor detail pages are invalid".into()))?;
-    let mut index_html = String::from(HTML_HEAD);
-    index_html.push_str("<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>li.apparmor-page[hidden]{display:none}</style><label>Filter pages by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned events only</label><ol id=\"event-pages\">");
+    if pages.is_empty() {
+        return Ok(());
+    }
+    let index_path = stage.join(format!("apparmor-details-{row_index}-index.html"));
+    let index_file = fs::File::create(&index_path).map_err(crate::io_error)?;
+    let mut index_html = std::io::BufWriter::new(index_file);
+    index_html
+        .write_all(HTML_HEAD.as_bytes())
+        .map_err(crate::io_error)?;
+    index_html.write_all(b"<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>li.apparmor-page[hidden]{display:none}</style><label>Filter pages by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned events only</label><ol id=\"event-pages\">").map_err(crate::io_error)?;
     for (page_index, page) in pages.iter().enumerate() {
         let filename = format!("page-{:05}.json", page_index + 1);
         let text =
@@ -323,19 +331,13 @@ pub(super) fn write_apparmor_detail_pages(
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        index_html.push_str(&format!(
+        write!(index_html,
             "<li class=\"apparmor-page\" data-turns=\"{}\" data-audit-turns=\"{}\" data-unassigned-turns=\"{}\" data-unassigned-audit-turns=\"{}\" data-audit-count=\"{audit_count}\" data-unassigned-count=\"{unassigned_count}\" data-unassigned-audit-count=\"{unassigned_audit_count}\"><a href=\"apparmor-details-{row_index}-{page_index}.html\">Page {}</a> ({} events, {audit_count} audit)</li>",
             turn_list(&turns), turn_list(&audit_turns), turn_list(&unassigned_turns), turn_list(&unassigned_audit_turns), page_index + 1, events.len()
-        ));
+        ).map_err(crate::io_error)?;
     }
-    index_html.push_str("</ol></main><script>function filterPages(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked,unassigned=document.getElementById('unassigned-filter').checked;document.querySelectorAll('#event-pages li').forEach(row=>{const turns=(unassigned?(audit?row.dataset.unassignedAuditTurns:row.dataset.unassignedTurns):(audit?row.dataset.auditTurns:row.dataset.turns)).split(','),count=unassigned?(audit?row.dataset.unassignedAuditCount:row.dataset.unassignedCount):(audit?row.dataset.auditCount:null);row.hidden=count==='0'||(turn!==''&&!turns.includes(turn));const link=row.querySelector('a'),url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');if(unassigned)url.searchParams.set('unassigned','1');else url.searchParams.delete('unassigned');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterPages);document.getElementById('audit-filter').addEventListener('change',filterPages);document.getElementById('unassigned-filter').addEventListener('change',filterPages);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';document.getElementById('unassigned-filter').checked=params.get('unassigned')==='1';filterPages();</script></body></html>");
-    if !pages.is_empty() {
-        fs::write(
-            stage.join(format!("apparmor-details-{row_index}-index.html")),
-            index_html,
-        )
-        .map_err(crate::io_error)?;
-    }
+    index_html.write_all(b"</ol></main><script>function filterPages(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked,unassigned=document.getElementById('unassigned-filter').checked;document.querySelectorAll('#event-pages li').forEach(row=>{const turns=(unassigned?(audit?row.dataset.unassignedAuditTurns:row.dataset.unassignedTurns):(audit?row.dataset.auditTurns:row.dataset.turns)).split(','),count=unassigned?(audit?row.dataset.unassignedAuditCount:row.dataset.unassignedCount):(audit?row.dataset.auditCount:null);row.hidden=count==='0'||(turn!==''&&!turns.includes(turn));const link=row.querySelector('a'),url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');if(unassigned)url.searchParams.set('unassigned','1');else url.searchParams.delete('unassigned');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterPages);document.getElementById('audit-filter').addEventListener('change',filterPages);document.getElementById('unassigned-filter').addEventListener('change',filterPages);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';document.getElementById('unassigned-filter').checked=params.get('unassigned')==='1';filterPages();</script></body></html>").map_err(crate::io_error)?;
+    index_html.flush().map_err(crate::io_error)?;
     Ok(())
 }
 
@@ -2129,6 +2131,55 @@ mod tests {
         assert!(
             apparmor_event_turns(&serde_json::json!({"turn":null,"adjacent_turns":[]})).is_empty()
         );
+    }
+
+    #[test]
+    fn apparmor_index_streams_many_pages_and_preserves_filter_links() {
+        use sha2::{Digest, Sha256};
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        fs::create_dir_all(&parent).unwrap();
+        let root = crate::fixture_namespace::allocate(&parent, "apparmor-index-").unwrap();
+        let details = root.join("details");
+        fs::create_dir(&details).unwrap();
+        let mut pages = Vec::new();
+        for index in 0..256 {
+            let name = format!("page-{:05}.json", index + 1);
+            let event = serde_json::json!({"id":index+1,"hook_id":0,"turn":null,
+                "adjacent_turns":[index+1,index+2],"attribution":"crosses-turn-boundary","hook":"audit"});
+            let text = serde_json::to_string(&serde_json::json!({"events":[event]})).unwrap();
+            fs::write(details.join(&name), &text).unwrap();
+            pages.push(serde_json::json!({"file":name,"count":1,"sha256":format!("{:x}", Sha256::digest(text.as_bytes()))}));
+        }
+        let document = serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":pages}});
+        write_apparmor_detail_pages(&root, 4, &document).unwrap();
+        let index = fs::read_to_string(root.join("apparmor-details-4-index.html")).unwrap();
+        assert_eq!(index.matches("class=\"apparmor-page\"").count(), 256);
+        assert!(
+            index.contains(
+                "data-turns=\"1,2\" data-audit-turns=\"1,2\" data-unassigned-turns=\"1,2\""
+            )
+        );
+        assert!(index.contains("href=\"apparmor-details-4-255.html\">Page 256"));
+        assert!(index.contains("params.get('unassigned')"));
+        let last = fs::read_to_string(root.join("apparmor-details-4-255.html")).unwrap();
+        assert!(last.contains("href=\"apparmor-details-4-index.html\""));
+        assert!(last.contains("href=\"apparmor-details-4-254.html\""));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn apparmor_index_empty_and_write_failure_do_not_succeed_silently() {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        fs::create_dir_all(&parent).unwrap();
+        let root = crate::fixture_namespace::allocate(&parent, "apparmor-index-error-").unwrap();
+        let empty = serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":[]}});
+        write_apparmor_detail_pages(&root, 1, &empty).unwrap();
+        assert!(!root.join("apparmor-details-1-index.html").exists());
+        let blocked = root.join("apparmor-details-1-index.html");
+        fs::create_dir(&blocked).unwrap();
+        let nonempty = serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":[{}]}});
+        assert!(write_apparmor_detail_pages(&root, 1, &nonempty).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
