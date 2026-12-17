@@ -72,6 +72,15 @@ class SnapshotEntryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'nested filesystem'):
                 self.transfer()
 
+    def test_destination_socket_is_not_deleted(self):
+        (self.source/'adduser').write_text('replacement')
+        destination=self.destination/'adduser'
+        with socket.socket(socket.AF_UNIX) as endpoint:
+            endpoint.bind(str(destination))
+            with self.assertRaisesRegex(ValueError,'unsupported filesystem object'):
+                self.transfer()
+            self.assertTrue(destination.exists())
+
     def test_invalid_name_or_same_parent_fails(self):
         for name in ('', '.', '..', 'a/b', 'a\0b', '*', '?', '[abc]'):
             with self.subTest(name=name), self.assertRaises(ValueError):
