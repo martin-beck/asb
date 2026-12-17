@@ -72,7 +72,7 @@ fn install(
         .stderr(Stdio::null())
         .stdin(Stdio::null());
     let dump = scope.run(dump)?;
-    if !dump.status.success() || write_btf_header(&vmlinux, &dump.stdout).is_err() {
+    if !dump.status.success() || dump.stdout.is_empty() {
         return Err(Error::Io(super::btf_header::failure(
             &bpftool,
             "landlock",
@@ -81,6 +81,12 @@ fn install(
         ))
         .into());
     }
+    write_btf_header(&vmlinux, &dump.stdout).map_err(|error| {
+        Error::Io(format!(
+            "{}: {error}",
+            super::btf_header::failure(&bpftool, "landlock", true, false)
+        ))
+    })?;
     progress(50, crate::install::ProgressStage::Building);
     let architecture = target_arch(std::env::consts::ARCH)?;
     let object = root.join("landlock_core.bpf.o");

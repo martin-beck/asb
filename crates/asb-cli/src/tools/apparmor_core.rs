@@ -164,7 +164,12 @@ fn install(
         ))
         .into());
     }
-    fs::write(root.join("vmlinux.h"), dump.stdout).map_err(crate::io_error)?;
+    fs::write(root.join("vmlinux.h"), dump.stdout).map_err(|error| {
+        Error::Io(format!(
+            "{}: {error}",
+            super::btf_header::failure(&bpftool, "apparmor", true, false)
+        ))
+    })?;
     progress(50, crate::install::ProgressStage::Building);
     let object = root.join("apparmor_core.bpf.o");
     let mut bpf = scope.prepare(&clang, Purpose::Build, "AppArmor CO-RE BPF compilation")?;
