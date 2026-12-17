@@ -561,6 +561,27 @@ class SnapshotServiceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'does not match'):
                 replay_roots(baseline,str(target),[])
 
+    def test_terminal_run_root_replay_requires_the_original_layout(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root = Path(directory).resolve()
+            baseline = root / 'baseline'
+            target = root / 'task'
+            run = root / 'run'
+            adduser = run / 'adduser'
+            baseline.mkdir(); target.mkdir(); adduser.mkdir(parents=True)
+            (baseline / '0').mkdir(); (baseline / '1').mkdir()
+            marker = baseline / '.asb-snapshot-roots.json'
+            marker.write_text(json.dumps([str(target), str(adduser)]))
+            self.assertEqual(replay_roots(baseline, str(target), [str(adduser)]),
+                             [str(target), str(adduser)])
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                replay_roots(baseline, str(target), [str(run)])
+            marker.write_text(json.dumps([str(target), str(run)]))
+            self.assertEqual(replay_roots(baseline, str(target), [str(run)]),
+                             [str(target), str(run)])
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                replay_roots(baseline, str(target), [str(adduser)])
+
     def test_handoff_replay_binds_inferred_roots(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory).resolve();target=root/'task';extra=root/'temporary'
