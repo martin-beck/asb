@@ -105,6 +105,16 @@ class SnapshotEntryTest(unittest.TestCase):
         self.transfer()
         self.assertEqual(self.destination.stat().st_mode & 0o777, 0o755)
 
+    def test_equal_size_and_timestamp_do_not_hide_changed_content(self):
+        selected=self.source/'adduser'
+        selected.write_text('first')
+        self.transfer()
+        timestamp=selected.stat().st_mtime_ns
+        selected.write_text('other')
+        os.utime(selected,ns=(timestamp,timestamp))
+        self.transfer()
+        self.assertEqual((self.destination/'adduser').read_text(),'other')
+
 
 if __name__ == '__main__':
     unittest.main()
