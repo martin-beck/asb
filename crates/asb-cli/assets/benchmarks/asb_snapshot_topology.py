@@ -32,6 +32,31 @@ def regular_files(root):
     return result
 
 
+def tree_inventory(root):
+    """Inventory regular files and directories without following symlinks."""
+    root = Path(root)
+    root_device = root.stat().st_dev
+    files, dirs = {}, {}
+    def fail(error):
+        raise error
+    for directory, names, entries in os.walk(root, followlinks=False, onerror=fail):
+        names.sort(); entries.sort()
+        path = Path(directory)
+        metadata = os.lstat(path)
+        if metadata.st_dev != root_device:
+            raise ValueError('nested filesystem requires separate snapshot handling')
+        if path != root:
+            dirs[path.relative_to(root).as_posix()] = (metadata.st_dev, metadata.st_ino)
+        for name in entries:
+            entry = path / name
+            metadata = os.lstat(entry)
+            if metadata.st_dev != root_device:
+                raise ValueError('nested filesystem requires separate snapshot handling')
+            if stat.S_ISREG(metadata.st_mode):
+                files[entry.relative_to(root).as_posix()] = (metadata.st_dev, metadata.st_ino)
+    return files, dirs
+
+
 def plan_transitions(before, after, replica):
     """Plan regular-file moves and detachments for an in-place sync.
 
