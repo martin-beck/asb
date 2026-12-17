@@ -156,9 +156,13 @@ fn install(
         .stdin(Stdio::null());
     let dump = scope.run(dump)?;
     if !dump.status.success() || dump.stdout.is_empty() {
-        return Err(
-            Error::Io("could not generate AppArmor CO-RE header from kernel BTF".into()).into(),
-        );
+        return Err(Error::Io(super::btf_header::failure(
+            &bpftool,
+            "apparmor",
+            dump.status.success(),
+            dump.stdout.is_empty(),
+        ))
+        .into());
     }
     fs::write(root.join("vmlinux.h"), dump.stdout).map_err(crate::io_error)?;
     progress(50, crate::install::ProgressStage::Building);

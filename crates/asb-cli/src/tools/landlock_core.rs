@@ -73,7 +73,13 @@ fn install(
         .stdin(Stdio::null());
     let dump = scope.run(dump)?;
     if !dump.status.success() || write_btf_header(&vmlinux, &dump.stdout).is_err() {
-        return Err(Error::Io("could not generate a CO-RE header from /sys/kernel/btf/vmlinux; use a kernel with BTF enabled or disable the `landlock` collector".into()).into());
+        return Err(Error::Io(super::btf_header::failure(
+            &bpftool,
+            "landlock",
+            dump.status.success(),
+            dump.stdout.is_empty(),
+        ))
+        .into());
     }
     progress(50, crate::install::ProgressStage::Building);
     let architecture = target_arch(std::env::consts::ARCH)?;
