@@ -767,6 +767,94 @@ fn interrupt_after_principal_exit_never_acknowledges_liveness() {
 }
 
 #[test]
+fn queued_interrupt_after_unreaped_principal_exit_never_acknowledges() {
+    for traced in [false, true] {
+        let root = root();
+        let ready = root.join("ready");
+        let release = root.join("release");
+        let release_guard = ReleaseOnDrop(release.clone());
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let script = format!(
+            "import pathlib,time\npathlib.Path({ready:?}).write_text('ready')\nwhile not pathlib.Path({release:?}).exists(): time.sleep(.005)\n"
+        );
+        let (mut command, route) = command(
+            &binary,
+            "python3",
+            &["-I".into(), "-S".into(), "-c".into(), script],
+        );
+        let _channel = if traced {
+            std::fs::create_dir_all(root.join("native-trace")).unwrap();
+            Some(crate::agents::native_trace::prepare_gate_channel(&mut command, &root).unwrap())
+        } else {
+            None
+        };
+        let mut gate =
+            Admission::with_measured_principal_control(route.validate_gate(&mut command).unwrap())
+                .unwrap()
+                .spawn()
+                .unwrap();
+        let principal = gate.start_measured_principal().unwrap();
+        gate.resume_measured_principal(principal).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "principal not ready, traced={traced}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(unsafe { libc::kill(gate.id() as i32, libc::SIGSTOP) }, 0);
+        loop {
+            let status = std::fs::read_to_string(format!("/proc/{}/status", gate.id())).unwrap();
+            if status.lines().any(|line| {
+                line.starts_with("State:") && line.split_whitespace().nth(1) == Some("T")
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "guardian did not stop, traced={traced}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        gate.interrupt_principal(deadline).unwrap();
+        std::fs::write(&release, "release").unwrap();
+        loop {
+            let status = std::fs::read_to_string(format!("/proc/{principal}/status")).unwrap();
+            if status.lines().any(|line| {
+                line.starts_with("State:") && line.split_whitespace().nth(1) == Some("Z")
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "principal did not become a zombie, traced={traced}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(unsafe { libc::kill(gate.id() as i32, libc::SIGCONT) }, 0);
+        while gate.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "guardian did not settle, traced={traced}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!gate.interruption_acknowledged(), "traced={traced}");
+        assert!(gate.principal_exit().unwrap().status().success());
+        drop(gate);
+        drop(release_guard);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn failed_keeper_creation_never_spawns_a_launcher() {
     let scope = test_support::Scope::new();
     test_support::set_creation_failure(true);
