@@ -43,6 +43,96 @@ class HarborTests(unittest.TestCase):
             self.assertEqual(calls,["stop"])
             self.assertEqual(task.workspace.cleanup_status,"cleanup_failed")
 
+    def test_retained_legacy_entry_keeps_stopped_owned_container(self):
+        for with_journal in (True,False):
+            with self.subTest(with_journal=with_journal), tempfile.TemporaryDirectory() as directory:
+                task = subject.HarborTask(Mock(),"catalog","instance",Path(directory))
+                container=object()
+                task.workspace = SimpleNamespace(container=container,cleanup_status="pending",join_held_executions=Mock())
+                calls = []
+                class Environment:
+                    async def prepare_logs_for_host(self):calls.append("logs")
+                    async def _run_docker_compose_command(self,arguments):calls.append(arguments[0])
+                task.environment = Environment()
+                task._retained_snapshot = SimpleNamespace(
+                    finish_retained=lambda:calls.append("snapshot"),legacy_root_preservation_required=True)
+                task.journal = (SimpleNamespace(preserve=lambda _client:calls.append("preserve"),close=lambda:None)
+                                if with_journal else None)
+                if with_journal:
+                    task.__exit__(None,None,None)
+                    self.assertEqual(calls,["logs","stop","snapshot","preserve"])
+                    self.assertEqual(task.workspace.cleanup_status,"stopped-preserved")
+                else:
+                    with self.assertRaisesRegex(ExecutionError,"container to be preserved"):
+                        task.__exit__(None,None,None)
+                    self.assertEqual(calls,["logs","stop","snapshot"])
+                    self.assertEqual(task.workspace.cleanup_status,"cleanup_failed")
+                self.assertIs(task.workspace.container,container)
+
+    def test_retained_legacy_preservation_failure_does_not_remove_container(self):
+        with tempfile.TemporaryDirectory() as directory:
+            task = subject.HarborTask(Mock(),"catalog","instance",Path(directory))
+            task.workspace = SimpleNamespace(container=object(),cleanup_status="pending",join_held_executions=Mock())
+            calls = []
+            class Environment:
+                async def prepare_logs_for_host(self):pass
+                async def _run_docker_compose_command(self,arguments):calls.append(arguments[0])
+            task.environment = Environment()
+            task._retained_snapshot = SimpleNamespace(finish_retained=lambda:None,
+                legacy_root_preservation_required=True)
+            task.journal = SimpleNamespace(preserve=Mock(side_effect=ExecutionError("preservation failed")),close=lambda:None)
+            with self.assertRaisesRegex(ExecutionError,"preservation failed"):
+                task.__exit__(None,None,None)
+            self.assertEqual(calls,["stop"])
+            self.assertEqual(task.workspace.cleanup_status,"cleanup_failed")
+
+    def test_ambiguous_legacy_prepare_blocks_explicit_close_removal(self):
+        for with_journal in (True,False):
+            with self.subTest(with_journal=with_journal), tempfile.TemporaryDirectory() as directory:
+                task = subject.HarborTask(Mock(),"catalog","instance",Path(directory))
+                task.workspace = SimpleNamespace(container=object(),cleanup_status="pending",join_held_executions=Mock())
+                task._asb_legacy_root_ambiguous='.asb-legacy-'+'a'*32
+                calls=[]
+                class Environment:
+                    async def prepare_logs_for_host(self):calls.append('logs')
+                    async def _run_docker_compose_command(self,arguments):calls.append(arguments[0])
+                task.environment=Environment()
+                task.journal=(SimpleNamespace(preserve=lambda _client:calls.append('preserve'),close=lambda:None)
+                              if with_journal else None)
+                if with_journal:
+                    task.__exit__(None,None,None)
+                    self.assertEqual(calls,['logs','preserve'])
+                    self.assertEqual(task.workspace.cleanup_status,'stopped-preserved')
+                else:
+                    with self.assertRaisesRegex(ExecutionError,'container to be preserved'):
+                        task.__exit__(None,None,None)
+                    self.assertEqual(calls,['logs'])
+                    self.assertEqual(task.workspace.cleanup_status,'cleanup_failed')
+
+    def test_prepare_receipt_failures_preserve_on_production_close(self):
+        import asb_snapshot_control
+        for outcome in ('transport','nonzero','malformed'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                task=subject.HarborTask(Mock(),"catalog","instance",Path(directory))
+                calls=[]
+                class Environment:
+                    async def prepare_logs_for_host(self):calls.append('logs')
+                    async def _run_docker_compose_command(self,arguments):calls.append(arguments[0])
+                task.environment=Environment()
+                task.workspace=SimpleNamespace(container=object(),cleanup_status='pending',join_held_executions=Mock())
+                task.journal=SimpleNamespace(preserve=lambda _client:calls.append('preserve'),close=lambda:None)
+                isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+                isolated.python='/private/python';isolated.legacy_root=None;isolated.task=task
+                def execute(_args,**_kwargs):
+                    if outcome == 'transport':raise OSError('fixture transport lost')
+                    return SimpleNamespace(exit_code=int(outcome == 'nonzero'),output=b'not-json')
+                with patch.object(isolated,'_check_generation'):
+                    with self.assertRaises((ExecutionError,OSError)):
+                        isolated._prepare_legacy_root(SimpleNamespace(exec_run=execute))
+                task.__exit__(None,None,None)
+                self.assertEqual(calls,['logs','preserve'])
+                self.assertEqual(task.workspace.cleanup_status,'stopped-preserved')
+
     def test_interrupted_retained_snapshot_settles_before_general_preservation(self):
         with tempfile.TemporaryDirectory() as directory:
             task = subject.HarborTask(Mock(),"catalog","instance",Path(directory))

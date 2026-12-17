@@ -23,6 +23,20 @@ _MARKER = re.compile(rb'tool-(begin|end):([A-Za-z0-9_-]{1,80})(?::([0-9]+):([0-9
 # bounded wait turns a genuine ordering divergence into a repairable replay
 # failure rather than an hours-long silent timeout.
 REPLAY_ORDER_WAIT_SECONDS = 30
+MAX_PROGRESS_BOUNDARIES = 4096
+
+
+def _replay_progress(position, phase, elapsed_ns=None):
+    """Best-effort bounded diagnostics; never emit marker identities or data."""
+    if position >= MAX_PROGRESS_BOUNDARIES:
+        return
+    event = {'event':'snapshot-replay-progress','boundary':position + 1,'phase':phase}
+    if elapsed_ns is not None:
+        event['elapsed_ms'] = max(0,elapsed_ns // 1_000_000)
+    try:
+        print(json.dumps(event,separators=(',',':')),file=sys.stderr,flush=True)
+    except (OSError,ValueError):
+        pass
 
 
 def snapshot_sync_command(program):
@@ -44,7 +58,7 @@ def snapshot_sync_command(program):
 
 
 class SnapshotService:
-    def __init__(self, workspace, store, command, snapshot=None, boundary=None):
+    def __init__(self, workspace, store, command, snapshot=None, boundary=None, before_snapshot=None):
         self.workspace = Path(workspace)
         self.store = Path(store)
         self.command = list(command)
@@ -61,6 +75,7 @@ class SnapshotService:
         self.events = (self.store / 'markers.jsonl').open('x', encoding='utf-8', buffering=1)
         self.snapshot = snapshot or self._snapshot
         self.boundary = boundary or nullcontext
+        self.before_snapshot = before_snapshot
         try:
             self._capture('baseline', None)
         except BaseException:
@@ -80,6 +95,7 @@ class SnapshotService:
         sequence = self.sequence + 1
         target = self.store / f'snapshot-{sequence:08d}'
         with self.boundary() as guard:
+            if self.before_snapshot is not None:self.before_snapshot(guard)
             self.snapshot(target)
             if guard is not None:guard.check()
         entry = {'sequence': sequence, 'kind': kind, 'alias': alias, 'snapshot': target.name}
@@ -237,11 +253,12 @@ class SnapshotApplier:
         self.workspace = Path(workspace)
         self.command = list(rsync_command)
         self.previous = 1
+        self.previous_inventory = None
         if not self.command or not self.workspace.is_dir():
             raise ValueError('snapshot replay workspace or sync command is unavailable')
 
     def __call__(self, sequence):
-        from asb_snapshot_topology import (regular_files, directories,
+        from asb_snapshot_topology import (tree_inventory,
                                            plan_tree_transitions, apply_tree_transitions)
         if sequence != self.previous + 1:
             raise ValueError('snapshot replay sequence is out of order')
@@ -249,10 +266,9 @@ class SnapshotApplier:
         after = self.store / f'snapshot-{sequence:08d}'
         if not before.is_dir() or not after.is_dir():
             raise ValueError('snapshot replay image is unavailable')
-        before_files, after_files = regular_files(before), regular_files(after)
-        replica_files = regular_files(self.workspace)
-        before_dirs, after_dirs = directories(before), directories(after)
-        replica_dirs = directories(self.workspace)
+        before_files, before_dirs = self.previous_inventory or tree_inventory(before)
+        after_files, after_dirs = tree_inventory(after)
+        replica_files, replica_dirs = tree_inventory(self.workspace)
         # A native file-writing tool may have already created the exact file
         # represented by this boundary. Account for those additions while
         # retaining the ordinary before-state and topology checks for every
@@ -300,6 +316,7 @@ class SnapshotApplier:
         except subprocess.SubprocessError as error:
             raise RuntimeError('snapshot replay sync command did not complete; workspace may be partially updated') from error
         self.previous = sequence
+        self.previous_inventory = (after_files, after_dirs)
 
     def apply_final(self):
         """Apply the recorded post-agent snapshot after all tool boundaries."""
@@ -312,7 +329,8 @@ class SnapshotReplay:
     The caller owns snapshot verification, initial workspace restoration and
     the actual application mechanism. This protocol is an offline prototype.
     """
-    def __init__(self, boundaries, apply, order_wait_seconds=REPLAY_ORDER_WAIT_SECONDS, finalize=None, boundary=None):
+    def __init__(self, boundaries, apply, order_wait_seconds=REPLAY_ORDER_WAIT_SECONDS, finalize=None, boundary=None,
+                 after_apply=None):
         self.boundaries = list(boundaries)
         if any(not isinstance(item, tuple) or len(item) != 2 or
                not isinstance(item[0], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', item[0]) or
@@ -325,6 +343,7 @@ class SnapshotReplay:
         self.apply = apply
         self.finalize = finalize
         self.boundary = boundary or nullcontext
+        self.after_apply = after_apply
         self.order_wait_seconds = order_wait_seconds
         self.position = 0
         self.waiting = {}
@@ -357,14 +376,23 @@ class SnapshotReplay:
                         raise TimeoutError('snapshot replay boundary order did not converge before its deadline')
                     self.changed.wait(remaining)
                 sequence = self.boundaries[self.position][1]
+                started = time.monotonic_ns()
+                _replay_progress(self.position,'freeze-start')
                 try:
                     with self.boundary() as guard:
+                        frozen = time.monotonic_ns()
+                        _replay_progress(self.position,'apply-start',frozen-started)
                         self.apply(sequence)
+                        if self.after_apply is not None:self.after_apply(guard)
                         if guard is not None:guard.check()
+                        applied = time.monotonic_ns()
+                        _replay_progress(self.position,'thaw-start',applied-frozen)
                 except BaseException:
+                    _replay_progress(self.position,'failed',time.monotonic_ns()-started)
                     self.failed = True
                     self.changed.notify_all()
                     raise
+                _replay_progress(self.position,'completed',time.monotonic_ns()-started)
                 self.position += 1
                 self.changed.notify_all()
                 return sequence
@@ -390,6 +418,7 @@ class SnapshotReplay:
                 try:
                     with self.boundary() as guard:
                         self.finalize()
+                        if self.after_apply is not None:self.after_apply(guard)
                         if guard is not None:guard.check()
                 except BaseException:
                     self.failed = True
