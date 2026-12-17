@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT/'crates/asb-cli/assets/benchmarks'))
-from asb_snapshot_entry import transfer_entry
+from asb_snapshot_entry import transfer_entry, prepare_legacy_root, restore_legacy_root
 
 
 @unittest.skipUnless(shutil.which('rsync'), 'rsync is required')
@@ -123,6 +123,61 @@ class SnapshotEntryTest(unittest.TestCase):
         os.utime(selected,ns=(timestamp,timestamp))
         self.transfer()
         self.assertEqual((self.destination/'adduser').read_text(),'other')
+
+    def test_legacy_root_restores_file_symlink_directory_and_missing(self):
+        backup='.asb-legacy-'+'a'*32
+        selected=self.source/'adduser'
+        for kind in ('file','symlink','directory','missing'):
+            with self.subTest(kind=kind):
+                if kind == 'file':selected.write_text('original')
+                if kind == 'symlink':selected.symlink_to('../unrelated-secret')
+                if kind == 'directory':selected.mkdir()
+                receipt=prepare_legacy_root(self.source,backup)
+                self.assertTrue(selected.is_dir())
+                restore_legacy_root(self.source,backup,receipt)
+                if kind == 'file':
+                    self.assertEqual(selected.read_text(),'original');selected.unlink()
+                elif kind == 'symlink':
+                    self.assertEqual(os.readlink(selected),'../unrelated-secret');selected.unlink()
+                elif kind == 'directory':selected.rmdir()
+                else:self.assertFalse(os.path.lexists(selected))
+                self.assertFalse(os.path.lexists(self.source/backup))
+
+    def test_legacy_root_preserves_original_if_target_is_modified(self):
+        backup='.asb-legacy-'+'a'*32
+        selected=self.source/'adduser';selected.write_text('original')
+        receipt=prepare_legacy_root(self.source,backup)
+        (selected/'unexpected').write_text('keep')
+        with self.assertRaises(OSError):restore_legacy_root(self.source,backup,receipt)
+        self.assertEqual((self.source/backup).read_text(),'original')
+        self.assertEqual((selected/'unexpected').read_text(),'keep')
+
+    def test_legacy_root_rejects_existing_backup_and_nested_mount(self):
+        backup='.asb-legacy-'+'a'*32
+        selected=self.source/'adduser';selected.write_text('original')
+        (self.source/backup).write_text('do not replace')
+        with self.assertRaisesRegex(ValueError,'backup already exists'):
+            prepare_legacy_root(self.source,backup)
+        self.assertEqual((self.source/backup).read_text(),'do not replace')
+        (self.source/backup).unlink()
+        with patch('asb_snapshot_entry._mount_id',side_effect=[10,11]):
+            with self.assertRaisesRegex(ValueError,'nested filesystem'):
+                prepare_legacy_root(self.source,backup)
+        self.assertEqual(selected.read_text(),'original')
+
+    def test_legacy_root_retains_original_when_backup_or_mount_changes(self):
+        backup='.asb-legacy-'+'a'*32
+        selected=self.source/'adduser';selected.write_text('original')
+        receipt=prepare_legacy_root(self.source,backup)
+        with patch('asb_snapshot_entry._mount_id',side_effect=[10,11]):
+            with self.assertRaisesRegex(ValueError,'nested filesystem'):
+                restore_legacy_root(self.source,backup,receipt)
+        self.assertEqual((self.source/backup).read_text(),'original')
+        moved=self.source/'moved';(self.source/backup).rename(moved)
+        (self.source/backup).write_text('replacement')
+        with self.assertRaisesRegex(RuntimeError,'backup changed'):
+            restore_legacy_root(self.source,backup,receipt)
+        self.assertEqual(moved.read_text(),'original')
 
 
 if __name__ == '__main__':

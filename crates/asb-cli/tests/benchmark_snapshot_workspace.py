@@ -14,7 +14,9 @@ from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'crates/asb-cli/assets/benchmarks'))
-from asb_snapshot_workspace import SnapshotWorkspace, configure_loop
+from asb_snapshot_workspace import (SnapshotWorkspace, configure_loop,
+                                    has_typed_entry_layout, write_typed_entry_layout,
+                                    reconcile_workload_entry_roots)
 
 SCRATCH=ROOT/'target/snapshot-workspace-tests'
 SCRATCH.mkdir(parents=True,exist_ok=True)
@@ -32,6 +34,35 @@ class WorkspaceTest(unittest.TestCase):
                                                                          st_rdev=os.makedev(7,int(node.name[4:]))))
         self.node = self.node_patch.start()
         self.addCleanup(self.node_patch.stop)
+
+    def test_typed_entry_layout_is_explicit_and_rejects_malformed_metadata(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory)
+            self.assertFalse(has_typed_entry_layout(root))
+            (root/'.asb-entry').mkdir()
+            write_typed_entry_layout(root)
+            self.assertTrue(has_typed_entry_layout(root))
+            marker=root/'.asb-snapshot-entry.json'
+            marker.write_text('{"schema_version":1,"path":"/run","storage":".asb-entry"}')
+            with self.assertRaisesRegex(ValueError,'unsupported'):
+                has_typed_entry_layout(root)
+            marker.write_text('{"schema_version":true,"path":"/run/adduser","storage":".asb-entry"}')
+            with self.assertRaisesRegex(ValueError,'unsupported'):
+                has_typed_entry_layout(root)
+            marker.unlink()
+            marker.symlink_to(root/'.asb-entry')
+            with self.assertRaisesRegex(ValueError,'malformed'):
+                has_typed_entry_layout(root)
+
+    def test_workload_entry_layout_negotiation_preserves_legacy_order(self):
+        requested=['/task','/etc','/usr','/var','/tmp']
+        legacy=['/task','/etc','/usr','/var','/run/adduser','/tmp']
+        self.assertEqual(reconcile_workload_entry_roots(legacy,requested,False),legacy)
+        self.assertEqual(reconcile_workload_entry_roots(requested,requested,True),requested)
+        for recorded,typed in ((legacy,True),(['/task','/etc','/tmp'],False),
+                               (['/task','/etc','/usr','/var','/run','/tmp'],False)):
+            with self.subTest(recorded=recorded,typed=typed),self.assertRaises(ValueError):
+                reconcile_workload_entry_roots(recorded,requested,typed)
 
     def test_loop_configuration_atomically_enables_autoclear(self):
         self.loop_patch.stop()

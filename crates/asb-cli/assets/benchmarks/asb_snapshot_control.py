@@ -533,7 +533,9 @@ def _cleanup_actions(actions):
 
 
 def _namespace_copy_options(target, mount_target, delete):
-    options=['-aHAX'] + (['--delete'] if delete else [])
+    # Docker bind-mounts individual files under /etc; replacing those files by
+    # rename fails with EBUSY. Final handoff must update their existing inodes.
+    options=['-aHAX'] + (['--delete','--inplace','--checksum'] if delete else [])
     try:
         scratch=PurePosixPath(mount_target).relative_to(PurePosixPath(target))
     except ValueError:
@@ -544,10 +546,12 @@ def _namespace_copy_options(target, mount_target, delete):
     return options
 
 
-def _namespace_copy(argv, delete=False):
+def _namespace_copy(argv, delete=False, entry=None):
     if len(argv) not in (4,6):
         raise ValueError('invalid snapshot namespace copy request')
     source_pid,target_pid,source,target=argv[:4]
+    if entry is not None and entry != 'adduser':
+        raise ValueError('invalid snapshot namespace entry')
     source_start,target_start=(map(int,argv[4:]) if len(argv)==6 else (None,None))
     if not (source_pid.isdigit() and target_pid.isdigit() and int(source_pid)>1 and int(target_pid)>1
             and source.startswith('/') and target.startswith('/') and '..' not in PurePosixPath(source).parts
@@ -576,6 +580,15 @@ def _namespace_copy(argv, delete=False):
             fd=os.open(path.lstrip('/'),os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,dir_fd=root)
             descriptors.append(fd)
         source_fd,target_fd=descriptors[1],descriptors[3]
+        if entry is not None:
+            from asb_snapshot_entry import _descriptor_mount_id, _validate_tree
+            for descriptor in (source_fd,target_fd):
+                selected=Path(f'/proc/self/fd/{descriptor}')/entry
+                try:selected.lstat()
+                except FileNotFoundError:continue
+                try:_validate_tree(selected,os.fstat(descriptor).st_dev,_descriptor_mount_id(descriptor))
+                except FileNotFoundError:
+                    raise ValueError('snapshot entry changed while being inspected') from None
         namespace=os.open(f'/proc/{target_pid}/ns/mnt',os.O_RDONLY | os.O_CLOEXEC)
         descriptors.append(namespace)
         root_fd=os.open(f'/proc/{target_pid}/root',os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -622,13 +635,15 @@ def _namespace_copy(argv, delete=False):
             raise OSError(ctypes.get_errno(),os.strerror(ctypes.get_errno()))
         data_mounted=True
         os.chroot(mount_target);os.chdir('/')
-        options=_namespace_copy_options(target,mount_target,delete)
+        options=(_namespace_copy_options(target,mount_target,delete) if entry is None else
+                 ['-aHAX','--checksum','--delete','--delete-missing-args','--force','--one-file-system'])
         parent=os.getpid()
         # Destination-side rsync must have a reachable cwd even when the
         # source and destination belong to unrelated container namespaces.
         result=subprocess.run([f'/.asb-copy-proc/{parent}/fd/{host_root}/{loader}',
                                f'/.asb-copy-proc/{parent}/fd/{host_root}/usr/bin/rsync',*options,
-                               f'/.asb-copy-proc/{parent}/fd/{source_fd}/.','/data'],
+                               f'/.asb-copy-proc/{parent}/fd/{source_fd}/'+(entry or '.'),
+                               '/data/' if entry is not None else '/data'],
                               pass_fds=(source_fd,target_fd),stdin=null,
                               stdout=null,timeout=600,check=False,
                               env={'LD_LIBRARY_PATH':f'/.asb-copy-proc/{parent}/fd/{host_root}/lib/{libdir}:/.asb-copy-proc/{parent}/fd/{host_root}/usr/lib/{libdir}'})
@@ -683,6 +698,7 @@ if __name__ == '__main__':
     elif sys.argv[1:2] == ['--bind']:_namespace_bind(sys.argv[2:])
     elif sys.argv[1:2] == ['--copy']:_namespace_copy(sys.argv[2:])
     elif sys.argv[1:2] == ['--copy-final']:_namespace_copy(sys.argv[2:], delete=True)
+    elif sys.argv[1:2] == ['--copy-entry']:_namespace_copy(sys.argv[2:], entry='adduser')
     else:_namespace_mount(sys.argv[1:])
 
 
@@ -1065,11 +1081,12 @@ def check_custody(container, initial, processes, python, command):
 
 class IsolatedSnapshot:
     """Keep Btrfs history in an owned container, exposing live roots only."""
-    def __init__(self,task,tools,owner,docker_command,deadline,replay=False,extra_roots=(),target='/testbed'):
+    def __init__(self,task,tools,owner,docker_command,deadline,replay=False,extra_roots=(),target='/testbed',typed_entry=False):
         if os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') != '1':
             raise ExecutionError('isolated snapshot custody requires explicit experimental opt-in')
         from asb_resources import owned_resource
         self.task,self.command,self.replay=task,list(docker_command),replay
+        self.typed_entry=typed_entry
         self.roots=(target,*extra_roots)
         self.initial=container_generation(task.workspace.container)
         self.initial_ticks=_process_start_ticks(self.initial[0])
@@ -1078,6 +1095,8 @@ class IsolatedSnapshot:
         self.awaiting_task_cleanup=False
         self.freeze_server=self.freeze_thread=None
         self.mounted=[]
+        self.legacy_root=None
+        self.legacy_root_outcome=None
         self.log=os.fdopen(os.open(task.artifacts/'snapshot-supervisor.log',
                                   os.O_WRONLY | os.O_CREAT | os.O_EXCL,0o600),'wb')
         self.scope_path=task.artifacts/'snapshot-scope.json'
@@ -1110,13 +1129,18 @@ class IsolatedSnapshot:
                 # AF_UNIX paths are limited to 107 bytes; the proc-fd alias
                 # binds into the same owned directory without truncation.
                 self.freeze_server=FreezeServer(f'/proc/self/fd/{storage_fd}/freeze-control.sock',
-                                                task_group,self._check_generation)
+                                                task_group,self._check_generation,
+                                                entry_transfer=self._transfer_entry if typed_entry else None)
             finally:os.close(storage_fd)
             self.freeze_thread=threading.Thread(target=self.freeze_server.serve_forever,daemon=True)
             self.freeze_thread.start()
             setup=self.sidecar.exec_run(['/bin/mkdir','-p','/opt/asb-private','/asb-snapshot-storage/source/0'],user='0')
             if setup.exit_code:raise ExecutionError('snapshot custody preparation failed')
             self._copy_runtime(container)
+            if replay and typed_entry:
+                upload(container,'/opt/asb-private',[
+                    ('asb_snapshot_entry.py',(Path(__file__).parent/'asb_snapshot_entry.py').read_bytes(),0o600)],
+                    temporary_dir=task.artifacts,owner=(0,0))
             self.baseline_path = task.submission_git_dir() if hasattr(task, 'submission_git_dir') else None
             if self.baseline_path:
                 self._transfer_baseline(container, self.sidecar, self.baseline_path,
@@ -1137,6 +1161,7 @@ class IsolatedSnapshot:
                 '--freeze-socket','/asb-snapshot-storage/freeze-control.sock',
                 '--btrfs',tools['btrfs'],'--mkfs',tools['mkfs.btrfs'],'--rsync',tools['rsync']]
             if replay:args += ['--replay-archive','/asb-snapshot-storage/workspace-snapshots.tar']
+            if typed_entry:args += ['--typed-entry']
             for root in extra_roots:args += ['--extra-root',root]
             self.process=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log)
             with selectors.DefaultSelector() as selector:
@@ -1146,24 +1171,36 @@ class IsolatedSnapshot:
                 ready=self.process.stdout.readline(65537)
             if len(ready)>65536 or not ready.startswith(b'READY:'):
                 raise ExecutionError('snapshot custody preparation failed; inspect snapshot-supervisor.log')
-            names=json.loads(ready[6:])
+            layout=json.loads(ready[6:])
+            if (not isinstance(layout,dict) or set(layout) != {'roots','typed_entry'}
+                    or type(layout['typed_entry']) is not bool):
+                raise ExecutionError('snapshot custody returned invalid task roots')
+            names=layout['roots']
             if not isinstance(names,list) or not names or names[0] != target or len(names)>64:
                 raise ExecutionError('snapshot custody returned invalid task roots')
+            self.typed_entry=layout['typed_entry']
             self.roots=tuple(names)
+            self.audit_roots=(*self.roots, '/run/adduser') if self.typed_entry else self.roots
             self._check_generation()
             if not replay:
-                self.mutation_baseline=capture_mutation_baseline(self.command,container.id,self.roots)
+                self.mutation_baseline=capture_mutation_baseline(self.command,container.id,self.audit_roots)
                 self.runtime_identity_key=secrets.token_bytes(32)
                 self.runtime_identity_witness=_new_identity_witness()
                 self.runtime_identity=runtime_identity(self.command,container.id,self.runtime_identity_key,self.runtime_identity_witness)
             for index,path in enumerate(self.roots):
                 source='/asb-snapshot-storage/snapshot/live'
                 if len(self.roots)>1:source += '/'+str(index)
+                if replay and typed_entry and not self.typed_entry and path == '/run/adduser':
+                    self._prepare_legacy_root(container)
                 result=container.exec_run(['/usr/bin/stat','-Lc','%F',path],user='0')
                 if result.exit_code or result.output.strip()!=b'directory':
                     raise ExecutionError('snapshot target root is not an existing directory')
                 self._helper(str(self.side_initial[0]),str(self.initial[0]),source,path,
                              mounted_path=path)
+            if replay and self.typed_entry:
+                with PrivilegedFrozenTask(task_group) as guard:
+                    self._transfer_entry(True)
+                    guard.check()
             result=container.exec_run(['/bin/sh','-c','test ! -e /opt/asb-private/snapshot.sock && touch /opt/asb-private/snapshot.sock'],user='0')
             if result.exit_code:raise ExecutionError('snapshot marker mount point is unavailable')
             self._helper(str(self.side_initial[0]),str(self.initial[0]),
@@ -1190,6 +1227,55 @@ class IsolatedSnapshot:
             files.append((name,(Path(__file__).parent/name).read_bytes(),0o600))
         upload(self.sidecar,'/opt/asb-private',files,temporary_dir=self.task.artifacts,owner=(0,0))
 
+    def _prepare_legacy_root(self,container):
+        backup='.asb-legacy-'+secrets.token_hex(16)
+        self._check_generation()
+        # A transport failure can hide a successful rename. Keep the known
+        # backup identity on the owner until an exact restore is confirmed.
+        self.task._asb_legacy_root_ambiguous=backup
+        result=container.exec_run([self.python,'-B','-S','/opt/asb-private/asb_snapshot_entry.py',
+                                   'prepare',backup,'-'],user='0')
+        if result.exit_code:
+            raise ExecutionError('legacy snapshot root could not be prepared; original entry retained')
+        try:
+            receipt=json.loads(result.output)
+            if not isinstance(receipt,dict) or receipt.get('kind') not in ('missing','directory','preserved'):
+                raise ValueError('invalid receipt')
+        except (ValueError,TypeError):
+            raise ExecutionError('legacy snapshot root preparation is ambiguous; preserve the task container') from None
+        self.legacy_root=(backup,receipt)
+        self._check_generation()
+
+    def _restore_legacy_root(self):
+        if self.legacy_root is None:return
+        container=self.task.workspace.container
+        container.reload()
+        state=container.attrs.get('State',{})
+        if state.get('Running') is False:
+            kind=self.legacy_root[1]['kind']
+            self.legacy_root_preservation_required=kind == 'preserved'
+            self.legacy_root_outcome=('task-stopped-original-entry-container-preservation-required'
+                                      if self.legacy_root_preservation_required else
+                                      'task-stopped-no-original-entry-to-preserve')
+            self.legacy_root=None
+            return
+        self._check_task_generation()
+        backup,receipt=self.legacy_root
+        result=container.exec_run([
+            self.python,'-B','-S','/opt/asb-private/asb_snapshot_entry.py','restore',backup,
+            json.dumps(receipt,separators=(',',':'))],user='0')
+        if result.exit_code:
+            raise ExecutionError('legacy snapshot root cleanup failed; preserve the task container and original entry')
+        self.legacy_root=None
+        self.legacy_root_outcome='restored'
+        self.task._asb_legacy_root_ambiguous=None
+
+    def _transfer_entry(self,restore):
+        source_pid,target_pid=(self.side_initial[0],self.initial[0]) if restore else (self.initial[0],self.side_initial[0])
+        source,target=(('/asb-snapshot-storage/snapshot/live/.asb-entry','/run') if restore else
+                       ('/run','/asb-snapshot-storage/snapshot/live/.asb-entry'))
+        self._helper('--copy-entry',str(source_pid),str(target_pid),source,target)
+
     def _write_scope(self,complete,cleanup=False):
         payload={'schema_version':1,'scope':'experimental-ordered-filesystem-state',
                  'status':('settled' if cleanup else 'snapshot-settled-cleanup-pending') if complete else 'pending',
@@ -1199,6 +1285,8 @@ class IsolatedSnapshot:
                             'no-in-flight-asynchronous-writes'],
                  'not_restored':['arbitrary-open-file-descriptors','memory-mappings'],
                        'equivalence':'requires-independent-per-trial-verification'}
+        if getattr(self,'legacy_root_outcome',None) is not None:
+            payload['legacy_root_cleanup']=self.legacy_root_outcome
         temporary=self.scope_path.with_name(self.scope_path.name+'.tmp')
         with os.fdopen(os.open(temporary,os.O_WRONLY | os.O_CREAT | os.O_EXCL,0o600),'w',encoding='utf-8') as evidence:
             json.dump(payload,evidence,sort_keys=True);evidence.write('\n')
@@ -1224,7 +1312,7 @@ class IsolatedSnapshot:
             before = self._path_identity(self.initial[0],mounted_path,self.initial_ticks)
             pending = (source,before)
         extra=(str(self.initial_ticks),) if unmounting else (
-            (str(self.side_ticks),str(self.initial_ticks)) if args[0] == str(self.side_initial[0]) or args[0] == '--copy-final'
+            (str(self.side_ticks),str(self.initial_ticks)) if args[0] == str(self.side_initial[0]) or args[0] == '--copy-final' or (args[0] == '--copy-entry' and args[1] == str(self.side_initial[0]))
             else (str(self.initial_ticks),str(self.side_ticks)))
         try:
             process=subprocess.run(['sudo','-n',sys.executable,str(Path(__file__)),*args,*extra],stdin=subprocess.DEVNULL,
@@ -1319,7 +1407,9 @@ class IsolatedSnapshot:
 
     def abort(self):
         try:
-            try:self._unmount()
+            try:
+                self._unmount()
+                self._restore_legacy_root()
             finally:
                 if self.process is not None and self.process.poll() is None:
                     self.process.stdin.close()
@@ -1351,6 +1441,9 @@ class IsolatedSnapshot:
                 raise ExecutionError('snapshot workspace did not settle; inspect snapshot-supervisor.log')
             if not deferred:
                 for index,path in enumerate(self.roots):
+                    if (path == '/run/adduser' and self.legacy_root is not None
+                            and self.legacy_root[1]['kind'] != 'directory'):
+                        continue
                     source='/asb-snapshot-storage/snapshot/live'
                     if len(self.roots)>1:source += '/'+str(index)
                     self._helper('--copy-final',str(self.side_initial[0]),str(self.initial[0]),source,path)
@@ -1359,7 +1452,7 @@ class IsolatedSnapshot:
                     raise ExecutionError('snapshot workspace cleanup did not settle')
                 self.process=None
             if not self.replay:
-                require_captured_container_state(self.command,self.task.workspace.container.id,self.roots,'changed',self.mutation_baseline)
+                require_captured_container_state(self.command,self.task.workspace.container.id,self.audit_roots,'changed',self.mutation_baseline)
                 require_runtime_identity(self.command,self.task.workspace.container.id,self.runtime_identity,self.runtime_identity_key,self.runtime_identity_witness)
                 destination=self.task.workspace.snapshot_storage/'snapshot-streams'
                 with tarfile.open(self.task.artifacts/'snapshot-streams.tar','x') as archive:
