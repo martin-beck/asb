@@ -62,6 +62,13 @@ fn command(gate: &Path, program: &str, args: &[String]) -> (Command, crate::laun
 
 struct ReleaseOnDrop(std::path::PathBuf);
 
+struct ResumeOnDrop(u32);
+impl Drop for ResumeOnDrop {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0 as i32, libc::SIGCONT) };
+    }
+}
+
 #[test]
 fn cancelled_controller_can_finish_owned_resource_cleanup() {
     let scope = test_support::Scope::new();
@@ -810,6 +817,7 @@ fn queued_interrupt_after_unreaped_principal_exit_never_acknowledges() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(unsafe { libc::kill(gate.id() as i32, libc::SIGSTOP) }, 0);
+        let resume_guard = ResumeOnDrop(gate.id());
         loop {
             let status = std::fs::read_to_string(format!("/proc/{}/status", gate.id())).unwrap();
             if status.lines().any(|line| {
@@ -839,6 +847,7 @@ fn queued_interrupt_after_unreaped_principal_exit_never_acknowledges() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(unsafe { libc::kill(gate.id() as i32, libc::SIGCONT) }, 0);
+        drop(resume_guard);
         while gate.try_wait().unwrap().is_none() {
             assert!(
                 Instant::now() < deadline,
@@ -847,7 +856,11 @@ fn queued_interrupt_after_unreaped_principal_exit_never_acknowledges() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!gate.interruption_acknowledged(), "traced={traced}");
-        assert!(gate.principal_exit().unwrap().status().success());
+        assert!(
+            gate.principal_exit()
+                .is_some_and(|exit| exit.status().success()),
+            "principal receipt missing or invalid, traced={traced}"
+        );
         drop(gate);
         drop(release_guard);
         std::fs::remove_dir_all(root).unwrap();
