@@ -275,6 +275,34 @@ class SnapshotServiceTest(unittest.TestCase):
             with self.subTest(request=request), self.assertRaisesRegex(ValueError,'invalid snapshot'):
                 asb_snapshot_control._namespace_copy(request)
 
+    def test_namespace_copy_protects_only_its_mount_when_inside_target(self):
+        scratch='/tmp/.asb-copy-0123456789abcdef0123456789abcdef'
+        options=asb_snapshot_control._namespace_copy_options
+        self.assertEqual(options('/tmp',scratch,True),
+                         ['-aHAX','--delete','--exclude=/.asb-copy-0123456789abcdef0123456789abcdef'])
+        self.assertEqual(options('/',scratch,True),
+                         ['-aHAX','--delete','--exclude=/tmp/.asb-copy-0123456789abcdef0123456789abcdef'])
+        self.assertEqual(options('/tmp',scratch,False),
+                         ['-aHAX','--exclude=/.asb-copy-0123456789abcdef0123456789abcdef'])
+        self.assertEqual(options('/testbed',scratch,True),['-aHAX','--delete'])
+        self.assertEqual(options('/tmp/other',scratch,True),['-aHAX','--delete'])
+
+    @unittest.skipUnless(shutil.which('rsync'), 'rsync is required for snapshot transfer')
+    def test_namespace_copy_filter_preserves_mount_but_deletes_other_stale_files(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);source=root/'source';target=root/'target'
+            source.mkdir();target.mkdir()
+            mount='.asb-copy-0123456789abcdef0123456789abcdef'
+            (target/mount).mkdir();(target/mount/'mounted').write_text('preserve')
+            (target/'.asb-copy-other').mkdir();(target/'.asb-copy-other'/'stale').touch()
+            (target/'stale').touch();(source/'copied').write_text('new')
+            options=asb_snapshot_control._namespace_copy_options('/tmp','/tmp/'+mount,True)
+            subprocess.run(['rsync',*options,str(source)+'/.',str(target)],check=True)
+            self.assertEqual((target/mount/'mounted').read_text(),'preserve')
+            self.assertEqual((target/'copied').read_text(),'new')
+            self.assertFalse((target/'stale').exists())
+            self.assertFalse((target/'.asb-copy-other').exists())
+
     def test_isolated_mount_is_tracked_before_post_handoff_check(self):
         isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
         isolated.mounted=[]
