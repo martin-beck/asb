@@ -228,6 +228,10 @@ impl Owner {
                 // Only the exact directly owned principal pinned before this
                 // wait can receive this fixed operation. The guardian remains
                 // uncancelled to permit graceful target flush and quiescence.
+                // A pidfd signal can succeed for an unreaped zombie. Only an
+                // unreadable exit fd proves this exact child was still live
+                // after the interruption request was received.
+                let live = principal_live_at_interrupt(&principal);
                 let result = unsafe {
                     libc::syscall(
                         libc::SYS_pidfd_send_signal,
@@ -237,11 +241,13 @@ impl Owner {
                         0,
                     )
                 };
-                if result == 0 {
+                if result == 0 && live {
                     if let Some(control) = control.as_mut() {
                         let _ = control.acknowledge();
                     }
-                } else if io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                } else if result != 0
+                    && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                {
                     return Err(io::Error::last_os_error());
                 }
             }
@@ -854,11 +860,45 @@ fn pin(pid: libc::pid_t) -> io::Result<OwnedFd> {
     }
 }
 
+fn principal_live_at_interrupt(principal: &OwnedFd) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd: principal.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: descriptor is one initialized pollfd and the fd is owned.
+    unsafe { libc::poll(&mut descriptor, 1, 0) == 0 }
+}
+
 #[cfg(test)]
 mod wait_tests {
     use super::*;
     use std::process::Command;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn pidfd_liveness_rejects_an_unreaped_zombie() {
+        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let principal = pin(child.id() as libc::pid_t).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while principal_live_at_interrupt(&principal) {
+            assert!(Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Linux may report successful signaling of this unreaped zombie;
+        // readiness, not that return value, determines the liveness witness.
+        let _ = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                principal.as_raw_fd(),
+                libc::SIGINT,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        assert!(!principal_live_at_interrupt(&principal));
+        child.wait().unwrap();
+    }
 
     #[test]
     fn lost_known_child_is_an_error_not_a_silent_retry() {

@@ -1582,7 +1582,7 @@ impl Session {
             let mut completion = collector
                 .producer
                 .stop_before_with_owner(deadline, Some(self._directory_owner.clone()));
-            if execution_only
+            if (execution_only || self.run_started)
                 && completion.capture_complete
                 && collector.adapter.must_run_during_execution(&collector.name)
                 && !(completion.stop_preceded_terminal_observation == Some(true)
@@ -2486,6 +2486,44 @@ mod tests {
             drop(session);
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn full_run_collector_cannot_hide_early_exit_at_final_settlement() {
+        use crate::collectors::CollectorAdapter;
+        use std::os::unix::process::ExitStatusExt;
+        struct FullRun;
+        impl CollectorAdapter for FullRun {
+            fn id(&self) -> &'static str {
+                "full-run-order-fixture"
+            }
+            fn must_run_during_execution(&self, _: &str) -> bool {
+                true
+            }
+            fn stop_at_execution_end(&self) -> bool {
+                false
+            }
+        }
+        static ADAPTER: FullRun = FullRun;
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-full-run-order-")
+            .unwrap();
+        let mut session = Session::start_with_collectors(&dir, &[], None).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&dir.join("collector.stdout")).unwrap(),
+            crate::evidence::Capture::create(&dir.join("collector.stderr")).unwrap(),
+        ];
+        let mut collector = Collector::fixture(ADAPTER.id(), &ADAPTER, captures);
+        collector.producer = Producer::observed(
+            ProducerCompletion::test_completed(std::process::ExitStatus::from_raw(0))
+                .with_stop_observation(Some(false)),
+        );
+        session.collectors.push(collector);
+        session.run_started = true;
+        let error = session.stop_collector_processes(false).unwrap_err();
+        assert!(error.contains("ordering is unconfirmed"), "{error}");
+        drop(session);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
