@@ -499,6 +499,8 @@ pub(crate) struct AgentArtifacts {
     /// distinct from collector/proxy observations and retain their causal
     /// parent link only when the adapter explicitly supplied it.
     pub operations: Vec<crate::measurements::turns::SemanticOperation>,
+    /// Ephemeral Pi call-identity key used during the in-memory join only.
+    pub proxy_call_key: Option<[u8; 32]>,
     pub final_response: Option<String>,
     pub token_usage: Option<crate::measurements::TokenUsage>,
     /// Agent-reported completed model/tool calls, when the adapter exposes a

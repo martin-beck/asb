@@ -371,12 +371,16 @@ impl SettledAttempt {
                 .boundaries = turns;
         }
     }
-    pub fn retain_operations(&mut self, operations: Vec<measurements::turns::SemanticOperation>) {
+    pub fn retain_operations(
+        &mut self,
+        operations: Vec<measurements::turns::SemanticOperation>,
+        proxy_call_key: Option<[u8; 32]>,
+    ) {
         if let Some(session) = self.prepared.measurements.as_mut() {
-            session
-                .state::<measurements::turns::State>()
-                .borrow_mut()
-                .operations = operations;
+            let state = session.state::<measurements::turns::State>();
+            let mut state = state.borrow_mut();
+            state.operations = operations;
+            state.proxy_call_key = proxy_call_key;
         }
     }
     /// Finalize the requested native capsule before evaluator and workload

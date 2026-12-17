@@ -1580,7 +1580,10 @@ impl<'a> CompletedAttempt<'a> {
             settled.issues.run_error(error.clone());
         }
         settled.retain_turns(adapter_artifacts.turns.clone());
-        settled.retain_operations(adapter_artifacts.operations.clone());
+        settled.retain_operations(
+            adapter_artifacts.operations.clone(),
+            adapter_artifacts.proxy_call_key,
+        );
         let agent_outcome = settled.evidence.agent_outcome_with_artifacts(
             &config.agent,
             workspace,

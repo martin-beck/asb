@@ -665,7 +665,7 @@ pub(crate) struct SemanticOperation {
     pub parent: Option<String>,
     pub kind: String,
     pub source: String,
-    /// Opaque tool result call ID digest, never the ID or tool input.
+    /// Ephemeral keyed tool result call ID digest, never the ID or tool input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_call_id_sha256: Option<String>,
 }
@@ -713,6 +713,7 @@ impl SemanticOperation {
 pub(crate) struct State {
     pub boundaries: Option<Boundaries>,
     pub operations: Vec<SemanticOperation>,
+    pub proxy_call_key: Option<[u8; 32]>,
 }
 
 fn unattributed_interval_count(
@@ -732,6 +733,7 @@ pub(crate) fn publish(
     let state = state_cell.borrow();
     let raw_boundaries = state.boundaries.clone();
     let semantic_operations = state.operations.clone();
+    let proxy_call_key = state.proxy_call_key;
     drop(state);
     let Some(raw_boundaries) = raw_boundaries else {
         super::write_json(
@@ -969,7 +971,11 @@ pub(crate) fn publish(
         }),
     )?;
     let (assigned_proxy_observations, proxy_observations) =
-        correlate_proxy_operations(&semantic_operations, tool_calls);
+        correlate_proxy_operations(&semantic_operations, tool_calls, proxy_call_key.as_ref());
+    let mut public_semantic_operations = semantic_operations.clone();
+    for operation in &mut public_semantic_operations {
+        operation.proxy_call_id_sha256 = None;
+    }
     validate_operation_document_record_count(
         semantic_operations.len(),
         observed_operations.len(),
@@ -982,13 +988,13 @@ pub(crate) fn publish(
         &serde_json::json!({
             "schema_version":1,
             "status":"partial",
-            "semantic_operations":semantic_operations,
+            "semantic_operations":public_semantic_operations,
             "observed_operations":observed_operations,
             "observed_operation_pages":operation_pages,
             "observed_collector_order":collector_order,
             "assigned_proxy_observations":assigned_proxy_observations,
             "unassigned_proxy_observations":proxy_observations,
-            "limitations":"Semantic operations are emitted only by an adapter. A provider-cassette observation is linked to a current-turn tool result only by a unique matching call-ID digest on both sides; ambiguous or absent identities remain unassigned. This establishes identity correspondence, not that replay-time provider delivery caused the tool result: native replay may supply it independently. Collector events are observed effects. This document does not establish intent, completeness, isolation, or task correctness.",
+            "limitations":"Semantic operations are emitted only by an adapter. A provider-cassette observation is linked to a current-turn tool result only by a unique matching keyed call-ID digest on both sides; ambiguous or absent identities remain unassigned. This establishes identity correspondence, not that replay-time provider delivery caused the tool result: native replay may supply it independently. Collector events are observed effects. This document does not establish intent, completeness, isolation, or task correctness.",
         }),
     )
 }
@@ -996,8 +1002,8 @@ pub(crate) fn publish(
 fn correlate_proxy_operations(
     semantic: &[SemanticOperation],
     calls: &[crate::proxy::tool_calls::ToolCall],
+    key: Option<&[u8; 32]>,
 ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
-    use sha2::{Digest, Sha256};
     let mut operations = std::collections::BTreeMap::<&str, Vec<&SemanticOperation>>::new();
     for operation in semantic {
         if let Some(digest) = operation.proxy_call_id_sha256.as_deref() {
@@ -1007,10 +1013,12 @@ fn correlate_proxy_operations(
     let digests = calls
         .iter()
         .map(|call| {
-            call.id
-                .as_deref()
-                .filter(|id| !id.is_empty() && id.len() <= 256)
-                .map(|id| format!("{:x}", Sha256::digest(id.as_bytes())))
+            key.and_then(|key| {
+                call.id
+                    .as_deref()
+                    .filter(|id| !id.is_empty() && id.len() <= 256)
+                    .map(|id| proxy_call_hmac(key, id.as_bytes()))
+            })
         })
         .collect::<Vec<_>>();
     let mut counts = std::collections::BTreeMap::<&str, usize>::new();
@@ -1028,7 +1036,7 @@ fn correlate_proxy_operations(
             assigned.push(
                 serde_json::json!({"id":format!("proxy-{}", index + 1),"kind":"tool.call",
                 "source":"provider-proxy","evidence":"observed","turn":operation.turn,
-                "semantic_operation":operation.id,"attribution":"unique-tool-result-call-id-digest"}),
+                "semantic_operation":operation.id,"attribution":"unique-tool-result-call-id-hmac"}),
             );
         } else {
             unassigned.push(serde_json::json!({"id":format!("proxy-{}", index + 1),"kind":"tool.call",
@@ -1036,6 +1044,24 @@ fn correlate_proxy_operations(
         }
     }
     (assigned, unassigned)
+}
+
+pub(crate) fn proxy_call_hmac(key: &[u8; 32], value: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut inner = [0x36; 64];
+    let mut outer = [0x5c; 64];
+    for (index, byte) in key.iter().enumerate() {
+        inner[index] ^= byte;
+        outer[index] ^= byte;
+    }
+    let mut hash = Sha256::new();
+    hash.update(inner);
+    hash.update(value);
+    let inner_hash = hash.finalize();
+    let mut hash = Sha256::new();
+    hash.update(outer);
+    hash.update(inner_hash);
+    format!("{:x}", hash.finalize())
 }
 
 fn write_operation_document(
@@ -1372,6 +1398,109 @@ mod tests {
         );
         assert_eq!(operations["observed_operations"][0]["id"], "observed-1");
         assert_eq!(operations["observed_operations"][1]["id"], "observed-2");
+    }
+
+    #[test]
+    fn publisher_links_unique_proxy_ids_and_strips_join_secrets() {
+        let dir =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-proxy-turn-publish-")
+                .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        let key = [42; 32];
+        let mut raw = boundaries();
+        raw.turns[0].tool_calls = Some(2);
+        let operation = |id: &str, kind: &str, parent: Option<&str>, digest| SemanticOperation {
+            id: id.into(),
+            turn: 1,
+            parent: parent.map(str::to_owned),
+            kind: kind.into(),
+            source: PI_OPERATION_SOURCE.into(),
+            proxy_call_id_sha256: digest,
+        };
+        let mut operations = vec![
+            operation("turn-1", "agent.turn", None, None),
+            operation("turn-1-model", "model.response", Some("turn-1"), None),
+            operation(
+                "turn-1-tool-1",
+                "process.execute",
+                Some("turn-1"),
+                Some(proxy_call_hmac(&key, b"unique")),
+            ),
+            operation(
+                "turn-1-tool-2",
+                "process.execute",
+                Some("turn-1"),
+                Some(proxy_call_hmac(&key, b"duplicate")),
+            ),
+        ];
+        operations.extend([
+            SemanticOperation {
+                id: "turn-2".into(),
+                turn: 2,
+                parent: None,
+                kind: "agent.turn".into(),
+                source: PI_OPERATION_SOURCE.into(),
+                proxy_call_id_sha256: None,
+            },
+            SemanticOperation {
+                id: "turn-2-model".into(),
+                turn: 2,
+                parent: Some("turn-2".into()),
+                kind: "model.response".into(),
+                source: PI_OPERATION_SOURCE.into(),
+                proxy_call_id_sha256: None,
+            },
+        ]);
+        let state = session.state::<State>();
+        {
+            let mut state = state.borrow_mut();
+            state.boundaries = Some(raw);
+            state.operations = operations;
+            state.proxy_call_key = Some(key);
+        }
+        let call = |id: Option<&str>| crate::proxy::tool_calls::ToolCall {
+            ordinal: 1,
+            source: "llmtape.provider_response",
+            kind: "tool_call".into(),
+            name: None,
+            id: id.map(str::to_owned),
+            arguments_present: false,
+            response_observed_unix_ms: None,
+            execution_duration_ms: None,
+            classes: vec![],
+        };
+        publish(
+            &mut session,
+            Some(2),
+            &[
+                call(Some("unique")),
+                call(Some("duplicate")),
+                call(Some("duplicate")),
+                call(None),
+            ],
+        )
+        .unwrap();
+        let bytes = std::fs::read(dir.join("operation-events.json")).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            document["assigned_proxy_observations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(document["assigned_proxy_observations"][0]["turn"], 1);
+        assert_eq!(
+            document["unassigned_proxy_observations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("proxy_call_id_sha256"));
+        assert!(!text.contains(&proxy_call_hmac(&key, b"unique")));
+        assert!(!text.contains(&"2a".repeat(32)));
     }
 
     fn boundaries() -> Boundaries {
@@ -2041,14 +2170,18 @@ mod tests {
 
     #[test]
     fn proxy_tool_links_require_unique_ids_on_both_sides() {
-        use sha2::{Digest, Sha256};
+        let key = [0x0b; 32];
+        assert_eq!(
+            proxy_call_hmac(&key, b"Hi There"),
+            "198a607eb44bfbc69903a0f1cf2bbdc5ba0aa3f3d9ae3c1c7a3b1696a0b68cf7"
+        );
         let operation = |turn, id: &str| SemanticOperation {
             id: format!("turn-{turn}-tool-1"),
             turn,
             parent: Some(format!("turn-{turn}")),
             kind: "process.execute".into(),
             source: PI_OPERATION_SOURCE.into(),
-            proxy_call_id_sha256: Some(format!("{:x}", Sha256::digest(id.as_bytes()))),
+            proxy_call_id_sha256: Some(proxy_call_hmac(&key, id.as_bytes())),
         };
         let call = |id: Option<&str>| crate::proxy::tool_calls::ToolCall {
             ordinal: 1,
@@ -2062,19 +2195,25 @@ mod tests {
             classes: vec![],
         };
         let semantic = vec![operation(1, "a"), operation(2, "b")];
-        let (assigned, unassigned) =
-            correlate_proxy_operations(&semantic, &[call(Some("b")), call(Some("a")), call(None)]);
+        let (assigned, unassigned) = correlate_proxy_operations(
+            &semantic,
+            &[call(Some("b")), call(Some("a")), call(None)],
+            Some(&key),
+        );
         assert_eq!(assigned.len(), 2);
         assert_eq!(assigned[0]["turn"], 2);
         assert_eq!(assigned[1]["turn"], 1);
         assert_eq!(unassigned.len(), 1);
         assert!(!serde_json::to_string(&assigned).unwrap().contains("123"));
         let (assigned, unassigned) =
-            correlate_proxy_operations(&semantic, &[call(Some("a")), call(Some("a"))]);
+            correlate_proxy_operations(&semantic, &[call(Some("a")), call(Some("a"))], Some(&key));
         assert!(assigned.is_empty());
         assert_eq!(unassigned.len(), 2);
-        let (assigned, unassigned) =
-            correlate_proxy_operations(&[operation(1, "a"), operation(2, "a")], &[call(Some("a"))]);
+        let (assigned, unassigned) = correlate_proxy_operations(
+            &[operation(1, "a"), operation(2, "a")],
+            &[call(Some("a"))],
+            Some(&key),
+        );
         assert!(assigned.is_empty());
         assert_eq!(unassigned.len(), 1);
         let boundaries = boundaries();
@@ -2088,9 +2227,18 @@ mod tests {
         valid.source = PI_OPERATION_SOURCE.into();
         valid.kind = "agent.turn".into();
         assert!(valid.validate(&boundaries).is_err());
-        let (assigned, unassigned) = correlate_proxy_operations(&[], &[call(Some("a"))]);
+        let (assigned, unassigned) =
+            correlate_proxy_operations(&[], &[call(Some("a"))], Some(&key));
         assert!(assigned.is_empty());
         assert_eq!(unassigned.len(), 1);
+        let (assigned, unassigned) =
+            correlate_proxy_operations(&semantic, &[call(Some("a"))], None);
+        assert!(assigned.is_empty());
+        assert_eq!(unassigned.len(), 1);
+        assert_ne!(
+            proxy_call_hmac(&key, b"a"),
+            proxy_call_hmac(&[0x0c; 32], b"a")
+        );
     }
 
     #[test]

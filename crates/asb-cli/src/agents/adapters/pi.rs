@@ -183,6 +183,7 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
                 artifacts.token_usage = summary.token_usage;
                 artifacts.steps = summary.steps;
                 artifacts.operations = summary.operations;
+                artifacts.proxy_call_key = summary.proxy_call_key;
             }
             Err(error) => artifacts.errors.push(error),
         }
@@ -212,6 +213,7 @@ struct SummaryArtifacts {
     token_usage: Option<crate::measurements::TokenUsage>,
     steps: Option<u64>,
     operations: Vec<crate::measurements::turns::SemanticOperation>,
+    proxy_call_key: Option<[u8; 32]>,
 }
 
 /// Pi's JSON output includes complete tool-result payloads.  The adapter
@@ -231,6 +233,24 @@ fn summary_artifacts(document: &serde_json::Value) -> Result<SummaryArtifacts, S
         return Err("Pi terminal summary is malformed or incomplete".into());
     }
     let steps = field("steps").ok_or_else(|| "Pi terminal summary has no step count".to_owned())?;
+    let proxy_call_key = document
+        .get("proxy_call_key")
+        .map(|value| {
+            let text = value
+                .as_str()
+                .filter(|text| {
+                    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .ok_or("Pi call identity key is malformed")?;
+            let mut key = [0u8; 32];
+            for (index, byte) in key.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
+                    .map_err(|_| "Pi call identity key is malformed")?;
+            }
+            Ok::<_, &str>(key)
+        })
+        .transpose()
+        .map_err(str::to_owned)?;
     let operations = match document.get("semantic_operations") {
         Some(value) => serde_json::from_value(value.clone())
             .map_err(|_| "Pi terminal summary has malformed semantic operations".to_owned())?,
@@ -250,6 +270,7 @@ fn summary_artifacts(document: &serde_json::Value) -> Result<SummaryArtifacts, S
                     token_usage: None,
                     steps: Some(steps),
                     operations,
+                    proxy_call_key,
                 });
             }
             Some(true) => {}
@@ -273,6 +294,7 @@ fn summary_artifacts(document: &serde_json::Value) -> Result<SummaryArtifacts, S
         ),
         steps: Some(steps),
         operations,
+        proxy_call_key,
     })
 }
 
@@ -526,8 +548,11 @@ handlers.agent_end({messages:[]});
                         .iter()
                         .all(|operation| operation.get("arguments").is_none())
                 );
-                use sha2::{Digest, Sha256};
-                let expected = format!("{:x}", Sha256::digest(b"call-one"));
+                let key = super::summary_artifacts(&summary)
+                    .unwrap()
+                    .proxy_call_key
+                    .unwrap();
+                let expected = crate::measurements::turns::proxy_call_hmac(&key, b"call-one");
                 assert!(
                     operations
                         .iter()
@@ -619,6 +644,15 @@ handlers.agent_end();
             "usage_complete":false,"semantic_operations":[{"id":"turn-1","turn":1,
             "parent":null,"kind":"agent.turn","source":"opencode-step-finish-v1"}]});
         assert!(super::summary_artifacts(&summary).is_err());
+    }
+
+    #[test]
+    fn terminal_summary_rejects_malformed_proxy_identity_key() {
+        for key in ["xyz", &"é".repeat(32), &"g".repeat(64)] {
+            let summary = serde_json::json!({"schema_version":1,"completed":true,"steps":1,
+                "usage_complete":false,"proxy_call_key":key});
+            assert!(super::summary_artifacts(&summary).is_err());
+        }
     }
 
     #[test]
@@ -739,7 +773,7 @@ fn prepare_summary(context: &mut PreparationContext<'_>) -> Result<(), Error> {
 
 const SUMMARY_EXTENSION: &str = r#"
 import { mkdirSync, renameSync, writeFileSync, openSync, closeSync, fsyncSync, readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 
 const phaseStartedAt = process.hrtime.bigint();
@@ -753,6 +787,7 @@ let usageComplete = true;
 const turnDestination = process.env.ASB_AGENT_TURNS_PATH;
 const turns = [];
 const semanticOperations = [];
+const proxyCallKey = randomBytes(32);
 const MAX_SEMANTIC_OPERATIONS = 65536;
 let turnStart;
 let turnEndEvents = 0;
@@ -806,7 +841,7 @@ function toolName(value) {
 function proxyCallDigest(value) {
   const id = value?.toolCallId;
   if (typeof id !== 'string' || Buffer.byteLength(id, 'utf8') === 0 || Buffer.byteLength(id, 'utf8') > 256) return undefined;
-  return createHash('sha256').update(id, 'utf8').digest('hex');
+  return createHmac('sha256', proxyCallKey).update(id, 'utf8').digest('hex');
 }
 function toolKind(name) {
   if (!name) return 'tool.call';
@@ -839,6 +874,7 @@ function publish(event) {
   const complete = usageComplete && steps > 0;
   const summary = { schema_version: 1, completed: true, steps, usage_complete: complete };
   summary.semantic_operations = semanticOperations;
+  summary.proxy_call_key = proxyCallKey.toString('hex');
   if (turnDestination && clockDomain) summary.turn_boundaries = turnDocument(true);
   const message = event?.messages?.at(-1);
   if (message?.role === 'assistant' && ['stop', 'length'].includes(message.stopReason) && Array.isArray(message.content) && !message.content.some(part => part?.type === 'toolCall')) {
