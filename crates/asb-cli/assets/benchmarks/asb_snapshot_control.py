@@ -339,8 +339,17 @@ class _FreezeHandler(socketserver.StreamRequestHandler):
                 with PrivilegedFrozenTask(service.directory,service.timeout) as guard:
                     service.check_identity()
                     self.wfile.write(b'FROZEN\n');self.wfile.flush()
-                    if self.rfile.readline(32) != b'RELEASE\n':
-                        raise RuntimeError('snapshot boundary control was interrupted')
+                    while True:
+                        command=self.rfile.readline(32)
+                        if command == b'RELEASE\n':break
+                        if command not in (b'CAPTURE_ENTRY\n',b'RESTORE_ENTRY\n') or service.entry_transfer is None:
+                            raise RuntimeError('snapshot boundary control was interrupted')
+                        guard.check()
+                        service.check_identity()
+                        service.entry_transfer(command == b'RESTORE_ENTRY\n')
+                        guard.check()
+                        service.check_identity()
+                        self.wfile.write(b'ENTRY_OK\n');self.wfile.flush()
                     guard.check()
                     service.check_identity()
                 self.wfile.write(b'THAWED\n');self.wfile.flush()
@@ -350,8 +359,9 @@ class _FreezeHandler(socketserver.StreamRequestHandler):
 
 class FreezeServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
-    def __init__(self,path,directory,check_identity,timeout=300):
+    def __init__(self,path,directory,check_identity,timeout=300,entry_transfer=None):
         self.directory,self.check_identity,self.timeout=directory,check_identity,timeout
+        self.entry_transfer=entry_transfer
         self.lock=threading.Lock()
         self.owner=os.stat(directory).st_ino
         super().__init__(str(path),_FreezeHandler)

@@ -166,6 +166,48 @@ class SnapshotServiceTest(unittest.TestCase):
                         with asb_snapshot_handoff.BoundaryGuard(path):pass
                 finally:server.shutdown();server.server_close();worker.join()
 
+    def test_controller_entry_transfer_occurs_inside_verified_freeze(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            path=str(Path(directory)/'socket');calls=[]
+            class Guard:
+                def __init__(self,*_):pass
+                def __enter__(self):calls.append('freeze');return self
+                def check(self):calls.append('check')
+                def __exit__(self,*_):calls.append('thaw')
+            with patch.object(asb_snapshot_control,'PrivilegedFrozenTask',Guard):
+                server=asb_snapshot_control.FreezeServer(path,directory,lambda:calls.append('identity'),
+                    entry_transfer=lambda restore:calls.append('restore' if restore else 'capture'))
+                worker=threading.Thread(target=server.serve_forever);worker.start()
+                try:
+                    with asb_snapshot_handoff.BoundaryGuard(path) as boundary:
+                        boundary.transfer_entry()
+                        boundary.transfer_entry(restore=True)
+                finally:server.shutdown();server.server_close();worker.join()
+            self.assertLess(calls.index('freeze'),calls.index('capture'))
+            self.assertLess(calls.index('capture'),calls.index('restore'))
+            self.assertLess(calls.index('restore'),calls.index('thaw'))
+            self.assertGreaterEqual(calls.count('identity'),6)
+            self.assertGreaterEqual(calls.count('check'),5)
+
+    def test_controller_entry_transfer_failure_rejects_boundary(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            path=str(Path(directory)/'socket');calls=[]
+            class Guard:
+                def __init__(self,*_):pass
+                def __enter__(self):return self
+                def check(self):pass
+                def __exit__(self,*_):calls.append('thaw')
+            def fail(_restore):raise RuntimeError('transfer failed')
+            with patch.object(asb_snapshot_control,'PrivilegedFrozenTask',Guard):
+                server=asb_snapshot_control.FreezeServer(path,directory,lambda:None,entry_transfer=fail)
+                worker=threading.Thread(target=server.serve_forever);worker.start()
+                try:
+                    with self.assertRaisesRegex(RuntimeError,'transfer was not confirmed'):
+                        with asb_snapshot_handoff.BoundaryGuard(path) as boundary:
+                            boundary.transfer_entry()
+                finally:server.shutdown();server.server_close();worker.join()
+            self.assertEqual(calls,['thaw'])
+
     def test_record_boundary_guard_precedes_journal_and_ack(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory);workspace=root/'workspace';workspace.mkdir();calls=[]
@@ -178,6 +220,36 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual(calls,['freeze','capture','check','thaw'])
             service.marker('begin','x');service.marker('end','x');service.finish()
             self.assertEqual(calls.count('freeze'),3)
+
+    def test_typed_entry_hooks_run_inside_record_and_replay_boundaries(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);workspace=root/'workspace';workspace.mkdir();calls=[]
+            class Guard:
+                def __enter__(self):calls.append('freeze');return self
+                def check(self):calls.append('check')
+                def __exit__(self,*_):calls.append('thaw')
+            def capture(path):calls.append('snapshot');path.mkdir()
+            service=SnapshotService(workspace,root/'store',['btrfs'],snapshot=capture,boundary=Guard,
+                                    before_snapshot=lambda guard:calls.append('entry-capture'))
+            service.marker('begin','x');service.marker('end','x');service.finish()
+            self.assertEqual(calls,['freeze','entry-capture','snapshot','check','thaw']*3)
+            calls.clear()
+            replay=SnapshotReplay([('x',2)],lambda _:calls.append('apply'),boundary=Guard,
+                                  finalize=lambda:calls.append('final'),
+                                  after_apply=lambda guard:calls.append('entry-restore'))
+            replay.marker('end','x');replay.finish()
+            self.assertEqual(calls,['freeze','apply','entry-restore','check','thaw',
+                                    'freeze','final','entry-restore','check','thaw'])
+
+    def test_typed_entry_failure_does_not_publish_snapshot_boundary(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);workspace=root/'workspace';workspace.mkdir();calls=[]
+            def fail(_guard):raise RuntimeError('entry failed')
+            with self.assertRaisesRegex(RuntimeError,'entry failed'):
+                SnapshotService(workspace,root/'store',['btrfs'],snapshot=lambda path:calls.append(path),
+                                before_snapshot=fail)
+            self.assertEqual(calls,[])
+            self.assertEqual((root/'store'/'boundaries.jsonl').read_text(),'')
 
     def test_record_boundary_guard_failure_cannot_create_complete_journal(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:

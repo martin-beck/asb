@@ -39,6 +39,11 @@ class BoundaryGuard:
         # A release performs the actual controller-side watchdog and identity
         # check; the surrounding context must finish before journal or ack.
         if self.socket is None:raise RuntimeError('snapshot boundary is not active')
+    def transfer_entry(self,restore=False):
+        if self.socket is None:raise RuntimeError('snapshot boundary is not active')
+        self.socket.sendall(b'RESTORE_ENTRY\n' if restore else b'CAPTURE_ENTRY\n')
+        if self.reader.readline(32) != b'ENTRY_OK\n':
+            raise RuntimeError('snapshot entry transfer was not confirmed')
     def __exit__(self,kind,value,traceback):
         try:
             if kind is None:
