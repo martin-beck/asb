@@ -98,6 +98,13 @@ class SnapshotEntryTest(unittest.TestCase):
         self.assertEqual((self.source/'adduser').read_text(), 'before')
         self.assertEqual((self.source/'untouched').read_text(), 'other')
 
+    def test_transfer_does_not_replace_destination_parent_metadata(self):
+        (self.source/'adduser').write_text('file')
+        self.source.chmod(0o700)
+        self.destination.chmod(0o755)
+        self.transfer()
+        self.assertEqual(self.destination.stat().st_mode & 0o777, 0o755)
+
 
 if __name__ == '__main__':
     unittest.main()

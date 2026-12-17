@@ -62,9 +62,8 @@ def transfer_entry(source_parent, destination_parent, name, rsync):
         except FileNotFoundError:
             raise RuntimeError('snapshot entry changed while being inspected') from None
     command = list(rsync) + [
-        '-aHAX', '--delete', '--one-file-system',
-        '--include=/' + name, '--include=/' + name + '/***', '--exclude=*',
-        str(source_parent) + '/', str(destination_parent) + '/',
+        '-aHAX', '--delete', '--delete-missing-args', '--force', '--one-file-system',
+        str(source), str(destination_parent) + '/',
     ]
     try:
         subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
