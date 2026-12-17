@@ -634,7 +634,7 @@ def _namespace_copy(argv, delete=False, entry=None):
         data_mounted=True
         os.chroot(mount_target);os.chdir('/')
         options=(_namespace_copy_options(target,mount_target,delete) if entry is None else
-                 ['-aHAX','--delete','--delete-missing-args','--force','--one-file-system'])
+                 ['-aHAX','--checksum','--delete','--delete-missing-args','--force','--one-file-system'])
         parent=os.getpid()
         # Destination-side rsync must have a reachable cwd even when the
         # source and destination belong to unrelated container namespaces.
