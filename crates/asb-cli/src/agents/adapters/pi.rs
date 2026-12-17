@@ -394,6 +394,77 @@ handlers.agent_end(JSON.parse(process.env.ASB_PI_TEST_EVENT));
     }
 
     #[test]
+    fn summary_extension_normalizes_only_valid_responses_composite_ids() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-call-id-").unwrap();
+        std::fs::write(root.join("extension.mjs"), super::SUMMARY_EXTENSION).unwrap();
+        std::fs::write(
+            root.join("test.mjs"),
+            r#"
+import extension from './extension.mjs';
+const handlers = {}; extension({on(name, callback) { handlers[name] = callback; }});
+handlers.turn_start();
+handlers.turn_end({message:{role:'assistant',usage:{input:1,output:1}},toolResults:[
+  {toolName:'bash',toolCallId:'call-one|fc-item'},
+  {toolName:'read',toolCallId:'plain-id'},
+  {toolName:'read',toolCallId:'broken|'},
+  {toolName:'read',toolCallId:'a|b|c'}]});
+handlers.agent_end({messages:[]});
+"#,
+        )
+        .unwrap();
+        let key = [42; 32];
+        for format in ["responses", "exact"] {
+            let summary = root.join(format!("summary-{format}.json"));
+            let output = std::process::Command::new("node")
+                .arg(root.join("test.mjs"))
+                .env("ASB_PI_SUMMARY_PATH", &summary)
+                .env("ASB_PI_CALL_JOIN_KEY", "2a".repeat(32))
+                .env("ASB_PI_CALL_ID_FORMAT", format)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let result: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(summary).unwrap()).unwrap();
+            let operations = result["semantic_operations"].as_array().unwrap();
+            let digest = |id: &str| {
+                operations
+                    .iter()
+                    .find(|value| value["id"] == id)
+                    .unwrap()
+                    .get("proxy_call_id_sha256")
+                    .and_then(|v| v.as_str())
+            };
+            assert_eq!(
+                digest("turn-1-tool-1"),
+                Some(
+                    crate::measurements::turns::proxy_call_hmac(
+                        &key,
+                        if format == "responses" {
+                            b"call-one"
+                        } else {
+                            b"call-one|fc-item"
+                        }
+                    )
+                    .as_str()
+                )
+            );
+            assert_eq!(
+                digest("turn-1-tool-2"),
+                Some(crate::measurements::turns::proxy_call_hmac(&key, b"plain-id").as_str())
+            );
+            assert_eq!(digest("turn-1-tool-3").is_some(), format == "exact");
+            assert_eq!(digest("turn-1-tool-4").is_some(), format == "exact");
+            assert!(!result.to_string().contains("call-one"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn compact_terminal_summary_preserves_steps_and_token_dimensions() {
         let artifacts = super::summary_artifacts(&serde_json::json!({
             "schema_version": 1,
@@ -801,6 +872,14 @@ fn prepare_adapter(context: &mut PreparationContext<'_>) -> Result<(), Error> {
         api,
         "ASB_AGENT_API_KEY",
     )?;
+    context.command.env(
+        "ASB_PI_CALL_ID_FORMAT",
+        if connection.interface == crate::endpoint::Interface::OpenAiResponses {
+            "responses"
+        } else {
+            "exact"
+        },
+    );
     prepare_summary(context)
 }
 
@@ -854,6 +933,8 @@ const semanticOperations = [];
 const proxyCallKeyText = process.env.ASB_PI_CALL_JOIN_KEY;
 delete process.env.ASB_PI_CALL_JOIN_KEY;
 const proxyCallKey = /^[0-9a-f]{64}$/.test(proxyCallKeyText || '') ? Buffer.from(proxyCallKeyText, 'hex') : undefined;
+const proxyCallIdFormat = process.env.ASB_PI_CALL_ID_FORMAT;
+delete process.env.ASB_PI_CALL_ID_FORMAT;
 const MAX_SEMANTIC_OPERATIONS = 65536;
 let turnStart;
 let turnEndEvents = 0;
@@ -905,8 +986,13 @@ function toolName(value) {
     && /^[A-Za-z0-9_.-]+$/.test(candidate) ? candidate.toLowerCase() : undefined;
 }
 function proxyCallDigest(value) {
-  const id = value?.toolCallId;
+  let id = value?.toolCallId;
   if (!proxyCallKey || typeof id !== 'string' || Buffer.byteLength(id, 'utf8') === 0 || Buffer.byteLength(id, 'utf8') > 256) return undefined;
+  if (proxyCallIdFormat === 'responses' && id.includes('|')) {
+    const parts = id.split('|');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return undefined;
+    id = parts[0];
+  }
   return createHmac('sha256', proxyCallKey).update(id, 'utf8').digest('hex');
 }
 function toolKind(name) {
