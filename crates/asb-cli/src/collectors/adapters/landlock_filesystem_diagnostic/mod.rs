@@ -73,6 +73,9 @@ struct CoreState {
 }
 
 impl CollectorAdapter for LandlockCoreCollector {
+    fn must_run_during_execution(&self, _: &str) -> bool {
+        true
+    }
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "landlock-core <project-local CO-RE object> <verified agent root TGID>",
@@ -457,6 +460,9 @@ struct State {
 }
 
 impl CollectorAdapter for LandlockCollector {
+    fn must_run_during_execution(&self, _: &str) -> bool {
+        true
+    }
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "bpftrace -e <validated Landlock-restrictable filesystem hooks>",

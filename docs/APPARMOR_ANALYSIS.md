@@ -86,11 +86,13 @@ checks from producing an audit callback. The BPF capture uses its own monotonic
 timestamps for observed callbacks; separate audit-log records are not a
 complete source or a substitute for that clock evidence.
 
-Raw capture defaults to a 4 GiB quota. Set `ASB_APPARMOR_CAPTURE_MIB` to an
-integer from 1 through 4096 to select a smaller quota for a run. Before
-starting, ASB checks for an estimated four times that quota on the measurement
-filesystem, accounting for raw capture and expanded detail processing; actual
-JSON expansion can be larger and filesystem exhaustion still fails collection.
+Raw capture defaults to a 768 MiB quota. Set `ASB_APPARMOR_CAPTURE_MIB` to an
+integer from 1 through 4096 to select a different quota for a run. Before
+starting, ASB checks a conservative page-derived budget for raw capture, two
+bounded JSON detail trees, and two report generations on the measurement
+filesystem. A filesystem probe does not reserve capacity: concurrent writers,
+other collectors, and reports on another filesystem need additional space.
+Filesystem exhaustion still fails collection and preserves partial evidence.
 During isolated execution, a failed producer cancels the workload promptly and
 publishes `collector-failure.json` with the cause while preserving raw data.
 The 4 GiB ceiling is not a completeness guarantee: fork, report-document,

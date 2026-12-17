@@ -361,6 +361,17 @@ mod tests {
     }
 
     #[test]
+    fn replay_retains_apparmor_capture_and_report_budget() {
+        let mut with_apparmor = config();
+        with_apparmor.measurements.as_mut().unwrap().collectors = vec!["apparmor".into()];
+        let mut without = with_apparmor.clone();
+        without.measurements.as_mut().unwrap().collectors.clear();
+        let with = benchmark(&with_apparmor, None, 1, Some(tape::Mode::Replay));
+        let without = benchmark(&without, None, 1, Some(tape::Mode::Replay));
+        assert!(with.required_mib - without.required_mib >= collector_mib("apparmor"));
+    }
+
+    #[test]
     fn compact_retention_reserves_workspace_only_for_concurrent_attempts() {
         let mut retained = config();
         retained.concurrency = 2;

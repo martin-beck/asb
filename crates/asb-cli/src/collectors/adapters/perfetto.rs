@@ -27,6 +27,9 @@ pub(super) struct PerfettoCollector;
 pub(super) static ADAPTER: PerfettoCollector = PerfettoCollector;
 
 impl CollectorAdapter for PerfettoCollector {
+    fn must_run_during_execution(&self, _: &str) -> bool {
+        true
+    }
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "perfetto --txt -c <ASB-generated process-tree config> -o <trace.perfetto-trace>",

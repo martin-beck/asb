@@ -192,6 +192,9 @@ pub(super) fn usable_symfs(cache: Option<&std::path::Path>) -> Option<(std::path
 }
 
 impl CollectorAdapter for PerfCollector {
+    fn must_run_during_execution(&self, _: &str) -> bool {
+        true
+    }
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "perf stat/record scoped to the verified agent process tree, or with explicit CPU-wide mode to the verified replica CPU allocation",
