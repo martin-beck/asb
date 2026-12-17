@@ -86,7 +86,15 @@ checks from producing an audit callback. The BPF capture uses its own monotonic
 timestamps for observed callbacks; separate audit-log records are not a
 complete source or a substitute for that clock evidence.
 
-Raw capture is bounded by the shared 256 MiB producer limit. Decoding streams
+Raw capture defaults to a 4 GiB quota. Set `ASB_APPARMOR_CAPTURE_MIB` to an
+integer from 1 through 4096 to select a smaller quota for a run. Before
+starting, ASB checks for an estimated four times that quota on the measurement
+filesystem, accounting for raw capture and expanded detail processing; actual
+JSON expansion can be larger and filesystem exhaustion still fails collection.
+During isolated execution, a failed producer cancels the workload promptly and
+publishes `collector-failure.json` with the cause while preserving raw data.
+The 4 GiB ceiling is not a completeness guarantee: fork, report-document,
+detail-page and disk bounds may be reached first and also fail closed. Decoding streams
 the capture and retains at most 4,096 detailed audit events for typed per-turn
 output. Global and per-turn-window hook totals still include every decoded event.
 The JSON and HTML explicitly flag omitted details. The validated complete binary
@@ -98,7 +106,7 @@ Every validated captured hook and audit frame is additionally decoded into
 `measurements/apparmor-event-details/page-NNNNN.json`, with an inventory and
 partition receipt in `apparmor-analysis.json`. Pages contain at most 512 events
 and at most 2 MiB each;
-the complete detail set is bounded to 256 MiB and 4,096 pages. Exceeding either
+the complete detail set and page count are bounded from the 4 GiB wire ceiling. Exceeding either
 limit fails finalization while retaining the raw stream and any partial pages,
 and does not publish a complete-detail receipt. Each event preserves the
 available actor, hook, interval, return and audit fields, with unavailable

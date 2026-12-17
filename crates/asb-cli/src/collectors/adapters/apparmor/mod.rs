@@ -28,6 +28,24 @@ pub(crate) fn verify_report_details(
 pub(crate) struct AppArmorCollector;
 pub(crate) static ADAPTER: AppArmorCollector = AppArmorCollector;
 const PROFILE: &str = "asb-observe-complain";
+const QUOTA_ENV: &str = "ASB_APPARMOR_CAPTURE_MIB";
+const DEFAULT_QUOTA_MIB: u64 = 4096;
+const DETAIL_SPACE_MULTIPLIER: u64 = 4;
+
+fn capture_quota(value: Option<&str>) -> Result<u64, String> {
+    let mib = match value {
+        None => DEFAULT_QUOTA_MIB,
+        Some(value) => value.parse::<u64>().map_err(|_| {
+            format!("{QUOTA_ENV} must be an integer from 1 to {DEFAULT_QUOTA_MIB} MiB")
+        })?,
+    };
+    if !(1..=DEFAULT_QUOTA_MIB).contains(&mib) {
+        return Err(format!(
+            "{QUOTA_ENV} must be an integer from 1 to {DEFAULT_QUOTA_MIB} MiB"
+        ));
+    }
+    Ok(mib * 1024 * 1024)
+}
 
 fn supported_release(release: &str) -> bool {
     release.strip_prefix("7.3.8").is_some_and(|suffix| {
@@ -40,6 +58,7 @@ struct State {
     prepared: bool,
     enabled: bool,
     object: Option<PathBuf>,
+    capture_quota: Option<u64>,
     attached: bool,
     root_pid: Option<u32>,
     profile_verified: bool,
@@ -278,7 +297,10 @@ impl CollectorAdapter for AppArmorCollector {
             })
     }
     fn estimated_disk_mib(&self) -> u64 {
-        512
+        capture_quota(std::env::var(QUOTA_ENV).ok().as_deref())
+            .unwrap_or(DEFAULT_QUOTA_MIB * 1024 * 1024)
+            / (1024 * 1024)
+            * DETAIL_SPACE_MULTIPLIER
     }
     fn preflight_unavailable(
         &self,
@@ -301,6 +323,23 @@ impl CollectorAdapter for AppArmorCollector {
             ..Default::default()
         };
         if enabled {
+            let value = match std::env::var(QUOTA_ENV) {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(format!("{QUOTA_ENV} must be a UTF-8 integer in MiB"));
+                }
+            };
+            let quota = capture_quota(value.as_deref())?;
+            state.capture_quota = Some(quota);
+            let required_mib = quota / (1024 * 1024) * DETAIL_SPACE_MULTIPLIER;
+            let available_mib = crate::disk_space::available_mib(context.measurement_dir)
+                .ok_or("cannot check free space for AppArmor capture; verify the measurement filesystem and retry")?;
+            if available_mib < required_mib {
+                return Err(format!(
+                    "AppArmor capture and detail processing reserve an estimated {required_mib} MiB, but only {available_mib} MiB is available. Free space or set {QUOTA_ENV} to a smaller integer MiB and retry; reaching that quota fails the run without discarding raw evidence."
+                ));
+            }
             hooks()?;
             let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
                 .map_err(|error| format!("cannot qualify AppArmor kernel release: {error}"))?;
@@ -345,7 +384,7 @@ impl CollectorAdapter for AppArmorCollector {
     }
     fn producer_policy(&self, _: &str) -> measurements::ProducerPolicy {
         measurements::ProducerPolicy {
-            stream_bytes: protocol::MAX_BYTES as u64,
+            stream_bytes: DEFAULT_QUOTA_MIB * 1024 * 1024,
             graceful: Some(std::time::Duration::from_secs(300)),
         }
     }
@@ -677,15 +716,20 @@ impl measurements::Session {
         if target.pid != pid {
             return Err("AppArmor root differs from verified measurement target".into());
         }
-        let object = {
+        let (object, quota) = {
             let state = self.state::<State>();
             let mut state = state.borrow_mut();
             state.root_pid = Some(pid);
             state.root_clock = turns::KernelMonotonicClock::for_pid(pid);
-            state
-                .object
-                .clone()
-                .ok_or("AppArmor object was not prepared")?
+            (
+                state
+                    .object
+                    .clone()
+                    .ok_or("AppArmor object was not prepared")?,
+                state
+                    .capture_quota
+                    .ok_or("AppArmor capture quota was not prepared")?,
+            )
         };
         let (mut command, route) = self.collector_command("apparmor-core")?;
         command.arg(object).arg(pid.to_string());
@@ -693,13 +737,17 @@ impl measurements::Session {
             crate::evidence::Capture::create(&self.dir.join("apparmor.stdout"))?,
             crate::evidence::Capture::create(&self.dir.join("apparmor.stderr"))?,
         ];
-        let mut collector = measurements::Collector::spawn_with_startup_timeout(
+        let mut collector = measurements::Collector::spawn_with_startup_timeout_and_policy(
             ADAPTER.id(),
             &ADAPTER,
             command,
             route,
             captures,
             std::time::Duration::from_secs(15),
+            measurements::ProducerPolicy {
+                stream_bytes: quota,
+                ..ADAPTER.producer_policy(ADAPTER.id())
+            },
         )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
@@ -1200,7 +1248,19 @@ mod tests {
         let policy = ADAPTER.producer_policy("apparmor");
         assert!(policy.stream_bytes > 0);
         assert!(policy.stream_bytes <= measurements::MAX_PRODUCER_STREAM_BYTES);
-        assert_eq!(policy.stream_bytes, protocol::MAX_BYTES as u64);
+    }
+
+    #[test]
+    fn apparmor_capture_quota_is_bounded_and_configurable() {
+        assert_eq!(capture_quota(None).unwrap(), 4 * 1024 * 1024 * 1024);
+        assert_eq!(capture_quota(Some("512")).unwrap(), 512 * 1024 * 1024);
+        for invalid in ["0", "4097", "-1", "abc", ""] {
+            assert!(
+                capture_quota(Some(invalid))
+                    .unwrap_err()
+                    .contains(QUOTA_ENV)
+            );
+        }
     }
 
     #[test]

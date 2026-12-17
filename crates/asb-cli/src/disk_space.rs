@@ -94,7 +94,7 @@ pub(crate) fn benchmark(
     );
     let collector_mib = collectors.into_iter().fold(0u64, |total, id| {
         let estimate = collector_mib(id);
-        let per_replica = if mode == Some(tape::Mode::Replay) {
+        let per_replica = if mode == Some(tape::Mode::Replay) && id != "apparmor" {
             estimate.min(REPLAY_COLLECTOR_MIB)
         } else {
             estimate
@@ -272,7 +272,7 @@ fn existing_ancestor(path: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn available_mib(path: &Path) -> Option<u64> {
+pub(crate) fn available_mib(path: &Path) -> Option<u64> {
     #[cfg(test)]
     if let Some(available) = TEST_AVAILABLE_MIB.with(Cell::get) {
         return Some(available);
@@ -312,7 +312,7 @@ fn available_mib(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-fn available_mib(_path: &Path) -> Option<u64> {
+pub(crate) fn available_mib(_path: &Path) -> Option<u64> {
     None
 }
 

@@ -501,6 +501,30 @@ fn uncertain_drop_never_writes_to_a_full_stderr_pipe() {
 }
 
 #[test]
+fn live_observation_failure_stops_owned_agent_and_preserves_cause() {
+    let started = Instant::now();
+    let error = capture_with_output_streams_progress(
+        child("sleep 30"),
+        false,
+        &mut io::sink(),
+        None,
+        Duration::from_secs(30),
+        PresentationPolicy::PreserveEvidence,
+        None,
+        Some(&mut || Err(io::Error::other("collector capture quota exceeded"))),
+        &mut || Ok(()),
+    )
+    .err()
+    .expect("collector failure must stop the agent");
+    assert!(
+        error
+            .to_string()
+            .contains("collector capture quota exceeded")
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
 fn live_observation_does_not_require_output_or_terminal_progress_and_stops_at_exit() {
     let mut observations = 0;
     let mut exited = false;
@@ -514,6 +538,7 @@ fn live_observation_does_not_require_output_or_terminal_progress_and_stops_at_ex
         None,
         Some(&mut || {
             observations += 1;
+            Ok(())
         }),
         &mut || {
             exited = true;

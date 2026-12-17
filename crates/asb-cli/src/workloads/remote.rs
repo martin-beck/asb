@@ -1510,6 +1510,11 @@ impl Session {
         let mut preparation_failed = false;
         let mut progress_stdout = Vec::new();
         loop {
+            if self.measurement_active
+                && let Some(session) = context.measurements.as_deref_mut()
+            {
+                session.check_collector_health()?;
+            }
             let response_deadline = self
                 .resume_ack_deadline
                 .map_or(deadline, |ack| ack.min(deadline));
