@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -639,6 +640,60 @@ class SourceContracts(unittest.TestCase):
                 else:
                     run.return_value = outcome
                 self.assertTrue(sources.buildx_unavailable(["docker"]))
+
+    def test_elevated_buildx_uses_only_project_plugin_in_private_config(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = root / "project-config"
+            plugins = config / "cli-plugins"
+            plugins.mkdir(parents=True)
+            plugin = plugins / "docker-buildx"
+            plugin.write_text("fixture")
+            plugin.chmod(0o755)
+            (config / "config.json").write_text('{"auths":{"example":"secret"}}')
+            artifacts = root / "attempt"
+            artifacts.mkdir()
+            command = ["/usr/bin/sudo", "-n", "--", "/usr/bin/docker", "--host", "unix:///run/docker.sock"]
+            with patch.dict(os.environ, {"DOCKER_CONFIG": str(config), "UNRELATED_SECRET": "secret"}):
+                result = sources.buildx_command(command, artifacts)
+            isolated = artifacts / "buildx-docker-config"
+            self.assertEqual(result, command[:4] + ["--config", str(isolated)] + command[4:])
+            self.assertEqual((isolated / "cli-plugins/docker-buildx").resolve(), plugin)
+            self.assertFalse((isolated / "config.json").exists())
+            self.assertNotIn("UNRELATED_SECRET", result)
+            self.assertNotIn("secret", result)
+            self.assertEqual(isolated.stat().st_mode & 0o777, 0o700)
+            with patch.dict(os.environ, {"DOCKER_CONFIG": str(config)}):
+                with self.assertRaisesRegex(sources.CatalogError, "isolated elevated Buildx"):
+                    sources.buildx_command(command, artifacts)
+
+    def test_buildx_config_never_changes_direct_or_missing_plugin_command(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            direct = ["/usr/bin/docker"]
+            elevated = ["/usr/bin/sudo", "-n", "--", "/usr/bin/docker"]
+            for value in ("", "relative", str(root)):
+                with self.subTest(config=value), patch.dict(os.environ, {"DOCKER_CONFIG": value}):
+                    self.assertEqual(sources.buildx_command(direct, root), direct)
+                    self.assertEqual(sources.buildx_command(elevated, root), elevated)
+            self.assertFalse((root / "buildx-docker-config").exists())
+
+    def test_build_image_passes_isolated_config_to_actual_executor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            invoke, artifacts, _, _, calls = self.build_fixture(root)
+            config = root / "project-config"
+            (config / "cli-plugins").mkdir(parents=True)
+            plugin = config / "cli-plugins/docker-buildx"
+            plugin.write_text("fixture")
+            plugin.chmod(0o755)
+            command = ["/usr/bin/sudo", "-n", "--", "/usr/bin/docker", "--host", "unix:///run/docker.sock"]
+            original = sources.buildx_command
+            with patch.dict(os.environ, {"DOCKER_CONFIG": str(config)}), \
+                 patch.object(sources, "buildx_command", side_effect=lambda _command, target: original(command, target)):
+                invoke()
+            self.assertEqual(calls[0][:8], command[:4] + ["--config", str(artifacts / "buildx-docker-config")] + command[4:])
+            self.assertEqual(calls[0][8:11], ["buildx", "build", "--builder"])
 
     def test_failed_build_reports_actionable_missing_buildx(self):
         with tempfile.TemporaryDirectory() as temporary:

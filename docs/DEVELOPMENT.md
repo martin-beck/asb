@@ -1,5 +1,12 @@
 # Development
 
+When a SWE-bench source build needs passwordless sudo and an absolute
+`DOCKER_CONFIG` provides `cli-plugins/docker-buildx`, the build creates an
+attempt-local Docker configuration containing only that plugin. It does not
+forward registry credentials, credential helpers, contexts, or unrelated
+environment variables to the elevated Docker process. Buildx state created by
+root stays in that attempt; normal direct Docker use remains unchanged.
+
 When a direct Landlock implementation hook is absent from kernel BTF, the
 CO-RE collector can attach separate generic security-dispatcher probes for
 capability checks, capability-set changes, mmap-address checks, and memory
