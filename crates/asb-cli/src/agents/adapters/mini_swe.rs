@@ -646,6 +646,7 @@ mod tests {
         let mut command = Command::new("mini");
         ADAPTER
             .prepare(&mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "fixture-model",
                 connection: &connection,
@@ -694,6 +695,7 @@ mod tests {
         let mut replay_command = Command::new("mini");
         ADAPTER
             .prepare(&mut PreparationContext {
+                observation_key: None,
                 command: &mut replay_command,
                 model: "fixture-model",
                 connection: &connection,
@@ -728,6 +730,7 @@ mod tests {
             let mut command = Command::new("mini");
             ADAPTER
                 .prepare(&mut PreparationContext {
+                    observation_key: None,
                     command: &mut command,
                     model: "fixture-model",
                     connection: &connection,

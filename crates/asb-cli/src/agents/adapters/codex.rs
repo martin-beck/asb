@@ -1111,6 +1111,7 @@ mod tests {
         };
         ADAPTER
             .prepare(&mut PreparationContext {
+                observation_key: None,
                 command: &mut cmd,
                 model: "fixture",
                 connection: &connection,
@@ -1185,6 +1186,7 @@ mod tests {
         };
         ADAPTER
             .prepare(&mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "fixture-model",
                 connection: &connection,

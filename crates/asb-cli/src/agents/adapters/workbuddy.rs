@@ -762,6 +762,7 @@ if (JSON.stringify(secondDate('Monday, Nov 10, 2026')) === JSON.stringify(second
         .unwrap();
         ADAPTER
             .prepare(&mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "test-model",
                 connection: &connection,

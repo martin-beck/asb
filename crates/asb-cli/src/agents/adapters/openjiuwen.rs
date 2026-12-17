@@ -480,6 +480,7 @@ mod tests {
             };
             let mut command = std::process::Command::new("openjiuwen");
             super::prepare_adapter(&mut super::PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "fixture",
                 connection: &connection,

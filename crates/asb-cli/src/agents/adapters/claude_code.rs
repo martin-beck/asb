@@ -884,6 +884,7 @@ if (normalizeRequest(altered).system[0].text === a.system[0].text) throw Error('
             cassette: &cassette,
         };
         let mut context = PreparationContext {
+            observation_key: None,
             command: &mut cmd,
             model: "fixture",
             connection: &connection,
@@ -968,6 +969,7 @@ if (normalizeRequest(altered).system[0].text === a.system[0].text) throw Error('
         };
         let mut cmd = std::process::Command::new("claude");
         let mut context = PreparationContext {
+            observation_key: None,
             command: &mut cmd,
             model: "fixture",
             connection: &connection,
@@ -1047,6 +1049,7 @@ if (normalizeRequest(altered).system[0].text === a.system[0].text) throw Error('
         }];
         prepare_tool_replay(
             &mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "test-model",
                 connection: &connection,
@@ -1061,6 +1064,7 @@ if (normalizeRequest(altered).system[0].text === a.system[0].text) throw Error('
         )
         .unwrap();
         prepare_adapter(&mut PreparationContext {
+            observation_key: None,
             command: &mut command,
             model: "test-model",
             connection: &connection,
@@ -1134,6 +1138,7 @@ if (normalizeRequest(altered).system[0].text === a.system[0].text) throw Error('
         }];
         let mut command = std::process::Command::new("claude");
         prepare_adapter(&mut PreparationContext {
+            observation_key: None,
             command: &mut command,
             model: "test-model",
             connection: &connection,
@@ -1193,6 +1198,7 @@ if (normalizeRequest(altered).system[0].text === a.system[0].text) throw Error('
         }];
         let mut command = std::process::Command::new("claude");
         prepare_adapter(&mut PreparationContext {
+            observation_key: None,
             command: &mut command,
             model: "test-model",
             connection: &connection,
@@ -1233,6 +1239,7 @@ if (normalizeRequest(altered).system[0].text === a.system[0].text) throw Error('
             };
             let mut command = std::process::Command::new("unused");
             prepare_adapter(&mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "fixture",
                 connection: &connection,

@@ -242,6 +242,7 @@ fn execution_output_before_effective_resume_acknowledgement_is_rejected() {
     let project = crate::project::ProjectConfig::default();
     let connection = connection();
     let mut context = ExecutionContext {
+        observation_key: None,
         ignore_tool_mismatch: false,
         ignore_mcp_mismatch: false,
         launch: None,
@@ -295,6 +296,7 @@ fn failed_effective_resume_proof_is_cancellable_before_its_deadline() {
     let project = crate::project::ProjectConfig::default();
     let connection = connection();
     let mut context = ExecutionContext {
+        observation_key: None,
         ignore_tool_mismatch: false,
         ignore_mcp_mismatch: false,
         launch: None,
@@ -347,6 +349,7 @@ fn effective_resume_requires_host_proof_before_clearing_the_pending_barrier() {
     let project = crate::project::ProjectConfig::default();
     let connection = connection();
     let mut context = ExecutionContext {
+        observation_key: None,
         ignore_tool_mismatch: false,
         ignore_mcp_mismatch: false,
         launch: None,
@@ -410,6 +413,7 @@ fn effective_resume_starts_execution_measurements_only_after_host_proof() {
         .unwrap();
     {
         let mut context = ExecutionContext {
+            observation_key: None,
             ignore_tool_mismatch: false,
             ignore_mcp_mismatch: false,
             launch: None,
@@ -537,6 +541,7 @@ fn actual_python_producer_and_rust_session_keep_both_grades_and_consume_close_pe
         let connection = connection();
         let mut progress = ProgressSpy::default();
         let mut context = ExecutionContext {
+            observation_key: None,
             ignore_tool_mismatch: false,
             ignore_mcp_mismatch: false,
             config: &config,
@@ -620,6 +625,7 @@ fn actual_python_task_loop_forwards_declared_termination_without_changing_grade_
             let project = crate::project::ProjectConfig::default();
             let connection = connection();
             let mut context = ExecutionContext {
+                observation_key: None,
                 ignore_tool_mismatch: false,
                 ignore_mcp_mismatch: false,
                 config: &config,
@@ -803,6 +809,7 @@ fn unmeasured_shared_launch_requires_valid_target_and_aborts_before_cancellation
             abort_reason: RefCell::new(None),
         };
         let mut context = ExecutionContext {
+            observation_key: None,
             ignore_tool_mismatch: false,
             ignore_mcp_mismatch: false,
             launch: Some(&launch),
@@ -906,6 +913,7 @@ fn completed_guest_survives_capture_end_errors_and_still_grades_then_closes() {
         let project = crate::project::ProjectConfig::default();
         let connection = connection();
         let mut context = ExecutionContext {
+            observation_key: None,
             ignore_tool_mismatch: false,
             ignore_mcp_mismatch: false,
             launch: None,
@@ -967,6 +975,7 @@ fn prepared_protocol_preserves_output_exit_time_and_grades_only_after_completion
         let project = crate::project::ProjectConfig::default();
         let connection = connection();
         let mut context = ExecutionContext {
+            observation_key: None,
             ignore_tool_mismatch: false,
             ignore_mcp_mismatch: false,
             launch: None,
@@ -1025,6 +1034,7 @@ fn unknown_grade_settlement_never_repeats_evaluation_or_cancellation() {
     let project = crate::project::ProjectConfig::default();
     let connection = connection();
     let mut context = ExecutionContext {
+        observation_key: None,
         ignore_tool_mismatch: false,
         ignore_mcp_mismatch: false,
         launch: None,
@@ -1086,6 +1096,7 @@ fn protocol_errors_preserve_original_reason_and_cancel_instead_of_grading() {
         let project = crate::project::ProjectConfig::default();
         let connection = connection();
         let mut context = ExecutionContext {
+            observation_key: None,
             ignore_tool_mismatch: false,
             ignore_mcp_mismatch: false,
             launch: None,
@@ -1154,6 +1165,7 @@ fn broken_human_output_does_not_cancel_a_completed_guest_submission_or_grader() 
     let project = crate::project::ProjectConfig::default();
     let connection = connection();
     let mut context = ExecutionContext {
+        observation_key: None,
         ignore_tool_mismatch: false,
         ignore_mcp_mismatch: false,
         launch: None,
@@ -1222,6 +1234,7 @@ fn failed_collector_cancels_running_isolated_workload_with_cause() {
     );
     measurements.collectors.push(collector);
     let mut context = ExecutionContext {
+        observation_key: None,
         ignore_tool_mismatch: false,
         ignore_mcp_mismatch: false,
         launch: None,
@@ -1288,6 +1301,7 @@ fn broken_output_and_deadline_use_same_preserving_error_envelope() {
         let project = crate::project::ProjectConfig::default();
         let connection = connection();
         let mut context = ExecutionContext {
+            observation_key: None,
             ignore_tool_mismatch: false,
             ignore_mcp_mismatch: false,
             launch: None,
@@ -1344,6 +1358,7 @@ fn production_preparation_still_rejects_unregistered_agent_without_protocol_disp
     let project = crate::project::ProjectConfig::default();
     let connection = connection();
     let mut context = ExecutionContext {
+        observation_key: None,
         ignore_tool_mismatch: false,
         ignore_mcp_mismatch: false,
         launch: None,
@@ -1398,6 +1413,7 @@ fn measured_protocol_rejects_unverified_target_and_execution_end_before_start() 
         .unwrap();
         measurements.event(LifecycleEvent::RunStarted).unwrap();
         let mut context = ExecutionContext {
+            observation_key: None,
             ignore_tool_mismatch: false,
             ignore_mcp_mismatch: false,
             launch: None,
@@ -1506,6 +1522,7 @@ fn completed_metadata_retains_unknown_timing_and_requires_valid_service_handoff(
         let project = crate::project::ProjectConfig::default();
         let connection = connection();
         let mut context = ExecutionContext {
+            observation_key: None,
             ignore_tool_mismatch: false,
             ignore_mcp_mismatch: false,
             launch: None,
@@ -1567,6 +1584,7 @@ fn completed_metadata_retains_unknown_timing_and_requires_valid_service_handoff(
         let project = crate::project::ProjectConfig::default();
         let connection = connection();
         let mut context = ExecutionContext {
+            observation_key: None,
             ignore_tool_mismatch: false,
             ignore_mcp_mismatch: false,
             launch: None,
