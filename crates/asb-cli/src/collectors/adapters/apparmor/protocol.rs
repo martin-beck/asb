@@ -24,9 +24,25 @@ pub(super) struct Event {
     pub values: [u64; 4],
     pub audit_op: Option<String>,
     pub audit_name: Option<String>,
+    pub audit_op_detail: AuditText,
+    pub audit_name_detail: AuditText,
     pub profile_name: Option<String>,
     pub profile_namespace: Option<String>,
     pub profile_mode: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct AuditText {
+    pub prefix: Option<String>,
+    pub status: &'static str,
+}
+
+impl AuditText {
+    pub fn complete(&self) -> Option<String> {
+        (self.status == "complete")
+            .then(|| self.prefix.clone())
+            .flatten()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -56,7 +72,7 @@ fn number(bytes: &[u8], offset: usize, len: usize) -> u64 {
     u64::from_le_bytes(buffer)
 }
 
-fn audit_text(bytes: &[u8], truncated: bool) -> Result<Option<String>, String> {
+fn audit_text(bytes: &[u8], flagged: bool) -> Result<AuditText, String> {
     let end = bytes
         .iter()
         .position(|byte| *byte == 0)
@@ -64,10 +80,23 @@ fn audit_text(bytes: &[u8], truncated: bool) -> Result<Option<String>, String> {
     if bytes[end..].iter().any(|byte| *byte != 0) {
         return Err("nonzero AppArmor audit field padding".into());
     }
-    if truncated || end == 0 {
-        return Ok(None);
-    }
-    Ok(std::str::from_utf8(&bytes[..end]).ok().map(str::to_owned))
+    let text = std::str::from_utf8(&bytes[..end]);
+    let status = if flagged {
+        "read_error_or_full_buffer"
+    } else if end == 0 {
+        "empty_or_unavailable"
+    } else if text.is_err() {
+        "invalid_utf8"
+    } else {
+        "complete"
+    };
+    Ok(AuditText {
+        prefix: text
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        status,
+    })
 }
 
 pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
@@ -227,21 +256,25 @@ pub(super) fn decode_reader_events(
                     .ok_or("AppArmor event count overflow")?;
                 let count = hook_counts.entry(id).or_default();
                 *count = count.checked_add(1).ok_or("AppArmor hook count overflow")?;
-                let (audit_op, audit_name) = if id == 0 {
+                // Preserve the wire's bounded prefix, but never promote a flagged
+                // value to a complete audit field or a literal rule candidate.
+                let (audit_op_detail, audit_name_detail) = if id == 0 {
                     (
                         audit_text(&body[80..112], flags & 16 != 0)?,
                         audit_text(&body[112..368], flags & 32 != 0)?,
                     )
                 } else {
-                    (None, None)
+                    (AuditText::default(), AuditText::default())
                 };
+                let audit_op = audit_op_detail.complete();
+                let audit_name = audit_name_detail.complete();
                 let (profile_name, profile_namespace, profile_mode) = if id == 0 {
                     let status = number(body, 368, 4);
                     if status > 1 {
                         return Err("invalid AppArmor subject profile status".into());
                     }
-                    let name = audit_text(&body[376..504], false)?;
-                    let namespace = audit_text(&body[504..632], false)?;
+                    let name = audit_text(&body[376..504], false)?.complete();
+                    let namespace = audit_text(&body[504..632], false)?.complete();
                     if status == 1 && name.is_some() && namespace.is_some() {
                         (name, namespace, Some(number(body, 372, 4) as u32))
                     } else {
@@ -264,6 +297,8 @@ pub(super) fn decode_reader_events(
                     values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
                     audit_op,
                     audit_name,
+                    audit_op_detail,
+                    audit_name_detail,
                     profile_name,
                     profile_namespace,
                     profile_mode,
@@ -519,10 +554,31 @@ mod tests {
         assert!(decode(&invalid_stream).is_err());
         let mut truncated = body;
         truncated[42..44].copy_from_slice(&32u16.to_le_bytes());
-        assert_eq!(audit_text(&truncated[112..368], true).unwrap(), None);
+        let detail = audit_text(&truncated[112..368], true).unwrap();
+        assert_eq!(detail.prefix.as_deref(), Some("/tmp/foo"));
+        assert_eq!(detail.status, "read_error_or_full_buffer");
+        assert_eq!(detail.complete(), None);
         let mut invalid = [0u8; 32];
         invalid[0] = 0xff;
-        assert_eq!(audit_text(&invalid, false).unwrap(), None);
+        let detail = audit_text(&invalid, false).unwrap();
+        assert_eq!(detail.prefix, None);
+        assert_eq!(detail.status, "invalid_utf8");
+        assert_eq!(detail.complete(), None);
+        let empty = audit_text(&[0; 32], false).unwrap();
+        assert_eq!(empty.status, "empty_or_unavailable");
+        assert_eq!(empty.complete(), None);
+        let flagged_empty = audit_text(&[0; 32], true).unwrap();
+        assert_eq!(flagged_empty.status, "read_error_or_full_buffer");
+        assert_eq!(flagged_empty.prefix, None);
+        let mut exact_or_truncated = [b'x'; 32];
+        exact_or_truncated[31] = 0;
+        let detail = audit_text(&exact_or_truncated, true).unwrap();
+        assert_eq!(
+            detail.prefix.as_deref(),
+            Some("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        );
+        assert_eq!(detail.status, "read_error_or_full_buffer");
+        assert_eq!(detail.complete(), None);
     }
     #[test]
     fn capped_details_keep_total_counts_and_validate_later_events() {
