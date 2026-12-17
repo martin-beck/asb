@@ -483,6 +483,93 @@ pub(super) fn attribute_existing(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn matching_turns_reuse_one_tree_and_remain_raw_verifiable() {
+        use crate::collectors::CollectorAdapter;
+        let clock = turns::KernelMonotonicClock::for_pid(std::process::id()).unwrap();
+        let witness = turns::current_monotonic_clock_evidence().unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "kernel_monotonic_offset_seconds":witness.offset_seconds,
+            "kernel_monotonic_offset_nanos":witness.offset_nanos,
+            "kernel_monotonic_boot_domain":witness.boot_domain,
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}]
+        }))
+        .unwrap();
+        let mut bytes = frame(1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(frame(4, id as u64 + 2, &receipt));
+        }
+        let mut event = [0u8; 80];
+        event[0..2].copy_from_slice(&1u16.to_le_bytes());
+        event[4..8].copy_from_slice(&12u32.to_le_bytes());
+        event[8..12].copy_from_slice(&12u32.to_le_bytes());
+        event[16..24].copy_from_slice(&1u64.to_le_bytes());
+        event[24..32].copy_from_slice(&10u64.to_le_bytes());
+        event[32..40].copy_from_slice(&11u64.to_le_bytes());
+        bytes.extend(frame(2, 84, &event));
+        bytes.extend(frame(3, 85, &[0; 48]));
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-apparmor-reuse-")
+            .unwrap();
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let published = publish(
+            &root,
+            &bytes[..],
+            &["file_open".into()],
+            Some(&boundaries),
+            Some(&clock),
+        )
+        .unwrap();
+        let mut session = measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+        {
+            let cell = session.state::<super::super::State>();
+            let mut state = cell.borrow_mut();
+            state.enabled = true;
+            state.root_clock = Some(clock.clone());
+            state.detail_manifest = Some(published.manifest.clone());
+            state.detail_attribution = Some((boundaries.clone(), clock.clone()));
+        }
+        std::fs::write(
+            root.join("apparmor-analysis.json"),
+            serde_json::to_vec(&json!({"complete_event_details":published.manifest})).unwrap(),
+        )
+        .unwrap();
+        super::super::ADAPTER.turn_observations(&mut session, &boundaries);
+        super::super::ADAPTER
+            .validate_turn_artifacts(&mut session)
+            .unwrap();
+        assert!(!root.join("apparmor-attributed-event-details").exists());
+        let document: Value =
+            serde_json::from_slice(&std::fs::read(root.join("apparmor-analysis.json")).unwrap())
+                .unwrap();
+        assert_eq!(document["complete_event_details"]["directory"], DETAIL_DIR);
+        std::fs::write(
+            root.join("agent-turns.json"),
+            serde_json::to_vec(&boundaries).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("turn-measurements.json"), serde_json::to_vec(&json!({"clock_domain":clock.domain,"collectors":{"apparmor":{"source_evidence":{"clock_domain":clock.domain}}}})).unwrap()).unwrap();
+        std::fs::write(
+            root.join("execution-window.json"),
+            serde_json::to_vec(&json!({"phase_clock_begin":witness,"phase_clock_end":witness}))
+                .unwrap(),
+        )
+        .unwrap();
+        verify_report(
+            &root,
+            &document["complete_event_details"],
+            &["file_open".into()],
+        )
+        .unwrap();
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0; 32 + body.len()];
         bytes[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
