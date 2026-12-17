@@ -418,6 +418,37 @@ class SnapshotServiceTest(unittest.TestCase):
                 asb_snapshot_handoff.isolated(args)
             self.assertFalse(root.exists())
 
+    def test_isolated_replay_announces_recorded_roots_to_controller(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            base=Path(directory);source=base/'source';(source/'0').mkdir(parents=True)
+            names=['/testbed','/opt/miniconda3','/tmp']
+            args=SimpleNamespace(freeze_socket='/tmp/freeze',target='/testbed',extra_root=[],
+                typed_entry=False,root=str(base/'owned'),source_root=str(source),size=1024,
+                mkfs='mkfs',btrfs='btrfs',rsync='rsync',replay_archive='archive',
+                socket=str(base/'socket'))
+            def receive(_archive,store,_btrfs):
+                baseline=store/'snapshot-00000001';baseline.mkdir(parents=True)
+                (baseline/'.asb-snapshot-roots.json').write_text(json.dumps(names))
+                for index in range(len(names)):(baseline/str(index)).mkdir()
+                return []
+            output=io.StringIO()
+            with patch.object(asb_snapshot_handoff,'SnapshotWorkspace') as workspace, \
+                 patch.object(asb_snapshot_handoff,'receive_archive',side_effect=receive), \
+                 patch.object(asb_snapshot_handoff,'SnapshotApplier'), \
+                 patch.object(asb_snapshot_handoff,'SnapshotReplay'), \
+                 patch.object(asb_snapshot_handoff,'MarkerServer'), \
+                 patch.object(asb_snapshot_handoff.subprocess,'run'), \
+                 patch.object(asb_snapshot_handoff,'unmount_when_idle'), \
+                 patch.object(asb_snapshot_handoff.Path,'unlink'), \
+                 patch.object(asb_snapshot_handoff.sys,'stdin',io.StringIO('STOP\nCLEANUP\n')), \
+                 patch.object(asb_snapshot_handoff.sys,'stdout',output):
+                workspace.return_value.prepare.return_value=base/'staging'
+                workspace.return_value.restore_baseline.return_value=base/'staging'
+                asb_snapshot_handoff.isolated(args)
+            ready=output.getvalue().splitlines()[0]
+            self.assertEqual(json.loads(ready.removeprefix('READY:')),
+                             {'roots':names,'typed_entry':False})
+
     def test_typed_entry_refuses_backends_without_external_freezer(self):
         from asb_snapshot_backend import DockerSnapshotTransport, SnapshotRequest
         transport=DockerSnapshotTransport(['docker'])
@@ -1789,6 +1820,77 @@ class SnapshotServiceTest(unittest.TestCase):
                 SnapshotApplier(store,workspace,['rsync']).apply_final()
             self.assertEqual(run.call_args.args[0][-2:],
                              [str(store/'snapshot-00000002')+'/',str(workspace)+'/'])
+
+    def test_snapshot_replay_reuses_recorded_inventories_but_rescans_replica(self):
+        from asb_snapshot_topology import tree_inventory
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();store.mkdir()
+            for number in range(1,4):
+                snapshot=store/f'snapshot-{number:08d}';snapshot.mkdir()
+                (snapshot/'file').write_text('same')
+            (workspace/'file').write_text('same')
+            applier=SnapshotApplier(store,workspace,['rsync'])
+            # The actual source snapshots share Btrfs inode identities.
+            inventories={path:tree_inventory(path) for path in store.iterdir()}
+            baseline_files,baseline_dirs=inventories[store/'snapshot-00000001']
+            for number in (2,3):
+                path=store/f'snapshot-{number:08d}'
+                inventories[path]=(baseline_files,baseline_dirs)
+            def inventory(path):
+                return inventories[path] if path in inventories else tree_inventory(path)
+            with patch('asb_snapshot_topology.tree_inventory',side_effect=inventory) as scan, \
+                 patch('asb_snapshot_service.subprocess.run'):
+                applier(2)
+                applier(3)
+            paths=[call.args[0] for call in scan.call_args_list]
+            self.assertEqual(paths.count(store/'snapshot-00000001'),1)
+            self.assertEqual(paths.count(store/'snapshot-00000002'),1)
+            self.assertEqual(paths.count(store/'snapshot-00000003'),1)
+            self.assertEqual(paths.count(workspace),2)
+
+    def test_failed_snapshot_sync_does_not_cache_or_advance(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            applier=SnapshotApplier(store,workspace,['rsync'])
+            with patch('asb_snapshot_service.subprocess.run',side_effect=subprocess.CalledProcessError(23,['rsync'])):
+                with self.assertRaises(RuntimeError):applier(2)
+            self.assertEqual(applier.previous,1)
+            self.assertIsNone(applier.previous_inventory)
+
+    def test_snapshot_replay_rescan_rejects_later_unexpected_file(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();store.mkdir()
+            for number in range(1,4):(store/f'snapshot-{number:08d}').mkdir()
+            applier=SnapshotApplier(store,workspace,['rsync'])
+            with patch('asb_snapshot_service.subprocess.run'):
+                applier(2)
+                (workspace/'unexpected').write_text('unexpected')
+                with self.assertRaisesRegex(ValueError,'unexpected files'):applier(3)
+
+    def test_snapshot_replay_cache_keeps_checksum_sync_each_boundary(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();store.mkdir()
+            for number in range(1,4):(store/f'snapshot-{number:08d}').mkdir()
+            applier=SnapshotApplier(store,workspace,['rsync'])
+            with patch('asb_snapshot_service.subprocess.run') as run:
+                applier(2);applier(3)
+            self.assertEqual(len(run.call_args_list),2)
+            for call in run.call_args_list:
+                self.assertIn('--checksum',call.args[0])
+
+    def test_snapshot_combined_inventory_matches_separate_walks(self):
+        from asb_snapshot_topology import directories, regular_files, tree_inventory
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);(root/'nested').mkdir()
+            (root/'file').write_text('data');os.link(root/'file',root/'nested'/'link')
+            (root/'nested'/'symlink').symlink_to(root/'file')
+            (root/'directory-link').symlink_to(root/'nested',target_is_directory=True)
+            self.assertEqual(tree_inventory(root),(regular_files(root),directories(root)))
 
     def test_snapshot_replay_reports_only_bounded_sync_failure_status(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
