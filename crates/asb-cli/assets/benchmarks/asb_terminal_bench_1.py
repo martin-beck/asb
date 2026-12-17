@@ -24,7 +24,7 @@ from asb_execution import (ExecutionError, ManagedDockerWorkspace, require_nativ
 from asb_resources import ResourceJournal
 from asb_terminal_catalog import verify, tree_manifest
 from asb_harness import (quiet_sdk, restore_task_networks, original_networks,
-                         write_json, record_grading_start, network_options)
+                         write_json, record_grading_start, network_options, snapshot_run_root)
 
 
 def write_compose_environment(path, environment):
@@ -209,10 +209,7 @@ class TerminalBenchTask:
 
     def snapshot_capture_roots(self):
         """Declare Terminal-Bench state that native replay must restore."""
-        result = self.terminal.container.exec_run(['/bin/mkdir', '-p', '/run/adduser'])
-        if result.exit_code != 0:
-            raise ExecutionError("cannot prepare Terminal-Bench runtime state for native snapshot capture")
-        roots = ['/etc', '/usr', '/var', '/run/adduser']
+        roots = ['/etc', '/usr', '/var', snapshot_run_root(self.terminal.container)]
         if not self.handler.task.run_tests_in_same_shell:
             return roots
         self.prepare_agent_session()

@@ -12,6 +12,19 @@ import sys
 from asb_execution import ExecutionError
 
 
+def snapshot_run_root(container):
+    """Preserve the task's adduser state without replacing a file or symlink."""
+    result = container.exec_run([
+        "/bin/sh", "-c",
+        'if [ -L /run/adduser ]; then printf run; '
+        'elif [ -d /run/adduser ]; then printf adduser; '
+        'else printf run; fi',
+    ])
+    if result.exit_code != 0 or result.output not in (b"run", b"adduser"):
+        raise ExecutionError("cannot inspect Terminal-Bench runtime state for native snapshot capture")
+    return "/run/adduser" if result.output == b"adduser" else "/run"
+
+
 def quiet_sdk(method):
     @functools.wraps(method)
     def run(*args, **kwargs):

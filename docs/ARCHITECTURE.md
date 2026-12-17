@@ -836,6 +836,10 @@ held Docker output transport. Errors before confirmed handoff retain the
 container-reset/preservation path. Terminal-Bench adapters select this policy;
 native and SWE-bench sessions remain quiescent. This service policy does not
 claim preservation of arbitrary interactive shell state across guest execution.
+For native snapshot replay, Terminal-Bench retains an existing `/run/adduser`
+directory as a narrow capture root. If that path is a file, symlink, or absent,
+it captures `/run` instead without changing the task's original filesystem.
+The selected roots are recorded with the snapshot and must match during replay.
 A 500 ms TERM grace is
 followed by KILL with a five-second teardown bound; the required kernel APIs
 are probed before client launch. The shared multi-run process never takes this

@@ -27,7 +27,7 @@ from asb_execution import (ExecutionError, ManagedDockerWorkspace, require_nativ
 from asb_resources import ResourceJournal, build_image_tag
 from asb_terminal_catalog import verify, tree_manifest, read_json, SPECS
 from asb_harness import (quiet_sdk, restore_task_networks, original_networks,
-                         write_json, record_grading_start, network_options)
+                         write_json, record_grading_start, network_options, snapshot_run_root)
 
 
 # An SDK package alone is not a workload contract. Additional profiles need
@@ -524,10 +524,7 @@ class HarborTask:
         """Declare Harbor task state required by native Terminal-Bench replay."""
         if self.workspace is None or self.workspace.container is None:
             raise ExecutionError("cannot prepare Harbor runtime state for native snapshot capture")
-        result = self.workspace.container.exec_run(["/bin/mkdir", "-p", "/run/adduser"])
-        if result.exit_code != 0:
-            raise ExecutionError("cannot prepare Harbor runtime state for native snapshot capture")
-        roots = ["/etc", "/usr", "/var", "/run/adduser", *
+        roots = ["/etc", "/usr", "/var", snapshot_run_root(self.workspace.container), *
                  _HARBOR_SNAPSHOT_RUNTIME_ROOTS.get(self.task_id, ())]
         if os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1' and '/tmp' not in roots:
             roots.append('/tmp')

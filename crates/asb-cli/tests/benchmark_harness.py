@@ -110,22 +110,22 @@ class HarnessTests(unittest.TestCase):
     def test_harbor_snapshot_roots_capture_declared_runtime_state(self):
         task = harbor.HarborTask(Mock(), Path("catalog.json"), "task", Path("artifacts"), "terminal-bench-2.1")
         container = Mock()
-        container.exec_run.return_value = Mock(exit_code=0, output=b"")
+        container.exec_run.return_value = Mock(exit_code=0, output=b"adduser")
         task.workspace = Mock(container=container)
         try:
             self.assertEqual(task.snapshot_capture_roots(), ["/etc", "/usr", "/var", "/run/adduser"])
-            container.exec_run.assert_called_once_with(["/bin/mkdir", "-p", "/run/adduser"])
+            container.exec_run.assert_called_once()
         finally:
             task.loop.close()
 
     def test_harbor_snapshot_roots_capture_task_declared_tmp_state(self):
         task = harbor.HarborTask(Mock(), Path("catalog.json"), "build-pmars", Path("artifacts"), "terminal-bench-2.1")
         container = Mock()
-        container.exec_run.return_value = Mock(exit_code=0, output=b"")
+        container.exec_run.return_value = Mock(exit_code=0, output=b"adduser")
         task.workspace = Mock(container=container)
         try:
             self.assertEqual(task.snapshot_capture_roots(), ["/etc", "/usr", "/var", "/run/adduser", "/tmp"])
-            container.exec_run.assert_called_once_with(["/bin/mkdir", "-p", "/run/adduser"])
+            container.exec_run.assert_called_once()
         finally:
             task.loop.close()
 
@@ -133,7 +133,7 @@ class HarnessTests(unittest.TestCase):
         for task_id in ('task', 'build-pmars'):
             task = harbor.HarborTask(Mock(),Path('catalog.json'),task_id,Path('artifacts'),'terminal-bench-2.1')
             container = Mock()
-            container.exec_run.return_value = Mock(exit_code=0,output=b'')
+            container.exec_run.return_value = Mock(exit_code=0,output=b'adduser')
             task.workspace = Mock(container=container)
             try:
                 with patch.dict('os.environ',{'ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED':'1'}):
@@ -148,10 +148,49 @@ class HarnessTests(unittest.TestCase):
         container.exec_run.return_value = Mock(exit_code=1, output=b"unavailable")
         task.workspace = Mock(container=container)
         try:
-            with self.assertRaisesRegex(ExecutionError, "cannot prepare Harbor runtime state"):
+            with self.assertRaisesRegex(ExecutionError, "cannot inspect Terminal-Bench runtime state"):
                 task.snapshot_capture_roots()
         finally:
             task.loop.close()
+
+    def test_snapshot_run_root_preserves_file_absence_and_symlink_without_modification(self):
+        import subprocess
+        for kind in ("file", "missing", "symlink", "directory"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                run = root / "run"
+                run.mkdir()
+                target = run / "adduser"
+                if kind == "file":
+                    target.write_text("original")
+                elif kind == "symlink":
+                    (root / "elsewhere").mkdir()
+                    target.symlink_to(root / "elsewhere")
+                elif kind == "directory":
+                    target.mkdir()
+
+                def execute(command):
+                    script = command[2].replace("/run/adduser", str(target))
+                    result = subprocess.run([command[0], command[1], script], capture_output=True)
+                    return Mock(exit_code=result.returncode, output=result.stdout)
+
+                container = Mock()
+                container.exec_run.side_effect = execute
+                self.assertEqual(harness.snapshot_run_root(container),
+                                 "/run/adduser" if kind == "directory" else "/run")
+                if kind == "file":
+                    self.assertEqual(target.read_text(), "original")
+                elif kind == "symlink":
+                    self.assertTrue(target.is_symlink())
+                elif kind == "missing":
+                    self.assertFalse(target.exists())
+
+    def test_snapshot_run_root_rejects_unknown_output(self):
+        for status, output in [(1, b"run"), (0, b"unexpected"), (0, b"")]:
+            container = Mock()
+            container.exec_run.return_value = Mock(exit_code=status, output=output)
+            with self.subTest(status=status, output=output), self.assertRaises(ExecutionError):
+                harness.snapshot_run_root(container)
 
 
 if __name__ == "__main__":

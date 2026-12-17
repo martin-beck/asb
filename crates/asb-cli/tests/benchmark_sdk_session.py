@@ -156,9 +156,9 @@ class SDKSessionTests(unittest.TestCase):
                     created.append(name)
                     return session
                 def prepare(command):
-                    self.assertEqual(command,["/bin/mkdir","-p","/run/adduser"])
+                    self.assertEqual(command[:2],["/bin/sh","-c"])
                     prepared.append(command)
-                    return SimpleNamespace(exit_code=0,output=b"")
+                    return SimpleNamespace(exit_code=0,output=b"adduser")
                 task.handler = SimpleNamespace(task=SimpleNamespace(run_tests_in_same_shell=same_shell))
                 task.terminal = SimpleNamespace(create_session=create,
                     container=SimpleNamespace(exec_run=prepare))
@@ -188,7 +188,7 @@ class SDKSessionTests(unittest.TestCase):
         task.handler = SimpleNamespace(task=SimpleNamespace(run_tests_in_same_shell=False))
         task.terminal = SimpleNamespace(container=SimpleNamespace(
             exec_run=lambda command: SimpleNamespace(exit_code=1,output=b"unavailable")))
-        with self.assertRaisesRegex(ExecutionError,"cannot prepare Terminal-Bench runtime state"):
+        with self.assertRaisesRegex(ExecutionError,"cannot inspect Terminal-Bench runtime state"):
             task.snapshot_capture_roots()
 
     def test_receipts_publish_complete_private_bytes_without_overwriting(self):
