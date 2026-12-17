@@ -285,6 +285,7 @@ impl Owner {
         root_executable: Option<crate::agents::native_trace::Blob>,
     ) -> io::Result<std::process::ExitStatus> {
         let root = child.id() as libc::pid_t;
+        let principal = pin(root)?;
         attach_lifecycle_trace(root)?;
         let mut state = TraceState::new(root);
         let mut descriptors = [
@@ -343,7 +344,7 @@ impl Owner {
                 None => false,
             };
             if interrupt {
-                self.interrupt_principal(root, control.as_deref_mut())?;
+                self.interrupt_principal(&principal, control.as_deref_mut())?;
             }
             // `SIGCHLD` writes child_events for every ptrace transition. This
             // blocks until a real lifecycle, ownership, or control event—no
@@ -482,10 +483,10 @@ impl Owner {
 
     fn interrupt_principal(
         &self,
-        principal_pid: libc::pid_t,
+        principal: &OwnedFd,
         control: Option<&mut super::control::ChildControl>,
     ) -> io::Result<()> {
-        let principal = pin(principal_pid)?;
+        let live = principal_live_at_interrupt(principal);
         let result = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
@@ -495,10 +496,12 @@ impl Owner {
                 0,
             )
         };
-        if result == 0 {
+        if result == 0 && live {
             if let Some(control) = control {
                 let _ = control.acknowledge();
             }
+            Ok(())
+        } else if result == 0 {
             Ok(())
         } else if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
             Ok(())

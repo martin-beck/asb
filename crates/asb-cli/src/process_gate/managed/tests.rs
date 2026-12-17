@@ -687,6 +687,47 @@ fn actual_principal_interrupt_preserves_guardian_until_flush_and_leaves_sentinel
 }
 
 #[test]
+fn traced_principal_interrupt_acknowledges_only_a_live_pinned_process() {
+    let root = root();
+    std::fs::create_dir_all(root.join("native-trace")).unwrap();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let ready = root.join("ready");
+    let script = format!(
+        "import pathlib,signal,time\ndef done(*_): raise SystemExit(0)\nsignal.signal(signal.SIGINT,done)\npathlib.Path({ready:?}).write_text('ready')\nwhile True: time.sleep(.005)\n"
+    );
+    let (mut command, route) = command(
+        &binary,
+        "python3",
+        &["-I".into(), "-S".into(), "-c".into(), script],
+    );
+    let _channel = crate::agents::native_trace::prepare_gate_channel(&mut command, &root).unwrap();
+    let mut gate = Admission::with_principal_control(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    gate.resume().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "traced principal not ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    gate.interrupt_principal(deadline).unwrap();
+    while gate.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "traced principal did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(gate.interruption_acknowledged());
+    assert!(gate.principal_exit().unwrap().status().success());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn failed_keeper_creation_never_spawns_a_launcher() {
     let scope = test_support::Scope::new();
     test_support::set_creation_failure(true);
