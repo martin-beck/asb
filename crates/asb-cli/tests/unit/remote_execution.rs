@@ -48,6 +48,64 @@ fn effective_resume_deadline_never_truncates_the_dense_cohort_queue() {
     );
 }
 
+#[test]
+fn activated_protocol_accepts_guest_timeout_result_during_response_grace() {
+    let fixture = Fixture::new();
+    let script = r#"
+import base64,json,sys,time
+request=json.loads(sys.stdin.readline());assert request['timeout']==1
+target=dict(container_id='a'*64,exec_id='b'*64,namespace_pid=42,daemon_pid=None,pid_scope='container-namespace')
+def send(value):print(json.dumps(value),flush=True)
+send(dict(event='paused',target=target))
+assert json.loads(sys.stdin.readline())['op']=='resume'
+send(dict(event='release_accepted',exec_id=target['exec_id']))
+assert json.loads(sys.stdin.readline())['op']=='activate'
+send(dict(event='activation_accepted',exec_id=target['exec_id']))
+time.sleep(1.3)
+send(dict(event='completed',result=dict(exit_code=124,stdout='',stderr='',elapsed_seconds=1.0,
+ metadata=dict(schema_version=1,exit_code=124,final_response='',token_usage={},steps=0,execution_failure=None,tree_quiesced=True))))
+for line in sys.stdin:
+ request=json.loads(line)
+ if request['op']=='close':send(dict(event='closed',cleanup='stopped-preserved'));break
+"#;
+    let mut command = ControllerCommand::new("python3").unwrap();
+    command.args(["-I", "-S", "-B", "-u", "-c", script]);
+    let mut session = fixture.with_controller(Controller::spawn(&mut command).unwrap());
+    let config = configuration();
+    let project = crate::project::ProjectConfig::default();
+    let connection = connection();
+    let mut context = ExecutionContext {
+        observation_key: None,
+        ignore_tool_mismatch: false,
+        ignore_mcp_mismatch: false,
+        launch: None,
+        config: &config,
+        connection: Some(&connection),
+        project_root: &fixture.0,
+        project_config: &project,
+        replay: false,
+        max_steps: None,
+        tape_cassette: None,
+        tool_replay: false,
+        tool_tape_cassette: None,
+        mcp_mode: None,
+        mcp_tape_cassette: None,
+        measurements: None,
+        show_output: false,
+        progress: None,
+        collector_ready: None,
+    };
+    let started = Instant::now();
+    let result = session.run_prepared(
+        &mut context,
+        &mut Vec::new(),
+        &connection,
+        fixture.prepared(),
+    );
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(result.unwrap().output.status.code(), Some(124));
+}
+
 impl Fixture {
     fn new() -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
