@@ -364,7 +364,8 @@ class SnapshotServiceTest(unittest.TestCase):
         outputs=[SimpleNamespace(exit_code=0,output=json.dumps(receipt).encode()),
                  SimpleNamespace(exit_code=1,output=b''),SimpleNamespace(exit_code=0,output=b'')]
         calls=[]
-        container=SimpleNamespace(exec_run=lambda args,**kw:(calls.append((args,kw)) or outputs.pop(0)))
+        container=SimpleNamespace(exec_run=lambda args,**kw:(calls.append((args,kw)) or outputs.pop(0)),
+                                  reload=lambda:None,attrs={'State':{'Running':True}})
         isolated.task=SimpleNamespace(workspace=SimpleNamespace(container=container))
         with patch.object(isolated,'_check_generation'),patch.object(isolated,'_check_task_generation'):
             isolated._prepare_legacy_root(container)
@@ -377,6 +378,28 @@ class SnapshotServiceTest(unittest.TestCase):
         self.assertIsNone(isolated.legacy_root)
         self.assertEqual([call[0][4] for call in calls],['prepare','restore','restore'])
         self.assertTrue(all(call[1] == {'user':'0'} for call in calls))
+
+    def test_retained_legacy_cleanup_does_not_exec_into_stopped_task(self):
+        for kind in ('missing','directory','preserved'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+                isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+                isolated.scope_path=Path(directory)/'snapshot-scope.json';isolated._write_scope(True)
+                isolated.awaiting_task_cleanup=True
+                isolated.legacy_root=('.asb-legacy-'+'a'*32,{'kind':kind})
+                isolated.legacy_root_outcome=None
+                isolated.mounted=[];isolated.process=SimpleNamespace(
+                    communicate=lambda *a,**k:(b'',None),returncode=0)
+                isolated.sidecar=None;isolated.freeze_server=None
+                isolated.log=io.BytesIO()
+                container=SimpleNamespace(attrs={'State':{'Running':False}},reload=lambda:None,
+                                          exec_run=lambda *a,**k:self.fail('exec on stopped task'))
+                isolated.task=SimpleNamespace(workspace=SimpleNamespace(container=container))
+                isolated.finish_retained()
+                receipt=json.loads(isolated.scope_path.read_text())
+                self.assertEqual(receipt['status'],'settled')
+                self.assertEqual(receipt['legacy_root_cleanup'],
+                                 'task-stopped-original-entry-not-restored')
+                self.assertIsNone(isolated.legacy_root)
 
     def test_isolated_namespace_copy_rejects_invalid_paths_before_privilege(self):
         for request in (['1','2','/ok','/ok'], ['2','3','/../../etc','/ok'],

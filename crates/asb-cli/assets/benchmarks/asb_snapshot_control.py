@@ -1096,6 +1096,7 @@ class IsolatedSnapshot:
         self.freeze_server=self.freeze_thread=None
         self.mounted=[]
         self.legacy_root=None
+        self.legacy_root_outcome=None
         self.log=os.fdopen(os.open(task.artifacts/'snapshot-supervisor.log',
                                   os.O_WRONLY | os.O_CREAT | os.O_EXCL,0o600),'wb')
         self.scope_path=task.artifacts/'snapshot-scope.json'
@@ -1244,14 +1245,22 @@ class IsolatedSnapshot:
 
     def _restore_legacy_root(self):
         if self.legacy_root is None:return
+        container=self.task.workspace.container
+        container.reload()
+        state=container.attrs.get('State',{})
+        if state.get('Running') is False:
+            self.legacy_root_outcome='task-stopped-original-entry-not-restored'
+            self.legacy_root=None
+            return
         self._check_task_generation()
         backup,receipt=self.legacy_root
-        result=self.task.workspace.container.exec_run([
+        result=container.exec_run([
             self.python,'-B','-S','/opt/asb-private/asb_snapshot_entry.py','restore',backup,
             json.dumps(receipt,separators=(',',':'))],user='0')
         if result.exit_code:
             raise ExecutionError('legacy snapshot root cleanup failed; preserve the task container and original entry')
         self.legacy_root=None
+        self.legacy_root_outcome='restored'
 
     def _transfer_entry(self,restore):
         source_pid,target_pid=(self.side_initial[0],self.initial[0]) if restore else (self.initial[0],self.side_initial[0])
@@ -1268,6 +1277,8 @@ class IsolatedSnapshot:
                             'no-in-flight-asynchronous-writes'],
                  'not_restored':['arbitrary-open-file-descriptors','memory-mappings'],
                        'equivalence':'requires-independent-per-trial-verification'}
+        if getattr(self,'legacy_root_outcome',None) is not None:
+            payload['legacy_root_cleanup']=self.legacy_root_outcome
         temporary=self.scope_path.with_name(self.scope_path.name+'.tmp')
         with os.fdopen(os.open(temporary,os.O_WRONLY | os.O_CREAT | os.O_EXCL,0o600),'w',encoding='utf-8') as evidence:
             json.dump(payload,evidence,sort_keys=True);evidence.write('\n')

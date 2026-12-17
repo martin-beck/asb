@@ -1,5 +1,6 @@
 """Opt-in disposable Docker qualification for a typed runtime snapshot entry."""
 import os
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -27,8 +28,9 @@ directory.chmod(0o700)
 print('evidence='+str(directory),flush=True)
 
 
-def attempt(replay, archive=None, legacy=False, entry='file'):
+def attempt(replay, archive=None, legacy=False, entry='file', retained=False):
     label=('legacy-' if legacy else 'typed-')+('replay-'+entry if replay else 'record')
+    if retained:label += '-retained'
     location=directory/label;location.mkdir(mode=0o700)
     storage=location/'storage';storage.mkdir(mode=0o700)
     if archive is not None:shutil.copyfile(archive,storage/'workspace-snapshots.tar')
@@ -51,8 +53,10 @@ def attempt(replay, archive=None, legacy=False, entry='file'):
             checked(['/bin/sh','-c','printf fixture-before > /run/adduser/value'])
         elif entry == 'file':checked(['/bin/sh','-c','printf fixture-before > /run/adduser'])
         elif entry == 'symlink':checked(['ln','-s','/run/mount/other','/run/adduser'])
+        retained_snapshots=[]
         task=type('Task',(),{'workspace':workspace,'client':client,'journal':journal,
-                            'artifacts':location,'attempt':identity,'checked':staticmethod(checked)})()
+                            'artifacts':location,'attempt':identity,'checked':staticmethod(checked),
+                            'defer_snapshot_cleanup':staticmethod(retained_snapshots.append)})()
         paths=stage_auxiliary_tools(task,tools,(0,0))
         roots=['/etc','/usr','/var']
         if legacy and not replay:roots.append('/run/adduser')
@@ -70,10 +74,19 @@ def attempt(replay, archive=None, legacy=False, entry='file'):
         target='/run/adduser/value' if legacy else '/run/adduser'
         if checked(['cat',target]) != b'fixture-after':raise AssertionError('wrong entry state')
         if checked(['cat','/run/mount/other']) != b'sentinel':raise AssertionError('sibling changed')
-        supervisor.close();supervisor=None
-        if legacy and replay and entry == 'file':
+        if retained:supervisor.defer_cleanup=True
+        supervisor.close()
+        if retained:
+            if retained_snapshots != [supervisor]:raise AssertionError('custody not retained')
+            container.stop(timeout=2)
+            supervisor.finish_retained()
+            receipt=json.loads((location/'snapshot-scope.json').read_text())
+            if receipt.get('legacy_root_cleanup') != 'task-stopped-original-entry-not-restored':
+                raise AssertionError('stopped task cleanup was not disclosed')
+        supervisor=None
+        if legacy and replay and entry == 'file' and not retained:
             if checked(['cat','/run/adduser']) != b'fixture-before':raise AssertionError('file not restored')
-        if legacy and replay and entry == 'symlink':
+        if legacy and replay and entry == 'symlink' and not retained:
             if checked(['readlink','/run/adduser']).strip() != b'/run/mount/other':raise AssertionError('symlink not restored')
         return location/'snapshot-streams.tar'
     finally:
@@ -130,6 +143,7 @@ try:
     legacy_tape=attempt(False,legacy=True)
     attempt(True,legacy_tape,legacy=True,entry='file')
     attempt(True,legacy_tape,legacy=True,entry='symlink')
+    attempt(True,legacy_tape,legacy=True,entry='file',retained=True)
     print('legacy_record_and_file_symlink_replay=passed',flush=True)
 finally:
     client.close()
