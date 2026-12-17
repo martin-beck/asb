@@ -59,6 +59,11 @@ pub(super) fn verify_report(
     let clock_unavailable = manifest["attribution"]["clock_unavailable"]
         .as_u64()
         .ok_or("AppArmor clock partition missing")?;
+    let field_version = match manifest.get("audit_field_detail_version") {
+        None => false,
+        Some(version) if version == 1 => true,
+        Some(_) => return Err("unsupported AppArmor audit field detail version".into()),
+    };
     let boundaries = if clock_unavailable
         == manifest["events"]
             .as_u64()
@@ -157,7 +162,12 @@ pub(super) fn verify_report(
             page_index += 1;
             position = 0;
         }
-        let expected = detail_event(event, inventory, attribution.as_ref())?;
+        let mut expected = detail_event(event, inventory, attribution.as_ref())?;
+        if !field_version {
+            let expected = expected.as_object_mut().unwrap();
+            expected.remove("audit_operation_detail");
+            expected.remove("audit_object_detail");
+        }
         if entries[position] != expected {
             return Err(format!(
                 "AppArmor detail event {} does not match raw capture and raw turn windows",
@@ -283,6 +293,8 @@ fn detail_event(
         "operation_hash":(event.id == 0 && event.flags & 1 == 0).then(|| format!("{:016x}",event.values[2])),
         "name_hash":(event.id == 0 && event.flags & 2 == 0).then(|| format!("{:016x}",event.values[3])),
         "audit_operation":event.audit_op,"audit_object":event.audit_name,
+        "audit_operation_detail":(event.id == 0).then(|| json!({"prefix":event.audit_op_detail.prefix,"status":event.audit_op_detail.status})),
+        "audit_object_detail":(event.id == 0).then(|| json!({"prefix":event.audit_name_detail.prefix,"status":event.audit_name_detail.status})),
         "subject_profile":event.profile_name,"subject_namespace":event.profile_namespace,
         "configured_profile_mode":event.profile_mode,
         "rule_candidate":super::file_rule_candidate(event),
@@ -364,7 +376,7 @@ pub(super) fn publish(
         return Err("AppArmor event details failed the complete-stream partition check".into());
     }
     let manifest = json!({
-        "schema_version":1,"status":"complete-captured-events","directory":DETAIL_DIR,
+        "schema_version":1,"audit_field_detail_version":1,"status":"complete-captured-events","directory":DETAIL_DIR,
         "events":count,"page_events":PAGE_EVENTS,"pages":pages,"detail_bytes":total_bytes,
         "attribution":{"inside":counts[0],"crossing":counts[1],"outside":counts[2],"clock_unavailable":counts[3]},
         "audit_events":audit_total,
@@ -498,6 +510,8 @@ mod tests {
             values: [0; 4],
             audit_op: None,
             audit_name: None,
+            audit_op_detail: protocol::AuditText::default(),
+            audit_name_detail: protocol::AuditText::default(),
             profile_name: None,
             profile_namespace: None,
             profile_mode: None,
@@ -712,6 +726,8 @@ mod tests {
         audit[32..40].copy_from_slice(&13u64.to_le_bytes());
         audit[40..42].copy_from_slice(&1u16.to_le_bytes());
         audit[80..84].copy_from_slice(b"open");
+        audit[42..44].copy_from_slice(&32u16.to_le_bytes());
+        audit[112..120].copy_from_slice(b"/partial");
         let count = 4_096 + 5;
         for index in 0..count {
             bytes.extend(frame(2, 84 + index as u64, &audit));
@@ -733,6 +749,20 @@ mod tests {
         );
         assert!(published.manifest["pages"].as_array().unwrap().len() > 8);
         verify_report(&root, &published.manifest, &["audit".into()]).unwrap();
+        let first: Value = serde_json::from_slice(
+            &std::fs::read(root.join(DETAIL_DIR).join("page-00001.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["events"][0]["audit_object"], Value::Null);
+        assert_eq!(
+            first["events"][0]["audit_object_detail"]["prefix"],
+            "/partial"
+        );
+        assert_eq!(
+            first["events"][0]["audit_object_detail"]["status"],
+            "read_error_or_full_buffer"
+        );
+        assert_eq!(first["events"][0]["rule_candidate"], Value::Null);
         measurements::write_json(
             &root.join("apparmor-analysis.json"),
             &json!({"captured_hook_events":published.total,"audit_events":published.manifest["audit_events"],"complete_event_details":published.manifest}),
@@ -759,6 +789,64 @@ mod tests {
                 .contains("incomplete")
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_pages_verify_without_new_fields_but_unknown_versions_fail() {
+        use sha2::{Digest, Sha256};
+        let mut bytes = frame(1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(frame(4, id as u64 + 2, &receipt));
+        }
+        let mut audit = [0u8; 632];
+        audit[4..8].copy_from_slice(&12u32.to_le_bytes());
+        audit[8..12].copy_from_slice(&13u32.to_le_bytes());
+        audit[16..24].copy_from_slice(&3u64.to_le_bytes());
+        audit[24..32].copy_from_slice(&12u64.to_le_bytes());
+        audit[32..40].copy_from_slice(&13u64.to_le_bytes());
+        audit[40..42].copy_from_slice(&1u16.to_le_bytes());
+        audit[42..44].copy_from_slice(&32u16.to_le_bytes());
+        audit[80..84].copy_from_slice(b"open");
+        audit[112..120].copy_from_slice(b"/partial");
+        bytes.extend(frame(2, 84, &audit));
+        bytes.extend(frame(3, 85, &[0; 48]));
+        let root = std::env::temp_dir().join(format!(
+            "asb-apparmor-legacy-audit-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let published = publish(&root, &bytes[..], &[], None, None).unwrap();
+        let path = root.join(DETAIL_DIR).join("page-00001.json");
+        let mut page: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let event = page["events"][0].as_object_mut().unwrap();
+        event.remove("audit_operation_detail");
+        event.remove("audit_object_detail");
+        let encoded = crate::evidence::json_bytes(&page).unwrap();
+        std::fs::write(&path, &encoded).unwrap();
+        let mut legacy = published.manifest;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("audit_field_detail_version");
+        legacy["pages"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(&encoded)));
+        verify_report(&root, &legacy, &[]).unwrap();
+        legacy["audit_field_detail_version"] = json!(1);
+        assert!(
+            verify_report(&root, &legacy, &[])
+                .unwrap_err()
+                .contains("does not match raw")
+        );
+        legacy["audit_field_detail_version"] = json!(2);
+        assert!(
+            verify_report(&root, &legacy, &[])
+                .unwrap_err()
+                .contains("unsupported")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
