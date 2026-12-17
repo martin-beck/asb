@@ -92,6 +92,9 @@ starting, ASB checks a conservative page-derived budget for raw capture, two
 bounded JSON detail trees, and two report generations on the measurement
 filesystem. A filesystem probe does not reserve capacity: concurrent writers,
 other collectors, and reports on another filesystem need additional space.
+The bound is deliberately pessimistic for compact hook frames; the 768 MiB
+default can require hundreds of GiB free even when typical captures expand
+much less. Choose a lower quota only when it can contain the complete capture.
 Filesystem exhaustion still fails collection and preserves partial evidence.
 During isolated execution, a failed producer cancels the workload promptly and
 publishes `collector-failure.json` with the cause while preserving raw data.

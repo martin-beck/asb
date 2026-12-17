@@ -133,8 +133,10 @@ impl ProcessIdentity {
         let mut stat = String::new();
         let mut file = match File::open(path) {
             Ok(file) => file,
+            // Proc visibility, including hidepid and mount replacement, cannot
+            // by itself prove the measured process exited.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return TargetLiveness::Exited;
+                return TargetLiveness::Unknown;
             }
             Err(_) => return TargetLiveness::Unknown,
         };
@@ -2360,7 +2362,7 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn early_continuous_exit_fails_but_oneshot_or_exited_target_does_not() {
+    fn early_continuous_exit_fails_but_oneshot_does_not() {
         use crate::collectors::CollectorAdapter;
         use std::os::unix::process::ExitStatusExt;
 
@@ -2378,7 +2380,7 @@ mod tests {
         for (adapter, target_exited, should_fail) in [
             (&CONTINUOUS, false, true),
             (&ONESHOT, false, false),
-            (&CONTINUOUS, true, false),
+            (&CONTINUOUS, true, true),
         ] {
             let dir = crate::fixture_namespace::allocate(
                 &std::env::temp_dir(),
@@ -2487,7 +2489,7 @@ mod tests {
             pid: 123,
             start_time_ticks: 7,
         };
-        assert_eq!(target.liveness_at(&proc), TargetLiveness::Exited);
+        assert_eq!(target.liveness_at(&proc), TargetLiveness::Unknown);
         fs::create_dir(proc.join("123")).unwrap();
         fs::write(proc.join("123/stat"), "not a proc stat").unwrap();
         assert_eq!(target.liveness_at(&proc), TargetLiveness::Unknown);
