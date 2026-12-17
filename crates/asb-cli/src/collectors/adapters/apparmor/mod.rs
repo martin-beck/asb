@@ -463,6 +463,7 @@ impl CollectorAdapter for AppArmorCollector {
                 "operation_hash":if event.id == 0 && event.flags & 1 == 0 { Some(format!("{:016x}",event.values[2])) } else { None },
                 "name_hash":if event.id == 0 && event.flags & 2 == 0 { Some(format!("{:016x}",event.values[3])) } else { None },
                 "audit_operation":event.audit_op,"audit_object":event.audit_name,"subject_profile":event.profile_name,"subject_namespace":event.profile_namespace,"configured_profile_mode":event.profile_mode,
+                "audit_operation_detail":(event.id == 0).then(|| serde_json::json!({"prefix":event.audit_op_detail.prefix,"status":event.audit_op_detail.status})),"audit_object_detail":(event.id == 0).then(|| serde_json::json!({"prefix":event.audit_name_detail.prefix,"status":event.audit_name_detail.status})),
                 "rule_candidate":file_rule_candidate(event)})
         }).collect::<Vec<_>>();
         measurements::write_json(
@@ -476,6 +477,7 @@ impl CollectorAdapter for AppArmorCollector {
                     "active_lsm":"apparmor", "coverage_scope":"calls in admitted task context only; asynchronous object cleanup is not proven",
                     "profile_scope":"agent root verified at launch only; later transitions and profile replacement are not continuously verified",
                     "audit_subject":"simple readable subject labels are captured per audit attempt; configured profile mode is not effective global mode",
+                    "audit_field_scope":"prefixes are bounded kernel strings; read_error_or_full_buffer cannot distinguish a read error, exact fit, or truncation; empty_or_unavailable and invalid_utf8 are not complete values",
                     "rule_requirement_coverage":"unavailable: audit fields and hook returns cannot reconstruct a complete AppArmor policy"},
                 "captured_hook_events":stream.total_events,"hook_counts":hook_counts,
                 "complete_event_details":detail.manifest,
@@ -843,6 +845,14 @@ fn attributed(
                 ),
                 ("object".into(), serde_json::json!(event.audit_name)),
                 (
+                    "operation_detail".into(),
+                    serde_json::json!((event.id == 0).then(|| serde_json::json!({"prefix":event.audit_op_detail.prefix,"status":event.audit_op_detail.status}))),
+                ),
+                (
+                    "object_detail".into(),
+                    serde_json::json!((event.id == 0).then(|| serde_json::json!({"prefix":event.audit_name_detail.prefix,"status":event.audit_name_detail.status}))),
+                ),
+                (
                     "lineage_spawn_turn".into(),
                     serde_json::json!(
                         lineage
@@ -1040,6 +1050,14 @@ mod tests {
             values: [2u64 << 32, 0x204, 0, 0],
             audit_op: Some("open".into()),
             audit_name: Some("/tmp/example file".into()),
+            audit_op_detail: protocol::AuditText {
+                prefix: Some("open".into()),
+                status: "complete",
+            },
+            audit_name_detail: protocol::AuditText {
+                prefix: Some("/tmp/example file".into()),
+                status: "complete",
+            },
             profile_name: Some(PROFILE.into()),
             profile_namespace: Some("root".into()),
             profile_mode: Some(1),
