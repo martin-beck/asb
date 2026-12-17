@@ -28,10 +28,12 @@ capability checks, capability-set changes, mmap-address checks, and memory
 accounting. The direct hook remains unsupported in the coverage receipt;
 `generic_probe` identifies these fallback observations in coverage and event
 fields; `generic_probe_status` distinguishes attachment, disabled-after-load-failure, and
-attachment failure. If loading fails, optional fallbacks are disabled one at a
-time and the object is retried, without disabling direct probes. A fallback
-marked disabled-after-load-failure was disabled after a failed combined load; it is not proof
-that that particular program caused the failure. Dispatcher results combine security modules and are not Landlock policy
+attachment failure. If loading fails, the reader tries optional fallback subsets
+in descending size, retaining a maximum-sized loadable set without disabling
+direct probes. The four fallbacks bound retries to sixteen object loads. A
+fallback marked disabled-after-load-failure was excluded after a failed combined
+load; this is not proof that that particular program caused the failure.
+Dispatcher results combine security modules and are not Landlock policy
 verdicts. The memory result also includes kernel allocation accounting.
 Namespace hooks have no generic fallback. A zero transport-loss receipt does
 not establish coverage of unavailable hooks or a policy decision.
