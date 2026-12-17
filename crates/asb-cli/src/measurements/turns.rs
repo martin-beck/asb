@@ -749,7 +749,7 @@ fn validate_unattributed_events_with_limit(
                 .is_some()
             || event.adjacent_turns != expected_turns
             || matches!(event.reason, UnattributedReason::CrossesTurnBoundary)
-                != !expected_turns.is_empty()
+                == expected_turns.is_empty()
         {
             return Err("malformed or falsely classified retained non-exclusive event".into());
         }
