@@ -827,6 +827,47 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual(calls,[['mount','--bind',str(mounted/'0'),str(target)],
                                     ['mount','--bind',str(mounted/'1'),str(extra)]])
 
+    def test_isolated_replay_infers_recorded_roots_and_rejects_mismatches(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            base=Path(directory).resolve();source=base/'source';(source/'0').mkdir(parents=True)
+            mounted=base/'mounted';mounted.mkdir()
+            target='/testbed';recorded=[target,'/opt/miniconda3','/tmp']
+            def receive(_archive,store,_command):
+                baseline=store/'snapshot-00000001';baseline.mkdir(parents=True)
+                for index in range(len(recorded)):(baseline/str(index)).mkdir()
+                (baseline/'.asb-snapshot-roots.json').write_text(json.dumps(recorded))
+                return []
+            workspace=SimpleNamespace(prepare=lambda *a,**k:mounted,
+                                      restore_baseline=lambda *a,**k:mounted,close=lambda:None)
+            service=SimpleNamespace(finish=lambda:None,invalidate=lambda:None)
+            server=SimpleNamespace(serve_forever=lambda:None,shutdown=lambda:None,
+                                   interrupt_clients=lambda:None,server_close=lambda:None)
+            def attempt(name,extras=(),typed=False):
+                args=SimpleNamespace(freeze_socket='/tmp/freeze',target=target,extra_root=list(extras),
+                    typed_entry=False,root=str(base/name),source_root=str(source),replay_archive='archive',
+                    size=None,mkfs='mkfs',btrfs='btrfs',rsync='rsync',socket=str(base/(name+'.sock')))
+                output=io.StringIO()
+                with patch.object(asb_snapshot_handoff,'SnapshotWorkspace',return_value=workspace), \
+                     patch.object(asb_snapshot_handoff,'receive_archive',side_effect=receive), \
+                     patch.object(asb_snapshot_handoff,'has_typed_entry_layout',return_value=typed), \
+                     patch.object(asb_snapshot_handoff,'SnapshotApplier',return_value=SimpleNamespace(apply_final=lambda:None)), \
+                     patch.object(asb_snapshot_handoff,'SnapshotReplay',return_value=service), \
+                     patch.object(asb_snapshot_handoff,'MarkerServer',return_value=server), \
+                     patch.object(asb_snapshot_handoff.subprocess,'run'), \
+                     patch.object(asb_snapshot_handoff,'unmount_when_idle'), \
+                     patch.object(asb_snapshot_handoff.sys,'stdin',io.StringIO('STOP\nCLEANUP\n')), \
+                     patch.object(asb_snapshot_handoff.sys,'stdout',output):
+                    asb_snapshot_handoff.isolated(args)
+                return output.getvalue()
+            ready=attempt('inferred').splitlines()[0]
+            self.assertEqual(json.loads(ready.removeprefix('READY:')),
+                             {'roots':recorded,'typed_entry':False})
+            self.assertIn('READY:',attempt('explicit',recorded[1:]))
+            with self.assertRaisesRegex(ValueError,'roots differ'):
+                attempt('mismatch',['/opt/other'])
+            with self.assertRaisesRegex(ValueError,'requires typed entry custody'):
+                attempt('typed',typed=True)
+
     def test_handoff_preparer_restores_only_after_explicit_cleanup(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory);target=root/'target';target.mkdir();calls=[]

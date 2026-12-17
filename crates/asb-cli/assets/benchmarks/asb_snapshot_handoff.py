@@ -132,10 +132,12 @@ def isolated(args):
             if args.typed_entry:
                 names=reconcile_workload_entry_roots(recorded,names,recorded_typed)
                 args.typed_entry=recorded_typed
-            elif recorded != names:
+            elif args.extra_root and recorded != names:
                 raise ValueError('snapshot archive roots differ from mounted task roots')
             elif recorded_typed:
                 raise ValueError('snapshot archive requires typed entry custody')
+            else:
+                names=recorded
             mounted = workspace.restore_baseline(baseline, workspace_name='snapshot-staging')
         elif args.typed_entry:
             (mounted/'.asb-entry').mkdir(mode=0o700)
