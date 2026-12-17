@@ -35,6 +35,20 @@ def _validate_tree(path, parent_device, parent_mount):
             _validate_tree(Path(entry.path), parent_device, parent_mount)
 
 
+def validate_selected(parent, name):
+    """Reject unsafe source or destination state without following symlinks."""
+    parent = Path(parent)
+    selected = parent/name
+    try:
+        selected.lstat()
+    except FileNotFoundError:
+        return
+    try:
+        _validate_tree(selected, parent.stat().st_dev, _mount_id(parent))
+    except FileNotFoundError:
+        raise RuntimeError('snapshot entry changed while being inspected') from None
+
+
 def transfer_entry(source_parent, destination_parent, name, rsync):
     """Replace one destination entry with the selected source entry, if any.
 
@@ -52,15 +66,8 @@ def transfer_entry(source_parent, destination_parent, name, rsync):
     if os.path.samefile(source_parent, destination_parent):
         raise ValueError('snapshot entry parents must be distinct')
     source = source_parent/name
-    try:
-        source.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        try:
-            _validate_tree(source, source_parent.stat().st_dev, _mount_id(source_parent))
-        except FileNotFoundError:
-            raise RuntimeError('snapshot entry changed while being inspected') from None
+    validate_selected(source_parent,name)
+    validate_selected(destination_parent,name)
     command = list(rsync) + [
         '-aHAX', '--checksum', '--delete', '--delete-missing-args', '--force', '--one-file-system',
         str(source), str(destination_parent) + '/',
