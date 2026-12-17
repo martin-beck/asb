@@ -14,6 +14,7 @@ from asb_execution import ManagedDockerWorkspace
 from asb_guest import stage_auxiliary_tools
 from asb_resources import ResourceJournal
 from asb_snapshot_control import IsolatedSnapshot
+from asb_snapshot_entry import transfer_entry
 
 if os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') != '1':
     raise SystemExit('isolated snapshot custody must be enabled')
@@ -48,7 +49,7 @@ def attempt(replay, archive=None):
                             'artifacts':location,'attempt':identity,'checked':staticmethod(checked)})()
         paths=stage_auxiliary_tools(task,tools,(0,0))
         supervisor=IsolatedSnapshot(task,paths,(0,0),['docker'],time.monotonic()+300,
-                                    replay=replay,extra_roots=[],typed_entry=True)
+                                    replay=replay,extra_roots=['/etc','/usr','/var'],typed_entry=True)
         marker=('import socket; s=socket.socket(socket.AF_UNIX);'
                 's.connect("/opt/asb-private/snapshot.sock");'
                 's.sendall(b"tool-%s:fixture\\n");'
@@ -68,7 +69,47 @@ def attempt(replay, archive=None):
         workspace.close();journal.close()
 
 
+def nested_mount_rejections():
+    identity='asb-'+uuid.uuid4().hex
+    container=client.containers.create(client.images.get(os.environ['ASB_SNAPSHOT_IMAGE']),
+        name=identity,command=['/bin/sh','-c','exec sleep 300'],detach=True,network_mode='none',
+        volumes={str(directory):{'bind':'/asb-fixture','mode':'rw'}},cap_add=['SYS_ADMIN'],
+        security_opt=['apparmor=unconfined'])
+    try:
+        container.start()
+        def checked(command):
+            result=container.exec_run(command,user='0')
+            if result.exit_code:raise RuntimeError('fixture mount command failed: '+repr(result.output[-1000:]))
+        for which in ('source','destination'):
+            code=('import pathlib,subprocess,sys; '
+                  'sys.path.insert(0,"/asb-fixture/modules"); '
+                  'from asb_snapshot_entry import transfer_entry; '
+                  'base=pathlib.Path("/asb-fixture/mount-rejection"); '
+                  'selected=base/sys.argv[1]/"adduser"; selected.mkdir(); '
+                  'subprocess.run(["mount","--bind",str(base/"mount-source"),str(selected)],check=True); '
+                  '\ntry:\n'
+                  ' try: transfer_entry(base/"source",base/"destination","adduser",["rsync"])\n'
+                  ' except ValueError as error:\n'
+                  '  assert "nested filesystem" in str(error),str(error)\n'
+                  ' else: raise AssertionError("nested mount was accepted")\n'
+                  ' assert (selected/"sentinel").read_text()=="mounted evidence"\n'
+                  'finally:\n'
+                  ' subprocess.run(["umount",str(selected)],check=True); selected.rmdir()\n')
+            checked(['python3','-c',code,which])
+        print('source_and_destination_mount_rejections=passed',flush=True)
+    finally:
+        container.remove(force=True)
+
+
 try:
+    # Stage only the fixture helper, not the host runtime or unrelated data.
+    (directory/'modules').mkdir()
+    shutil.copyfile(Path(os.environ['ASB_SNAPSHOT_MODULES'])/'asb_snapshot_entry.py',
+                    directory/'modules'/'asb_snapshot_entry.py')
+    for name in ('source','destination','mount-source'):
+        (directory/'mount-rejection'/name).mkdir(parents=True,exist_ok=True)
+    (directory/'mount-rejection'/'mount-source'/'sentinel').write_text('mounted evidence')
+    nested_mount_rejections()
     tape=attempt(False)
     attempt(True,tape)
     print('typed_record_and_replay=passed',flush=True)

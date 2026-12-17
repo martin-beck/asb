@@ -336,6 +336,15 @@ class SnapshotServiceTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'freeze coordination'):
             asb_snapshot_handoff.isolated(SimpleNamespace(freeze_socket=None))
 
+    def test_typed_entry_rejects_task_visible_metadata_before_allocation(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory)/'not-created'
+            args=SimpleNamespace(freeze_socket='/tmp/freeze',target='/testbed',extra_root=[],
+                                 typed_entry=True,root=str(root))
+            with self.assertRaisesRegex(ValueError,'multiple isolated task roots'):
+                asb_snapshot_handoff.isolated(args)
+            self.assertFalse(root.exists())
+
     def test_typed_entry_refuses_backends_without_external_freezer(self):
         from asb_snapshot_backend import DockerSnapshotTransport, SnapshotRequest
         transport=DockerSnapshotTransport(['docker'])
@@ -360,13 +369,28 @@ class SnapshotServiceTest(unittest.TestCase):
         scratch='/tmp/.asb-copy-0123456789abcdef0123456789abcdef'
         options=asb_snapshot_control._namespace_copy_options
         self.assertEqual(options('/tmp',scratch,True),
-                         ['-aHAX','--delete','--exclude=/.asb-copy-0123456789abcdef0123456789abcdef'])
+                         ['-aHAX','--delete','--inplace','--checksum','--exclude=/.asb-copy-0123456789abcdef0123456789abcdef'])
         self.assertEqual(options('/',scratch,True),
-                         ['-aHAX','--delete','--exclude=/tmp/.asb-copy-0123456789abcdef0123456789abcdef'])
+                         ['-aHAX','--delete','--inplace','--checksum','--exclude=/tmp/.asb-copy-0123456789abcdef0123456789abcdef'])
         self.assertEqual(options('/tmp',scratch,False),
                          ['-aHAX','--exclude=/.asb-copy-0123456789abcdef0123456789abcdef'])
-        self.assertEqual(options('/testbed',scratch,True),['-aHAX','--delete'])
-        self.assertEqual(options('/tmp/other',scratch,True),['-aHAX','--delete'])
+        self.assertEqual(options('/testbed',scratch,True),['-aHAX','--delete','--inplace','--checksum'])
+        self.assertEqual(options('/tmp/other',scratch,True),['-aHAX','--delete','--inplace','--checksum'])
+
+    @unittest.skipUnless(shutil.which('rsync'), 'rsync is required for snapshot transfer')
+    def test_namespace_final_copy_preserves_inode_and_detects_same_size_change(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);source=root/'source';target=root/'target'
+            source.mkdir();target.mkdir()
+            before=target/'hostname';after=source/'hostname'
+            before.write_text('first');after.write_text('other')
+            timestamp=before.stat().st_mtime_ns
+            os.utime(after,ns=(timestamp,timestamp))
+            inode=before.stat().st_ino
+            options=asb_snapshot_control._namespace_copy_options('/etc','/tmp/asb-copy',True)
+            subprocess.run(['rsync',*options,str(source)+'/.',str(target)],check=True)
+            self.assertEqual(before.stat().st_ino,inode)
+            self.assertEqual(before.read_text(),'other')
 
     @unittest.skipUnless(shutil.which('rsync'), 'rsync is required for snapshot transfer')
     def test_namespace_copy_filter_preserves_mount_but_deletes_other_stale_files(self):

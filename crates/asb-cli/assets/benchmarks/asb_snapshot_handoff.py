@@ -100,10 +100,14 @@ def isolated(args):
     # Existing descriptors and mappings are not transparently restored.
     if not args.freeze_socket:
         raise RuntimeError('isolated snapshot custody requires controller freeze coordination')
+    names = [args.target, *args.extra_root]
+    # Typed-entry metadata must not become visible inside a single bound task
+    # root; the multi-root layout keeps it beside the individually bound roots.
+    if args.typed_entry and len(names) < 2:
+        raise ValueError('typed snapshot entry requires multiple isolated task roots')
     root = Path(args.root)
     root.mkdir(parents=True, exist_ok=False)
     source = Path(args.source_root)
-    names = [args.target, *args.extra_root]
     sources = [source/str(index) for index in range(len(names))] if not args.replay_archive else [source/'0']
     if not sources or any(not item.is_dir() or item.is_symlink() for item in sources):
         raise ValueError('snapshot input roots are unavailable')

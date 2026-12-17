@@ -533,7 +533,9 @@ def _cleanup_actions(actions):
 
 
 def _namespace_copy_options(target, mount_target, delete):
-    options=['-aHAX'] + (['--delete'] if delete else [])
+    # Docker bind-mounts individual files under /etc; replacing those files by
+    # rename fails with EBUSY. Final handoff must update their existing inodes.
+    options=['-aHAX'] + (['--delete','--inplace','--checksum'] if delete else [])
     try:
         scratch=PurePosixPath(mount_target).relative_to(PurePosixPath(target))
     except ValueError:
