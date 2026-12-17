@@ -37,6 +37,9 @@ const MAX_QUOTA_MIB: u64 = 4096;
 // filesystem. Other measurements, concurrent writers, and report filesystems
 // have separate budgets; a capacity probe is not a reservation.
 const PAGE_SPACE_MIB: u64 = 29;
+// The benchmark-wide estimate applies its own factor of two. This single-run
+// allowance covers the two detail trees and one report/index generation.
+const ESTIMATED_PAGE_SPACE_MIB: u64 = 17;
 const FIXED_SPACE_MIB: u64 = 256;
 
 fn capture_space_mib(quota: u64) -> u64 {
@@ -45,6 +48,15 @@ fn capture_space_mib(quota: u64) -> u64 {
     capture_mib
         .saturating_mul(2)
         .saturating_add(pages.saturating_mul(PAGE_SPACE_MIB))
+        .saturating_add(FIXED_SPACE_MIB)
+}
+
+fn capture_estimate_mib(quota: u64) -> u64 {
+    let pages = quota.div_ceil((112 * DETAIL_PAGE_EVENTS) as u64);
+    quota
+        .div_ceil(1024 * 1024)
+        .saturating_mul(2)
+        .saturating_add(pages.saturating_mul(ESTIMATED_PAGE_SPACE_MIB))
         .saturating_add(FIXED_SPACE_MIB)
 }
 
@@ -327,7 +339,7 @@ impl CollectorAdapter for AppArmorCollector {
             })
     }
     fn estimated_disk_mib(&self) -> u64 {
-        capture_space_mib(
+        capture_estimate_mib(
             capture_quota(std::env::var(QUOTA_ENV).ok().as_deref())
                 .unwrap_or(DEFAULT_QUOTA_MIB * 1024 * 1024),
         )
@@ -1357,6 +1369,7 @@ mod tests {
             let pages = quota.div_ceil((112 * DETAIL_PAGE_EVENTS) as u64);
             let required = capture_space_mib(quota);
             assert!(required >= 2 * mib + pages * (4 + 2 * 12 + 1));
+            assert!(capture_estimate_mib(quota).saturating_mul(2) >= required);
         }
         // The observed 110 MiB capture used more than 23 times its raw size.
         assert!(capture_space_mib(110 * 1024 * 1024) > 110 * 23);
