@@ -16,7 +16,7 @@ ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'crates/asb-cli/assets/benchmarks'))
 from asb_snapshot_workspace import (SnapshotWorkspace, configure_loop,
                                     has_typed_entry_layout, write_typed_entry_layout,
-                                    reconcile_workload_entry_roots)
+                                    reconcile_workload_entry_roots, reconcile_isolated_replay_roots)
 
 SCRATCH=ROOT/'target/snapshot-workspace-tests'
 SCRATCH.mkdir(parents=True,exist_ok=True)
@@ -63,6 +63,27 @@ class WorkspaceTest(unittest.TestCase):
                                (['/task','/etc','/usr','/var','/run','/tmp'],False)):
             with self.subTest(recorded=recorded,typed=typed),self.assertRaises(ValueError):
                 reconcile_workload_entry_roots(recorded,requested,typed)
+
+    def test_isolated_replay_restores_recorded_roots_unless_explicitly_configured(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory)
+            self.assertEqual(reconcile_isolated_replay_roots(root,'/testbed',[],False),(['/testbed'],False))
+            names=['/testbed','/opt/miniconda3','/tmp']
+            (root/'.asb-snapshot-roots.json').write_text(json.dumps(names))
+            for index in range(len(names)):
+                (root/str(index)).mkdir()
+            self.assertEqual(reconcile_isolated_replay_roots(root,'/testbed',[],False),(names,False))
+            self.assertEqual(reconcile_isolated_replay_roots(root,'/testbed',names[1:],False),(names,False))
+            for extras in (['/tmp'],['/tmp','/opt/miniconda3'],['/elsewhere']):
+                with self.subTest(extras=extras),self.assertRaisesRegex(ValueError,'roots differ'):
+                    reconcile_isolated_replay_roots(root,'/testbed',extras,False)
+            with self.assertRaisesRegex(ValueError,'does not match'):
+                reconcile_isolated_replay_roots(root,'/other',[],False)
+            (root/'.asb-entry').mkdir()
+            write_typed_entry_layout(root)
+            with self.assertRaisesRegex(ValueError,'requires typed entry'):
+                reconcile_isolated_replay_roots(root,'/testbed',[],False)
+            self.assertEqual(reconcile_isolated_replay_roots(root,'/testbed',names[1:],True),(names,True))
 
     def test_loop_configuration_atomically_enables_autoclear(self):
         self.loop_patch.stop()

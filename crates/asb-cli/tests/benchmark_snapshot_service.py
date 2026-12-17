@@ -418,6 +418,37 @@ class SnapshotServiceTest(unittest.TestCase):
                 asb_snapshot_handoff.isolated(args)
             self.assertFalse(root.exists())
 
+    def test_isolated_replay_announces_recorded_roots_to_controller(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            base=Path(directory);source=base/'source';(source/'0').mkdir(parents=True)
+            names=['/testbed','/opt/miniconda3','/tmp']
+            args=SimpleNamespace(freeze_socket='/tmp/freeze',target='/testbed',extra_root=[],
+                typed_entry=False,root=str(base/'owned'),source_root=str(source),size=1024,
+                mkfs='mkfs',btrfs='btrfs',rsync='rsync',replay_archive='archive',
+                socket=str(base/'socket'))
+            def receive(_archive,store,_btrfs):
+                baseline=store/'snapshot-00000001';baseline.mkdir(parents=True)
+                (baseline/'.asb-snapshot-roots.json').write_text(json.dumps(names))
+                for index in range(len(names)):(baseline/str(index)).mkdir()
+                return []
+            output=io.StringIO()
+            with patch.object(asb_snapshot_handoff,'SnapshotWorkspace') as workspace, \
+                 patch.object(asb_snapshot_handoff,'receive_archive',side_effect=receive), \
+                 patch.object(asb_snapshot_handoff,'SnapshotApplier'), \
+                 patch.object(asb_snapshot_handoff,'SnapshotReplay'), \
+                 patch.object(asb_snapshot_handoff,'MarkerServer'), \
+                 patch.object(asb_snapshot_handoff.subprocess,'run'), \
+                 patch.object(asb_snapshot_handoff,'unmount_when_idle'), \
+                 patch.object(asb_snapshot_handoff.Path,'unlink'), \
+                 patch.object(asb_snapshot_handoff.sys,'stdin',io.StringIO('STOP\nCLEANUP\n')), \
+                 patch.object(asb_snapshot_handoff.sys,'stdout',output):
+                workspace.return_value.prepare.return_value=base/'staging'
+                workspace.return_value.restore_baseline.return_value=base/'staging'
+                asb_snapshot_handoff.isolated(args)
+            ready=output.getvalue().splitlines()[0]
+            self.assertEqual(json.loads(ready.removeprefix('READY:')),
+                             {'roots':names,'typed_entry':False})
+
     def test_typed_entry_refuses_backends_without_external_freezer(self):
         from asb_snapshot_backend import DockerSnapshotTransport, SnapshotRequest
         transport=DockerSnapshotTransport(['docker'])

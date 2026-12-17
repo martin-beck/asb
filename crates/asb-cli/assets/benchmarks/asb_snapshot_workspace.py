@@ -56,6 +56,20 @@ def reconcile_workload_entry_roots(recorded, requested, typed):
     raise ValueError('snapshot archive roots differ from mounted task roots')
 
 
+def reconcile_isolated_replay_roots(baseline, target, extras, typed_entry):
+    """Use recorded roots unless a caller explicitly requests a root layout."""
+    recorded = recorded_root_names(baseline, target, ())
+    recorded_typed = has_typed_entry_layout(baseline)
+    requested = [target, *extras]
+    if typed_entry:
+        return reconcile_workload_entry_roots(recorded, requested, recorded_typed), recorded_typed
+    if recorded_typed:
+        raise ValueError('snapshot archive requires typed entry custody')
+    if extras and recorded != requested:
+        raise ValueError('snapshot archive roots differ from mounted task roots')
+    return recorded, False
+
+
 def require_loop_device(info, number):
     if not stat.S_ISBLK(info.st_mode) or info.st_rdev != os.makedev(7, number):
         raise RuntimeError('snapshot loop node is not the expected block device')
