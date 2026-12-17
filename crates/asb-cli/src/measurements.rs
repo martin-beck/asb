@@ -2443,6 +2443,9 @@ mod tests {
             fn must_run_during_execution(&self, _: &str) -> bool {
                 true
             }
+            fn requires_pid(&self) -> bool {
+                true
+            }
         }
         static ADAPTER: Continuous = Continuous;
         for (observed, should_succeed) in [(Some(true), true), (Some(false), false), (None, false)]
