@@ -336,6 +336,13 @@ class SnapshotServiceTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'freeze coordination'):
             asb_snapshot_handoff.isolated(SimpleNamespace(freeze_socket=None))
 
+    def test_typed_entry_refuses_backends_without_external_freezer(self):
+        from asb_snapshot_backend import DockerSnapshotTransport, SnapshotRequest
+        transport=DockerSnapshotTransport(['docker'])
+        request=SnapshotRequest(task=None,tools={},owner=None,transport=transport,deadline=0,typed_entry=True)
+        with self.assertRaisesRegex(ExecutionError,'requires isolated snapshot custody'):
+            transport.start_btrfs(request)
+
     def test_isolated_transfer_rejects_unexpected_grading_baseline(self):
         isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
         with self.assertRaisesRegex(ExecutionError,'unexpected grading baseline'):
@@ -346,6 +353,8 @@ class SnapshotServiceTest(unittest.TestCase):
                         ['2','3','relative','/ok'], ['2','x','/ok','/ok']):
             with self.subTest(request=request), self.assertRaisesRegex(ValueError,'invalid snapshot'):
                 asb_snapshot_control._namespace_copy(request)
+        with self.assertRaisesRegex(ValueError,'invalid snapshot namespace entry'):
+            asb_snapshot_control._namespace_copy(['2','3','/run','/run'],entry='*')
 
     def test_namespace_copy_protects_only_its_mount_when_inside_target(self):
         scratch='/tmp/.asb-copy-0123456789abcdef0123456789abcdef'

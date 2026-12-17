@@ -524,10 +524,13 @@ class HarborTask:
         """Declare Harbor task state required by native Terminal-Bench replay."""
         if self.workspace is None or self.workspace.container is None:
             raise ExecutionError("cannot prepare Harbor runtime state for native snapshot capture")
-        result = self.workspace.container.exec_run(["/bin/mkdir", "-p", "/run/adduser"])
-        if result.exit_code != 0:
-            raise ExecutionError("cannot prepare Harbor runtime state for native snapshot capture")
-        roots = ["/etc", "/usr", "/var", "/run/adduser", *
+        typed = os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1'
+        self._asb_snapshot_typed_entry = typed
+        if not typed:
+            result = self.workspace.container.exec_run(["/bin/mkdir", "-p", "/run/adduser"])
+            if result.exit_code != 0:
+                raise ExecutionError("cannot prepare Harbor runtime state for native snapshot capture")
+        roots = ["/etc", "/usr", "/var", *([] if typed else ["/run/adduser"]), *
                  _HARBOR_SNAPSHOT_RUNTIME_ROOTS.get(self.task_id, ())]
         if os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1' and '/tmp' not in roots:
             roots.append('/tmp')

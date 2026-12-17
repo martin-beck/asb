@@ -31,6 +31,7 @@ class SnapshotRequest:
     extra_roots: tuple = ()
     independent_custody: bool = False
     isolated_custody: bool = False
+    typed_entry: bool = False
 
 
 class SnapshotBackend(Protocol):
@@ -49,6 +50,9 @@ class DockerSnapshotTransport:
         self.command = list(docker_command)
 
     def start_btrfs(self, request):
+        if request.typed_entry and not request.isolated_custody:
+            from asb_execution import ExecutionError
+            raise ExecutionError('typed runtime snapshot state requires isolated snapshot custody')
         if request.isolated_custody:
             from asb_snapshot_control import IsolatedSnapshot
             supervisor = IsolatedSnapshot
@@ -58,9 +62,10 @@ class DockerSnapshotTransport:
         else:
             from asb_snapshot_control import GuestSnapshot
             supervisor = GuestSnapshot
+        options = dict(target=request.target, replay=request.replay, extra_roots=list(request.extra_roots))
+        if request.typed_entry:options['typed_entry'] = True
         return supervisor(request.task, request.tools, request.owner,
-                          self.command, request.deadline, target=request.target,
-                          replay=request.replay, extra_roots=list(request.extra_roots))
+                          self.command, request.deadline, **options)
 
 
 BTRFS = BtrfsSnapshotBackend()

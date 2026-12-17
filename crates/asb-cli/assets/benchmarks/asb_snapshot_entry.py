@@ -9,14 +9,18 @@ import stat
 import subprocess
 
 
+def _descriptor_mount_id(descriptor):
+    with open(f'/proc/self/fdinfo/{descriptor}', encoding='ascii') as info:
+        matches = [line.split(':', 1)[1].strip() for line in info if line.startswith('mnt_id:')]
+    if len(matches) != 1 or not matches[0].isdigit():
+        raise RuntimeError('snapshot entry mount identity is unavailable')
+    return int(matches[0])
+
+
 def _mount_id(path):
     descriptor = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        with open(f'/proc/self/fdinfo/{descriptor}', encoding='ascii') as info:
-            matches = [line.split(':', 1)[1].strip() for line in info if line.startswith('mnt_id:')]
-        if len(matches) != 1 or not matches[0].isdigit():
-            raise RuntimeError('snapshot entry mount identity is unavailable')
-        return int(matches[0])
+        return _descriptor_mount_id(descriptor)
     finally:
         os.close(descriptor)
 
