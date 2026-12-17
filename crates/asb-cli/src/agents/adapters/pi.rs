@@ -429,7 +429,7 @@ await new Promise(resolve => setTimeout(resolve, 3));
 for (let i=0;i<2;i++) {
   handlers.turn_start();
   await new Promise(resolve => setTimeout(resolve, 2));
-  handlers.turn_end({...event,...(i===0 ? {toolResults:overflow ? Array.from({length:65}, () => ({toolName:'bash'})) : [{toolName:'bash'},{toolName:'read'}]} : {})});
+  handlers.turn_end({...event,...(i===0 ? {message:{...event.message,content:[{type:'toolCall',id:'call-one'},{type:'toolCall',id:'call-one'}]},toolResults:overflow ? Array.from({length:65}, () => ({toolName:'bash'})) : [{toolName:'bash',toolCallId:'call-one'},{toolName:'read',toolCallId:'call-two'}]} : {})});
   if (clockAvailable) {
     const saved = JSON.parse(readFileSync(process.env.ASB_AGENT_TURNS_PATH));
     if (!overflow && (saved.turn_end_events !== i+1 || saved.turns.length !== i+1 || saved.completed)) throw new Error('turn end was not marked during execution');
@@ -526,6 +526,15 @@ handlers.agent_end({messages:[]});
                         .iter()
                         .all(|operation| operation.get("arguments").is_none())
                 );
+                use sha2::{Digest, Sha256};
+                let expected = format!("{:x}", Sha256::digest(b"call-one"));
+                assert!(
+                    operations
+                        .iter()
+                        .any(|operation| operation["id"] == "turn-1-tool-1"
+                            && operation["proxy_call_id_sha256"] == expected)
+                );
+                assert!(!summary.to_string().contains("call-one"));
                 let envelope = boundaries.edge_attribution_envelope.as_ref().unwrap();
                 assert_eq!(envelope.source, "pi-extension-active-phase-v1");
                 assert!(envelope.start_ns < boundaries.turns[0].start_ns);
@@ -794,6 +803,11 @@ function toolName(value) {
   return typeof candidate === 'string' && candidate.length > 0 && candidate.length <= 96
     && /^[A-Za-z0-9_.-]+$/.test(candidate) ? candidate.toLowerCase() : undefined;
 }
+function proxyCallDigest(value) {
+  const id = value?.toolCallId;
+  if (typeof id !== 'string' || Buffer.byteLength(id, 'utf8') === 0 || Buffer.byteLength(id, 'utf8') > 256) return undefined;
+  return createHash('sha256').update(id, 'utf8').digest('hex');
+}
 function toolKind(name) {
   if (!name) return 'tool.call';
   if (['read','read_file','cat','grep','find','glob','list','ls'].includes(name)) return 'filesystem.read';
@@ -815,7 +829,8 @@ function appendOperations(turn, toolResults) {
   semanticOperations.push({id:`${root}-model`,turn,parent:root,kind:'model.response',source:'pi-extension-turn-end-v1'});
   if (!Array.isArray(toolResults)) return true;
   for (let ordinal = 0; ordinal < toolResults.length; ordinal += 1) {
-    semanticOperations.push({id:`${root}-tool-${ordinal + 1}`,turn,parent:root,kind:toolKind(toolName(toolResults[ordinal])),source:'pi-extension-turn-end-v1'});
+    const digest = proxyCallDigest(toolResults[ordinal]);
+    semanticOperations.push({id:`${root}-tool-${ordinal + 1}`,turn,parent:root,kind:toolKind(toolName(toolResults[ordinal])),source:'pi-extension-turn-end-v1',...(digest ? {proxy_call_id_sha256:digest} : {})});
   }
   return true;
 }
