@@ -153,6 +153,10 @@ pub(crate) trait AgentAdapter: Sync {
     fn supports_max_steps(&self) -> bool {
         false
     }
+    /// Request an ephemeral per-attempt key for adapter-owned observation joins.
+    fn needs_observation_key(&self) -> bool {
+        false
+    }
     fn prepare(&self, context: &mut PreparationContext<'_>) -> Result<(), Error>;
     fn prepare_guest_service(
         &self,
@@ -372,6 +376,7 @@ pub(crate) struct PreparationContext<'a> {
     pub runtime_dir: &'a Path,
     /// A unique path for artifacts belonging to this individual run.
     pub run_dir: &'a Path,
+    pub observation_key: Option<&'a str>,
     /// Declared ordinary stdio MCP servers.  Adapters that support normal MCP
     /// configuration receive these typed declarations directly; the generic
     /// runner never interprets tool names or command arguments.
@@ -686,6 +691,7 @@ pub(super) struct StaticAdapter {
     mcp_relay: bool,
     native_tool_transport: bool,
     native_snapshot_recording_preferred: bool,
+    observation_key: bool,
     snapshot_replay_settlement: bool,
     snapshot_replay_receipt: Option<SnapshotReplayReceiptHook>,
     guest_service: Option<GuestServiceHook>,
@@ -752,6 +758,7 @@ impl StaticAdapter {
             mcp_relay: false,
             native_tool_transport: false,
             native_snapshot_recording_preferred: false,
+            observation_key: false,
             snapshot_replay_settlement: false,
             snapshot_replay_receipt: None,
             guest_service: None,
@@ -792,6 +799,10 @@ impl StaticAdapter {
 
     pub(super) const fn with_collection(mut self, collect: CollectionHook) -> Self {
         self.collect = Some(collect);
+        self
+    }
+    pub(super) const fn with_observation_key(mut self) -> Self {
+        self.observation_key = true;
         self
     }
     pub(super) const fn with_guest_service(mut self, hook: GuestServiceHook) -> Self {
@@ -1040,6 +1051,9 @@ impl StaticAdapter {
     }
 }
 impl AgentAdapter for StaticAdapter {
+    fn needs_observation_key(&self) -> bool {
+        self.observation_key
+    }
     fn bridge_aliases(&self) -> &'static [&'static str] {
         self.bridge_aliases
     }
@@ -1558,6 +1572,7 @@ mod tests {
             super::prepare(
                 agent,
                 &mut super::PreparationContext {
+                    observation_key: None,
                     command: &mut command,
                     model: "test-model",
                     connection: &connection,
@@ -1833,6 +1848,7 @@ mod tests {
                     let before = format!("{command:?}");
                     let error = adapter
                         .prepare(&mut PreparationContext {
+                            observation_key: None,
                             command: &mut command,
                             model: "unused",
                             connection: &connection,
@@ -1884,6 +1900,7 @@ mod tests {
                     let mut command = std::process::Command::new("unused");
                     adapter
                         .prepare(&mut PreparationContext {
+                            observation_key: None,
                             command: &mut command,
                             model: "example/model",
                             connection: &connection,

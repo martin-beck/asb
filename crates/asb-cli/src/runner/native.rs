@@ -3,6 +3,7 @@ use super::*;
 use std::os::fd::AsRawFd;
 
 pub(super) struct NativeRoute<'a> {
+    pub observation_key: Option<&'a str>,
     pub connection: Option<&'a crate::endpoint::Connection>,
     pub provider_endpoint: Option<&'a str>,
     pub provider_credentials: Option<(&'a str, &'a str)>,
@@ -93,6 +94,7 @@ impl NativePlan<'_> {
             route,
         } = self;
         let NativeRoute {
+            observation_key,
             connection,
             provider_endpoint,
             provider_credentials,
@@ -298,6 +300,7 @@ impl NativePlan<'_> {
                 agents::prepare(
                     &config.agent,
                     &mut agents::PreparationContext {
+                        observation_key,
                         command: &mut command,
                         model: &config.model,
                         connection,
@@ -568,6 +571,7 @@ mod tests {
                 invocation: &invocation,
                 fresh_state: true,
                 route: NativeRoute {
+                    observation_key: None,
                     connection: Some(&connection),
                     provider_endpoint: Some(&connection.base_url),
                     provider_credentials: None,
@@ -698,6 +702,7 @@ mod tests {
             invocation: &invocation,
             fresh_state,
             route: NativeRoute {
+                observation_key: None,
                 connection: Some(&connection),
                 provider_endpoint: Some(&connection.base_url),
                 provider_credentials: None,
