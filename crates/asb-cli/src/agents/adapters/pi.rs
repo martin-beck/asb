@@ -417,6 +417,11 @@ handlers.agent_end(JSON.parse(process.env.ASB_PI_TEST_EVENT));
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-turn-").unwrap();
         std::fs::write(root.join("extension.mjs"), super::SUMMARY_EXTENSION).unwrap();
+        if crate::measurements::turns::clock_domain().is_none() {
+            // The extension deliberately withholds turn evidence without a clock witness.
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
         std::fs::write(root.join("test.mjs"), r#"
 import extension from './extension.mjs';
 import {readFileSync} from 'node:fs';
