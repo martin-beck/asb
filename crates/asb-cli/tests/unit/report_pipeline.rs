@@ -665,7 +665,7 @@ fn typed_apparmor_without_standalone_keeps_missing_counts_unavailable() {
     .unwrap();
     assert!(html.contains("Captured hook events: Unavailable. Candidate rules: Unavailable. Attributed completed-turn events: 1."));
     assert!(html.contains(
-        "<td>1</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>1</td>"
+        "<td>1</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>1</td>"
     ));
     assert!(html.contains("<code>/tmp/* r,</code> (1)"));
     assert!(html.contains("<h1>AppArmor interface usage</h1>"));

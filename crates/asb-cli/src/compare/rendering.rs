@@ -1253,6 +1253,7 @@ fn render_landlock_event_attribution(
 struct LandlockTurnSummary {
     turn: u64,
     operations: Vec<String>,
+    proxy_links: usize,
     event_count: usize,
     elements: BTreeMap<String, usize>,
     apparmor_events: Option<usize>,
@@ -1296,8 +1297,20 @@ fn render_landlock_turn_section(
         return "<p>Per-turn semantic and interface attribution is unavailable: this run did not retain completed turn operation or attributed event evidence.</p>".into();
     }
     let mut html = String::from(
-        "<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories; Landlock elements and AppArmor events are independently observed. Audit attempts include the captured process tree and are counted in the completed turn containing the entire observation. The association does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Landlock events</th><th>Landlock-restrictable elements</th><th>AppArmor audit attempts (time window)</th><th>AppArmor retained events</th><th>AppArmor rule candidates</th></tr></thead><tbody>",
+        "<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories; Landlock elements and AppArmor events are independently observed. Audit attempts include the captured process tree and are counted in the completed turn containing the entire observation. The association does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p>",
     );
+    if let Some(document) = operation_document {
+        let assigned = document["assigned_proxy_observations"]
+            .as_array()
+            .map(Vec::len);
+        let unassigned = document["unassigned_proxy_observations"]
+            .as_array()
+            .map(Vec::len);
+        if let (Some(assigned), Some(unassigned)) = (assigned, unassigned) {
+            html.push_str(&format!("<p>Provider cassette call identity links: {assigned} linked to Pi tool-result turns, {unassigned} unassigned. A matching identity does not establish replay-time provider delivery or causation; native replay may supply the tool result independently.</p>"));
+        }
+    }
+    html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Provider cassette identity links</th><th>Landlock events</th><th>Landlock-restrictable elements</th><th>AppArmor audit attempts (time window)</th><th>AppArmor retained events</th><th>AppArmor rule candidates</th></tr></thead><tbody>");
     for summary in per_turn {
         let operations = if summary.operations.is_empty() {
             "Unavailable".into()
@@ -1332,8 +1345,8 @@ fn render_landlock_turn_section(
                 .join(", ")
         };
         html.push_str(&format!(
-            "<tr><td>{}</td><td>{operations}</td><td>{}</td><td>{elements}</td><td>{}</td><td>{}</td><td>{rules}</td></tr>",
-            summary.turn, if has_events { summary.event_count.to_string() } else { "Unavailable".into() },
+            "<tr><td>{}</td><td>{operations}</td><td>{}</td><td>{}</td><td>{elements}</td><td>{}</td><td>{}</td><td>{rules}</td></tr>",
+            summary.turn, if operation_document.and_then(|doc| doc["assigned_proxy_observations"].as_array()).is_some() { summary.proxy_links.to_string() } else { "Unavailable".into() }, if has_events { summary.event_count.to_string() } else { "Unavailable".into() },
             summary.apparmor_audit_attempts.map_or_else(|| "Unavailable".into(), |count| count.to_string()),
             summary.apparmor_events.map_or_else(|| "Unavailable".into(), |count| count.to_string())
         ));
@@ -1409,6 +1422,21 @@ fn landlock_turn_summaries(
                     ..Default::default()
                 });
             summary.operations.push(kind.to_owned());
+        }
+        for observation in operation_document
+            .and_then(|document| document["assigned_proxy_observations"].as_array())
+            .into_iter()
+            .flatten()
+        {
+            if let Some(turn) = observation["turn"].as_u64() {
+                summaries
+                    .entry(turn)
+                    .or_insert_with(|| LandlockTurnSummary {
+                        turn,
+                        ..Default::default()
+                    })
+                    .proxy_links += 1;
+            }
         }
     }
     for event in events.into_iter().flatten() {
@@ -2802,6 +2830,18 @@ mod tests {
         let summaries = landlock_turn_summaries(None, None, None, Some(&operations));
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].operations, ["filesystem.write"]);
+    }
+
+    #[test]
+    fn landlock_report_labels_proxy_identity_links_without_claiming_replay_causation() {
+        let document = serde_json::json!({"status":"partial", "semantic_operations":[{"turn":1,"kind":"process.execute"}],
+            "assigned_proxy_observations":[{"turn":1}],"unassigned_proxy_observations":[{"kind":"tool.call"}]});
+        let summaries = landlock_turn_summaries(None, None, None, Some(&document));
+        assert_eq!(summaries[0].proxy_links, 1);
+        let html = render_landlock_turn_section(None, None, None, Some(&document), None);
+        assert!(html.contains("1 linked to Pi tool-result turns, 1 unassigned"));
+        assert!(html.contains("does not establish replay-time provider delivery or causation"));
+        assert!(html.contains("<th>Provider cassette identity links</th>"));
     }
 
     #[test]

@@ -23,6 +23,7 @@ struct Context<'a> {
     mcp_tape_cassette: Option<(tape::Mode, PathBuf)>,
     normalization_artifact: Option<Vec<u8>>,
     network: Option<project::NetworkProjectGuard>,
+    observation_key: Option<[u8; 32]>,
 }
 
 /// All fallible cwd anchoring precedes resource allocation. Logical cassette
@@ -115,6 +116,27 @@ impl<'a> ConfiguredAttempt<'a> {
         } else {
             None
         };
+        let observation_key =
+            if agents::find(&config.agent).is_some_and(|adapter| adapter.needs_observation_key()) {
+                let mut key = [0u8; 32];
+                #[cfg(unix)]
+                {
+                    use std::io::Read;
+                    std::fs::File::open("/dev/urandom")
+                        .and_then(|mut source| source.read_exact(&mut key))
+                        .map_err(|_| {
+                            Error::Run("cannot obtain an ephemeral agent observation key".into())
+                        })?;
+                    Some(key)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = &mut key;
+                    None
+                }
+            } else {
+                None
+            };
         let context = Context {
             config_path: config_path.into(),
             publication_config,
@@ -129,6 +151,7 @@ impl<'a> ConfiguredAttempt<'a> {
             mcp_tape_cassette,
             normalization_artifact,
             network: Some(network),
+            observation_key,
         };
         let config = &context.config;
         let options = context.options;
@@ -944,6 +967,13 @@ impl<'a> ReadyAttempt<'a> {
                             upstream.as_ref().map(|route| route.url.as_str()),
                             respect_record_timings,
                             tape::AgentContext {
+                                replay_receipt_dir: Some(
+                                    &completion::directory(
+                                        &context.publication_config,
+                                        &config.log_file,
+                                    )
+                                    .with_file_name(".asb-provider-replay"),
+                                ),
                                 cpu_affinity: options.cpu_affinity,
                                 strip_proxy_v1: upstream
                                     .as_ref()
@@ -1075,6 +1105,11 @@ impl<'a> ReadyAttempt<'a> {
             .map(|ready| ready as &dyn workloads::session::LaunchReadiness);
         let mut runtime_entered = false;
         let execution = (|| {
+            let observation_key = context.observation_key.as_ref().map(|key| {
+                key.iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            });
             let _launch_failure = workloads::session::LaunchFailureGuard {
                 launch,
                 collector_ready,
@@ -1115,6 +1150,7 @@ impl<'a> ReadyAttempt<'a> {
             let native_tool: Option<(&crate::cassette::NativeToolLaunch, &Path)> = None;
             let isolated = prepared.workload.execute(
                 &mut workloads::ExecutionContext {
+                    observation_key: observation_key.as_deref(),
                     launch,
                     collector_ready,
                     config,
@@ -1198,6 +1234,7 @@ impl<'a> ReadyAttempt<'a> {
                     invocation: prepared.workload.invocation(),
                     fresh_state: options.batch.is_some(),
                     route: native::NativeRoute {
+                        observation_key: observation_key.as_deref(),
                         connection: connection.as_ref(),
                         provider_endpoint,
                         provider_credentials,
@@ -1580,7 +1617,10 @@ impl<'a> CompletedAttempt<'a> {
             settled.issues.run_error(error.clone());
         }
         settled.retain_turns(adapter_artifacts.turns.clone());
-        settled.retain_operations(adapter_artifacts.operations.clone());
+        settled.retain_operations(
+            adapter_artifacts.operations.clone(),
+            context.observation_key,
+        );
         let agent_outcome = settled.evidence.agent_outcome_with_artifacts(
             &config.agent,
             workspace,

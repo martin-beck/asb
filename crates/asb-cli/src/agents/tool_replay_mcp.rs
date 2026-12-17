@@ -3003,6 +3003,7 @@ mod tests {
         let mut command = std::process::Command::new("unused");
         let launch = launch(
             &PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "fixture",
                 connection: &connection,
@@ -3092,6 +3093,7 @@ mod tests {
         let mut command = std::process::Command::new("unused");
         let error = launch(
             &PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "fixture",
                 connection: &connection,

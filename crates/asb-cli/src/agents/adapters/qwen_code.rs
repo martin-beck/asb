@@ -389,6 +389,7 @@ mod tests {
         let mut command = std::process::Command::new("qwen");
         prepare_tool_replay(
             &mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "fixture",
                 connection: &connection,
@@ -526,6 +527,7 @@ mod tests {
         let mut command = std::process::Command::new("qwen");
         ADAPTER
             .prepare(&mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "test-model",
                 connection: &connection,

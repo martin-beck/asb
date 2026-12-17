@@ -126,6 +126,8 @@ fn valid_gate_release_path(path: &Path) -> bool {
 #[serde(deny_unknown_fields)]
 pub(crate) struct GuestRequest {
     #[serde(default)]
+    pub observation_key: Option<String>,
+    #[serde(default)]
     pub owned_instrumentation: Option<crate::workloads::staging::Ownership>,
     #[serde(default)]
     pub task_identity: Option<crate::workloads::session::TaskIdentity>,
@@ -880,6 +882,7 @@ fn prepare(request: &GuestRequest) -> Result<PreparedGuest, Error> {
         super::mcp_relay::initialize_ignored_journal(&request.run_dir)?;
     }
     adapter.prepare(&mut super::PreparationContext {
+        observation_key: request.observation_key.as_deref(),
         command: &mut command,
         model: &request.config.model,
         connection: &request.connection,

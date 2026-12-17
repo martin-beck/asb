@@ -259,9 +259,13 @@ class GuestBootstrapTests(unittest.TestCase):
             request = {"binary": str(binary), "project_root": str(root),
                        "tools_root": str(root / "tools"), "measure_target": False,
                        "bootstrap": {"runtime_tools": [], "assets": []},
-                       "request": {"config": {"agent": "pi"}}, "preparation_seconds": 1800}
+                       "request": {"config": {"agent": "pi"}, "observation_key": "2a" * 32}, "preparation_seconds": 1800}
             execute_agent(task, request, None, None, None)
             self.assertEqual(captured[-1]["shared_launch_seconds"], 1800)
+            self.assertEqual(captured[-1]["observation_key"], "2a" * 32)
+            for path in root.rglob("*"):
+                if path.is_file() and path != binary:
+                    self.assertNotIn(("2a" * 32).encode(), path.read_bytes())
             request["preparation_seconds"] = 7201
             with self.assertRaisesRegex(ExecutionError, "shared launch preparation budget"):
                 execute_agent(task, request, None, None, None)

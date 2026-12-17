@@ -449,6 +449,7 @@ mod tests {
         let mut command = std::process::Command::new("cline");
         ADAPTER
             .prepare(&mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "test-model",
                 connection: &connection,
