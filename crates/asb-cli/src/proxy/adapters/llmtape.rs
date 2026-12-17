@@ -389,7 +389,20 @@ impl ProxyAdapter for LlmtapeAdapter {
                 parent.display()
             ))
         })?;
-        let scratch = Scratch::create(&parent)?;
+        // Replay diagnostics and retained normalizer evidence are outputs as
+        // well. Keep their entire scratch namespace outside sealed inputs.
+        let scratch_parent = if request.mode == Mode::Replay {
+            if let Some(directory) = &request.replay_receipt_dir {
+                prepare_receipt_directory(directory)?;
+                directory.as_path()
+            } else {
+                // Test-only callers predate run-owned result directories.
+                parent.as_path()
+            }
+        } else {
+            parent.as_path()
+        };
+        let scratch = Scratch::create(scratch_parent)?;
         let wire_extension = request
             .wire_extension
             .map(|source| {
@@ -1470,7 +1483,7 @@ impl Drop for RunningLlmtape {
 }
 
 /// A tape proxy command. The default proxy is compiled into ASB and materialized
-/// beside the cassette; no npm package or catalog installation is involved.
+/// inside the private session scratch; no npm package or catalog installation is involved.
 enum ProxyExecutable {
     Builtin(PathBuf),
     Override(String),
@@ -1596,6 +1609,24 @@ struct Scratch {
     retain: bool,
 }
 
+fn prepare_receipt_directory(directory: &Path) -> Result<(), Error> {
+    if let Ok(metadata) = std::fs::symlink_metadata(directory)
+        && !metadata.is_dir()
+    {
+        return Err(Error::Run(
+            "replay receipt directory must be a directory".into(),
+        ));
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(directory).map_err(crate::io_error)
+}
+
 impl Scratch {
     /// Retain only validated counters, never requests, responses or paths.
     fn retain_replay_success(
@@ -1630,21 +1661,7 @@ impl Scratch {
             .ok_or_else(|| Error::Run("cannot derive replay success receipt name".into()))?;
         let directory =
             directory.unwrap_or_else(|| self.path.parent().unwrap_or_else(|| Path::new(".")));
-        if let Ok(metadata) = std::fs::symlink_metadata(directory)
-            && !metadata.is_dir()
-        {
-            return Err(Error::Run(
-                "replay receipt directory must be a directory".into(),
-            ));
-        }
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(directory).map_err(crate::io_error)?;
+        prepare_receipt_directory(directory)?;
         let destination = directory.join(format!("{}.replay-success.json", name.to_string_lossy()));
         let receipt = serde_json::json!({
             "schema_version": 1,
@@ -2593,12 +2610,112 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(std::fs::read_dir(&inputs).unwrap().count(), 1);
+        assert!(std::fs::read_dir(&results).unwrap().next().is_some());
         let body = r#"{"model":"m","messages":[{"content":"work in <asb-workspace>"}],"tools":[{"type":"function"}]}"#;
         assert!(request(&session, body).contains("200 OK"));
         session.stop().unwrap();
         assert!(replay_success_receipts(&inputs).is_empty());
         assert_eq!(std::fs::read_dir(&inputs).unwrap().count(), 1);
         assert_eq!(replay_success_receipts(&results).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_failure_retains_diagnostics_outside_cassette_inputs() {
+        let root = test_root();
+        let inputs = root.join("inputs");
+        let results = root.join("results/private");
+        std::fs::create_dir(&inputs).unwrap();
+        let cassette = cassette(&inputs);
+        let session = Session::start_for_agent_at(
+            Mode::Replay,
+            &cassette,
+            None,
+            false,
+            crate::tape::AgentContext {
+                replay_receipt_dir: Some(&results),
+                cpu_affinity: None,
+                strip_proxy_v1: false,
+                workspace: &root,
+                ignore_provider_mismatch: false,
+                ignore_provider_unconsumed: false,
+                agent: None,
+                workload: None,
+                task: None,
+                custom_normalization: None,
+                recorder: None,
+                invocation_dir: &root,
+                perfetto_observer: None,
+                perfetto_trace_id: None,
+                perfetto_report: None,
+            },
+        )
+        .unwrap();
+        assert!(!request(&session, r#"{"model":"different"}"#).contains("200 OK"));
+        assert!(session.stop().is_err());
+        assert_eq!(std::fs::read_dir(&inputs).unwrap().count(), 1);
+        assert!(std::fs::read_dir(&results).unwrap().next().is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_omitted_probe_retains_progress_outside_cassette_inputs() {
+        let root = test_root();
+        let inputs = root.join("inputs");
+        let results = root.join("results/private");
+        std::fs::create_dir(&inputs).unwrap();
+        let cassette = inputs.join("probe.jsonl");
+        let body = r#"{"model":"m","messages":[{"content":"hello"}]}"#;
+        let row = |method: &str, url: &str, body: Option<&str>| {
+            serde_json::json!({
+                "request":{"method":method,"url":url,"body":body},
+                "response":{"status":200,"headers":{},"body":"{}"}
+            })
+        };
+        std::fs::write(
+            &cassette,
+            format!(
+                "{}\n{}\n",
+                row("GET", "/v1/models", None),
+                row("POST", "/v1/chat/completions", Some(body))
+            ),
+        )
+        .unwrap();
+        let session = Session::start_for_agent_at(
+            Mode::Replay,
+            &cassette,
+            None,
+            false,
+            crate::tape::AgentContext {
+                replay_receipt_dir: Some(&results),
+                cpu_affinity: None,
+                strip_proxy_v1: false,
+                workspace: &root,
+                ignore_provider_mismatch: false,
+                ignore_provider_unconsumed: false,
+                agent: None,
+                workload: None,
+                task: None,
+                custom_normalization: None,
+                recorder: None,
+                invocation_dir: &root,
+                perfetto_observer: None,
+                perfetto_trace_id: None,
+                perfetto_report: None,
+            },
+        )
+        .unwrap();
+        assert!(request(&session, body).contains("200 OK"));
+        session.stop().unwrap();
+        assert_eq!(std::fs::read_dir(&inputs).unwrap().count(), 1);
+        assert!(std::fs::read_dir(&results).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .join("cassette.jsonl.progress.json")
+                .exists()
+        }));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5359,7 +5476,10 @@ mod tests {
     fn frozen_project_policy_reaches_embedded_replay_session() {
         use crate::project::replay_normalization::{FrozenNormalizer, FrozenPolicy};
         let root = test_root();
-        let cassette = root.join("custom-policy.jsonl");
+        let inputs = root.join("inputs");
+        let results = root.join("results/private");
+        std::fs::create_dir(&inputs).unwrap();
+        let cassette = inputs.join("custom-policy.jsonl");
         let recorded = r#"{"model":"m","messages":[{"role":"user","content":"solve"},{"role":"tool","content":"seed=1"}]}"#;
         let source = b"export function normalizeToolResult({text}) { return text.replace(/seed=\\d+/, 'seed=<seed>'); }";
         let policy = crate::proxy::CustomNormalization {
@@ -5389,7 +5509,7 @@ mod tests {
             None,
             false,
             crate::tape::AgentContext {
-                replay_receipt_dir: None,
+                replay_receipt_dir: Some(&results),
                 cpu_affinity: None,
                 strip_proxy_v1: false,
                 ignore_provider_mismatch: false,
@@ -5409,7 +5529,8 @@ mod tests {
         .unwrap();
         assert!(request(&session, &recorded.replace("seed=1", "seed=2")).contains("200 OK"));
         session.stop().unwrap();
-        let evidence = std::fs::read_dir(&root)
+        assert_eq!(std::fs::read_dir(&inputs).unwrap().count(), 1);
+        let evidence = std::fs::read_dir(&results)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .find(|path| {
