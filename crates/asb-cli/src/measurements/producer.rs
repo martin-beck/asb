@@ -45,6 +45,10 @@ impl Completion {
         }
     }
     #[cfg(test)]
+    pub(crate) fn test_failed(reason: &str) -> Self {
+        Self::failed(None, reason)
+    }
+    #[cfg(test)]
     pub fn test_completed(exit: ExitStatus) -> Self {
         Self {
             exit: Some(exit),
@@ -58,7 +62,7 @@ impl Completion {
     }
 }
 
-pub(crate) const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_STREAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Output and graceful-flush policy is supplied by the owning adapter.
 #[derive(Clone, Copy)]
@@ -711,13 +715,17 @@ fn pump(
                 return Ok(true);
             }
             Ok(count) => {
-                *length = length
-                    .checked_add(count as u64)
-                    .filter(|length| *length <= limit)
-                    .ok_or("collector capture exceeds adapter byte limit")?;
+                *length = length.checked_add(count as u64).ok_or_else(|| {
+                    "collector capture byte count overflow; raw capture retained".to_owned()
+                })?;
+                if *length > limit {
+                    return Err(format!(
+                        "collector capture exceeded its {limit}-byte quota; raw capture retained; increase the collector quota or reduce event volume and retry"
+                    ));
+                }
                 writer
                     .write_all(&buffer[..count])
-                    .map_err(|error| format!("cannot write collector capture: {error}"))?;
+                    .map_err(|error| format!("cannot write collector capture: {error}; raw capture retained; free disk space or correct filesystem permissions and retry"))?;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(true),
@@ -732,6 +740,43 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn quota_failure_identifies_the_actual_limit_and_retains_prefix() {
+        let mut reader = &b"12345678"[..];
+        let mut output = Vec::new();
+        let mut length = 0;
+        let mut eof = false;
+        let error = pump(&mut reader, &mut output, &mut length, &mut eof, 4, None).unwrap_err();
+        assert!(error.contains("4-byte quota"));
+        assert!(error.contains("raw capture retained"));
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn real_producer_quota_failure_is_observable_and_preserves_capture() {
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn(
+            "import sys,time\nsys.stdout.write('x' * 2097152)\nsys.stdout.flush()\ntime.sleep(30)",
+            None,
+            false,
+        );
+        let mut completion = None;
+        until(|| {
+            completion = producer.poll().unwrap();
+            completion.is_some()
+        });
+        let completion = completion.unwrap();
+        assert!(!completion.capture_complete);
+        assert!(completion.error.unwrap().contains("1048576-byte quota"));
+        assert!(fixture.path.join("stdout").is_file());
+        assert!(
+            std::fs::metadata(fixture.path.join("stdout"))
+                .unwrap()
+                .len()
+                <= 1048576
+        );
+    }
 
     struct Fixture {
         path: PathBuf,

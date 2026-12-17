@@ -475,7 +475,7 @@ pub(super) fn capture_with_output_streams_progress(
     runtime: Duration,
     policy: PresentationPolicy,
     mut progress: Option<&mut dyn Progress>,
-    mut observe_live: Option<&mut dyn FnMut()>,
+    mut observe_live: Option<&mut dyn FnMut() -> io::Result<()>>,
     after_exit: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<CapturedOutput> {
     let result = capture_inner(
@@ -509,7 +509,7 @@ fn capture_inner(
     runtime: Duration,
     policy: PresentationPolicy,
     progress_display: &mut Option<&mut dyn Progress>,
-    observe_live: &mut Option<&mut dyn FnMut()>,
+    observe_live: &mut Option<&mut dyn FnMut() -> io::Result<()>>,
     after_exit: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<CapturedOutput> {
     let stdout = child
@@ -536,7 +536,7 @@ fn capture_inner(
             if status.is_none()
                 && let Some(observe) = observe_live.as_deref_mut()
             {
-                observe();
+                observe()?;
             }
             if status.is_none() && Instant::now() >= execution_deadline {
                 timed_out = true;

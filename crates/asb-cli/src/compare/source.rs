@@ -47,7 +47,7 @@ pub(crate) fn open_apparmor_capture(directory: &Path) -> Result<fs::File, String
     })?;
     let meta = file.metadata().map_err(|error| error.to_string())?;
     if !meta.is_file() || meta.len() > crate::measurements::MAX_PRODUCER_STREAM_BYTES {
-        return Err("AppArmor raw capture must be a regular file within the 256 MiB bound".into());
+        return Err("AppArmor raw capture must be a regular file within the 4 GiB bound".into());
     }
     Ok(file)
 }

@@ -320,16 +320,36 @@ impl Collector {
     pub(crate) fn spawn_with_startup_timeout(
         name: &str,
         adapter: &'static dyn collectors::CollectorAdapter,
+        command: Command,
+        route: crate::launch::CommandRoute,
+        captures: [crate::evidence::Capture; 2],
+        startup_timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::spawn_with_startup_timeout_and_policy(
+            name,
+            adapter,
+            command,
+            route,
+            captures,
+            startup_timeout,
+            adapter.producer_policy(name),
+        )
+    }
+
+    pub(crate) fn spawn_with_startup_timeout_and_policy(
+        name: &str,
+        adapter: &'static dyn collectors::CollectorAdapter,
         mut command: Command,
         route: crate::launch::CommandRoute,
         captures: [crate::evidence::Capture; 2],
         startup_timeout: Duration,
+        policy: ProducerPolicy,
     ) -> Result<Self, String> {
         let files = [captures[0].writer()?, captures[1].writer()?];
         let producer = Producer::spawn_with_dependency_and_startup_timeout(
             &mut command,
             route,
-            adapter.producer_policy(name),
+            policy,
             files,
             None,
             Some(startup_timeout),
@@ -528,6 +548,7 @@ pub struct Session {
     incomplete_collectors: BTreeMap<String, String>,
     unconfirmed_collector_invalidation: bool,
     startup_ignored: Vec<String>,
+    ignore_collector_failures: bool,
     clock_ticks_per_second: Option<u64>,
 }
 
@@ -573,6 +594,43 @@ mod lifecycle_fault_tests;
 mod collector_custody_tests;
 
 impl Session {
+    /// Detect a failed capture while the measured workload is still running.
+    /// Polling leaves the producer's terminal receipt in place for settlement.
+    pub(crate) fn check_collector_health(&mut self) -> Result<(), String> {
+        if self.ignore_collector_failures {
+            return Ok(());
+        }
+        for collector in &mut self.collectors {
+            if let Some(completion) = collector.producer.poll()? {
+                if let Some(error) = completion.error {
+                    let error = format!(
+                        "{} collector failed during execution: {error}",
+                        collector.name
+                    );
+                    write_json(&self.dir.join("collector-failure.json"), &serde_json::json!({"schema_version":1,"collector":collector.name,"reason":error,"raw_captures_retained":true}))
+                        .map_err(|publication| format!("{error}; cannot publish collector failure receipt: {publication}"))?;
+                    return Err(error);
+                }
+                if !completion.capture_complete {
+                    return Err(format!(
+                        "{} collector capture became incomplete during execution; raw capture retained",
+                        collector.name
+                    ));
+                }
+                if !collector
+                    .adapter
+                    .accepts_termination(&collector.name, &completion)
+                    && !collector.adapter.allows_failed_termination(&collector.name)
+                {
+                    return Err(format!(
+                        "{} collector exited unexpectedly during execution: {:?}; raw capture retained",
+                        collector.name, completion.exit
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
     #[cfg(test)]
     pub(crate) fn set_test_adapters(
         &mut self,
@@ -813,6 +871,7 @@ impl Session {
                     format!("{name} collector was not started: {}", failure.reason)
                 })
                 .collect(),
+            ignore_collector_failures: ignore_collector,
             clock_ticks_per_second: clock_ticks_per_second(),
         };
         for collector in session.adapters.clone() {

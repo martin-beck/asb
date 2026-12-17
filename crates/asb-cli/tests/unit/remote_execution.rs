@@ -1196,6 +1196,85 @@ fn broken_human_output_does_not_cancel_a_completed_guest_submission_or_grader() 
     assert_eq!(fixture.operations(), ["agent", "evaluate", "close"]);
 }
 #[test]
+#[cfg(target_os = "linux")]
+fn failed_collector_cancels_running_isolated_workload_with_cause() {
+    let fixture = Fixture::new();
+    let mut workload = fixture.session(&[], "stopped-preserved");
+    let config = configuration();
+    let project = crate::project::ProjectConfig::default();
+    let connection = connection();
+    let directory = fixture.0.join("collector-failure");
+    let mut measurements =
+        crate::measurements::Session::start_with_collectors(&directory, &[], None).unwrap();
+    let captures = [
+        crate::evidence::Capture::create(&directory.join("failed.stdout")).unwrap(),
+        crate::evidence::Capture::create(&directory.join("failed.stderr")).unwrap(),
+    ];
+    let mut collector = crate::measurements::Collector::fixture(
+        "apparmor",
+        &crate::collectors::adapters::apparmor::ADAPTER,
+        captures,
+    );
+    collector.producer = crate::measurements::Producer::observed(
+        crate::measurements::ProducerCompletion::test_failed(
+            "collector capture exceeded its 4-byte quota; raw capture retained",
+        ),
+    );
+    measurements.collectors.push(collector);
+    let mut context = ExecutionContext {
+        ignore_tool_mismatch: false,
+        ignore_mcp_mismatch: false,
+        launch: None,
+        config: &config,
+        connection: Some(&connection),
+        project_root: &fixture.0,
+        project_config: &project,
+        replay: false,
+        max_steps: None,
+        tape_cassette: None,
+        tool_replay: false,
+        tool_tape_cassette: None,
+        mcp_mode: None,
+        mcp_tape_cassette: None,
+        measurements: Some(&mut measurements),
+        show_output: false,
+        progress: None,
+        collector_ready: None,
+    };
+    workload
+        .dispatch_agent(
+            &mut context,
+            &connection,
+            fixture.prepared(),
+            Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap();
+    workload.measurement_active = true;
+    let started = Instant::now();
+    let result = workload.receive_execution(
+        &mut context,
+        &mut Vec::new(),
+        started + Duration::from_secs(10),
+    );
+    let Err(error) = workload.settle_execution(&mut context, result) else {
+        panic!("failed collector was accepted");
+    };
+    assert!(
+        error.contains("apparmor collector failed during execution"),
+        "{error}"
+    );
+    assert!(error.contains("4-byte quota"), "{error}");
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(directory.join("collector-failure.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt["collector"], "apparmor");
+    assert!(receipt["reason"].as_str().unwrap().contains("4-byte quota"));
+    assert_eq!(receipt["raw_captures_retained"], true);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(fixture.operations(), ["agent", "cancel"]);
+}
+
+#[test]
 fn broken_output_and_deadline_use_same_preserving_error_envelope() {
     for timeout in [false, true] {
         let fixture = Fixture::new();
