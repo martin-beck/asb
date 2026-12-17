@@ -307,6 +307,79 @@ class SnapshotServiceTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'unfinished'):service.finish()
             with self.assertRaisesRegex(ValueError,'incomplete'):asb_snapshot_service.load_replay_boundaries(root/'store')
 
+    def test_replay_progress_is_bounded_private_and_reports_failure(self):
+        log=io.StringIO();events=[]
+        class Guard:
+            def __enter__(self):events.append('freeze');return self
+            def check(self):events.append('check')
+            def __exit__(self,kind,*_):events.append('thaw')
+        def fail(_sequence):raise RuntimeError('private path or content')
+        replay=SnapshotReplay([('private-alias',2)],fail,boundary=Guard)
+        with patch.object(asb_snapshot_service.sys,'stderr',log):
+            with self.assertRaisesRegex(RuntimeError,'private path'):
+                replay.marker('end','private-alias')
+        records=[json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual([item['phase'] for item in records],['freeze-start','apply-start','failed'])
+        self.assertTrue(all(item['boundary'] == 1 for item in records))
+        self.assertNotIn('private',log.getvalue())
+        self.assertEqual(events,['freeze','thaw'])
+        self.assertEqual(replay.position,0)
+        with self.assertRaisesRegex(RuntimeError,'unconsumed or failed'):replay.finish()
+        log=io.StringIO()
+        with patch.object(asb_snapshot_service.sys,'stderr',log):
+            asb_snapshot_service._replay_progress(asb_snapshot_service.MAX_PROGRESS_BOUNDARIES,'failed',0)
+        self.assertEqual(log.getvalue(),'')
+
+    def test_replay_progress_does_not_change_success_when_logging_fails(self):
+        class BrokenLog:
+            def write(self,_text):raise OSError('fixture log full')
+        replay=SnapshotReplay([('x',2)],lambda _sequence:None)
+        with patch.object(asb_snapshot_service.sys,'stderr',BrokenLog()):
+            self.assertEqual(replay.marker('end','x'),2)
+            replay.finish()
+
+    def test_freeze_controller_cancellation_exits_guard_and_never_acks_thaw(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            path=Path(directory)/'freeze.sock';calls=[]
+            class Guard:
+                def __init__(self,*_):pass
+                def __enter__(self):calls.append('freeze');return self
+                def check(self):calls.append('check')
+                def __exit__(self,kind,*_):calls.append(('thaw',kind))
+            with patch.object(asb_snapshot_control,'PrivilegedFrozenTask',Guard):
+                server=asb_snapshot_control.FreezeServer(path,directory,lambda:None)
+                worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+                try:
+                    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                        client.settimeout(2);client.connect(str(path));client.sendall(b'FREEZE\n')
+                        self.assertEqual(client.recv(32),b'FROZEN\n')
+                    deadline=time.monotonic()+2
+                    while len(calls)<2 and time.monotonic()<deadline:time.sleep(.01)
+                    self.assertEqual(calls,['freeze',('thaw',RuntimeError)])
+                finally:
+                    server.shutdown();server.server_close();worker.join(timeout=2)
+
+    def test_watchdog_thaws_when_controller_disconnects(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);(root/'cgroup.freeze').write_text('0',encoding='ascii')
+            ready_read,ready_write=os.pipe();control_read,control_write=os.pipe()
+            failures=[];frozen=threading.Event()
+            def wait(_directory,value,_deadline):
+                if value == 1:frozen.set()
+            def watchdog():
+                try:asb_snapshot_control._freeze_watchdog(root,os.getpid(),2,ready_write,control_read)
+                except BaseException as error:failures.append(error)
+            with patch.object(asb_snapshot_control,'_wait_frozen',side_effect=wait), \
+                 patch.object(asb_snapshot_control,'_cgroup_state',return_value={'frozen':0}):
+                worker=threading.Thread(target=watchdog);worker.start()
+                self.assertEqual(os.read(ready_read,1),b'A');os.write(control_write,b'G')
+                self.assertTrue(frozen.wait(2));self.assertEqual(os.read(ready_read,1),b'F')
+                os.close(control_write);worker.join(timeout=3);os.close(ready_read)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual((root/'cgroup.freeze').read_text(encoding='ascii'),'0')
+            self.assertEqual(len(failures),1)
+            self.assertRegex(str(failures[0]),'controller disappeared')
+
     def test_replay_waits_for_order_before_entering_freezer(self):
         calls=[]
         class Guard:
@@ -386,6 +459,37 @@ class SnapshotServiceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'multiple isolated task roots'):
                 asb_snapshot_handoff.isolated(args)
             self.assertFalse(root.exists())
+
+    def test_isolated_replay_announces_recorded_roots_to_controller(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            base=Path(directory);source=base/'source';(source/'0').mkdir(parents=True)
+            names=['/testbed','/opt/miniconda3','/tmp']
+            args=SimpleNamespace(freeze_socket='/tmp/freeze',target='/testbed',extra_root=[],
+                typed_entry=False,root=str(base/'owned'),source_root=str(source),size=1024,
+                mkfs='mkfs',btrfs='btrfs',rsync='rsync',replay_archive='archive',
+                socket=str(base/'socket'))
+            def receive(_archive,store,_btrfs):
+                baseline=store/'snapshot-00000001';baseline.mkdir(parents=True)
+                (baseline/'.asb-snapshot-roots.json').write_text(json.dumps(names))
+                for index in range(len(names)):(baseline/str(index)).mkdir()
+                return []
+            output=io.StringIO()
+            with patch.object(asb_snapshot_handoff,'SnapshotWorkspace') as workspace, \
+                 patch.object(asb_snapshot_handoff,'receive_archive',side_effect=receive), \
+                 patch.object(asb_snapshot_handoff,'SnapshotApplier'), \
+                 patch.object(asb_snapshot_handoff,'SnapshotReplay'), \
+                 patch.object(asb_snapshot_handoff,'MarkerServer'), \
+                 patch.object(asb_snapshot_handoff.subprocess,'run'), \
+                 patch.object(asb_snapshot_handoff,'unmount_when_idle'), \
+                 patch.object(asb_snapshot_handoff.Path,'unlink'), \
+                 patch.object(asb_snapshot_handoff.sys,'stdin',io.StringIO('STOP\nCLEANUP\n')), \
+                 patch.object(asb_snapshot_handoff.sys,'stdout',output):
+                workspace.return_value.prepare.return_value=base/'staging'
+                workspace.return_value.restore_baseline.return_value=base/'staging'
+                asb_snapshot_handoff.isolated(args)
+            ready=output.getvalue().splitlines()[0]
+            self.assertEqual(json.loads(ready.removeprefix('READY:')),
+                             {'roots':names,'typed_entry':False})
 
     def test_typed_entry_refuses_backends_without_external_freezer(self):
         from asb_snapshot_backend import DockerSnapshotTransport, SnapshotRequest
