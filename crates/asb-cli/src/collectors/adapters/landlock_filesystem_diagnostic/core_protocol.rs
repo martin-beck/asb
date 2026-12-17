@@ -476,6 +476,27 @@ pub(super) struct Integrity {
     pub reader_truncations: u64,
 }
 
+impl Integrity {
+    fn validate(&self) -> Result<(), String> {
+        if self.ring_buffer_drops == 0
+            && self.correlation_overflows == 0
+            && self.unmatched_entries == 0
+            && self.lifecycle_gaps == 0
+            && self.reader_truncations == 0
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "Landlock CO-RE final integrity receipt is nonzero: ring_buffer_drops={}, correlation_overflows={}, unmatched_entries={}, lifecycle_gaps={}, reader_truncations={}; preserve raw capture",
+            self.ring_buffer_drops,
+            self.correlation_overflows,
+            self.unmatched_entries,
+            self.lifecycle_gaps,
+            self.reader_truncations
+        ))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Stream {
     pub events: Vec<Event>,
@@ -627,14 +648,7 @@ pub(super) fn visit<R: Read>(
     }
     let integrity = final_receipt
         .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".to_string())?;
-    if integrity.ring_buffer_drops != 0
-        || integrity.correlation_overflows != 0
-        || integrity.unmatched_entries != 0
-        || integrity.lifecycle_gaps != 0
-        || integrity.reader_truncations != 0
-    {
-        return Err("Landlock CO-RE final integrity receipt is nonzero".into());
-    }
+    integrity.validate()?;
     Ok(StreamSummary {
         event_count,
         sha256: digest.finalize().into(),
@@ -763,14 +777,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     }
     let integrity = final_receipt
         .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".to_string())?;
-    if integrity.ring_buffer_drops != 0
-        || integrity.correlation_overflows != 0
-        || integrity.unmatched_entries != 0
-        || integrity.lifecycle_gaps != 0
-        || integrity.reader_truncations != 0
-    {
-        return Err("Landlock CO-RE final integrity receipt is nonzero".into());
-    }
+    integrity.validate()?;
     for event in &events {
         let (direct, fallback) = if (34..=37).contains(&event.hook_id) {
             (event.hook_id - 6, true)
@@ -892,6 +899,39 @@ mod tests {
             bytes.extend(frame(4, 0, *sequence, *sequence, &hook(hook_id, 1)));
         }
         bytes
+    }
+
+    #[test]
+    fn both_decoders_identify_each_nonzero_integrity_counter() {
+        let names = [
+            "ring_buffer_drops",
+            "correlation_overflows",
+            "unmatched_entries",
+            "lifecycle_gaps",
+            "reader_truncations",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            let mut bytes = frame(1, 0, 1, 1, &[]);
+            let mut sequence = 1;
+            bytes.extend(matrix(&mut sequence));
+            sequence += 1;
+            let mut receipt = [0u8; FINAL_BYTES];
+            receipt[index * 8..index * 8 + 8].copy_from_slice(&7u64.to_le_bytes());
+            bytes.extend(frame(3, 0, sequence, sequence, &receipt));
+            let expected = format!("{name}=7");
+            let decoded = decode(&bytes).unwrap_err();
+            let streamed = visit(bytes.as_slice(), |_| Ok(())).unwrap_err();
+            assert!(decoded.contains(&expected), "{decoded}");
+            assert_eq!(decoded, streamed);
+            assert!(decoded.contains("preserve raw capture"));
+        }
+        let mut bytes = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        sequence += 1;
+        bytes.extend(frame(3, 0, sequence, sequence, &[0; FINAL_BYTES]));
+        assert!(decode(&bytes).is_ok());
+        assert!(visit(bytes.as_slice(), |_| Ok(())).is_ok());
     }
 
     #[test]
