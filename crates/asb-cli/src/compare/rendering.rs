@@ -212,6 +212,61 @@ fn apparmor_event_turns(event: &Value) -> std::collections::BTreeSet<u64> {
         .collect()
 }
 
+/// A separate presentation-only view; raw turn assignments never change.
+struct AppArmorPhaseWindows {
+    raw: crate::measurements::turns::Boundaries,
+    phase: crate::measurements::turns::Boundaries,
+}
+
+impl AppArmorPhaseWindows {
+    fn from_evidence(directory: &Path) -> Option<Self> {
+        use crate::measurements::turns::{Boundaries, controller_execution_envelope_from_document};
+        let boundaries =
+            source::read_apparmor_evidence(directory, "agent-turns.json", 1024 * 1024).ok()?;
+        let raw: Boundaries = serde_json::from_slice(&boundaries).ok()?;
+        raw.validate(Some(raw.total_turns)).ok()?;
+        crate::measurements::turns::KernelMonotonicClock::from_recorded_domain(
+            raw.clock_domain.clone(),
+            raw.kernel_monotonic_offset_seconds?,
+            raw.kernel_monotonic_offset_nanos?,
+        )?;
+        let execution =
+            source::read_apparmor_evidence(directory, "execution-window.json", 1024 * 1024).ok()?;
+        let execution: Value = serde_json::from_slice(&execution).ok()?;
+        let envelope = controller_execution_envelope_from_document(&execution, &raw)?;
+        let phase = raw.with_edge_attribution_envelope(Some(envelope));
+        phase.validate(Some(phase.total_turns)).ok()?;
+        Some(Self {
+            raw: raw.with_edge_attribution_envelope(None),
+            phase,
+        })
+    }
+
+    fn classify(&self, event: &Value) -> (Option<u64>, &'static str) {
+        let Some((start, end)) = event["normalized_interval_ns"].as_array().and_then(|v| {
+            if v.len() != 2 {
+                return None;
+            }
+            Some((v[0].as_u64()?, v[1].as_u64()?))
+        }) else {
+            return (None, "clock-unavailable");
+        };
+        if end <= start {
+            return (None, "clock-unavailable");
+        }
+        if let Some(turn) = self.raw.interval_turn(&self.raw.clock_domain, start, end) {
+            return (Some(turn), "raw-turn-window");
+        }
+        if let Some(turn) = self
+            .phase
+            .interval_turn(&self.phase.clock_domain, start, end)
+        {
+            return (Some(turn), "execution-edge-window");
+        }
+        (None, "outside-or-crossing")
+    }
+}
+
 pub(super) fn write_apparmor_detail_pages(
     stage: &Path,
     row_index: usize,
@@ -230,6 +285,9 @@ pub(super) fn write_apparmor_detail_pages(
     if pages.is_empty() {
         return Ok(());
     }
+    let phase_windows = AppArmorPhaseWindows::from_evidence(Path::new(directory));
+    let mut phase_counts = [0u64; 4];
+    let mut phase_audit_counts = [0u64; 4];
     let index_path = stage.join(format!("apparmor-details-{row_index}-index.html"));
     let index_file = fs::File::create(&index_path).map_err(crate::io_error)?;
     let mut index_html = std::io::BufWriter::new(index_file);
@@ -261,7 +319,7 @@ pub(super) fn write_apparmor_detail_pages(
             ));
         }
         let mut html = String::from(HTML_HEAD);
-        html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style><label>Filter this page by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned events only</label><table><thead><tr><th>ID</th><th>Turn window</th><th>Temporal attribution</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">"));
+        html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. The execution-edge window is an additional temporal view, not a raw turn. Captured fields may be unavailable or truncated at source.</p><p><a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style><label>Filter this page by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned events only</label><table><thead><tr><th>ID</th><th>Raw turn window</th><th>Raw attribution</th><th>Execution-phase window</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">"));
         let mut turns = std::collections::BTreeSet::new();
         let mut audit_turns = std::collections::BTreeSet::new();
         let mut unassigned_turns = std::collections::BTreeSet::new();
@@ -271,6 +329,21 @@ pub(super) fn write_apparmor_detail_pages(
         let mut unassigned_audit_count = 0usize;
         for event in events {
             let audit = event["hook_id"] == 0;
+            let (phase_turn, phase_reason) = phase_windows
+                .as_ref()
+                .map_or((None, "phase-view-unavailable"), |windows| {
+                    windows.classify(event)
+                });
+            let bucket = match phase_reason {
+                "raw-turn-window" => 0,
+                "execution-edge-window" => 1,
+                "outside-or-crossing" => 2,
+                _ => 3,
+            };
+            phase_counts[bucket] += 1;
+            if audit {
+                phase_audit_counts[bucket] += 1;
+            }
             if audit {
                 audit_count += 1;
             }
@@ -294,13 +367,15 @@ pub(super) fn write_apparmor_detail_pages(
                 .collect::<Vec<_>>()
                 .join(",");
             html.push_str(&format!(
-                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-unassigned=\"{}\" data-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
+                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-unassigned=\"{}\" data-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{} ({})</td><td>{}</td><td><pre>{}</pre></td></tr>",
                 audit,
                 unassigned,
                 event_turns,
                 report_u64(&event["id"]),
                 report_u64(&event["turn"]),
                 escape(&apparmor_value(event.get("attribution"))),
+                phase_turn.map_or_else(|| "Unassigned".into(), |turn| turn.to_string()),
+                phase_reason,
                 escape(&apparmor_value(event.get("hook"))),
                 escape(&serde_json::to_string(event).unwrap_or_default())
             ));
@@ -336,7 +411,8 @@ pub(super) fn write_apparmor_detail_pages(
             turn_list(&turns), turn_list(&audit_turns), turn_list(&unassigned_turns), turn_list(&unassigned_audit_turns), page_index + 1, events.len()
         ).map_err(crate::io_error)?;
     }
-    index_html.write_all(b"</ol></main><script>function filterPages(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked,unassigned=document.getElementById('unassigned-filter').checked;document.querySelectorAll('#event-pages li').forEach(row=>{const turns=(unassigned?(audit?row.dataset.unassignedAuditTurns:row.dataset.unassignedTurns):(audit?row.dataset.auditTurns:row.dataset.turns)).split(','),count=unassigned?(audit?row.dataset.unassignedAuditCount:row.dataset.unassignedCount):(audit?row.dataset.auditCount:null);row.hidden=count==='0'||(turn!==''&&!turns.includes(turn));const link=row.querySelector('a'),url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');if(unassigned)url.searchParams.set('unassigned','1');else url.searchParams.delete('unassigned');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterPages);document.getElementById('audit-filter').addEventListener('change',filterPages);document.getElementById('unassigned-filter').addEventListener('change',filterPages);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';document.getElementById('unassigned-filter').checked=params.get('unassigned')==='1';filterPages();</script></body></html>").map_err(crate::io_error)?;
+    write!(index_html, "</ol><p>Execution-phase view (all captured / audit): raw-turn windows {} / {}; additional edge windows {} / {}; outside or crossing {} / {}; phase view unavailable {} / {}. The edge view extends only the first and last turn windows using the validated controller envelope; it does not prove causal ownership. Filters above refer to raw turn windows.</p>", phase_counts[0],phase_audit_counts[0],phase_counts[1],phase_audit_counts[1],phase_counts[2],phase_audit_counts[2],phase_counts[3],phase_audit_counts[3]).map_err(crate::io_error)?;
+    index_html.write_all(b"</main><script>function filterPages(){const turn=document.getElementById('turn-filter').value,audit=document.getElementById('audit-filter').checked,unassigned=document.getElementById('unassigned-filter').checked;document.querySelectorAll('#event-pages li').forEach(row=>{const turns=(unassigned?(audit?row.dataset.unassignedAuditTurns:row.dataset.unassignedTurns):(audit?row.dataset.auditTurns:row.dataset.turns)).split(','),count=unassigned?(audit?row.dataset.unassignedAuditCount:row.dataset.unassignedCount):(audit?row.dataset.auditCount:null);row.hidden=count==='0'||(turn!==''&&!turns.includes(turn));const link=row.querySelector('a'),url=new URL(link.href);if(turn)url.searchParams.set('turn',turn);else url.searchParams.delete('turn');if(audit)url.searchParams.set('audit','1');else url.searchParams.delete('audit');if(unassigned)url.searchParams.set('unassigned','1');else url.searchParams.delete('unassigned');link.href=url.href;});}document.getElementById('turn-filter').addEventListener('input',filterPages);document.getElementById('audit-filter').addEventListener('change',filterPages);document.getElementById('unassigned-filter').addEventListener('change',filterPages);const params=new URLSearchParams(location.search);document.getElementById('turn-filter').value=params.get('turn')||'';document.getElementById('audit-filter').checked=params.get('audit')==='1';document.getElementById('unassigned-filter').checked=params.get('unassigned')==='1';filterPages();</script></body></html>").map_err(crate::io_error)?;
     index_html.flush().map_err(crate::io_error)?;
     Ok(())
 }
@@ -2131,6 +2207,130 @@ mod tests {
         assert!(
             apparmor_event_turns(&serde_json::json!({"turn":null,"adjacent_turns":[]})).is_empty()
         );
+    }
+
+    #[test]
+    fn apparmor_phase_view_preserves_raw_turns_and_ambiguous_intervals() {
+        use crate::measurements::turns::Boundaries;
+        let raw: Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":2,"total_turns":2,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200},{"index":2,"start_ns":210,"end_ns":300}]
+        })).unwrap();
+        let phase = raw.with_edge_attribution_envelope(Some(
+            crate::measurements::turns::EdgeAttributionEnvelope {
+                source: "asb-controller-execution-phase-v1".into(),
+                start_ns: 90,
+                end_ns: 310,
+            },
+        ));
+        let windows = AppArmorPhaseWindows { raw, phase };
+        let event = |start, end| serde_json::json!({"normalized_interval_ns":[start,end]});
+        assert_eq!(
+            windows.classify(&event(100, 200)),
+            (Some(1), "raw-turn-window")
+        );
+        assert_eq!(
+            windows.classify(&event(90, 100)),
+            (Some(1), "execution-edge-window")
+        );
+        assert_eq!(
+            windows.classify(&event(300, 310)),
+            (Some(2), "execution-edge-window")
+        );
+        assert_eq!(
+            windows.classify(&event(200, 210)),
+            (None, "outside-or-crossing")
+        );
+        assert_eq!(
+            windows.classify(&event(199, 211)),
+            (None, "outside-or-crossing")
+        );
+        assert_eq!(
+            windows.classify(&event(89, 91)),
+            (None, "outside-or-crossing")
+        );
+        assert_eq!(windows.classify(&event(1, 1)), (None, "clock-unavailable"));
+        assert_eq!(
+            windows.classify(&serde_json::json!({})),
+            (None, "clock-unavailable")
+        );
+        assert_eq!(windows.raw.turns[0].start_ns, 100);
+    }
+
+    #[test]
+    fn apparmor_phase_view_requires_valid_independent_clock_witnesses() {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        fs::create_dir_all(&parent).unwrap();
+        let root = crate::fixture_namespace::allocate(&parent, "apparmor-phase-").unwrap();
+        assert!(AppArmorPhaseWindows::from_evidence(&root).is_none());
+        let witness =
+            serde_json::json!({"boot_domain":"b".repeat(64),"offset_seconds":0,"offset_nanos":0});
+        let raw = serde_json::json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "completed":true,"turn_end_events":1,"total_turns":1,"turns":[{"index":1,"start_ns":100,"end_ns":200}]});
+        let mut execution = serde_json::json!({"schema_version":1,"status":"observed","scope":"controller-observed-execution-phase",
+            "clock":"CLOCK_MONOTONIC","root":null,"live_observations":0,"release_bound_ns":90,"exit_bound_ns":210,
+            "phase_clock_begin":witness,"phase_clock_end":witness});
+        fs::write(root.join("agent-turns.json"), raw.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        assert!(AppArmorPhaseWindows::from_evidence(&root).is_some());
+        execution["phase_clock_end"]["offset_seconds"] = serde_json::json!(1);
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        assert!(AppArmorPhaseWindows::from_evidence(&root).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires retained AppArmor replay evidence"]
+    fn apparmor_phase_view_reconciles_retained_replay() {
+        use sha2::{Digest, Sha256};
+        let directory = std::env::var_os("ASB_APPARMOR_REPLAY_MEASUREMENTS")
+            .map(std::path::PathBuf::from)
+            .expect("ASB_APPARMOR_REPLAY_MEASUREMENTS is required");
+        let analysis =
+            source::read_apparmor_evidence(&directory, "apparmor-analysis.json", 64 * 1024 * 1024)
+                .unwrap();
+        let analysis: Value = serde_json::from_slice(&analysis).unwrap();
+        let manifest = &analysis["complete_event_details"];
+        crate::collectors::adapters::apparmor::verify_report_details(&directory, manifest).unwrap();
+        let windows = AppArmorPhaseWindows::from_evidence(&directory).unwrap();
+        let mut counts = [0u64; 4];
+        let mut audit = [0u64; 4];
+        for page in manifest["pages"].as_array().unwrap() {
+            let name = page["file"].as_str().unwrap();
+            let data = source::read_apparmor_detail_page(
+                &directory.join(manifest["directory"].as_str().unwrap()),
+                name,
+            )
+            .unwrap();
+            assert_eq!(
+                page["sha256"].as_str(),
+                Some(format!("{:x}", Sha256::digest(data.as_bytes())).as_str())
+            );
+            let document: Value = serde_json::from_str(&data).unwrap();
+            for event in document["events"].as_array().unwrap() {
+                let bucket = match windows.classify(event).1 {
+                    "raw-turn-window" => 0,
+                    "execution-edge-window" => 1,
+                    "outside-or-crossing" => 2,
+                    _ => 3,
+                };
+                counts[bucket] += 1;
+                if event["hook_id"] == 0 {
+                    audit[bucket] += 1;
+                }
+            }
+        }
+        assert_eq!(
+            counts.iter().sum::<u64>(),
+            manifest["events"].as_u64().unwrap()
+        );
+        assert_eq!(
+            audit.iter().sum::<u64>(),
+            manifest["audit_events"].as_u64().unwrap()
+        );
+        eprintln!("AppArmor phase partition all={counts:?}, audit={audit:?}");
     }
 
     #[test]
