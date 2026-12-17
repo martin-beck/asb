@@ -139,6 +139,9 @@ class HarnessTests(unittest.TestCase):
                 with patch.dict('os.environ',{'ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED':'1'}):
                     roots=task.snapshot_capture_roots()
                 self.assertEqual(roots.count('/tmp'),1)
+                self.assertNotIn('/run/adduser',roots)
+                self.assertTrue(task._asb_snapshot_typed_entry)
+                container.exec_run.assert_not_called()
             finally:
                 task.loop.close()
 

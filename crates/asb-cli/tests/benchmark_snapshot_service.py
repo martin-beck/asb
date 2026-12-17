@@ -336,28 +336,125 @@ class SnapshotServiceTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'freeze coordination'):
             asb_snapshot_handoff.isolated(SimpleNamespace(freeze_socket=None))
 
+    def test_typed_entry_rejects_task_visible_metadata_before_allocation(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory)/'not-created'
+            args=SimpleNamespace(freeze_socket='/tmp/freeze',target='/testbed',extra_root=[],
+                                 typed_entry=True,root=str(root))
+            with self.assertRaisesRegex(ValueError,'multiple isolated task roots'):
+                asb_snapshot_handoff.isolated(args)
+            self.assertFalse(root.exists())
+
+    def test_typed_entry_refuses_backends_without_external_freezer(self):
+        from asb_snapshot_backend import DockerSnapshotTransport, SnapshotRequest
+        transport=DockerSnapshotTransport(['docker'])
+        request=SnapshotRequest(task=None,tools={},owner=None,transport=transport,deadline=0,typed_entry=True)
+        with self.assertRaisesRegex(ExecutionError,'requires isolated snapshot custody'):
+            transport.start_btrfs(request)
+
     def test_isolated_transfer_rejects_unexpected_grading_baseline(self):
         isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
         with self.assertRaisesRegex(ExecutionError,'unexpected grading baseline'):
             isolated._transfer_baseline(None,None,'/unowned/baseline','/tmp')
+
+    def test_legacy_root_lifecycle_uses_owned_task_and_retains_failed_receipt(self):
+        isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+        isolated.python='/private/python';isolated.legacy_root=None
+        receipt={'kind':'preserved','inode':12,'backup_inode':13,'backup_device':14}
+        outputs=[SimpleNamespace(exit_code=0,output=json.dumps(receipt).encode()),
+                 SimpleNamespace(exit_code=1,output=b''),SimpleNamespace(exit_code=0,output=b'')]
+        calls=[]
+        container=SimpleNamespace(exec_run=lambda args,**kw:(calls.append((args,kw)) or outputs.pop(0)),
+                                  reload=lambda:None,attrs={'State':{'Running':True}})
+        isolated.task=SimpleNamespace(workspace=SimpleNamespace(container=container))
+        with patch.object(isolated,'_check_generation'),patch.object(isolated,'_check_task_generation'):
+            isolated._prepare_legacy_root(container)
+            backup,_=isolated.legacy_root
+            self.assertRegex(backup,r'^\.asb-legacy-[0-9a-f]{32}$')
+            with self.assertRaisesRegex(ExecutionError,'preserve the task container'):
+                isolated._restore_legacy_root()
+            self.assertEqual(isolated.legacy_root,(backup,receipt))
+            isolated._restore_legacy_root()
+        self.assertIsNone(isolated.legacy_root)
+        self.assertIsNone(isolated.task._asb_legacy_root_ambiguous)
+        self.assertEqual([call[0][4] for call in calls],['prepare','restore','restore'])
+        self.assertTrue(all(call[1] == {'user':'0'} for call in calls))
+
+    def test_legacy_prepare_ambiguity_pins_owner_before_mutating_command(self):
+        for outcome in ('transport','nonzero','malformed'):
+            with self.subTest(outcome=outcome):
+                isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+                isolated.python='/private/python';isolated.legacy_root=None
+                isolated.task=SimpleNamespace(_asb_legacy_root_ambiguous=None)
+                def execute(args,**_kwargs):
+                    self.assertEqual(isolated.task._asb_legacy_root_ambiguous,args[-2])
+                    if outcome == 'transport':raise OSError('fixture transport lost')
+                    return SimpleNamespace(exit_code=int(outcome == 'nonzero'),output=b'not-json')
+                with patch.object(isolated,'_check_generation'):
+                    with self.assertRaises((ExecutionError,OSError)):
+                        isolated._prepare_legacy_root(SimpleNamespace(exec_run=execute))
+                self.assertRegex(isolated.task._asb_legacy_root_ambiguous,r'^\.asb-legacy-[0-9a-f]{32}$')
+                self.assertIsNone(isolated.legacy_root)
+
+    def test_retained_legacy_cleanup_does_not_exec_into_stopped_task(self):
+        for kind in ('missing','directory','preserved'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+                isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+                isolated.scope_path=Path(directory)/'snapshot-scope.json';isolated._write_scope(True)
+                isolated.awaiting_task_cleanup=True
+                isolated.legacy_root=('.asb-legacy-'+'a'*32,{'kind':kind})
+                isolated.legacy_root_outcome=None
+                isolated.mounted=[];isolated.process=SimpleNamespace(
+                    communicate=lambda *a,**k:(b'',None),returncode=0)
+                isolated.sidecar=None;isolated.freeze_server=None
+                isolated.log=io.BytesIO()
+                container=SimpleNamespace(attrs={'State':{'Running':False}},reload=lambda:None,
+                                          exec_run=lambda *a,**k:self.fail('exec on stopped task'))
+                isolated.task=SimpleNamespace(workspace=SimpleNamespace(container=container))
+                isolated.finish_retained()
+                receipt=json.loads(isolated.scope_path.read_text())
+                self.assertEqual(receipt['status'],'settled')
+                self.assertEqual(receipt['legacy_root_cleanup'],
+                                 ('task-stopped-original-entry-container-preservation-required'
+                                  if kind == 'preserved' else
+                                  'task-stopped-no-original-entry-to-preserve'))
+                self.assertEqual(isolated.legacy_root_preservation_required,kind == 'preserved')
+                self.assertIsNone(isolated.legacy_root)
 
     def test_isolated_namespace_copy_rejects_invalid_paths_before_privilege(self):
         for request in (['1','2','/ok','/ok'], ['2','3','/../../etc','/ok'],
                         ['2','3','relative','/ok'], ['2','x','/ok','/ok']):
             with self.subTest(request=request), self.assertRaisesRegex(ValueError,'invalid snapshot'):
                 asb_snapshot_control._namespace_copy(request)
+        with self.assertRaisesRegex(ValueError,'invalid snapshot namespace entry'):
+            asb_snapshot_control._namespace_copy(['2','3','/run','/run'],entry='*')
 
     def test_namespace_copy_protects_only_its_mount_when_inside_target(self):
         scratch='/tmp/.asb-copy-0123456789abcdef0123456789abcdef'
         options=asb_snapshot_control._namespace_copy_options
         self.assertEqual(options('/tmp',scratch,True),
-                         ['-aHAX','--delete','--exclude=/.asb-copy-0123456789abcdef0123456789abcdef'])
+                         ['-aHAX','--delete','--inplace','--checksum','--exclude=/.asb-copy-0123456789abcdef0123456789abcdef'])
         self.assertEqual(options('/',scratch,True),
-                         ['-aHAX','--delete','--exclude=/tmp/.asb-copy-0123456789abcdef0123456789abcdef'])
+                         ['-aHAX','--delete','--inplace','--checksum','--exclude=/tmp/.asb-copy-0123456789abcdef0123456789abcdef'])
         self.assertEqual(options('/tmp',scratch,False),
                          ['-aHAX','--exclude=/.asb-copy-0123456789abcdef0123456789abcdef'])
-        self.assertEqual(options('/testbed',scratch,True),['-aHAX','--delete'])
-        self.assertEqual(options('/tmp/other',scratch,True),['-aHAX','--delete'])
+        self.assertEqual(options('/testbed',scratch,True),['-aHAX','--delete','--inplace','--checksum'])
+        self.assertEqual(options('/tmp/other',scratch,True),['-aHAX','--delete','--inplace','--checksum'])
+
+    @unittest.skipUnless(shutil.which('rsync'), 'rsync is required for snapshot transfer')
+    def test_namespace_final_copy_preserves_inode_and_detects_same_size_change(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);source=root/'source';target=root/'target'
+            source.mkdir();target.mkdir()
+            before=target/'hostname';after=source/'hostname'
+            before.write_text('first');after.write_text('other')
+            timestamp=before.stat().st_mtime_ns
+            os.utime(after,ns=(timestamp,timestamp))
+            inode=before.stat().st_ino
+            options=asb_snapshot_control._namespace_copy_options('/etc','/tmp/asb-copy',True)
+            subprocess.run(['rsync',*options,str(source)+'/.',str(target)],check=True)
+            self.assertEqual(before.stat().st_ino,inode)
+            self.assertEqual(before.read_text(),'other')
 
     @unittest.skipUnless(shutil.which('rsync'), 'rsync is required for snapshot transfer')
     def test_namespace_copy_filter_preserves_mount_but_deletes_other_stale_files(self):
@@ -1064,6 +1161,11 @@ class SnapshotServiceTest(unittest.TestCase):
         after={**before, PurePosixPath('/usr/local/lib/task-package'): 'A'}
         self.assertEqual(uncaptured_mutations(before, after, ['/app']),
                          [PurePosixPath('/usr/local/lib/task-package')])
+
+    def test_typed_entry_audit_scope_does_not_authorize_siblings(self):
+        after={PurePosixPath('/run/adduser'): 'C',PurePosixPath('/run/other'): 'A'}
+        self.assertEqual(uncaptured_mutations({},after,['/app','/run/adduser']),
+                         [PurePosixPath('/run/other')])
 
     def test_swe_font_cache_roots_capture_changes_without_allowing_other_system_writes(self):
         roots=['/testbed','/tmp','/opt/miniconda3','/usr/share/texmf/fonts','/var/cache/fontconfig']

@@ -52,6 +52,11 @@ class SnapshotBackendTests(unittest.TestCase):
             self.assertIs(BTRFS.start(replace(request, independent_custody=True)), separate.return_value)
             separate.assert_called_once_with(task, request.tools, (1, 2), transport, 123,
                                              target='/workspace/task', replay=True, extra_roots=['/tmp'])
+            with patch('asb_snapshot_control.IsolatedSnapshot') as isolated:
+                typed=replace(request,isolated_custody=True,typed_entry=True)
+                self.assertIs(BTRFS.start(typed),isolated.return_value)
+                isolated.assert_called_once_with(task,request.tools,(1,2),transport,123,
+                    target='/workspace/task',replay=True,extra_roots=['/tmp'],typed_entry=True)
 
     def test_alternate_transport_receives_backend_request_without_docker(self):
         from asb_snapshot_backend import BTRFS, SnapshotRequest
