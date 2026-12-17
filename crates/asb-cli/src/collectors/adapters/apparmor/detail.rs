@@ -487,8 +487,13 @@ mod tests {
     #[test]
     fn matching_turns_reuse_one_tree_and_remain_raw_verifiable() {
         use crate::collectors::CollectorAdapter;
-        let clock = turns::KernelMonotonicClock::for_pid(std::process::id()).unwrap();
-        let witness = turns::current_monotonic_clock_evidence().unwrap();
+        let clock = turns::KernelMonotonicClock::from_recorded_domain("a".repeat(64), 0, 0)
+            .unwrap();
+        let witness = turns::MonotonicClockEvidence {
+            boot_domain: "b".repeat(64),
+            offset_seconds: 0,
+            offset_nanos: 0,
+        };
         let boundaries: turns::Boundaries = serde_json::from_value(json!({
             "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
             "kernel_monotonic_offset_seconds":witness.offset_seconds,
