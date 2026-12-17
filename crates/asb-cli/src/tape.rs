@@ -19,6 +19,7 @@ pub enum Mode {
 pub struct Session(proxy::Chain);
 
 pub(crate) struct AgentContext<'a> {
+    pub replay_receipt_dir: Option<&'a Path>,
     pub cpu_affinity: Option<&'a crate::runtime::affinity::AffinityMask>,
     pub strip_proxy_v1: bool,
     pub workspace: &'a Path,
@@ -76,6 +77,7 @@ impl Session {
             upstream,
             respect_record_timings,
             AgentContext {
+                replay_receipt_dir: None,
                 cpu_affinity: None,
                 strip_proxy_v1: false,
                 workspace,
@@ -133,6 +135,7 @@ impl Session {
             recorder: context.recorder,
             mode,
             cassette,
+            replay_receipt_dir: context.replay_receipt_dir,
             respect_record_timings,
             ignore_provider_mismatch: context.ignore_provider_mismatch,
             ignore_provider_unconsumed: context.ignore_provider_unconsumed,

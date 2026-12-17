@@ -944,6 +944,13 @@ impl<'a> ReadyAttempt<'a> {
                             upstream.as_ref().map(|route| route.url.as_str()),
                             respect_record_timings,
                             tape::AgentContext {
+                                replay_receipt_dir: Some(
+                                    &completion::directory(
+                                        &context.publication_config,
+                                        &config.log_file,
+                                    )
+                                    .with_file_name(".asb-provider-replay"),
+                                ),
                                 cpu_affinity: options.cpu_affinity,
                                 strip_proxy_v1: upstream
                                     .as_ref()
