@@ -43,12 +43,12 @@ def attempt(replay, archive=None):
             if result.exit_code:raise RuntimeError('fixture command failed: '+repr(command)+' '+repr(result.output[-2000:]))
             return result.output
         checked(['mkdir','-p','/opt/asb-private','/opt/asb-project','/opt/asb-runtime','/testbed'])
-        checked(['/bin/sh','-c','printf fixture-before > /run/adduser; printf sentinel > /run/other'])
+        checked(['/bin/sh','-c','printf fixture-before > /run/adduser; mkdir -p /run/mount; printf sentinel > /run/mount/other'])
         task=type('Task',(),{'workspace':workspace,'client':client,'journal':journal,
                             'artifacts':location,'attempt':identity,'checked':staticmethod(checked)})()
         paths=stage_auxiliary_tools(task,tools,(0,0))
         supervisor=IsolatedSnapshot(task,paths,(0,0),['docker'],time.monotonic()+300,
-                                    replay=replay,extra_roots=['/etc','/usr','/var'],typed_entry=True)
+                                    replay=replay,extra_roots=[],typed_entry=True)
         marker=('import socket; s=socket.socket(socket.AF_UNIX);'
                 's.connect("/opt/asb-private/snapshot.sock");'
                 's.sendall(b"tool-%s:fixture\\n");'
@@ -58,7 +58,7 @@ def attempt(replay, archive=None):
             checked(['/bin/sh','-c','printf fixture-after > /run/adduser'])
         checked(['python3','-c',marker % 'end'])
         if checked(['cat','/run/adduser']) != b'fixture-after':raise AssertionError('wrong entry state')
-        if checked(['cat','/run/other']) != b'sentinel':raise AssertionError('sibling changed')
+        if checked(['cat','/run/mount/other']) != b'sentinel':raise AssertionError('sibling changed')
         supervisor.close();supervisor=None
         return location/'snapshot-streams.tar'
     finally:
