@@ -570,6 +570,81 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires retained same-boot AppArmor capture and ample disk"]
+    fn retained_capture_reuses_attributed_tree_and_reconciles_every_event() {
+        use crate::collectors::CollectorAdapter;
+        let source = std::path::PathBuf::from(
+            std::env::var_os("ASB_TEST_APPARMOR_REUSE_SOURCE")
+                .expect("set ASB_TEST_APPARMOR_REUSE_SOURCE"),
+        );
+        let output = std::path::PathBuf::from(
+            std::env::var_os("ASB_TEST_APPARMOR_REUSE_OUTPUT")
+                .expect("set ASB_TEST_APPARMOR_REUSE_OUTPUT to a fresh directory"),
+        );
+        std::fs::create_dir(&output).unwrap();
+        for name in [
+            "apparmor.stdout",
+            "agent-turns.json",
+            "turn-measurements.json",
+            "execution-window.json",
+        ] {
+            std::fs::copy(source.join(name), output.join(name)).unwrap();
+        }
+        let boundaries: turns::Boundaries =
+            serde_json::from_slice(&std::fs::read(output.join("agent-turns.json")).unwrap())
+                .unwrap();
+        let clock = boundaries
+            .kernel_monotonic_clock()
+            .expect("capture must be from the current boot");
+        let inventory = super::super::hooks().unwrap();
+        let published = publish(
+            &output,
+            std::fs::File::open(output.join("apparmor.stdout")).unwrap(),
+            &inventory,
+            Some(&boundaries),
+            Some(&clock),
+        )
+        .unwrap();
+        let mut session = measurements::Session::start_with_collectors(&output, &[], None).unwrap();
+        {
+            let cell = session.state::<super::super::State>();
+            let mut state = cell.borrow_mut();
+            state.enabled = true;
+            state.root_clock = Some(clock.clone());
+            state.detail_manifest = Some(published.manifest.clone());
+            state.detail_attribution =
+                Some((boundaries.with_edge_attribution_envelope(None), clock));
+        }
+        std::fs::write(
+            output.join("apparmor-analysis.json"),
+            serde_json::to_vec(&json!({"complete_event_details":published.manifest})).unwrap(),
+        )
+        .unwrap();
+        super::super::ADAPTER.turn_observations(
+            &mut session,
+            &boundaries.with_edge_attribution_envelope(None),
+        );
+        super::super::ADAPTER
+            .validate_turn_artifacts(&mut session)
+            .unwrap();
+        assert!(!output.join("apparmor-attributed-event-details").exists());
+        let document: Value =
+            serde_json::from_slice(&std::fs::read(output.join("apparmor-analysis.json")).unwrap())
+                .unwrap();
+        let manifest = &document["complete_event_details"];
+        assert_eq!(manifest["directory"], DETAIL_DIR);
+        verify_report(&output, manifest, &inventory).unwrap();
+        println!(
+            "reconciled {} events across {} pages, {} detail bytes; retained {}",
+            published.total,
+            manifest["pages"].as_array().unwrap().len(),
+            manifest["detail_bytes"],
+            output.display()
+        );
+    }
+
     fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0; 32 + body.len()];
         bytes[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
