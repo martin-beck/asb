@@ -58,14 +58,20 @@ struct mmap_minimum {
 };
 struct depth_key {
     __u32 tid;
+    __u32 reserved0;
     __u64 start_ticks;
     __u16 hook_id;
+    __u16 reserved1;
+    __u32 reserved2;
 };
 struct pending_key {
     __u32 tid;
+    __u32 reserved0;
     __u64 start_ticks;
     __u16 hook_id;
     __u8 depth;
+    __u8 reserved1;
+    __u32 reserved2;
 };
 struct pending {
     __u64 entry_ns;
@@ -397,7 +403,7 @@ static __always_inline void release_task(struct task_struct *task)
     }
     /* Bounded cleanup makes task exit a settlement boundary, not a map leak. */
 #pragma unroll
-    for (hook = 1; hook <= 33; hook++) {
+    for (hook = 1; hook <= 37; hook++) {
         struct depth_key depth_key = { .tid = tid, .start_ticks = start_ticks, .hook_id = hook };
         __u8 depth;
 #pragma unroll

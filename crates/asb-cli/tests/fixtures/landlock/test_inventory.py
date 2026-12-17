@@ -215,6 +215,11 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         program = CORE.read_text()
         reader = (CORE.parent / "landlock_core.c").read_text()
         self.assertIn("release_task(task);", program)
+        cleanup = program[program.index("static __always_inline void release_task"):]
+        cleanup = cleanup[:cleanup.index('SEC("tp_btf/sched_process_fork")')]
+        bound = re.search(r"for \(hook = 1; hook <= (\d+); hook\+\+\)", cleanup)
+        self.assertIsNotNone(bound, "task exit cleanup must have an explicit bounded hook range")
+        self.assertGreaterEqual(int(bound.group(1)), max(identifier for identifier, _ in GENERIC_FALLBACKS.values()))
         self.assertIn("landlock_file_owner_register", program)
         self.assertIn("landlock_file_owner_release", program)
         self.assertIn("file_owners", program)
@@ -231,6 +236,17 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("states[21].status = HOOK_UNSUPPORTED", reader)
         self.assertIn("Some kernels expose these symbols in BTF but cannot fentry-attach", reader)
         self.assertIn("while (instance->links_count > before) bpf_link__destroy", reader)
+
+    def test_map_keys_have_explicit_initialized_padding(self):
+        program = CORE.read_text()
+        for name, members in {
+            "depth_key": ("__u32 reserved0;", "__u16 reserved1;", "__u32 reserved2;"),
+            "pending_key": ("__u32 reserved0;", "__u8 reserved1;", "__u32 reserved2;"),
+        }.items():
+            with self.subTest(key=name):
+                declaration = program.split(f"struct {name} {{", 1)[1].split("};", 1)[0]
+                for member in members:
+                    self.assertIn(member, declaration)
 
     def test_core_ignores_execs_outside_the_admitted_process_tree(self):
         program = CORE.read_text()
