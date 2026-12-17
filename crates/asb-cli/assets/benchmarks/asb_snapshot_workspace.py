@@ -8,6 +8,53 @@ import stat
 import struct
 import subprocess
 
+TYPED_ENTRY_MARKER = '.asb-snapshot-entry.json'
+
+
+def write_typed_entry_layout(workspace):
+    """Record the one explicitly supported non-directory snapshot root."""
+    marker = Path(workspace)/TYPED_ENTRY_MARKER
+    with marker.open('x', encoding='utf-8') as output:
+        json.dump({'schema_version': 1, 'path': '/run/adduser', 'storage': '.asb-entry'}, output,
+                  sort_keys=True, separators=(',', ':'))
+
+
+def has_typed_entry_layout(workspace):
+    marker = Path(workspace)/TYPED_ENTRY_MARKER
+    if not os.path.lexists(marker):
+        return False
+    if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 4096:
+        raise ValueError('snapshot entry layout is malformed')
+    try:
+        value = json.loads(marker.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise ValueError('snapshot entry layout is malformed') from error
+    if (not isinstance(value,dict) or set(value) != {'schema_version','path','storage'}
+            or type(value['schema_version']) is not int or value['schema_version'] != 1
+            or value['path'] != '/run/adduser' or value['storage'] != '.asb-entry'):
+        raise ValueError('snapshot entry layout is unsupported')
+    storage = Path(workspace)/'.asb-entry'
+    if storage.is_symlink() or not storage.is_dir():
+        raise ValueError('snapshot entry storage is unavailable')
+    return True
+
+
+def reconcile_workload_entry_roots(recorded, requested, typed):
+    """Allow only the documented legacy-to-typed adduser layout transition."""
+    recorded, requested = list(recorded), list(requested)
+    legacy = '/run/adduser'
+    if typed:
+        if recorded != requested or legacy in recorded:
+            raise ValueError('snapshot archive roots differ from mounted task roots')
+        return recorded
+    if recorded == requested:
+        return recorded
+    if legacy in recorded and legacy not in requested:
+        without = [root for root in recorded if root != legacy]
+        if without == requested:
+            return recorded
+    raise ValueError('snapshot archive roots differ from mounted task roots')
+
 
 def require_loop_device(info, number):
     if not stat.S_ISBLK(info.st_mode) or info.st_rdev != os.makedev(7, number):

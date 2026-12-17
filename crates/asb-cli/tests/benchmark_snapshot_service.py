@@ -166,6 +166,48 @@ class SnapshotServiceTest(unittest.TestCase):
                         with asb_snapshot_handoff.BoundaryGuard(path):pass
                 finally:server.shutdown();server.server_close();worker.join()
 
+    def test_controller_entry_transfer_occurs_inside_verified_freeze(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            path=str(Path(directory)/'socket');calls=[]
+            class Guard:
+                def __init__(self,*_):pass
+                def __enter__(self):calls.append('freeze');return self
+                def check(self):calls.append('check')
+                def __exit__(self,*_):calls.append('thaw')
+            with patch.object(asb_snapshot_control,'PrivilegedFrozenTask',Guard):
+                server=asb_snapshot_control.FreezeServer(path,directory,lambda:calls.append('identity'),
+                    entry_transfer=lambda restore:calls.append('restore' if restore else 'capture'))
+                worker=threading.Thread(target=server.serve_forever);worker.start()
+                try:
+                    with asb_snapshot_handoff.BoundaryGuard(path) as boundary:
+                        boundary.transfer_entry()
+                        boundary.transfer_entry(restore=True)
+                finally:server.shutdown();server.server_close();worker.join()
+            self.assertLess(calls.index('freeze'),calls.index('capture'))
+            self.assertLess(calls.index('capture'),calls.index('restore'))
+            self.assertLess(calls.index('restore'),calls.index('thaw'))
+            self.assertGreaterEqual(calls.count('identity'),6)
+            self.assertGreaterEqual(calls.count('check'),5)
+
+    def test_controller_entry_transfer_failure_rejects_boundary(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            path=str(Path(directory)/'socket');calls=[]
+            class Guard:
+                def __init__(self,*_):pass
+                def __enter__(self):return self
+                def check(self):pass
+                def __exit__(self,*_):calls.append('thaw')
+            def fail(_restore):raise RuntimeError('transfer failed')
+            with patch.object(asb_snapshot_control,'PrivilegedFrozenTask',Guard):
+                server=asb_snapshot_control.FreezeServer(path,directory,lambda:None,entry_transfer=fail)
+                worker=threading.Thread(target=server.serve_forever);worker.start()
+                try:
+                    with self.assertRaisesRegex(RuntimeError,'transfer was not confirmed'):
+                        with asb_snapshot_handoff.BoundaryGuard(path) as boundary:
+                            boundary.transfer_entry()
+                finally:server.shutdown();server.server_close();worker.join()
+            self.assertEqual(calls,['thaw'])
+
     def test_record_boundary_guard_precedes_journal_and_ack(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory);workspace=root/'workspace';workspace.mkdir();calls=[]
@@ -178,6 +220,36 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual(calls,['freeze','capture','check','thaw'])
             service.marker('begin','x');service.marker('end','x');service.finish()
             self.assertEqual(calls.count('freeze'),3)
+
+    def test_typed_entry_hooks_run_inside_record_and_replay_boundaries(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);workspace=root/'workspace';workspace.mkdir();calls=[]
+            class Guard:
+                def __enter__(self):calls.append('freeze');return self
+                def check(self):calls.append('check')
+                def __exit__(self,*_):calls.append('thaw')
+            def capture(path):calls.append('snapshot');path.mkdir()
+            service=SnapshotService(workspace,root/'store',['btrfs'],snapshot=capture,boundary=Guard,
+                                    before_snapshot=lambda guard:calls.append('entry-capture'))
+            service.marker('begin','x');service.marker('end','x');service.finish()
+            self.assertEqual(calls,['freeze','entry-capture','snapshot','check','thaw']*3)
+            calls.clear()
+            replay=SnapshotReplay([('x',2)],lambda _:calls.append('apply'),boundary=Guard,
+                                  finalize=lambda:calls.append('final'),
+                                  after_apply=lambda guard:calls.append('entry-restore'))
+            replay.marker('end','x');replay.finish()
+            self.assertEqual(calls,['freeze','apply','entry-restore','check','thaw',
+                                    'freeze','final','entry-restore','check','thaw'])
+
+    def test_typed_entry_failure_does_not_publish_snapshot_boundary(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);workspace=root/'workspace';workspace.mkdir();calls=[]
+            def fail(_guard):raise RuntimeError('entry failed')
+            with self.assertRaisesRegex(RuntimeError,'entry failed'):
+                SnapshotService(workspace,root/'store',['btrfs'],snapshot=lambda path:calls.append(path),
+                                before_snapshot=fail)
+            self.assertEqual(calls,[])
+            self.assertEqual((root/'store'/'boundaries.jsonl').read_text(),'')
 
     def test_record_boundary_guard_failure_cannot_create_complete_journal(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
@@ -192,6 +264,79 @@ class SnapshotServiceTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'expired'):service.marker('end','x')
             with self.assertRaisesRegex(RuntimeError,'unfinished'):service.finish()
             with self.assertRaisesRegex(ValueError,'incomplete'):asb_snapshot_service.load_replay_boundaries(root/'store')
+
+    def test_replay_progress_is_bounded_private_and_reports_failure(self):
+        log=io.StringIO();events=[]
+        class Guard:
+            def __enter__(self):events.append('freeze');return self
+            def check(self):events.append('check')
+            def __exit__(self,kind,*_):events.append('thaw')
+        def fail(_sequence):raise RuntimeError('private path or content')
+        replay=SnapshotReplay([('private-alias',2)],fail,boundary=Guard)
+        with patch.object(asb_snapshot_service.sys,'stderr',log):
+            with self.assertRaisesRegex(RuntimeError,'private path'):
+                replay.marker('end','private-alias')
+        records=[json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual([item['phase'] for item in records],['freeze-start','apply-start','failed'])
+        self.assertTrue(all(item['boundary'] == 1 for item in records))
+        self.assertNotIn('private',log.getvalue())
+        self.assertEqual(events,['freeze','thaw'])
+        self.assertEqual(replay.position,0)
+        with self.assertRaisesRegex(RuntimeError,'unconsumed or failed'):replay.finish()
+        log=io.StringIO()
+        with patch.object(asb_snapshot_service.sys,'stderr',log):
+            asb_snapshot_service._replay_progress(asb_snapshot_service.MAX_PROGRESS_BOUNDARIES,'failed',0)
+        self.assertEqual(log.getvalue(),'')
+
+    def test_replay_progress_does_not_change_success_when_logging_fails(self):
+        class BrokenLog:
+            def write(self,_text):raise OSError('fixture log full')
+        replay=SnapshotReplay([('x',2)],lambda _sequence:None)
+        with patch.object(asb_snapshot_service.sys,'stderr',BrokenLog()):
+            self.assertEqual(replay.marker('end','x'),2)
+            replay.finish()
+
+    def test_freeze_controller_cancellation_exits_guard_and_never_acks_thaw(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            path=Path(directory)/'freeze.sock';calls=[]
+            class Guard:
+                def __init__(self,*_):pass
+                def __enter__(self):calls.append('freeze');return self
+                def check(self):calls.append('check')
+                def __exit__(self,kind,*_):calls.append(('thaw',kind))
+            with patch.object(asb_snapshot_control,'PrivilegedFrozenTask',Guard):
+                server=asb_snapshot_control.FreezeServer(path,directory,lambda:None)
+                worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+                try:
+                    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                        client.settimeout(2);client.connect(str(path));client.sendall(b'FREEZE\n')
+                        self.assertEqual(client.recv(32),b'FROZEN\n')
+                    deadline=time.monotonic()+2
+                    while len(calls)<2 and time.monotonic()<deadline:time.sleep(.01)
+                    self.assertEqual(calls,['freeze',('thaw',RuntimeError)])
+                finally:
+                    server.shutdown();server.server_close();worker.join(timeout=2)
+
+    def test_watchdog_thaws_when_controller_disconnects(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);(root/'cgroup.freeze').write_text('0',encoding='ascii')
+            ready_read,ready_write=os.pipe();control_read,control_write=os.pipe()
+            failures=[];frozen=threading.Event()
+            def wait(_directory,value,_deadline):
+                if value == 1:frozen.set()
+            def watchdog():
+                try:asb_snapshot_control._freeze_watchdog(root,os.getpid(),2,ready_write,control_read)
+                except BaseException as error:failures.append(error)
+            with patch.object(asb_snapshot_control,'_wait_frozen',side_effect=wait), \
+                 patch.object(asb_snapshot_control,'_cgroup_state',return_value={'frozen':0}):
+                worker=threading.Thread(target=watchdog);worker.start()
+                self.assertEqual(os.read(ready_read,1),b'A');os.write(control_write,b'G')
+                self.assertTrue(frozen.wait(2));self.assertEqual(os.read(ready_read,1),b'F')
+                os.close(control_write);worker.join(timeout=3);os.close(ready_read)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual((root/'cgroup.freeze').read_text(encoding='ascii'),'0')
+            self.assertEqual(len(failures),1)
+            self.assertRegex(str(failures[0]),'controller disappeared')
 
     def test_replay_waits_for_order_before_entering_freezer(self):
         calls=[]
@@ -264,28 +409,125 @@ class SnapshotServiceTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'freeze coordination'):
             asb_snapshot_handoff.isolated(SimpleNamespace(freeze_socket=None))
 
+    def test_typed_entry_rejects_task_visible_metadata_before_allocation(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory)/'not-created'
+            args=SimpleNamespace(freeze_socket='/tmp/freeze',target='/testbed',extra_root=[],
+                                 typed_entry=True,root=str(root))
+            with self.assertRaisesRegex(ValueError,'multiple isolated task roots'):
+                asb_snapshot_handoff.isolated(args)
+            self.assertFalse(root.exists())
+
+    def test_typed_entry_refuses_backends_without_external_freezer(self):
+        from asb_snapshot_backend import DockerSnapshotTransport, SnapshotRequest
+        transport=DockerSnapshotTransport(['docker'])
+        request=SnapshotRequest(task=None,tools={},owner=None,transport=transport,deadline=0,typed_entry=True)
+        with self.assertRaisesRegex(ExecutionError,'requires isolated snapshot custody'):
+            transport.start_btrfs(request)
+
     def test_isolated_transfer_rejects_unexpected_grading_baseline(self):
         isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
         with self.assertRaisesRegex(ExecutionError,'unexpected grading baseline'):
             isolated._transfer_baseline(None,None,'/unowned/baseline','/tmp')
+
+    def test_legacy_root_lifecycle_uses_owned_task_and_retains_failed_receipt(self):
+        isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+        isolated.python='/private/python';isolated.legacy_root=None
+        receipt={'kind':'preserved','inode':12,'backup_inode':13,'backup_device':14}
+        outputs=[SimpleNamespace(exit_code=0,output=json.dumps(receipt).encode()),
+                 SimpleNamespace(exit_code=1,output=b''),SimpleNamespace(exit_code=0,output=b'')]
+        calls=[]
+        container=SimpleNamespace(exec_run=lambda args,**kw:(calls.append((args,kw)) or outputs.pop(0)),
+                                  reload=lambda:None,attrs={'State':{'Running':True}})
+        isolated.task=SimpleNamespace(workspace=SimpleNamespace(container=container))
+        with patch.object(isolated,'_check_generation'),patch.object(isolated,'_check_task_generation'):
+            isolated._prepare_legacy_root(container)
+            backup,_=isolated.legacy_root
+            self.assertRegex(backup,r'^\.asb-legacy-[0-9a-f]{32}$')
+            with self.assertRaisesRegex(ExecutionError,'preserve the task container'):
+                isolated._restore_legacy_root()
+            self.assertEqual(isolated.legacy_root,(backup,receipt))
+            isolated._restore_legacy_root()
+        self.assertIsNone(isolated.legacy_root)
+        self.assertIsNone(isolated.task._asb_legacy_root_ambiguous)
+        self.assertEqual([call[0][4] for call in calls],['prepare','restore','restore'])
+        self.assertTrue(all(call[1] == {'user':'0'} for call in calls))
+
+    def test_legacy_prepare_ambiguity_pins_owner_before_mutating_command(self):
+        for outcome in ('transport','nonzero','malformed'):
+            with self.subTest(outcome=outcome):
+                isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+                isolated.python='/private/python';isolated.legacy_root=None
+                isolated.task=SimpleNamespace(_asb_legacy_root_ambiguous=None)
+                def execute(args,**_kwargs):
+                    self.assertEqual(isolated.task._asb_legacy_root_ambiguous,args[-2])
+                    if outcome == 'transport':raise OSError('fixture transport lost')
+                    return SimpleNamespace(exit_code=int(outcome == 'nonzero'),output=b'not-json')
+                with patch.object(isolated,'_check_generation'):
+                    with self.assertRaises((ExecutionError,OSError)):
+                        isolated._prepare_legacy_root(SimpleNamespace(exec_run=execute))
+                self.assertRegex(isolated.task._asb_legacy_root_ambiguous,r'^\.asb-legacy-[0-9a-f]{32}$')
+                self.assertIsNone(isolated.legacy_root)
+
+    def test_retained_legacy_cleanup_does_not_exec_into_stopped_task(self):
+        for kind in ('missing','directory','preserved'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+                isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+                isolated.scope_path=Path(directory)/'snapshot-scope.json';isolated._write_scope(True)
+                isolated.awaiting_task_cleanup=True
+                isolated.legacy_root=('.asb-legacy-'+'a'*32,{'kind':kind})
+                isolated.legacy_root_outcome=None
+                isolated.mounted=[];isolated.process=SimpleNamespace(
+                    communicate=lambda *a,**k:(b'',None),returncode=0)
+                isolated.sidecar=None;isolated.freeze_server=None
+                isolated.log=io.BytesIO()
+                container=SimpleNamespace(attrs={'State':{'Running':False}},reload=lambda:None,
+                                          exec_run=lambda *a,**k:self.fail('exec on stopped task'))
+                isolated.task=SimpleNamespace(workspace=SimpleNamespace(container=container))
+                isolated.finish_retained()
+                receipt=json.loads(isolated.scope_path.read_text())
+                self.assertEqual(receipt['status'],'settled')
+                self.assertEqual(receipt['legacy_root_cleanup'],
+                                 ('task-stopped-original-entry-container-preservation-required'
+                                  if kind == 'preserved' else
+                                  'task-stopped-no-original-entry-to-preserve'))
+                self.assertEqual(isolated.legacy_root_preservation_required,kind == 'preserved')
+                self.assertIsNone(isolated.legacy_root)
 
     def test_isolated_namespace_copy_rejects_invalid_paths_before_privilege(self):
         for request in (['1','2','/ok','/ok'], ['2','3','/../../etc','/ok'],
                         ['2','3','relative','/ok'], ['2','x','/ok','/ok']):
             with self.subTest(request=request), self.assertRaisesRegex(ValueError,'invalid snapshot'):
                 asb_snapshot_control._namespace_copy(request)
+        with self.assertRaisesRegex(ValueError,'invalid snapshot namespace entry'):
+            asb_snapshot_control._namespace_copy(['2','3','/run','/run'],entry='*')
 
     def test_namespace_copy_protects_only_its_mount_when_inside_target(self):
         scratch='/tmp/.asb-copy-0123456789abcdef0123456789abcdef'
         options=asb_snapshot_control._namespace_copy_options
         self.assertEqual(options('/tmp',scratch,True),
-                         ['-aHAX','--delete','--exclude=/.asb-copy-0123456789abcdef0123456789abcdef'])
+                         ['-aHAX','--delete','--inplace','--checksum','--exclude=/.asb-copy-0123456789abcdef0123456789abcdef'])
         self.assertEqual(options('/',scratch,True),
-                         ['-aHAX','--delete','--exclude=/tmp/.asb-copy-0123456789abcdef0123456789abcdef'])
+                         ['-aHAX','--delete','--inplace','--checksum','--exclude=/tmp/.asb-copy-0123456789abcdef0123456789abcdef'])
         self.assertEqual(options('/tmp',scratch,False),
                          ['-aHAX','--exclude=/.asb-copy-0123456789abcdef0123456789abcdef'])
-        self.assertEqual(options('/testbed',scratch,True),['-aHAX','--delete'])
-        self.assertEqual(options('/tmp/other',scratch,True),['-aHAX','--delete'])
+        self.assertEqual(options('/testbed',scratch,True),['-aHAX','--delete','--inplace','--checksum'])
+        self.assertEqual(options('/tmp/other',scratch,True),['-aHAX','--delete','--inplace','--checksum'])
+
+    @unittest.skipUnless(shutil.which('rsync'), 'rsync is required for snapshot transfer')
+    def test_namespace_final_copy_preserves_inode_and_detects_same_size_change(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);source=root/'source';target=root/'target'
+            source.mkdir();target.mkdir()
+            before=target/'hostname';after=source/'hostname'
+            before.write_text('first');after.write_text('other')
+            timestamp=before.stat().st_mtime_ns
+            os.utime(after,ns=(timestamp,timestamp))
+            inode=before.stat().st_ino
+            options=asb_snapshot_control._namespace_copy_options('/etc','/tmp/asb-copy',True)
+            subprocess.run(['rsync',*options,str(source)+'/.',str(target)],check=True)
+            self.assertEqual(before.stat().st_ino,inode)
+            self.assertEqual(before.read_text(),'other')
 
     @unittest.skipUnless(shutil.which('rsync'), 'rsync is required for snapshot transfer')
     def test_namespace_copy_filter_preserves_mount_but_deletes_other_stale_files(self):
@@ -992,6 +1234,11 @@ class SnapshotServiceTest(unittest.TestCase):
         after={**before, PurePosixPath('/usr/local/lib/task-package'): 'A'}
         self.assertEqual(uncaptured_mutations(before, after, ['/app']),
                          [PurePosixPath('/usr/local/lib/task-package')])
+
+    def test_typed_entry_audit_scope_does_not_authorize_siblings(self):
+        after={PurePosixPath('/run/adduser'): 'C',PurePosixPath('/run/other'): 'A'}
+        self.assertEqual(uncaptured_mutations({},after,['/app','/run/adduser']),
+                         [PurePosixPath('/run/other')])
 
     def test_swe_font_cache_roots_capture_changes_without_allowing_other_system_writes(self):
         roots=['/testbed','/tmp','/opt/miniconda3','/usr/share/texmf/fonts','/var/cache/fontconfig']

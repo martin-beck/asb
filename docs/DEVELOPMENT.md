@@ -1,5 +1,12 @@
 # Development
 
+Snapshot replay writes bounded, best-effort boundary progress to its private
+supervisor stderr: an ordinal and freeze/apply/thaw phases with monotonic
+elapsed milliseconds, without marker names, paths, or tool contents. The
+first 4096 boundaries are reported; missing or interrupted diagnostics are
+not proof that a phase completed or that thaw succeeded. The cancellation
+tests use a simulated freezer and do not replace a real delegated-cgroup test.
+
 When a SWE-bench source build needs passwordless sudo and an absolute
 `DOCKER_CONFIG` provides `cli-plugins/docker-buildx`, the build creates an
 attempt-local Docker configuration containing only that plugin. It does not
