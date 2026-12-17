@@ -153,6 +153,32 @@ pub(crate) fn qualified_turn_clock(
     (root.domain == boundary.domain).then_some(boundary)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_BOUNDARY_BOOT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestBoundaryBoot;
+
+#[cfg(test)]
+impl TestBoundaryBoot {
+    pub(crate) fn new(boot: &str) -> Self {
+        TEST_BOUNDARY_BOOT.with(|value| {
+            assert!(value.borrow().is_none());
+            *value.borrow_mut() = Some(boot.to_owned());
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestBoundaryBoot {
+    fn drop(&mut self) {
+        TEST_BOUNDARY_BOOT.with(|value| *value.borrow_mut() = None);
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn clock_domain_from(boot: &str, offsets: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
@@ -273,6 +299,15 @@ impl Boundaries {
             use std::io::Read;
             let seconds = self.kernel_monotonic_offset_seconds?;
             let nanos = self.kernel_monotonic_offset_nanos?;
+            #[cfg(test)]
+            if let Some(boot) = TEST_BOUNDARY_BOOT.with(|value| value.borrow().clone()) {
+                return kernel_monotonic_clock_from_evidence(
+                    &boot,
+                    seconds,
+                    nanos,
+                    &self.clock_domain,
+                );
+            }
             let mut boot = String::new();
             std::fs::File::open("/proc/sys/kernel/random/boot_id")
                 .ok()?
@@ -1367,9 +1402,15 @@ mod tests {
             CORE_ADAPTER, DIAGNOSTIC_ADAPTER, implementation::set_test_turn_fixture,
         };
 
-        let current = KernelMonotonicClock::for_pid(std::process::id()).unwrap();
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        let _boot = TestBoundaryBoot::new(boot);
+        let current = KernelMonotonicClock::new(boot, 0, 0).unwrap();
         let other = KernelMonotonicClock::from_recorded_domain("a".repeat(64), 0, 0).unwrap();
-        let evidence = current_monotonic_clock_evidence().unwrap();
+        let evidence = MonotonicClockEvidence {
+            boot_domain: boot_domain_from(boot).unwrap(),
+            offset_seconds: 0,
+            offset_nanos: 0,
+        };
         for (core, adapter) in [
             (
                 true,

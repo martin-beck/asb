@@ -424,24 +424,53 @@ const handlers = {};
 extension({on(name, callback) {handlers[name] = callback;}});
 const event = {message:{role:'assistant',usage:{input:1,output:2,cacheRead:0,cacheWrite:0}}};
 const overflow = process.argv[2] === 'overflow';
+const clockAvailable = process.argv[3] === 'clock-available';
 await new Promise(resolve => setTimeout(resolve, 3));
 for (let i=0;i<2;i++) {
   handlers.turn_start();
   await new Promise(resolve => setTimeout(resolve, 2));
   handlers.turn_end({...event,...(i===0 ? {toolResults:overflow ? Array.from({length:65}, () => ({toolName:'bash'})) : [{toolName:'bash'},{toolName:'read'}]} : {})});
-  const saved = JSON.parse(readFileSync(process.env.ASB_AGENT_TURNS_PATH));
-  if (!overflow && (saved.turn_end_events !== i+1 || saved.turns.length !== i+1 || saved.completed)) throw new Error('turn end was not marked during execution');
+  if (clockAvailable) {
+    const saved = JSON.parse(readFileSync(process.env.ASB_AGENT_TURNS_PATH));
+    if (!overflow && (saved.turn_end_events !== i+1 || saved.turns.length !== i+1 || saved.completed)) throw new Error('turn end was not marked during execution');
+  }
 }
 if (process.argv[2] === 'duplicate') handlers.turn_end(event);
 await new Promise(resolve => setTimeout(resolve, 3));
 handlers.agent_end({messages:[]});
 "#).unwrap();
-        for mode in ["normal", "duplicate", "overflow"] {
-            let turns = root.join("turns.json");
-            let summary = root.join("summary.json");
+        // A test-only copy points clock reads at nonexistent files, exercising
+        // the extension's real failure path even on a fully configured host.
+        let unavailable = super::SUMMARY_EXTENSION
+            .replace("/proc/sys/kernel/random/boot_id", "/asb-test-no-boot-id")
+            .replace("/proc/self/timens_offsets", "/asb-test-no-timens-offsets");
+        std::fs::write(root.join("extension-unavailable.mjs"), unavailable).unwrap();
+        let harness = std::fs::read_to_string(root.join("test.mjs")).unwrap();
+        std::fs::write(
+            root.join("test-unavailable.mjs"),
+            harness.replace("./extension.mjs", "./extension-unavailable.mjs"),
+        )
+        .unwrap();
+        for (mode, force_unavailable) in ["normal", "duplicate", "overflow"]
+            .into_iter()
+            .flat_map(|mode| [(mode, false), (mode, true)])
+        {
+            let turns = root.join(format!("turns-{mode}-{force_unavailable}.json"));
+            let summary = root.join(format!("summary-{mode}-{force_unavailable}.json"));
+            let clock_domain = crate::measurements::turns::clock_domain();
+            let expect_clock = !force_unavailable && clock_domain.is_some();
             let output = std::process::Command::new("node")
-                .arg(root.join("test.mjs"))
-                .args(if mode == "normal" { vec![] } else { vec![mode] })
+                .arg(root.join(if force_unavailable {
+                    "test-unavailable.mjs"
+                } else {
+                    "test.mjs"
+                }))
+                .arg(mode)
+                .arg(if expect_clock {
+                    "clock-available"
+                } else {
+                    "clock-unavailable"
+                })
                 .env("ASB_AGENT_TURNS_PATH", &turns)
                 .env("ASB_PI_SUMMARY_PATH", &summary)
                 .output()
@@ -451,10 +480,19 @@ handlers.agent_end({messages:[]});
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let boundaries: crate::measurements::turns::Boundaries =
-                serde_json::from_slice(&std::fs::read(turns).unwrap()).unwrap();
             let summary: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(summary).unwrap()).unwrap();
+            if !expect_clock {
+                assert!(
+                    !turns.exists(),
+                    "unqualified turn evidence must not be written"
+                );
+                assert!(summary.get("turn_boundaries").is_none());
+                assert_eq!(summary["steps"], if mode == "duplicate" { 3 } else { 2 });
+                continue;
+            }
+            let boundaries: crate::measurements::turns::Boundaries =
+                serde_json::from_slice(&std::fs::read(turns).unwrap()).unwrap();
             if mode != "normal" {
                 assert!(boundaries.validate(summary["steps"].as_u64()).is_err());
             } else {
@@ -493,10 +531,7 @@ handlers.agent_end({messages:[]});
                 assert!(envelope.start_ns < boundaries.turns[0].start_ns);
                 assert!(envelope.end_ns > boundaries.turns[1].end_ns);
                 assert!(boundaries.kernel_monotonic_boot_domain.is_some());
-                assert_eq!(
-                    boundaries.clock_domain,
-                    crate::measurements::turns::clock_domain().unwrap()
-                );
+                assert_eq!(boundaries.clock_domain, clock_domain.unwrap());
             }
         }
     }
