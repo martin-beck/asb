@@ -426,6 +426,49 @@ mod tests {
     }
 
     #[test]
+    fn logical_boundaries_retain_startup_teardown_gaps_and_crossings() {
+        let inventory = Inventory::bundled().unwrap();
+        let clock = ReferenceClock::new(BOOT, 1, 0).unwrap();
+        let boundaries: Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "completed":true,"turn_end_events":2,"total_turns":2,
+            "turns":[{"index":1,"start_ns":1000000010u64,"end_ns":1000000020u64},
+                     {"index":2,"start_ns":1000000030u64,"end_ns":1000000040u64}]
+        }))
+        .unwrap();
+        for (start, end) in [(1, 5), (21, 29), (41, 45), (19, 31)] {
+            assert!(
+                event(start, end)
+                    .turn_event(1, &inventory, &clock, &boundaries)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                event(start, end)
+                    .retained_turn_event(1, &inventory, &clock, &boundaries)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            event(11, 19)
+                .turn_event(1, &inventory, &clock, &boundaries)
+                .unwrap()
+                .unwrap()
+                .turn,
+            1
+        );
+        assert_eq!(
+            event(31, 39)
+                .turn_event(2, &inventory, &clock, &boundaries)
+                .unwrap()
+                .unwrap()
+                .turn,
+            2
+        );
+    }
+
+    #[test]
     fn crossing_outer_envelope_uses_phase_enriched_adjacent_turns() {
         let inventory = Inventory::bundled().unwrap();
         let clock = ReferenceClock::new(BOOT, 1, 0).unwrap();

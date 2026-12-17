@@ -121,14 +121,16 @@ fn write_landlock_detail_pages(
     kind: &str,
     directory: &Path,
     manifest: &Value,
+    turn_document: Option<&Value>,
 ) -> Result<(), Error> {
     let mut page_index = 0usize;
     crate::collectors::adapters::landlock::implementation::visit_pages(directory, manifest, |events| {
         let mut html = String::from(HTML_HEAD);
-        html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Time-window attribution does not establish causality.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Partition</th><th>Turn</th><th>Event evidence</th></tr></thead><tbody>");
+        html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Lifecycle windows describe temporal overlap, not causal ownership. Legacy phase-enriched partitions can include startup and teardown as turn assignments.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Recorded partition</th><th>Recorded turn</th><th>Raw logical window</th><th>Lifecycle phase</th><th>Event evidence</th></tr></thead><tbody>");
         for entry in events {
             let event = entry.get("event").unwrap_or(entry);
-            html.push_str(&format!("<tr><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>", escape(entry["partition"].as_str().unwrap_or("candidate")), report_u64(&event["turn"]), escape(&serde_json::to_string(event).unwrap_or_default())));
+            let (logical, phase) = landlock_lifecycle_association(turn_document, event);
+            html.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>", escape(entry["partition"].as_str().unwrap_or("candidate")), report_u64(&event["turn"]), escape(&logical), escape(phase), escape(&serde_json::to_string(event).unwrap_or_default())));
         }
         html.push_str("</tbody></table><nav>");
         if page_index > 0 { html.push_str(&format!("<a href=\"landlock-{kind}-{row_index}-{}.html\">Previous page</a> ", page_index - 1)); }
@@ -138,6 +140,80 @@ fn write_landlock_detail_pages(
         page_index += 1;
         Ok(())
     }).map_err(Error::Input)
+}
+
+fn landlock_lifecycle_association(
+    document: Option<&Value>,
+    event: &Value,
+) -> (String, &'static str) {
+    let Some(document) = document else {
+        return ("Unavailable".into(), "Unavailable");
+    };
+    let Some(turns) = document["turns"].as_array() else {
+        return ("Unavailable".into(), "Unavailable");
+    };
+    let Some((start, end)) = event["start_ns"]
+        .as_u64()
+        .zip(event["end_ns"].as_u64())
+        .filter(|(start, end)| end > start)
+    else {
+        return ("Unavailable".into(), "Unavailable");
+    };
+    let windows = turns
+        .iter()
+        .map(|turn| {
+            Some((
+                turn["index"].as_u64()?,
+                turn["start_ns"].as_u64()?,
+                turn["end_ns"].as_u64()?,
+            ))
+        })
+        .collect::<Option<Vec<_>>>();
+    let Some(windows) = windows.filter(|windows| {
+        !windows.is_empty()
+            && windows.iter().enumerate().all(|(i, (index, a, b))| {
+                *index == i as u64 + 1 && a < b && (i == 0 || windows[i - 1].2 <= *a)
+            })
+    }) else {
+        return ("Unavailable".into(), "Unavailable");
+    };
+    if let Some((turn, _, _)) = windows.iter().find(|(_, a, b)| start >= *a && end <= *b) {
+        return (turn.to_string(), "logical turn window");
+    }
+    if windows.iter().any(|(_, a, b)| start < *b && end > *a) {
+        return ("Unassigned".into(), "crosses logical boundary");
+    }
+    let envelope = &document["controller_execution_envelope"];
+    if envelope["source"] != "asb-controller-execution-phase-v1" {
+        return (
+            "Unassigned".into(),
+            "outside logical turns; phase unavailable",
+        );
+    }
+    let Some((outer_start, outer_end)) = envelope["start_ns"]
+        .as_u64()
+        .zip(envelope["end_ns"].as_u64())
+        .filter(|(a, b)| *a <= windows[0].1 && *b >= windows.last().unwrap().2)
+    else {
+        return (
+            "Unassigned".into(),
+            "outside logical turns; phase unavailable",
+        );
+    };
+    let phase = if end <= outer_start {
+        "before execution"
+    } else if start >= outer_end {
+        "after execution"
+    } else if start < outer_start || end > outer_end {
+        "crosses execution boundary"
+    } else if end <= windows[0].1 {
+        "startup"
+    } else if start >= windows.last().unwrap().2 {
+        "teardown"
+    } else {
+        "between turns"
+    };
+    ("Unassigned".into(), phase)
 }
 
 pub(super) fn apparmor_detail_page_files(prepared: &PreparedReport) -> Vec<String> {
@@ -901,6 +977,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                             kind,
                             Path::new(directory),
                             manifest,
+                            turn_document,
                         )?;
                         if manifest["pages"]
                             .as_array()
@@ -922,6 +999,13 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     "<p><strong>Raw capture verification:</strong> {}</p>",
                     escape(explanation)
                 ));
+                if turn_document.is_some_and(|turns| {
+                    turns["phase_enrichment_applies_to"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item == "landlock"))
+                }) {
+                    html.push_str("<p><strong>Legacy phase-enriched evidence:</strong> recorded turn counts can include startup or teardown activity outside raw logical turns. Consult the raw logical window and lifecycle phase in the event pages; phase overlap does not establish causal ownership.</p>");
+                }
             }
             let turn_collector = landlock_turn_collector(document);
             let failed = matches!(document["status"].as_str(), Some("failed" | "unavailable"));
@@ -935,6 +1019,13 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             let typed_events = typed_collector
                 .filter(|collector| collector.get("event_pages").is_none())
                 .and_then(|collector| collector["events"].as_array());
+            let logical_events = typed_events.map(|events| {
+                events
+                    .iter()
+                    .filter(|event| landlock_matches_logical_turn(turn_document, event))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
             let paged_turn_summary = match (
                 typed_collector.and_then(|collector| collector.get("event_pages")),
                 row.collector_documents
@@ -944,6 +1035,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 (Some(manifest), Some(directory)) => Some(landlock_paged_turn_summaries(
                     Path::new(directory),
                     manifest,
+                    turn_document,
                 )?),
                 _ => None,
             };
@@ -993,7 +1085,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 ));
             }
             html.push_str(&render_landlock_turn_section(
-                typed_events,
+                logical_events.as_ref(),
                 apparmor_events,
                 typed_apparmor.and_then(|collector| collector["observations"].as_array()),
                 row.collector_documents.get("operation-events"),
@@ -1062,7 +1154,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     .as_u64()
                     .or_else(|| typed_events.map(|turns| turns.len() as u64));
                 if let Some(count) = count {
-                    html.push_str(&format!("<p>Exclusively attributed completed-turn events: {count}. See agent-turn-report.html for per-turn and retained boundary evidence.</p>"));
+                    html.push_str(&format!("<p>Events assigned to the recorded turn windows: {count}. See agent-turn-report.html for the window scope and retained boundary evidence; temporal assignment does not establish causal ownership.</p>"));
                 }
             }
         }
@@ -1358,6 +1450,7 @@ fn render_landlock_turn_section(
 fn landlock_paged_turn_summaries(
     directory: &Path,
     manifest: &Value,
+    turn_document: Option<&Value>,
 ) -> Result<PagedTurnSummary, Error> {
     let mut summaries = BTreeMap::<u64, (usize, BTreeMap<String, usize>)>::new();
     crate::collectors::adapters::landlock::implementation::visit_pages(
@@ -1372,6 +1465,9 @@ fn landlock_paged_turn_summaries(
                 let turn = event["turn"]
                     .as_u64()
                     .ok_or("paged Landlock event turn missing")?;
+                if !landlock_matches_logical_turn(turn_document, event) {
+                    continue;
+                }
                 let summary = summaries.entry(turn).or_default();
                 summary.0 += 1;
                 for element in event["fields"]["interfaces"]
@@ -1388,6 +1484,19 @@ fn landlock_paged_turn_summaries(
     )
     .map_err(Error::Input)?;
     Ok(summaries)
+}
+
+fn landlock_matches_logical_turn(document: Option<&Value>, event: &Value) -> bool {
+    let Some(turn) = event["turn"].as_u64() else {
+        return false;
+    };
+    if document
+        .and_then(|value| value["turns"].as_array())
+        .is_none()
+    {
+        return true;
+    }
+    landlock_lifecycle_association(document, event).0 == turn.to_string()
 }
 
 fn landlock_turn_summaries(
@@ -2268,6 +2377,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn landlock_lifecycle_windows_do_not_turn_startup_into_turn_one() {
+        let document = json!({"turns":[
+            {"index":1,"start_ns":100,"end_ns":200},
+            {"index":2,"start_ns":300,"end_ns":400}],
+            "controller_execution_envelope":{"source":"asb-controller-execution-phase-v1","start_ns":50,"end_ns":450}});
+        let association = |start, end| {
+            landlock_lifecycle_association(Some(&document), &json!({"start_ns":start,"end_ns":end}))
+        };
+        assert_eq!(association(40, 45).1, "before execution");
+        assert_eq!(association(60, 70), ("Unassigned".into(), "startup"));
+        assert_eq!(association(110, 120), ("1".into(), "logical turn window"));
+        assert_eq!(association(210, 220).1, "between turns");
+        assert_eq!(association(190, 310).1, "crosses logical boundary");
+        assert_eq!(association(410, 420), ("Unassigned".into(), "teardown"));
+        assert_eq!(association(460, 470).1, "after execution");
+        assert_eq!(association(45, 55).1, "crosses execution boundary");
+        assert_eq!(association(110, 110).1, "Unavailable");
+        assert!(!landlock_matches_logical_turn(
+            Some(&document),
+            &json!({"turn":1,"start_ns":60,"end_ns":70})
+        ));
+        assert!(landlock_matches_logical_turn(
+            Some(&document),
+            &json!({"turn":1,"start_ns":110,"end_ns":120})
+        ));
+        let invalid = json!({"turns":[{"index":1,"start_ns":100,"end_ns":200}],"controller_execution_envelope":{"start_ns":150,"end_ns":250}});
+        assert_eq!(
+            landlock_lifecycle_association(Some(&invalid), &json!({"start_ns":90,"end_ns":95})).1,
+            "outside logical turns; phase unavailable"
+        );
+    }
+
+    #[test]
     fn legacy_landlock_verification_warning_explains_missing_identity_binding() {
         let explanation = landlock_verification_explanation("legacy-unbound");
         assert!(explanation.contains("no collection-time capture digest"));
@@ -2883,7 +3025,7 @@ mod tests {
             entries.into_iter(),
         )
         .unwrap();
-        let summary = landlock_paged_turn_summaries(&root, &manifest).unwrap();
+        let summary = landlock_paged_turn_summaries(&root, &manifest, None).unwrap();
         let operations =
             json!({"status":"partial","semantic_operations":[{"turn":7,"kind":"filesystem.read"}]});
         let html = render_landlock_turn_section(None, None, None, Some(&operations), Some(summary));

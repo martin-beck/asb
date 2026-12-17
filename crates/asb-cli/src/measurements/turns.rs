@@ -816,7 +816,7 @@ pub(crate) fn publish(
                 "event_coverage":{"accepted_events":streamed.assigned,"turns_with_events":streamed.turns.len()},
                 "retained_event_coverage":{"decoded_events":source.events_observed,"accepted_events":streamed.assigned,"non_exclusive_events":streamed.retained,"crosses_turn_boundary":streamed.crossing},
                 "coverage":{"accepted_intervals":if adapter.turn_observations_are_aggregated() {None} else {Some(accepted)},"unattributed_intervals":unattributed_interval_count(adapter.turn_observations_are_aggregated(), source.intervals_observed, accepted),"turns_with_observations":turns_seen,"total_turns":boundaries.total_turns},
-                "limitations":"Only complete same-clock intervals wholly inside a raw lifecycle turn or a validated adapter-declared outer edge envelope are exclusive per-turn evidence. Crossing or interior-gap events are retained separately without invented allocation; absent observations are unavailable, never zero.",
+                "limitations":"Only complete same-clock intervals wholly inside the selected turn windows are temporal turn evidence, not proof of causal ownership. Events outside those windows or crossing boundaries are retained separately; absent observations are unavailable, never zero.",
                 "event_pages":streamed.event_pages,"events":[],"unattributed_events":[]
             }));
             continue;
@@ -932,7 +932,7 @@ pub(crate) fn publish(
             "event_coverage":{"accepted_events":events.len(),"turns_with_events":events.iter().map(|event|event.turn).collect::<std::collections::BTreeSet<_>>().len()},
             "retained_event_coverage":{"decoded_events":source.events_observed,"accepted_events":events.len(),"non_exclusive_events":unattributed_events.len(),"crosses_turn_boundary":unattributed_events.iter().filter(|event|matches!(event.reason,UnattributedReason::CrossesTurnBoundary)).count()},
             "coverage":{"accepted_intervals":if adapter.turn_observations_are_aggregated() {None} else {Some(accepted)},"unattributed_intervals":unattributed_interval_count(adapter.turn_observations_are_aggregated(), source.intervals_observed, accepted),"turns_with_observations":turns_seen,"total_turns":boundaries.total_turns},
-            "limitations":"Only complete same-clock intervals wholly inside a raw lifecycle turn or a validated adapter-declared outer edge envelope are exclusive per-turn evidence. Crossing or interior-gap events are retained separately without invented allocation; absent observations are unavailable, never zero.",
+            "limitations":"Only complete same-clock intervals wholly inside the selected turn windows are temporal turn evidence, not proof of causal ownership. Events outside those windows or crossing boundaries are retained separately; absent observations are unavailable, never zero.",
         });
         if paged {
             let entries = events
@@ -960,6 +960,7 @@ pub(crate) fn publish(
         &session.dir.join("turn-measurements.json"),
         &serde_json::json!({
             "schema_version":1,"status":"observed","turns":raw_boundaries.turns,
+            "landlock_turn_attribution":"raw-logical-v1",
             "phase_enriched_turns":phase_boundaries.attribution_turns(),
             "adapter_edge_attribution_envelope":raw_boundaries.edge_attribution_envelope,
             "controller_execution_envelope":controller_execution_envelope,
