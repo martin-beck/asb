@@ -64,7 +64,7 @@ pub(crate) fn current_monotonic_clock_evidence() -> Option<MonotonicClockEvidenc
 /// A kernel `CLOCK_MONOTONIC` timestamp normalized to one agent root's time
 /// namespace. eBPF programs run in the host kernel clock, while an agent can
 /// report its turn boundaries from a nested time namespace.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KernelMonotonicClock {
     pub(crate) domain: String,
     offset_ns: i128,
@@ -242,7 +242,7 @@ pub(crate) struct EdgeAttributionEnvelope {
 }
 
 /// Versioned, transcript-free evidence supplied by an agent lifecycle hook.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Boundaries {
     pub schema_version: u32,
