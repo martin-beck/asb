@@ -237,6 +237,10 @@ pub(crate) fn publish_support(root: &std::path::Path) -> Result<(), crate::Error
             include_str!("../../assets/benchmarks/asb_snapshot_workspace.py"),
         ),
         (
+            "asb_snapshot_entry.py",
+            include_str!("../../assets/benchmarks/asb_snapshot_entry.py"),
+        ),
+        (
             "asb_snapshot_topology.py",
             include_str!("../../assets/benchmarks/asb_snapshot_topology.py"),
         ),

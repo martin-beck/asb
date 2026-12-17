@@ -1,0 +1,103 @@
+"""Offline typed-entry boundary transfer tests."""
+import os
+from pathlib import Path
+import shutil
+import socket
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT/'crates/asb-cli/assets/benchmarks'))
+from asb_snapshot_entry import transfer_entry
+
+
+@unittest.skipUnless(shutil.which('rsync'), 'rsync is required')
+class SnapshotEntryTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(dir=os.environ.get('ASB_SNAPSHOT_TEST_SCRATCH'))
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.source = self.root/'source'
+        self.destination = self.root/'destination'
+        self.source.mkdir()
+        self.destination.mkdir()
+        (self.source/'unrelated-secret').write_text('must not be copied')
+
+    def transfer(self):
+        transfer_entry(self.source, self.destination, 'adduser', ['rsync'])
+        self.assertFalse((self.destination/'unrelated-secret').exists())
+
+    def test_file_symlink_directory_missing_transitions(self):
+        selected = self.source/'adduser'
+        copied = self.destination/'adduser'
+        selected.write_text('file')
+        self.transfer()
+        self.assertEqual(copied.read_text(), 'file')
+        selected.unlink()
+        selected.symlink_to('../unrelated-secret')
+        self.transfer()
+        self.assertTrue(copied.is_symlink())
+        self.assertEqual(os.readlink(copied), '../unrelated-secret')
+        selected.unlink()
+        selected.mkdir()
+        (selected/'nested').write_text('directory')
+        self.transfer()
+        self.assertEqual((copied/'nested').read_text(), 'directory')
+        (selected/'nested').unlink()
+        (selected/'replacement').write_text('updated')
+        self.transfer()
+        self.assertFalse((copied/'nested').exists())
+        self.assertEqual((copied/'replacement').read_text(), 'updated')
+        (selected/'replacement').unlink()
+        selected.rmdir()
+        self.transfer()
+        self.assertFalse(os.path.lexists(copied))
+
+    def test_unrelated_destination_entry_is_preserved(self):
+        (self.destination/'unrelated').write_text('keep')
+        self.transfer()
+        self.assertEqual((self.destination/'unrelated').read_text(), 'keep')
+
+    def test_socket_and_nested_device_are_rejected(self):
+        selected = self.source/'adduser'
+        selected.mkdir()
+        with socket.socket(socket.AF_UNIX) as endpoint:
+            endpoint.bind(str(selected/'socket'))
+            with self.assertRaisesRegex(ValueError, 'unsupported filesystem object'):
+                self.transfer()
+        (selected/'socket').unlink()
+        with patch('asb_snapshot_entry._validate_tree', side_effect=ValueError('nested filesystem')):
+            with self.assertRaisesRegex(ValueError, 'nested filesystem'):
+                self.transfer()
+
+    def test_invalid_name_or_same_parent_fails(self):
+        for name in ('', '.', '..', 'a/b', 'a\0b', '*', '?', '[abc]'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                transfer_entry(self.source, self.destination, name, ['rsync'])
+        with self.assertRaises(ValueError):
+            transfer_entry(self.source, self.source, 'adduser', ['rsync'])
+
+    def test_same_device_bind_mount_and_concurrent_disappearance_are_rejected(self):
+        selected = self.source/'adduser'
+        selected.write_text('file')
+        with patch('asb_snapshot_entry._mount_id', side_effect=[10, 11]):
+            with self.assertRaisesRegex(ValueError, 'nested filesystem'):
+                self.transfer()
+        with patch('asb_snapshot_entry._validate_tree', side_effect=FileNotFoundError):
+            with self.assertRaisesRegex(RuntimeError, 'changed while being inspected'):
+                self.transfer()
+
+    def test_round_trip_restores_only_selected_entry(self):
+        (self.source/'adduser').write_text('before')
+        self.transfer()
+        (self.source/'adduser').write_text('after')
+        (self.source/'untouched').write_text('other')
+        transfer_entry(self.destination, self.source, 'adduser', ['rsync'])
+        self.assertEqual((self.source/'adduser').read_text(), 'before')
+        self.assertEqual((self.source/'untouched').read_text(), 'other')
+
+
+if __name__ == '__main__':
+    unittest.main()
