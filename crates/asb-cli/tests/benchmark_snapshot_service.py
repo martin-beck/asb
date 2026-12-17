@@ -398,7 +398,10 @@ class SnapshotServiceTest(unittest.TestCase):
                 receipt=json.loads(isolated.scope_path.read_text())
                 self.assertEqual(receipt['status'],'settled')
                 self.assertEqual(receipt['legacy_root_cleanup'],
-                                 'task-stopped-original-entry-not-restored')
+                                 ('task-stopped-original-entry-container-preservation-required'
+                                  if kind == 'preserved' else
+                                  'task-stopped-no-original-entry-to-preserve'))
+                self.assertEqual(isolated.legacy_root_preservation_required,kind == 'preserved')
                 self.assertIsNone(isolated.legacy_root)
 
     def test_isolated_namespace_copy_rejects_invalid_paths_before_privilege(self):

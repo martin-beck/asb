@@ -1249,7 +1249,11 @@ class IsolatedSnapshot:
         container.reload()
         state=container.attrs.get('State',{})
         if state.get('Running') is False:
-            self.legacy_root_outcome='task-stopped-original-entry-not-restored'
+            kind=self.legacy_root[1]['kind']
+            self.legacy_root_preservation_required=kind == 'preserved'
+            self.legacy_root_outcome=('task-stopped-original-entry-container-preservation-required'
+                                      if self.legacy_root_preservation_required else
+                                      'task-stopped-no-original-entry-to-preserve')
             self.legacy_root=None
             return
         self._check_task_generation()

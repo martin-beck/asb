@@ -741,6 +741,12 @@ class HarborTask:
                     self.wait(self.environment._run_docker_compose_command(
                         ["stop", "--timeout", "2"]), 120)
                     self._retained_snapshot.finish_retained()
+                    if getattr(self._retained_snapshot, "legacy_root_preservation_required", False):
+                        if self.journal is None:
+                            raise ExecutionError("legacy snapshot entry requires the stopped task container to be preserved")
+                        self.journal.preserve(self.client)
+                        status = "stopped-preserved"
+                        return
                 self.wait(self.environment._run_docker_compose_command(
                     ["down", "--timeout", "2", "--volumes", "--remove-orphans"]), 120)
                 if self.client.containers.list(all=True, filters={"label":"com.docker.compose.project=" + self.attempt}):

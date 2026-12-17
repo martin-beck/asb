@@ -7,6 +7,8 @@ import sys
 import tempfile
 import time
 import uuid
+import io
+import tarfile
 
 import docker
 
@@ -78,11 +80,23 @@ def attempt(replay, archive=None, legacy=False, entry='file', retained=False):
         supervisor.close()
         if retained:
             if retained_snapshots != [supervisor]:raise AssertionError('custody not retained')
+            backup=supervisor.legacy_root[0]
             container.stop(timeout=2)
             supervisor.finish_retained()
             receipt=json.loads((location/'snapshot-scope.json').read_text())
-            if receipt.get('legacy_root_cleanup') != 'task-stopped-original-entry-not-restored':
+            if (receipt.get('legacy_root_cleanup') !=
+                    'task-stopped-original-entry-container-preservation-required' or
+                    not supervisor.legacy_root_preservation_required):
                 raise AssertionError('stopped task cleanup was not disclosed')
+            journal.preserve(client)
+            stream,_=container.get_archive('/run/'+backup)
+            with tarfile.open(fileobj=io.BytesIO(b''.join(stream))) as captured:
+                member=captured.getmember(backup)
+                if entry == 'file':
+                    if not member.isfile() or captured.extractfile(member).read() != b'fixture-before':
+                        raise AssertionError('preserved original file differs')
+                elif not member.issym() or member.linkname != '/run/mount/other':
+                    raise AssertionError('preserved original symlink differs')
         supervisor=None
         if legacy and replay and entry == 'file' and not retained:
             if checked(['cat','/run/adduser']) != b'fixture-before':raise AssertionError('file not restored')
@@ -144,6 +158,7 @@ try:
     attempt(True,legacy_tape,legacy=True,entry='file')
     attempt(True,legacy_tape,legacy=True,entry='symlink')
     attempt(True,legacy_tape,legacy=True,entry='file',retained=True)
+    attempt(True,legacy_tape,legacy=True,entry='symlink',retained=True)
     print('legacy_record_and_file_symlink_replay=passed',flush=True)
 finally:
     client.close()
