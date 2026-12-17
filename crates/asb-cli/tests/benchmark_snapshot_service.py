@@ -418,6 +418,38 @@ class SnapshotServiceTest(unittest.TestCase):
                 asb_snapshot_handoff.isolated(args)
             self.assertFalse(root.exists())
 
+    def test_isolated_replay_infers_recorded_roots_and_rejects_conflicts(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            baseline=Path(directory)
+            roots=['/testbed','/opt/miniconda3','/tmp']
+            (baseline/'.asb-snapshot-roots.json').write_text(json.dumps(roots))
+            for index in range(len(roots)):(baseline/str(index)).mkdir()
+            layout=asb_snapshot_handoff.isolated_replay_layout
+            self.assertEqual(layout(baseline,'/testbed',[],False),(roots,False))
+            self.assertEqual(layout(baseline,'/testbed',roots[1:],False),(roots,False))
+            with self.assertRaisesRegex(ValueError,'differ'):
+                layout(baseline,'/testbed',['/tmp'],False)
+            with self.assertRaisesRegex(ValueError,'configured roots'):
+                layout(baseline,'/other',[],False)
+            with self.assertRaisesRegex(ValueError,'differ'):
+                layout(baseline,'/testbed',[],True)
+            (baseline/'1').rmdir()
+            with self.assertRaisesRegex(ValueError,'configured roots'):
+                layout(baseline,'/testbed',[],False)
+
+    def test_isolated_replay_rejects_typed_archive_without_custody(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            baseline=Path(directory)
+            roots=['/testbed','/etc']
+            (baseline/'.asb-snapshot-roots.json').write_text(json.dumps(roots))
+            for index in range(len(roots)):(baseline/str(index)).mkdir()
+            (baseline/'.asb-entry').mkdir()
+            asb_snapshot_handoff.write_typed_entry_layout(baseline)
+            with self.assertRaisesRegex(ValueError,'requires typed entry'):
+                asb_snapshot_handoff.isolated_replay_layout(baseline,'/testbed',[],False)
+            self.assertEqual(asb_snapshot_handoff.isolated_replay_layout(
+                baseline,'/testbed',['/etc'],True),(roots,True))
+
     def test_typed_entry_refuses_backends_without_external_freezer(self):
         from asb_snapshot_backend import DockerSnapshotTransport, SnapshotRequest
         transport=DockerSnapshotTransport(['docker'])

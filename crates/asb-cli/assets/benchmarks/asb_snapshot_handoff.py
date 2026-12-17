@@ -93,6 +93,19 @@ def prepare(args):
     print('CLEANED', flush=True)
 
 
+def isolated_replay_layout(baseline, target, extras, typed_entry):
+    recorded = recorded_root_names(baseline, target, ())
+    recorded_typed = has_typed_entry_layout(baseline)
+    requested = [target, *extras]
+    if typed_entry:
+        return reconcile_workload_entry_roots(recorded, requested, recorded_typed), recorded_typed
+    if recorded_typed:
+        raise ValueError('snapshot archive requires typed entry custody')
+    if extras and recorded != requested:
+        raise ValueError('snapshot archive roots differ from mounted task roots')
+    return recorded, False
+
+
 def isolated(args):
     """Keep Btrfs history separate from the task-visible overlay workspace."""
     # Scope is regular filesystem state at ordered tool boundaries, assuming
@@ -127,15 +140,8 @@ def isolated(args):
         if args.replay_archive:
             boundaries = receive_archive(args.replay_archive, store, [args.btrfs])
             baseline=store/'snapshot-00000001'
-            recorded = recorded_root_names(baseline, args.target, ())
-            recorded_typed=has_typed_entry_layout(baseline)
-            if args.typed_entry:
-                names=reconcile_workload_entry_roots(recorded,names,recorded_typed)
-                args.typed_entry=recorded_typed
-            elif recorded != names:
-                raise ValueError('snapshot archive roots differ from mounted task roots')
-            elif recorded_typed:
-                raise ValueError('snapshot archive requires typed entry custody')
+            names,args.typed_entry=isolated_replay_layout(
+                baseline,args.target,args.extra_root,args.typed_entry)
             mounted = workspace.restore_baseline(baseline, workspace_name='snapshot-staging')
         elif args.typed_entry:
             (mounted/'.asb-entry').mkdir(mode=0o700)
