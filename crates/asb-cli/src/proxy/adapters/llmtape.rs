@@ -1229,6 +1229,14 @@ impl ProxySession for RunningLlmtape {
                     progress.display()
                 );
             }
+            if self.builtin
+                && !self.ignore_provider_mismatch
+                && !self.ignore_provider_unconsumed
+                && ignored == 0
+                && consumed == total
+            {
+                self._scratch.retain_replay_success(&value)?;
+            }
         }
         Ok(())
     }
@@ -1579,6 +1587,82 @@ struct Scratch {
 }
 
 impl Scratch {
+    /// Retain only validated counters, never requests, responses or paths.
+    fn retain_replay_success(&self, progress: &serde_json::Value) -> Result<PathBuf, Error> {
+        use std::io::Write;
+        let counter = |name| {
+            progress[name]
+                .as_u64()
+                .ok_or_else(|| Error::Run(format!("replay success receipt has invalid {name}")))
+        };
+        let consumed = counter("consumed")?;
+        let total = counter("total")?;
+        let rejected = counter("rejected")?;
+        let ignored = counter("ignored_mismatches")?;
+        let omitted = counter("unrequested_optional_probes")?;
+        if progress["schema_version"] != 2
+            || consumed != total
+            || rejected != 0
+            || ignored != 0
+            || omitted > total
+        {
+            return Err(Error::Run(
+                "replay success receipt has inconsistent counters".into(),
+            ));
+        }
+        let name = self
+            .path
+            .file_name()
+            .ok_or_else(|| Error::Run("cannot derive replay success receipt name".into()))?;
+        let destination = self
+            .path
+            .with_file_name(format!("{}.replay-success.json", name.to_string_lossy()));
+        let receipt = serde_json::json!({
+            "schema_version": 1,
+            "kind": "provider-replay-consumption",
+            "consumed": consumed,
+            "total": total,
+            "rejected": rejected,
+            "ignored_mismatches": ignored,
+            "unrequested_optional_probes": omitted,
+        });
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let temporary = self.path.join("replay-success.json");
+        let mut file = options.open(&temporary).map_err(|error| {
+            Error::Run(format!(
+                "cannot create replay success receipt {}: {error}",
+                destination.display()
+            ))
+        })?;
+        serde_json::to_writer(&mut file, &receipt).map_err(|error| {
+            Error::Run(format!(
+                "cannot write replay success receipt {}: {error}",
+                destination.display()
+            ))
+        })?;
+        file.write_all(b"\n")
+            .and_then(|_| file.sync_all())
+            .map_err(|error| {
+                Error::Run(format!(
+                    "cannot finish replay success receipt {}: {error}",
+                    destination.display()
+                ))
+            })?;
+        std::fs::hard_link(&temporary, &destination).map_err(|error| {
+            Error::Run(format!(
+                "cannot publish replay success receipt {}: {error}",
+                destination.display()
+            ))
+        })?;
+        Ok(destination)
+    }
+
     fn suggestion_directory(&self) -> Result<PathBuf, Error> {
         let name = self
             .path
@@ -2391,6 +2475,98 @@ mod tests {
         response
     }
 
+    fn replay_success_receipts(root: &Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with(".replay-success.json")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn replay_success_receipt_is_private_and_contains_only_validated_counts() {
+        let root = test_root();
+        let cassette = cassette(&root);
+        let session = Session::start(Mode::Replay, &cassette, None, false, &root).unwrap();
+        let body = r#"{"model":"m","messages":[{"content":"work in <asb-workspace>"}],"tools":[{"type":"function"}]}"#;
+        assert!(request(&session, body).contains("200 OK"));
+        session.stop().unwrap();
+        let receipts = replay_success_receipts(&root);
+        assert_eq!(receipts.len(), 1);
+        let bytes = std::fs::read(&receipts[0]).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({
+                "schema_version":1,"kind":"provider-replay-consumption","consumed":1,"total":1,
+                "rejected":0,"ignored_mismatches":0,"unrequested_optional_probes":0
+            })
+        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("work in"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&receipts[0])
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_success_receipt_rejects_bad_counts_and_existing_destination() {
+        let root = test_root();
+        let scratch = super::Scratch::create(&root).unwrap();
+        let good = serde_json::json!({"schema_version":2,"consumed":2,"total":2,"rejected":0,
+            "ignored_mismatches":0,"unrequested_optional_probes":0,"secret":"must not persist"});
+        for (field, value) in [
+            ("consumed", serde_json::json!(1)),
+            ("rejected", serde_json::json!(1)),
+            ("ignored_mismatches", serde_json::json!(1)),
+            ("unrequested_optional_probes", serde_json::json!(3)),
+            ("schema_version", serde_json::json!(3)),
+            ("total", serde_json::Value::Null),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            assert!(scratch.retain_replay_success(&bad).is_err());
+        }
+        let name = scratch.path.file_name().unwrap().to_string_lossy();
+        let destination = scratch
+            .path
+            .with_file_name(format!("{name}.replay-success.json"));
+        std::fs::write(&destination, "existing").unwrap();
+        assert!(scratch.retain_replay_success(&good).is_err());
+        assert_eq!(std::fs::read_to_string(destination).unwrap(), "existing");
+        drop(scratch);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_success_receipt_is_not_published_for_rejected_or_unconsumed_requests() {
+        let root = test_root();
+        let cassette = cassette(&root);
+        let session = Session::start(Mode::Replay, &cassette, None, false, &root).unwrap();
+        assert!(request(&session, r#"{"model":"wrong"}"#).contains("409 Conflict"));
+        assert!(session.stop().is_err());
+        assert!(replay_success_receipts(&root).is_empty());
+        let session = Session::start(Mode::Replay, &cassette, None, false, &root).unwrap();
+        assert!(session.stop().is_err());
+        assert!(replay_success_receipts(&root).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn eight_sessions_replay_one_cassette_independently() {
         let root = test_root();
@@ -2410,11 +2586,8 @@ mod tests {
                 handle.join().unwrap();
             }
         });
-        assert_eq!(
-            std::fs::read_dir(&root).unwrap().count(),
-            1,
-            "session artifacts cleaned up"
-        );
+        assert_eq!(replay_success_receipts(&root).len(), 8);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 9);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -4042,6 +4215,7 @@ mod tests {
         let completion = session.finish();
         completion.result.unwrap();
         assert_eq!(completion.evidence.replay_divergences.len(), 1);
+        assert!(replay_success_receipts(&root).is_empty());
         let reason = &completion.evidence.replay_divergences[0].reason;
         assert!(reason.contains("approximate replay"), "{reason}");
         assert!(reason.contains("proposed normalizers:"), "{reason}");
@@ -4518,7 +4692,8 @@ mod tests {
             forbidden.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(replay_success_receipts(&root).len(), 1);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 
