@@ -604,9 +604,10 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
     assert!(details.contains("data-turns=\"\""));
     assert!(details.contains("id=\"audit-filter\""));
     assert!(details.contains("document.querySelectorAll('a.apparmor-navigation')"));
-    assert!(details.contains("url.searchParams.set('turn',turn)"));
-    assert!(details.contains("url.searchParams.set('audit','1')"));
-    assert!(details.contains("url.searchParams.set('unassigned','1')"));
+    assert!(details.contains("['turn', turn.value]"));
+    assert!(details.contains("['audit', audit.checked ? '1' : '']"));
+    assert!(details.contains("['unassigned', unassigned.checked ? '1' : '']"));
+    assert!(details.contains("['window', view.value === 'phase' ? 'phase' : '']"));
     assert!(details.contains("data-unassigned=\"true\""));
     let index = fs::read_to_string(
         fixture
@@ -617,7 +618,7 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
     assert!(index.contains("data-audit-count=\"0\""));
     assert!(index.contains("data-unassigned-count=\"1\""));
     assert!(index.contains("data-audit-turns=\"\""));
-    assert!(index.contains("Filter pages by turn"));
+    assert!(index.contains("Filter by turn"));
     assert!(index.contains("new URLSearchParams(location.search)"));
     fs::remove_file(raw).unwrap();
     let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
