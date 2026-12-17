@@ -157,9 +157,10 @@ pub(super) fn decode_reader_with(
 }
 
 pub(super) fn decode_reader_events(
-    mut reader: impl Read,
+    reader: impl Read,
     mut observe: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Stream, String> {
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, reader);
     let mut consumed = 0usize;
     let mut sequence = 0;
     let mut receipts = BTreeMap::new();
@@ -391,6 +392,60 @@ mod tests {
         bytes.extend(frame(3, 84, &[0; 48]));
         bytes
     }
+
+    #[test]
+    fn buffered_decoder_handles_short_reads_and_reduces_source_calls() {
+        struct Counted<'a> {
+            bytes: &'a [u8],
+            calls: usize,
+            max: usize,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                let count = self.bytes.len().min(out.len()).min(self.max);
+                out[..count].copy_from_slice(&self.bytes[..count]);
+                self.bytes = &self.bytes[count..];
+                Ok(count)
+            }
+        }
+        let bytes = complete();
+        let mut full = Counted {
+            bytes: &bytes,
+            calls: 0,
+            max: usize::MAX,
+        };
+        assert_eq!(decode_reader(&mut full).unwrap().receipts.len(), 82);
+        assert!(full.calls <= 3, "unexpected reads: {}", full.calls);
+        let mut short = Counted {
+            bytes: &bytes,
+            calls: 0,
+            max: 3,
+        };
+        assert_eq!(decode_reader(&mut short).unwrap().receipts.len(), 82);
+        for invalid in [
+            bytes[..bytes.len() - 1].to_vec(),
+            {
+                let mut lost = bytes.clone();
+                let end = lost.len() - 48;
+                lost[end] = 1;
+                lost
+            },
+            {
+                let mut corrupt = bytes.clone();
+                corrupt[0] = 0;
+                corrupt
+            },
+        ] {
+            let mut input = Counted {
+                bytes: &invalid,
+                calls: 0,
+                max: 3,
+            };
+            assert!(decode_reader(&mut input).is_err());
+        }
+    }
+
     #[test]
     fn complete_empty_stream() {
         assert_eq!(decode(&complete()).unwrap().receipts.len(), 82);

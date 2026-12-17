@@ -22,6 +22,40 @@ On 64-bit little-endian glibc Linux, the Bun plugin reads the kernel monotonic
 clock directly because Bun's process-relative `hrtime` is not comparable to
 the collectors' clock. Other Bun runtime layouts are not yet qualified.
 
+## Shared temporal accounting
+
+Pi and OpenCode use the same validated, half-open raw turn timeline for
+AppArmor and Landlock report comparisons. A retained interval wholly inside
+a raw turn has a temporal turn association. An interval crossing even one
+turn edge is explicitly crossing and is not assigned to a raw turn. Missing
+or mismatched clock witnesses leave the context unavailable; they never
+produce a zero count. Collector loss and unsupported hooks remain separately
+reported and cannot be inferred away.
+
+The report also classifies verified intervals as startup, inter-turn,
+teardown, outside execution, boundary crossing, or unknown. The optional
+accounting allocation assigns startup to the first turn, inter-turn activity
+to the preceding turn, and teardown to the last turn. This policy allows
+overhead-inclusive comparisons while preserving the original raw-turn counts.
+Startup and teardown are allocated only with an independently witnessed
+controller execution envelope; otherwise allocation is partial and
+before-first/after-last events remain unallocated. This is not evidence that
+an agent turn or tool call caused an event. In
+particular, startup and concurrent background work are not necessarily part
+of the adjacent turn. Explicit, validated operation-context evidence would be
+required to establish causality. OpenCode child-session activity is not yet
+assigned its own semantic turns.
+
+The detailed collector reports link versioned JSON accounting files containing
+the event denominator, phase counts, raw turn counts, allocated turn counts,
+and the allocation policy. These are derived report artifacts, not changes to
+the retained collector capture or original turn evidence. AppArmor counts all
+retained events; each corresponding attribution page also records the event ID,
+collector, partition, and classified context for machine processing. Page
+identity is scoped to the individual report and benchmark replica. AppArmor counts all
+retained hook and audit records; Landlock candidate and turn partitions are
+distinct streams and must not be added together.
+
 ## Semantic and observed operations
 
 `operation-events.json` is a separate, bounded operation stream. It keeps two
