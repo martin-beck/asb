@@ -66,6 +66,14 @@ pub(crate) struct ProcessIdentity {
     pub start_time_ticks: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
+enum TargetLiveness {
+    Alive,
+    Exited,
+    Unknown,
+}
+
 impl ProcessIdentity {
     pub(crate) fn read(pid: u32) -> Option<Self> {
         Self::read_at(Path::new("/proc"), pid)
@@ -119,6 +127,50 @@ impl ProcessIdentity {
 
     fn matches_at(self, proc: &Path) -> bool {
         Self::read_at(proc, self.pid) == Some(self)
+    }
+
+    #[cfg(test)]
+    fn liveness_at(self, proc: &Path) -> TargetLiveness {
+        let path = proc.join(self.pid.to_string()).join("stat");
+        let mut stat = String::new();
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            // Proc visibility, including hidepid and mount replacement, cannot
+            // by itself prove the measured process exited.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return TargetLiveness::Unknown;
+            }
+            Err(_) => return TargetLiveness::Unknown,
+        };
+        if (&mut file).take(65537).read_to_string(&mut stat).is_err()
+            || stat.len() > 65536
+            || stat
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<u32>().ok())
+                != Some(self.pid)
+        {
+            return TargetLiveness::Unknown;
+        }
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            return TargetLiveness::Unknown;
+        };
+        let fields = fields.split_whitespace().collect::<Vec<_>>();
+        let Some(start_ticks) = fields
+            .get(19)
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+        else {
+            return TargetLiveness::Unknown;
+        };
+        if start_ticks != self.start_time_ticks {
+            return TargetLiveness::Exited;
+        }
+        match fields.first().copied() {
+            Some("Z" | "X" | "x") => TargetLiveness::Exited,
+            Some(_) => TargetLiveness::Alive,
+            None => TargetLiveness::Unknown,
+        }
     }
 
     pub(crate) fn in_tree(self, root: Self) -> bool {
@@ -320,16 +372,36 @@ impl Collector {
     pub(crate) fn spawn_with_startup_timeout(
         name: &str,
         adapter: &'static dyn collectors::CollectorAdapter,
+        command: Command,
+        route: crate::launch::CommandRoute,
+        captures: [crate::evidence::Capture; 2],
+        startup_timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::spawn_with_startup_timeout_and_policy(
+            name,
+            adapter,
+            command,
+            route,
+            captures,
+            startup_timeout,
+            adapter.producer_policy(name),
+        )
+    }
+
+    pub(crate) fn spawn_with_startup_timeout_and_policy(
+        name: &str,
+        adapter: &'static dyn collectors::CollectorAdapter,
         mut command: Command,
         route: crate::launch::CommandRoute,
         captures: [crate::evidence::Capture; 2],
         startup_timeout: Duration,
+        policy: ProducerPolicy,
     ) -> Result<Self, String> {
         let files = [captures[0].writer()?, captures[1].writer()?];
         let producer = Producer::spawn_with_dependency_and_startup_timeout(
             &mut command,
             route,
-            adapter.producer_policy(name),
+            policy,
             files,
             None,
             Some(startup_timeout),
@@ -528,6 +600,7 @@ pub struct Session {
     incomplete_collectors: BTreeMap<String, String>,
     unconfirmed_collector_invalidation: bool,
     startup_ignored: Vec<String>,
+    ignore_collector_failures: bool,
     clock_ticks_per_second: Option<u64>,
 }
 
@@ -573,6 +646,52 @@ mod lifecycle_fault_tests;
 mod collector_custody_tests;
 
 impl Session {
+    /// Detect a failed capture while the measured workload is still running.
+    /// Polling leaves the producer's terminal receipt in place for settlement.
+    pub(crate) fn check_collector_health(&mut self) -> Result<(), String> {
+        if self.ignore_collector_failures {
+            return Ok(());
+        }
+        for collector in &mut self.collectors {
+            if let Some(completion) = collector.producer.poll()? {
+                let cause = if let Some(error) = completion.error {
+                    Some(error)
+                } else if !completion.capture_complete {
+                    Some("capture became incomplete; raw capture retained".into())
+                } else if collector.adapter.must_run_during_execution(&collector.name)
+                    && !(completion.stop_preceded_terminal_observation == Some(true)
+                        && completion.interruption_requested
+                        && completion.interruption_acknowledged)
+                {
+                    Some(format!(
+                        "continuous producer ended without an observed execution-end stop request: {:?}; target/collector exit ordering is unconfirmed; raw capture retained",
+                        completion.exit
+                    ))
+                } else if !collector
+                    .adapter
+                    .accepts_termination(&collector.name, &completion)
+                    && !collector.adapter.allows_failed_termination(&collector.name)
+                {
+                    Some(format!(
+                        "producer exited unsuccessfully: {:?}; raw capture retained",
+                        completion.exit
+                    ))
+                } else {
+                    None
+                };
+                if let Some(cause) = cause {
+                    let error = format!(
+                        "{} collector failed during execution: {cause}",
+                        collector.name
+                    );
+                    write_json(&self.dir.join("collector-failure.json"), &serde_json::json!({"schema_version":1,"collector":collector.name,"reason":error,"raw_captures_retained":true}))
+                        .map_err(|publication| format!("{error}; cannot publish collector failure receipt: {publication}"))?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
     #[cfg(test)]
     pub(crate) fn set_test_adapters(
         &mut self,
@@ -813,6 +932,7 @@ impl Session {
                     format!("{name} collector was not started: {}", failure.reason)
                 })
                 .collect(),
+            ignore_collector_failures: ignore_collector,
             clock_ticks_per_second: clock_ticks_per_second(),
         };
         for collector in session.adapters.clone() {
@@ -1462,6 +1582,16 @@ impl Session {
             let mut completion = collector
                 .producer
                 .stop_before_with_owner(deadline, Some(self._directory_owner.clone()));
+            if (execution_only || self.run_started)
+                && completion.capture_complete
+                && collector.adapter.must_run_during_execution(&collector.name)
+                && !(completion.stop_preceded_terminal_observation == Some(true)
+                    && completion.interruption_requested
+                    && completion.interruption_acknowledged)
+            {
+                completion.capture_complete = false;
+                completion.error = Some("continuous producer ended before its execution-end stop was observed; target/collector exit ordering is unconfirmed; raw capture retained".into());
+            }
             if completion.capture_complete
                 && !collector
                     .adapter
@@ -2240,6 +2370,248 @@ mod tests {
         drop(session);
         fs::remove_dir_all(directory).unwrap();
     }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn early_continuous_exit_fails_but_oneshot_does_not() {
+        use crate::collectors::CollectorAdapter;
+        use std::os::unix::process::ExitStatusExt;
+
+        struct Fixture(bool);
+        impl CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "lifetime-fixture"
+            }
+            fn must_run_during_execution(&self, _: &str) -> bool {
+                self.0
+            }
+        }
+        static CONTINUOUS: Fixture = Fixture(true);
+        static ONESHOT: Fixture = Fixture(false);
+        for (adapter, target_exited, should_fail) in [
+            (&CONTINUOUS, false, true),
+            (&ONESHOT, false, false),
+            (&CONTINUOUS, true, true),
+        ] {
+            let dir = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-collector-lifetime-",
+            )
+            .unwrap();
+            let mut session = Session::start_with_collectors(&dir, &[], None).unwrap();
+            let captures = [
+                crate::evidence::Capture::create(&dir.join("lifetime.stdout")).unwrap(),
+                crate::evidence::Capture::create(&dir.join("lifetime.stderr")).unwrap(),
+            ];
+            let mut collector = Collector::fixture(adapter.id(), adapter, captures);
+            collector.producer = Producer::completed(std::process::ExitStatus::from_raw(0));
+            session.collectors.push(collector);
+            session.process_identity = Some(if target_exited {
+                ProcessIdentity {
+                    pid: u32::MAX,
+                    start_time_ticks: 1,
+                }
+            } else {
+                ProcessIdentity::read(std::process::id()).unwrap()
+            });
+            let result = session.check_collector_health();
+            assert_eq!(result.is_err(), should_fail, "{result:?}");
+            if should_fail {
+                assert!(result.unwrap_err().contains("continuous producer ended"));
+                let receipt: serde_json::Value =
+                    serde_json::from_slice(&fs::read(dir.join("collector-failure.json")).unwrap())
+                        .unwrap();
+                assert!(
+                    receipt["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("continuous producer ended")
+                );
+            }
+            drop(session);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn execution_end_checks_terminal_order_even_after_target_disappears() {
+        use crate::collectors::CollectorAdapter;
+        use std::os::unix::process::ExitStatusExt;
+
+        struct Continuous;
+        impl CollectorAdapter for Continuous {
+            fn id(&self) -> &'static str {
+                "ordered-fixture"
+            }
+            fn must_run_during_execution(&self, _: &str) -> bool {
+                true
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+        }
+        static ADAPTER: Continuous = Continuous;
+        for (observed, requested, acknowledged, should_succeed) in [
+            (Some(true), true, true, true),
+            (Some(true), false, false, false),
+            (Some(true), true, false, false),
+            (Some(false), true, true, false),
+            (None, true, true, false),
+        ] {
+            let dir =
+                crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-collector-order-")
+                    .unwrap();
+            let mut session = Session::start_with_collectors(&dir, &[], None).unwrap();
+            let captures = [
+                crate::evidence::Capture::create(&dir.join("collector.stdout")).unwrap(),
+                crate::evidence::Capture::create(&dir.join("collector.stderr")).unwrap(),
+            ];
+            let mut collector = Collector::fixture(ADAPTER.id(), &ADAPTER, captures);
+            collector.producer = Producer::observed(
+                ProducerCompletion::test_completed(std::process::ExitStatus::from_raw(0))
+                    .with_stop_observation(observed)
+                    .with_interruption(requested, acknowledged),
+            );
+            session.collectors.push(collector);
+            session.process_identity = Some(ProcessIdentity {
+                pid: u32::MAX,
+                start_time_ticks: 1,
+            });
+            let result = session.event(collectors::LifecycleEvent::AgentExecuteEnd);
+            assert_eq!(result.is_ok(), should_succeed, "{observed:?}: {result:?}");
+            if let Err(error) = result {
+                assert!(error.contains("ordering is unconfirmed"), "{error}");
+            }
+            drop(session);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn full_run_collector_cannot_hide_early_exit_at_final_settlement() {
+        use crate::collectors::CollectorAdapter;
+        use std::os::unix::process::ExitStatusExt;
+        struct FullRun;
+        impl CollectorAdapter for FullRun {
+            fn id(&self) -> &'static str {
+                "full-run-order-fixture"
+            }
+            fn must_run_during_execution(&self, _: &str) -> bool {
+                true
+            }
+            fn stop_at_execution_end(&self) -> bool {
+                false
+            }
+        }
+        static ADAPTER: FullRun = FullRun;
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-full-run-order-")
+            .unwrap();
+        let mut session = Session::start_with_collectors(&dir, &[], None).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&dir.join("collector.stdout")).unwrap(),
+            crate::evidence::Capture::create(&dir.join("collector.stderr")).unwrap(),
+        ];
+        let mut collector = Collector::fixture(ADAPTER.id(), &ADAPTER, captures);
+        collector.producer = Producer::observed(
+            ProducerCompletion::test_completed(std::process::ExitStatus::from_raw(0))
+                .with_stop_observation(Some(false)),
+        );
+        session.collectors.push(collector);
+        session.run_started = true;
+        let error = session.stop_collector_processes(false).unwrap_err();
+        assert!(error.contains("ordering is unconfirmed"), "{error}");
+        drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn continuous_collector_adapters_declare_lifetime_policy() {
+        for name in [
+            "apparmor",
+            "landlock",
+            "landlock-filesystem-diagnostic",
+            "bpftrace",
+            "perf",
+            "perfetto",
+            "arm-spe",
+        ] {
+            assert!(
+                collectors::find(name)
+                    .unwrap()
+                    .must_run_during_execution(name),
+                "{name}"
+            );
+        }
+        assert!(
+            collectors::find("perf")
+                .unwrap()
+                .must_run_during_execution("perf-symbol-custody")
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn exited_or_unreadable_target_never_hides_a_capture_failure() {
+        use crate::collectors::CollectorAdapter;
+        let dir = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-collector-error-target-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&dir, &[], None).unwrap();
+        let adapter = &crate::collectors::adapters::apparmor::ADAPTER;
+        let captures = [
+            crate::evidence::Capture::create(&dir.join("failed.stdout")).unwrap(),
+            crate::evidence::Capture::create(&dir.join("failed.stderr")).unwrap(),
+        ];
+        let mut collector = Collector::fixture(adapter.id(), adapter, captures);
+        collector.producer = Producer::observed(ProducerCompletion::test_failed("quota exhausted"));
+        session.collectors.push(collector);
+        session.process_identity = Some(ProcessIdentity {
+            pid: u32::MAX,
+            start_time_ticks: 1,
+        });
+        assert!(
+            session
+                .check_collector_health()
+                .unwrap_err()
+                .contains("quota exhausted")
+        );
+        drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn target_liveness_distinguishes_exit_from_unreadable_or_malformed_stat() {
+        let proc =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-target-liveness-")
+                .unwrap();
+        let target = ProcessIdentity {
+            pid: 123,
+            start_time_ticks: 7,
+        };
+        assert_eq!(target.liveness_at(&proc), TargetLiveness::Unknown);
+        fs::create_dir(proc.join("123")).unwrap();
+        fs::write(proc.join("123/stat"), "not a proc stat").unwrap();
+        assert_eq!(target.liveness_at(&proc), TargetLiveness::Unknown);
+        fs::write(
+            proc.join("123/stat"),
+            format!("123 (fixture) R {}7", "0 ".repeat(18)),
+        )
+        .unwrap();
+        assert_eq!(target.liveness_at(&proc), TargetLiveness::Alive);
+        fs::write(
+            proc.join("123/stat"),
+            format!("123 (fixture) Z {}7", "0 ".repeat(18)),
+        )
+        .unwrap();
+        assert_eq!(target.liveness_at(&proc), TargetLiveness::Exited);
+        fs::remove_dir_all(proc).unwrap();
+    }
+
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]

@@ -94,7 +94,7 @@ pub(crate) fn benchmark(
     );
     let collector_mib = collectors.into_iter().fold(0u64, |total, id| {
         let estimate = collector_mib(id);
-        let per_replica = if mode == Some(tape::Mode::Replay) {
+        let per_replica = if mode == Some(tape::Mode::Replay) && id != "apparmor" {
             estimate.min(REPLAY_COLLECTOR_MIB)
         } else {
             estimate
@@ -272,7 +272,7 @@ fn existing_ancestor(path: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn available_mib(path: &Path) -> Option<u64> {
+pub(crate) fn available_mib(path: &Path) -> Option<u64> {
     #[cfg(test)]
     if let Some(available) = TEST_AVAILABLE_MIB.with(Cell::get) {
         return Some(available);
@@ -312,7 +312,7 @@ fn available_mib(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-fn available_mib(_path: &Path) -> Option<u64> {
+pub(crate) fn available_mib(_path: &Path) -> Option<u64> {
     None
 }
 
@@ -358,6 +358,17 @@ mod tests {
         // The replay workspace remains explicitly reserved for every active
         // replica instead of treating the existing cassette as cost-free.
         assert!(replay.required_mib > REPLAY_WORKSPACE_MIB);
+    }
+
+    #[test]
+    fn replay_retains_apparmor_capture_and_report_budget() {
+        let mut with_apparmor = config();
+        with_apparmor.measurements.as_mut().unwrap().collectors = vec!["apparmor".into()];
+        let mut without = with_apparmor.clone();
+        without.measurements.as_mut().unwrap().collectors.clear();
+        let with = benchmark(&with_apparmor, None, 1, Some(tape::Mode::Replay));
+        let without = benchmark(&without, None, 1, Some(tape::Mode::Replay));
+        assert!(with.required_mib - without.required_mib >= collector_mib("apparmor"));
     }
 
     #[test]

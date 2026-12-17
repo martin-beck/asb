@@ -28,6 +28,52 @@ pub(crate) fn verify_report_details(
 pub(crate) struct AppArmorCollector;
 pub(crate) static ADAPTER: AppArmorCollector = AppArmorCollector;
 const PROFILE: &str = "asb-observe-complain";
+const QUOTA_ENV: &str = "ASB_APPARMOR_CAPTURE_MIB";
+const DEFAULT_QUOTA_MIB: u64 = 768;
+const MAX_QUOTA_MIB: u64 = 4096;
+// For each possible 512-event page, allow its 2 MiB limit in two detail
+// trees, an HTML page up to six times the source JSON, and a 1 MiB index
+// entry envelope. This includes a second report generation on the same
+// filesystem. Other measurements, concurrent writers, and report filesystems
+// have separate budgets; a capacity probe is not a reservation.
+const PAGE_SPACE_MIB: u64 = 29;
+// The benchmark-wide estimate applies its own factor of two. This single-run
+// allowance covers the two detail trees and one report/index generation.
+const ESTIMATED_PAGE_SPACE_MIB: u64 = 17;
+const FIXED_SPACE_MIB: u64 = 256;
+
+fn capture_space_mib(quota: u64) -> u64 {
+    let pages = quota.div_ceil((112 * DETAIL_PAGE_EVENTS) as u64);
+    let capture_mib = quota.div_ceil(1024 * 1024);
+    capture_mib
+        .saturating_mul(2)
+        .saturating_add(pages.saturating_mul(PAGE_SPACE_MIB))
+        .saturating_add(FIXED_SPACE_MIB)
+}
+
+fn capture_estimate_mib(quota: u64) -> u64 {
+    let pages = quota.div_ceil((112 * DETAIL_PAGE_EVENTS) as u64);
+    quota
+        .div_ceil(1024 * 1024)
+        .saturating_mul(2)
+        .saturating_add(pages.saturating_mul(ESTIMATED_PAGE_SPACE_MIB))
+        .saturating_add(FIXED_SPACE_MIB)
+}
+
+fn capture_quota(value: Option<&str>) -> Result<u64, String> {
+    let mib = match value {
+        None => DEFAULT_QUOTA_MIB,
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|_| format!("{QUOTA_ENV} must be an integer from 1 to {MAX_QUOTA_MIB} MiB"))?,
+    };
+    if !(1..=MAX_QUOTA_MIB).contains(&mib) {
+        return Err(format!(
+            "{QUOTA_ENV} must be an integer from 1 to {MAX_QUOTA_MIB} MiB"
+        ));
+    }
+    Ok(mib * 1024 * 1024)
+}
 
 fn supported_release(release: &str) -> bool {
     release.strip_prefix("7.3.8").is_some_and(|suffix| {
@@ -40,6 +86,7 @@ struct State {
     prepared: bool,
     enabled: bool,
     object: Option<PathBuf>,
+    capture_quota: Option<u64>,
     attached: bool,
     root_pid: Option<u32>,
     profile_verified: bool,
@@ -253,6 +300,9 @@ fn hooks() -> Result<Vec<String>, String> {
 }
 
 impl CollectorAdapter for AppArmorCollector {
+    fn must_run_during_execution(&self, _: &str) -> bool {
+        true
+    }
     fn id(&self) -> &'static str {
         "apparmor"
     }
@@ -289,7 +339,10 @@ impl CollectorAdapter for AppArmorCollector {
             })
     }
     fn estimated_disk_mib(&self) -> u64 {
-        512
+        capture_estimate_mib(
+            capture_quota(std::env::var(QUOTA_ENV).ok().as_deref())
+                .unwrap_or(DEFAULT_QUOTA_MIB * 1024 * 1024),
+        )
     }
     fn preflight_unavailable(
         &self,
@@ -312,6 +365,23 @@ impl CollectorAdapter for AppArmorCollector {
             ..Default::default()
         };
         if enabled {
+            let value = match std::env::var(QUOTA_ENV) {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(format!("{QUOTA_ENV} must be a UTF-8 integer in MiB"));
+                }
+            };
+            let quota = capture_quota(value.as_deref())?;
+            state.capture_quota = Some(quota);
+            let required_mib = capture_space_mib(quota);
+            let available_mib = crate::disk_space::available_mib(context.measurement_dir)
+                .ok_or("cannot check free space for AppArmor capture; verify the measurement filesystem and retry")?;
+            if available_mib < required_mib {
+                return Err(format!(
+                    "AppArmor capture and bounded detail/report processing require an estimated {required_mib} MiB, but only {available_mib} MiB is available. Free space or set {QUOTA_ENV} to a smaller integer MiB and retry; this check does not reserve space, and reaching the quota fails the run without discarding raw evidence."
+                ));
+            }
             hooks()?;
             let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
                 .map_err(|error| format!("cannot qualify AppArmor kernel release: {error}"))?;
@@ -356,7 +426,7 @@ impl CollectorAdapter for AppArmorCollector {
     }
     fn producer_policy(&self, _: &str) -> measurements::ProducerPolicy {
         measurements::ProducerPolicy {
-            stream_bytes: protocol::MAX_BYTES as u64,
+            stream_bytes: DEFAULT_QUOTA_MIB * 1024 * 1024,
             graceful: Some(std::time::Duration::from_secs(300)),
         }
     }
@@ -706,15 +776,20 @@ impl measurements::Session {
         if target.pid != pid {
             return Err("AppArmor root differs from verified measurement target".into());
         }
-        let object = {
+        let (object, quota) = {
             let state = self.state::<State>();
             let mut state = state.borrow_mut();
             state.root_pid = Some(pid);
             state.root_clock = turns::KernelMonotonicClock::for_pid(pid);
-            state
-                .object
-                .clone()
-                .ok_or("AppArmor object was not prepared")?
+            (
+                state
+                    .object
+                    .clone()
+                    .ok_or("AppArmor object was not prepared")?,
+                state
+                    .capture_quota
+                    .ok_or("AppArmor capture quota was not prepared")?,
+            )
         };
         let (mut command, route) = self.collector_command("apparmor-core")?;
         command.arg(object).arg(pid.to_string());
@@ -722,13 +797,17 @@ impl measurements::Session {
             crate::evidence::Capture::create(&self.dir.join("apparmor.stdout"))?,
             crate::evidence::Capture::create(&self.dir.join("apparmor.stderr"))?,
         ];
-        let mut collector = measurements::Collector::spawn_with_startup_timeout(
+        let mut collector = measurements::Collector::spawn_with_startup_timeout_and_policy(
             ADAPTER.id(),
             &ADAPTER,
             command,
             route,
             captures,
             std::time::Duration::from_secs(15),
+            measurements::ProducerPolicy {
+                stream_bytes: quota,
+                ..ADAPTER.producer_policy(ADAPTER.id())
+            },
         )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
@@ -1267,7 +1346,33 @@ mod tests {
         let policy = ADAPTER.producer_policy("apparmor");
         assert!(policy.stream_bytes > 0);
         assert!(policy.stream_bytes <= measurements::MAX_PRODUCER_STREAM_BYTES);
-        assert_eq!(policy.stream_bytes, protocol::MAX_BYTES as u64);
+    }
+
+    #[test]
+    fn apparmor_capture_quota_is_bounded_and_configurable() {
+        assert_eq!(capture_quota(None).unwrap(), 768 * 1024 * 1024);
+        assert_eq!(capture_quota(Some("512")).unwrap(), 512 * 1024 * 1024);
+        assert_eq!(capture_quota(Some("4096")).unwrap(), 4 * 1024 * 1024 * 1024);
+        for invalid in ["0", "4097", "-1", "abc", ""] {
+            assert!(
+                capture_quota(Some(invalid))
+                    .unwrap_err()
+                    .contains(QUOTA_ENV)
+            );
+        }
+    }
+
+    #[test]
+    fn capture_space_includes_both_detail_trees_and_two_bounded_reports() {
+        for mib in [1_u64, 110, 512, 768, 4096] {
+            let quota = mib * 1024 * 1024;
+            let pages = quota.div_ceil((112 * DETAIL_PAGE_EVENTS) as u64);
+            let required = capture_space_mib(quota);
+            assert!(required >= 2 * mib + pages * (4 + 2 * 12 + 1));
+            assert!(capture_estimate_mib(quota).saturating_mul(2) >= required);
+        }
+        // The observed 110 MiB capture used more than 23 times its raw size.
+        assert!(capture_space_mib(110 * 1024 * 1024) > 110 * 23);
     }
 
     #[test]

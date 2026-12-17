@@ -516,7 +516,8 @@ on the development host took 2m11s and peaked at 45,152 KiB RSS. Its 791
 attributed JSON pages totaled 378,312,244 bytes; the 792 rendered HTML files
 totaled 457,625,250 bytes. These are observations, not resource guarantees:
 event content and host conditions vary. The publisher limits the wire stream
-to 256 MiB, each JSON page to 512 events and 2 MiB, and the number of pages
+to the configured quota (768 MiB by default, configurable from 1 MiB through
+4 GiB with `ASB_APPARMOR_CAPTURE_MIB`), each JSON page to 512 events and 2 MiB, and the number of pages
 to the maximum possible under the smallest valid wire-event frame. Report
 rendering holds one page and its HTML at a time, plus bounded page-name and
 index metadata; staging and atomic report replacement still require disk

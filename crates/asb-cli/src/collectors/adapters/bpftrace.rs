@@ -28,6 +28,9 @@ pub(super) struct BpftraceCollector;
 pub(super) static ADAPTER: BpftraceCollector = BpftraceCollector;
 
 impl CollectorAdapter for BpftraceCollector {
+    fn must_run_during_execution(&self, _: &str) -> bool {
+        true
+    }
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "bpftrace -e <validated ASB process-tree profile>",

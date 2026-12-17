@@ -198,7 +198,7 @@ pub(super) fn decode_reader_events(
             .checked_add(length)
             .ok_or("AppArmor capture size overflow")?;
         if consumed > MAX_BYTES {
-            return Err("AppArmor capture exceeds the 256 MiB producer bound".into());
+            return Err("AppArmor capture exceeds the 4 GiB supported producer bound".into());
         }
         let mut payload = [0u8; 632];
         reader

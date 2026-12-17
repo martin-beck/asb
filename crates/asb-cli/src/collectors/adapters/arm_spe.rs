@@ -98,6 +98,9 @@ fn args(pmu: &str, pid: u32, options: &Options) -> Vec<String> {
 }
 
 impl CollectorAdapter for ArmSpe {
+    fn must_run_during_execution(&self, _: &str) -> bool {
+        true
+    }
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "perf record -e <spe-pmu>/ts_enable=1,load_filter=1,store_filter=1/ -c <period> --inherit -p <agent-root-pid>",

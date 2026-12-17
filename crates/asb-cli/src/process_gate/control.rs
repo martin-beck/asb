@@ -268,6 +268,16 @@ pub(super) struct ChildControl {
     requested: bool,
 }
 impl ChildControl {
+    #[cfg(test)]
+    pub(super) fn from_test_socket(socket: UnixStream) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            request: Vec::new(),
+            requested: false,
+        })
+    }
+
     pub fn from_environment() -> io::Result<Option<Self>> {
         let value = std::env::var_os(ENV_FD);
         unsafe { std::env::remove_var(ENV_FD) };

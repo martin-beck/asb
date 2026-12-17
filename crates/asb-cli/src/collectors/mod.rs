@@ -672,6 +672,11 @@ pub(crate) trait CollectorAdapter: Sync {
             graceful: None,
         }
     }
+    /// Continuous producers must remain alive while their measured agent is
+    /// alive. One-shot producers may complete after collecting their sample.
+    fn must_run_during_execution(&self, _name: &str) -> bool {
+        false
+    }
     /// Allows complete captures to reach adapter-specific data validation; it
     /// does not itself certify any metrics or rewrite an actual exit status.
     fn accepts_termination(

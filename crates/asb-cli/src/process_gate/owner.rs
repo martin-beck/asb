@@ -228,22 +228,10 @@ impl Owner {
                 // Only the exact directly owned principal pinned before this
                 // wait can receive this fixed operation. The guardian remains
                 // uncancelled to permit graceful target flush and quiescence.
-                let result = unsafe {
-                    libc::syscall(
-                        libc::SYS_pidfd_send_signal,
-                        principal.as_raw_fd(),
-                        libc::SIGINT,
-                        std::ptr::null::<libc::siginfo_t>(),
-                        0,
-                    )
-                };
-                if result == 0 {
-                    if let Some(control) = control.as_mut() {
-                        let _ = control.acknowledge();
-                    }
-                } else if io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-                    return Err(io::Error::last_os_error());
-                }
+                // A pidfd signal can succeed for an unreaped zombie. Only an
+                // unreadable exit fd proves this exact child was still live
+                // after the interruption request was received.
+                self.interrupt_principal(&principal, control.as_deref_mut())?;
             }
             // No sampling thread or busy polling is added to the measured
             // interval. Principal exit, owner exit and cancellation all wake
@@ -279,6 +267,7 @@ impl Owner {
         root_executable: Option<crate::agents::native_trace::Blob>,
     ) -> io::Result<std::process::ExitStatus> {
         let root = child.id() as libc::pid_t;
+        let principal = pin(root)?;
         attach_lifecycle_trace(root)?;
         let mut state = TraceState::new(root);
         let mut descriptors = [
@@ -337,7 +326,7 @@ impl Owner {
                 None => false,
             };
             if interrupt {
-                self.interrupt_principal(root, control.as_deref_mut())?;
+                self.interrupt_principal(&principal, control.as_deref_mut())?;
             }
             // `SIGCHLD` writes child_events for every ptrace transition. This
             // blocks until a real lifecycle, ownership, or control event—no
@@ -476,10 +465,12 @@ impl Owner {
 
     fn interrupt_principal(
         &self,
-        principal_pid: libc::pid_t,
+        principal: &OwnedFd,
         control: Option<&mut super::control::ChildControl>,
     ) -> io::Result<()> {
-        let principal = pin(principal_pid)?;
+        #[cfg(test)]
+        test_interrupt_barrier();
+        let live = principal_live_at_interrupt(principal);
         let result = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
@@ -489,12 +480,12 @@ impl Owner {
                 0,
             )
         };
-        if result == 0 {
+        if result == 0 && live {
             if let Some(control) = control {
                 let _ = control.acknowledge();
             }
             Ok(())
-        } else if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        } else if result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
@@ -854,11 +845,119 @@ fn pin(pid: libc::pid_t) -> io::Result<OwnedFd> {
     }
 }
 
+fn principal_live_at_interrupt(principal: &OwnedFd) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd: principal.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: descriptor is one initialized pollfd and the fd is owned.
+    unsafe { libc::poll(&mut descriptor, 1, 0) == 0 }
+}
+
+#[cfg(test)]
+fn test_interrupt_barrier() {
+    INTERRUPT_TEST_BARRIER.with(|slot| {
+        if let Some((entered, release)) = slot.borrow_mut().take() {
+            entered.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static INTERRUPT_TEST_BARRIER: std::cell::RefCell<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(test)]
 mod wait_tests {
     use super::*;
-    use std::process::Command;
+    use std::process::{Child, Command};
     use std::time::{Duration, Instant};
+
+    struct KillOnDrop(Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn interrupt_consumed_before_unreaped_exit_never_acknowledges() {
+        {
+            let child = KillOnDrop(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+            let principal = pin(child.0.id() as libc::pid_t).unwrap();
+            let (mut parent, socket) = super::super::control::Parent::pair().unwrap();
+            let mut control =
+                super::super::control::ChildControl::from_test_socket(socket).unwrap();
+            control.ready().unwrap();
+            parent.poll(std::process::id()).unwrap();
+            parent
+                .interrupt(Instant::now() + Duration::from_secs(2))
+                .unwrap();
+            assert!(control.take_interrupt().unwrap());
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let pid = child.0.id();
+            let worker = std::thread::spawn(move || {
+                INTERRUPT_TEST_BARRIER
+                    .with(|slot| *slot.borrow_mut() = Some((entered_tx, release_rx)));
+                let owner = Owner {
+                    process: pin(std::process::id() as libc::pid_t).unwrap(),
+                    cancellation: event().unwrap(),
+                    child_events: event().unwrap(),
+                    watcher_done: event().unwrap(),
+                    watcher: -1,
+                };
+                owner
+                    .interrupt_principal(&principal, Some(&mut control))
+                    .unwrap();
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+                if status.lines().any(|line| {
+                    line.starts_with("State:") && line.split_whitespace().nth(1) == Some("Z")
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "principal did not exit");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            release_tx.send(()).unwrap();
+            worker.join().unwrap();
+            parent.poll(std::process::id()).unwrap();
+            assert!(!parent.acknowledged);
+        }
+    }
+
+    #[test]
+    fn pidfd_liveness_rejects_an_unreaped_zombie() {
+        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let principal = pin(child.id() as libc::pid_t).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while principal_live_at_interrupt(&principal) {
+            assert!(Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Linux may report successful signaling of this unreaped zombie;
+        // readiness, not that return value, determines the liveness witness.
+        let _ = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                principal.as_raw_fd(),
+                libc::SIGINT,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        assert!(!principal_live_at_interrupt(&principal));
+        child.wait().unwrap();
+    }
 
     #[test]
     fn lost_known_child_is_an_error_not_a_silent_retry() {
