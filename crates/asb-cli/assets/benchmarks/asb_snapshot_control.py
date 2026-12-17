@@ -333,39 +333,69 @@ class _FreezeHandler(socketserver.StreamRequestHandler):
         if self.rfile.readline(32) != b'FREEZE\n':return
         service=self.server
         self.request.settimeout(service.timeout+10)
+        phase='identity-before-freeze'
         try:
             with service.lock:
                 service.check_identity()
+                phase='freeze-start'
                 with PrivilegedFrozenTask(service.directory,service.timeout) as guard:
+                    phase='identity-after-freeze'
                     service.check_identity()
+                    phase='freeze-ack'
                     self.wfile.write(b'FROZEN\n');self.wfile.flush()
                     while True:
+                        phase='wait-for-release'
                         command=self.rfile.readline(32)
                         if command == b'RELEASE\n':break
                         if command not in (b'CAPTURE_ENTRY\n',b'RESTORE_ENTRY\n') or service.entry_transfer is None:
                             raise RuntimeError('snapshot boundary control was interrupted')
+                        phase='entry-precheck'
                         guard.check()
                         service.check_identity()
+                        phase='entry-transfer'
                         service.entry_transfer(command == b'RESTORE_ENTRY\n')
+                        phase='entry-postcheck'
                         guard.check()
                         service.check_identity()
+                        phase='entry-ack'
                         self.wfile.write(b'ENTRY_OK\n');self.wfile.flush()
+                    phase='release-watchdog-check'
                     guard.check()
+                    phase='release-identity-check'
                     service.check_identity()
+                    phase='thaw'
+                phase='thaw-ack'
                 self.wfile.write(b'THAWED\n');self.wfile.flush()
-        except (OSError,ValueError,RuntimeError,TimeoutError):
+        except (OSError,ValueError,RuntimeError,TimeoutError) as error:
+            service.record_failure(phase,error)
             return
 
 
 class FreezeServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
-    def __init__(self,path,directory,check_identity,timeout=300,entry_transfer=None):
+    def __init__(self,path,directory,check_identity,timeout=300,entry_transfer=None,diagnostic=None):
         self.directory,self.check_identity,self.timeout=directory,check_identity,timeout
         self.entry_transfer=entry_transfer
+        self.diagnostic=diagnostic
+        self.diagnostic_count=0
+        self.diagnostic_lock=threading.Lock()
+        self.diagnostic_fd=diagnostic.fileno() if diagnostic is not None else None
         self.lock=threading.Lock()
         self.owner=os.stat(directory).st_ino
         super().__init__(str(path),_FreezeHandler)
         os.chmod(path,0o600)
+
+    def record_failure(self,phase,error):
+        if self.diagnostic_fd is None:return
+        category=('timeout' if isinstance(error,TimeoutError) else
+                  'os-error' if isinstance(error,OSError) else
+                  'invalid-state' if isinstance(error,ValueError) else 'runtime-error')
+        with self.diagnostic_lock:
+            if self.diagnostic_count >= 8:return
+            self.diagnostic_count += 1
+            try:os.write(self.diagnostic_fd,
+                         f'snapshot freeze failure: phase={phase} category={category}\n'.encode('ascii'))
+            except OSError:pass
 
 
 def _owned_task_cgroup(pid,ticks):
@@ -1130,7 +1160,8 @@ class IsolatedSnapshot:
                 # binds into the same owned directory without truncation.
                 self.freeze_server=FreezeServer(f'/proc/self/fd/{storage_fd}/freeze-control.sock',
                                                 task_group,self._check_generation,
-                                                entry_transfer=self._transfer_entry if typed_entry else None)
+                                                entry_transfer=self._transfer_entry if typed_entry else None,
+                                                diagnostic=self.log)
             finally:os.close(storage_fd)
             self.freeze_thread=threading.Thread(target=self.freeze_server.serve_forever,daemon=True)
             self.freeze_thread.start()
