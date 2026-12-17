@@ -993,6 +993,20 @@ class SnapshotServiceTest(unittest.TestCase):
         self.assertEqual(uncaptured_mutations(before, after, ['/app']),
                          [PurePosixPath('/usr/local/lib/task-package')])
 
+    def test_swe_font_cache_roots_capture_changes_without_allowing_other_system_writes(self):
+        roots=['/testbed','/tmp','/opt/miniconda3','/usr/share/texmf/fonts','/var/cache/fontconfig']
+        records=[('C',PurePosixPath('/usr')),('C',PurePosixPath('/usr/share')),
+                 ('C',PurePosixPath('/usr/share/texmf')),
+                 ('A',PurePosixPath('/usr/share/texmf/fonts/opentype/public/lm/.uuid')),
+                 ('C',PurePosixPath('/var')),('C',PurePosixPath('/var/cache')),
+                 ('A',PurePosixPath('/var/cache/fontconfig/new.cache'))]
+        with patch('asb_snapshot_control._container_mutations',return_value=iter(records)):
+            require_captured_container_state(['docker'],'fixture',roots,'changed',{})
+        records.append(('A',PurePosixPath('/usr/local/unrelated')))
+        with patch('asb_snapshot_control._container_mutations',return_value=iter(records)), \
+             self.assertRaisesRegex(ExecutionError,'outside its captured roots'):
+            require_captured_container_state(['docker'],'fixture',roots,'changed',{})
+
     def test_native_snapshot_mutation_audit_rejects_malformed_docker_output(self):
         with self.assertRaisesRegex(ExecutionError,'invalid container state'):
             _parse_mutation_line(b'X relative-path')

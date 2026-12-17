@@ -16,8 +16,16 @@ class SweBenchSignalTests(unittest.TestCase):
         from asb_guest import snapshot_capture_roots
         from asb_swebench_task import SweBenchTask
         task = SweBenchTask(None, 'catalog.json', 'fixture', 'artifacts', tool_mode='record', snapshot=True)
+        task.workspace = SimpleNamespace(container=SimpleNamespace(
+            exec_run=lambda *_args, **_kwargs: SimpleNamespace(exit_code=1)))
         self.assertEqual(snapshot_capture_roots(None, task), ['/opt/miniconda3', '/tmp'])
         self.assertEqual(snapshot_capture_roots('["/tmp"]', task), ['/tmp', '/opt/miniconda3'])
+        task.workspace.container.exec_run = lambda *_args, **_kwargs: SimpleNamespace(exit_code=0)
+        self.assertEqual(snapshot_capture_roots(None, task),
+                         ['/opt/miniconda3', '/tmp', '/usr/share/texmf/fonts', '/var/cache/fontconfig'])
+        task.workspace.container.exec_run = lambda *_args, **_kwargs: SimpleNamespace(exit_code=2)
+        with self.assertRaisesRegex(Exception, 'cannot inspect SWE-bench font cache'):
+            snapshot_capture_roots(None, task)
         replay = SweBenchTask(None, 'catalog.json', 'fixture', 'artifacts', tool_mode='replay', snapshot=True)
         self.assertEqual(snapshot_capture_roots(None, replay), [])
         self.assertEqual(snapshot_capture_roots('["/tmp"]', replay), ['/tmp'])

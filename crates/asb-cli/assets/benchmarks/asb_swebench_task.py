@@ -246,12 +246,21 @@ def retain_source_image(client, source_image, image_id, image, material_sha256):
 
 class SweBenchTask:
     def snapshot_capture_roots(self):
-        """Include the task image's mutable Python environment and scratch."""
+        """Include task state and existing system font caches used by tests."""
         if self.tool_mode == "replay":
             # The sealed archive owns its ordered roots. Older recordings may
             # predate these defaults and must replay with their original scope.
             return []
-        return ["/opt/miniconda3", "/tmp"]
+        roots = ["/opt/miniconda3", "/tmp"]
+        if self.workspace is None or self.workspace.container is None:
+            raise ExecutionError("cannot inspect SWE-bench snapshot roots without the task container")
+        for root in ("/usr/share/texmf/fonts", "/var/cache/fontconfig"):
+            result = self.workspace.container.exec_run(["/usr/bin/test", "-d", root], user="0")
+            if result.exit_code == 0:
+                roots.append(root)
+            elif result.exit_code != 1:
+                raise ExecutionError("cannot inspect SWE-bench font cache snapshot roots")
+        return roots
 
     def __init__(self, client, catalog_path, task_id, artifacts, tool_mode="none", snapshot=False):
         if tool_mode not in ("none", "record", "replay"):
