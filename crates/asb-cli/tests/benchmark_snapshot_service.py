@@ -166,6 +166,48 @@ class SnapshotServiceTest(unittest.TestCase):
                         with asb_snapshot_handoff.BoundaryGuard(path):pass
                 finally:server.shutdown();server.server_close();worker.join()
 
+    def test_freeze_failure_diagnostic_is_bounded_and_excludes_exception_text(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            path=str(Path(directory)/'socket')
+            class Guard:
+                def __init__(self,*_):pass
+                def __enter__(self):return self
+                def check(self):raise RuntimeError('private path and task data')
+                def __exit__(self,*_):pass
+            with tempfile.TemporaryFile() as diagnostic, \
+                 patch.object(asb_snapshot_control,'PrivilegedFrozenTask',Guard):
+                server=asb_snapshot_control.FreezeServer(path,directory,lambda:None,diagnostic=diagnostic)
+                worker=threading.Thread(target=server.serve_forever);worker.start()
+                try:
+                    with self.assertRaises(RuntimeError):
+                        with asb_snapshot_handoff.BoundaryGuard(path):pass
+                    for _ in range(12):server.record_failure('thaw',OSError('private'))
+                finally:server.shutdown();server.server_close();worker.join()
+                diagnostic.seek(0);lines=diagnostic.read().decode('ascii').splitlines()
+            self.assertEqual(len(lines),8)
+            self.assertEqual(lines[0],
+                'snapshot freeze failure: phase=release-watchdog-check category=runtime-error')
+            self.assertTrue(all('private' not in line for line in lines))
+            self.assertIn('phase=thaw category=os-error',lines[1])
+
+    def test_freeze_failure_diagnostic_write_error_preserves_failure(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            path=str(Path(directory)/'socket')
+            class Guard:
+                def __init__(self,*_):pass
+                def __enter__(self):return self
+                def check(self):raise RuntimeError('watchdog failed')
+                def __exit__(self,*_):pass
+            with tempfile.TemporaryFile() as diagnostic, \
+                 patch.object(asb_snapshot_control,'PrivilegedFrozenTask',Guard):
+                server=asb_snapshot_control.FreezeServer(path,directory,lambda:None,diagnostic=diagnostic)
+                worker=threading.Thread(target=server.serve_forever);worker.start()
+                try:
+                    with patch.object(asb_snapshot_control.os,'write',side_effect=OSError('write failed')):
+                        with self.assertRaisesRegex(RuntimeError,'expired or thaw failed'):
+                            with asb_snapshot_handoff.BoundaryGuard(path):pass
+                finally:server.shutdown();server.server_close();worker.join()
+
     def test_controller_entry_transfer_occurs_inside_verified_freeze(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             path=str(Path(directory)/'socket');calls=[]
