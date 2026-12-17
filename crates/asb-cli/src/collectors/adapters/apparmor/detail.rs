@@ -487,8 +487,8 @@ mod tests {
     #[test]
     fn matching_turns_reuse_one_tree_and_remain_raw_verifiable() {
         use crate::collectors::CollectorAdapter;
-        let clock = turns::KernelMonotonicClock::from_recorded_domain("a".repeat(64), 0, 0)
-            .unwrap();
+        let clock =
+            turns::KernelMonotonicClock::from_recorded_domain("a".repeat(64), 0, 0).unwrap();
         let witness = turns::MonotonicClockEvidence {
             boot_domain: "b".repeat(64),
             offset_seconds: 0,
