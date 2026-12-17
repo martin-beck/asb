@@ -30,6 +30,7 @@ pub(crate) struct Completion {
     pub interruption_requested: bool,
     pub interruption_acknowledged: bool,
     pub error: Option<String>,
+    pub(super) stop_preceded_terminal_observation: Option<bool>,
     custody_receipt: Option<Arc<AtomicBool>>,
 }
 impl Completion {
@@ -41,6 +42,7 @@ impl Completion {
             interruption_requested: false,
             interruption_acknowledged: false,
             error: Some(reason.into()),
+            stop_preceded_terminal_observation: None,
             custody_receipt: None,
         }
     }
@@ -57,8 +59,14 @@ impl Completion {
             interruption_requested: false,
             interruption_acknowledged: false,
             error: None,
+            stop_preceded_terminal_observation: None,
             custody_receipt: None,
         }
+    }
+    #[cfg(test)]
+    pub(super) fn with_stop_observation(mut self, before: Option<bool>) -> Self {
+        self.stop_preceded_terminal_observation = before;
+        self
     }
 }
 
@@ -255,6 +263,7 @@ impl Producer {
                         interruption_requested: false,
                         interruption_acknowledged: false,
                         error: None,
+                        stop_preceded_terminal_observation: None,
                         custody_receipt: None,
                     },
                     Err(error) => Completion::failed(None, error),
@@ -390,6 +399,7 @@ fn capture(
     let mut err = gate.take_stderr();
     let mut pipes_nonblocking = false;
     let mut interruption_requested = false;
+    let mut stop_preceded_terminal_observation = None;
     #[cfg(test)]
     let mut injected = false;
     // Gate, files and dependency live outside the unwind scope. A broken pump
@@ -413,6 +423,7 @@ fn capture(
         let mut principal_exit_observed = None;
         let mut guardian_cancel_requested = false;
         loop {
+            let stop_requested_before_poll = stop.load(Ordering::Acquire);
             if drain.is_none() {
                 let observed = gate.try_wait();
                 exit = gate.principal_exit().map(|principal| principal.status());
@@ -426,6 +437,10 @@ fn capture(
                     .refresh_principal_exit()
                     .map_err(|error| error.to_string())?
                     .map(|principal| principal.status());
+            }
+            if exit.is_some() && principal_exit_observed.is_none() {
+                principal_exit_observed = Some(Instant::now());
+                stop_preceded_terminal_observation = Some(stop_requested_before_poll);
             }
             if stop.load(Ordering::Acquire) && !stopped && drain.is_none() {
                 stopped = true;
@@ -447,9 +462,6 @@ fn capture(
                     .refresh_principal_exit()
                     .map_err(|error| error.to_string())?
                     .map(|principal| principal.status());
-            }
-            if exit.is_some() && principal_exit_observed.is_none() {
-                principal_exit_observed = Some(Instant::now());
             }
             if drain.is_none() && grace.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err("collector graceful flush deadline exceeded; forced cancellation cannot prove complete capture".into());
@@ -530,6 +542,7 @@ fn capture(
             interruption_requested,
             interruption_acknowledged: gate.interruption_acknowledged(),
             error: None,
+            stop_preceded_terminal_observation,
             custody_receipt: None,
         },
         Err(error) => {
@@ -754,6 +767,20 @@ mod tests {
     }
 
     #[test]
+    fn unsolicited_clean_collector_exit_has_no_prior_stop_witness() {
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn("print('done', flush=True)", None, false);
+        let mut completion = None;
+        until(|| {
+            completion = producer.poll().unwrap();
+            completion.is_some()
+        });
+        let completion = completion.unwrap();
+        assert!(completion.capture_complete, "{:?}", completion.error);
+        assert_eq!(completion.stop_preceded_terminal_observation, Some(false));
+    }
+
+    #[test]
     fn real_producer_quota_failure_is_observable_and_preserves_capture() {
         let fixture = Fixture::new();
         let mut producer = fixture.spawn(
@@ -866,6 +893,7 @@ mod tests {
         });
         let completion = producer.stop();
         assert!(completion.capture_complete, "{:?}", completion.error);
+        assert_eq!(completion.stop_preceded_terminal_observation, Some(true));
         assert!(completion.interruption_acknowledged);
         assert!(
             std::fs::read(fixture.path.join("stdout"))

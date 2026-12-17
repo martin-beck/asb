@@ -67,6 +67,7 @@ pub(crate) struct ProcessIdentity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 enum TargetLiveness {
     Alive,
     Exited,
@@ -128,6 +129,7 @@ impl ProcessIdentity {
         Self::read_at(proc, self.pid) == Some(self)
     }
 
+    #[cfg(test)]
     fn liveness_at(self, proc: &Path) -> TargetLiveness {
         let path = proc.join(self.pid.to_string()).join("stat");
         let mut stat = String::new();
@@ -657,13 +659,10 @@ impl Session {
                 } else if !completion.capture_complete {
                     Some("capture became incomplete; raw capture retained".into())
                 } else if collector.adapter.must_run_during_execution(&collector.name)
-                    && self
-                        .process_identity
-                        .map(|target| target.liveness_at(Path::new("/proc")))
-                        != Some(TargetLiveness::Exited)
+                    && completion.stop_preceded_terminal_observation != Some(true)
                 {
                     Some(format!(
-                        "continuous producer ended before target completion was observed: {:?}; target/collector exit ordering is unconfirmed; raw capture retained",
+                        "continuous producer ended without an observed execution-end stop request: {:?}; target/collector exit ordering is unconfirmed; raw capture retained",
                         completion.exit
                     ))
                 } else if !collector
@@ -1581,6 +1580,14 @@ impl Session {
             let mut completion = collector
                 .producer
                 .stop_before_with_owner(deadline, Some(self._directory_owner.clone()));
+            if execution_only
+                && completion.capture_complete
+                && collector.adapter.must_run_during_execution(&collector.name)
+                && completion.stop_preceded_terminal_observation != Some(true)
+            {
+                completion.capture_complete = false;
+                completion.error = Some("continuous producer ended before its execution-end stop was observed; target/collector exit ordering is unconfirmed; raw capture retained".into());
+            }
             if completion.capture_complete
                 && !collector
                     .adapter
@@ -2416,6 +2423,52 @@ mod tests {
                         .unwrap()
                         .contains("continuous producer ended")
                 );
+            }
+            drop(session);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn execution_end_checks_terminal_order_even_after_target_disappears() {
+        use crate::collectors::CollectorAdapter;
+        use std::os::unix::process::ExitStatusExt;
+
+        struct Continuous;
+        impl CollectorAdapter for Continuous {
+            fn id(&self) -> &'static str {
+                "ordered-fixture"
+            }
+            fn must_run_during_execution(&self, _: &str) -> bool {
+                true
+            }
+        }
+        static ADAPTER: Continuous = Continuous;
+        for (observed, should_succeed) in [(Some(true), true), (Some(false), false), (None, false)]
+        {
+            let dir =
+                crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-collector-order-")
+                    .unwrap();
+            let mut session = Session::start_with_collectors(&dir, &[], None).unwrap();
+            let captures = [
+                crate::evidence::Capture::create(&dir.join("collector.stdout")).unwrap(),
+                crate::evidence::Capture::create(&dir.join("collector.stderr")).unwrap(),
+            ];
+            let mut collector = Collector::fixture(ADAPTER.id(), &ADAPTER, captures);
+            collector.producer = Producer::observed(
+                ProducerCompletion::test_completed(std::process::ExitStatus::from_raw(0))
+                    .with_stop_observation(observed),
+            );
+            session.collectors.push(collector);
+            session.process_identity = Some(ProcessIdentity {
+                pid: u32::MAX,
+                start_time_ticks: 1,
+            });
+            let result = session.event(collectors::LifecycleEvent::AgentExecuteEnd);
+            assert_eq!(result.is_ok(), should_succeed, "{observed:?}: {result:?}");
+            if let Err(error) = result {
+                assert!(error.contains("ordering is unconfirmed"), "{error}");
             }
             drop(session);
             fs::remove_dir_all(dir).unwrap();
