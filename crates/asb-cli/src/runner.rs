@@ -4305,6 +4305,7 @@ mod tests {
         crate::agents::find("mini-swe")
             .unwrap()
             .prepare(&mut crate::agents::PreparationContext {
+                observation_key: None,
                 command: &mut prepared,
                 model: &base.model,
                 connection: &connection,

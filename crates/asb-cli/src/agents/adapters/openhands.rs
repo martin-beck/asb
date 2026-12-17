@@ -568,6 +568,7 @@ if (JSON.stringify(norm('/v1/chat/completions',one,'one')) === JSON.stringify(no
         let mut command = Command::new("openhands");
         ADAPTER
             .prepare(&mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "fixture",
                 connection: &connection(),

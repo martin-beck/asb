@@ -1061,6 +1061,7 @@ if (norm('tool', first.replace('@{0}', '@{1}')) === norm('tool', second)) throw 
         let mut command = std::process::Command::new("cn");
         ADAPTER
             .prepare(&mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "test-model",
                 connection: &connection,

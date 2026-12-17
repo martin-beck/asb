@@ -1160,6 +1160,7 @@ mod tests {
             authentication: crate::endpoint::Authentication::Bearer,
         };
         let mut context = PreparationContext {
+            observation_key: None,
             command: &mut command,
             model: "fixture",
             connection: &connection,

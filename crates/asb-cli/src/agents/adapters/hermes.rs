@@ -505,6 +505,7 @@ mod tests {
             authentication: crate::endpoint::Authentication::Bearer,
         };
         prepare_adapter(&mut PreparationContext {
+            observation_key: None,
             command: &mut command,
             model: "fixture",
             connection: &connection,
@@ -545,6 +546,7 @@ mod tests {
         };
         prepare_native_tool_replay(
             &mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "fixture",
                 connection: &connection,
@@ -651,6 +653,7 @@ mod tests {
         };
         prepare_native_tool_replay(
             &mut PreparationContext {
+                observation_key: None,
                 command: &mut command,
                 model: "fixture",
                 connection: &connection,

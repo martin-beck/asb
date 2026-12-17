@@ -76,6 +76,7 @@ fn static_adapter_defaults_are_empty_and_preparation_command_hooks_are_called() 
     };
     adapter
         .prepare(&mut PreparationContext {
+            observation_key: None,
             command: &mut process,
             model: "fixture",
             connection: &connection,
@@ -247,6 +248,7 @@ fn unknown_preparation_does_not_mutate_command_or_create_directories() {
     super::prepare(
         "not-registered",
         &mut PreparationContext {
+            observation_key: None,
             command: &mut process,
             model: "fixture",
             connection: &connection,
