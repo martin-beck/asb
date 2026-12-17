@@ -357,6 +357,27 @@ class SnapshotServiceTest(unittest.TestCase):
         with self.assertRaisesRegex(ExecutionError,'unexpected grading baseline'):
             isolated._transfer_baseline(None,None,'/unowned/baseline','/tmp')
 
+    def test_legacy_root_lifecycle_uses_owned_task_and_retains_failed_receipt(self):
+        isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+        isolated.python='/private/python';isolated.legacy_root=None
+        receipt={'kind':'preserved','inode':12,'backup_inode':13,'backup_device':14}
+        outputs=[SimpleNamespace(exit_code=0,output=json.dumps(receipt).encode()),
+                 SimpleNamespace(exit_code=1,output=b''),SimpleNamespace(exit_code=0,output=b'')]
+        calls=[]
+        container=SimpleNamespace(exec_run=lambda args,**kw:(calls.append((args,kw)) or outputs.pop(0)))
+        isolated.task=SimpleNamespace(workspace=SimpleNamespace(container=container))
+        with patch.object(isolated,'_check_generation'),patch.object(isolated,'_check_task_generation'):
+            isolated._prepare_legacy_root(container)
+            backup,_=isolated.legacy_root
+            self.assertRegex(backup,r'^\.asb-legacy-[0-9a-f]{32}$')
+            with self.assertRaisesRegex(ExecutionError,'preserve the task container'):
+                isolated._restore_legacy_root()
+            self.assertEqual(isolated.legacy_root,(backup,receipt))
+            isolated._restore_legacy_root()
+        self.assertIsNone(isolated.legacy_root)
+        self.assertEqual([call[0][4] for call in calls],['prepare','restore','restore'])
+        self.assertTrue(all(call[1] == {'user':'0'} for call in calls))
+
     def test_isolated_namespace_copy_rejects_invalid_paths_before_privilege(self):
         for request in (['1','2','/ok','/ok'], ['2','3','/../../etc','/ok'],
                         ['2','3','relative','/ok'], ['2','x','/ok','/ok']):

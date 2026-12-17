@@ -27,8 +27,9 @@ directory.chmod(0o700)
 print('evidence='+str(directory),flush=True)
 
 
-def attempt(replay, archive=None):
-    location=directory/('replay' if replay else 'record');location.mkdir(mode=0o700)
+def attempt(replay, archive=None, legacy=False, entry='file'):
+    label=('legacy-' if legacy else 'typed-')+('replay-'+entry if replay else 'record')
+    location=directory/label;location.mkdir(mode=0o700)
     storage=location/'storage';storage.mkdir(mode=0o700)
     if archive is not None:shutil.copyfile(archive,storage/'workspace-snapshots.tar')
     identity='asb-'+uuid.uuid4().hex
@@ -44,23 +45,36 @@ def attempt(replay, archive=None):
             if result.exit_code:raise RuntimeError('fixture command failed: '+repr(command)+' '+repr(result.output[-2000:]))
             return result.output
         checked(['mkdir','-p','/opt/asb-private','/opt/asb-project','/opt/asb-runtime','/testbed'])
-        checked(['/bin/sh','-c','printf fixture-before > /run/adduser; mkdir -p /run/mount; printf sentinel > /run/mount/other'])
+        checked(['/bin/sh','-c','rm -f /run/adduser; mkdir -p /run/mount; printf sentinel > /run/mount/other'])
+        if legacy and not replay:
+            checked(['mkdir','/run/adduser'])
+            checked(['/bin/sh','-c','printf fixture-before > /run/adduser/value'])
+        elif entry == 'file':checked(['/bin/sh','-c','printf fixture-before > /run/adduser'])
+        elif entry == 'symlink':checked(['ln','-s','/run/mount/other','/run/adduser'])
         task=type('Task',(),{'workspace':workspace,'client':client,'journal':journal,
                             'artifacts':location,'attempt':identity,'checked':staticmethod(checked)})()
         paths=stage_auxiliary_tools(task,tools,(0,0))
+        roots=['/etc','/usr','/var']
+        if legacy and not replay:roots.append('/run/adduser')
         supervisor=IsolatedSnapshot(task,paths,(0,0),['docker'],time.monotonic()+300,
-                                    replay=replay,extra_roots=['/etc','/usr','/var'],typed_entry=True)
+                                    replay=replay,extra_roots=roots,typed_entry=not legacy or replay)
         marker=('import socket; s=socket.socket(socket.AF_UNIX);'
                 's.connect("/opt/asb-private/snapshot.sock");'
                 's.sendall(b"tool-%s:fixture\\n");'
                 'assert s.makefile("rb").readline().strip().isdigit()')
         if not replay:
             checked(['python3','-c',marker % 'begin'])
-            checked(['/bin/sh','-c','printf fixture-after > /run/adduser'])
+            target='/run/adduser/value' if legacy else '/run/adduser'
+            checked(['/bin/sh','-c','printf fixture-after > '+target])
         checked(['python3','-c',marker % 'end'])
-        if checked(['cat','/run/adduser']) != b'fixture-after':raise AssertionError('wrong entry state')
+        target='/run/adduser/value' if legacy else '/run/adduser'
+        if checked(['cat',target]) != b'fixture-after':raise AssertionError('wrong entry state')
         if checked(['cat','/run/mount/other']) != b'sentinel':raise AssertionError('sibling changed')
         supervisor.close();supervisor=None
+        if legacy and replay and entry == 'file':
+            if checked(['cat','/run/adduser']) != b'fixture-before':raise AssertionError('file not restored')
+        if legacy and replay and entry == 'symlink':
+            if checked(['readlink','/run/adduser']).strip() != b'/run/mount/other':raise AssertionError('symlink not restored')
         return location/'snapshot-streams.tar'
     finally:
         if supervisor is not None:
@@ -113,5 +127,9 @@ try:
     tape=attempt(False)
     attempt(True,tape)
     print('typed_record_and_replay=passed',flush=True)
+    legacy_tape=attempt(False,legacy=True)
+    attempt(True,legacy_tape,legacy=True,entry='file')
+    attempt(True,legacy_tape,legacy=True,entry='symlink')
+    print('legacy_record_and_file_symlink_replay=passed',flush=True)
 finally:
     client.close()
