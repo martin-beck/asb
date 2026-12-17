@@ -17,6 +17,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const CANCELLATION_TIMEOUT: Duration = Duration::from_secs(240);
+// The guest enforces the agent budget itself and needs time to stop its
+// process tree and return the timeout result to this controller.
+const AGENT_COMPLETION_ALLOWANCE: Duration = Duration::from_secs(60);
 const AGENT_TRANSPORT_ALLOWANCE: Duration = Duration::from_secs(1820);
 const EVALUATION_TIMEOUT_SECONDS: u64 = crate::planning::DEFAULT_EVALUATION_SECONDS;
 const EVALUATION_PROTOCOL_ALLOWANCE: Duration = Duration::from_secs(30);
@@ -36,6 +39,10 @@ const TARGET_VERIFICATION_RETRY: Duration = Duration::from_secs(30);
 const PROGRESS_POLL: Duration = Duration::from_millis(250);
 const PROGRESS_TRANSCRIPT_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_PRIVATE_REPLAY_INPUT: u64 = 64 * 1024 * 1024;
+
+fn activated_response_deadline(now: Instant, agent_timeout: Duration) -> Instant {
+    now + agent_timeout + AGENT_COMPLETION_ALLOWANCE
+}
 
 /// Keep checks for one short-lived Docker target ordered without forcing
 /// independently owned targets through a bounded shard queue. Weak entries
@@ -1571,9 +1578,9 @@ impl Session {
                 }
                 Some(EventKind::ActivationAccepted) => {
                     self.verify_effective_resume(context, &event)?;
-                    // Start the selected execution allowance only after the
-                    // workload has durably accepted the shared release.
-                    deadline = Instant::now() + self.agent_timeout;
+                    // The guest enforces the selected execution allowance;
+                    // do not race its bounded cleanup and result transport.
+                    deadline = activated_response_deadline(Instant::now(), self.agent_timeout);
                 }
                 Some(EventKind::PreparationFailed) => {
                     preparation_failed = true;
@@ -2249,6 +2256,19 @@ mod execution_tests;
 #[cfg(test)]
 mod tests {
     use crate::workloads::session::LaunchReadiness;
+
+    #[test]
+    fn activated_response_deadline_allows_guest_cleanup_without_changing_agent_budget() {
+        let start = std::time::Instant::now();
+        let budget = std::time::Duration::from_secs(1800);
+        let response_deadline = super::activated_response_deadline(start, budget);
+        assert_eq!(
+            response_deadline - start,
+            budget + super::AGENT_COMPLETION_ALLOWANCE
+        );
+        assert!(response_deadline > start + budget);
+        assert!(response_deadline < start + budget + std::time::Duration::from_secs(61));
+    }
 
     #[test]
     fn runtime_inputs_do_not_declare_an_unexecuted_sudo_binary() {
