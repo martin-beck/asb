@@ -103,7 +103,12 @@ struct integrity {
     __u64 unmatched_entries;
     __u64 lifecycle_gaps;
     __u64 reader_truncations;
+    __u64 lifecycle_causes;
 };
+
+#define LIFECYCLE_IDENTITY_MISMATCH (1ULL << 0)
+#define LIFECYCLE_FORK_MISSING_START (1ULL << 1)
+#define LIFECYCLE_FORK_MAP_UPDATE (1ULL << 2)
 
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 20); } events SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct task_lifetime); } root_task SEC(".maps");
@@ -397,7 +402,10 @@ static __always_inline void release_task(struct task_struct *task)
     start_ticks = task_start_ticks(task);
     if (!start_ticks || identity->tgid != tgid || identity->start_ticks != start_ticks) {
         stats = receipt();
-        if (stats) __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+        if (stats) {
+            __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+            __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_IDENTITY_MISMATCH);
+        }
         bpf_map_delete_elem(&admitted_tasks, &tid);
         return;
     }
@@ -432,9 +440,18 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
             .tgid = BPF_CORE_READ(child, tgid),
             .start_ticks = task_start_ticks(child),
         };
-        if (!child_identity.start_ticks || bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_ANY)) {
+        if (!child_identity.start_ticks) {
             struct integrity *stats = receipt();
-            if (stats) __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+            if (stats) {
+                __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+                __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MISSING_START);
+            }
+        } else if (bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_ANY)) {
+            struct integrity *stats = receipt();
+            if (stats) {
+                __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+                __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MAP_UPDATE);
+            }
         }
     }
     return 0;
