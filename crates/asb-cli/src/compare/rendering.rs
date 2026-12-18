@@ -2756,6 +2756,18 @@ mod tests {
         )
         .unwrap();
         assert!(data["events"][0]["context"].is_null());
+        let hook_dir = root.join("landlock-hook-details");
+        fs::create_dir(&hook_dir).unwrap();
+        fs::write(hook_dir.join("page-00001.json"), &encoded).unwrap();
+        let mut hook_manifest = manifest.clone();
+        hook_manifest["directory"] = json!("landlock-hook-details");
+        write_landlock_detail_pages(&root, 2, "hook", &root, &hook_manifest, true).unwrap();
+        let data: Value = serde_json::from_slice(
+            &fs::read(root.join("landlock-hook-2-0-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["events"][0]["context"]["turn"], 1);
+        assert_eq!(data["events"][0]["context"]["causal_ownership"], "unknown");
         fs::remove_dir_all(root).unwrap();
     }
 

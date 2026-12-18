@@ -105,7 +105,8 @@ impl Event {
     /// Path-free decoded hook evidence, including observations that have no
     /// corresponding Landlock interface candidate.
     pub(super) fn captured_detail(&self, inventory: &Inventory) -> Result<Value, String> {
-        let (classification, reason, interfaces) = match self.operation() {
+        let operation = self.operation();
+        let (classification, reason, interfaces) = match &operation {
             Some(operation) => match operation.classify(inventory) {
                 Classification::Candidate(interfaces) => ("candidate", None, interfaces),
                 Classification::Exempt(reason) => ("exempt", Some(reason), Vec::new()),
@@ -124,6 +125,7 @@ impl Event {
             "observed_dispatcher_result":self.outcome,"wire_operation":self.operation,
             "classification":classification,
             "classification_reason":reason,"candidate_interfaces":interfaces,
+            "operation_attributes":operation.as_ref().map(Operation::safe_attributes),
             "source_context":if self.operation == OPERATION_ASYNC_SIGNAL {
                 serde_json::json!({"kind":"registered-file-owner", "registered_kernel_ns":self.values[1], "actor_is_owner_not_delivery_task":true})
             } else { serde_json::json!({"kind":"admitted-agent-tree"}) },
@@ -955,6 +957,7 @@ mod tests {
         assert_eq!(detail["dispatcher"], "file_open");
         assert_eq!(detail["causal_ownership"], "unknown");
         assert!(detail.get("wire_values").is_none());
+        assert_eq!(detail["operation_attributes"]["file_flags"], 0x200000);
         assert!(
             detail["candidate_interfaces"]
                 .as_array()
@@ -966,6 +969,12 @@ mod tests {
             event.captured_detail(&inventory).unwrap()["classification"],
             "unavailable"
         );
+        event.operation = OPERATION_MMAP_ADDRESS;
+        event.hook_id = 30;
+        event.values = [0x123456789, 0x10000, 1, 0];
+        let detail = event.captured_detail(&inventory).unwrap();
+        assert_eq!(detail["operation_attributes"]["below_dac_minimum"], false);
+        assert!(!detail.to_string().contains("4886718345"));
         event.hook_id = 999;
         assert!(event.captured_detail(&inventory).is_err());
     }

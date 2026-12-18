@@ -1139,6 +1139,9 @@ fn retained_large_capture_survives_production_paging_and_reconciliation() {
     let boundaries_path = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_TURNS").unwrap());
     let window_path = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_WINDOW").unwrap());
     let root = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_OUTPUT").unwrap());
+    let _recorded_boot = std::env::var("ASB_LANDLOCK_RECORDED_BOOT")
+        .ok()
+        .map(|boot| turns::TestBoundaryBoot::new(&boot));
     let boundaries: turns::Boundaries =
         serde_json::from_slice(&std::fs::read(boundaries_path).unwrap()).unwrap();
     let clock = turns::KernelMonotonicClock::from_recorded_domain(

@@ -136,6 +136,85 @@ pub(super) const EXEMPT_DEVICE_IOCTLS: &[u32] = &[
 ];
 
 impl Operation {
+    /// Whitelisted decoded attributes. Never publish raw addresses or socket payloads.
+    pub fn safe_attributes(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            Self::Open {
+                file_mode,
+                file_flags,
+                inode_mode,
+            } => {
+                json!({"kind":"open","file_mode":file_mode,"file_flags":file_flags,"inode_mode":inode_mode})
+            }
+            Self::Ioctl {
+                command,
+                inode_mode,
+            } => json!({"kind":"ioctl","command":command,"inode_mode":inode_mode}),
+            Self::Truncate => json!({"kind":"truncate"}),
+            Self::Make { mode, device } => json!({"kind":"make","mode":mode,"device":device}),
+            Self::Remove { directory } => json!({"kind":"remove","directory":directory}),
+            Self::Refer {
+                source_mode,
+                source_device,
+                destination_mode,
+                destination_device,
+                same_parent,
+                rename,
+                exchange,
+                whiteout,
+            } => {
+                json!({"kind":"refer","source_mode":source_mode,"source_device":source_device,"destination_mode":destination_mode,"destination_device":destination_device,"same_parent":same_parent,"rename":rename,"exchange":exchange,"whiteout":whiteout})
+            }
+            Self::Topology(hook) => json!({"kind":"topology","hook":hook}),
+            Self::ResolveUnix { coredump } => json!({"kind":"resolve-unix","coredump":coredump}),
+            Self::Network {
+                operation,
+                family,
+                protocol,
+                socket_type,
+                address,
+                local_port,
+                fast_open,
+            } => {
+                json!({"kind":"network","operation":match operation {NetworkOperation::Bind=>"bind",NetworkOperation::Connect=>"connect",NetworkOperation::Send=>"send"},"family":family,"protocol":protocol,"socket_type":socket_type,"address_kind":match address {Address::Absent=>"absent",Address::Ipv4 {..}=>"ipv4",Address::Ipv6=>"ipv6",Address::Disconnect=>"disconnect",Address::Other=>"other",Address::Invalid=>"invalid"},"address_unspecified":match address {Address::Ipv4 {unspecified,..}=>Some(*unspecified),_=>None},"local_port":local_port,"fast_open":fast_open})
+            }
+            Self::AbstractUnix {
+                operation,
+                abstract_peer,
+                connected_datagram_peer,
+            } => {
+                json!({"kind":"abstract-unix","operation":match operation {UnixOperation::StreamConnect=>"stream-connect",UnixOperation::DatagramSend=>"datagram-send"},"abstract_peer":abstract_peer,"connected_datagram_peer":connected_datagram_peer})
+            }
+            Self::Signal {
+                same_thread_group,
+                explicit_credentials,
+            } => {
+                json!({"kind":"signal","same_thread_group":same_thread_group,"explicit_credentials":explicit_credentials})
+            }
+            Self::AsyncSignal {
+                owner_same_thread_group,
+            } => json!({"kind":"async-signal","owner_same_thread_group":owner_same_thread_group}),
+            Self::Ptrace { trace_me } => json!({"kind":"ptrace","trace_me":trace_me}),
+            Self::Capability(number) => json!({"kind":"capability","number":number}),
+            Self::Capset {
+                inheritable,
+                old_inheritable,
+                old_permitted,
+            } => {
+                json!({"kind":"capset","inheritable":inheritable,"old_inheritable":old_inheritable,"old_permitted":old_permitted})
+            }
+            Self::MmapAddress {
+                address,
+                dac_minimum,
+            } => json!({"kind":"mmap-address","below_dac_minimum":address < dac_minimum}),
+            Self::MemoryReserve => json!({"kind":"memory-reserve"}),
+            Self::Namespace(namespace_type) => {
+                json!({"kind":"namespace","namespace_type":namespace_type})
+            }
+        }
+    }
+
     pub fn classify(&self, inventory: &Inventory) -> Classification {
         use Classification::{Candidate, Exempt, Unavailable};
         let fs = |right: &str| format!("landlock_access_fs_{right}");
