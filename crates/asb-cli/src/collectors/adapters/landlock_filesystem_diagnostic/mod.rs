@@ -266,6 +266,15 @@ impl CollectorAdapter for LandlockCoreCollector {
             document["candidate_event_pages"] = writer.finish()?;
             document["candidate_interface_events"] = serde_json::json!([]);
         }
+        let mut hooks = detail::PageWriter::hooks(&session.dir)?;
+        let replayed = core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
+            hooks.push(event.captured_detail(&inventory)?)
+        })?;
+        capture.verify_stopped()?;
+        if replayed != stream {
+            return Err("Landlock capture changed while publishing hook details".into());
+        }
+        document["captured_hook_event_pages"] = hooks.finish()?;
         document["raw_capture_sha256"] = serde_json::json!(format!(
             "{:x}",
             sha2::digest::Output::<sha2::Sha256>::from(stream.sha256)

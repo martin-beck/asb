@@ -216,6 +216,15 @@ provenance data. Missing SIGIO owner lifecycle hooks make the corresponding
 interface hook unavailable, so no incomplete stream can publish a zero-use
 claim.
 
+Captured CO-RE hook events are also available as integrity-checked paged
+details, including events classified as exempt or without a decodable typed
+operation. The report associates an event with a turn only when independent
+clock witnesses validate its full interval; boundary-crossing and outside
+events remain visible and unassigned. These pages describe observed dispatcher
+activity, not an exhaustive kernel trace, a Landlock policy decision, or
+causal ownership. Unsupported hooks and an unproven shutdown boundary remain
+coverage limitations, even when the captured pages are complete.
+
 The loader is required to report a matrix for every declared implementation
 hook: `attached`, `unsupported`, `attach-failed`, `verifier-rejected`, or
 `unqualified`. It may publish `observed-complete` only when every matrix entry

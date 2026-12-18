@@ -5,6 +5,7 @@
 //! must satisfy before it can replace the non-authoritative bpftrace stream.
 #![allow(dead_code)] // Staged until the completed CO-RE adapter owns the helper.
 
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -101,6 +102,36 @@ pub(super) struct Event {
 }
 
 impl Event {
+    /// Path-free decoded hook evidence, including observations that have no
+    /// corresponding Landlock interface candidate.
+    pub(super) fn captured_detail(&self, inventory: &Inventory) -> Result<Value, String> {
+        let (classification, reason, interfaces) = match self.operation() {
+            Some(operation) => match operation.classify(inventory) {
+                Classification::Candidate(interfaces) => ("candidate", None, interfaces),
+                Classification::Exempt(reason) => ("exempt", Some(reason), Vec::new()),
+                Classification::Unavailable(reason) => ("unavailable", Some(reason), Vec::new()),
+            },
+            None => (
+                "unavailable",
+                Some("typed operation is unavailable"),
+                Vec::new(),
+            ),
+        };
+        Ok(serde_json::json!({
+            "id":self.sequence,"hook_id":self.hook_id,"dispatcher":dispatcher(self.hook_id)?,
+            "actor":{"pid":self.pid,"tid":self.tid,"start_ticks":self.start_ticks},
+            "entry_kernel_ns":self.entry_ns,"exit_kernel_ns":self.exit_ns,
+            "observed_dispatcher_result":self.outcome,"wire_operation":self.operation,
+            "classification":classification,
+            "classification_reason":reason,"candidate_interfaces":interfaces,
+            "source_context":if self.operation == OPERATION_ASYNC_SIGNAL {
+                serde_json::json!({"kind":"registered-file-owner", "registered_kernel_ns":self.values[1], "actor_is_owner_not_delivery_task":true})
+            } else { serde_json::json!({"kind":"admitted-agent-tree"}) },
+            "result_semantics":if matches!(self.hook_id, 31 | 37) {"memory-allocation-accounting"} else {"generic-security-dispatcher"},
+            "causal_ownership":"unknown"
+        }))
+    }
+
     /// Converts only the fully captured, path-free operation families. A
     /// missing or malformed typed payload stays unavailable rather than being
     /// guessed from a shared implementation hook.
@@ -899,6 +930,43 @@ fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, String> {
 mod tests {
     use super::*;
     use crate::collectors::adapters::landlock::implementation::classification::UnixOperation;
+
+    #[test]
+    fn captured_hook_details_retain_exempt_and_unknown_operations() {
+        let inventory = Inventory::bundled().unwrap();
+        let mut event = Event {
+            stream: 0,
+            sequence: 35,
+            monotonic_ns: 31,
+            hook_id: 1,
+            outcome: 0,
+            pid: 10,
+            tid: 11,
+            start_ticks: 12,
+            entry_ns: 20,
+            exit_ns: 30,
+            operation: OPERATION_OPEN,
+            values: [0, 0, 0x200000, 0],
+        };
+        let detail = event.captured_detail(&inventory).unwrap();
+        assert_eq!(detail["classification"], "exempt");
+        assert_eq!(detail["dispatcher"], "file_open");
+        assert_eq!(detail["causal_ownership"], "unknown");
+        assert!(detail.get("wire_values").is_none());
+        assert!(
+            detail["candidate_interfaces"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        event.operation = OPERATION_NONE;
+        assert_eq!(
+            event.captured_detail(&inventory).unwrap()["classification"],
+            "unavailable"
+        );
+        event.hook_id = 999;
+        assert!(event.captured_detail(&inventory).is_err());
+    }
 
     fn frame(kind: u16, stream: u32, sequence: u64, monotonic_ns: u64, body: &[u8]) -> Vec<u8> {
         let mut frame = Vec::new();

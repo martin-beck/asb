@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const DIRECTORY: &str = "landlock-candidate-details";
+const HOOK_DIRECTORY: &str = "landlock-hook-details";
 const TURN_DIRECTORY: &str = "landlock-turn-details";
 const OPERATION_DIRECTORY: &str = "landlock-observed-operations";
 const PAGE_EVENTS: usize = 64;
@@ -255,6 +256,9 @@ pub(super) struct PageWriter {
 }
 
 impl PageWriter {
+    pub(super) fn hooks(directory: &Path) -> Result<Self, String> {
+        Self::new(directory, HOOK_DIRECTORY)
+    }
     pub(super) fn candidates(directory: &Path) -> Result<Self, String> {
         Self::new(directory, DIRECTORY)
     }
@@ -356,8 +360,10 @@ pub(crate) fn for_each_page_in(
     let name = manifest["directory"]
         .as_str()
         .ok_or("Landlock page directory missing")?;
-    if !matches!(name, DIRECTORY | TURN_DIRECTORY | OPERATION_DIRECTORY)
-        || manifest["schema_version"] != 1
+    if !matches!(
+        name,
+        DIRECTORY | HOOK_DIRECTORY | TURN_DIRECTORY | OPERATION_DIRECTORY
+    ) || manifest["schema_version"] != 1
         || expected_directory.is_some_and(|expected| expected != name)
     {
         return Err("invalid Landlock page manifest".into());
@@ -426,8 +432,10 @@ impl<'a> PageCursor<'a> {
         manifest: &'a Value,
         name: &'static str,
     ) -> Result<Self, String> {
-        if !matches!(name, DIRECTORY | TURN_DIRECTORY | OPERATION_DIRECTORY)
-            || manifest["directory"] != name
+        if !matches!(
+            name,
+            DIRECTORY | HOOK_DIRECTORY | TURN_DIRECTORY | OPERATION_DIRECTORY
+        ) || manifest["directory"] != name
             || manifest["schema_version"] != 1
             || manifest["pages"]
                 .as_array()
