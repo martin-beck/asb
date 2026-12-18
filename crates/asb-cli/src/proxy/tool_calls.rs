@@ -9,7 +9,7 @@ pub(crate) struct ToolCall {
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub id: Option<String>,
     pub arguments_present: bool,
     /// Exact proxy-observed wall-clock time at which the provider response was
