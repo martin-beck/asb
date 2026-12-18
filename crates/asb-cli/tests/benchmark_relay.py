@@ -307,6 +307,13 @@ class ForwardingTests(unittest.TestCase):
         relay.check()
         relay.close()
         self.assertEqual(relay.diagnostic()['connect_failures'], 0)
+        observation = relay.diagnostic()['observation']
+        self.assertEqual(observation['counts']['open_requests'], 6)
+        self.assertEqual(observation['counts']['connect_successes'], 6)
+        self.assertEqual(observation['counts']['guest_to_target_bytes_attempted'], len(payload) * 6)
+        self.assertEqual(observation['counts']['target_to_guest_bytes_attempted'], (len(payload) + len(b'after-half-close')) * 6)
+        self.assertFalse(observation['offline_proof'])
+        self.assertEqual(observation['target_or_proxy_egress'], 'unobserved')
         self.assertIsNotNone(relay.process.poll())
         self.assertFalse(relay.reader.is_alive())
         self.assertTrue(all(not worker.is_alive() for worker in relay.workers))
@@ -434,9 +441,31 @@ class ForwardingTests(unittest.TestCase):
         relay.close()
         diagnostic = relay.diagnostic()
         self.assertEqual(diagnostic['connect_failures'], 1)
+        self.assertEqual(diagnostic['observation']['counts']['open_requests'], 1)
+        self.assertEqual(diagnostic['observation']['counts']['connect_failures'], 1)
+        self.assertEqual(diagnostic['observation']['counts']['connect_successes'], 0)
         self.assertEqual(diagnostic['last_connect_target'], 0)
         self.assertEqual(diagnostic['last_connect_errno'], errno.ECONNREFUSED)
         self.assertNotIn(str(reserved.getsockname()[1]), json.dumps(diagnostic))
+
+    def test_observation_counter_saturation_is_reported(self):
+        relay = self.start([self.server.server_address])
+        with relay.lock:
+            relay.relay_counts['open_requests'] = (1 << 64) - 1
+        relay.observe('open_requests')
+        observation = relay.diagnostic()['observation']
+        self.assertEqual(observation['counts']['open_requests'], (1 << 64) - 1)
+        self.assertTrue(observation['counter_saturated'])
+
+    def test_failed_forward_still_counts_attempted_not_delivered_bytes(self):
+        from types import SimpleNamespace
+        relay = self.start([self.server.server_address])
+        connection = SimpleNamespace(recv=lambda _size: b'payload')
+        with patch.object(relay, 'send', side_effect=OSError('injected write failure')):
+            relay.upstream(987, {'socket': connection})
+        counts = relay.diagnostic()['observation']['counts']
+        self.assertEqual(counts['target_to_guest_bytes_attempted'], 7)
+        self.assertNotIn('bytes_delivered', counts)
 
     def test_cancellation_closes_host_connections_and_owned_relay(self):
         cancelled = threading.Event()
