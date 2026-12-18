@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 // The shared process gate accepts startup deadlines only from 5 to 60 seconds.
 const STARTUP: Duration = Duration::from_secs(5);
 const STOP: Duration = Duration::from_secs(3);
+// Detaching fentry BPF links can wait for an RCU tasks grace period.
+const PRODUCER_GRACE: Duration = Duration::from_secs(60);
 const PENDING: u8 = 0;
 const READY: u8 = 1;
 const RELEASED: u8 = 2;
@@ -124,7 +126,7 @@ impl Observer {
         };
         let policy = measurements::ProducerPolicy {
             stream_bytes: 64 * 1024 * 1024,
-            graceful: Some(STOP),
+            graceful: Some(PRODUCER_GRACE),
         };
         let mut collector = match Collector::spawn_with_startup_timeout_and_policy(
             "replay-observer",
