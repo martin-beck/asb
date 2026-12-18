@@ -1759,6 +1759,9 @@ impl Session {
         ) {
             write_cohort_release_receipt(session, target_sha256, "collector_released")?;
         }
+        if let Some(session) = context.measurements.as_deref() {
+            session.release_replay_observer();
+        }
         if let Err(error) = self.controller.send(
             &Request::Resume {
                 exec_id: &event["target"]["exec_id"],

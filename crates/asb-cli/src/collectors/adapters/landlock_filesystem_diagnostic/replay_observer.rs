@@ -17,6 +17,9 @@ pub(crate) struct Observer {
     output: PathBuf,
     owner: Arc<crate::output_lock::OutputLock>,
     attach_finished: bool,
+    release: Arc<std::sync::atomic::AtomicBool>,
+    abandon: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<Observer>>,
 }
 
 impl Observer {
@@ -28,6 +31,9 @@ impl Observer {
             output: output.into(),
             owner,
             attach_finished: false,
+            release: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            abandon: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            worker: None,
         }
     }
 
@@ -39,11 +45,34 @@ impl Observer {
             return;
         }
         self.target = Some(target);
+        let tools = session.tool_directory().map(Path::to_path_buf);
+        let sudo = session.collector_sudo_approved("landlock-core");
+        let mut worker = Self::new(&self.output, self.owner.clone());
+        worker.release = self.release.clone();
+        worker.abandon = self.abandon.clone();
+        self.reason = "attachment-pending";
+        match std::thread::Builder::new()
+            .name("asb-replay-observer".into())
+            .spawn(move || {
+                worker.attach_inner(tools.as_deref(), sudo, target);
+                worker
+            }) {
+            Ok(handle) => self.worker = Some(handle),
+            Err(_) => self.reason = "observer-worker-unavailable",
+        }
+    }
+
+    fn attach_inner(&mut self, tools: Option<&Path>, sudo: bool, target: ProcessIdentity) {
+        if self.target.is_some() {
+            self.reason = "multiple-targets-unavailable";
+            return;
+        }
+        self.target = Some(target);
         if !target.matches() {
             self.reason = "target-identity-unavailable";
             return;
         }
-        let Some(tools) = session.tool_directory() else {
+        let Some(tools) = tools else {
             self.reason = "tool-directory-unavailable";
             return;
         };
@@ -61,7 +90,7 @@ impl Observer {
         }
         // Reuse only a sudo route already approved during collector preflight.
         // Otherwise try ambient capabilities without prompting or probing sudo.
-        let mut launch = if session.collector_sudo_approved("landlock-core") {
+        let mut launch = if sudo {
             let mut launch = crate::launch::ProcessLaunch::new("sudo");
             launch.arg("-n").arg("--").arg(executable);
             launch
@@ -119,8 +148,23 @@ impl Observer {
                 .and_then(|bytes| core_protocol::startup_ready(&bytes))
             {
                 Ok(true) if target.matches() => {
-                    self.reason = "attached";
-                    self.attach_finished = true;
+                    let stopped = std::fs::read_to_string(format!("/proc/{}/status", target.pid))
+                        .ok()
+                        .is_some_and(|status| {
+                            status.lines().any(|line| {
+                                line.starts_with("State:")
+                                    && matches!(line.split_whitespace().nth(1), Some("T" | "t"))
+                            })
+                        });
+                    if self.release.load(std::sync::atomic::Ordering::Acquire)
+                        || !stopped
+                        || !target.matches()
+                    {
+                        self.reason = "attachment-after-release";
+                    } else {
+                        self.reason = "attached";
+                        self.attach_finished = true;
+                    }
                     break;
                 }
                 Ok(true) => {
@@ -145,7 +189,40 @@ impl Observer {
         self.collector = Some(collector);
     }
 
+    pub(crate) fn release(&self) {
+        self.release
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn finish(&mut self) {
+        self.release();
+        if let Some(worker) = self.worker.take() {
+            let deadline = Instant::now() + STARTUP + STOP;
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if worker.is_finished() {
+                match worker.join() {
+                    Ok(mut worker) => worker.finish(),
+                    Err(_) => {
+                        let _ = measurements::write_json(
+                            &self.output.join("replay-agent-network-observation.json"),
+                            &unavailable("observer-worker-panicked"),
+                        );
+                    }
+                }
+                return;
+            }
+            self.abandon
+                .store(true, std::sync::atomic::Ordering::Release);
+            let _ = measurements::write_json(
+                &self.output.join("replay-agent-network-observation.json"),
+                &unavailable("observer-worker-settlement-unavailable"),
+            );
+            // The already-running worker owns the output lock and producer.
+            // Dropping its handle detaches it; it cannot change the receipt.
+            return;
+        }
         let mut receipt = unavailable(if self.reason == "attached" {
             "capture-or-settlement-unavailable"
         } else {
@@ -237,6 +314,17 @@ impl Observer {
         receipt["pre_release_attachment"] = json!(self.attach_finished);
         receipt["shutdown_boundary"] = json!("unproven");
         Ok(receipt)
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        if self.abandon.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(mut collector) = self.collector.take()
+        {
+            collector.producer.request_stop();
+            let _ = collector.stop_optional_before(Instant::now() + STOP, self.owner.clone());
+        }
     }
 }
 
@@ -350,5 +438,38 @@ mod tests {
             capture.freeze().unwrap();
             assert!(observer.analyze(&capture).is_err());
         }
+    }
+
+    #[test]
+    fn pending_worker_cannot_delay_release_and_keeps_custody() {
+        let directory = Directory::new();
+        let owner = Arc::new(
+            crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
+        );
+        let mut observer = Observer::new(&directory.0, owner);
+        let mut worker = Observer::new(&directory.0, observer.owner.clone());
+        worker.release = observer.release.clone();
+        let (ready, proceed) = std::sync::mpsc::channel();
+        observer.worker = Some(std::thread::spawn(move || {
+            proceed.recv().unwrap();
+            worker.reason = if worker.release.load(std::sync::atomic::Ordering::Acquire) {
+                "attachment-after-release"
+            } else {
+                "attached"
+            };
+            worker
+        }));
+        let started = Instant::now();
+        observer.release();
+        assert!(started.elapsed() < Duration::from_millis(100));
+        ready.send(()).unwrap();
+        observer.finish();
+        let receipt: Value = serde_json::from_slice(
+            &std::fs::read(directory.0.join("replay-agent-network-observation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["reason"], "attachment-after-release");
+        assert!(receipt["hooks"].is_null());
+        assert_eq!(receipt["offline_proof"], false);
     }
 }

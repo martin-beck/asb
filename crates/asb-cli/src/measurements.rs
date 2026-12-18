@@ -615,9 +615,6 @@ pub struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(mut observer) = self.replay_observer.take() {
-            observer.finish();
-        }
         // An early runner error (for example, an incomplete replay cassette)
         // must not orphan process-scoped collectors. `finish` takes ownership
         // of the collector list, so this only handles paths that return before
@@ -643,6 +640,9 @@ impl Drop for Session {
                 .stop_before_with_owner(deadline, Some(self._directory_owner.clone()));
         }
         self.collectors.clear();
+        if let Some(mut observer) = self.replay_observer.take() {
+            observer.finish();
+        }
         if self.run_started && !self.run_finishing {
             let _ = write_json(&self.dir.join("lifecycle.json"), &self.lifecycle);
         }
@@ -1321,6 +1321,12 @@ impl Session {
         }
     }
 
+    pub(crate) fn release_replay_observer(&self) {
+        if let Some(observer) = &self.replay_observer {
+            observer.release();
+        }
+    }
+
     /// Attach collectors to the selected child after it has been spawned.
     pub fn attach_pid(&mut self, pid: u32) -> Result<(), String> {
         self.measurement_guardian = None;
@@ -1430,9 +1436,6 @@ impl Session {
 
     /// Finish collectors and write the run record and aggregate summary.
     pub fn finish<'a>(mut self, measurement: RunMeasurement<'a>) -> Result<(), String> {
-        if let Some(mut observer) = self.replay_observer.take() {
-            observer.finish();
-        }
         let mut errors = Vec::new();
         let mut observe = |result: Result<(), String>| {
             if let Err(error) = result {
@@ -1440,6 +1443,9 @@ impl Session {
             }
         };
         observe(self.stop_collector_processes(false));
+        if let Some(mut observer) = self.replay_observer.take() {
+            observer.finish();
+        }
         observe(self.process_stopped_collectors());
         observe(write_json(
             &self.dir.join("tool-calls.json"),
@@ -1506,6 +1512,9 @@ impl Session {
         let mut errors = Vec::new();
         if let Err(error) = self.stop_collector_processes(false) {
             errors.push(error);
+        }
+        if let Some(mut observer) = self.replay_observer.take() {
+            observer.finish();
         }
         let cleanup_unconfirmed = self.stopped_collectors.iter().any(|stopped| {
             let completion = &stopped.completion;
