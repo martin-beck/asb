@@ -2858,6 +2858,28 @@ mod tests {
     }
 
     #[test]
+    fn replay_network_snapshot_write_failure_does_not_change_success() {
+        let root = test_root();
+        let cassette = cassette(&root);
+        let session = Session::start(Mode::Replay, &cassette, None, false, &root).unwrap();
+        let scratch = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.join("cassette.jsonl").is_file())
+            .expect("owned replay scratch directory");
+        std::fs::create_dir(scratch.join("cassette.jsonl.network-observation.json")).unwrap();
+        let body = r#"{"model":"m","messages":[{"content":"work in <asb-workspace>"}],"tools":[{"type":"function"}]}"#;
+        assert!(request(&session, body).contains("200 OK"));
+        session.stop().unwrap();
+        let receipt = std::fs::read(&replay_success_receipts(&root)[0]).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(value["network_observation"]["status"], "unavailable");
+        assert!(value["network_observation"]["requests"].is_null());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn replay_success_receipt_is_not_published_for_rejected_or_unconsumed_requests() {
         let root = test_root();
         let cassette = cassette(&root);
