@@ -41,6 +41,19 @@ connections through those Docker networks, but does not by itself prove that
 all tools were captured, that all filesystem effects are covered, or that a
 configured loopback service cannot itself reach another network.
 
+When a replay has a measurement session and a verified stopped agent root,
+ASB attempts a separate best-effort, bounded Landlock CO-RE observation before
+release. It uses the project-local helper with ambient capabilities or an
+already-approved noninteractive Landlock collector sudo route; it does not
+request additional elevation. It never makes replay success depend on observer
+startup or settlement. The observer adds a helper process and a bounded raw
+capture (up to 64 MiB per stream), so its overhead can affect measurements. The
+private `replay-agent-network-observation.json` is unavailable if the helper,
+permissions, attachment, or valid final capture are missing. Even a partial
+receipt covers only Landlock-relevant hooks in the admitted agent tree; proxy
+roots, unrelated processes and other network paths are unobserved, and the
+helper shutdown boundary is not independently proven. It is not offline proof.
+
 For successful built-in provider replays, the private replay-success receipt
 also carries bounded counts of requests received by the tape proxy and calls
 to its upstream-fetch path. Counts are best-effort snapshots with a timestamp;

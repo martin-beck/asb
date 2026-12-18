@@ -6,6 +6,47 @@ use serde_json::{Value, json};
 
 struct Fixture(PathBuf);
 
+#[test]
+fn optional_replay_observer_missing_helper_does_not_gate_verified_target() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session();
+    session.enable_replay_observer();
+    let root = ProcessIdentity::read(std::process::id()).unwrap();
+    session
+        .attach_isolated_pid(root.pid, root.start_time_ticks)
+        .unwrap();
+    assert_eq!(session.measurement_target(), Some(root));
+    drop(session);
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(fixture.0.join("replay-agent-network-observation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["status"], "unavailable");
+    assert_eq!(receipt["reason"], "tool-directory-unavailable");
+    assert!(receipt["integrity"].is_null());
+    assert_eq!(receipt["offline_proof"], false);
+}
+
+#[test]
+fn optional_replay_observer_rejects_stale_root_and_preserves_no_false_counts() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session();
+    session.enable_replay_observer();
+    let root = ProcessIdentity::read(std::process::id()).unwrap();
+    session.attach_replay_observer(ProcessIdentity {
+        start_time_ticks: root.start_time_ticks + 1,
+        ..root
+    });
+    drop(session);
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(fixture.0.join("replay-agent-network-observation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["reason"], "target-identity-unavailable");
+    assert!(receipt["hooks"].is_null());
+    assert_eq!(receipt["proxy_roots"], "unobserved");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn native_principal_attachment_rejects_unowned_or_changed_guardian_bindings() {

@@ -219,6 +219,9 @@ impl<'a> ConfiguredAttempt<'a> {
             measurement_session.as_mut(),
         );
         if let Some(session) = measurement_session.as_mut() {
+            if options.replay_selection(&config.agent).is_some() {
+                session.enable_replay_observer();
+            }
             if config.runtime.perf_record_scope
                 == crate::runtime::settings::PerfRecordScope::CpuWide
             {
