@@ -43,8 +43,9 @@ configured loopback service cannot itself reach another network.
 
 For successful built-in provider replays, the private replay-success receipt
 also carries bounded counts of requests received by the tape proxy and calls
-to its upstream-fetch path. Missing or malformed counters are unavailable,
-not zero. These application-path counters do not observe proxy descendants,
+to its upstream-fetch path. Counts are best-effort snapshots with a timestamp;
+the interval after the snapshot remains unknown. Missing or malformed counters
+are unavailable, not zero. These application-path counters do not observe proxy descendants,
 kernel network activity or any external proxy, and cannot prove that replay
 was offline. Failed or incomplete replays do not publish a success receipt.
 

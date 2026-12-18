@@ -748,6 +748,15 @@ function observeNetwork(key) {
   else networkObservation[key] += 1;
 }
 const progressPath = `${cassette}.progress.json`;
+const networkObservationPath = `${cassette}.network-observation.json`;
+function saveNetworkObservation() {
+  if (mode !== "replay") return;
+  try {
+    writeFileSync(networkObservationPath, JSON.stringify({
+      schema_version: 1, ...networkObservation, snapshot_unix_ms: Date.now(),
+    }), { encoding: "utf8", mode: 0o600 });
+  } catch { /* Observability never controls replay. */ }
+}
 function writeProgress() {
   if (mode === "replay") {
     try { writeFileSync(progressPath, JSON.stringify({
@@ -755,7 +764,6 @@ function writeProgress() {
       consumed: cursor,
       total: interactions.length,
       rejected,
-      network_observation: networkObservation,
       ignored_mismatches: ignoredMismatchCount,
       ...(discoveryPath ? {normalizer_exploration: {progressed:discoveredNormalizers.filter(candidate => candidate.progressed).length, progressed_sequences:discoveredNormalizers.filter(candidate => candidate.progressed).map(candidate => candidate.sequence), promoted:discoveryStorePromoted, failures:discoveryStoreFailures, catalog_failures:discoveryCatalogFailures, limit_reached:discoveryLimitReached}} : {}),
       unrequested_optional_probes: deferredProbes.length,
@@ -1290,6 +1298,7 @@ async function handle(request, response, recording) {
 
 const server = http.createServer((request, response) => {
   observeNetwork("requests");
+  saveNetworkObservation();
   const observation = requestTracing.begin();
   let observationSettled = false;
   const settleObservation = (reason) => {

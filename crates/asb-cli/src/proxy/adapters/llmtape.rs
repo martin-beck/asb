@@ -1663,12 +1663,23 @@ impl Scratch {
             directory.unwrap_or_else(|| self.path.parent().unwrap_or_else(|| Path::new(".")));
         prepare_receipt_directory(directory)?;
         let destination = directory.join(format!("{}.replay-success.json", name.to_string_lossy()));
-        let network = progress
-            .get("network_observation")
+        // This is a separate best-effort snapshot: failure never affects the
+        // replay receipt, and a crash or later write failure leaves an unknown tail.
+        let network_snapshot =
+            std::fs::read(self.path.join("cassette.jsonl.network-observation.json"))
+                .ok()
+                .filter(|bytes| bytes.len() <= 4096)
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let network = network_snapshot
+            .as_ref()
             .and_then(|value| {
+                if value.get("schema_version")?.as_u64()? != 1 {
+                    return None;
+                }
                 let requests = value.get("requests")?.as_u64()?;
                 let upstream = value.get("upstream_fetch_attempts")?.as_u64()?;
                 let saturated = value.get("saturated")?.as_bool()?;
+                let snapshot = value.get("snapshot_unix_ms")?.as_u64()?;
                 if requests > 9_007_199_254_740_991 || upstream > 9_007_199_254_740_991 {
                     return None;
                 }
@@ -1678,6 +1689,8 @@ impl Scratch {
                     "requests": requests,
                     "upstream_fetch_attempts": upstream,
                     "counter_saturated": saturated,
+                    "snapshot_unix_ms": snapshot,
+                    "tail_after_snapshot": "unknown",
                     "proxy_descendants_and_kernel_activity": "unobserved",
                     "external_proxy_and_provider": "unobserved",
                     "offline_proof": false,
@@ -2593,6 +2606,8 @@ mod tests {
                 "network_observation":{
                     "status":"partial","scope":"embedded-llmtape-proxy-application-path-only",
                     "requests":1,"upstream_fetch_attempts":0,"counter_saturated":false,
+                    "snapshot_unix_ms":serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["network_observation"]["snapshot_unix_ms"],
+                    "tail_after_snapshot":"unknown",
                     "proxy_descendants_and_kernel_activity":"unobserved",
                     "external_proxy_and_provider":"unobserved","offline_proof":false
                 }
@@ -2795,6 +2810,14 @@ mod tests {
             let progress = serde_json::json!({"schema_version":2,"consumed":1,"total":1,
                 "rejected":0,"ignored_mismatches":0,"unrequested_optional_probes":0,
                 "network_observation":network});
+            let mut network = network;
+            network["schema_version"] = 1.into();
+            network["snapshot_unix_ms"] = 123.into();
+            std::fs::write(
+                scratch.path.join("cassette.jsonl.network-observation.json"),
+                network.to_string(),
+            )
+            .unwrap();
             let receipt = scratch.retain_replay_success(&progress, None).unwrap();
             let text = std::fs::read_to_string(&receipt).unwrap();
             let value: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -2810,6 +2833,28 @@ mod tests {
             drop(scratch);
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn replay_network_snapshot_includes_final_invalid_control_request() {
+        let root = test_root();
+        let cassette = cassette(&root);
+        let session = Session::start(Mode::Replay, &cassette, None, false, &root).unwrap();
+        let body = r#"{"model":"m","messages":[{"content":"work in <asb-workspace>"}],"tools":[{"type":"function"}]}"#;
+        assert!(request(&session, body).contains("200 OK"));
+        assert!(
+            request_to(&session, "/v1/__asb_native_tool_consumed", "{}")
+                .contains("400 Bad Request")
+        );
+        session.stop().unwrap();
+        let receipt = std::fs::read(&replay_success_receipts(&root)[0]).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(value["network_observation"]["requests"], 2);
+        assert_eq!(
+            value["network_observation"]["tail_after_snapshot"],
+            "unknown"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
