@@ -236,7 +236,10 @@ The loader is required to report a matrix for every declared implementation
 hook: `attached`, `unsupported`, `attach-failed`, `verifier-rejected`, or
 `unqualified`. It may publish `observed-complete` only when every matrix entry
 is `attached`, all completion counters are zero, root-clock proof matches the
-agent turn clock, and the reader has drained after all programs detached.
+agent turn clock, and an independently qualified common shutdown boundary and
+callback-quiescence witness precede the final drain. Sequential detach and an
+empty reader do not supply that witness. The current implementation does not
+publish `observed-complete`.
 
 Qualification runs in the owned latest-kernel VM, not on a developer host.
 The VM receipt must exercise each interface family, a child-only operation,
@@ -244,6 +247,58 @@ threaded operations, exec/de-thread handling, a time-namespace child,
 boundary-crossing operations, forced ring/correlation pressure, and malformed
 frame rejection. Independent review must inspect both the object/helper source
 and that receipt before the collector is called complete.
+
+## Proposed shutdown qualification
+
+The present stream format has no qualified common cutoff or callback barrier.
+The native process gate can provide a descendant-quiescence receipt, but only
+for a successful gated execution; a direct child exit, an error path, or a
+missing receipt is not equivalent. In addition, `file_send_sigiotask` can run
+in a delivery task outside the owned agent tree. A gate receipt by itself does
+not settle such asynchronous callbacks. The current helper destroys links one
+at a time, drains the ring, and reads maps and counters; this ordering can miss
+events near shutdown and is deliberately reported as partial.
+
+A future implementation needs a versioned, independently verifiable witness
+with the following properties. These are requirements to qualify a design, not
+claims about the existing helper or about Linux APIs on every kernel version.
+
+1. Establish the measured execution envelope and its clock. Carry the gate's
+   verified tree-quiescence receipt into collector finalization when available;
+   otherwise mark the witness unavailable. Keep its scope separate from
+   callback completion and from unsupported hook coverage.
+2. Establish one kernel-observed cutoff shared by all hook entry paths,
+   including async owner lookup and lifecycle callbacks. Define whether an
+   operation belongs to the interval by entry, exit, or a retained crossing
+   class. Do not silently drop a paired exit whose entry predates the cutoff.
+   Record the cutoff and its clock domain in a versioned receipt.
+3. Demonstrate a synchronization mechanism that accounts for callbacks
+   already executing or admitted concurrently with cutoff publication,
+   including callbacks on other CPUs and async delivery tasks. A counter read
+   of zero, an empty ring, a sleep, or ordinary userspace memory barrier alone
+   does not establish that no earlier callback can subsequently enter or
+   publish. For every supported attachment type and kernel, identify the
+   documented kernel guarantee or source-backed, version-qualified barrier;
+   if it cannot be proven or fails, retain partial status.
+4. After the barrier, settle or explicitly retain pre-cutoff in-flight pairs,
+   detach all links, drain the ring, and snapshot integrity and lifecycle maps.
+   Enforce bounded waits and report timeout, unsupported barrier, counter
+   overflow, ring loss, malformed ordering, and callback-after-barrier as
+   failures of qualification. Never convert unknown evidence to zero.
+5. Bind the receipt to the capture, root lifetime, attachment inventory and
+   execution clock. Decoders must reject malformed, reordered, duplicate,
+   inconsistent, or unsupported-version receipts, while legacy captures
+   continue to report the shutdown boundary as unproven.
+
+Before enabling any completeness claim, qualify the exact implementation in
+the isolated KVM guest. Exercise simultaneous callbacks on multiple CPUs,
+nested entry/exit pairs, signals delivered by an external task, fork/exec/exit,
+pre-cutoff entries returning after cutoff, process termination and cleanup
+failure, asynchronous teardown, delayed ring delivery, buffer loss, and forced
+barrier timeout. Compare retained counts and intervals with independent kernel
+and userspace witnesses, and test that every missing or contradictory witness
+remains partial. Independent review must cover the selected kernel source and
+attachment semantics as well as the loader, protocol decoder and actual run.
 
 ## Enumerated interface elements
 
