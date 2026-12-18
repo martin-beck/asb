@@ -126,8 +126,13 @@ impl Event {
             "classification":classification,
             "classification_reason":reason,"candidate_interfaces":interfaces,
             "operation_attributes":operation.as_ref().map(Operation::safe_attributes),
-            "source_context":if self.operation == OPERATION_ASYNC_SIGNAL {
+            "source_context":if self.operation == OPERATION_ASYNC_SIGNAL
+                && self.hook_id == 22 && self.pid != 0 && self.tid != 0 && self.start_ticks != 0
+                && self.values[1] != 0 && self.values[1] <= self.entry_ns {
                 serde_json::json!({"kind":"registered-file-owner", "registered_kernel_ns":self.values[1], "actor_is_owner_not_delivery_task":true})
+            } else if self.operation == OPERATION_ASYNC_SIGNAL || self.hook_id == 22
+                || self.pid == 0 || self.tid == 0 || self.start_ticks == 0 {
+                serde_json::json!({"kind":"unavailable"})
             } else { serde_json::json!({"kind":"admitted-agent-tree"}) },
             "result_semantics":if matches!(self.hook_id, 31 | 37) {"memory-allocation-accounting"} else {"generic-security-dispatcher"},
             "causal_ownership":"unknown"
@@ -977,6 +982,54 @@ mod tests {
         assert!(!detail.to_string().contains("4886718345"));
         event.hook_id = 999;
         assert!(event.captured_detail(&inventory).is_err());
+    }
+
+    #[test]
+    fn captured_hook_details_require_valid_async_owner_provenance() {
+        let inventory = Inventory::bundled().unwrap();
+        let mut event = Event {
+            stream: 0,
+            sequence: 1,
+            monotonic_ns: 31,
+            hook_id: 22,
+            outcome: 0,
+            pid: 10,
+            tid: 11,
+            start_ticks: 12,
+            entry_ns: 20,
+            exit_ns: 30,
+            operation: OPERATION_ASYNC_SIGNAL,
+            values: [0, 19, 0, 0],
+        };
+        assert_eq!(
+            event.captured_detail(&inventory).unwrap()["source_context"]["kind"],
+            "registered-file-owner"
+        );
+        for timestamp in [0, 21] {
+            event.values[1] = timestamp;
+            assert_eq!(
+                event.captured_detail(&inventory).unwrap()["source_context"]["kind"],
+                "unavailable"
+            );
+        }
+        event.values[1] = 19;
+        event.pid = 0;
+        assert_eq!(
+            event.captured_detail(&inventory).unwrap()["source_context"]["kind"],
+            "unavailable"
+        );
+        event.pid = 10;
+        event.hook_id = 1;
+        assert_eq!(
+            event.captured_detail(&inventory).unwrap()["source_context"]["kind"],
+            "unavailable"
+        );
+        event.hook_id = 22;
+        event.operation = OPERATION_NONE;
+        assert_eq!(
+            event.captured_detail(&inventory).unwrap()["source_context"]["kind"],
+            "unavailable"
+        );
     }
 
     fn frame(kind: u16, stream: u32, sequence: u64, monotonic_ns: u64, body: &[u8]) -> Vec<u8> {
