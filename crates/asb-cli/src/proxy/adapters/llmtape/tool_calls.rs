@@ -33,11 +33,20 @@ pub(crate) fn from_cassette(path: &Path) -> Option<Vec<ToolCall>> {
             .map(u128::from);
         if let Ok(value) = serde_json::from_str::<Value>(response) {
             collect_complete_call_identities(&value, &mut identities);
+        } else if let Some(items) = complete_chat_stream(response) {
+            for item in items.values() {
+                count_call_identity(item, &mut identities);
+            }
         } else if let Some(items) = complete_responses_stream(response) {
             for item in items.values() {
                 count_call_identity(item, &mut identities);
             }
+        } else if complete_tool_free_chat_stream(response) {
+            // A fully framed response without calls cannot hide an identity.
         } else {
+            // Unverified streaming framing can hide a duplicate identity in
+            // another event, so no cassette-wide uniqueness claim is safe.
+            identities_complete = false;
             let mut saw_data = false;
             for line in response
                 .lines()
@@ -113,6 +122,20 @@ fn collect_response(
         }
         return;
     }
+    if let Some(items) = complete_chat_stream(response) {
+        for item in items.values() {
+            record(
+                item,
+                "tool_call",
+                timestamp,
+                following,
+                false,
+                &mut response_call_ids,
+                calls,
+            );
+        }
+        return;
+    }
     if let Some(items) = complete_responses_stream(response) {
         for item in items.values() {
             record(
@@ -153,6 +176,247 @@ fn collect_response(
     }
 }
 
+#[derive(Default)]
+struct ChatCall {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+    has_arguments: bool,
+    is_function: bool,
+}
+
+fn complete_tool_free_chat_stream(response: &str) -> bool {
+    let mut ended = false;
+    let mut event_data = false;
+    let mut response_id: Option<String> = None;
+    let mut choices = BTreeMap::<u64, Option<String>>::new();
+    let mut terminal_usage = HashSet::new();
+    for line in response.lines() {
+        if line.is_empty() {
+            event_data = false;
+            continue;
+        }
+        if line.starts_with(":") {
+            continue;
+        }
+        if event_data || ended {
+            return false;
+        }
+        event_data = true;
+        let Some(line) = line.strip_prefix("data:").map(str::trim) else {
+            return false;
+        };
+        if line == "[DONE]" {
+            ended = true;
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        if value.get("object").and_then(Value::as_str) != Some("chat.completion.chunk")
+            || contains_tool_call(&value)
+        {
+            return false;
+        }
+        let Some(id) = value.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        if id.is_empty() || id.len() > 256 || response_id.as_deref().is_some_and(|old| old != id) {
+            return false;
+        }
+        response_id.get_or_insert_with(|| id.to_owned());
+        let Some(items) = value.get("choices").and_then(Value::as_array) else {
+            return false;
+        };
+        for choice in items {
+            let Some(index) = choice.get("index").and_then(Value::as_u64) else {
+                return false;
+            };
+            if choices.len() >= MAX_EVENTS && !choices.contains_key(&index) {
+                return false;
+            }
+            let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+                return false;
+            };
+            let state = choices.entry(index).or_default();
+            if let Some(previous) = state.as_deref() {
+                let repeats_terminal = choice.get("finish_reason").and_then(Value::as_str)
+                    == Some(previous)
+                    && value.get("usage").is_some_and(Value::is_object)
+                    && delta.iter().all(|(name, value)| {
+                        matches!(name.as_str(), "content" | "reasoning")
+                            && (value.is_null() || value.as_str() == Some(""))
+                            || name == "role" && value.as_str() == Some("assistant")
+                    });
+                if !repeats_terminal || !terminal_usage.insert(index) {
+                    return false;
+                }
+                continue;
+            }
+            if let Some(reason) = choice.get("finish_reason").filter(|value| !value.is_null()) {
+                let Some(reason) = reason.as_str() else {
+                    return false;
+                };
+                if !matches!(reason, "stop" | "length" | "content_filter") {
+                    return false;
+                }
+                *state = Some(reason.to_owned());
+            }
+        }
+    }
+    ended && !choices.is_empty() && choices.values().all(Option::is_some)
+}
+
+/// Accept only a completed Chat Completions stream with unique, fully
+/// reconstructed calls. An ambiguous stream remains useful for counting, but
+/// never supplies identities for cross-source attribution.
+fn complete_chat_stream(response: &str) -> Option<BTreeMap<(u64, u64), Value>> {
+    const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
+    let mut calls = BTreeMap::<(u64, u64), ChatCall>::new();
+    let mut choices = BTreeMap::<u64, Option<String>>::new();
+    let mut response_id: Option<String> = None;
+    let mut ended = false;
+    let mut event_data = false;
+    let mut usage_terminal_choices = HashSet::new();
+    for line in response.lines() {
+        if line.is_empty() {
+            event_data = false;
+            continue;
+        }
+        if line.starts_with(":") {
+            continue;
+        }
+        // Accept one JSON data field per SSE event only; other framing is
+        // countable but cannot supply trusted identities.
+        if event_data {
+            return None;
+        }
+        event_data = true;
+        let line = line.strip_prefix("data:")?.trim();
+        if line == "[DONE]" {
+            if ended {
+                return None;
+            }
+            ended = true;
+            continue;
+        }
+        if ended {
+            return None;
+        }
+        let value: Value = serde_json::from_str(line).ok()?;
+        if value.get("object").and_then(Value::as_str) != Some("chat.completion.chunk") {
+            return None;
+        }
+        let id = value.get("id")?.as_str()?;
+        if id.is_empty() || id.len() > 256 || response_id.as_deref().is_some_and(|old| old != id) {
+            return None;
+        }
+        response_id.get_or_insert_with(|| id.to_owned());
+        for choice in value.get("choices")?.as_array()? {
+            let index = choice.get("index")?.as_u64()?;
+            if choices.len() >= MAX_EVENTS && !choices.contains_key(&index) {
+                return None;
+            }
+            let state = choices.entry(index).or_default();
+            let delta = choice.get("delta")?.as_object()?;
+            if let Some(previous) = state.as_deref() {
+                let repeats_terminal = choice.get("finish_reason").and_then(Value::as_str)
+                    == Some(previous)
+                    && value.get("usage").is_some_and(Value::is_object)
+                    && delta.iter().all(|(name, value)| {
+                        matches!(name.as_str(), "content" | "reasoning")
+                            && (value.is_null() || value.as_str() == Some(""))
+                            || name == "role" && value.as_str() == Some("assistant")
+                    });
+                if repeats_terminal {
+                    if !usage_terminal_choices.insert(index) {
+                        return None;
+                    }
+                    continue;
+                }
+                return None;
+            }
+            if delta.contains_key("function_call") {
+                return None;
+            }
+            if let Some(values) = delta.get("tool_calls") {
+                for value in values.as_array()? {
+                    let tool_index = value.get("index")?.as_u64()?;
+                    let key = (index, tool_index);
+                    if calls.len() >= MAX_EVENTS && !calls.contains_key(&key) {
+                        return None;
+                    }
+                    let call = calls.entry(key).or_default();
+                    if let Some(id) = value.get("id") {
+                        let id = id.as_str()?;
+                        if id.is_empty() || id.len() > 256 || call.id.is_some() {
+                            return None;
+                        }
+                        call.id = Some(id.to_owned());
+                    }
+                    if let Some(kind) = value.get("type") {
+                        if kind.as_str()? != "function" || call.is_function {
+                            return None;
+                        }
+                        call.is_function = true;
+                    }
+                    if let Some(function) = value.get("function") {
+                        let function = function.as_object()?;
+                        if let Some(name) = function.get("name") {
+                            let name = name.as_str()?;
+                            if name.is_empty() || name.len() > 256 || call.name.is_some() {
+                                return None;
+                            }
+                            call.name = Some(name.to_owned());
+                        }
+                        if let Some(arguments) = function.get("arguments") {
+                            let arguments = arguments.as_str()?;
+                            if call.arguments.len().checked_add(arguments.len())?
+                                > MAX_ARGUMENT_BYTES
+                            {
+                                return None;
+                            }
+                            call.arguments.push_str(arguments);
+                            call.has_arguments = true;
+                        }
+                    }
+                }
+            }
+            if let Some(reason) = choice.get("finish_reason").filter(|value| !value.is_null()) {
+                let reason = reason.as_str()?;
+                if reason.is_empty() {
+                    return None;
+                }
+                *state = Some(reason.to_owned());
+            }
+        }
+    }
+    if !ended || choices.is_empty() || choices.values().any(Option::is_none) || calls.is_empty() {
+        return None;
+    }
+    let mut ids = HashSet::new();
+    let mut result = BTreeMap::new();
+    for (key, call) in calls {
+        let id = call.id?;
+        let name = call.name?;
+        let arguments = serde_json::from_str::<Value>(&call.arguments).ok()?;
+        if !call.is_function
+            || !call.has_arguments
+            || !ids.insert(id.clone())
+            || choices.get(&key.0)?.as_deref() != Some("tool_calls")
+            || !arguments.is_object()
+        {
+            return None;
+        }
+        result.insert(
+            key,
+            serde_json::json!({"id":id,"type":"function",
+            "function":{"name":name,"arguments":arguments}}),
+        );
+    }
+    Some(result)
+}
+
 /// Verify each Responses function call across its added, done and final items.
 fn complete_responses_stream(response: &str) -> Option<BTreeMap<u64, Value>> {
     let mut added = BTreeMap::new();
@@ -160,11 +424,20 @@ fn complete_responses_stream(response: &str) -> Option<BTreeMap<u64, Value>> {
     let mut final_output = None;
     let mut completed = false;
     let mut ended = false;
-    for line in response
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-    {
-        let line = line.trim();
+    let mut event_data = false;
+    for line in response.lines() {
+        if line.is_empty() {
+            event_data = false;
+            continue;
+        }
+        if line.starts_with(":") {
+            continue;
+        }
+        if event_data {
+            return None;
+        }
+        event_data = true;
+        let line = line.strip_prefix("data:")?.trim();
         if line == "[DONE]" {
             if ended || !completed {
                 return None;
@@ -655,6 +928,209 @@ mod tests {
             .iter()
             .map(|event| format!("data: {event}\n\n"))
             .collect()
+    }
+
+    fn chat_events() -> Vec<Value> {
+        let chunk = |delta: Value, finish: Value| {
+            serde_json::json!({
+                "id":"response-1", "object":"chat.completion.chunk",
+                "choices":[{"index":0,"delta":delta,"finish_reason":finish}]
+            })
+        };
+        vec![
+            chunk(
+                serde_json::json!({"tool_calls":[
+                    {"index":0,"id":"call-a","type":"function","function":{"name":"read","arguments":"{"}},
+                    {"index":1,"id":"call-b","type":"function","function":{"name":"write","arguments":"{"}}
+                ]}),
+                Value::Null,
+            ),
+            chunk(
+                serde_json::json!({"tool_calls":[
+                    {"index":1,"function":{"arguments":"}"}},
+                    {"index":0,"function":{"arguments":"}"}}
+                ]}),
+                Value::Null,
+            ),
+            chunk(serde_json::json!({}), "tool_calls".into()),
+            serde_json::json!({"id":"response-1", "object":"chat.completion.chunk",
+                "choices":[{"index":0,"delta":{"content":"","role":"assistant"},
+                    "finish_reason":"tool_calls"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":2}}),
+        ]
+    }
+
+    #[test]
+    fn chat_stream_reconstructs_interleaved_calls_for_keyed_join() {
+        let body = format!("{}data: [DONE]\n\n", stream(&chat_events()));
+        let path = std::env::temp_dir().join(format!(
+            "asb-chat-stream-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::write(
+            &path,
+            serde_json::json!({"response":{"body":body}}).to_string(),
+        )
+        .unwrap();
+        let calls = from_cassette(&path).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id.as_deref(), Some("call-a"));
+        assert_eq!(calls[1].id.as_deref(), Some("call-b"));
+        assert_eq!(calls[0].name.as_deref(), Some("read"));
+        assert_eq!(calls[1].name.as_deref(), Some("write"));
+        assert!(!serde_json::to_string(&calls).unwrap().contains("call-a"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn chat_stream_rejects_truncation_ambiguity_and_inconsistent_identity() {
+        let original = chat_events();
+        let mut cases = vec![
+            stream(&original),
+            format!("{}data: [DONE]\n\n", stream(&original[..2])),
+        ];
+        let mut duplicate_id = original.clone();
+        duplicate_id[0]["choices"][0]["delta"]["tool_calls"][1]["id"] = "call-a".into();
+        cases.push(format!("{}data: [DONE]\n\n", stream(&duplicate_id)));
+        let mut conflicting_id = original.clone();
+        conflicting_id[1]["choices"][0]["delta"]["tool_calls"][1]["id"] = "other".into();
+        cases.push(format!("{}data: [DONE]\n\n", stream(&conflicting_id)));
+        let mut response_changed = original.clone();
+        response_changed[1]["id"] = "different-response".into();
+        cases.push(format!("{}data: [DONE]\n\n", stream(&response_changed)));
+        let mut invalid_arguments = original.clone();
+        invalid_arguments[1]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] =
+            "invalid".into();
+        cases.push(format!("{}data: [DONE]\n\n", stream(&invalid_arguments)));
+        let mut wrong_finish = original.clone();
+        wrong_finish[2]["choices"][0]["finish_reason"] = "stop".into();
+        cases.push(format!("{}data: [DONE]\n\n", stream(&wrong_finish)));
+        cases.push(format!(
+            "{}data: not-json\n\ndata: [DONE]\n\n",
+            stream(&original)
+        ));
+        cases.push(format!(
+            "{}data: [DONE]\n\ndata: [DONE]\n\n",
+            stream(&original)
+        ));
+        cases.push(format!(
+            "{} data: {{}}\n\ndata: [DONE]\n\n",
+            stream(&original)
+        ));
+        cases.push(format!(
+            "{}event: hidden\n\ndata: [DONE]\n\n",
+            stream(&original)
+        ));
+        let mut usage_conflict = original.clone();
+        usage_conflict[3]["choices"][0]["delta"]["tool_calls"] = serde_json::json!([]);
+        cases.push(format!("{}data: [DONE]\n\n", stream(&usage_conflict)));
+        let mut usage_finish_conflict = original.clone();
+        usage_finish_conflict[3]["choices"][0]["finish_reason"] = "stop".into();
+        cases.push(format!(
+            "{}data: [DONE]\n\n",
+            stream(&usage_finish_conflict)
+        ));
+        for body in cases {
+            assert!(complete_chat_stream(&body).is_none());
+            let mut calls = Vec::new();
+            collect_response(&body, None, (&TimingIndex(HashMap::new()), 0), &mut calls);
+            assert!(calls.iter().all(|call| call.id.is_none()));
+        }
+    }
+
+    #[test]
+    fn complete_tool_free_chat_stream_preserves_other_verified_identities() {
+        let valid = format!("{}data: [DONE]\n\n", stream(&chat_events()));
+        let empty = serde_json::json!({"id":"answer", "object":"chat.completion.chunk",
+            "choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]});
+        let empty = format!("{}data: [DONE]\n\n", stream(&[empty]));
+        assert!(complete_tool_free_chat_stream(&empty));
+        for reason in ["tool_calls", "function_call", "unexpected"] {
+            let invalid = serde_json::json!({"id":"answer", "object":"chat.completion.chunk",
+                "choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+            let invalid = format!("{}data: [DONE]\n\n", stream(&[invalid]));
+            assert!(!complete_tool_free_chat_stream(&invalid));
+        }
+        let incomplete = serde_json::json!({"id":"answer", "object":"chat.completion.chunk",
+            "choices":[{"index":0,"delta":{},"finish_reason":null}]});
+        assert!(!complete_tool_free_chat_stream(&format!(
+            "{}data: [DONE]\n\n",
+            stream(&[incomplete])
+        )));
+        let path = std::env::temp_dir().join(format!(
+            "asb-chat-no-calls-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        let records = [&valid, &empty]
+            .map(|body| serde_json::json!({"response":{"body":body}}).to_string())
+            .join("\n");
+        std::fs::write(&path, records).unwrap();
+        let calls = from_cassette(&path).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call.id.is_some()));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn malformed_responses_stream_invalidates_chat_uniqueness_in_both_orders() {
+        let valid = format!("{}data: [DONE]\n\n", stream(&chat_events()));
+        let invalid = format!(
+            "{} data: {{\"call_id\":\"call-a\"}}\n\n",
+            stream(&response_events())
+        );
+        assert!(complete_responses_stream(&invalid).is_none());
+        let path = std::env::temp_dir().join(format!(
+            "asb-responses-hidden-id-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        for bodies in [[&valid, &invalid], [&invalid, &valid]] {
+            let records = bodies
+                .map(|body| serde_json::json!({"response":{"body":body}}).to_string())
+                .join("\n");
+            std::fs::write(&path, records).unwrap();
+            let calls = from_cassette(&path).unwrap();
+            assert!(!calls.is_empty());
+            assert!(calls.iter().all(|call| call.id.is_none()));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn malformed_stream_invalidates_uniqueness_in_both_orders() {
+        let valid = format!("{}data: [DONE]\n\n", stream(&chat_events()));
+        let hidden = format!(
+            "{} data: {{\"id\":\"call-a\"}}\n\ndata: [DONE]\n\n",
+            stream(&chat_events())
+        );
+        let path = std::env::temp_dir().join(format!(
+            "asb-chat-hidden-id-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        for bodies in [[&valid, &hidden], [&hidden, &valid]] {
+            let records = bodies
+                .map(|body| serde_json::json!({"response":{"body":body}}).to_string())
+                .join("\n");
+            std::fs::write(&path, records).unwrap();
+            let calls = from_cassette(&path).unwrap();
+            assert!(!calls.is_empty());
+            assert!(calls.iter().all(|call| call.id.is_none()));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn duplicate_chat_id_across_responses_remains_unlinked() {
+        let body = format!("{}data: [DONE]\n\n", stream(&chat_events()));
+        let path = std::env::temp_dir().join(format!(
+            "asb-chat-duplicate-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        let record = serde_json::json!({"response":{"body":body}}).to_string();
+        std::fs::write(&path, format!("{record}\n{record}\n")).unwrap();
+        let calls = from_cassette(&path).unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|call| call.id.is_none()));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
