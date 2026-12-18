@@ -50,6 +50,16 @@ cover all socket activity, the host relay, or an external proxy or provider,
 and cannot prove that replay was offline. If the collector is disabled or its
 capture fails, this summary is unavailable rather than an observed zero.
 
+Snapshot replay also attempts to write `replay-network-evidence.json` to the
+private attempt artifacts. It records the initial Docker topology and a
+bounded, best-effort query for Docker network attachment events during the
+agent execution window. Missing evidence, query errors, timeouts, clock changes
+and event limits are not evidence of isolation. Docker may discard events, and
+the query does not observe socket activity, other network namespaces, or relay
+egress; even a completed query is only partial diagnostic evidence, not a
+continuous monitor or proof that replay was offline. The diagnostic does not
+change the agent's network capabilities or make replay depend on its success.
+
 For a selected track with both a verified native-tool sidecar and workspace
 snapshots, tool replay selects experimental snapshot mode automatically for
 the supported SWE-bench workload family. Provider-only replay does not select

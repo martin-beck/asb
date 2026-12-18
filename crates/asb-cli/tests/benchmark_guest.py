@@ -1009,6 +1009,32 @@ class GuestBootstrapTests(unittest.TestCase):
                     execute_agent(task,{},None,None,None)
             self.assertEqual(calls,[])
 
+    def test_snapshot_replay_network_diagnostics_do_not_change_execution(self):
+        for failing in (False, True):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:
+                calls = []
+                supervisor = SimpleNamespace(check=lambda: None, command=['docker'])
+                def execute(_argv, **options):
+                    options['before_resume']({'namespace_pid': 5})
+                    return {'stdout': b'', 'stderr': b'', 'exit_code': 0}
+                def finish():
+                    calls.append('finish')
+                    if failing:
+                        raise RuntimeError('diagnostics unavailable')
+                def prepare(*_args):
+                    task._asb_snapshot_supervisor = supervisor
+                    return {}, {}
+                task = SimpleNamespace(snapshot=True, tool_mode='replay', artifacts=Path(directory),
+                    agent_timeout=15, checked=lambda *_a, **_k: b'{"exit_code":0,"tree_quiesced":true}',
+                    workspace=SimpleNamespace(container=Container(), execute=execute))
+                with patch('asb_guest.prepare_agent', side_effect=prepare), \
+                     patch('asb_guest.isolate_snapshot_replay_network'), \
+                     patch('asb_guest.ReplayNetworkEvidence', return_value=SimpleNamespace(finish=finish)) as observer:
+                    result = execute_agent(task, {}, None, None, None)
+                self.assertEqual(result['exit_code'], 0)
+                self.assertEqual(calls, ['finish'])
+                self.assertEqual(observer.call_args.args[2], ['docker'])
+
     def test_dead_snapshot_custody_stops_before_agent_launch(self):
         for failing_check in (1, 2):
             with self.subTest(failing_check=failing_check), tempfile.TemporaryDirectory() as directory:
