@@ -122,7 +122,14 @@ pub(crate) fn append_json<T: Serialize>(path: &Path, value: &T) -> Result<(), St
 }
 pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let bytes = json_bytes(value)?;
-    publish(path, |_, stage| write_stage(stage, &bytes))
+    write_prepared_json(path, &bytes)
+}
+/// Publish bytes previously returned by `json_bytes` without encoding them again.
+pub(crate) fn write_prepared_json(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > MAX_RECORD {
+        return Err("encoded evidence JSON exceeds 16 MiB; published bytes are unchanged".into());
+    }
+    publish(path, |_, stage| write_stage(stage, bytes))
 }
 /// Keep domain-owned read/modify/write under the same lock and opened snapshot.
 pub(crate) fn update_json<T: Serialize>(
