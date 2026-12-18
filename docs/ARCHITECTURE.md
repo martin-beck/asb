@@ -1,5 +1,24 @@
 # Architecture
 
+Pi's existing summary extension records a bounded, optional semantic marker
+sequence for observed turn and tool-execution starts and ends. Tool instances
+receive attempt-local opaque operation IDs, so concurrent calls remain distinct;
+arguments, results and provider call IDs are not retained in the marker stream.
+Pi emits tool-start callbacks before preparing the tool; its parallel mode can
+emit every tool-start before any tool actually executes. A callback sequence is
+therefore not an exact measurement of tool execution boundaries.
+Sequence overflow, unmatched or duplicate lifecycle events, and tools still
+active at a turn boundary mark the stream incomplete. The measurement session
+publishes validated callback evidence as `agent-semantic-markers.json`; a
+completed stream must reconcile with the recorded turn and tool counts. Missing
+or invalid optional markers never block the agent or turn summary. This is
+post-execution adapter evidence, not an interprocess barrier or proof that a
+kernel event belongs to a tool. A missing terminal callback (including an agent
+crash), malformed markers, or a mismatch is published as unavailable; partial
+but valid marker streams retain their explicit incomplete and loss fields.
+Marker publication is best-effort; a publication failure emits a warning and
+leaves this optional evidence unavailable without failing turn measurements.
+
 Landlock CO-RE observations retain the distinction between direct
 implementation hooks and optional generic security-dispatcher fallback probes.
 Fallback events carry their actual source and do not qualify an unavailable

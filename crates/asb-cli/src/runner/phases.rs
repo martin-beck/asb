@@ -383,6 +383,17 @@ impl SettledAttempt {
             state.proxy_call_key = proxy_call_key;
         }
     }
+    pub fn retain_semantic_markers(
+        &mut self,
+        markers: Option<measurements::turns::SemanticMarkers>,
+    ) {
+        if let Some(session) = self.prepared.measurements.as_mut() {
+            session
+                .state::<measurements::turns::State>()
+                .borrow_mut()
+                .semantic_markers = markers;
+        }
+    }
     /// Finalize the requested native capsule before evaluator and workload
     /// cleanup can alter the agent's workspace. Capture publishes immutable
     /// effects; replay applies only the recorded declared effects.
