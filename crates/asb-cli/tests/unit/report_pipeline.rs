@@ -306,7 +306,7 @@ fn completed_landlock_core_evidence_is_published_with_turn_attribution() {
     assert!(html.contains("Landlock-restrictable interface usage"));
     assert!(html.contains("landlock_access_fs_read_file"));
     assert!(html.contains("&quot;filesystem&quot;"));
-    assert!(html.contains("Exclusively attributed completed-turn events: 1"));
+    assert!(html.contains("Events assigned to the recorded turn windows: 1"));
     assert!(!html.contains("This is a diagnostic collector"));
 }
 
