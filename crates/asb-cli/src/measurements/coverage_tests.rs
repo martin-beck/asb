@@ -117,15 +117,22 @@ fn privileged_replay_observer_stopped_target_smoke() {
     session
         .attach_isolated_pid(target.pid, target.start_time_ticks)
         .unwrap();
-    let prefix = output.join("replay-observer.stdout");
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if fs::metadata(&prefix).is_ok_and(|metadata| metadata.len() >= 1352) {
+        if session
+            .replay_observer
+            .as_ref()
+            .is_some_and(|observer| observer.ready_for_test())
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    if !fs::metadata(&prefix).is_ok_and(|metadata| metadata.len() >= 1352) {
+    if !session
+        .replay_observer
+        .as_ref()
+        .is_some_and(|observer| observer.ready_for_test())
+    {
         drop(session);
         let receipt = fs::read_to_string(output.join("replay-agent-network-observation.json"))
             .unwrap_or_else(|error| error.to_string());
@@ -152,6 +159,55 @@ fn privileged_replay_observer_stopped_target_smoke() {
             .is_some_and(|count| count > 0)
     );
     assert_eq!(receipt["offline_proof"], false);
+
+    let mut attached = 0;
+    for index in 0..5 {
+        let run = output.join(format!("immediate-{index}"));
+        fs::create_dir(&run).unwrap();
+        let mut session =
+            Session::start_with_adapters(&run, &[], Some(&tools), None, vec![], true, None)
+                .unwrap();
+        session.sudo_collectors.insert("landlock-core".into());
+        session.enable_replay_observer();
+        let mut child = OwnedChild(Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$; exec /usr/bin/python3 -c 'import socket; s=socket.socket(); s.connect_ex((\"127.0.0.1\",9)); s.close()'"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let target = ProcessIdentity::read(child.0.id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !fs::read_to_string(format!("/proc/{}/status", target.pid))
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("State:") && line.split_whitespace().nth(1) == Some("T"))
+        {
+            assert!(Instant::now() < deadline, "fixture did not stop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session
+            .attach_isolated_pid(target.pid, target.start_time_ticks)
+            .unwrap();
+        session.release_replay_observer();
+        let ready = session
+            .replay_observer
+            .as_ref()
+            .is_some_and(|observer| observer.ready_for_test());
+        attached += usize::from(ready);
+        assert!(
+            Command::new("kill")
+                .args(["-CONT", &target.pid.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(child.0.wait().unwrap().success());
+        drop(session);
+        let result: Value = serde_json::from_slice(
+            &fs::read(run.join("replay-agent-network-observation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["offline_proof"], false);
+        assert_eq!(result["pre_release_attachment"] == true, ready);
+    }
+    println!("immediate-release-attached={attached}/5");
 }
 
 #[cfg(target_os = "linux")]

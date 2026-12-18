@@ -5,11 +5,16 @@ use serde_json::{Value, json};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 // The shared process gate accepts startup deadlines only from 5 to 60 seconds.
 const STARTUP: Duration = Duration::from_secs(5);
 const STOP: Duration = Duration::from_secs(3);
+const PENDING: u8 = 0;
+const READY: u8 = 1;
+const RELEASED: u8 = 2;
+const RELEASED_READY: u8 = 3;
 
 pub(crate) struct Observer {
     collector: Option<Collector>,
@@ -19,7 +24,7 @@ pub(crate) struct Observer {
     output: PathBuf,
     owner: Arc<crate::output_lock::OutputLock>,
     attach_finished: bool,
-    release: Arc<std::sync::atomic::AtomicBool>,
+    release: Arc<AtomicU8>,
     abandon: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<Observer>>,
 }
@@ -34,7 +39,7 @@ impl Observer {
             output: output.into(),
             owner,
             attach_finished: false,
-            release: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            release: Arc::new(AtomicU8::new(PENDING)),
             abandon: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             worker: None,
         }
@@ -168,10 +173,7 @@ impl Observer {
                                     && matches!(line.split_whitespace().nth(1), Some("T" | "t"))
                             })
                         });
-                    if self.release.load(std::sync::atomic::Ordering::Acquire)
-                        || !stopped
-                        || !target.matches()
-                    {
+                    if !stopped || !target.matches() || !self.mark_ready() {
                         self.reason = "attachment-after-release";
                     } else {
                         self.reason = "attached";
@@ -202,8 +204,24 @@ impl Observer {
     }
 
     pub(crate) fn release(&self) {
+        let _ =
+            self.release
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
+                    PENDING => Some(RELEASED),
+                    READY => Some(RELEASED_READY),
+                    _ => None,
+                });
+    }
+
+    fn mark_ready(&self) -> bool {
         self.release
-            .store(true, std::sync::atomic::Ordering::Release);
+            .compare_exchange(PENDING, READY, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ready_for_test(&self) -> bool {
+        matches!(self.release.load(Ordering::Acquire), READY | RELEASED_READY)
     }
 
     pub(crate) fn finish(&mut self) {
@@ -456,6 +474,26 @@ mod tests {
     }
 
     #[test]
+    fn readiness_and_release_have_a_single_nonblocking_order() {
+        let directory = Directory::new();
+        let owner = Arc::new(
+            crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
+        );
+        let ready_first = Observer::new(&directory.0, owner.clone());
+        assert!(ready_first.mark_ready());
+        ready_first.release();
+        ready_first.release();
+        assert_eq!(ready_first.release.load(Ordering::Acquire), RELEASED_READY);
+        assert!(!ready_first.mark_ready());
+
+        let released_first = Observer::new(&directory.0, owner);
+        released_first.release();
+        assert!(!released_first.mark_ready());
+        released_first.release();
+        assert_eq!(released_first.release.load(Ordering::Acquire), RELEASED);
+    }
+
+    #[test]
     fn pending_worker_cannot_delay_release_and_keeps_custody() {
         let directory = Directory::new();
         let owner = Arc::new(
@@ -467,7 +505,7 @@ mod tests {
         let (ready, proceed) = std::sync::mpsc::channel();
         observer.worker = Some(std::thread::spawn(move || {
             proceed.recv().unwrap();
-            worker.reason = if worker.release.load(std::sync::atomic::Ordering::Acquire) {
+            worker.reason = if !worker.mark_ready() {
                 "attachment-after-release"
             } else {
                 "attached"
