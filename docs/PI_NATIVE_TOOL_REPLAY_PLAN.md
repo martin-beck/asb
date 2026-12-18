@@ -41,12 +41,20 @@ connections through those Docker networks, but does not by itself prove that
 all tools were captured, that all filesystem effects are covered, or that a
 configured loopback service cannot itself reach another network.
 
+For successful built-in provider replays, the private replay-success receipt
+also carries bounded counts of requests received by the tape proxy and calls
+to its upstream-fetch path. Counts are best-effort snapshots with a timestamp;
+the interval after the snapshot remains unknown. Missing or malformed counters
+are unavailable, not zero. These application-path counters do not observe proxy
+descendants,
+kernel network activity or any external proxy, and cannot prove that replay
+was offline. Failed or incomplete replays do not publish a success receipt.
+
 Each private host relay records bounded counters for channel opens, connection
 attempts and bytes presented to forwarding writes in its private diagnostic
 artifact. Byte counts include writes that may fail and do not establish
 delivery. This covers only activity through that relay while it is running;
-it does not observe the
-agent process tree, guest relay, the target proxy's network activity or kernel
+it does not observe the agent process tree, guest relay, the target proxy's network activity or kernel
 events. Counter saturation is reported, and a missing artifact means the
 observation is unavailable. These counters do not establish offline execution.
 
