@@ -42,6 +42,9 @@ class ReplayNetworkEvidenceTests(unittest.TestCase):
             with self.subTest(result=result):
                 record = self.run_observer(result)
                 self.assertEqual(record["status"], "unavailable")
+                self.assertIsNone(record["docker_events_examined"])
+                self.assertIsNone(record["container_network_connect_events"])
+                self.assertIsNone(record["container_network_disconnect_events"])
 
     def test_publication_failure_does_not_escape(self):
         with tempfile.TemporaryDirectory() as directory:

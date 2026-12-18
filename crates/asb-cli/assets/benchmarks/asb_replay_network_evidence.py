@@ -124,9 +124,9 @@ class ReplayNetworkEvidence:
             "clock_discontinuity": clock_discontinuity,
             "topology_before": self.before,
             "docker_event_query": query,
-            "docker_events_examined": len(events),
-            "container_network_connect_events": attached,
-            "container_network_disconnect_events": detached,
+            "docker_events_examined": len(events) if query == "completed" else None,
+            "container_network_connect_events": attached if query == "completed" else None,
+            "container_network_disconnect_events": detached if query == "completed" else None,
             "coverage": {
                 "docker_history": "best-effort; daemon retention, restarts and event loss are not detectable",
                 "continuous_monitoring": "unavailable",
