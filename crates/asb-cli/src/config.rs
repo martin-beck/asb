@@ -521,11 +521,34 @@ mod tests {
                 .to_string()
                 .contains("did you mean `openrouter`?")
         );
-        setup(
-            options("opencode", "cli2key", "new-live-model"),
-            &mut Vec::new(),
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-setup-model-").unwrap();
+        std::fs::create_dir_all(root.join(".asb")).unwrap();
+        std::fs::write(
+            root.join(".asb/project.toml"),
+            toml::to_string(&crate::project::ProjectConfig::default()).unwrap(),
         )
-        .expect("setup must not reject models absent from an old snapshot");
+        .unwrap();
+        std::fs::create_dir_all(root.join("workloads")).unwrap();
+        crate::workloads::populate(&root.join("workloads")).unwrap();
+        setup_installables::seed(&root, ".asb-tools");
+        let opencode = root.join(".asb-tools/opencode/bin/opencode");
+        std::fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+        std::fs::write(&opencode, b"fixture; never execute\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let result = super::setup_at(
+            options("opencode", "cli2key", "new-live-model"),
+            &root,
+            &mut Vec::new(),
+        );
+        assert!(
+            result.is_ok(),
+            "setup must accept an unknown live model: {result:?}"
+        );
     }
 
     #[test]
