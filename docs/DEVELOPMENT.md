@@ -38,6 +38,13 @@ verdicts. The memory result also includes kernel allocation accounting.
 Namespace hooks have no generic fallback. A zero transport-loss receipt does
 not establish coverage of unavailable hooks or a policy decision.
 
+Landlock lifecycle-gap failures preserve the raw capture and report bounded
+cause flags for task-exit identity mismatch, missing fork start identity, fork
+admission-map failure, and residual depth or admitted-task entries at shutdown.
+The flags indicate which sites occurred, not their individual counts or causal
+ordering. Older receipts have no cause detail. A nonzero lifecycle-gap count
+continues to fail qualification regardless of the diagnostic flags.
+
 The embedded tape proxy has a bounded 30-second shutdown grace for network
 drain and durable capture receipt publication. A nonzero exit, forced stop,
 or missing receipt still leaves the capture incomplete and its evidence

@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 struct lifetime { uint32_t tgid; uint64_t start_ticks; };
-struct integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, exit_identity_mismatch, fork_parent_mismatch, fork_admission_failure, ambiguous_exec; };
+struct integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes; };
 
 static uint64_t start_ticks(pid_t pid)
 {
@@ -60,11 +60,11 @@ static int check_fork(struct bpf_object *obj, bool stale)
     if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) return 1;
     struct integrity receipt = {};
     if (bpf_map_lookup_elem(map_fd(obj, "integrity"), &slot, &receipt)) return 1;
-    if (stale ? (!missing || receipt.lifecycle_gaps != 1 || receipt.fork_parent_mismatch != 1)
-              : (!admitted || receipt.lifecycle_gaps != 0)) {
+    if (stale ? (!missing || receipt.lifecycle_gaps != 1 || receipt.lifecycle_causes != (1ULL << 5))
+              : (!admitted || receipt.lifecycle_gaps != 0 || receipt.lifecycle_causes != 0)) {
         fprintf(stderr, "fork check stale=%d admitted=%d missing=%d lifecycle=%llu parent_mismatch=%llu\n",
                 stale, admitted, missing, (unsigned long long)receipt.lifecycle_gaps,
-                (unsigned long long)receipt.fork_parent_mismatch);
+                (unsigned long long)receipt.lifecycle_causes);
         return 1;
     }
     return 0;

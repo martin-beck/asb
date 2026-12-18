@@ -45,7 +45,10 @@ static unsigned fallback_next(unsigned available, unsigned mask, unsigned *size)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; } __attribute__((packed));
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; } __attribute__((packed));
-struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, exit_identity_mismatch, fork_parent_mismatch, fork_admission_failure, ambiguous_exec; };
+struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes; };
+#define LIFECYCLE_DIAGNOSTIC_V1 (1ULL << 63)
+#define LIFECYCLE_RESIDUAL_DEPTH (1ULL << 3)
+#define LIFECYCLE_RESIDUAL_ADMITTED (1ULL << 4)
 struct hook_receipt { uint16_t hook_id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
 struct task_lifetime { uint32_t tgid; uint64_t start_ticks; };
 struct time_base { uint64_t ticks_per_second; };
@@ -402,9 +405,8 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
   if (!integrity || bpf_map__value_size(integrity) != sizeof(instance->receipt) ||
       bpf_map_lookup_elem(bpf_map__fd(integrity), &index, &instance->receipt)) reader->truncations++;
   if (instance->receipt.lifecycle_gaps || depths_left || admitted_left) {
-    fprintf(stderr, "landlock-core: lifecycle diagnostics exit_identity_mismatch=%llu fork_parent_mismatch=%llu fork_admission_failure=%llu ambiguous_exec=%llu remaining_depths=%llu remaining_admitted=%llu\n",
-      (unsigned long long)instance->receipt.exit_identity_mismatch, (unsigned long long)instance->receipt.fork_parent_mismatch,
-      (unsigned long long)instance->receipt.fork_admission_failure, (unsigned long long)instance->receipt.ambiguous_exec,
+    fprintf(stderr, "landlock-core: lifecycle diagnostics causes=0x%llx remaining_depths=%llu remaining_admitted=%llu\n",
+      (unsigned long long)instance->receipt.lifecycle_causes,
       (unsigned long long)depths_left, (unsigned long long)admitted_left);
   }
 
@@ -415,11 +417,14 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
   total->unmatched_entries += instance->receipt.unmatched_entries;
   total->lifecycle_gaps += instance->receipt.lifecycle_gaps;
   total->reader_truncations += instance->receipt.reader_truncations;
+  total->reserved = LIFECYCLE_DIAGNOSTIC_V1 | instance->receipt.lifecycle_causes;
   if (inflight_left == UINT64_MAX || depths_left == UINT64_MAX || admitted_left == UINT64_MAX) {
     reader->truncations++;
   } else {
     total->unmatched_entries += inflight_left;
     total->lifecycle_gaps += depths_left + admitted_left;
+    if (depths_left) total->reserved |= LIFECYCLE_RESIDUAL_DEPTH;
+    if (admitted_left) total->reserved |= LIFECYCLE_RESIDUAL_ADMITTED;
   }
 }
 int main(int argc, char **argv) {

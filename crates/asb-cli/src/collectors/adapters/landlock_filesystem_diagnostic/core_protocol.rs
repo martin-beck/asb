@@ -474,10 +474,24 @@ pub(super) struct Integrity {
     pub unmatched_entries: u64,
     pub lifecycle_gaps: u64,
     pub reader_truncations: u64,
+    pub lifecycle_diagnostics: u64,
 }
 
 impl Integrity {
     fn validate(&self) -> Result<(), String> {
+        const DIAGNOSTIC_V1: u64 = 1 << 63;
+        const CAUSE_MASK: u64 = 127;
+        if self.lifecycle_diagnostics != 0
+            && (self.lifecycle_diagnostics & DIAGNOSTIC_V1 == 0
+                || self.lifecycle_diagnostics & !(DIAGNOSTIC_V1 | CAUSE_MASK) != 0)
+        {
+            return Err(
+                "unrecognized Landlock lifecycle diagnostic encoding; preserve raw capture".into(),
+            );
+        }
+        if self.lifecycle_diagnostics & CAUSE_MASK != 0 && self.lifecycle_gaps == 0 {
+            return Err("Landlock lifecycle diagnostic causes conflict with zero lifecycle gaps; preserve raw capture".into());
+        }
         if self.ring_buffer_drops == 0
             && self.correlation_overflows == 0
             && self.unmatched_entries == 0
@@ -486,13 +500,38 @@ impl Integrity {
         {
             return Ok(());
         }
+        let causes = match self.lifecycle_diagnostics {
+            0 => "unavailable (legacy receipt)".to_owned(),
+            flags if flags & (1 << 63) != 0 && flags & !(1 << 63 | 127) == 0 => {
+                let names = [
+                    (1, "exit_identity_mismatch"),
+                    (2, "fork_missing_start"),
+                    (4, "fork_map_update"),
+                    (8, "residual_depth"),
+                    (16, "residual_admitted"),
+                    (32, "fork_parent_mismatch"),
+                    (64, "ambiguous_exec"),
+                ];
+                let selected = names
+                    .into_iter()
+                    .filter_map(|(bit, name)| (flags & bit != 0).then_some(name))
+                    .collect::<Vec<_>>();
+                if selected.is_empty() {
+                    "none reported".into()
+                } else {
+                    selected.join(",")
+                }
+            }
+            _ => "unrecognized diagnostic encoding".into(),
+        };
         Err(format!(
-            "Landlock CO-RE final integrity receipt is nonzero: ring_buffer_drops={}, correlation_overflows={}, unmatched_entries={}, lifecycle_gaps={}, reader_truncations={}; preserve raw capture",
+            "Landlock CO-RE final integrity receipt is nonzero: ring_buffer_drops={}, correlation_overflows={}, unmatched_entries={}, lifecycle_gaps={}, reader_truncations={}; lifecycle causes: {}; preserve raw capture",
             self.ring_buffer_drops,
             self.correlation_overflows,
             self.unmatched_entries,
             self.lifecycle_gaps,
-            self.reader_truncations
+            self.reader_truncations,
+            causes
         ))
     }
 }
@@ -638,6 +677,7 @@ pub(super) fn visit<R: Read>(
                     unmatched_entries: u64_at(body, 16)?,
                     lifecycle_gaps: u64_at(body, 24)?,
                     reader_truncations: u64_at(body, 32)?,
+                    lifecycle_diagnostics: u64_at(body, 40)?,
                 });
             }
             _ => return Err("invalid Landlock CO-RE frame order or payload length".into()),
@@ -766,6 +806,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     unmatched_entries: u64_at(body, 16)?,
                     lifecycle_gaps: u64_at(body, 24)?,
                     reader_truncations: u64_at(body, 32)?,
+                    lifecycle_diagnostics: u64_at(body, 40)?,
                 });
             }
             _ => return Err("invalid Landlock CO-RE frame order or payload length".into()),
@@ -932,6 +973,67 @@ mod tests {
         bytes.extend(frame(3, 0, sequence, sequence, &[0; FINAL_BYTES]));
         assert!(decode(&bytes).is_ok());
         assert!(visit(bytes.as_slice(), |_| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn lifecycle_cause_bitmap_is_bounded_and_never_weakens_failure() {
+        for (flags, expected) in [
+            (0, "unavailable (legacy receipt)"),
+            ((1u64 << 63) | 1, "exit_identity_mismatch"),
+            ((1u64 << 63) | 2, "fork_missing_start"),
+            ((1u64 << 63) | 4, "fork_map_update"),
+            ((1u64 << 63) | 8, "residual_depth"),
+            ((1u64 << 63) | 16, "residual_admitted"),
+            ((1u64 << 63) | 32, "fork_parent_mismatch"),
+            ((1u64 << 63) | 64, "ambiguous_exec"),
+            (
+                (1u64 << 63) | 17,
+                "exit_identity_mismatch,residual_admitted",
+            ),
+            (
+                (1u64 << 63) | 128,
+                "unrecognized Landlock lifecycle diagnostic encoding",
+            ),
+        ] {
+            let mut bytes = frame(1, 0, 1, 1, &[]);
+            let mut sequence = 1;
+            bytes.extend(matrix(&mut sequence));
+            sequence += 1;
+            let mut receipt = [0u8; FINAL_BYTES];
+            receipt[24..32].copy_from_slice(&1u64.to_le_bytes());
+            receipt[40..48].copy_from_slice(&flags.to_le_bytes());
+            bytes.extend(frame(3, 0, sequence, sequence, &receipt));
+            let decoded = decode(&bytes).unwrap_err();
+            let streamed = visit(bytes.as_slice(), |_| Ok(())).unwrap_err();
+            if flags & !(1u64 << 63 | 127) == 0 {
+                assert!(decoded.contains("lifecycle_gaps=1"));
+            }
+            assert!(decoded.contains(expected), "{decoded}");
+            assert_eq!(decoded, streamed);
+        }
+    }
+
+    #[test]
+    fn lifecycle_diagnostics_reject_contradictory_or_unknown_zero_gap_receipts() {
+        for (flags, valid) in [
+            (0, true),
+            (1u64 << 63, true),
+            ((1u64 << 63) | 1, false),
+            (1, false),
+            ((1u64 << 63) | 128, false),
+        ] {
+            let mut bytes = frame(1, 0, 1, 1, &[]);
+            let mut sequence = 1;
+            bytes.extend(matrix(&mut sequence));
+            sequence += 1;
+            let mut receipt = [0u8; FINAL_BYTES];
+            receipt[40..48].copy_from_slice(&flags.to_le_bytes());
+            bytes.extend(frame(3, 0, sequence, sequence, &receipt));
+            let decoded = decode(&bytes).map(|_| ());
+            let streamed = visit(bytes.as_slice(), |_| Ok(())).map(|_| ());
+            assert_eq!(decoded.is_ok(), valid, "flags={flags}");
+            assert_eq!(decoded, streamed);
+        }
     }
 
     #[test]

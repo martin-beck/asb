@@ -18,8 +18,7 @@
 struct lifetime { uint32_t tgid; uint64_t start_ticks; };
 struct integrity {
     uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps;
-    uint64_t reader_truncations, exit_identity_mismatch, fork_parent_mismatch;
-    uint64_t fork_admission_failure, ambiguous_exec;
+    uint64_t reader_truncations, lifecycle_causes;
 };
 
 static int map_fd(struct bpf_object *obj, const char *name)
@@ -102,13 +101,12 @@ static int check_exec(struct bpf_object *obj, const char *self, bool nonleader, 
     if (!failed && seed != SEED_NONE && (observed.tgid != identity.tgid || observed.start_ticks != identity.start_ticks)) failed = 1;
     if (!failed && seed == SEED_NONE && !bpf_map_lookup_elem(map_fd(obj, "admitted_tasks"), &old_tid, &observed)) failed = 1;
     uint64_t expected = nonleader && seed != SEED_NONE ? 1 : 0;
-    if (!failed && (receipt.lifecycle_gaps != expected || receipt.ambiguous_exec != expected ||
+    if (!failed && (receipt.lifecycle_gaps != expected || receipt.lifecycle_causes != (expected << 6) ||
                     receipt.ring_drops || receipt.correlation_overflows || receipt.unmatched_entries ||
-                    receipt.reader_truncations || receipt.exit_identity_mismatch ||
-                    receipt.fork_parent_mismatch || receipt.fork_admission_failure)) failed = 1;
+                    receipt.reader_truncations)) failed = 1;
     fprintf(stderr, "%s exec (seed=%d): leader=%u old_tid=%u lifecycle=%llu ambiguous=%llu %s\n",
             nonleader ? "nonleader" : "leader", seed, leader, old_tid,
-            (unsigned long long)receipt.lifecycle_gaps, (unsigned long long)receipt.ambiguous_exec,
+            (unsigned long long)receipt.lifecycle_gaps, (unsigned long long)receipt.lifecycle_causes,
             failed ? "FAIL" : "PASS");
     if (failed) kill(child, SIGKILL);
     else if (write(to_child[1], "x", 1) != 1) failed = 1;

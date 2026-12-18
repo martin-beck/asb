@@ -103,11 +103,14 @@ struct integrity {
     __u64 unmatched_entries;
     __u64 lifecycle_gaps;
     __u64 reader_truncations;
-    __u64 exit_identity_mismatch;
-    __u64 fork_parent_mismatch;
-    __u64 fork_admission_failure;
-    __u64 ambiguous_exec;
+    __u64 lifecycle_causes;
 };
+
+#define LIFECYCLE_IDENTITY_MISMATCH (1ULL << 0)
+#define LIFECYCLE_FORK_MISSING_START (1ULL << 1)
+#define LIFECYCLE_FORK_MAP_UPDATE (1ULL << 2)
+#define LIFECYCLE_FORK_PARENT_MISMATCH (1ULL << 5)
+#define LIFECYCLE_AMBIGUOUS_EXEC (1ULL << 6)
 
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 20); } events SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct task_lifetime); } root_task SEC(".maps");
@@ -403,7 +406,7 @@ static __always_inline void release_task(struct task_struct *task)
         stats = receipt();
         if (stats) {
             __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
-            __sync_fetch_and_add(&stats->exit_identity_mismatch, 1);
+            __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_IDENTITY_MISMATCH);
         }
         bpf_map_delete_elem(&admitted_tasks, &tid);
         return;
@@ -440,7 +443,7 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
             struct integrity *stats = receipt();
             if (stats) {
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
-                __sync_fetch_and_add(&stats->fork_parent_mismatch, 1);
+                __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_PARENT_MISMATCH);
             }
             return 0;
         }
@@ -448,11 +451,17 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
             .tgid = BPF_CORE_READ(child, tgid),
             .start_ticks = task_start_ticks(child),
         };
-        if (!child_identity.start_ticks || bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_ANY)) {
+        if (!child_identity.start_ticks) {
             struct integrity *stats = receipt();
             if (stats) {
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
-                __sync_fetch_and_add(&stats->fork_admission_failure, 1);
+                __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MISSING_START);
+            }
+        } else if (bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_ANY)) {
+            struct integrity *stats = receipt();
+            if (stats) {
+                __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+                __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MAP_UPDATE);
             }
         }
     }
@@ -473,7 +482,7 @@ ambiguous:;
             struct integrity *stats = receipt();
             if (stats) {
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
-                __sync_fetch_and_add(&stats->ambiguous_exec, 1);
+                __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_AMBIGUOUS_EXEC);
             }
         }
         return 0;

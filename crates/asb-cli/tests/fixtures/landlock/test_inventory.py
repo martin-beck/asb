@@ -50,6 +50,18 @@ def validate_generic_fallbacks(document):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_lifecycle_diagnostic_bits_cover_all_gap_sites(self):
+        bpf = (CORE.parent / "landlock_core.bpf.c").read_text()
+        helper = (CORE.parent / "landlock_core.c").read_text()
+        self.assertEqual(bpf.count("__sync_fetch_and_add(&stats->lifecycle_gaps, 1)"), 5)
+        for cause in ("LIFECYCLE_IDENTITY_MISMATCH", "LIFECYCLE_FORK_MISSING_START",
+                      "LIFECYCLE_FORK_MAP_UPDATE", "LIFECYCLE_FORK_PARENT_MISMATCH",
+                      "LIFECYCLE_AMBIGUOUS_EXEC"):
+            self.assertIn("__sync_fetch_and_or(&stats->lifecycle_causes, " + cause + ")", bpf)
+        self.assertIn("if (depths_left) total->reserved |= LIFECYCLE_RESIDUAL_DEPTH", helper)
+        self.assertIn("if (admitted_left) total->reserved |= LIFECYCLE_RESIDUAL_ADMITTED", helper)
+        self.assertIn("LIFECYCLE_DIAGNOSTIC_V1 | instance->receipt.lifecycle_causes", helper)
+
     def setUp(self):
         (ROOT / "target").mkdir(exist_ok=True)
         self.temporary = tempfile.TemporaryDirectory(dir=ROOT / "target")
