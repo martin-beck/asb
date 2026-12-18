@@ -853,7 +853,179 @@ impl SemanticOperation {
 pub(crate) struct State {
     pub boundaries: Option<Boundaries>,
     pub operations: Vec<SemanticOperation>,
+    pub semantic_markers: Option<SemanticMarkers>,
     pub proxy_call_key: Option<[u8; 32]>,
+}
+
+/// Bounded adapter callback order. This does not synchronize kernel events.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SemanticMarkers {
+    schema_version: u8,
+    source: String,
+    completed: bool,
+    observed_sequences: u64,
+    overflow: bool,
+    anomaly_count: u64,
+    active_tools: u64,
+    markers: Vec<SemanticMarker>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SemanticMarker {
+    sequence: u64,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl SemanticMarkers {
+    pub(crate) fn valid(&self) -> bool {
+        const REASONS: &[&str] = &[
+            "overlapping-turn",
+            "unexpected-turn-index",
+            "turn-end-without-start",
+            "turn-end-with-active-tools",
+            "tool-start-outside-turn",
+            "tool-start-missing-id",
+            "duplicate-active-tool-id",
+            "too-many-active-tools",
+            "tool-end-missing-id",
+            "tool-end-without-start",
+            "tool-end-outside-origin-turn",
+        ];
+        if self.schema_version != 1
+            || self.source != "pi-extension-lifecycle-v1"
+            || self.markers.len() > 4096
+            || self.active_tools > 64
+            || self.observed_sequences < self.markers.len() as u64
+            || self.overflow != (self.observed_sequences > self.markers.len() as u64)
+            || self.completed
+                != (self.anomaly_count == 0
+                    && self.active_tools == 0
+                    && !self.overflow
+                    && self
+                        .markers
+                        .last()
+                        .is_some_and(|marker| marker.kind == "turn-end"))
+        {
+            return false;
+        }
+        if !self.markers.iter().enumerate().all(|(index, marker)| {
+            let valid_operation = marker.operation.as_ref().is_some_and(|operation| {
+                operation
+                    .strip_prefix("tool-")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .is_some_and(|number| number > 0 && operation == &format!("tool-{number}"))
+            });
+            marker.sequence == index as u64 + 1
+                && match marker.kind.as_str() {
+                    "turn-start" | "turn-end" => {
+                        marker.turn.is_some_and(|turn| turn > 0)
+                            && marker.operation.is_none()
+                            && marker.reason.is_none()
+                    }
+                    "tool-start" | "tool-end" => {
+                        marker.turn.is_some_and(|turn| turn > 0)
+                            && valid_operation
+                            && marker.reason.is_none()
+                    }
+                    "anomaly" => {
+                        marker.operation.is_none()
+                            && marker
+                                .reason
+                                .as_deref()
+                                .is_some_and(|reason| REASONS.contains(&reason))
+                    }
+                    _ => false,
+                }
+        }) {
+            return false;
+        }
+        let recorded_anomalies = self
+            .markers
+            .iter()
+            .filter(|marker| marker.kind == "anomaly")
+            .count() as u64;
+        if (!self.overflow && recorded_anomalies != self.anomaly_count)
+            || (self.overflow && recorded_anomalies > self.anomaly_count)
+        {
+            return false;
+        }
+        // An incomplete stream is retained as diagnostic evidence only. A
+        // complete stream must prove every lifecycle transition in order.
+        if !self.completed {
+            return true;
+        }
+        let mut current = None;
+        let mut next_turn = 1;
+        let mut next_operation = 1;
+        let mut active = std::collections::BTreeMap::new();
+        for marker in &self.markers {
+            match marker.kind.as_str() {
+                "turn-start" if current.is_none() && marker.turn == Some(next_turn) => {
+                    current = marker.turn
+                }
+                "turn-end" if current == marker.turn && current.is_some() && active.is_empty() => {
+                    current = None;
+                    next_turn += 1;
+                }
+                "tool-start"
+                    if current == marker.turn
+                        && current.is_some()
+                        && marker.operation.as_deref()
+                            == Some(format!("tool-{next_operation}").as_str()) =>
+                {
+                    active.insert(marker.operation.as_ref().unwrap(), current.unwrap());
+                    next_operation += 1;
+                }
+                "tool-end" if current == marker.turn && current.is_some() => {
+                    if active.remove(marker.operation.as_ref().unwrap()) != current {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        current.is_none() && active.is_empty()
+    }
+
+    fn reconciles(&self, boundaries: &Boundaries) -> bool {
+        if !self.completed {
+            return true;
+        }
+        let mut index = 0;
+        let mut tools = 0;
+        for marker in &self.markers {
+            match marker.kind.as_str() {
+                "turn-start" => {
+                    if boundaries.turns.get(index).map(|turn| turn.index) != marker.turn {
+                        return false;
+                    }
+                    tools = 0;
+                }
+                "tool-start" => tools += 1,
+                "turn-end" => {
+                    if boundaries
+                        .turns
+                        .get(index)
+                        .and_then(|turn| turn.tool_calls)
+                        .is_some_and(|count| count != tools)
+                    {
+                        return false;
+                    }
+                    index += 1;
+                }
+                _ => {}
+            }
+        }
+        index == boundaries.turns.len()
+    }
 }
 
 fn unattributed_interval_count(
@@ -873,8 +1045,23 @@ pub(crate) fn publish(
     let state = state_cell.borrow();
     let raw_boundaries = state.boundaries.clone();
     let semantic_operations = state.operations.clone();
+    let semantic_markers = state.semantic_markers.clone();
     let proxy_call_key = state.proxy_call_key;
     drop(state);
+    if let Some(markers) = &semantic_markers.filter(|markers| {
+        markers.valid()
+            && raw_boundaries
+                .as_ref()
+                .is_some_and(|boundaries| markers.reconciles(boundaries))
+    }) {
+        super::write_json(&session.dir.join("agent-semantic-markers.json"), markers)?;
+    } else {
+        super::write_json(
+            &session.dir.join("agent-semantic-markers.json"),
+            &serde_json::json!({"schema_version":1,"status":"unavailable",
+                "reason":"adapter markers are absent, invalid, or inconsistent with turn evidence"}),
+        )?;
+    }
     let Some(raw_boundaries) = raw_boundaries else {
         super::write_json(
             &session.dir.join("agent-turns.json"),
@@ -1445,6 +1632,109 @@ fn offset_ns(evidence: &MonotonicClockEvidence) -> Option<i128> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn optional_semantic_markers_publish_only_after_turn_reconciliation() {
+        use super::*;
+        for consistent in [true, false] {
+            let dir =
+                crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-markers-publish-")
+                    .unwrap();
+            let mut session =
+                super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+            let markers: SemanticMarkers = serde_json::from_value(serde_json::json!({
+                "schema_version":1,"source":"pi-extension-lifecycle-v1","completed":true,
+                "observed_sequences":4,"overflow":false,"anomaly_count":0,"active_tools":0,
+                "markers":[{"sequence":1,"kind":"turn-start","turn":1},
+                    {"sequence":2,"kind":"turn-end","turn":1},
+                    {"sequence":3,"kind":"turn-start","turn":2},
+                    {"sequence":4,"kind":"turn-end","turn":2}]
+            }))
+            .unwrap();
+            let mut turns = boundaries();
+            if !consistent {
+                turns.turns[0].tool_calls = Some(1);
+            }
+            let state = session.state::<State>();
+            {
+                let mut state = state.borrow_mut();
+                state.boundaries = Some(turns);
+                state.semantic_markers = Some(markers);
+            }
+            publish(&mut session, Some(2), &[]).unwrap();
+            let published: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.join("agent-semantic-markers.json")).unwrap(),
+            )
+            .unwrap();
+            if consistent {
+                assert_eq!(published["completed"], true);
+            } else {
+                assert_eq!(published["status"], "unavailable");
+            }
+            assert!(dir.join("agent-turns.json").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_semantic_markers_are_explicitly_unavailable() {
+        use super::*;
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-markers-missing-")
+            .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        publish(&mut session, None, &[]).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("agent-semantic-markers.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["status"], "unavailable");
+        assert!(value.get("completed").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn semantic_marker_validation_rejects_forged_complete_lifecycles() {
+        use super::*;
+        let value = serde_json::json!({"schema_version":1,"source":"pi-extension-lifecycle-v1",
+        "completed":true,"observed_sequences":6,"overflow":false,"anomaly_count":0,"active_tools":0,
+        "markers":[
+            {"sequence":1,"kind":"turn-start","turn":1},
+            {"sequence":2,"kind":"tool-start","turn":1,"operation":"tool-1"},
+            {"sequence":3,"kind":"tool-end","turn":1,"operation":"tool-1"},
+            {"sequence":4,"kind":"turn-end","turn":1},
+            {"sequence":5,"kind":"turn-start","turn":2},
+            {"sequence":6,"kind":"turn-end","turn":2}
+        ]});
+        let parse = |value: &serde_json::Value| {
+            serde_json::from_value::<SemanticMarkers>(value.clone()).unwrap()
+        };
+        let valid = parse(&value);
+        assert!(valid.valid());
+        let mut turns = boundaries();
+        turns.turns[0].tool_calls = Some(1);
+        turns.turns[1].tool_calls = Some(0);
+        assert!(valid.reconciles(&turns));
+        turns.turns[0].tool_calls = Some(2);
+        assert!(!valid.reconciles(&turns));
+        turns.turns.pop();
+        assert!(!valid.reconciles(&turns));
+        for mutation in 0..6 {
+            let mut bad = value.clone();
+            match mutation {
+                0 => bad["markers"][1]["kind"] = "tool-end".into(),
+                1 => bad["markers"][2]["operation"] = "tool-2".into(),
+                2 => bad["markers"][2]["sequence"] = 2.into(),
+                3 => bad["markers"][4]["turn"] = 1.into(),
+                4 => bad["anomaly_count"] = 1.into(),
+                5 => bad["markers"][1]["operation"] = "private-call".into(),
+                _ => unreachable!(),
+            }
+            assert!(!parse(&bad).valid(), "mutation {mutation}");
+        }
+        let mut bad = value.clone();
+        bad["unexpected"] = true.into();
+        assert!(serde_json::from_value::<SemanticMarkers>(bad).is_err());
+    }
+
     #[test]
     fn empty_turn_observations_keep_unattributed_interval_counts() {
         assert_eq!(super::unattributed_interval_count(false, 3, 0), Some(3));

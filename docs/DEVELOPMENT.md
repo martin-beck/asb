@@ -1,5 +1,11 @@
 # Development
 
+The Pi summary extension records an optional bounded semantic marker stream
+from Pi lifecycle callbacks. `agents::adapters::pi::tests::pi_semantic_markers`
+exercises concurrent calls, missing or duplicate events, overflow and privacy
+without an online provider. The markers describe callback order only; they do
+not synchronize a collector or establish kernel-event causality.
+
 Snapshot replay writes bounded, best-effort boundary progress to its private
 supervisor stderr: an ordinal and freeze/apply/thaw phases with monotonic
 elapsed milliseconds, without marker names, paths, or tool contents. The
