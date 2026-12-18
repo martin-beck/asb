@@ -3135,6 +3135,8 @@ mod tests {
         assert_eq!(tool_calls["count"], 1);
         assert_eq!(tool_calls["availability"], "observed");
         assert_eq!(tool_calls["calls"][0]["name"], "read_file");
+        assert!(tool_calls["calls"][0].get("id").is_none());
+        assert!(!recorded.to_string().contains("call-1"));
         let components: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(dir.join("components.json")).unwrap())
                 .unwrap();

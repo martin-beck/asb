@@ -1809,8 +1809,22 @@ pub(super) fn load_collectors(
             }
         }
     }
+    let landlock_failure = documents
+        .get("landlock")
+        .and_then(|value| value["status"].as_str())
+        .filter(|status| matches!(*status, "failed" | "unavailable"))
+        .map(str::to_owned);
+    if let Some(status) = &landlock_failure {
+        documents.insert(
+            "landlock-effective-qualification".into(),
+            serde_json::json!({
+                "status":status,"reason":"collector receipt reports failure or unavailability"
+            }),
+        );
+    }
     if let Some(analysis) = documents.get("landlock-analysis").cloned()
         && !matches!(analysis["status"].as_str(), Some("failed" | "unavailable"))
+        && landlock_failure.is_none()
     {
         let status = crate::collectors::adapters::landlock::verify_report_details(
             measurement_dir,
@@ -1825,6 +1839,13 @@ pub(super) fn load_collectors(
         documents.insert(
             "landlock-raw-verification".into(),
             serde_json::json!({"status":status}),
+        );
+        documents.insert(
+            "landlock-effective-qualification".into(),
+            serde_json::json!({"status":if status == "raw-capture-unavailable" {"unavailable"} else {"observed-incomplete"},
+                "reason":if status == "raw-capture-unavailable" {"retained raw capture is unavailable for reconciliation"} else {"shutdown callback quiescence has no independently verifiable witness"},
+                "recorded_status":analysis["coverage"]["status"],
+                "retained_capture_reconciliation":status}),
         );
     }
     Ok((series, host_metadata, components, documents))

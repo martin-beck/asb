@@ -231,6 +231,10 @@ pub(crate) fn verify_report_details(
     {
         return Err("Landlock coverage completeness or status differs from capture receipts and integrity evidence".into());
     }
+    // Historical documents can claim a drained reader, but the retained wire
+    // protocol contains no independently verifiable shutdown barrier. Keep
+    // reconciliation separate from completeness qualification.
+    // Rendering must never promote this self-reported flag to proof.
     let Some(document) = turn_document.filter(|doc| doc["status"] == "observed") else {
         return Ok("turn-evidence-unavailable");
     };

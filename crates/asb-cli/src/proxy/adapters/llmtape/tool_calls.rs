@@ -1,7 +1,7 @@
 //! llmtape provider-response tool-call extraction.
 use crate::proxy::tool_calls::ToolCall;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 const MAX_EVENTS: usize = 16_384;
 const INVALID_IDENTITY: &str = "";
@@ -33,6 +33,10 @@ pub(crate) fn from_cassette(path: &Path) -> Option<Vec<ToolCall>> {
             .map(u128::from);
         if let Ok(value) = serde_json::from_str::<Value>(response) {
             collect_complete_call_identities(&value, &mut identities);
+        } else if let Some(items) = complete_responses_stream(response) {
+            for item in items.values() {
+                count_call_identity(item, &mut identities);
+            }
         } else {
             let mut saw_data = false;
             for line in response
@@ -109,6 +113,20 @@ fn collect_response(
         }
         return;
     }
+    if let Some(items) = complete_responses_stream(response) {
+        for item in items.values() {
+            record(
+                item,
+                "function_call",
+                timestamp,
+                following,
+                false,
+                &mut response_call_ids,
+                calls,
+            );
+        }
+        return;
+    }
     // Streaming providers put JSON values in SSE `data:` lines.  The same
     // response may contain partial deltas, so only complete tool-call shapes
     // are retained and duplicate ids are suppressed below.
@@ -129,9 +147,126 @@ fn collect_response(
             );
         }
     }
-    // Stream fragments alone do not prove a unique invocation identity.
+    // Generic stream fragments do not prove a unique invocation identity.
     for call in &mut calls[response_start..] {
         call.id = None;
+    }
+}
+
+/// Verify each Responses function call across its added, done and final items.
+fn complete_responses_stream(response: &str) -> Option<BTreeMap<u64, Value>> {
+    let mut added = BTreeMap::new();
+    let mut done = BTreeMap::new();
+    let mut final_output = None;
+    let mut completed = false;
+    let mut ended = false;
+    for line in response
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+    {
+        let line = line.trim();
+        if line == "[DONE]" {
+            if ended || !completed {
+                return None;
+            }
+            ended = true;
+            continue;
+        }
+        if completed || ended {
+            return None;
+        }
+        let value: Value = serde_json::from_str(line).ok()?;
+        match value.get("type").and_then(Value::as_str)? {
+            "response.output_item.added" | "response.output_item.done" => {
+                let item = value.get("item")?;
+                if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                    if contains_tool_call(item) {
+                        return None;
+                    }
+                    continue;
+                }
+                let index = value.get("output_index")?.as_u64()?;
+                let items = if value.get("type").and_then(Value::as_str)
+                    == Some("response.output_item.added")
+                {
+                    &mut added
+                } else {
+                    &mut done
+                };
+                if items.len() >= MAX_EVENTS || items.insert(index, item.clone()).is_some() {
+                    return None;
+                }
+            }
+            "response.completed" => {
+                completed = true;
+                let response = value.get("response")?;
+                if response.get("status").and_then(Value::as_str) != Some("completed") {
+                    return None;
+                }
+                let mut output = BTreeMap::new();
+                for (index, item) in response.get("output")?.as_array()?.iter().enumerate() {
+                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                        if output.len() >= MAX_EVENTS {
+                            return None;
+                        }
+                        output.insert(index as u64, item.clone());
+                    } else if contains_tool_call(item) {
+                        return None;
+                    }
+                }
+                final_output = Some(output);
+            }
+            "response.failed" | "response.incomplete" | "error" => return None,
+            _ if contains_tool_call(&value) => return None,
+            _ => {}
+        }
+    }
+    let output = final_output?;
+    if done != output || done.is_empty() || added.len() != done.len() {
+        return None;
+    }
+    let mut ids = HashSet::new();
+    for (index, item) in &done {
+        let initial = added.get(index)?;
+        let id = item.get("call_id")?.as_str()?;
+        if id.is_empty()
+            || id.len() > 256
+            || !ids.insert(id)
+            || item.get("status").and_then(Value::as_str) != Some("completed")
+            || item
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            || item.get("arguments").and_then(Value::as_str).is_none()
+            || item
+                .get("id")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            || ["id", "call_id", "name"]
+                .iter()
+                .any(|field| initial.get(field) != item.get(field))
+        {
+            return None;
+        }
+    }
+    Some(done)
+}
+
+fn contains_tool_call(value: &Value) -> bool {
+    match value {
+        Value::Array(values) => values.iter().any(contains_tool_call),
+        Value::Object(object) => {
+            object.contains_key("tool_calls")
+                || object.contains_key("function_call")
+                || object
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(normalize)
+                    .as_deref()
+                    .is_some_and(is_tool_kind)
+                || object.values().any(contains_tool_call)
+        }
+        _ => false,
     }
 }
 
@@ -501,6 +636,94 @@ fn is_tool_kind(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn response_events() -> Vec<Value> {
+        let item = serde_json::json!({"type":"function_call", "id":"item-1",
+            "call_id":"call-1", "name":"bash", "arguments":"{}", "status":"completed"});
+        let mut initial = item.clone();
+        initial["status"] = "in_progress".into();
+        initial["arguments"] = "".into();
+        vec![
+            serde_json::json!({"type":"response.output_item.added", "output_index":0, "item":initial}),
+            serde_json::json!({"type":"response.output_item.done", "output_index":0, "item":item}),
+            serde_json::json!({"type":"response.completed", "response":{"status":"completed", "output":[item]}}),
+        ]
+    }
+
+    fn stream(events: &[Value]) -> String {
+        events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect()
+    }
+
+    #[test]
+    fn responses_stream_links_only_verified_complete_calls() {
+        let path = std::env::temp_dir().join(format!(
+            "asb-responses-stream-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        let body = stream(&response_events());
+        let interaction = serde_json::json!({"response":{"body":body}});
+        std::fs::write(&path, interaction.to_string()).unwrap();
+        let calls = from_cassette(&path).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id.as_deref(), Some("call-1"));
+        assert_eq!(calls[0].name.as_deref(), Some("bash"));
+        assert!(!serde_json::to_string(&calls).unwrap().contains("call-1"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn responses_stream_rejects_missing_conflicting_and_unexpected_calls() {
+        let original = response_events();
+        let mut cases = Vec::new();
+        cases.push(original[..2].to_vec());
+        let mut mismatched = original.clone();
+        mismatched[2]["response"]["output"][0]["arguments"] = "changed".into();
+        cases.push(mismatched);
+        let mut mismatched_added = original.clone();
+        mismatched_added[0]["item"]["call_id"] = "another".into();
+        cases.push(mismatched_added);
+        let mut duplicate = original.clone();
+        duplicate.insert(1, original[0].clone());
+        cases.push(duplicate);
+        let mut extra = original.clone();
+        let mut phantom = original[0].clone();
+        phantom["output_index"] = 1.into();
+        extra.insert(1, phantom);
+        cases.push(extra);
+        let mut unexpected = original.clone();
+        unexpected.insert(1, serde_json::json!({"type":"unexpected", "item":{"type":"function_call", "call_id":"hidden"}}));
+        cases.push(unexpected);
+        for events in cases {
+            assert!(complete_responses_stream(&stream(&events)).is_none());
+            let mut calls = Vec::new();
+            collect_response(
+                &stream(&events),
+                None,
+                (&TimingIndex(HashMap::new()), 0),
+                &mut calls,
+            );
+            assert!(calls.iter().all(|call| call.id.is_none()));
+        }
+        assert!(complete_responses_stream(&(stream(&original) + "data: {invalid}\n")).is_none());
+    }
+
+    #[test]
+    fn responses_stream_duplicate_identities_across_responses_remain_unlinked() {
+        let path = std::env::temp_dir().join(format!(
+            "asb-responses-duplicate-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        let body = stream(&response_events());
+        let interaction = serde_json::json!({"response":{"body":body}}).to_string();
+        std::fs::write(&path, format!("{interaction}\n{interaction}\n")).unwrap();
+        let calls = from_cassette(&path).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call.id.is_none()));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn timing_index_uses_later_matching_results_and_skips_invalid_timestamps() {

@@ -53,7 +53,7 @@ fn source_digest(header: &str) -> String {
     format!("{:x}", digest.finalize())
 }
 
-fn binary_digest(path: &Path) -> Result<String, String> {
+pub(super) fn binary_digest(path: &Path) -> Result<String, String> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

@@ -4,6 +4,8 @@ use crate::install::{
     InstallResult, OperationContext, ProducerDirectory, Purpose, Recipe, make_executable,
     process::Capture,
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -28,6 +30,54 @@ const BPF_SOURCE: &str =
 const HELPER_SOURCE: &str =
     include_str!("../collectors/adapters/landlock_filesystem_diagnostic/core/landlock_core.c");
 const BTF_HEADER_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct BuildReceipt {
+    schema_version: u32,
+    source_sha256: String,
+    object_sha256: String,
+    helper_sha256: String,
+}
+
+fn build_receipt(root: &Path) -> Result<BuildReceipt, String> {
+    let mut digest = Sha256::new();
+    for source in [BPF_SOURCE, HELPER_SOURCE] {
+        digest.update((source.len() as u64).to_le_bytes());
+        digest.update(source.as_bytes());
+    }
+    Ok(BuildReceipt {
+        schema_version: 1,
+        source_sha256: format!("{:x}", digest.finalize()),
+        object_sha256: super::apparmor_core::binary_digest(&root.join("landlock_core.bpf.o"))?,
+        helper_sha256: super::apparmor_core::binary_digest(&root.join("bin/landlock-core"))?,
+    })
+}
+
+pub(crate) fn require_current_sources(root: &Path) -> Result<(), String> {
+    let failure = || {
+        "The project-local Landlock collector is stale, incomplete, or does not match its build receipt. Run `asb tool install landlock-core` and retry; existing captures are not modified.".to_owned()
+    };
+    for (name, expected) in [
+        ("landlock_core.bpf.c", BPF_SOURCE),
+        ("landlock_core.c", HELPER_SOURCE),
+    ] {
+        let actual = crate::compare::read_apparmor_evidence(
+            &root.join("source"),
+            name,
+            expected.len() as u64 + 1,
+        );
+        if actual.ok().as_deref() != Some(expected.as_bytes()) {
+            return Err(failure());
+        }
+    }
+    let receipt = crate::compare::read_apparmor_evidence(root, "build-receipt.json", 4096)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BuildReceipt>(&bytes).ok());
+    if receipt.is_none() || receipt != build_receipt(root).ok() {
+        return Err(failure());
+    }
+    Ok(())
+}
 
 fn install(
     context: &OperationContext,
@@ -47,6 +97,10 @@ fn install(
     {
         return Err(Error::Input(missing("libbpf development headers")).into());
     }
+    let destination = std::path::absolute(root).map_err(crate::io_error)?;
+    let stage = destination.join(format!(".build-{}", super::runtime::unique_id()));
+    fs::create_dir(&stage).map_err(crate::io_error)?;
+    let root = stage.as_path();
     fs::create_dir_all(root.join("bin")).map_err(crate::io_error)?;
     fs::create_dir_all(root.join("source")).map_err(crate::io_error)?;
     fs::write(root.join("source/landlock_core.bpf.c"), BPF_SOURCE).map_err(crate::io_error)?;
@@ -117,8 +171,42 @@ fn install(
     }
     make_executable(&executable)?;
     owner.consume(scope.finish()?)?;
+    let receipt = build_receipt(root).map_err(Error::Io)?;
+    let source = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Input("Landlock build path is not valid UTF-8".into()))
+    };
+    for (name, label) in [
+        ("source/landlock_core.bpf.c", "Landlock BPF source"),
+        ("source/landlock_core.c", "Landlock helper source"),
+        ("vmlinux.h", "Landlock kernel header"),
+        ("landlock_core.bpf.o", "Landlock BPF object"),
+    ] {
+        let target = destination.join(name);
+        fs::create_dir_all(target.parent().expect("Landlock target parent"))
+            .map_err(crate::io_error)?;
+        crate::install::install_source_bounded_in(
+            context,
+            &source(&root.join(name))?,
+            &target,
+            label,
+            128 * 1024 * 1024,
+        )?;
+    }
+    fs::create_dir_all(destination.join("bin")).map_err(crate::io_error)?;
+    crate::install::install_executable_source_in(
+        context,
+        &source(&executable)?,
+        &destination.join("bin/landlock-core"),
+        "Landlock collector helper",
+    )?;
+    crate::evidence::write_json(&destination.join("build-receipt.json"), &receipt)
+        .map_err(Error::Io)?;
+    require_current_sources(&destination).map_err(Error::Io)?;
+    fs::remove_dir_all(&stage).map_err(crate::io_error)?;
     progress(100, crate::install::ProgressStage::Ready);
-    Ok(executable)
+    Ok(destination.join("bin/landlock-core"))
 }
 
 fn write_btf_header(path: &Path, output: &[u8]) -> std::io::Result<()> {
@@ -157,6 +245,68 @@ fn packages() -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(target_os = "linux")]
+    use std::path::Path;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_helper_checks_drain_and_live_identities() {
+        if !Path::new("/usr/include/bpf/libbpf.h").is_file() {
+            eprintln!("skipping native Landlock helper tests: libbpf headers unavailable");
+            return;
+        }
+        let Some(cc) = crate::tools::host_executable(Path::new("cc")) else {
+            eprintln!("skipping native Landlock helper tests: C compiler unavailable");
+            return;
+        };
+        let dir = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        fs::create_dir(&dir).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "src/collectors/adapters/landlock_filesystem_diagnostic/core/landlock_core_test.c",
+        );
+        let binary = dir.join("landlock-core-test");
+        let compiled = std::process::Command::new(cc)
+            .args(["-O2", "-Wall", "-Wextra", "-Werror"])
+            .arg(source)
+            .args(["-lbpf", "-lelf", "-lz", "-o"])
+            .arg(&binary)
+            .status()
+            .unwrap();
+        assert!(
+            compiled.success(),
+            "native Landlock helper test did not compile"
+        );
+        assert!(
+            std::process::Command::new(binary)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn receipt_rejects_old_and_mixed_installations() {
+        let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        fs::create_dir_all(root.join("source")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("source/landlock_core.bpf.c"), "old source").unwrap();
+        fs::write(root.join("source/landlock_core.c"), "old source").unwrap();
+        fs::write(root.join("landlock_core.bpf.o"), b"old object").unwrap();
+        fs::write(root.join("bin/landlock-core"), b"old helper").unwrap();
+        assert!(super::require_current_sources(&root).is_err());
+        fs::write(root.join("source/landlock_core.bpf.c"), super::BPF_SOURCE).unwrap();
+        fs::write(root.join("source/landlock_core.c"), super::HELPER_SOURCE).unwrap();
+        let receipt = super::build_receipt(&root).unwrap();
+        crate::evidence::write_json(&root.join("build-receipt.json"), &receipt).unwrap();
+        assert!(super::require_current_sources(&root).is_ok());
+        fs::write(root.join("landlock_core.bpf.o"), b"different object").unwrap();
+        assert!(super::require_current_sources(&root).is_err());
+        fs::write(root.join("landlock_core.bpf.o"), b"old object").unwrap();
+        fs::write(root.join("bin/landlock-core"), b"different helper").unwrap();
+        assert!(super::require_current_sources(&root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn installation_repairs_name_project_local_target_and_supported_arches() {

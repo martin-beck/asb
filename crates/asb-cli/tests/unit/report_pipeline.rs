@@ -302,7 +302,8 @@ fn completed_landlock_core_evidence_is_published_with_turn_attribution() {
             .join("results/sweep-comparison/landlock-analysis-report.html"),
     )
     .unwrap();
-    assert!(html.contains("complete bounded CO-RE evidence"));
+    assert!(html.contains("Effective coverage status:</strong> unavailable"));
+    assert!(html.contains("shutdown callback quiescence is unproven"));
     assert!(html.contains("Landlock-restrictable interface usage"));
     assert!(html.contains("landlock_access_fs_read_file"));
     assert!(html.contains("&quot;filesystem&quot;"));
@@ -337,11 +338,114 @@ fn partial_landlock_core_report_names_unavailable_hooks() {
             .join("results/sweep-comparison/landlock-analysis-report.html"),
     )
     .unwrap();
-    assert!(html.contains("Coverage status:</strong> observed-partial"));
-    assert!(html.contains("recorded receipt claims partial bounded CO-RE evidence"));
+    assert!(html.contains("Effective coverage status:</strong> unavailable"));
+    assert!(html.contains("shutdown callback quiescence is unproven"));
     assert!(!html.contains("verified partial bounded CO-RE evidence"));
     assert!(html.contains("Unavailable hooks on this kernel:</strong> socket_bind"));
     assert!(!html.contains("complete bounded CO-RE evidence for the declared"));
+}
+
+#[test]
+fn failed_collector_takes_precedence_over_stale_analysis_in_summary() {
+    for status in ["failed", "unavailable"] {
+        let fixture = Fixture::new();
+        let manifest = fixture.seed("", 1);
+        fixture.write(
+            "sweep-results/000-0/measurements/landlock.json",
+            json!({"collector":"landlock","status":status}).to_string(),
+        );
+        fixture.write(
+            "sweep-results/000-0/measurements/landlock-analysis.json",
+            json!({"collector":"landlock","status":"observed-complete",
+                "coverage":{"status":"observed-complete","integrity":{"reader_drained":true}},
+                "captured_hook_events":0,"candidate_interface_events":[],"unavailable_hooks":[]})
+            .to_string(),
+        );
+        fixture.write(
+            "sweep-results/000-0/measurements/apparmor.json",
+            json!({"collector":"apparmor","status":status}).to_string(),
+        );
+        fixture.write(
+            "sweep-results/000-0/measurements/apparmor-analysis.json",
+            json!({"collector":"apparmor","status":"attached-symbol-observations"}).to_string(),
+        );
+        fixture.write(
+            "sweep-results/000-0/measurements/turn-measurements.json",
+            json!({
+                "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+                "turns":[{"index":1,"start_ns":1,"end_ns":20}],
+                "collectors":{
+                    "apparmor":{"status":"observed","observations":[
+                        {"turn":1,"metric":"stale_apparmor_metric","value":456,"unit":"count"}],
+                        "events":[{"name":"STALE_APPARMOR_EVENT"}]},
+                    "landlock":{"status":"observed","observations":[
+                        {"turn":1,"metric":"stale_landlock_metric","value":789,"unit":"count"}],
+                        "events":[{"name":"STALE_LANDLOCK_EVENT"}]}
+                }
+            })
+            .to_string(),
+        );
+        run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+        let summary: serde_json::Value = serde_json::from_slice(
+            &fs::read(fixture.0.join("results/sweep-comparison/comparison.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            summary["benchmarks"][0]["landlock_effective_qualification"]["status"],
+            status
+        );
+        assert_eq!(
+            summary["benchmarks"][0]["apparmor_effective_qualification"]["status"],
+            status
+        );
+        let report_dir = fixture.0.join("results/sweep-comparison");
+        let turn_report = fs::read_to_string(report_dir.join("agent-turn-report.html")).unwrap();
+        assert!(turn_report.contains("stale data is not displayed"));
+        for stale in [
+            "stale_apparmor_metric",
+            "stale_landlock_metric",
+            "STALE_APPARMOR_EVENT",
+            "STALE_LANDLOCK_EVENT",
+        ] {
+            assert!(
+                !turn_report.contains(stale),
+                "unexpected stale evidence: {stale}"
+            );
+        }
+        assert!(!report_dir.join("agent-turn-0.svg").exists());
+        let landlock_report =
+            fs::read_to_string(report_dir.join("landlock-analysis-report.html")).unwrap();
+        assert!(landlock_report.contains(
+            "Captured hook events: Unavailable. Candidate interface events: Unavailable."
+        ));
+        assert!(!landlock_report.contains("STALE_LANDLOCK_EVENT"));
+    }
+}
+
+#[test]
+fn turn_graph_excludes_failed_collector_attempts() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 2);
+    for (index, status, value) in [(0, "failed", 12345), (1, "completed", 7)] {
+        fixture.write(
+            &format!("sweep-results/{index:03}-{index}/measurements/apparmor.json"),
+            json!({"collector":"apparmor","status":status}).to_string(),
+        );
+        fixture.write(&format!("sweep-results/{index:03}-{index}/measurements/turn-measurements.json"), json!({
+            "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}],
+            "collectors":{"apparmor":{"status":"observed","source_evidence":{"scope":"agent"},"observations":[
+                {"turn":1,"metric":"test_events","value":value,"unit":"count","semantics":"delta"}]}}
+        }).to_string());
+    }
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let report_dir = fixture.0.join("results/sweep-comparison");
+    let html = fs::read_to_string(report_dir.join("agent-turn-report.html")).unwrap();
+    let svg = fs::read_to_string(report_dir.join("agent-turn-0.svg")).unwrap();
+    assert!(html.contains("stale data is not displayed"));
+    assert!(!html.contains("12345"));
+    assert!(!svg.contains("12345"));
+    assert!(svg.contains(">7<"));
 }
 
 #[test]
@@ -375,7 +479,7 @@ fn legacy_landlock_report_unions_unavailable_hooks_with_coverage_receipt() {
             .join("results/sweep-comparison/landlock-analysis-report.html"),
     )
     .unwrap();
-    assert!(html.contains("Coverage status:</strong> observed-partial"));
+    assert!(html.contains("Effective coverage status:</strong> unavailable"));
     assert!(html.contains("Unavailable hooks on this kernel:</strong> file_ioctl, legacy_hook, socket_bind&lt;script&gt;, socket_connect"));
     assert!(!html.contains("Unavailable hooks on this kernel:</strong> file_open"));
     assert!(!html.contains("socket_bind<script>"));
@@ -434,7 +538,7 @@ fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_on
     assert!(html.contains("Captured hook events: 3. Candidate interface events: 1."));
     assert!(html.contains("path_mkdir"));
     assert!(html.contains("landlock_access_fs_make_dir"));
-    assert!(html.contains("recorded receipt claims partial bounded CO-RE evidence"));
+    assert!(html.contains("shutdown callback quiescence is unproven"));
     assert!(!html.contains("verified partial bounded CO-RE evidence"));
     assert!(html.contains("Landlock event-level turn evidence"));
     assert!(html.contains("<td>7</td><td>1</td><td>whole-interval-time-window</td>"));
