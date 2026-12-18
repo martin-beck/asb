@@ -44,6 +44,9 @@ static unsigned fallback_next(unsigned available, unsigned mask, unsigned *size)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; } __attribute__((packed));
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; } __attribute__((packed));
+#define LIFECYCLE_DIAGNOSTIC_V1 (1ULL << 63)
+#define LIFECYCLE_RESIDUAL_DEPTH (1ULL << 3)
+#define LIFECYCLE_RESIDUAL_ADMITTED (1ULL << 4)
 struct hook_receipt { uint16_t hook_id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
 struct task_lifetime { uint32_t tgid; uint64_t start_ticks; };
 struct time_base { uint64_t ticks_per_second; };
@@ -311,11 +314,14 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
   total->unmatched_entries += instance->receipt.unmatched_entries;
   total->lifecycle_gaps += instance->receipt.lifecycle_gaps;
   total->reader_truncations += instance->receipt.reader_truncations;
+  total->reserved = LIFECYCLE_DIAGNOSTIC_V1 | instance->receipt.reserved;
   if (inflight_left == UINT64_MAX || depths_left == UINT64_MAX || admitted_left == UINT64_MAX) {
     reader->truncations++;
   } else {
     total->unmatched_entries += inflight_left;
     total->lifecycle_gaps += depths_left + admitted_left;
+    if (depths_left) total->reserved |= LIFECYCLE_RESIDUAL_DEPTH;
+    if (admitted_left) total->reserved |= LIFECYCLE_RESIDUAL_ADMITTED;
   }
 }
 int main(int argc, char **argv) {
