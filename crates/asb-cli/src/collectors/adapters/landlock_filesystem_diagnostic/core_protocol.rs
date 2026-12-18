@@ -479,6 +479,19 @@ pub(super) struct Integrity {
 
 impl Integrity {
     fn validate(&self) -> Result<(), String> {
+        const DIAGNOSTIC_V1: u64 = 1 << 63;
+        const CAUSE_MASK: u64 = 31;
+        if self.lifecycle_diagnostics != 0
+            && (self.lifecycle_diagnostics & DIAGNOSTIC_V1 == 0
+                || self.lifecycle_diagnostics & !(DIAGNOSTIC_V1 | CAUSE_MASK) != 0)
+        {
+            return Err(
+                "unrecognized Landlock lifecycle diagnostic encoding; preserve raw capture".into(),
+            );
+        }
+        if self.lifecycle_diagnostics & CAUSE_MASK != 0 && self.lifecycle_gaps == 0 {
+            return Err("Landlock lifecycle diagnostic causes conflict with zero lifecycle gaps; preserve raw capture".into());
+        }
         if self.ring_buffer_drops == 0
             && self.correlation_overflows == 0
             && self.unmatched_entries == 0
@@ -973,7 +986,10 @@ mod tests {
                 (1u64 << 63) | 17,
                 "exit_identity_mismatch,residual_admitted",
             ),
-            ((1u64 << 63) | 32, "unrecognized diagnostic encoding"),
+            (
+                (1u64 << 63) | 32,
+                "unrecognized Landlock lifecycle diagnostic encoding",
+            ),
         ] {
             let mut bytes = frame(1, 0, 1, 1, &[]);
             let mut sequence = 1;
@@ -985,8 +1001,33 @@ mod tests {
             bytes.extend(frame(3, 0, sequence, sequence, &receipt));
             let decoded = decode(&bytes).unwrap_err();
             let streamed = visit(bytes.as_slice(), |_| Ok(())).unwrap_err();
-            assert!(decoded.contains("lifecycle_gaps=1"));
+            if flags & !(1u64 << 63 | 31) == 0 {
+                assert!(decoded.contains("lifecycle_gaps=1"));
+            }
             assert!(decoded.contains(expected), "{decoded}");
+            assert_eq!(decoded, streamed);
+        }
+    }
+
+    #[test]
+    fn lifecycle_diagnostics_reject_contradictory_or_unknown_zero_gap_receipts() {
+        for (flags, valid) in [
+            (0, true),
+            (1u64 << 63, true),
+            ((1u64 << 63) | 1, false),
+            (1, false),
+            ((1u64 << 63) | 32, false),
+        ] {
+            let mut bytes = frame(1, 0, 1, 1, &[]);
+            let mut sequence = 1;
+            bytes.extend(matrix(&mut sequence));
+            sequence += 1;
+            let mut receipt = [0u8; FINAL_BYTES];
+            receipt[40..48].copy_from_slice(&flags.to_le_bytes());
+            bytes.extend(frame(3, 0, sequence, sequence, &receipt));
+            let decoded = decode(&bytes).map(|_| ());
+            let streamed = visit(bytes.as_slice(), |_| Ok(())).map(|_| ());
+            assert_eq!(decoded.is_ok(), valid, "flags={flags}");
             assert_eq!(decoded, streamed);
         }
     }
