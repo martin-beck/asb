@@ -771,9 +771,14 @@ fn turn_metric_keys(
         .data
         .rows
         .iter()
-        .filter_map(|row| row.collector_documents.get("turn-measurements"))
-        .filter_map(|document| document["collectors"].as_object())
-        .flat_map(|collectors| collectors.iter())
+        .flat_map(|row| {
+            row.collector_documents
+                .get("turn-measurements")
+                .and_then(|document| document["collectors"].as_object())
+                .into_iter()
+                .flat_map(|collectors| collectors.iter())
+                .filter(|(name, data)| turn_collector_usable(&row.collector_documents, name, data))
+        })
         .flat_map(|(name, data)| {
             data["observations"]
                 .as_array()
@@ -1030,6 +1035,17 @@ pub(super) fn render(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
     concurrency::render(stage, prepared)
 }
 
+fn turn_collector_usable(
+    documents: &BTreeMap<String, serde_json::Value>,
+    collector: &str,
+    data: &serde_json::Value,
+) -> bool {
+    ![documents.get(collector), Some(data)]
+        .into_iter()
+        .flatten()
+        .any(|value| matches!(value["status"].as_str(), Some("failed" | "unavailable")))
+}
+
 fn usable_collector_document<'a>(
     documents: &'a BTreeMap<String, serde_json::Value>,
     collector: &str,
@@ -1230,24 +1246,36 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             }
             // Older collector receipts contain a richer standalone event document.
             // Current core receipts publish the typed, per-turn event document instead.
-            let events = legacy_events
-                .filter(|events| !events.is_empty())
-                .or_else(|| {
-                    row.collector_documents
-                        .get("landlock-candidate-events")
-                        .and_then(|value| value.as_array())
+            let events = (!failed)
+                .then(|| {
+                    legacy_events
+                        .filter(|events| !events.is_empty())
+                        .or_else(|| {
+                            row.collector_documents
+                                .get("landlock-candidate-events")
+                                .and_then(Value::as_array)
+                        })
+                        .or(typed_events)
                 })
-                .or(typed_events);
-            let captured_events = document["captured_hook_events"]
-                .as_u64()
-                .or_else(|| report_count(&document["metrics"]["landlock.captured_events"]));
+                .flatten();
+            let captured_events = (!failed)
+                .then(|| {
+                    document["captured_hook_events"]
+                        .as_u64()
+                        .or_else(|| report_count(&document["metrics"]["landlock.captured_events"]))
+                })
+                .flatten();
+            let candidate_events = (!failed)
+                .then(|| {
+                    document["candidate_event_pages"]["events"]
+                        .as_u64()
+                        .or_else(|| events.map(|values| values.len() as u64))
+                })
+                .flatten();
             html.push_str(&format!(
                 "<p>Captured hook events: {}. Candidate interface events: {}.</p>",
                 captured_events.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
-                document["candidate_event_pages"]["events"]
-                    .as_u64()
-                    .map(|n| n as usize)
-                    .unwrap_or_else(|| events.map_or(0, Vec::len))
+                candidate_events.map_or_else(|| "Unavailable".into(), |value| value.to_string())
             ));
             if let Some(coverage) = document.get("coverage") {
                 let qualification = landlock_qualification(document, coverage);
@@ -2111,11 +2139,15 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         }
         if let Some(collectors) = document["collectors"].as_object() {
             for (collector, data) in collectors {
+                html.push_str(&format!("<h3>{}</h3>", escape(collector)));
+                if !turn_collector_usable(&row.collector_documents, collector, data) {
+                    html.push_str("<p>Unavailable: the collector failed or did not produce usable turn evidence; stale data is not displayed.</p>");
+                    continue;
+                }
                 let samples = data["observations"]
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or_default();
-                html.push_str(&format!("<h3>{}</h3>", escape(collector)));
                 if data.get("event_pages").is_some() {
                     html.push_str("<p>Complete validated event details are available as pages in the Landlock interface analysis report.</p>");
                 }
@@ -2231,6 +2263,9 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                 continue;
             };
             let data = &document["collectors"][&collector];
+            if !turn_collector_usable(&row.collector_documents, &collector, data) {
+                continue;
+            }
             if data["source_evidence"]["scope"]
                 .as_str()
                 .unwrap_or("unknown")
