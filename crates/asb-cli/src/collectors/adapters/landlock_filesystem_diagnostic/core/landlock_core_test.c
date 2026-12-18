@@ -40,16 +40,20 @@ int main(void) {
   snprintf(pid, sizeof(pid), "%ld", (long)child);
   struct task_lifetime identity = {.tgid = (uint32_t)child};
   assert(read_start_ticks(pid, &identity.start_ticks) == 0);
-  assert(live_admitted_task((uint32_t)child, &identity));
+  assert(observe_admitted_task((uint32_t)child, &identity) == TASK_OBSERVATION_MATCH);
   identity.start_ticks++;
-  assert(!live_admitted_task((uint32_t)child, &identity));
+  assert(observe_admitted_task((uint32_t)child, &identity) == TASK_OBSERVATION_IDENTITY_MISMATCH);
   identity.start_ticks--;
   identity.tgid++;
-  assert(!live_admitted_task((uint32_t)child, &identity));
+  assert(observe_admitted_task((uint32_t)child, &identity) == TASK_OBSERVATION_IDENTITY_MISMATCH);
   identity.tgid--;
   assert(write(channel[1], "x", 1) == 1 && close(channel[1]) == 0);
+  siginfo_t info = {};
+  assert(waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT) == 0);
+  assert(info.si_pid == child && info.si_code == CLD_EXITED);
+  assert(observe_admitted_task((uint32_t)child, &identity) == TASK_OBSERVATION_EXITED);
   int status;
   assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-  assert(!live_admitted_task((uint32_t)child, &identity));
+  assert(observe_admitted_task((uint32_t)child, &identity) == TASK_OBSERVATION_UNAVAILABLE);
   return 0;
 }
