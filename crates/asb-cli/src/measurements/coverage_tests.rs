@@ -125,10 +125,12 @@ fn privileged_replay_observer_stopped_target_smoke() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(
-        fs::metadata(&prefix).is_ok_and(|metadata| metadata.len() >= 1352),
-        "observer never reported readiness"
-    );
+    if !fs::metadata(&prefix).is_ok_and(|metadata| metadata.len() >= 1352) {
+        drop(session);
+        let receipt = fs::read_to_string(output.join("replay-agent-network-observation.json"))
+            .unwrap_or_else(|error| error.to_string());
+        panic!("observer never reported readiness: {receipt}");
+    }
     session.release_replay_observer();
     let status = Command::new("kill")
         .args(["-CONT", &target.pid.to_string()])

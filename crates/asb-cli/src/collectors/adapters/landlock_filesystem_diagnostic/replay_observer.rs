@@ -14,6 +14,7 @@ pub(crate) struct Observer {
     collector: Option<Collector>,
     target: Option<ProcessIdentity>,
     reason: &'static str,
+    detail: Option<String>,
     output: PathBuf,
     owner: Arc<crate::output_lock::OutputLock>,
     attach_finished: bool,
@@ -28,6 +29,7 @@ impl Observer {
             collector: None,
             target: None,
             reason: "not-started",
+            detail: None,
             output: output.into(),
             owner,
             attach_finished: false,
@@ -118,7 +120,7 @@ impl Observer {
             stream_bytes: 64 * 1024 * 1024,
             graceful: Some(STOP),
         };
-        let Ok(mut collector) = Collector::spawn_with_startup_timeout_and_policy(
+        let mut collector = match Collector::spawn_with_startup_timeout_and_policy(
             "replay-observer",
             &CORE_ADAPTER,
             command,
@@ -126,9 +128,18 @@ impl Observer {
             captures,
             STARTUP,
             policy,
-        ) else {
-            self.reason = "producer-unavailable";
-            return;
+        ) {
+            Ok(collector) => collector,
+            Err(error) => {
+                self.reason = "producer-unavailable";
+                #[cfg(test)]
+                {
+                    self.detail = Some(error.chars().take(512).collect());
+                }
+                #[cfg(not(test))]
+                let _ = error;
+                return;
+            }
         };
         let deadline = Instant::now() + STARTUP;
         loop {
@@ -228,6 +239,9 @@ impl Observer {
         } else {
             self.reason
         });
+        if let Some(detail) = &self.detail {
+            receipt["detail"] = json!(detail);
+        }
         if let Some(mut collector) = self.collector.take() {
             collector.producer.request_stop();
             let completion =
