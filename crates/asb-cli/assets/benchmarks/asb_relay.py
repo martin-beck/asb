@@ -107,7 +107,7 @@ class HostRelay:
         self.observed_since_monotonic_ns = time.monotonic_ns()
         self.relay_counts = {name: 0 for name in (
             "open_requests", "capacity_rejections", "connect_attempts", "connect_successes",
-            "connect_failures", "bytes_from_guest", "bytes_from_target")}
+            "connect_failures", "guest_to_target_bytes_attempted", "target_to_guest_bytes_attempted")}
         self.relay_count_saturated = False
         self.diagnostic_path, self.stderr_tail = diagnostic_path, bytearray()
         self.stderr_lock, self.stderr_done = threading.Lock(), threading.Event()
@@ -249,7 +249,7 @@ class HostRelay:
                     if complete:
                         self.disconnect(channel, notify=True)
                     return
-                self.observe("bytes_from_target", len(data))
+                self.observe("target_to_guest_bytes_attempted", len(data))
                 self.send(DATA, channel, data)
         except (OSError, EOFError):
             try:
@@ -330,7 +330,7 @@ class HostRelay:
                     if state:
                         try:
                             if kind == DATA:
-                                self.observe("bytes_from_guest", len(payload))
+                                self.observe("guest_to_target_bytes_attempted", len(payload))
                                 state["socket"].sendall(payload)
                             else:
                                 state["socket"].shutdown(socket.SHUT_WR)
