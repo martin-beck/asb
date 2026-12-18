@@ -44,11 +44,20 @@ configured loopback service cannot itself reach another network.
 Each private host relay records bounded counters for channel opens, connection
 attempts and bytes presented to forwarding writes in its private diagnostic
 artifact. Byte counts include writes that may fail and do not establish
-delivery. This covers
-only activity through that relay while it is running; it does not observe the
+delivery. This covers only activity through that relay while it is running; it does not observe the
 agent process tree, guest relay, the target proxy's network activity or kernel
 events. Counter saturation is reported, and a missing artifact means the
 observation is unavailable. These counters do not establish offline execution.
+
+Snapshot replay also attempts to write `replay-network-evidence.json` to the
+private attempt artifacts. It records the initial Docker topology and a
+bounded, best-effort query for Docker network attachment events during the
+agent execution window. Missing evidence, query errors, timeouts, clock changes
+and event limits are not evidence of isolation. Docker may discard events, and
+the query does not observe socket activity, other network namespaces, or relay
+egress; even a completed query is only partial diagnostic evidence, not a
+continuous monitor or proof that replay was offline. The diagnostic does not
+change the agent's network capabilities or make replay depend on its success.
 
 For a selected track with both a verified native-tool sidecar and workspace
 snapshots, tool replay selects experimental snapshot mode automatically for
