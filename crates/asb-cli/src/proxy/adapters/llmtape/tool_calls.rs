@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 const MAX_EVENTS: usize = 16_384;
+const INVALID_IDENTITY: &str = "";
 
 pub(crate) fn from_cassette(path: &Path) -> Option<Vec<ToolCall>> {
     let text = crate::models::read_replay_cassette(path).ok()?;
@@ -15,19 +16,59 @@ pub(crate) fn from_cassette(path: &Path) -> Option<Vec<ToolCall>> {
         .ok()?;
     let timing_index = TimingIndex::new(&interactions);
     let mut calls = Vec::new();
+    let mut identities = HashMap::<String, usize>::new();
+    let mut identities_complete = true;
     for (index, interaction) in interactions.iter().enumerate() {
         let response = interaction
             .get("response")
             .and_then(|value| value.get("body"))
             .and_then(Value::as_str);
-        let Some(response) = response else { continue };
+        let Some(response) = response else {
+            identities_complete = false;
+            continue;
+        };
         let timestamp = interaction
             .pointer("/timing/response_observed_unix_ms")
             .and_then(Value::as_u64)
             .map(u128::from);
+        if let Ok(value) = serde_json::from_str::<Value>(response) {
+            collect_complete_call_identities(&value, &mut identities);
+        } else {
+            let mut saw_data = false;
+            for line in response
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+            {
+                saw_data = true;
+                let line = line.trim();
+                if line == "[DONE]" {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(line) {
+                    Ok(value) => collect_complete_call_identities(&value, &mut identities),
+                    Err(_) => identities_complete = false,
+                }
+            }
+            if !saw_data {
+                identities_complete = false;
+            }
+        }
+        if identities.len() > MAX_EVENTS || identities.contains_key(INVALID_IDENTITY) {
+            identities_complete = false;
+            identities.clear();
+        }
         collect_response(response, timestamp, (&timing_index, index), &mut calls);
-        if calls.len() >= MAX_EVENTS {
-            break;
+    }
+    if calls.len() > MAX_EVENTS {
+        return None;
+    }
+    for call in &mut calls {
+        if call
+            .id
+            .as_ref()
+            .is_some_and(|id| !identities_complete || identities.get(id).copied().unwrap_or(0) != 1)
+        {
+            call.id = None;
         }
     }
     Some(calls)
@@ -44,8 +85,11 @@ fn collect_response(
     // legitimately contain `<asb-call-1>` in many distinct turns.  Keep the
     // de-duplication boundary here: it removes repeated SSE fragments without
     // collapsing real calls from later responses.
+    let response_start = calls.len();
     let mut response_call_ids = HashSet::new();
     if let Ok(value) = serde_json::from_str::<Value>(response) {
+        let mut identities = HashMap::new();
+        collect_complete_call_identities(&value, &mut identities);
         collect(
             &value,
             timestamp,
@@ -54,6 +98,15 @@ fn collect_response(
             &mut response_call_ids,
             calls,
         );
+        for call in &mut calls[response_start..] {
+            if call
+                .id
+                .as_ref()
+                .is_some_and(|id| identities.get(id).copied().unwrap_or(0) != 1)
+            {
+                call.id = None;
+            }
+        }
         return;
     }
     // Streaming providers put JSON values in SSE `data:` lines.  The same
@@ -76,6 +129,57 @@ fn collect_response(
             );
         }
     }
+    // Stream fragments alone do not prove a unique invocation identity.
+    for call in &mut calls[response_start..] {
+        call.id = None;
+    }
+}
+
+fn collect_complete_call_identities(value: &Value, counts: &mut HashMap<String, usize>) {
+    match value {
+        Value::Array(values) => values
+            .iter()
+            .for_each(|value| collect_complete_call_identities(value, counts)),
+        Value::Object(object) => {
+            if let Some(values) = object.get("tool_calls").and_then(Value::as_array) {
+                for value in values {
+                    count_call_identity(value, counts);
+                }
+            } else if let Some(value) = object.get("function_call") {
+                count_call_identity(value, counts);
+            } else if object
+                .get("type")
+                .and_then(Value::as_str)
+                .map(normalize)
+                .as_deref()
+                .is_some_and(is_tool_kind)
+            {
+                count_call_identity(value, counts);
+            } else {
+                object
+                    .values()
+                    .for_each(|value| collect_complete_call_identities(value, counts));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn count_call_identity(value: &Value, counts: &mut HashMap<String, usize>) {
+    if let Some(id) = value
+        .get("call_id")
+        .or_else(|| value.get("id"))
+        .and_then(Value::as_str)
+    {
+        if counts.len() > MAX_EVENTS {
+            return;
+        }
+        if id.is_empty() || id.len() > 256 {
+            counts.insert(INVALID_IDENTITY.into(), 1);
+            return;
+        }
+        *counts.entry(id.to_owned()).or_default() += 1;
+    }
 }
 
 fn collect(
@@ -86,7 +190,7 @@ fn collect(
     response_call_ids: &mut HashSet<String>,
     calls: &mut Vec<ToolCall>,
 ) {
-    if calls.len() >= MAX_EVENTS {
+    if calls.len() > MAX_EVENTS {
         return;
     }
     match value {
@@ -166,7 +270,7 @@ fn record(
     response_call_ids: &mut HashSet<String>,
     calls: &mut Vec<ToolCall>,
 ) {
-    if calls.len() >= MAX_EVENTS {
+    if calls.len() > MAX_EVENTS {
         return;
     }
     let object = value.as_object();
@@ -190,9 +294,10 @@ fn record(
     }
     // SSE deltas often repeat the same id. A complete response must count a
     // provider call once, not once per chunk.
-    if id
-        .as_ref()
-        .is_some_and(|id| !response_call_ids.insert(id.clone()))
+    if streamed
+        && id
+            .as_ref()
+            .is_some_and(|id| !response_call_ids.insert(id.clone()))
     {
         return;
     }
@@ -501,6 +606,163 @@ mod tests {
         assert_eq!(calls[1].name.as_deref(), Some("read"));
         assert_eq!(calls[1].id, None);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn duplicate_complete_calls_remain_visible_but_stream_fragments_are_deduplicated() {
+        let path = std::env::temp_dir().join(format!(
+            "asb-tool-call-duplicates-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        let complete = serde_json::json!({"tool_calls":[
+            {"id":"same","function":{"name":"read"}},
+            {"id":"same","function":{"name":"write"}}
+        ]})
+        .to_string();
+        let fragment =
+            serde_json::json!({"type":"tool_call","id":"stream","name":"read"}).to_string();
+        let stream = format!("data: {fragment}\ndata: {fragment}\n");
+        let interactions = [complete, stream]
+            .map(|body| {
+                serde_json::json!({"request":{"body":"{}"},"response":{"body":body}}).to_string()
+            })
+            .join("\n");
+        std::fs::write(&path, interactions).unwrap();
+        let calls = from_cassette(&path).unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].id, None);
+        assert_eq!(calls[1].id, None);
+        assert_eq!(calls[2].id, None);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn identities_ambiguous_across_responses_remain_unlinked_in_both_orders() {
+        let path = std::env::temp_dir().join(format!(
+            "asb-tool-call-cross-response-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        for duplicate in [
+            serde_json::json!({"tool_calls":[{"id":"shared"}]}).to_string(),
+            format!(
+                "data: {}\n",
+                serde_json::json!({"tool_calls":[{"index":0,"id":"shared"}]})
+            ),
+        ] {
+            let named =
+                serde_json::json!({"tool_calls":[{"id":"shared","function":{"name":"read"}}]})
+                    .to_string();
+            for bodies in [
+                [named.clone(), duplicate.clone()],
+                [duplicate.clone(), named.clone()],
+            ] {
+                let interactions = bodies
+                    .map(|body| {
+                        serde_json::json!({"request":{"body":"{}"},"response":{"body":body}})
+                            .to_string()
+                    })
+                    .join("\n");
+                std::fs::write(&path, interactions).unwrap();
+                let calls = from_cassette(&path).unwrap();
+                assert_eq!(calls.len(), 1);
+                assert!(calls[0].id.is_none());
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn oversized_or_excessive_identities_disable_links() {
+        let path = std::env::temp_dir().join(format!(
+            "asb-tool-call-identity-bounds-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        let named = serde_json::json!({"id":"shared","function":{"name":"read"}});
+        let excessive = (0..=MAX_EVENTS)
+            .map(|index| serde_json::json!({"id":format!("unnamed-{index}")}))
+            .collect::<Vec<_>>();
+        for extra in [vec![serde_json::json!({"id":"x".repeat(257)})], excessive] {
+            let mut values = vec![named.clone()];
+            values.extend(extra);
+            let body = serde_json::json!({"tool_calls":values}).to_string();
+            std::fs::write(
+                &path,
+                serde_json::json!({"response":{"body":body}}).to_string(),
+            )
+            .unwrap();
+            let calls = from_cassette(&path).unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].id.is_none());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unreadable_response_disables_identity_links_in_both_orders() {
+        let path = std::env::temp_dir().join(format!(
+            "asb-tool-call-unreadable-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        let named = serde_json::json!({"response":{"body":serde_json::json!({"tool_calls":[{"id":"shared","function":{"name":"read"}}]}).to_string()}});
+        for invalid in [
+            serde_json::json!({"response":{}}),
+            serde_json::json!({"response":{"body":"data: invalid\n"}}),
+        ] {
+            for records in [
+                [named.clone(), invalid.clone()],
+                [invalid.clone(), named.clone()],
+            ] {
+                std::fs::write(&path, records.map(|record| record.to_string()).join("\n")).unwrap();
+                let calls = from_cassette(&path).unwrap();
+                assert_eq!(calls.len(), 1);
+                assert!(calls[0].id.is_none());
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn incomplete_duplicate_and_indexed_stream_calls_are_never_unique() {
+        let path = std::env::temp_dir().join(format!(
+            "asb-tool-call-ambiguous-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        let complete = serde_json::json!({"tool_calls":[
+            {"id":"ambiguous","function":{"name":"read"}}, {"id":"ambiguous"}
+        ]})
+        .to_string();
+        let stream = format!(
+            "data: {}\ndata: {}\n",
+            serde_json::json!({"tool_calls":[{"index":0,"id":"duplicate","function":{"name":"read"}}]}),
+            serde_json::json!({"tool_calls":[{"index":1,"id":"duplicate","function":{"name":"write"}}]})
+        );
+        let interactions = [complete, stream]
+            .map(|body| {
+                serde_json::json!({"request":{"body":"{}"},"response":{"body":body}}).to_string()
+            })
+            .join("\n");
+        std::fs::write(&path, interactions).unwrap();
+        let calls = from_cassette(&path).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call.id.is_none()));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn overflowing_call_limit_reports_unavailable_instead_of_a_unique_prefix() {
+        let path = std::env::temp_dir().join(format!(
+            "asb-tool-call-limit-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        let calls = (0..=MAX_EVENTS)
+            .map(|index| serde_json::json!({"id":format!("call-{index}"),"function":{"name":"read"}}))
+            .collect::<Vec<_>>();
+        let response = serde_json::json!({"tool_calls":calls}).to_string();
+        let cassette =
+            serde_json::json!({"request":{"body":"{}"},"response":{"body":response}}).to_string();
+        std::fs::write(&path, cassette).unwrap();
+        assert!(from_cassette(&path).is_none());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

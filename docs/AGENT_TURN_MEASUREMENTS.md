@@ -73,6 +73,12 @@ different kinds of evidence separate:
   tool observations separately because their wall clock cannot establish a
   causal turn link. They are not promoted to semantic operations by timing.
 
+Pi and OpenCode can also join a tool result to a provider observation by a
+unique keyed digest of the adapter's call ID. The per-attempt key and raw IDs
+are not retained in published operation evidence. Missing or duplicate IDs
+remain unassigned; identity correspondence does not prove that a replay-time
+provider response caused the tool execution or identify collector events.
+
 The registered semantic hierarchy is deliberately small and extensible only
 by an explicit schema change: `agent.turn`, `model.response`, `tool.call`,
 filesystem read/write, process execution, network request, source-control,

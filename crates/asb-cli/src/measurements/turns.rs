@@ -833,8 +833,7 @@ impl SemanticOperation {
                 | "other"
         ) || !boundaries.turns.iter().any(|turn| turn.index == self.turn)
             || self.proxy_call_id_sha256.as_ref().is_some_and(|digest| {
-                self.source != PI_OPERATION_SOURCE
-                    || matches!(self.kind.as_str(), "agent.turn" | "model.response")
+                matches!(self.kind.as_str(), "agent.turn" | "model.response")
                     || digest.len() != 64
                     || !digest
                         .bytes()
@@ -2441,6 +2440,15 @@ mod tests {
             classes: vec![],
         };
         let semantic = vec![operation(1, "a"), operation(2, "b")];
+        let mut opencode_operation = operation(1, "opencode-call");
+        opencode_operation.source = OPENCODE_OPERATION_SOURCE.into();
+        let (opencode_assigned, opencode_unassigned) = correlate_proxy_operations(
+            &[opencode_operation],
+            &[call(Some("opencode-call"))],
+            Some(&key),
+        );
+        assert_eq!(opencode_assigned[0]["turn"], 1);
+        assert!(opencode_unassigned.is_empty());
         let (assigned, unassigned) = correlate_proxy_operations(
             &semantic,
             &[call(Some("b")), call(Some("a")), call(None)],
@@ -2469,7 +2477,7 @@ mod tests {
         assert!(valid.validate(&boundaries).is_err());
         valid = operation(1, "a");
         valid.source = OPENCODE_OPERATION_SOURCE.into();
-        assert!(valid.validate(&boundaries).is_err());
+        assert!(valid.validate(&boundaries).is_ok());
         valid.source = PI_OPERATION_SOURCE.into();
         valid.kind = "agent.turn".into();
         assert!(valid.validate(&boundaries).is_err());
