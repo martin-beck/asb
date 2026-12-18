@@ -263,8 +263,10 @@ impl Observer {
         }
         if let Some(mut collector) = self.collector.take() {
             collector.producer.request_stop();
-            let completion =
-                collector.stop_optional_before(Instant::now() + STOP, self.owner.clone());
+            let completion = collector.stop_optional_before(
+                Instant::now() + collector.producer.stop_budget(),
+                self.owner.clone(),
+            );
             if self.reason == "attached" {
                 if !completion.capture_complete
                     || completion.guardian_cleanup_confirmed != Some(true)
@@ -360,7 +362,7 @@ impl Observer {
             unmatched_entries: Some(stream.integrity.unmatched_entries),
             lifecycle_gaps: Some(stream.integrity.lifecycle_gaps),
             reader_truncations: Some(stream.integrity.reader_truncations),
-            admission_precedes_execution: self.attach_finished,
+            admission_precedes_execution: false,
             root_clock_proven: false,
             reader_drained: false,
             classification_complete: false,
@@ -372,8 +374,11 @@ impl Observer {
             "shutdown boundary not independently proven",
         );
         let mut receipt = observation.receipt(&coverage);
-        receipt["source"] = json!("best-effort-prerelease-landlock-core");
-        receipt["pre_release_attachment"] = json!(self.attach_finished);
+        receipt["source"] = json!("best-effort-landlock-core");
+        receipt["ready_before_asb_release_marker"] = json!(self.attach_finished);
+        receipt["pre_release_attachment"] = Value::Null;
+        receipt["pre_release_attachment_reason"] =
+            json!("stopped-state sample is not an owned-stop proof");
         receipt["shutdown_boundary"] = json!("unproven");
         Ok(receipt)
     }
@@ -472,7 +477,9 @@ mod tests {
         assert_eq!(result["hooks"][0]["observed_events"], 0);
         assert_eq!(result["hooks"][1]["status"], "unsupported");
         assert!(result["hooks"][1]["observed_events"].is_null());
-        assert_eq!(result["pre_release_attachment"], true);
+        assert!(result["pre_release_attachment"].is_null());
+        assert_eq!(result["ready_before_asb_release_marker"], true);
+        assert_eq!(result["integrity"]["admission_precedes_execution"], false);
         assert_eq!(result["integrity"]["reader_drained"], false);
         assert_eq!(result["host_relay"], "unobserved");
         assert_eq!(result["offline_proof"], false);
@@ -615,6 +622,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(receipt["reason"], "observer-worker-settlement-unavailable");
+    }
+
+    #[test]
+    fn joined_attachment_worker_transfers_the_receipt_to_its_owner() {
+        let directory = Directory::new();
+        let owner = Arc::new(
+            crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
+        );
+        let mut observer = Observer::new(&directory.0, owner.clone());
+        let mut worker = Observer::new(&directory.0, owner);
+        worker.release = observer.release.clone();
+        worker.reason = "fixture-worker-result";
+        observer.worker = Some(std::thread::spawn(move || worker));
+        observer.finish();
+        let receipt: Value = serde_json::from_slice(
+            &std::fs::read(directory.0.join("replay-agent-network-observation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["reason"], "fixture-worker-result");
+        assert_eq!(receipt["offline_proof"], false);
     }
 
     #[cfg(target_os = "linux")]

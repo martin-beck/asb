@@ -152,7 +152,8 @@ fn privileged_replay_observer_stopped_target_smoke() {
     .unwrap();
     println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
     assert_eq!(receipt["status"], "partial");
-    assert_eq!(receipt["pre_release_attachment"], true);
+    assert!(receipt["pre_release_attachment"].is_null());
+    assert_eq!(receipt["ready_before_asb_release_marker"], true);
     assert!(
         receipt["hooks"][1]["observed_events"]
             .as_u64()
@@ -205,7 +206,8 @@ fn privileged_replay_observer_stopped_target_smoke() {
         )
         .unwrap();
         assert_eq!(result["offline_proof"], false);
-        assert_eq!(result["pre_release_attachment"] == true, ready);
+        assert!(result["pre_release_attachment"].is_null());
+        assert_eq!(result["ready_before_asb_release_marker"] == true, ready);
     }
     println!("immediate-release-attached={attached}/5");
 }
