@@ -193,7 +193,25 @@ pub(crate) fn confirm_capacity(
     json: bool,
     output: &mut dyn Write,
 ) -> Result<(), Error> {
-    let Some(available_mib) = available_mib(output_directory) else {
+    confirm_capacity_with_available(
+        output_directory,
+        estimate,
+        interactive,
+        json,
+        output,
+        available_mib(output_directory),
+    )
+}
+
+fn confirm_capacity_with_available(
+    output_directory: &Path,
+    estimate: Estimate,
+    interactive: bool,
+    json: bool,
+    output: &mut dyn Write,
+    available_mib: Option<u64>,
+) -> Result<(), Error> {
+    let Some(available_mib) = available_mib else {
         if !json {
             writeln!(output, "Disk-space estimate: at least {} MiB for {} benchmark attempt(s); available space could not be determined for {}.", estimate.required_mib, estimate.attempts, output_directory.display()).map_err(crate::io_error)?;
         }
@@ -444,8 +462,28 @@ mod tests {
     #[test]
     fn json_output_stays_machine_readable_when_capacity_is_unavailable() {
         let mut output = Vec::new();
-        confirm_capacity(
+        confirm_capacity_with_available(
             Path::new("\0"),
+            Estimate {
+                required_mib: 2048,
+                attempts: 1,
+                retained_mib: 0,
+                transient_mib: 0,
+            },
+            false,
+            true,
+            &mut output,
+            None,
+        )
+        .unwrap();
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn human_output_warns_when_capacity_is_unavailable() {
+        let mut output = Vec::new();
+        confirm_capacity_with_available(
+            Path::new("missing"),
             Estimate {
                 required_mib: 2048,
                 attempts: 1,
@@ -455,8 +493,13 @@ mod tests {
             false,
             false,
             &mut output,
+            None,
         )
         .unwrap();
-        assert!(output.is_empty());
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("available space could not be determined")
+        );
     }
 }
