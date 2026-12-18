@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const STARTUP: Duration = Duration::from_secs(3);
+// The shared process gate accepts startup deadlines only from 5 to 60 seconds.
+const STARTUP: Duration = Duration::from_secs(5);
 const STOP: Duration = Duration::from_secs(3);
 
 pub(crate) struct Observer {
@@ -485,5 +486,36 @@ mod tests {
         assert_eq!(receipt["reason"], "attachment-after-release");
         assert!(receipt["hooks"].is_null());
         assert_eq!(receipt["offline_proof"], false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn observer_startup_budget_is_accepted_by_the_process_gate() {
+        let directory = Directory::new();
+        let mut launch = crate::launch::ProcessLaunch::new("/bin/true");
+        let (command, route) = measurements::producer_command(&mut launch).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&directory.0.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&directory.0.join("stderr")).unwrap(),
+        ];
+        let mut collector = Collector::spawn_with_startup_timeout_and_policy(
+            "replay-observer-budget-fixture",
+            &CORE_ADAPTER,
+            command,
+            route,
+            captures,
+            STARTUP,
+            measurements::ProducerPolicy {
+                stream_bytes: 4096,
+                graceful: Some(STOP),
+            },
+        )
+        .unwrap();
+        let owner = Arc::new(
+            crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
+        );
+        collector.producer.request_stop();
+        let completion = collector.stop_optional_before(Instant::now() + STOP, owner);
+        assert_ne!(completion.guardian_cleanup_confirmed, Some(false));
     }
 }
