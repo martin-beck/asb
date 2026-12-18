@@ -41,6 +41,15 @@ connections through those Docker networks, but does not by itself prove that
 all tools were captured, that all filesystem effects are covered, or that a
 configured loopback service cannot itself reach another network.
 
+Each private host relay records bounded counters for channel opens, connection
+attempts and bytes presented to forwarding writes in its private diagnostic
+artifact. Byte counts include writes that may fail and do not establish
+delivery. This covers only activity through that relay while it is running;
+it does not observe the
+agent process tree, guest relay, the target proxy's network activity or kernel
+events. Counter saturation is reported, and a missing artifact means the
+observation is unavailable. These counters do not establish offline execution.
+
 When the optional Landlock CO-RE collector is enabled and completes, its
 `landlock-analysis.json` includes a bounded `network_observation` summary for
 the verified agent tree. Its per-hook counts describe security-dispatcher
