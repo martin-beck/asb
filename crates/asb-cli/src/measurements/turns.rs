@@ -1062,8 +1062,12 @@ pub(crate) fn publish(
     let semantic_markers = state.semantic_markers.clone();
     let proxy_call_key = state.proxy_call_key;
     drop(state);
+    let boundary_validation = raw_boundaries
+        .as_ref()
+        .map(|boundaries| boundaries.validate(reported));
     let marker_publication = if let Some(markers) = &semantic_markers.filter(|markers| {
         markers.valid()
+            && boundary_validation.as_ref().is_some_and(Result::is_ok)
             && raw_boundaries
                 .as_ref()
                 .is_some_and(|boundaries| markers.reconciles(boundaries))
@@ -1094,7 +1098,7 @@ pub(crate) fn publish(
             &serde_json::json!({"schema_version":1,"status":"unavailable","reason":"agent adapter did not supply completed turn boundaries"}),
         );
     };
-    raw_boundaries.validate(reported)?;
+    boundary_validation.expect("present boundaries were validated")?;
     validate_semantic_operations(&semantic_operations, &raw_boundaries)?;
     let controller_execution_envelope = controller_execution_envelope(session, &raw_boundaries);
     let attribution_envelope = controller_execution_envelope
@@ -1704,6 +1708,47 @@ mod tests {
                 assert_eq!(published["status"], "unavailable");
             }
             assert!(dir.join("agent-turns.json").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn invalid_turn_boundaries_never_publish_completed_markers() {
+        use super::*;
+        for invalid_count in [true, false] {
+            let dir = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-markers-invalid-turns-",
+            )
+            .unwrap();
+            let mut session =
+                super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+            let markers: SemanticMarkers = serde_json::from_value(serde_json::json!({
+                "schema_version":1,"source":"pi-extension-lifecycle-v1","completed":true,
+                "observed_sequences":4,"overflow":false,"anomaly_count":0,"active_tools":0,
+                "markers":[{"sequence":1,"kind":"turn-start","turn":1},
+                    {"sequence":2,"kind":"turn-end","turn":1},
+                    {"sequence":3,"kind":"turn-start","turn":2},
+                    {"sequence":4,"kind":"turn-end","turn":2}]
+            }))
+            .unwrap();
+            let mut turns = boundaries();
+            if !invalid_count {
+                turns.turns[1].start_ns = turns.turns[0].start_ns;
+            }
+            let state = session.state::<State>();
+            {
+                let mut state = state.borrow_mut();
+                state.boundaries = Some(turns);
+                state.semantic_markers = Some(markers);
+            }
+            assert!(publish(&mut session, Some(if invalid_count { 3 } else { 2 }), &[]).is_err());
+            let published: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.join("agent-semantic-markers.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(published["status"], "unavailable");
+            assert!(published.get("completed").is_none());
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
