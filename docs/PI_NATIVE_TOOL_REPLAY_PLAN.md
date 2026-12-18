@@ -41,6 +41,15 @@ connections through those Docker networks, but does not by itself prove that
 all tools were captured, that all filesystem effects are covered, or that a
 configured loopback service cannot itself reach another network.
 
+When the optional Landlock CO-RE collector is enabled and completes, its
+`landlock-analysis.json` includes a bounded `network_observation` summary for
+the verified agent tree. Its per-hook counts describe security-dispatcher
+observations, not completed syscalls, and carry the collector's lifecycle and
+loss receipt. Unsupported hooks have unknown counts. The summary does not
+cover all socket activity, the host relay, or an external proxy or provider,
+and cannot prove that replay was offline. If the collector is disabled or its
+capture fails, this summary is unavailable rather than an observed zero.
+
 Snapshot replay also attempts to write `replay-network-evidence.json` to the
 private attempt artifacts. It records the initial Docker topology and a
 bounded, best-effort query for Docker network attachment events during the
