@@ -122,14 +122,26 @@ fn write_landlock_detail_pages(
     directory: &Path,
     manifest: &Value,
     turn_document: Option<&Value>,
+    verified_clock: bool,
 ) -> Result<(), Error> {
     let mut page_index = 0usize;
+    let clock = verified_clock
+        .then(|| AppArmorPhaseWindows::from_evidence(directory))
+        .flatten()
+        .and_then(|windows| {
+            crate::measurements::turns::KernelMonotonicClock::from_recorded_domain(
+                windows.raw.clock_domain.clone(),
+                windows.raw.kernel_monotonic_offset_seconds?,
+                windows.raw.kernel_monotonic_offset_nanos?,
+            )
+        });
     crate::collectors::adapters::landlock::implementation::visit_pages(directory, manifest, |events| {
         let mut html = String::from(HTML_HEAD);
         html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Lifecycle windows describe temporal overlap, not causal ownership. Legacy phase-enriched partitions can include startup and teardown as turn assignments.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Recorded partition</th><th>Recorded turn</th><th>Raw logical window</th><th>Lifecycle phase</th><th>Event evidence</th></tr></thead><tbody>");
         for entry in events {
             let event = entry.get("event").unwrap_or(entry);
-            let (logical, phase) = landlock_lifecycle_association(turn_document, event);
+            let normalized = normalize_landlock_page_event(event, clock.as_ref());
+            let (logical, phase) = landlock_lifecycle_association(turn_document, &normalized);
             html.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>", escape(entry["partition"].as_str().unwrap_or("candidate")), report_u64(&event["turn"]), escape(&logical), escape(phase), escape(&serde_json::to_string(event).unwrap_or_default())));
         }
         html.push_str("</tbody></table><nav>");
@@ -140,6 +152,26 @@ fn write_landlock_detail_pages(
         page_index += 1;
         Ok(())
     }).map_err(Error::Input)
+}
+
+fn normalize_landlock_page_event(
+    event: &Value,
+    clock: Option<&crate::measurements::turns::KernelMonotonicClock>,
+) -> Value {
+    if event["start_ns"].as_u64().is_some() && event["end_ns"].as_u64().is_some() {
+        return event.clone();
+    }
+    let mut normalized = event.clone();
+    if let Some((start, end)) = clock.and_then(|clock| {
+        Some((
+            clock.normalize(event["entry_kernel_ns"].as_u64()?)?,
+            clock.normalize(event["exit_kernel_ns"].as_u64()?)?,
+        ))
+    }) {
+        normalized["start_ns"] = json!(start);
+        normalized["end_ns"] = json!(end);
+    }
+    normalized
 }
 
 fn landlock_lifecycle_association(
@@ -978,6 +1010,9 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                             Path::new(directory),
                             manifest,
                             turn_document,
+                            row.collector_documents
+                                .get("landlock-raw-verification")
+                                .is_some_and(|value| value["status"] == "verified"),
                         )?;
                         if manifest["pages"]
                             .as_array()
@@ -2407,6 +2442,76 @@ mod tests {
             landlock_lifecycle_association(Some(&invalid), &json!({"start_ns":90,"end_ns":95})).1,
             "outside logical turns; phase unavailable"
         );
+    }
+
+    #[test]
+    fn candidate_page_normalizes_only_with_verified_clock_and_keeps_raw_evidence() {
+        use crate::measurements::turns::Boundaries;
+        let root = std::env::temp_dir().join(format!(
+            "asb-landlock-candidate-page-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let clock = crate::measurements::turns::KernelMonotonicClock::from_recorded_domain(
+            "a".repeat(64),
+            1,
+            0,
+        )
+        .unwrap();
+        let candidate = json!({"id":1,"entry_kernel_ns":100,"exit_kernel_ns":200});
+        let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":1,"offset_nanos":0});
+        let boundaries: Boundaries = serde_json::from_value(json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":1,"kernel_monotonic_offset_nanos":0,"completed":true,"turn_end_events":1,"total_turns":1,"turns":[{"index":1,"start_ns":1000000050u64,"end_ns":1000000250u64}]})).unwrap();
+        std::fs::write(
+            root.join("agent-turns.json"),
+            serde_json::to_vec(&boundaries).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("execution-window.json"), serde_json::to_vec(&json!({"schema_version":1,"status":"observed","scope":"controller-observed-execution-phase","clock":"CLOCK_MONOTONIC","root":null,"live_observations":0,"release_bound_ns":1000000000u64,"exit_bound_ns":1000000300u64,"phase_clock_begin":witness,"phase_clock_end":witness})).unwrap()).unwrap();
+        let document = json!({"turns":boundaries.turns});
+        let normalized = normalize_landlock_page_event(&candidate, Some(&clock));
+        assert_eq!(
+            landlock_lifecycle_association(Some(&document), &normalized).0,
+            "1"
+        );
+        assert_eq!(
+            landlock_lifecycle_association(
+                Some(&document),
+                &normalize_landlock_page_event(&candidate, None)
+            )
+            .0,
+            "Unavailable"
+        );
+        assert!(candidate.get("start_ns").is_none());
+        let manifest = crate::collectors::adapters::landlock::implementation::publish_turn_pages(
+            &root,
+            std::iter::once(candidate),
+        )
+        .unwrap();
+        write_landlock_detail_pages(
+            &root,
+            0,
+            "candidate",
+            &root,
+            &manifest,
+            Some(&document),
+            true,
+        )
+        .unwrap();
+        let html = std::fs::read_to_string(root.join("landlock-candidate-0-0.html")).unwrap();
+        assert!(html.contains("<td>1</td><td>logical turn window</td>"));
+        write_landlock_detail_pages(
+            &root,
+            1,
+            "candidate",
+            &root,
+            &manifest,
+            Some(&document),
+            false,
+        )
+        .unwrap();
+        let html = std::fs::read_to_string(root.join("landlock-candidate-1-0.html")).unwrap();
+        assert!(html.contains("<td>Unavailable</td><td>Unavailable</td>"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
