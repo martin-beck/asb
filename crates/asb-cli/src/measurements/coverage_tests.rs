@@ -47,6 +47,36 @@ fn optional_replay_observer_rejects_stale_root_and_preserves_no_false_counts() {
     assert_eq!(receipt["proxy_roots"], "unobserved");
 }
 
+#[test]
+fn optional_replay_observer_rejects_unverified_helper_without_gating() {
+    let fixture = Fixture::new();
+    let tools = fixture.0.join("tools");
+    let helper = tools.join("landlock-core/bin/landlock-core");
+    fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    fs::write(&helper, "unverified helper").unwrap();
+    fs::write(
+        tools.join("landlock-core/landlock_core.bpf.o"),
+        "unverified object",
+    )
+    .unwrap();
+    let mut session =
+        Session::start_with_adapters(&fixture.0, &[], Some(&tools), None, vec![], true, None)
+            .unwrap();
+    session.enable_replay_observer();
+    let root = ProcessIdentity::read(std::process::id()).unwrap();
+    session
+        .attach_isolated_pid(root.pid, root.start_time_ticks)
+        .unwrap();
+    drop(session);
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(fixture.0.join("replay-agent-network-observation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["reason"], "helper-build-unverified");
+    assert!(receipt["hooks"].is_null());
+    assert_eq!(receipt["offline_proof"], false);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn native_principal_attachment_rejects_unowned_or_changed_guardian_bindings() {

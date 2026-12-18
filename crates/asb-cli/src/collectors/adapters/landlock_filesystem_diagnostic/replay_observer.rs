@@ -53,6 +53,12 @@ impl Observer {
             self.reason = "helper-unavailable";
             return;
         }
+        if crate::tools::landlock_core::require_current_sources(&tools.join("landlock-core"))
+            .is_err()
+        {
+            self.reason = "helper-build-unverified";
+            return;
+        }
         // Reuse only a sudo route already approved during collector preflight.
         // Otherwise try ambient capabilities without prompting or probing sudo.
         let mut launch = if session.collector_sudo_approved("landlock-core") {
