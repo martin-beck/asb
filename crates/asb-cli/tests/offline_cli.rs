@@ -5453,17 +5453,7 @@ fn flamegraph_only_configuration_uses_prepared_perf_for_concurrent_replay() {
     use std::os::unix::fs::PermissionsExt;
     let project = replay_project(2);
     let calls = project.0.join("perf-calls");
-    project.write("host-bin/perf", &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nmode=$1\nwhile [ $# -gt 0 ]; do\n case \"$1\" in\n -o) shift; [ \"$1\" = - ] || printf sample > \"$1\" ;;\n --control) shift; pair=${{1#fifo:}}; control=${{pair%%,*}}; ack=${{pair#*,}}; IFS= read -r request < \"$control\"; [ \"$request\" = enable ] || exit 1; printf 'ack\\n' > \"$ack\" ;;\n esac\n shift\ndone\n[ \"$mode\" != script ] || printf 'sample stack\\n'\nexit 0\n", calls.display()));
-    let perf = project.0.join("host-bin/perf");
-    let script = std::fs::read_to_string(&perf).unwrap();
-    std::fs::write(
-        &perf,
-        script.replace(
-            "exit 0\n",
-            "[ \"$mode\" != stat ] || printf '0.100,12,,cycles,100,100.00,,\\n' >&2\nexit 0\n",
-        ),
-    )
-    .unwrap();
+    project.write("host-bin/perf", &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nmode=$1\ncontinuous=no\nwhile [ $# -gt 0 ]; do\n case \"$1\" in\n -o) shift; [ \"$1\" = - ] || printf sample > \"$1\" ;;\n --control) continuous=yes; shift; pair=${{1#fifo:}}; control=${{pair%%,*}}; ack=${{pair#*,}}; IFS= read -r request < \"$control\"; [ \"$request\" = enable ] || exit 1; printf 'ack\\n' > \"$ack\" ;;\n esac\n shift\ndone\n[ \"$mode\" != script ] || printf 'sample stack\\n'\n[ \"$mode\" != stat ] || printf '0.100,12,,cycles,100,100.00,,\\n' >&2\nif [ \"$continuous\" = yes ]; then trap 'exit 0' INT TERM; while :; do sleep 0.1; done; fi\nexit 0\n", calls.display()));
     project.write(
         ".asb-tools/flamegraph/bin/stackcollapse-perf.pl",
         "#!/bin/sh\ncat\n",
@@ -5599,12 +5589,22 @@ fn concurrent_custom_bpftrace_program_access_is_checked_before_agent() {
 
 #[cfg(unix)]
 #[test]
-fn concurrent_tape_directory_permission_failure_uses_stable_parent() {
+fn concurrent_replay_accepts_read_only_cassette_directory() {
     use std::os::unix::fs::PermissionsExt;
+    struct RestorePermissions(PathBuf, std::fs::Permissions);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, self.1.clone());
+        }
+    }
     let project = replay_project(4);
     let cassette = std::fs::read_to_string(project.0.join("tape.jsonl")).unwrap();
     project.write("blocked/tape.jsonl", &cassette);
     let directory = project.0.join("blocked");
+    let _restore = RestorePermissions(
+        directory.clone(),
+        std::fs::metadata(&directory).unwrap().permissions(),
+    );
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o555)).unwrap();
     if std::fs::create_dir(directory.join("permission-check")).is_err() {
         let result = project.command(&[
@@ -5614,21 +5614,15 @@ fn concurrent_tape_directory_permission_failure_uses_stable_parent() {
             "--cassette",
             "blocked/tape.jsonl",
         ]);
-        let error = stderr(&result);
-        expect_failure(&result, "4 concurrent benchmark replica(s) failed");
+        expect_success(&result);
         assert_eq!(
-            error
-                .matches("cannot create a tape session directory in")
-                .count(),
-            1,
-            "{error}"
+            std::fs::read_to_string(directory.join("tape.jsonl")).unwrap(),
+            cassette
         );
-        assert_eq!(error.matches("chmod u+rwx").count(), 1, "{error}");
-        assert!(!project.0.join("run-concurrency-1.log").exists());
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
     } else {
         std::fs::remove_dir(directory.join("permission-check")).unwrap();
     }
-    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[cfg(unix)]

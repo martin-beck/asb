@@ -2672,6 +2672,70 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn replay_scratch_permission_error_names_owned_output_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePermissions(std::path::PathBuf, std::fs::Permissions);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+
+        let root = test_root();
+        let inputs = root.join("inputs");
+        let results = root.join("results");
+        std::fs::create_dir(&inputs).unwrap();
+        std::fs::create_dir(&results).unwrap();
+        let cassette = cassette(&inputs);
+        let restore = RestorePermissions(
+            results.clone(),
+            std::fs::metadata(&results).unwrap().permissions(),
+        );
+        std::fs::set_permissions(&results, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::create_dir(results.join("permission-check")).is_err() {
+            let result = Session::start_for_agent_at(
+                Mode::Replay,
+                &cassette,
+                None,
+                false,
+                crate::tape::AgentContext {
+                    replay_receipt_dir: Some(&results),
+                    cpu_affinity: None,
+                    strip_proxy_v1: false,
+                    workspace: &root,
+                    ignore_provider_mismatch: false,
+                    ignore_provider_unconsumed: false,
+                    agent: None,
+                    workload: None,
+                    task: None,
+                    custom_normalization: None,
+                    recorder: None,
+                    invocation_dir: &root,
+                    perfetto_observer: None,
+                    perfetto_trace_id: None,
+                    perfetto_report: None,
+                },
+            );
+            let error = match result {
+                Ok(_) => panic!("replay unexpectedly created a session in a read-only directory"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains("cannot create a tape session directory in"),
+                "{error}"
+            );
+            assert!(error.contains(results.to_str().unwrap()), "{error}");
+            assert!(error.contains("chmod u+rwx"), "{error}");
+        } else {
+            std::fs::remove_dir(results.join("permission-check")).unwrap();
+        }
+        drop(restore);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn replay_failure_retains_diagnostics_outside_cassette_inputs() {
         let root = test_root();

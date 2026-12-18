@@ -31,8 +31,16 @@ pub(crate) fn verify_report_details(
     analysis: &Value,
     turn_document: Option<&Value>,
 ) -> Result<&'static str, String> {
+    let turn_document = turn_document.filter(|document| {
+        document["status"] == "observed"
+            && !matches!(
+                document["collectors"]["landlock"]["status"].as_str(),
+                Some("failed" | "unavailable")
+            )
+    });
     let Some(mut raw) = crate::compare::open_landlock_capture(directory)? else {
         if analysis.get("candidate_event_pages").is_some()
+            || analysis.get("captured_hook_event_pages").is_some()
             || turn_document
                 .is_some_and(|doc| doc["collectors"]["landlock"].get("event_pages").is_some())
         {
@@ -63,8 +71,17 @@ pub(crate) fn verify_report_details(
         .as_array()
         .ok_or("Landlock candidate events missing")?
         .iter();
+    let mut hooks = analysis
+        .get("captured_hook_event_pages")
+        .map(|manifest| detail::PageCursor::new(directory, manifest, "landlock-hook-details"))
+        .transpose()?;
     let mut derived_event_count = 0usize;
     let stream = core_protocol::visit(BufReader::new(&mut raw), |event| {
+        if let Some(cursor) = hooks.as_mut()
+            && cursor.next()? != Some(event.captured_detail(&inventory)?)
+        {
+            return Err("Landlock captured hook details differ from raw capture".into());
+        }
         if let Some(usage) = event.usage(&inventory)? {
             usage.validate(&inventory)?;
             derived_event_count += 1;
@@ -78,6 +95,11 @@ pub(crate) fn verify_report_details(
         }
         Ok(())
     })?;
+    if let Some(cursor) = hooks.as_mut()
+        && cursor.next()?.is_some()
+    {
+        return Err("Landlock captured hook details differ from raw capture".into());
+    }
     let version = analysis.get("schema_version");
     let legacy = version.is_none() || version == Some(&json!(1));
     if !legacy && version != Some(&json!(2)) {
@@ -560,6 +582,37 @@ mod tests {
     }
 
     #[test]
+    fn full_hook_pages_are_reconciled_against_capture() {
+        let root = std::env::temp_dir().join(format!(
+            "asb-landlock-hooks-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let (bytes, mut analysis, _, _, _) = fixture();
+        fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+        let event = core_protocol::decode(&bytes).unwrap().events.remove(0);
+        let mut pages = detail::PageWriter::hooks(&root).unwrap();
+        pages
+            .push(
+                event
+                    .captured_detail(&inventory::Inventory::bundled().unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+        analysis["captured_hook_event_pages"] = pages.finish().unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, None).unwrap(),
+            "turn-evidence-unavailable"
+        );
+        let page = root.join("landlock-hook-details/page-00001.json");
+        let mut content: Value = serde_json::from_slice(&fs::read(&page).unwrap()).unwrap();
+        content["events"][0]["classification"] = json!("exempt");
+        fs::write(&page, content.to_string()).unwrap();
+        assert!(verify_report_details(&root, &analysis, None).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn reconciles_capture_and_rejects_tampering_and_missing_evidence() {
         let root = std::env::temp_dir().join(format!(
             "asb-landlock-reconcile-{}",
@@ -567,6 +620,24 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         let (bytes, analysis, boundaries, execution, document) = fixture();
+        for status in ["failed", "unavailable"] {
+            let mut stale = document.clone();
+            stale["collectors"]["landlock"]["status"] = json!(status);
+            stale["collectors"]["landlock"]["event_pages"] =
+                json!({"pages":[{"file":"missing.json"}]});
+            assert_eq!(
+                verify_report_details(&root, &analysis, Some(&stale)).unwrap(),
+                "raw-capture-unavailable"
+            );
+            fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+            assert_eq!(
+                verify_report_details(&root, &analysis, Some(&stale)).unwrap(),
+                "turn-evidence-unavailable"
+            );
+            fs::remove_file(root.join("landlock.stdout")).unwrap();
+            stale["collectors"]["landlock"]["status"] = json!("observed");
+            assert!(verify_report_details(&root, &analysis, Some(&stale)).is_err());
+        }
         assert_eq!(
             verify_report_details(&root, &analysis, Some(&document)).unwrap(),
             "raw-capture-unavailable"

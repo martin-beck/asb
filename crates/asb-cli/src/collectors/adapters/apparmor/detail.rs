@@ -133,6 +133,7 @@ pub(super) fn verify_report(
     let mut position = 0usize;
     let mut entries = Vec::<Value>::new();
     let mut validated = 0u64;
+    let mut counts = [0u64; 4];
     let mut audit_counts = [0u64; 4];
     let stream = protocol::decode_reader_events(raw, |event| {
         if position == entries.len() {
@@ -176,13 +177,14 @@ pub(super) fn verify_report(
                 event.sequence
             ));
         }
+        let bucket = match expected["attribution"].as_str() {
+            Some("whole-interval-time-window") => 0,
+            Some("crosses-turn-boundary") => 1,
+            Some("outside-completed-turn") => 2,
+            _ => 3,
+        };
+        counts[bucket] += 1;
         if event.id == 0 {
-            let bucket = match expected["attribution"].as_str() {
-                Some("whole-interval-time-window") => 0,
-                Some("crosses-turn-boundary") => 1,
-                Some("outside-completed-turn") => 2,
-                _ => 3,
-            };
             audit_counts[bucket] += 1;
         }
         position += 1;
@@ -195,6 +197,13 @@ pub(super) fn verify_report(
         || validated != stream.total_events
     {
         return Err("AppArmor detail pages do not cover the retained raw capture exactly".into());
+    }
+    if ["inside", "crossing", "outside", "clock_unavailable"]
+        .iter()
+        .enumerate()
+        .any(|(index, key)| manifest["attribution"][*key].as_u64() != Some(counts[index]))
+    {
+        return Err("AppArmor page turn partition differs from raw capture".into());
     }
     if manifest.get("audit_events").is_some() != manifest.get("audit_attribution").is_some() {
         return Err("AppArmor audit page partition is incomplete".into());
@@ -1085,6 +1094,26 @@ mod tests {
         )
         .unwrap();
         verify_report(&root, &attributed, &["file_open".into()]).unwrap();
+        // A forged summary must not be trusted even when its total remains
+        // unchanged and every individual event still matches the capture.
+        let mut forged_partition = attributed.clone();
+        forged_partition["attribution"]["inside"] = json!(PAGE_EVENTS);
+        forged_partition["attribution"]["outside"] = json!(1);
+        assert!(
+            verify_report(&root, &forged_partition, &["file_open".into()])
+                .unwrap_err()
+                .contains("turn partition")
+        );
+        let mut missing_partition = attributed.clone();
+        missing_partition["attribution"]
+            .as_object_mut()
+            .unwrap()
+            .remove("crossing");
+        assert!(
+            verify_report(&root, &missing_partition, &["file_open".into()])
+                .unwrap_err()
+                .contains("turn partition")
+        );
         let mut changed_offset = boundaries.clone();
         changed_offset.kernel_monotonic_offset_seconds = Some(1);
         std::fs::write(

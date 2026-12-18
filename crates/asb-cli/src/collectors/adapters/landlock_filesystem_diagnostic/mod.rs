@@ -283,6 +283,15 @@ impl CollectorAdapter for LandlockCoreCollector {
             document["candidate_event_pages"] = writer.finish()?;
             document["candidate_interface_events"] = serde_json::json!([]);
         }
+        let mut hooks = detail::PageWriter::hooks(&session.dir)?;
+        let replayed = core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
+            hooks.push(event.captured_detail(&inventory)?)
+        })?;
+        capture.verify_stopped()?;
+        if replayed != stream {
+            return Err("Landlock capture changed while publishing hook details".into());
+        }
+        document["captured_hook_event_pages"] = hooks.finish()?;
         document["raw_capture_sha256"] = serde_json::json!(format!(
             "{:x}",
             sha2::digest::Output::<sha2::Sha256>::from(stream.sha256)
@@ -1131,6 +1140,9 @@ fn retained_large_capture_survives_production_paging_and_reconciliation() {
     let boundaries_path = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_TURNS").unwrap());
     let window_path = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_WINDOW").unwrap());
     let root = std::path::PathBuf::from(std::env::var_os("ASB_LANDLOCK_OUTPUT").unwrap());
+    let _recorded_boot = std::env::var("ASB_LANDLOCK_RECORDED_BOOT")
+        .ok()
+        .map(|boot| turns::TestBoundaryBoot::new(&boot));
     let boundaries: turns::Boundaries =
         serde_json::from_slice(&std::fs::read(boundaries_path).unwrap()).unwrap();
     let clock = turns::KernelMonotonicClock::from_recorded_domain(
