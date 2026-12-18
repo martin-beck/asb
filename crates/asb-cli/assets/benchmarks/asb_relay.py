@@ -104,6 +104,11 @@ class HostRelay:
         self.lock, self.write_lock = threading.Lock(), threading.Lock()
         self.channels, self.workers, self.ports, self.error = {}, [], None, None
         self.connect_failures, self.last_connect_target, self.last_connect_errno = 0, None, None
+        self.observed_since_monotonic_ns = time.monotonic_ns()
+        self.relay_counts = {name: 0 for name in (
+            "open_requests", "capacity_rejections", "connect_attempts", "connect_successes",
+            "connect_failures", "bytes_from_guest", "bytes_from_target")}
+        self.relay_count_saturated = False
         self.diagnostic_path, self.stderr_tail = diagnostic_path, bytearray()
         self.stderr_lock, self.stderr_done = threading.Lock(), threading.Event()
         self.cancelled_by_owner = False
@@ -146,12 +151,30 @@ class HostRelay:
             connect_failures = self.connect_failures
             last_connect_target = self.last_connect_target
             last_connect_errno = self.last_connect_errno
+            relay_counts = dict(self.relay_counts)
+            saturated = self.relay_count_saturated
         return {"schema_version": 1, "component": "private-endpoint-relay",
                 "reason": self.error, "cancelled_by_owner": self.cancelled_by_owner,
                 "exit_code": status if isinstance(status, int) else None,
                 "stderr_tail": stderr or None, "connect_failures": connect_failures,
                 "last_connect_target": last_connect_target,
-                "last_connect_errno": last_connect_errno}
+                "last_connect_errno": last_connect_errno,
+                "observation": {"scope": "host-private-relay-only", "status": "partial",
+                    "since_monotonic_ns": self.observed_since_monotonic_ns,
+                    "through_monotonic_ns": time.monotonic_ns(), "counts": relay_counts,
+                    "counter_saturated": saturated,
+                    "agent_process_tree": "unobserved", "guest_relay": "unobserved",
+                    "target_or_proxy_egress": "unobserved", "kernel_network_events": "unobserved",
+                    "kernel_event_loss": None, "offline_proof": False}}
+
+    def observe(self, name, amount=1):
+        with self.lock:
+            self._observe_locked(name, amount)
+
+    def _observe_locked(self, name, amount=1):
+        new = self.relay_counts[name] + amount
+        self.relay_counts[name] = min(new, (1 << 64) - 1)
+        self.relay_count_saturated |= new > (1 << 64) - 1
 
     def save_diagnostic(self):
         if self.diagnostic_path is None:
@@ -226,6 +249,7 @@ class HostRelay:
                     if complete:
                         self.disconnect(channel, notify=True)
                     return
+                self.observe("bytes_from_target", len(data))
                 self.send(DATA, channel, data)
         except (OSError, EOFError):
             try:
@@ -236,11 +260,13 @@ class HostRelay:
     def connect(self, channel, target):
         if not 0 <= target < len(self.targets):
             raise ValueError()
+        self.observe("open_requests")
         self.workers = [worker for worker in self.workers if worker.is_alive()]
         with self.lock:
             if channel in self.channels:
                 raise ValueError()
             if len(self.channels) >= MAX_CHANNELS or len(self.workers) >= MAX_CHANNELS:
+                self._observe_locked("capacity_rejections")
                 self.send(CLOSE, channel)
                 return
         host, port = self.targets[target]
@@ -249,6 +275,7 @@ class HostRelay:
         connection = None
         last_errno = None
         for address in addresses:
+            self.observe("connect_attempts")
             try:
                 connection = socket.create_connection((address, port), timeout=2)
                 break
@@ -256,12 +283,14 @@ class HostRelay:
                 last_errno = error.errno if isinstance(error.errno, int) else None
                 continue
         if connection is None:
+            self.observe("connect_failures")
             with self.lock:
                 self.connect_failures = min(self.connect_failures + 1, 1_000_000_000)
                 self.last_connect_target = target
                 self.last_connect_errno = last_errno
             self.send(CLOSE, channel)
             return
+        self.observe("connect_successes")
         connection.settimeout(2)
         state = {"socket": connection, "read_eof": False, "write_eof": False}
         with self.lock:
@@ -301,6 +330,7 @@ class HostRelay:
                     if state:
                         try:
                             if kind == DATA:
+                                self.observe("bytes_from_guest", len(payload))
                                 state["socket"].sendall(payload)
                             else:
                                 state["socket"].shutdown(socket.SHUT_WR)
