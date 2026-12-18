@@ -86,15 +86,14 @@ impl Observer {
             self.reason = "tool-directory-unavailable";
             return;
         };
-        let executable = measurements::resolve_executable(Some(tools), "landlock-core");
-        let object = tools.join("landlock-core/landlock_core.bpf.o");
+        let root = tools.join("landlock-core");
+        let executable = root.join("bin/landlock-core");
+        let object = root.join("landlock_core.bpf.o");
         if !executable.is_file() || !object.is_file() {
             self.reason = "helper-unavailable";
             return;
         }
-        if crate::tools::landlock_core::require_current_sources(&tools.join("landlock-core"))
-            .is_err()
-        {
+        if crate::tools::landlock_core::require_current_sources(&root).is_err() {
             self.reason = "helper-build-unverified";
             return;
         }
