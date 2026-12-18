@@ -13,7 +13,7 @@ struct lifetime { uint32_t tgid; uint64_t start_ticks; };
 struct depth_key { uint32_t tid; uint64_t start_ticks; uint16_t hook_id; };
 struct pending_key { uint32_t tid; uint64_t start_ticks; uint16_t hook_id; uint8_t depth; };
 struct pending { uint64_t entry_ns; uint32_t pid, tid; uint16_t operation, flags; uint32_t reserved; uint64_t actor_start_ticks, values[4]; };
-struct integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations; };
+struct integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, exit_identity_mismatch, fork_parent_mismatch, fork_admission_failure, ambiguous_exec; };
 
 static uint64_t start_ticks(pid_t pid)
 {

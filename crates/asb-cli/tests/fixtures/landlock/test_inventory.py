@@ -270,7 +270,7 @@ int main(void) {
         self.assertIn("bpf_map_delete_elem(&inflight, &key) == 0", program)
         self.assertIn("count_entries(inflight)", reader)
         self.assertIn("count_entries(depths)", reader)
-        self.assertIn("count_entries(admitted)", reader)
+        self.assertIn("admitted_remainder(admitted, &live_admitted)", reader)
         self.assertIn("return error == -ENOENT ? count : UINT64_MAX;", reader)
         self.assertIn("poll < 0 && poll != -EINTR", reader)
         self.assertIn("uint32_t length, stream", reader)
@@ -280,6 +280,10 @@ int main(void) {
         self.assertIn("states[21].status = HOOK_UNSUPPORTED", reader)
         self.assertIn("Some kernels expose these symbols in BTF but cannot fentry-attach", reader)
         self.assertIn("while (instance->links_count > before) bpf_link__destroy", reader)
+        drain = reader[reader.index("static void drain_and_receipt"):]
+        self.assertIn("if (!instance->ring)", drain)
+        self.assertLess(drain.index("if (!instance->ring)"), drain.index("ring_buffer__poll"))
+        self.assertIn("bpf_map__value_size(integrity) != sizeof(instance->receipt)", reader)
 
     def test_map_keys_have_explicit_initialized_padding(self):
         program = CORE.read_text()
@@ -292,14 +296,28 @@ int main(void) {
                 for member in members:
                     self.assertIn(member, declaration)
 
+    def test_fork_admission_checks_parent_task_lifetime(self):
+        program = CORE.read_text()
+        start = program.index('int BPF_PROG(landlock_admit_fork')
+        end = program.index('SEC("tp_btf/sched_process_exec")', start)
+        fork = program[start:end]
+        self.assertIn('identity->tgid != BPF_CORE_READ(parent, tgid)', fork)
+        self.assertIn('identity->start_ticks != task_start_ticks(parent)', fork)
+        self.assertLess(fork.index('identity->start_ticks != task_start_ticks(parent)'),
+                        fork.index('bpf_map_update_elem(&admitted_tasks, &child_tid'))
+        self.assertIn('__sync_fetch_and_add(&stats->lifecycle_gaps, 1)', fork)
+
     def test_core_ignores_execs_outside_the_admitted_process_tree(self):
         program = CORE.read_text()
         start = program.index('int BPF_PROG(landlock_admit_exec')
         end = program.index('SEC("tp_btf/sched_process_exit")', start)
         exec_hook = program[start:end]
         self.assertIn("if (!identity)\n        return 0;", exec_hook)
-        self.assertIn("Exec preserves this task's pid and start-tick identity.", exec_hook)
-        self.assertNotIn("lifecycle_gaps", exec_hook)
+        self.assertIn("A leader exec preserves this task's pid and start-tick identity.", exec_hook)
+        self.assertIn("if (old_pid != tid)", exec_hook)
+        self.assertIn("__sync_fetch_and_add(&stats->lifecycle_gaps, 1)", exec_hook)
+        self.assertIn("bpf_map_lookup_elem(&admitted_tasks, &old_pid)", exec_hook)
+        self.assertNotIn("bpf_map_delete_elem", exec_hook)
 
     def test_core_marks_path_mkdir_as_a_directory_make(self):
         program = CORE.read_text()

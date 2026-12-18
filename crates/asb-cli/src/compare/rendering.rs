@@ -141,7 +141,7 @@ fn write_landlock_detail_pages(
     crate::collectors::adapters::landlock::implementation::visit_pages(directory, manifest, |events| {
         let mut html = String::from(HTML_HEAD);
         let mut event_contexts = Vec::with_capacity(events.len());
-        html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Temporal association and adjacent-turn overhead allocation do not establish causality. Inter-turn activity is allocated to the previous turn; startup and teardown are allocated only with a validated execution envelope. Without one, allocation is partial. Crossing and outside events remain unallocated.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Partition</th><th>Recorded turn</th><th>Shared temporal context</th><th>Event evidence</th></tr></thead><tbody>");
+        html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Shutdown completeness is unproven; retained records do not establish absent activity. Temporal association and adjacent-turn overhead allocation do not establish causality. Inter-turn activity is allocated to the previous turn; startup and teardown are allocated only with a validated execution envelope. Without one, allocation is partial. Crossing and outside events remain unallocated.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Partition</th><th>Recorded turn</th><th>Shared temporal context</th><th>Event evidence</th></tr></thead><tbody>");
         for entry in events {
             let event = entry.get("event").unwrap_or(entry);
             let context = timeline.as_ref().and_then(|timeline| landlock_event_context(timeline, event));
@@ -348,7 +348,7 @@ fn render_context_comparison(apparmor: Option<&Value>, landlock: Option<&Value>)
         )
     };
     let mut html = String::from(
-        "<h3>Shared per-turn temporal accounting</h3><p>Raw counts are wholly inside the completed turn window. Allocated counts include inter-turn activity on the previous turn. Startup and teardown are included only when a validated execution envelope exists; otherwise allocation is partial and before-first/after-last events remain unallocated. Neither establishes causal ownership; crossing and outside events remain unallocated. AppArmor counts captured hook and audit records; Landlock counts candidate interface records. These are different observation surfaces, not equivalent security decisions.</p>",
+        "<h3>Shared per-turn temporal accounting</h3><p>Counts describe retained observations only: shutdown completeness is unproven, and zero means zero retained records, not absence of activity. Raw counts are wholly inside the completed turn window. Allocated counts include inter-turn activity on the previous turn. Startup and teardown are included only when a validated execution envelope exists; otherwise allocation is partial and before-first/after-last events remain unallocated. Neither establishes causal ownership; crossing and outside events remain unallocated. AppArmor counts captured hook and audit records; Landlock counts candidate interface records. These are different observation surfaces, not equivalent security decisions.</p>",
     );
     html.push_str(&scope_html);
     html.push_str("<table><thead><tr><th>Turn</th><th>AppArmor raw</th><th>AppArmor allocated</th><th>Landlock raw</th><th>Landlock allocated</th></tr></thead><tbody>");
@@ -543,7 +543,7 @@ pub(super) fn write_apparmor_detail_pages(
     index_html
         .write_all(HTML_HEAD.as_bytes())
         .map_err(crate::io_error)?;
-    index_html.write_all(b"<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>li.apparmor-page[hidden]{display:none}</style>").map_err(crate::io_error)?;
+    index_html.write_all(b"<main class=\"shell\"><h1>Captured AppArmor event pages</h1><p>Shutdown completeness is unproven; retained records do not establish absent activity. Pages are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. Captured fields may be unavailable or truncated at source.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><style>li.apparmor-page[hidden]{display:none}</style>").map_err(crate::io_error)?;
     index_html
         .write_all(APPARMOR_FILTER_CONTROLS.as_bytes())
         .map_err(crate::io_error)?;
@@ -574,7 +574,7 @@ pub(super) fn write_apparmor_detail_pages(
             ));
         }
         let mut html = String::from(HTML_HEAD);
-        html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. The execution-edge window is an additional temporal view, not a raw turn. Captured fields may be unavailable or truncated at source.</p><p><a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style>"));
+        html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Shutdown completeness is unproven; retained records do not establish absent activity. Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. The execution-edge window is an additional temporal view, not a raw turn. Captured fields may be unavailable or truncated at source.</p><p><a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style>"));
         html.push_str(&format!("<p><a href=\"apparmor-details-{row_index}-{page_index}-attribution.json\">Download page attribution JSON</a></p>"));
         html.push_str(APPARMOR_FILTER_CONTROLS);
         html.push_str("<table><thead><tr><th>ID</th><th>Raw turn window</th><th>Raw attribution</th><th>Execution-phase window</th><th>Shared temporal context</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">");
@@ -970,6 +970,12 @@ pub(super) fn render(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
             "status": benchmark.status,
             "artifacts": benchmark.artifacts,
         });
+        row["landlock_effective_qualification"] = json!(benchmark.collector_documents.get("landlock-effective-qualification"));
+        row["apparmor_effective_qualification"] = json!(usable_collector_document(&benchmark.collector_documents, "apparmor", "apparmor-analysis").map(|document| {
+            let status = document["status"].as_str().filter(|value| matches!(*value, "failed" | "unavailable"))
+                .unwrap_or(if benchmark.collector_documents.contains_key("apparmor-complete-event-details") { "observed-incomplete" } else { "unavailable" });
+            json!({"status":status, "reason":if status == "observed-incomplete" {"shutdown callback quiescence has no independently verifiable witness"} else {"validated retained observation unavailable"}})
+        }));
         row["thinking_effort"] = serde_json::to_value(benchmark.thinking_effort)
             .expect("thinking effort serializes");
         row["model_display"] = Value::String(super::model_display(benchmark));
@@ -1039,7 +1045,7 @@ fn usable_collector_document<'a>(
 fn landlock_verification_explanation(status: &str) -> &'static str {
     match status {
         "verified" => {
-            "Candidate events and their turn partition match the retained raw capture and recorded independent clock witnesses. Time-window membership does not establish causation; unsupported hooks remain unavailable."
+            "Retained candidate events and their turn partition match the capture and recorded clock witnesses; this does not prove complete observation at shutdown. Time-window membership does not establish causation."
         }
         "legacy-unbound" => {
             "Legacy evidence matches the retained raw capture and independent clock witnesses, but has no collection-time capture digest. Its original capture identity cannot be verified; time-window membership does not establish causation."
@@ -1067,9 +1073,9 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             || row.collector_documents.contains_key("landlock")
     });
     if has_landlock {
-        html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Landlock-restrictable interface usage</h1><p>Process-tree-scoped kernel interface checks that Landlock can govern. These observations do not install a policy and do not claim a Landlock verdict or syscall success. AppArmor rule candidates, where present, are diagnostic suggestions and not installed policy.</p></header>");
+        html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Landlock-restrictable interface usage</h1><p>Shutdown completeness is unproven for both collectors; counts describe retained observations only, and zero does not establish absence of activity. Process-tree-scoped kernel interface checks do not install a policy or claim a verdict or syscall success. AppArmor rule candidates are diagnostic suggestions.</p></header>");
     } else {
-        html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>AppArmor interface usage</h1><p>Observed AppArmor events and candidate rules are diagnostic evidence, not installed policy or enforcement verdicts.</p></header>");
+        html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>AppArmor interface usage</h1><p>Shutdown completeness is unproven; counts describe retained observations only, and zero does not establish absence of activity. Events and candidate rules are diagnostic evidence, not installed policy or enforcement verdicts.</p></header>");
     }
     for (row_index, row) in prepared.data.rows.iter().enumerate() {
         let turn_document = row.collector_documents.get("turn-measurements");
@@ -1240,16 +1246,28 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             ));
             if let Some(coverage) = document.get("coverage") {
                 let qualification = landlock_qualification(document, coverage);
+                let effective = row
+                    .collector_documents
+                    .get("landlock-effective-qualification")
+                    .and_then(|value| value["status"].as_str())
+                    .unwrap_or("unavailable");
                 html.push_str(&format!(
-                "<p><strong>Coverage status:</strong> {}. {qualification}</p><details><summary>Coverage and qualification evidence</summary><pre>{}</pre></details>",
+                "<p><strong>Effective coverage status:</strong> {}. {qualification} Recorded, unverified status: {}.</p><details><summary>Recorded coverage and qualification evidence</summary><pre>{}</pre></details>",
+                escape(effective),
                 escape(coverage["status"].as_str().unwrap_or("unavailable")),
                 escape(&serde_json::to_string_pretty(coverage).unwrap_or_default())
             ));
             } else if let Some(typed_collector) = typed_collector {
                 let status = typed_collector["status"].as_str().unwrap_or("unavailable");
                 let source = &typed_collector["source_evidence"];
+                let effective = row
+                    .collector_documents
+                    .get("landlock-effective-qualification")
+                    .and_then(|value| value["status"].as_str())
+                    .unwrap_or("unavailable");
                 html.push_str(&format!(
-                "<p><strong>Coverage status:</strong> {}. {}</p><details><summary>Coverage and qualification evidence</summary><pre>{}</pre></details>",
+                "<p><strong>Effective coverage status:</strong> {}. Recorded, unverified status: {}. {}</p><details><summary>Recorded coverage and qualification evidence</summary><pre>{}</pre></details>",
+                escape(effective),
                 escape(status),
                 escape(landlock_turn_qualification(status, source)),
                 escape(&serde_json::to_string_pretty(source).unwrap_or_default())
@@ -1855,7 +1873,7 @@ fn render_apparmor_section(
         return String::new();
     }
     let mut html = String::from(
-        "<h3>AppArmor observations</h3><p>Rule candidates are diagnostic suggestions, not installed policy or enforcement verdicts.</p>",
+        "<h3>AppArmor observations</h3><p>Shutdown completeness is unproven. Counts describe retained records only; zero does not establish absence of activity. Rule candidates are diagnostic suggestions, not installed policy or enforcement verdicts.</p>",
     );
     let status = document
         .and_then(|value| value["status"].as_str())
@@ -1957,14 +1975,8 @@ fn render_apparmor_section(
     html
 }
 
-fn landlock_turn_qualification(status: &str, source: &serde_json::Value) -> &'static str {
-    if status == "observed-complete" {
-        "The recorded receipt claims complete bounded CO-RE evidence for the declared reviewed surface; see raw capture verification for independent validation."
-    } else if status == "partial" && source["events_observed"].as_u64().is_some() {
-        "The recorded receipt claims partial bounded CO-RE evidence for the available reviewed surface; unavailable hooks cannot support zero-use claims. See raw capture verification for independent validation."
-    } else {
-        "This is a diagnostic collector, not complete Landlock coverage."
-    }
+fn landlock_turn_qualification(_status: &str, _source: &serde_json::Value) -> &'static str {
+    "Observation is incomplete: shutdown callback quiescence is unproven, regardless of any historical completeness claim. Counts describe retained records only; zero does not establish absence of activity."
 }
 
 fn landlock_unavailable_hooks(document: &serde_json::Value) -> BTreeSet<&str> {
@@ -1991,21 +2003,10 @@ fn landlock_unavailable_hooks(document: &serde_json::Value) -> BTreeSet<&str> {
 }
 
 fn landlock_qualification(
-    document: &serde_json::Value,
-    coverage: &serde_json::Value,
+    _document: &serde_json::Value,
+    _coverage: &serde_json::Value,
 ) -> &'static str {
-    if document["collector"].as_str() == Some("landlock")
-        && coverage["status"].as_str() == Some("observed-complete")
-    {
-        "The recorded receipt claims complete bounded CO-RE evidence for the declared reviewed surface; see raw capture verification for independent validation."
-    } else if document["collector"].as_str() == Some("landlock")
-        && coverage["status"].as_str() == Some("observed-partial")
-        && coverage["complete_for_available_surface"].as_bool() == Some(true)
-    {
-        "The recorded receipt claims partial bounded CO-RE evidence for the available reviewed surface; unavailable hooks cannot support zero-use claims. See raw capture verification for independent validation."
-    } else {
-        "This is a diagnostic collector, not complete Landlock coverage."
-    }
+    "Observation is incomplete: shutdown callback quiescence is unproven, regardless of any historical completeness claim. Counts describe retained records only; zero does not establish absence of activity."
 }
 
 fn landlock_turn_collector(document: &serde_json::Value) -> &'static str {
@@ -2599,6 +2600,8 @@ mod tests {
         let html = render_context_comparison(Some(&apparmor), Some(&landlock));
         assert!(html.contains("<td>1</td><td>4</td><td>10</td><td>2</td><td>7</td>"));
         assert!(html.contains("<td>2</td><td>3</td><td>5</td><td>0</td><td>0</td>"));
+        assert!(html.contains("shutdown completeness is unproven"));
+        assert!(html.contains("zero means zero retained records"));
         assert!(html.contains("Neither establishes causal ownership"));
         assert!(html.contains("AppArmor allocation: partial: execution envelope unavailable"));
         assert!(html.contains("Landlock allocation: execution envelope verified"));
@@ -2684,6 +2687,34 @@ mod tests {
         .unwrap();
         assert!(data["events"][0]["context"].is_null());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn historical_complete_claims_do_not_prove_shutdown_completeness() {
+        for status in [
+            "observed-complete",
+            "observed-partial",
+            "observed-incomplete",
+        ] {
+            let document = json!({"collector":"landlock"});
+            let coverage = json!({"status":status,"complete_for_available_surface":true,
+                "integrity":{"reader_drained":true}});
+            let explanation = landlock_qualification(&document, &coverage);
+            assert!(explanation.contains("shutdown callback quiescence is unproven"));
+            assert!(!explanation.contains("complete bounded CO-RE evidence"));
+        }
+        assert!(
+            landlock_verification_explanation("verified")
+                .contains("does not prove complete observation")
+        );
+        let apparmor = render_apparmor_section(
+            Some(&json!({"status":"attached-symbol-observations",
+            "captured_hook_events":0,"coverage":{"reader_drained":true}})),
+            None,
+            None,
+        );
+        assert!(apparmor.contains("Shutdown completeness is unproven"));
+        assert!(apparmor.contains("zero does not establish absence"));
     }
 
     #[test]
@@ -3175,38 +3206,20 @@ mod tests {
     }
 
     #[test]
-    fn landlock_report_distinguishes_complete_core_evidence_from_diagnostics() {
+    fn landlock_report_never_promotes_recorded_completeness() {
         let complete = serde_json::json!({"collector":"landlock"});
         let observed_complete = serde_json::json!({"status":"observed-complete"});
-        assert!(
-            landlock_qualification(&complete, &observed_complete)
-                .contains("complete bounded CO-RE")
-        );
-
         let diagnostic = serde_json::json!({"collector":"landlock-filesystem-diagnostic"});
-        assert!(landlock_qualification(&diagnostic, &observed_complete).contains("diagnostic"));
         let observed_partial =
             serde_json::json!({"status":"observed-partial","complete_for_available_surface":true});
+        for document in [&complete, &diagnostic] {
+            for coverage in [&observed_complete, &observed_partial] {
+                assert!(landlock_qualification(document, coverage).contains("unproven"));
+            }
+        }
         assert!(
-            landlock_qualification(&complete, &observed_partial)
-                .contains("recorded receipt claims partial")
-        );
-        assert!(!landlock_qualification(&complete, &observed_partial).contains("verified"));
-        assert!(
-            !landlock_turn_qualification("partial", &serde_json::json!({"events_observed":1}))
-                .contains("verified")
-        );
-        assert!(landlock_qualification(&diagnostic, &observed_partial).contains("diagnostic"));
-        assert!(
-            landlock_qualification(&complete, &serde_json::json!({"status":"observed-partial"}))
-                .contains("diagnostic")
-        );
-        assert!(
-            landlock_qualification(
-                &complete,
-                &serde_json::json!({"status":"observed-incomplete"})
-            )
-            .contains("diagnostic")
+            landlock_turn_qualification("observed-complete", &serde_json::json!({}))
+                .contains("unproven")
         );
         assert_eq!(landlock_turn_collector(&complete), "landlock");
         assert_eq!(

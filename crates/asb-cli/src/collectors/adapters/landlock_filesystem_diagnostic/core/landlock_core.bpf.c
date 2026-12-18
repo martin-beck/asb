@@ -103,6 +103,10 @@ struct integrity {
     __u64 unmatched_entries;
     __u64 lifecycle_gaps;
     __u64 reader_truncations;
+    __u64 exit_identity_mismatch;
+    __u64 fork_parent_mismatch;
+    __u64 fork_admission_failure;
+    __u64 ambiguous_exec;
 };
 
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 20); } events SEC(".maps");
@@ -397,7 +401,10 @@ static __always_inline void release_task(struct task_struct *task)
     start_ticks = task_start_ticks(task);
     if (!start_ticks || identity->tgid != tgid || identity->start_ticks != start_ticks) {
         stats = receipt();
-        if (stats) __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+        if (stats) {
+            __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+            __sync_fetch_and_add(&stats->exit_identity_mismatch, 1);
+        }
         bpf_map_delete_elem(&admitted_tasks, &tid);
         return;
     }
@@ -428,13 +435,25 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
     __u32 child_tid = BPF_CORE_READ(child, pid);
     struct task_lifetime *identity = bpf_map_lookup_elem(&admitted_tasks, &parent_tid);
     if (identity && child_tid) {
+        if (identity->tgid != BPF_CORE_READ(parent, tgid) ||
+            identity->start_ticks != task_start_ticks(parent)) {
+            struct integrity *stats = receipt();
+            if (stats) {
+                __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+                __sync_fetch_and_add(&stats->fork_parent_mismatch, 1);
+            }
+            return 0;
+        }
         struct task_lifetime child_identity = {
             .tgid = BPF_CORE_READ(child, tgid),
             .start_ticks = task_start_ticks(child),
         };
         if (!child_identity.start_ticks || bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_ANY)) {
             struct integrity *stats = receipt();
-            if (stats) __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+            if (stats) {
+                __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+                __sync_fetch_and_add(&stats->fork_admission_failure, 1);
+            }
         }
     }
     return 0;
@@ -444,10 +463,25 @@ SEC("tp_btf/sched_process_exec")
 int BPF_PROG(landlock_admit_exec, struct task_struct *task, __u32 old_pid, struct linux_binprm *bprm)
 {
     __u32 tid = BPF_CORE_READ(task, pid);
+    if (old_pid != tid) {
+        struct task_lifetime *previous = bpf_map_lookup_elem(&admitted_tasks, &old_pid);
+        /* Any matching slot could have been reused during de_thread. Do not
+         * mutate it or claim completeness when its provenance is ambiguous. */
+        if (previous) goto ambiguous;
+        if (bpf_map_lookup_elem(&admitted_tasks, &tid)) {
+ambiguous:;
+            struct integrity *stats = receipt();
+            if (stats) {
+                __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+                __sync_fetch_and_add(&stats->ambiguous_exec, 1);
+            }
+        }
+        return 0;
+    }
     struct task_lifetime *identity = bpf_map_lookup_elem(&admitted_tasks, &tid);
     if (!identity)
         return 0;
-    /* Exec preserves this task's pid and start-tick identity. */
+    /* A leader exec preserves this task's pid and start-tick identity. */
     return 0;
 }
 

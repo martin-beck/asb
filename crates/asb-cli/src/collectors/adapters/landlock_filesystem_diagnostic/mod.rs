@@ -149,6 +149,11 @@ impl CollectorAdapter for LandlockCoreCollector {
         if !executable.is_file() || !object.is_file() {
             return Err("Landlock collection requires the project-local CO-RE helper and object. Run `asb tool install landlock-core` and retry.".into());
         }
+        crate::tools::landlock_core::require_current_sources(
+            object
+                .parent()
+                .ok_or("Landlock collector directory missing")?,
+        )?;
         if !measurements::passwordless_sudo_available() {
             return Err(measurements::passwordless_sudo_error(
                 "landlock-core",
@@ -214,11 +219,23 @@ impl CollectorAdapter for LandlockCoreCollector {
         })?;
         capture.verify_stopped()?;
         let coverage = core_coverage(session, &inventory, &stream, true)?;
-        if !coverage.complete_for_available_surface {
-            return Err(format!(
-                "Landlock CO-RE available-surface coverage is incomplete: {}; preserve the raw capture and repair the selected kernel/toolchain before retrying",
-                coverage.reason
-            ));
+        if !coverage.integrity.admission_precedes_execution
+            || !coverage.integrity.root_clock_proven
+            || !coverage.integrity.classification_complete
+            || coverage.hooks.iter().any(|hook| {
+                matches!(
+                    hook.state,
+                    coverage::HookQualification::AttachFailed
+                        | coverage::HookQualification::VerifierRejected
+                        | coverage::HookQualification::Unqualified
+                )
+            })
+            || !coverage
+                .hooks
+                .iter()
+                .any(|hook| hook.state == coverage::HookQualification::Attached)
+        {
+            return Err("Landlock admission, clock, classification or hook attachment is incomplete; preserve the raw capture".into());
         }
         data.metrics
             .insert("landlock.candidate_events".into(), count as f64);
@@ -228,11 +245,10 @@ impl CollectorAdapter for LandlockCoreCollector {
         let mut state = state.borrow_mut();
         state.events = events;
         state.candidate_count = count;
-        state.reason = Some(if coverage.complete_for_declared_surface {
-            "complete bounded CO-RE receipt for the reviewed ABI-12 hook matrix".into()
-        } else {
-            "partial bounded CO-RE receipt: every available hook is attached, but unsupported hooks leave the declared ABI-12 surface incomplete".into()
-        });
+        state.reason = Some(
+            "observed events only: callback quiescence at collector shutdown has not been proven"
+                .into(),
+        );
         let many_events = count > 1024;
         let mut document = core_analysis_document(
             &coverage,
@@ -425,6 +441,7 @@ fn core_analysis_document(
         "collector": "landlock",
         "status": coverage.status,
         "scope": "verified agent process tree",
+        "capture_boundary": "Shutdown detaches probes sequentially without a proven callback-quiescence barrier; observations at the boundary may be missing and later activity is not captured.",
         "classification": "Landlock-restrictable interface checks; no policy verdict or syscall-success claim",
         "coverage": coverage,
         "captured_hook_events": captured_events,
@@ -639,6 +656,7 @@ impl CollectorAdapter for LandlockCollector {
                 "collector":"landlock-filesystem-diagnostic",
                 "status":"observed-incomplete",
                 "scope":"verified agent process tree",
+                "capture_boundary":"Shutdown detaches probes sequentially without a proven callback-quiescence barrier; observations at the boundary may be missing and later activity is not captured.",
                 "classification":"potential Landlock interface checks; no policy verdict or syscall-success claim",
                 "coverage":{
                     "declared_surface":"landlock-abi-12",
@@ -817,6 +835,20 @@ impl measurements::Session {
                 .clone()
                 .ok_or("Landlock CO-RE object was not prepared")?
         };
+        let root = object
+            .parent()
+            .ok_or("Landlock collector directory missing")?;
+        let locks = crate::install::destination_keys(root).map_err(|error| error.to_string())?
+            .iter().map(|key| crate::output_lock::OutputLock::acquire_shared_for(
+                key, "another installation owns the Landlock collector; wait for it to finish and retry",
+                std::time::Duration::from_secs(30),
+            )).collect::<Result<Vec<_>, _>>()?;
+        crate::tools::landlock_core::require_current_sources(root)?;
+        if measurements::resolve_executable(self.tool_dir.as_deref(), "landlock-core")
+            != root.join("bin/landlock-core")
+        {
+            return Err("Landlock collector helper changed after preflight; reinstall landlock-core and retry".into());
+        }
         let (mut command, route) = self.collector_command("landlock-core")?;
         command.arg(object).arg(pid.to_string());
         let captures = [
@@ -842,6 +874,7 @@ impl measurements::Session {
                 self._directory_owner.clone(),
             ));
         }
+        drop(locks);
         self.state::<CoreState>().borrow_mut().attached = true;
         self.collectors.push(collector);
         Ok(())
@@ -960,10 +993,10 @@ fn core_coverage(
             reader_truncations: Some(stream.integrity.reader_truncations),
             admission_precedes_execution: state.attached,
             root_clock_proven: state.clock.is_some(),
-            reader_drained: true,
+            reader_drained: false,
             classification_complete,
         },
-        "every hook exposed by the selected kernel is attached and every bounded transport integrity counter is zero; explicitly unsupported ABI-12 hooks remain reported and never support a full-surface zero-use claim",
+        "callback quiescence and a common end boundary are not proven; reported events are observations, not complete coverage or a zero-use claim",
     ))
 }
 

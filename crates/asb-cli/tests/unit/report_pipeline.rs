@@ -302,7 +302,8 @@ fn completed_landlock_core_evidence_is_published_with_turn_attribution() {
             .join("results/sweep-comparison/landlock-analysis-report.html"),
     )
     .unwrap();
-    assert!(html.contains("complete bounded CO-RE evidence"));
+    assert!(html.contains("Effective coverage status:</strong> unavailable"));
+    assert!(html.contains("shutdown callback quiescence is unproven"));
     assert!(html.contains("Landlock-restrictable interface usage"));
     assert!(html.contains("landlock_access_fs_read_file"));
     assert!(html.contains("&quot;filesystem&quot;"));
@@ -337,11 +338,51 @@ fn partial_landlock_core_report_names_unavailable_hooks() {
             .join("results/sweep-comparison/landlock-analysis-report.html"),
     )
     .unwrap();
-    assert!(html.contains("Coverage status:</strong> observed-partial"));
-    assert!(html.contains("recorded receipt claims partial bounded CO-RE evidence"));
+    assert!(html.contains("Effective coverage status:</strong> unavailable"));
+    assert!(html.contains("shutdown callback quiescence is unproven"));
     assert!(!html.contains("verified partial bounded CO-RE evidence"));
     assert!(html.contains("Unavailable hooks on this kernel:</strong> socket_bind"));
     assert!(!html.contains("complete bounded CO-RE evidence for the declared"));
+}
+
+#[test]
+fn failed_collector_takes_precedence_over_stale_analysis_in_summary() {
+    for status in ["failed", "unavailable"] {
+        let fixture = Fixture::new();
+        let manifest = fixture.seed("", 1);
+        fixture.write(
+            "sweep-results/000-0/measurements/landlock.json",
+            json!({"collector":"landlock","status":status}).to_string(),
+        );
+        fixture.write(
+            "sweep-results/000-0/measurements/landlock-analysis.json",
+            json!({"collector":"landlock","status":"observed-complete",
+                "coverage":{"status":"observed-complete","integrity":{"reader_drained":true}},
+                "captured_hook_events":0,"candidate_interface_events":[],"unavailable_hooks":[]})
+            .to_string(),
+        );
+        fixture.write(
+            "sweep-results/000-0/measurements/apparmor.json",
+            json!({"collector":"apparmor","status":status}).to_string(),
+        );
+        fixture.write(
+            "sweep-results/000-0/measurements/apparmor-analysis.json",
+            json!({"collector":"apparmor","status":"attached-symbol-observations"}).to_string(),
+        );
+        run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+        let summary: serde_json::Value = serde_json::from_slice(
+            &fs::read(fixture.0.join("results/sweep-comparison/comparison.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            summary["benchmarks"][0]["landlock_effective_qualification"]["status"],
+            status
+        );
+        assert_eq!(
+            summary["benchmarks"][0]["apparmor_effective_qualification"]["status"],
+            status
+        );
+    }
 }
 
 #[test]
@@ -375,7 +416,7 @@ fn legacy_landlock_report_unions_unavailable_hooks_with_coverage_receipt() {
             .join("results/sweep-comparison/landlock-analysis-report.html"),
     )
     .unwrap();
-    assert!(html.contains("Coverage status:</strong> observed-partial"));
+    assert!(html.contains("Effective coverage status:</strong> unavailable"));
     assert!(html.contains("Unavailable hooks on this kernel:</strong> file_ioctl, legacy_hook, socket_bind&lt;script&gt;, socket_connect"));
     assert!(!html.contains("Unavailable hooks on this kernel:</strong> file_open"));
     assert!(!html.contains("socket_bind<script>"));
@@ -434,7 +475,7 @@ fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_on
     assert!(html.contains("Captured hook events: 3. Candidate interface events: 1."));
     assert!(html.contains("path_mkdir"));
     assert!(html.contains("landlock_access_fs_make_dir"));
-    assert!(html.contains("recorded receipt claims partial bounded CO-RE evidence"));
+    assert!(html.contains("shutdown callback quiescence is unproven"));
     assert!(!html.contains("verified partial bounded CO-RE evidence"));
     assert!(html.contains("Landlock event-level turn evidence"));
     assert!(html.contains("<td>7</td><td>1</td><td>whole-interval-time-window</td>"));
