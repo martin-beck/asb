@@ -294,7 +294,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         core_turn_source(session)
     }
     fn supports_phase_enriched_turn_attribution(&self) -> bool {
-        true
+        false
     }
     fn publish_streamed_turn_events(
         &self,
@@ -695,7 +695,7 @@ impl CollectorAdapter for LandlockCollector {
         }
     }
     fn supports_phase_enriched_turn_attribution(&self) -> bool {
-        true
+        false
     }
     fn validate_turn_artifacts(&self, session: &mut measurements::Session) -> Result<(), String> {
         match session

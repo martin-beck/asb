@@ -78,6 +78,7 @@ pub(super) static ADAPTER: StaticAdapter = StaticAdapter::new(
     prepare_adapter,
 )
 .with_estimated_disk_mib(1024)
+.with_observation_key()
 .with_tape_wire_extension(TAPE_WIRE_EXTENSION)
 .with_tool_replay(prepare_tool_replay)
 .with_approximate_local_tool_replay()
@@ -572,6 +573,11 @@ fn prepare_adapter(context: &mut PreparationContext<'_>) -> Result<(), Error> {
         "ASB_OPENCODE_TURNS_PATH",
         context.run_dir.join("summary/opencode-turns.json"),
     );
+    if let Some(key) = context.observation_key {
+        context.command.env("ASB_OPENCODE_CALL_JOIN_KEY", key);
+    } else {
+        context.command.env_remove("ASB_OPENCODE_CALL_JOIN_KEY");
+    }
     if native_snapshot(context.tape.map(|tape| tape.mode)) {
         context.command.arg("--auto");
         let plugin = context
@@ -1172,6 +1178,11 @@ mod tests {
             tape: None,
         };
         prepare_adapter(&mut context).unwrap();
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| { name == "ASB_OPENCODE_CALL_JOIN_KEY" && value.is_none() })
+        );
         let config = root.join("runtime/opencode-ripgrep.conf");
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "--sort=path\n");
         assert!(command.get_envs().any(|(name, value)| {
@@ -1187,6 +1198,40 @@ mod tests {
         assert!(command.get_envs().any(|(name, value)| {
             name == "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"
                 && value.is_some_and(|value| value == "true")
+        }));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preparation_supplies_attempt_observation_key() {
+        let root = std::env::temp_dir().join(format!(
+            "asb-opencode-observation-key-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::create_dir_all(root.join("runtime")).unwrap();
+        let mut command = std::process::Command::new("opencode");
+        let connection = crate::endpoint::Connection {
+            interface: crate::endpoint::Interface::OpenAiChat,
+            base_url: "http://127.0.0.1:3456/v1".into(),
+            credential: None,
+            authentication: crate::endpoint::Authentication::Bearer,
+        };
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut context = PreparationContext {
+            observation_key: Some(key),
+            command: &mut command,
+            model: "fixture",
+            connection: &connection,
+            workspace: &root,
+            runtime_dir: &root.join("runtime"),
+            run_dir: &root.join("run"),
+            mcp_servers: &[],
+            mcp_tape: None,
+            tape: None,
+        };
+        prepare_adapter(&mut context).unwrap();
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "ASB_OPENCODE_CALL_JOIN_KEY" && value.is_some_and(|value| value == key)
         }));
         std::fs::remove_dir_all(root).unwrap();
     }

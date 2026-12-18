@@ -111,13 +111,12 @@ incomplete and is retained only for diagnostic comparison.
 A collector records an interval in the root agent's normalized
 `CLOCK_MONOTONIC` domain. Raw lifecycle turns remain the primary definition:
 an interval wholly contained by one completed raw turn is exclusive evidence
-for that turn. The completed `landlock` collector additionally opts into
-phase-edge attribution. It can attribute a complete first or final edge
-interval inside ASB's separately published controller execution envelope only
-after boot identity and numerical time-namespace-offset conversion prove it
-matches the adapter clock and the controller envelope encloses Pi's declared
-adapter edge envelope. This never rewrites raw turns, never fills interior
-gaps, and never applies to collectors that did not opt in. An interval that
+for that turn. New Landlock captures retain events outside raw turns separately,
+including startup and teardown events. The separately published controller and
+adapter envelopes provide temporal phase context, not proof of turn ownership.
+Older schema-1 captures can declare phase-enriched Landlock attribution; readers
+continue to validate them using their recorded scope and label that distinction.
+An interval that
 overlaps a boundary or an interior gap is retained with every overlapping turn
 ID, but is never apportioned or charged to one turn by convention. This
 preserves the evidence without inventing causality.
