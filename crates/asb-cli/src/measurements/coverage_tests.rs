@@ -79,6 +79,81 @@ fn optional_replay_observer_rejects_unverified_helper_without_gating() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "requires explicitly reserved privileged Linux/KVM fixture"]
+fn privileged_replay_observer_stopped_target_smoke() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tools = PathBuf::from(std::env::var_os("ASB_OBSERVER_TEST_TOOLS").unwrap());
+    let output = PathBuf::from(std::env::var_os("ASB_OBSERVER_TEST_OUTPUT").unwrap());
+    fs::create_dir(&output).unwrap();
+    let mut session =
+        Session::start_with_adapters(&output, &[], Some(&tools), None, vec![], true, None).unwrap();
+    session.sudo_collectors.insert("landlock-core".into());
+    session.enable_replay_observer();
+    struct OwnedChild(std::process::Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = OwnedChild(Command::new("/bin/sh")
+        .args(["-c", "kill -STOP $$; exec /usr/bin/python3 -c 'import socket; s=socket.socket(); s.connect_ex((\"127.0.0.1\",9)); s.close()'"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    let target = ProcessIdentity::read(child.0.id()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = fs::read_to_string(format!("/proc/{}/status", child.0.id())).unwrap();
+        if status
+            .lines()
+            .any(|line| line.starts_with("State:") && line.split_whitespace().nth(1) == Some("T"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "fixture did not stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session
+        .attach_isolated_pid(target.pid, target.start_time_ticks)
+        .unwrap();
+    let prefix = output.join("replay-observer.stdout");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if fs::metadata(&prefix).is_ok_and(|metadata| metadata.len() >= 1352) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        fs::metadata(&prefix).is_ok_and(|metadata| metadata.len() >= 1352),
+        "observer never reported readiness"
+    );
+    session.release_replay_observer();
+    let status = Command::new("kill")
+        .args(["-CONT", &target.pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(child.0.wait().unwrap().success());
+    drop(session);
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(output.join("replay-agent-network-observation.json")).unwrap(),
+    )
+    .unwrap();
+    println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
+    assert_eq!(receipt["status"], "partial");
+    assert_eq!(receipt["pre_release_attachment"], true);
+    assert!(
+        receipt["hooks"][1]["observed_events"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+    );
+    assert_eq!(receipt["offline_proof"], false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn native_principal_attachment_rejects_unowned_or_changed_guardian_bindings() {
     let fixture = Fixture::new();
     let mut session = Session::start_with_collectors(&fixture.0, &[], None).unwrap();
