@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef ASB_FALLBACK_SELECTION_TEST
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <bpf/bpf.h>
@@ -44,6 +45,7 @@ static unsigned fallback_next(unsigned available, unsigned mask, unsigned *size)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; } __attribute__((packed));
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; } __attribute__((packed));
+struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes; };
 #define LIFECYCLE_DIAGNOSTIC_V1 (1ULL << 63)
 #define LIFECYCLE_RESIDUAL_DEPTH (1ULL << 3)
 #define LIFECYCLE_RESIDUAL_ADMITTED (1ULL << 4)
@@ -59,7 +61,7 @@ struct instance {
   struct bpf_link *links[MAX_LINKS];
   size_t links_count;
   struct ring_buffer *ring;
-  struct final receipt;
+  struct bpf_integrity receipt;
 };
 
 enum hook_status { HOOK_ATTACHED = 1, HOOK_UNSUPPORTED = 2, HOOK_ATTACH_FAILED = 3, HOOK_VERIFIER_REJECTED = 4 };
@@ -120,6 +122,74 @@ static int read_start_ticks(const char *pid, uint64_t *value) {
   }
   return -1;
 }
+
+/* /proc and BPF task identities must refer to the same PID and time namespace. */
+static bool initial_proc_context(void) {
+  struct stat self_ns, init_ns;
+  if (stat("/proc/self/ns/pid", &self_ns) || stat("/proc/1/ns/pid", &init_ns) ||
+      self_ns.st_dev != init_ns.st_dev || self_ns.st_ino != init_ns.st_ino ||
+      self_ns.st_ino != 0xEFFFFFFCU) return false;
+  FILE *file = fopen("/proc/self/timens_offsets", "re");
+  if (!file) return false;
+  char *line = NULL, kind[32], extra;
+  size_t size = 0;
+  unsigned seen = 0;
+  bool ok = true;
+  while (getline(&line, &size, file) >= 0) {
+    long long seconds, nanos;
+    if (sscanf(line, "%31s %lld %lld %c", kind, &seconds, &nanos, &extra) != 3) { ok = false; break; }
+    unsigned bit = !strcmp(kind, "monotonic") ? 1 : !strcmp(kind, "boottime") ? 2 : 0;
+    if (!bit || (seen & bit) || seconds || nanos) { ok = false; break; }
+    seen |= bit;
+  }
+  free(line);
+  ok = ok && !ferror(file) && seen == 3;
+  fclose(file);
+  return ok;
+}
+
+static bool live_admitted_task(uint32_t tid, const struct task_lifetime *admitted) {
+  char pid[16], path[64], line[256];
+  uint64_t before = 0, after = 0;
+  unsigned observed_tid = 0, observed_tgid = 0;
+  bool have_tid = false, have_tgid = false, live = false;
+  snprintf(pid, sizeof(pid), "%u", tid);
+  if (read_start_ticks(pid, &before) || before != admitted->start_ticks) return false;
+  if (snprintf(path, sizeof(path), "/proc/%u/status", tid) >= (int)sizeof(path)) return false;
+  FILE *file = fopen(path, "re");
+  if (!file) return false;
+  while (fgets(line, sizeof(line), file)) {
+    if (!strncmp(line, "Tgid:", 5)) have_tgid = sscanf(line + 5, "%u", &observed_tgid) == 1;
+    else if (!strncmp(line, "Pid:", 4)) have_tid = sscanf(line + 4, "%u", &observed_tid) == 1;
+    else if (!strncmp(line, "State:", 6)) {
+      char state = 0;
+      if (sscanf(line + 6, " %c", &state) == 1) live = state != 'Z' && state != 'X' && state != 'x';
+    }
+  }
+  bool complete = !ferror(file);
+  fclose(file);
+  return complete && have_tid && have_tgid && live && observed_tid == tid &&
+    observed_tgid == admitted->tgid && !read_start_ticks(pid, &after) && after == before;
+}
+
+static uint64_t admitted_remainder(struct bpf_map *map, uint64_t *live) {
+  if (!map || bpf_map__key_size(map) != sizeof(uint32_t) ||
+      bpf_map__value_size(map) != sizeof(struct task_lifetime)) return UINT64_MAX;
+  uint32_t previous = 0, next = 0;
+  bool has_previous = false;
+  uint64_t gaps = 0;
+  int error;
+  *live = 0;
+  while ((error = bpf_map_get_next_key(bpf_map__fd(map), has_previous ? &previous : NULL, &next)) == 0) {
+    struct task_lifetime identity = {};
+    if (bpf_map_lookup_elem(bpf_map__fd(map), &next, &identity) || !live_admitted_task(next, &identity)) gaps++;
+    else (*live)++;
+    previous = next;
+    has_previous = true;
+  }
+  return error == -ENOENT ? gaps : UINT64_MAX;
+}
+
 static bool has_function(const struct btf *btf, const char *name) {
   return btf__find_by_name_kind(btf, name, BTF_KIND_FUNC) >= 0;
 }
@@ -243,6 +313,12 @@ static int load(const char *path, const struct task_lifetime *root, const struct
         states[27 + index].fallback = mask & (1U << index) ? FALLBACK_ATTACHED : FALLBACK_LOAD_FAILED;
     instance->object = bpf_object__open_file(path, NULL);
     if (!instance->object || libbpf_get_error(instance->object)) { instance->object = NULL; mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1; }
+    struct bpf_map *integrity = bpf_object__find_map_by_name(instance->object, "integrity");
+    if (!integrity || bpf_map__value_size(integrity) != sizeof(instance->receipt)) {
+      fprintf(stderr, "landlock-core: incompatible integrity map; reinstall landlock-core\n");
+      mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED);
+      return -1;
+    }
     if (!configure_autoload(instance->object, states, owner_tracking) && !bpf_object__load(instance->object)) break;
     bpf_object__close(instance->object);
     instance->object = NULL;
@@ -297,24 +373,51 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   if (!instance->ring) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
   return 0;
 }
+static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buffer *, int)) {
+  unsigned interruptions = 0;
+  for (;;) {
+    int result = poll_ring(ring, 0);
+    if (result > 0) { interruptions = 0; continue; }
+    if (result == -EINTR && ++interruptions <= 3) continue;
+    return result;
+  }
+}
 static void drain_and_receipt(struct instance *instance, struct final *total, struct reader *reader) {
   uint32_t index = ROOT_SLOT;
   release_links(instance);
-  while (ring_buffer__poll(instance->ring, 0) > 0) {}
+  if (!instance->ring) {
+    reader->truncations++;
+    return;
+  }
+  int drained = drain_ring(instance->ring, ring_buffer__poll);
+  if (drained < 0) {
+    fprintf(stderr, "landlock-core: final ring drain failed: %s\n", strerror(-drained));
+    reader->truncations++;
+  }
   struct bpf_map *integrity = bpf_object__find_map_by_name(instance->object, "integrity");
   struct bpf_map *inflight = bpf_object__find_map_by_name(instance->object, "inflight");
   struct bpf_map *depths = bpf_object__find_map_by_name(instance->object, "depths");
   struct bpf_map *admitted = bpf_object__find_map_by_name(instance->object, "admitted_tasks");
   uint64_t inflight_left = count_entries(inflight);
   uint64_t depths_left = count_entries(depths);
-  uint64_t admitted_left = count_entries(admitted);
-  if (!integrity || bpf_map_lookup_elem(bpf_map__fd(integrity), &index, &instance->receipt)) reader->truncations++;
+  uint64_t live_admitted = 0;
+  uint64_t admitted_left = admitted_remainder(admitted, &live_admitted);
+  if (!integrity || bpf_map__value_size(integrity) != sizeof(instance->receipt) ||
+      bpf_map_lookup_elem(bpf_map__fd(integrity), &index, &instance->receipt)) reader->truncations++;
+  if (instance->receipt.lifecycle_gaps || depths_left || admitted_left) {
+    fprintf(stderr, "landlock-core: lifecycle diagnostics causes=0x%llx remaining_depths=%llu remaining_admitted=%llu\n",
+      (unsigned long long)instance->receipt.lifecycle_causes,
+      (unsigned long long)depths_left, (unsigned long long)admitted_left);
+  }
+
+  if (live_admitted)
+    fprintf(stderr, "landlock-core: capture ended with %llu live admitted tasks; later activity is outside capture\n", (unsigned long long)live_admitted);
   total->ring_drops += instance->receipt.ring_drops;
   total->correlation_overflows += instance->receipt.correlation_overflows;
   total->unmatched_entries += instance->receipt.unmatched_entries;
   total->lifecycle_gaps += instance->receipt.lifecycle_gaps;
   total->reader_truncations += instance->receipt.reader_truncations;
-  total->reserved = LIFECYCLE_DIAGNOSTIC_V1 | instance->receipt.reserved;
+  total->reserved = LIFECYCLE_DIAGNOSTIC_V1 | instance->receipt.lifecycle_causes;
   if (inflight_left == UINT64_MAX || depths_left == UINT64_MAX || admitted_left == UINT64_MAX) {
     reader->truncations++;
   } else {
@@ -329,6 +432,10 @@ int main(int argc, char **argv) {
   char *end = NULL; unsigned long parsed = strtoul(argv[2], &end, 10);
   struct task_lifetime root = { .tgid = parsed };
   struct time_base base = { .ticks_per_second = sysconf(_SC_CLK_TCK) };
+  if (!initial_proc_context()) {
+    fprintf(stderr, "landlock-core: collector needs the initial PID namespace and zero time offsets to verify process identities\n");
+    return 2;
+  }
   struct mmap_minimum minimum = {0};
   FILE *mmap_file = fopen("/proc/sys/vm/mmap_min_addr", "re");
   if (mmap_file) {

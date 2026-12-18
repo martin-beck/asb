@@ -140,6 +140,26 @@ mod tests {
     }
 
     #[test]
+    fn unproven_shutdown_never_certifies_even_empty_observation() {
+        let mut integrity = complete_integrity();
+        integrity.reader_drained = false;
+        let coverage = Coverage::new(
+            ["file_open"],
+            vec![HookCoverage {
+                hook: "file_open".into(),
+                state: HookQualification::Attached,
+                generic_probe: None,
+                generic_probe_status: None,
+            }],
+            integrity,
+            "shutdown boundary unproven",
+        );
+        assert_eq!(coverage.status, "observed-incomplete");
+        assert!(!coverage.complete_for_available_surface);
+        assert!(!coverage.complete_for_declared_surface);
+    }
+
+    #[test]
     fn completeness_requires_every_hook_and_every_integrity_proof() {
         let requested = ["hook_one", "hook_two"];
         let hooks = requested
