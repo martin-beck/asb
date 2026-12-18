@@ -20,6 +20,7 @@ mod decoder;
 mod detail;
 mod events;
 mod inventory;
+mod network_observation;
 mod program;
 mod report;
 
@@ -207,9 +208,11 @@ impl CollectorAdapter for LandlockCoreCollector {
         let capture = context.retain_stdout()?;
         let mut events = Vec::new();
         let mut count = 0usize;
+        let mut network = network_observation::NetworkObservation::default();
         let stream = core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
             if let Some(usage) = event.usage(&inventory)? {
                 usage.validate(&inventory)?;
+                network.observe(&usage);
                 count += 1;
                 if count <= 1024 {
                     events.push((event.sequence, usage));
@@ -255,6 +258,7 @@ impl CollectorAdapter for LandlockCoreCollector {
             stream.event_count,
             if many_events { &[] } else { &state.events },
         );
+        document["network_observation"] = network.receipt(&coverage);
         let should_page = many_events
             || match crate::evidence::json_bytes(&document) {
                 Ok(bytes) => bytes.len() > 2 * 1024 * 1024,
