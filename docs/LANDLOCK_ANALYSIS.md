@@ -300,6 +300,21 @@ and userspace witnesses, and test that every missing or contradictory witness
 remains partial. Independent review must cover the selected kernel source and
 attachment semantics as well as the loader, protocol decoder and actual run.
 
+The opt-in `core/epoch_probe.bpf.c` and `core/epoch_probe_test.c` are a
+feasibility harness, not a production boundary. On an isolated aarch64 guest
+with BPF privileges, compile the former with `clang -O2 -g -target bpf` and
+the latter with `cc -O2 -pthread -lbpf -lelf -lz`, then run the test with the
+object path. It targets `__arm64_sys_getpgid` and requires at least four
+available guest CPUs. `EPOCH_PROBE_RING_BYTES` selects a power-of-two ring size;
+the default deliberately forces reservation loss. The harness verifies
+successive epochs, stale-state CAS rejection, pinned workers, explicit loss
+accounting, and delivery of a same-ring marker. It does not test actual
+Landlock hook pairs, asynchronous SIGIO, adapter acknowledgements, epoch
+crossings, a callback-quiescence barrier, or complete capture. In particular,
+a marker orders only earlier successful reservations, not callbacks that have
+not reserved. Exhausted atomic retries and ring reservation failures are
+losses, and a successful test does not establish a general no-loss guarantee.
+
 ## Enumerated interface elements
 
 The following tables are generated from the bundled inventory. Hook names
