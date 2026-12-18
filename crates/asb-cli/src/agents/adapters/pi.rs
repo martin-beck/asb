@@ -179,6 +179,11 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
     // the opaque bytes returned in AgentArtifacts.
     artifacts.deterministic_manifest = context.frozen.bytes("manifest.json").map(ToOwned::to_owned);
     if let Some(summary) = context.frozen.document("pi-summary.json") {
+        artifacts.semantic_markers = summary.get("semantic_markers").and_then(|value| {
+            serde_json::from_value::<crate::measurements::turns::SemanticMarkers>(value.clone())
+                .ok()
+                .filter(|markers| markers.valid())
+        });
         match summary_artifacts(summary) {
             Ok(summary) => {
                 artifacts.token_usage = summary.token_usage;
@@ -465,6 +470,90 @@ handlers.agent_end({messages:[]});
     }
 
     #[test]
+    fn pi_semantic_markers_preserve_sequence_and_report_incomplete_streams() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-markers-").unwrap();
+        std::fs::write(root.join("extension.mjs"), super::SUMMARY_EXTENSION).unwrap();
+        std::fs::write(root.join("test.mjs"), r#"
+import extension from './extension.mjs';
+const handlers = {}; extension({on(name, callback) { handlers[name] = callback; }});
+const mode = process.argv[2];
+const start = id => handlers.tool_execution_start({toolCallId:id,toolName:'bash',args:{secret:'private-argument'}});
+const end = id => handlers.tool_execution_end({toolCallId:id,toolName:'bash',result:'private-result'});
+handlers.turn_start({turnIndex:0});
+if (mode === 'overlap') { start('secret-a'); start('secret-b'); end('secret-b'); end('secret-a'); }
+if (mode === 'duplicate') { start('secret-a'); start('secret-a'); end('secret-a'); }
+if (mode === 'missing-end') start('secret-a');
+if (mode === 'unknown-end') end('secret-a');
+if (mode === 'missing-id') { start(undefined); end(undefined); }
+if (mode === 'overflow') for (let i=0; i<2050; i++) { start(`secret-${i}`); end(`secret-${i}`); }
+handlers.turn_end({turnIndex:0,message:{role:'assistant',usage:{input:1,output:1}},toolResults:[]});
+if (mode === 'late-end') { start('secret-a'); end('secret-a'); }
+handlers.agent_end({messages:[]});
+"#).unwrap();
+        for mode in [
+            "overlap",
+            "duplicate",
+            "missing-end",
+            "unknown-end",
+            "missing-id",
+            "overflow",
+            "late-end",
+        ] {
+            let summary = root.join(format!("{mode}.json"));
+            let output = std::process::Command::new("node")
+                .arg(root.join("test.mjs"))
+                .arg(mode)
+                .env("ASB_PI_SUMMARY_PATH", &summary)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let bytes = std::fs::read(summary).unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(!text.contains("secret-"));
+            assert!(!text.contains("private-argument"));
+            assert!(!text.contains("private-result"));
+            let summary: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let document = &summary["semantic_markers"];
+            let markers = document["markers"].as_array().unwrap();
+            assert!(markers.len() <= 4096);
+            for (index, marker) in markers.iter().enumerate() {
+                assert_eq!(marker["sequence"], index + 1);
+            }
+            assert_eq!(document["completed"], mode == "overlap");
+            if mode == "overlap" {
+                assert_eq!(
+                    markers
+                        .iter()
+                        .map(|marker| marker["kind"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    [
+                        "turn-start",
+                        "tool-start",
+                        "tool-start",
+                        "tool-end",
+                        "tool-end",
+                        "turn-end"
+                    ]
+                );
+                assert_eq!(markers[1]["operation"], markers[4]["operation"]);
+                assert_eq!(markers[2]["operation"], markers[3]["operation"]);
+                assert_ne!(markers[1]["operation"], markers[2]["operation"]);
+            } else if mode == "overflow" {
+                assert_eq!(document["overflow"], true);
+                assert!(document["observed_sequences"].as_u64().unwrap() > markers.len() as u64);
+            } else {
+                assert!(document["anomaly_count"].as_u64().unwrap() > 0);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn compact_terminal_summary_preserves_steps_and_token_dimensions() {
         let artifacts = super::summary_artifacts(&serde_json::json!({
             "schema_version": 1,
@@ -651,6 +740,8 @@ import extension from './extension.mjs';
 const handlers = {};
 extension({on(name, callback) { handlers[name] = callback; }});
 handlers.turn_start();
+handlers.tool_execution_start({toolCallId:'private-call',toolName:'bash',args:{secret:'private-argument'}});
+handlers.tool_execution_end({toolCallId:'private-call',toolName:'bash',result:'private-result'});
 handlers.turn_end({message:{role:'assistant',usage:{input:1,output:2,cacheRead:0,cacheWrite:0},content:[{type:'toolCall',id:'private-call'}]},toolResults:[{toolName:'bash',toolCallId:'private-call'}]});
 handlers.agent_end({messages:[]});
 "#).unwrap();
@@ -680,6 +771,8 @@ handlers.agent_end({messages:[]});
                 let text = std::str::from_utf8(bytes).unwrap();
                 assert!(!text.contains(&key));
                 assert!(!text.contains("private-call"));
+                assert!(!text.contains("private-argument"));
+                assert!(!text.contains("private-result"));
                 assert!(!text.contains("proxy_call_key"));
             };
             assert_private(&original);
@@ -691,6 +784,10 @@ handlers.agent_end({messages:[]});
             )
             .unwrap();
             assert_private(restored.bytes("pi-summary.json").unwrap());
+            let markers = &restored.document("pi-summary.json").unwrap()["semantic_markers"];
+            let markers: crate::measurements::turns::SemanticMarkers =
+                serde_json::from_value(markers.clone()).unwrap();
+            assert!(markers.valid());
             let destination = run.join("pi/frozen-pi-summary.json");
             if fail_handoff {
                 std::fs::write(&destination, "foreign").unwrap();
@@ -939,6 +1036,31 @@ const MAX_SEMANTIC_OPERATIONS = 65536;
 let turnStart;
 let turnEndEvents = 0;
 let turnStreamValid = true;
+// Optional semantic evidence: it never gates Pi's execution or turn summary.
+const MAX_MARKERS = 4096;
+const markers = [];
+const activeTools = new Map();
+let markerSequence = 0;
+let markerTurn;
+let markerSawTurn = false;
+let nextToolOperation = 0;
+let markerAnomalies = 0;
+let markerOverflow = false;
+function marker(kind, turn, operation, reason) {
+  markerSequence += 1;
+  if (markers.length >= MAX_MARKERS) { markerOverflow = true; return; }
+  markers.push({sequence:markerSequence, kind, ...(turn === undefined ? {} : {turn}),
+    ...(operation === undefined ? {} : {operation}), ...(reason === undefined ? {} : {reason})});
+}
+function anomaly(reason) { markerAnomalies += 1; marker('anomaly', markerTurn, undefined, reason); }
+function markerToolId(event) {
+  const id = event?.toolCallId;
+  return typeof id === 'string' && Buffer.byteLength(id, 'utf8') > 0 && Buffer.byteLength(id, 'utf8') <= 256 ? id : undefined;
+}
+function markerDocument() {
+  return {schema_version:1, source:'pi-extension-lifecycle-v1', completed:markerSawTurn && markerTurn === undefined && activeTools.size === 0 && markerAnomalies === 0 && !markerOverflow,
+    observed_sequences:markerSequence, overflow:markerOverflow, anomaly_count:markerAnomalies, active_tools:activeTools.size, markers};
+}
 let clockDomain = '';
 let clockOffsetSeconds;
 let clockOffsetNanos;
@@ -1026,6 +1148,7 @@ function publish(event) {
   const complete = usageComplete && steps > 0;
   const summary = { schema_version: 1, completed: true, steps, usage_complete: complete };
   summary.semantic_operations = semanticOperations;
+  summary.semantic_markers = markerDocument();
   if (turnDestination && clockDomain) summary.turn_boundaries = turnDocument(true);
   const message = event?.messages?.at(-1);
   if (message?.role === 'assistant' && ['stop', 'length'].includes(message.stopReason) && Array.isArray(message.content) && !message.content.some(part => part?.type === 'toolCall')) {
@@ -1041,12 +1164,26 @@ function publish(event) {
 }
 
 export default function(pi) {
-  pi.on("turn_start", () => {
+  pi.on("turn_start", (event) => {
+    if (markerTurn !== undefined || activeTools.size !== 0) anomaly('overlapping-turn');
+    if (markerTurn === undefined) {
+      markerTurn = steps + 1;
+      markerSawTurn = true;
+      marker('turn-start', markerTurn);
+      if (event?.turnIndex !== undefined && event.turnIndex !== steps) anomaly('unexpected-turn-index');
+    }
     if (turnStart !== undefined || turns.length >= 4096) turnStreamValid = false;
     turnStart = process.hrtime.bigint();
     markTurns();
   });
   pi.on("turn_end", (event) => {
+    if (markerTurn === undefined) anomaly('turn-end-without-start');
+    else {
+      if (activeTools.size !== 0) anomaly('turn-end-with-active-tools');
+      if (event?.turnIndex !== undefined && event.turnIndex !== markerTurn - 1) anomaly('unexpected-turn-index');
+      marker('turn-end', markerTurn);
+      markerTurn = undefined;
+    }
     const end = process.hrtime.bigint();
     turnEndEvents += 1;
     const message = event?.message;
@@ -1072,6 +1209,24 @@ export default function(pi) {
     const cacheWrite = number(usage?.cacheWrite);
     if (cacheRead === undefined || cacheWrite === undefined) cacheKnown = false;
     else { input += cacheRead + cacheWrite; cached += cacheRead; }
+  });
+  pi.on("tool_execution_start", (event) => {
+    const id = markerToolId(event);
+    if (markerTurn === undefined) { anomaly('tool-start-outside-turn'); return; }
+    if (id === undefined) { anomaly('tool-start-missing-id'); return; }
+    if (activeTools.has(id)) { anomaly('duplicate-active-tool-id'); return; }
+    if (activeTools.size >= 64) { anomaly('too-many-active-tools'); return; }
+    const operation = `tool-${++nextToolOperation}`;
+    activeTools.set(id, {turn:markerTurn, operation});
+    marker('tool-start', markerTurn, operation);
+  });
+  pi.on("tool_execution_end", (event) => {
+    const id = markerToolId(event);
+    const active = id === undefined ? undefined : activeTools.get(id);
+    if (!active) { anomaly(id === undefined ? 'tool-end-missing-id' : 'tool-end-without-start'); return; }
+    activeTools.delete(id);
+    if (markerTurn !== active.turn) anomaly('tool-end-outside-origin-turn');
+    marker('tool-end', active.turn, active.operation);
   });
   pi.on("agent_end", (event) => {
     const phaseEndedAt = timestamp(process.hrtime.bigint());
