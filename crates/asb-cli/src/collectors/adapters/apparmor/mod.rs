@@ -75,6 +75,19 @@ fn capture_quota(value: Option<&str>) -> Result<u64, String> {
     Ok(mib * 1024 * 1024)
 }
 
+fn lock_installation(root: &Path) -> Result<Vec<crate::output_lock::OutputLock>, String> {
+    let keys = crate::install::destination_keys(root).map_err(|error| error.to_string())?;
+    keys.iter()
+        .map(|key| {
+            crate::output_lock::OutputLock::acquire_shared_for(
+                key,
+                "another installation owns the AppArmor collector; wait for it to finish and retry",
+                std::time::Duration::from_secs(30),
+            )
+        })
+        .collect()
+}
+
 fn supported_release(release: &str) -> bool {
     release.strip_prefix("7.3.8").is_some_and(|suffix| {
         suffix.is_empty() || suffix.starts_with('-') || suffix.starts_with('+')
@@ -400,6 +413,11 @@ impl CollectorAdapter for AppArmorCollector {
             if !executable.is_file() || !object.is_file() {
                 return Err("AppArmor collection requires the project-local helper and object. Run asb tool install apparmor-core and retry.".into());
             }
+            crate::tools::apparmor_core::require_current_sources(
+                object
+                    .parent()
+                    .ok_or("AppArmor collector directory missing")?,
+            )?;
             if !measurements::passwordless_sudo_available() {
                 return Err(measurements::passwordless_sudo_error(
                     "apparmor-core",
@@ -791,6 +809,16 @@ impl measurements::Session {
                     .ok_or("AppArmor capture quota was not prepared")?,
             )
         };
+        let root = object
+            .parent()
+            .ok_or("AppArmor collector directory missing")?;
+        let installation_locks = lock_installation(root)?;
+        crate::tools::apparmor_core::require_current_sources(root)?;
+        if measurements::resolve_executable(self.tool_dir.as_deref(), "apparmor-core")
+            != root.join("bin/apparmor-core")
+        {
+            return Err("AppArmor collector helper changed after preflight; reinstall apparmor-core and retry".into());
+        }
         let (mut command, route) = self.collector_command("apparmor-core")?;
         command.arg(object).arg(pid.to_string());
         let captures = [
@@ -835,6 +863,7 @@ impl measurements::Session {
                 Ok(false) => std::thread::sleep(std::time::Duration::from_millis(10)),
             }
         }
+        drop(installation_locks);
         self.state::<State>().borrow_mut().attached = true;
         self.collectors.push(collector);
         Ok(())
@@ -1023,7 +1052,7 @@ fn attributed(
                     .filter(|turn| start < turn.end_ns && end > turn.start_ns)
                     .map(|turn| turn.index)
                     .collect::<Vec<_>>();
-                let reason = if adjacent_turns.len() >= 2 {
+                let reason = if !adjacent_turns.is_empty() {
                     turns::UnattributedReason::CrossesTurnBoundary
                 } else {
                     turns::UnattributedReason::OutsideCompletedTurn
@@ -1054,6 +1083,20 @@ fn attributed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collector_launch_uses_installer_destination_lock() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-install-lock-")
+                .unwrap();
+        let locks = lock_installation(&root).unwrap();
+        let second_reader = lock_installation(&root).unwrap();
+        assert!(crate::install::destination_lock(&root).is_err());
+        drop(locks);
+        assert!(crate::install::destination_lock(&root).is_err());
+        drop(second_reader);
+        assert!(crate::install::destination_lock(&root).is_ok());
+    }
 
     #[test]
     fn existing_details_are_reused_only_for_identical_turns_and_clock() {

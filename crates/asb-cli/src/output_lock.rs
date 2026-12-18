@@ -30,9 +30,18 @@ impl OutputLock {
 
     /// Keep a shared open-file-description lock until its last inherited handle closes.
     pub(crate) fn acquire_retained(path: &Path, busy: &str) -> Result<Self, String> {
-        let mut lock = Self::open(path, busy, std::time::Duration::ZERO, true)?;
+        let mut lock = Self::open(path, busy, std::time::Duration::ZERO, true, false)?;
         lock.unlock_on_drop = false;
         Ok(lock)
+    }
+
+    /// Permit concurrent readers while excluding an installer.
+    pub(crate) fn acquire_shared_for(
+        path: &Path,
+        busy: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Self, String> {
+        Self::open(path, busy, timeout, true, true)
     }
 
     /// Contention is a typed OS result, not a diagnostic-string predicate.
@@ -41,12 +50,12 @@ impl OutputLock {
         busy: &str,
         timeout: std::time::Duration,
     ) -> Result<Self, String> {
-        Self::open(path, busy, timeout, true)
+        Self::open(path, busy, timeout, true, false)
     }
 
     /// Continuation must not recreate a missing historical ownership inode.
     pub(crate) fn acquire_existing(path: &Path, busy: &str) -> Result<Self, String> {
-        Self::open(path, busy, std::time::Duration::ZERO, false)
+        Self::open(path, busy, std::time::Duration::ZERO, false, false)
     }
 
     fn open(
@@ -54,6 +63,7 @@ impl OutputLock {
         busy: &str,
         timeout: std::time::Duration,
         create: bool,
+        shared: bool,
     ) -> Result<Self, String> {
         let failure = |error| format!("cannot lock output at {}: {error}", path.display());
         match std::fs::symlink_metadata(path) {
@@ -89,7 +99,11 @@ impl OutputLock {
         }
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            match file.try_lock() {
+            match if shared {
+                file.try_lock_shared()
+            } else {
+                file.try_lock()
+            } {
                 Ok(()) => {
                     return Ok(Self {
                         file,

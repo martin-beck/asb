@@ -174,7 +174,7 @@ impl Usage {
             .filter(|turn| start_ns < turn.end_ns && end_ns > turn.start_ns)
             .map(|turn| turn.index)
             .collect::<Vec<_>>();
-        let reason = if adjacent_turns.len() >= 2 {
+        let reason = if !adjacent_turns.is_empty() {
             crate::measurements::turns::UnattributedReason::CrossesTurnBoundary
         } else {
             crate::measurements::turns::UnattributedReason::OutsideCompletedTurn
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(retained.adjacent_turns, vec![1]);
         assert!(matches!(
             retained.reason,
-            crate::measurements::turns::UnattributedReason::OutsideCompletedTurn
+            crate::measurements::turns::UnattributedReason::CrossesTurnBoundary
         ));
     }
 
