@@ -265,14 +265,43 @@ impl Observer {
             collector.producer.request_stop();
             let completion =
                 collector.stop_optional_before(Instant::now() + STOP, self.owner.clone());
-            if self.reason == "attached"
-                && completion.capture_complete
-                && completion.guardian_cleanup_confirmed == Some(true)
-                && completion.error.is_none()
-                && collector.captures[0].freeze().is_ok()
-                && let Ok(value) = self.analyze(&collector.captures[0])
-            {
-                receipt = value;
+            if self.reason == "attached" {
+                if !completion.capture_complete
+                    || completion.guardian_cleanup_confirmed != Some(true)
+                    || completion.error.is_some()
+                {
+                    receipt["reason"] = json!("producer-settlement-unavailable");
+                    #[cfg(test)]
+                    {
+                        receipt["detail"] = json!(format!(
+                            "capture_complete={}, guardian_cleanup={:?}, error={:?}",
+                            completion.capture_complete,
+                            completion.guardian_cleanup_confirmed,
+                            completion.error
+                        ));
+                    }
+                } else if let Err(error) = collector.captures[0].freeze() {
+                    receipt["reason"] = json!("capture-freeze-unavailable");
+                    #[cfg(test)]
+                    {
+                        receipt["detail"] = json!(error);
+                    }
+                    #[cfg(not(test))]
+                    let _ = error;
+                } else {
+                    match self.analyze(&collector.captures[0]) {
+                        Ok(value) => receipt = value,
+                        Err(error) => {
+                            receipt["reason"] = json!("capture-analysis-unavailable");
+                            #[cfg(test)]
+                            {
+                                receipt["detail"] = json!(error);
+                            }
+                            #[cfg(not(test))]
+                            let _ = error;
+                        }
+                    }
+                }
             }
         }
         let _ = measurements::write_json(
@@ -494,6 +523,32 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_readiness_and_release_have_one_winner() {
+        for _ in 0..256 {
+            let directory = Directory::new();
+            let owner = Arc::new(
+                crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
+            );
+            let observer = Observer::new(&directory.0, owner.clone());
+            let mut worker = Observer::new(&directory.0, owner);
+            worker.release = observer.release.clone();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let worker_start = start.clone();
+            let handle = std::thread::spawn(move || {
+                worker_start.wait();
+                worker.mark_ready()
+            });
+            start.wait();
+            observer.release();
+            let ready = handle.join().unwrap();
+            assert_eq!(
+                observer.release.load(Ordering::Acquire),
+                if ready { RELEASED_READY } else { RELEASED }
+            );
+        }
+    }
+
+    #[test]
     fn pending_worker_cannot_delay_release_and_keeps_custody() {
         let directory = Directory::new();
         let owner = Arc::new(
@@ -524,6 +579,42 @@ mod tests {
         assert_eq!(receipt["reason"], "attachment-after-release");
         assert!(receipt["hooks"].is_null());
         assert_eq!(receipt["offline_proof"], false);
+    }
+
+    #[test]
+    fn abandoned_worker_does_not_replace_the_unavailable_receipt() {
+        let directory = Directory::new();
+        let owner = Arc::new(
+            crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
+        );
+        let mut observer = Observer::new(&directory.0, owner.clone());
+        let mut worker = Observer::new(&directory.0, owner);
+        worker.release = observer.release.clone();
+        worker.abandon = observer.abandon.clone();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let (finished, completed) = std::sync::mpsc::channel();
+        observer.worker = Some(std::thread::spawn(move || {
+            wait.recv().unwrap();
+            assert!(!worker.mark_ready());
+            finished.send(()).unwrap();
+            worker
+        }));
+        observer.release();
+        observer.abandon.store(true, Ordering::Release);
+        let handle = observer.worker.take().unwrap();
+        measurements::write_json(
+            &directory.0.join("replay-agent-network-observation.json"),
+            &unavailable("observer-worker-settlement-unavailable"),
+        )
+        .unwrap();
+        resume.send(()).unwrap();
+        completed.recv().unwrap();
+        drop(handle.join().unwrap());
+        let receipt: Value = serde_json::from_slice(
+            &std::fs::read(directory.0.join("replay-agent-network-observation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["reason"], "observer-worker-settlement-unavailable");
     }
 
     #[cfg(target_os = "linux")]
