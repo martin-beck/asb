@@ -108,6 +108,13 @@ incomplete and is retained only for diagnostic comparison.
 
 ## Turn custody and capture status
 
+Probes detach sequentially at shutdown. A common end boundary and callback
+quiescence have not been proven, so shutdown observations may be missing and
+the available surface is not certified complete. A verified live task does not
+itself indicate a lifecycle gap, but its later activity is outside the capture.
+An unverifiable task remains an integrity gap. A failed final drain invalidates
+the capture. These restrictions also apply to AppArmor observation.
+
 A collector records an interval in the root agent's normalized
 `CLOCK_MONOTONIC` domain. Raw lifecycle turns remain the primary definition:
 an interval wholly contained by one completed raw turn is exclusive evidence

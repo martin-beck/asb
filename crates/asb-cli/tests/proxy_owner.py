@@ -170,8 +170,10 @@ def public_cli(binary, root, sibling):
                     f"{error}; public_cli_pid={process.pid}; children={descendants!r}; "
                     f"pty={terminal_output.decode(errors='replace')!r}"
                 )
-            ready_files = list(case.glob(".asb-tape-*/ready.json"))
-            assert len(ready_files) == 1
+            ready_files = list(case.glob("**/.asb-provider-replay/.asb-tape-*/ready.json"))
+            assert len(ready_files) == 1, (
+                f"expected one run-owned replay proxy readiness file, found {ready_files}"
+            )
             proxy = json.loads(ready_files[0].read_text())["pid"]
             children = Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()
             gates = [int(pid) for pid in children if b"__asb-gate" in Path(f"/proc/{pid}/cmdline").read_bytes()]

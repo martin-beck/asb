@@ -511,7 +511,7 @@ pub(super) struct Integrity {
 impl Integrity {
     fn validate(&self) -> Result<(), String> {
         const DIAGNOSTIC_V1: u64 = 1 << 63;
-        const CAUSE_MASK: u64 = 31;
+        const CAUSE_MASK: u64 = 127;
         if self.lifecycle_diagnostics != 0
             && (self.lifecycle_diagnostics & DIAGNOSTIC_V1 == 0
                 || self.lifecycle_diagnostics & !(DIAGNOSTIC_V1 | CAUSE_MASK) != 0)
@@ -533,13 +533,15 @@ impl Integrity {
         }
         let causes = match self.lifecycle_diagnostics {
             0 => "unavailable (legacy receipt)".to_owned(),
-            flags if flags & (1 << 63) != 0 && flags & !(1 << 63 | 31) == 0 => {
+            flags if flags & (1 << 63) != 0 && flags & !(1 << 63 | 127) == 0 => {
                 let names = [
                     (1, "exit_identity_mismatch"),
                     (2, "fork_missing_start"),
                     (4, "fork_map_update"),
                     (8, "residual_depth"),
                     (16, "residual_admitted"),
+                    (32, "fork_parent_mismatch"),
+                    (64, "ambiguous_exec"),
                 ];
                 let selected = names
                     .into_iter()
@@ -1050,12 +1052,14 @@ mod tests {
             ((1u64 << 63) | 4, "fork_map_update"),
             ((1u64 << 63) | 8, "residual_depth"),
             ((1u64 << 63) | 16, "residual_admitted"),
+            ((1u64 << 63) | 32, "fork_parent_mismatch"),
+            ((1u64 << 63) | 64, "ambiguous_exec"),
             (
                 (1u64 << 63) | 17,
                 "exit_identity_mismatch,residual_admitted",
             ),
             (
-                (1u64 << 63) | 32,
+                (1u64 << 63) | 128,
                 "unrecognized Landlock lifecycle diagnostic encoding",
             ),
         ] {
@@ -1069,7 +1073,7 @@ mod tests {
             bytes.extend(frame(3, 0, sequence, sequence, &receipt));
             let decoded = decode(&bytes).unwrap_err();
             let streamed = visit(bytes.as_slice(), |_| Ok(())).unwrap_err();
-            if flags & !(1u64 << 63 | 31) == 0 {
+            if flags & !(1u64 << 63 | 127) == 0 {
                 assert!(decoded.contains("lifecycle_gaps=1"));
             }
             assert!(decoded.contains(expected), "{decoded}");
@@ -1084,7 +1088,7 @@ mod tests {
             (1u64 << 63, true),
             ((1u64 << 63) | 1, false),
             (1, false),
-            ((1u64 << 63) | 32, false),
+            ((1u64 << 63) | 128, false),
         ] {
             let mut bytes = frame(1, 0, 1, 1, &[]);
             let mut sequence = 1;

@@ -551,7 +551,7 @@ impl CollectorAdapter for AppArmorCollector {
             state.timing_partition = Some(counter.partition);
         }
         state.reason = Some(format!(
-            "All {} captured hook and audit details are stored in paged evidence; full-stream hook counts are time-window observations, not causal ownership. Process lineage does not prove causal ownership. Object-lifecycle coverage remains unqualified.",
+            "All {} retained hook and audit details are stored in paged evidence; shutdown completeness is unproven. Counts are time-window observations, not causal ownership. Process lineage does not prove causal ownership. Object-lifecycle coverage remains unqualified.",
             detail.total
         ));
         let candidate_rules = stream
@@ -579,7 +579,8 @@ impl CollectorAdapter for AppArmorCollector {
                 "scope":"calls executed by verified agent process tree","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
                 "coverage":{"linux_release":"7.3.8","inventory_hooks":inventory.len(),
                     "attached_hook_and_audit_receipts":stream.receipts.len(),"transport_losses":stream.losses,
-                    "admission_precedes_execution":state.attached,"kernel_clock_proven":state.root_clock.is_some(),"reader_drained":true,
+                    "admission_precedes_execution":state.attached,"kernel_clock_proven":state.root_clock.is_some(),"reader_drained":false,
+                    "shutdown_scope":"Probes detach sequentially without a proven callback-quiescence barrier; observations at shutdown may be missing.",
                     "active_lsm":"apparmor", "coverage_scope":"calls in admitted task context only; asynchronous object cleanup is not proven",
                     "profile_scope":"agent root verified at launch only; later transitions and profile replacement are not continuously verified",
                     "audit_subject":"simple readable subject labels are captured per audit attempt; configured profile mode is not effective global mode",

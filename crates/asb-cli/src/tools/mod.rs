@@ -14,7 +14,7 @@ mod flamegraph;
 mod harbor;
 mod http;
 mod iostat;
-mod landlock_core;
+pub(crate) mod landlock_core;
 mod livecodebench;
 mod mpstat;
 mod node;
