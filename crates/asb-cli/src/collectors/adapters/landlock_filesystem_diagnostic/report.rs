@@ -31,6 +31,13 @@ pub(crate) fn verify_report_details(
     analysis: &Value,
     turn_document: Option<&Value>,
 ) -> Result<&'static str, String> {
+    let turn_document = turn_document.filter(|document| {
+        document["status"] == "observed"
+            && !matches!(
+                document["collectors"]["landlock"]["status"].as_str(),
+                Some("failed" | "unavailable")
+            )
+    });
     let Some(mut raw) = crate::compare::open_landlock_capture(directory)? else {
         if analysis.get("candidate_event_pages").is_some()
             || analysis.get("captured_hook_event_pages").is_some()
@@ -613,6 +620,24 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         let (bytes, analysis, boundaries, execution, document) = fixture();
+        for status in ["failed", "unavailable"] {
+            let mut stale = document.clone();
+            stale["collectors"]["landlock"]["status"] = json!(status);
+            stale["collectors"]["landlock"]["event_pages"] =
+                json!({"pages":[{"file":"missing.json"}]});
+            assert_eq!(
+                verify_report_details(&root, &analysis, Some(&stale)).unwrap(),
+                "raw-capture-unavailable"
+            );
+            fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+            assert_eq!(
+                verify_report_details(&root, &analysis, Some(&stale)).unwrap(),
+                "turn-evidence-unavailable"
+            );
+            fs::remove_file(root.join("landlock.stdout")).unwrap();
+            stale["collectors"]["landlock"]["status"] = json!("observed");
+            assert!(verify_report_details(&root, &analysis, Some(&stale)).is_err());
+        }
         assert_eq!(
             verify_report_details(&root, &analysis, Some(&document)).unwrap(),
             "raw-capture-unavailable"
