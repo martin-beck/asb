@@ -314,9 +314,10 @@ sudo ./epoch_probe_test epoch_probe.bpf.o
 The probe targets `__arm64_sys_getpgid` and requires at least four available
 guest CPUs. `EPOCH_PROBE_RING_BYTES` selects a power-of-two ring size;
 the default deliberately forces reservation loss. The harness verifies
-successive epochs, stale-state CAS rejection, pinned workers, explicit loss
+successive epochs, a synthetic outstanding admission held across close,
+stale-state CAS rejection, pinned workers, explicit loss
 accounting, and delivery of a same-ring marker. It does not test actual
-Landlock hook pairs, asynchronous SIGIO, adapter acknowledgements, epoch
+paused callbacks, Landlock hook pairs, asynchronous SIGIO, adapter acknowledgements, epoch
 crossings, a callback-quiescence barrier, or complete capture. In particular,
 a marker orders only earlier successful reservations, not callbacks that have
 not reserved. Exhausted atomic retries and ring reservation failures are

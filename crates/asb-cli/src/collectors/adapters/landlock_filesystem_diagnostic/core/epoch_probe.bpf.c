@@ -84,8 +84,9 @@ int control_epoch(struct control *ctx)
         return __sync_val_compare_and_swap(word, ctx->value, ctx->value + 1) == ctx->value ? 0 : 5;
     }
     if (ctx->command == 6) {
-        __u64 previous = __sync_fetch_and_add(word, -1);
-        return (previous & COUNT_MASK) ? 0 : 6;
+        __u64 previous = __sync_fetch_and_add(word, 0);
+        if (!(previous & COUNT_MASK)) return 6;
+        return __sync_val_compare_and_swap(word, previous, previous - 1) == previous ? 0 : 6;
     }
     if (ctx->command != 3) return 3;
     record = bpf_ringbuf_reserve(&events, sizeof(*record), 0);

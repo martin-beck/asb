@@ -79,6 +79,8 @@ int main(int argc, char **argv) {
     if (control(fd, 4, 1ULL << 32) != 5) return 17;
     if (control(fd, 6, 0) || bpf_map_lookup_elem(map, &key, &state)) return 26;
     if (state != (CLOSED | (1ULL << 32))) return 27;
+    if (control(fd, 6, 0) != 6 || bpf_map_lookup_elem(map, &key, &state)) return 28;
+    if (state != (CLOSED | (1ULL << 32))) return 29;
     syscall(SYS_getpgid, 0);
     if (control(fd, 3, 42)) return 10;
     if (control(fd, 2, 2)) return 14;
