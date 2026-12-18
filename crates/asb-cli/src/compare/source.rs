@@ -1607,6 +1607,7 @@ pub(super) fn load_collectors(
     } else {
         None
     };
+    let mut pending_apparmor_analysis = None;
     for entry in collector_files.into_iter().flatten() {
         let file = entry
             .map_err(|error| Error::Input(error.to_string()))?
@@ -1622,136 +1623,8 @@ pub(super) fn load_collectors(
             .and_then(|value| value.to_str())
             .unwrap_or("collector");
         documents.insert(name.to_owned(), collector.clone());
-        if name == "apparmor-analysis"
-            && let Some(manifest) = collector.get("complete_event_details")
-        {
-            let pages = manifest["pages"]
-                .as_array()
-                .ok_or_else(|| Error::Input("invalid AppArmor detail page manifest".into()))?;
-            if manifest["schema_version"] != 1
-                || manifest["status"] != "complete-captured-events"
-                || !matches!(
-                    manifest["directory"].as_str(),
-                    Some("apparmor-event-details" | "apparmor-attributed-event-details")
-                )
-                || pages.len() > crate::collectors::adapters::apparmor::DETAIL_MAX_PAGES
-            {
-                return Err(Error::Input("invalid AppArmor detail page manifest".into()));
-            }
-            let mut event_count = 0u64;
-            let detail_directory = manifest["directory"].as_str().unwrap();
-            let mut total_bytes = 0usize;
-            let mut last_id = 0u64;
-            let mut counts = [0u64; 4];
-            let mut audit_counts = [0u64; 4];
-            for (index, page) in pages.iter().enumerate() {
-                let expected = format!("page-{:05}.json", index + 1);
-                if page["file"] != expected {
-                    return Err(Error::Input("invalid AppArmor detail page name".into()));
-                }
-                let text =
-                    read_apparmor_detail_page(&measurement_dir.join(detail_directory), &expected)?;
-                use sha2::{Digest, Sha256};
-                let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
-                if page["sha256"].as_str() != Some(digest.as_str()) {
-                    return Err(Error::Input(
-                        "AppArmor detail page checksum does not match the capture receipt".into(),
-                    ));
-                }
-                total_bytes = total_bytes
-                    .checked_add(text.len())
-                    .ok_or_else(|| Error::Input("AppArmor detail byte count overflow".into()))?;
-                if total_bytes > crate::collectors::adapters::apparmor::DETAIL_MAX_BYTES {
-                    return Err(Error::Input(
-                        "AppArmor event details exceed the capture-derived detail bound".into(),
-                    ));
-                }
-                let value: Value = serde_json::from_str(&text).map_err(|error| {
-                    Error::Input(format!("invalid AppArmor detail page: {error}"))
-                })?;
-                let entries = value["events"]
-                    .as_array()
-                    .ok_or_else(|| Error::Input("invalid AppArmor detail page events".into()))?;
-                if value["schema_version"] != 1
-                    || entries.is_empty()
-                    || entries.len() > crate::collectors::adapters::apparmor::DETAIL_PAGE_EVENTS
-                    || (index + 1 != pages.len()
-                        && entries.len()
-                            != crate::collectors::adapters::apparmor::DETAIL_PAGE_EVENTS)
-                    || page["count"].as_u64() != Some(entries.len() as u64)
-                {
-                    return Err(Error::Input("invalid AppArmor detail page count".into()));
-                }
-                for event in entries {
-                    let id = event["id"]
-                        .as_u64()
-                        .ok_or_else(|| Error::Input("invalid AppArmor detail event id".into()))?;
-                    if id <= last_id {
-                        return Err(Error::Input(
-                            "AppArmor detail event ids are duplicated or out of order".into(),
-                        ));
-                    }
-                    last_id = id;
-                    let bucket = match event["attribution"].as_str() {
-                        Some("whole-interval-time-window")
-                            if event["turn"].as_u64().is_some_and(|turn| turn > 0) =>
-                        {
-                            0
-                        }
-                        Some("crosses-turn-boundary") if event["turn"].is_null() => 1,
-                        Some("outside-completed-turn") if event["turn"].is_null() => 2,
-                        Some("turn-clock-unavailable") if event["turn"].is_null() => 3,
-                        _ => {
-                            return Err(Error::Input(
-                                "invalid AppArmor detail turn attribution".into(),
-                            ));
-                        }
-                    };
-                    counts[bucket] += 1;
-                    if event["hook_id"] == 0 {
-                        audit_counts[bucket] += 1;
-                    }
-                }
-                event_count += entries.len() as u64;
-            }
-            if manifest["events"].as_u64() != Some(event_count)
-                || manifest["events"] != collector["captured_hook_events"]
-                || manifest["detail_bytes"].as_u64() != Some(total_bytes as u64)
-                || ["inside", "crossing", "outside", "clock_unavailable"]
-                    .iter()
-                    .enumerate()
-                    .any(|(index, key)| {
-                        manifest["attribution"][*key].as_u64() != Some(counts[index])
-                    })
-                || (manifest.get("audit_events").is_some()
-                    != manifest.get("audit_attribution").is_some())
-                || (manifest.get("audit_events").is_some()
-                    && (manifest["audit_events"].as_u64() != Some(audit_counts.iter().sum())
-                        || ["inside", "crossing", "outside", "clock_unavailable"]
-                            .iter()
-                            .enumerate()
-                            .any(|(index, key)| {
-                                manifest["audit_attribution"][*key].as_u64()
-                                    != Some(audit_counts[index])
-                            })
-                        || manifest["audit_events"] != collector["audit_events"]))
-                || event_count
-                    > (crate::collectors::adapters::apparmor::DETAIL_MAX_PAGES
-                        * crate::collectors::adapters::apparmor::DETAIL_PAGE_EVENTS)
-                        as u64
-            {
-                return Err(Error::Input(
-                    "AppArmor detail page partition is incomplete".into(),
-                ));
-            }
-            crate::collectors::adapters::apparmor::verify_report_details(measurement_dir, manifest)
-                .map_err(|reason| {
-                    Error::Input(format!("AppArmor report validation failed: {reason}"))
-                })?;
-            documents.insert(
-                "apparmor-complete-event-details".into(),
-                serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir}),
-            );
+        if name == "apparmor-analysis" {
+            pending_apparmor_analysis = Some(collector.clone());
         }
         if name == "system" {
             host_metadata = Some(collector.clone());
@@ -1766,9 +1639,6 @@ pub(super) fn load_collectors(
         if let Some(collector_metrics) = collector.get("metrics") {
             flatten_numbers(&path_key(name), collector_metrics, metrics)?;
         }
-        // Collector stdout is retained for diagnosis, but is not a
-        // numerical series: scraping its last token created noisy and
-        // misleading graphs for repeated mpstat/iostat samples.
         if let Some(collector_series) = collector.get("series") {
             let unit =
                 crate::collectors::time_unit::resolve(name, collector.get("series_timestamp_unit"))
@@ -1809,16 +1679,152 @@ pub(super) fn load_collectors(
             }
         }
     }
+    if let Some(collector) = pending_apparmor_analysis
+        && !matches!(collector["status"].as_str(), Some("failed" | "unavailable"))
+        && !documents.get("apparmor").is_some_and(|receipt| {
+            matches!(receipt["status"].as_str(), Some("failed" | "unavailable"))
+        })
+        && let Some(manifest) = collector.get("complete_event_details")
+    {
+        let pages = manifest["pages"]
+            .as_array()
+            .ok_or_else(|| Error::Input("invalid AppArmor detail page manifest".into()))?;
+        if manifest["schema_version"] != 1
+            || manifest["status"] != "complete-captured-events"
+            || !matches!(
+                manifest["directory"].as_str(),
+                Some("apparmor-event-details" | "apparmor-attributed-event-details")
+            )
+            || pages.len() > crate::collectors::adapters::apparmor::DETAIL_MAX_PAGES
+        {
+            return Err(Error::Input("invalid AppArmor detail page manifest".into()));
+        }
+        let mut event_count = 0u64;
+        let detail_directory = manifest["directory"].as_str().unwrap();
+        let mut total_bytes = 0usize;
+        let mut last_id = 0u64;
+        let mut counts = [0u64; 4];
+        let mut audit_counts = [0u64; 4];
+        for (index, page) in pages.iter().enumerate() {
+            let expected = format!("page-{:05}.json", index + 1);
+            if page["file"] != expected {
+                return Err(Error::Input("invalid AppArmor detail page name".into()));
+            }
+            let text =
+                read_apparmor_detail_page(&measurement_dir.join(detail_directory), &expected)?;
+            use sha2::{Digest, Sha256};
+            let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+            if page["sha256"].as_str() != Some(digest.as_str()) {
+                return Err(Error::Input(
+                    "AppArmor detail page checksum does not match the capture receipt".into(),
+                ));
+            }
+            total_bytes = total_bytes
+                .checked_add(text.len())
+                .ok_or_else(|| Error::Input("AppArmor detail byte count overflow".into()))?;
+            if total_bytes > crate::collectors::adapters::apparmor::DETAIL_MAX_BYTES {
+                return Err(Error::Input(
+                    "AppArmor event details exceed the capture-derived detail bound".into(),
+                ));
+            }
+            let value: Value = serde_json::from_str(&text)
+                .map_err(|error| Error::Input(format!("invalid AppArmor detail page: {error}")))?;
+            let entries = value["events"]
+                .as_array()
+                .ok_or_else(|| Error::Input("invalid AppArmor detail page events".into()))?;
+            if value["schema_version"] != 1
+                || entries.is_empty()
+                || entries.len() > crate::collectors::adapters::apparmor::DETAIL_PAGE_EVENTS
+                || (index + 1 != pages.len()
+                    && entries.len() != crate::collectors::adapters::apparmor::DETAIL_PAGE_EVENTS)
+                || page["count"].as_u64() != Some(entries.len() as u64)
+            {
+                return Err(Error::Input("invalid AppArmor detail page count".into()));
+            }
+            for event in entries {
+                let id = event["id"]
+                    .as_u64()
+                    .ok_or_else(|| Error::Input("invalid AppArmor detail event id".into()))?;
+                if id <= last_id {
+                    return Err(Error::Input(
+                        "AppArmor detail event ids are duplicated or out of order".into(),
+                    ));
+                }
+                last_id = id;
+                let bucket = match event["attribution"].as_str() {
+                    Some("whole-interval-time-window")
+                        if event["turn"].as_u64().is_some_and(|turn| turn > 0) =>
+                    {
+                        0
+                    }
+                    Some("crosses-turn-boundary") if event["turn"].is_null() => 1,
+                    Some("outside-completed-turn") if event["turn"].is_null() => 2,
+                    Some("turn-clock-unavailable") if event["turn"].is_null() => 3,
+                    _ => {
+                        return Err(Error::Input(
+                            "invalid AppArmor detail turn attribution".into(),
+                        ));
+                    }
+                };
+                counts[bucket] += 1;
+                if event["hook_id"] == 0 {
+                    audit_counts[bucket] += 1;
+                }
+            }
+            event_count += entries.len() as u64;
+        }
+        if manifest["events"].as_u64() != Some(event_count)
+            || manifest["events"] != collector["captured_hook_events"]
+            || manifest["detail_bytes"].as_u64() != Some(total_bytes as u64)
+            || ["inside", "crossing", "outside", "clock_unavailable"]
+                .iter()
+                .enumerate()
+                .any(|(index, key)| manifest["attribution"][*key].as_u64() != Some(counts[index]))
+            || (manifest.get("audit_events").is_some()
+                != manifest.get("audit_attribution").is_some())
+            || (manifest.get("audit_events").is_some()
+                && (manifest["audit_events"].as_u64() != Some(audit_counts.iter().sum())
+                    || ["inside", "crossing", "outside", "clock_unavailable"]
+                        .iter()
+                        .enumerate()
+                        .any(|(index, key)| {
+                            manifest["audit_attribution"][*key].as_u64()
+                                != Some(audit_counts[index])
+                        })
+                    || manifest["audit_events"] != collector["audit_events"]))
+            || event_count
+                > (crate::collectors::adapters::apparmor::DETAIL_MAX_PAGES
+                    * crate::collectors::adapters::apparmor::DETAIL_PAGE_EVENTS)
+                    as u64
+        {
+            return Err(Error::Input(
+                "AppArmor detail page partition is incomplete".into(),
+            ));
+        }
+        crate::collectors::adapters::apparmor::verify_report_details(measurement_dir, manifest)
+            .map_err(|reason| {
+                Error::Input(format!("AppArmor report validation failed: {reason}"))
+            })?;
+        documents.insert(
+            "apparmor-complete-event-details".into(),
+            serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir}),
+        );
+    }
     let landlock_failure = documents
         .get("landlock")
-        .and_then(|value| value["status"].as_str())
-        .filter(|status| matches!(*status, "failed" | "unavailable"))
+        .into_iter()
+        .chain(documents.get("landlock-analysis"))
+        .find_map(|value| {
+            value["status"]
+                .as_str()
+                .filter(|status| matches!(*status, "failed" | "unavailable"))
+        })
         .map(str::to_owned);
     if let Some(status) = &landlock_failure {
         documents.insert(
             "landlock-effective-qualification".into(),
             serde_json::json!({
-                "status":status,"reason":"collector receipt reports failure or unavailability"
+                "status":status,"reason":"collector receipt or analysis reports failure or unavailability"
             }),
         );
     }
