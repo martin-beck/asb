@@ -423,6 +423,105 @@ fn failed_collector_takes_precedence_over_stale_analysis_in_summary() {
 }
 
 #[test]
+fn failed_apparmor_receipt_does_not_read_stale_analysis_pages() {
+    for status in ["failed", "unavailable"] {
+        let fixture = Fixture::new();
+        let manifest = fixture.seed("", 1);
+        fixture.write(
+            "sweep-results/000-0/measurements/apparmor.json",
+            json!({"collector":"apparmor","status":status}).to_string(),
+        );
+        fixture.write(
+            "sweep-results/000-0/measurements/apparmor-analysis.json",
+            json!({"collector":"apparmor","status":"attached-symbol-observations",
+                "complete_event_details":{"schema_version":1,"status":"complete-captured-events",
+                    "directory":"apparmor-event-details","events":1,"detail_bytes":1,
+                    "pages":[{"file":"page-00001.json","count":1,"sha256":"missing"}],
+                    "attribution":{"inside":0,"crossing":0,"outside":0,"clock_unavailable":1}}})
+            .to_string(),
+        );
+        run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+        let root = fixture.0.join("results/sweep-comparison");
+        let summary: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("comparison.json")).unwrap()).unwrap();
+        assert_eq!(
+            summary["benchmarks"][0]["apparmor_effective_qualification"]["status"],
+            status
+        );
+        assert!(!root.join("apparmor-details-0-0.html").exists());
+        fixture.write(
+            "sweep-results/000-0/measurements/apparmor.json",
+            json!({"collector":"apparmor","status":"completed"}).to_string(),
+        );
+        assert!(
+            run(manifest.to_str().unwrap(), &mut Vec::new()).is_err(),
+            "healthy receipt must still validate missing pages"
+        );
+    }
+}
+
+#[test]
+fn invalidated_analysis_suppresses_stale_turn_data_after_successful_receipt() {
+    for status in ["failed", "unavailable"] {
+        let fixture = Fixture::new();
+        let manifest = fixture.seed("", 1);
+        for collector in ["apparmor", "landlock"] {
+            fixture.write(
+                &format!("sweep-results/000-0/measurements/{collector}.json"),
+                json!({"collector":collector,"status":"completed"}).to_string(),
+            );
+            fixture.write(
+                &format!("sweep-results/000-0/measurements/{collector}-analysis.json"),
+                json!({"collector":collector,"status":status}).to_string(),
+            );
+        }
+        fixture.write(
+            "sweep-results/000-0/measurements/turn-measurements.json",
+            json!({
+                "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+                "turns":[{"index":1,"start_ns":1,"end_ns":20}],
+                "collectors":{
+                    "apparmor":{"status":"partial","observations":[
+                        {"turn":1,"metric":"stale_apparmor_metric","value":456,"unit":"count"}],
+                        "events":[{"name":"STALE_APPARMOR_EVENT"}]},
+                    "landlock":{"status":"observed","observations":[
+                        {"turn":1,"metric":"stale_landlock_metric","value":789,"unit":"count"}],
+                        "events":[{"name":"STALE_LANDLOCK_EVENT"}]}
+                }
+            })
+            .to_string(),
+        );
+        run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+        let report_dir = fixture.0.join("results/sweep-comparison");
+        for name in ["agent-turn-report.html", "landlock-analysis-report.html"] {
+            let html = fs::read_to_string(report_dir.join(name)).unwrap();
+            for stale in [
+                "stale_apparmor_metric",
+                "stale_landlock_metric",
+                "STALE_APPARMOR_EVENT",
+                "STALE_LANDLOCK_EVENT",
+            ] {
+                assert!(
+                    !html.contains(stale),
+                    "{name} contains stale evidence {stale}"
+                );
+            }
+        }
+        assert!(!report_dir.join("agent-turn-0.svg").exists());
+        let summary: serde_json::Value =
+            serde_json::from_slice(&fs::read(report_dir.join("comparison.json")).unwrap()).unwrap();
+        assert_eq!(
+            summary["benchmarks"][0]["landlock_effective_qualification"]["status"],
+            status
+        );
+        assert_eq!(
+            summary["benchmarks"][0]["apparmor_effective_qualification"]["status"],
+            status
+        );
+    }
+}
+
+#[test]
 fn turn_graph_excludes_failed_collector_attempts() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 2);

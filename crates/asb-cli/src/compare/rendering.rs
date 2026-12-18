@@ -102,7 +102,11 @@ fn landlock_detail_files(prepared: &PreparedReport) -> Vec<String> {
                 "turn",
                 row.collector_documents
                     .get("turn-measurements")
-                    .and_then(|value| value["collectors"]["landlock"].get("event_pages")),
+                    .and_then(|value| value["collectors"].get("landlock"))
+                    .filter(|data| {
+                        turn_collector_usable(&row.collector_documents, "landlock", data)
+                    })
+                    .and_then(|data| data.get("event_pages")),
             ),
         ] {
             if let Some(pages) = manifest.and_then(|value| value["pages"].as_array()) {
@@ -1040,7 +1044,15 @@ fn turn_collector_usable(
     collector: &str,
     data: &serde_json::Value,
 ) -> bool {
-    ![documents.get(collector), Some(data)]
+    let analysis = match collector {
+        "apparmor" => documents.get("apparmor-analysis"),
+        "landlock" => documents.get("landlock-analysis"),
+        "landlock-filesystem-diagnostic" => {
+            documents.get("landlock-filesystem-diagnostic-analysis")
+        }
+        _ => None,
+    };
+    ![documents.get(collector), analysis, Some(data)]
         .into_iter()
         .flatten()
         .any(|value| matches!(value["status"].as_str(), Some("failed" | "unavailable")))
@@ -1107,7 +1119,8 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
         });
         let typed_apparmor = (!apparmor_failed)
             .then(|| turn_document.and_then(|document| document["collectors"].get("apparmor")))
-            .flatten();
+            .flatten()
+            .filter(|data| turn_collector_usable(&row.collector_documents, "apparmor", data));
         let apparmor_events = typed_apparmor
             .filter(|collector| collector["status"] == "partial")
             .and_then(|collector| collector["events"].as_array());
@@ -1127,7 +1140,9 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
         if landlock.is_none()
             && diagnostic.is_none()
             && apparmor.is_none()
-            && typed_apparmor.is_none()
+            && turn_document
+                .and_then(|document| document["collectors"].get("apparmor"))
+                .is_none()
         {
             continue;
         }
@@ -1154,7 +1169,11 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     (
                         "turn",
                         turn_document
-                            .and_then(|value| value["collectors"]["landlock"].get("event_pages")),
+                            .and_then(|value| value["collectors"].get("landlock"))
+                            .filter(|data| {
+                                turn_collector_usable(&row.collector_documents, "landlock", data)
+                            })
+                            .and_then(|data| data.get("event_pages")),
                     ),
                 ] {
                     if let Some(manifest) = manifest {
@@ -1204,7 +1223,10 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     turn_document
                         .and_then(|turn_document| turn_document["collectors"].get(turn_collector))
                 })
-                .flatten();
+                .flatten()
+                .filter(|data| {
+                    turn_collector_usable(&row.collector_documents, turn_collector, data)
+                });
             let legacy_events = document["candidate_interface_events"].as_array();
             let typed_events = typed_collector
                 .filter(|collector| collector.get("event_pages").is_none())
