@@ -148,28 +148,35 @@ static bool initial_proc_context(void) {
   return ok;
 }
 
-static bool live_admitted_task(uint32_t tid, const struct task_lifetime *admitted) {
+enum task_observation { TASK_OBSERVATION_MATCH, TASK_OBSERVATION_UNAVAILABLE,
+                        TASK_OBSERVATION_IDENTITY_MISMATCH, TASK_OBSERVATION_EXITED };
+
+static enum task_observation observe_admitted_task(uint32_t tid, const struct task_lifetime *admitted) {
   char pid[16], path[64], line[256];
   uint64_t before = 0, after = 0;
   unsigned observed_tid = 0, observed_tgid = 0;
-  bool have_tid = false, have_tgid = false, live = false;
+  bool have_tid = false, have_tgid = false, have_state = false, live = false;
   snprintf(pid, sizeof(pid), "%u", tid);
-  if (read_start_ticks(pid, &before) || before != admitted->start_ticks) return false;
-  if (snprintf(path, sizeof(path), "/proc/%u/status", tid) >= (int)sizeof(path)) return false;
+  if (read_start_ticks(pid, &before)) return TASK_OBSERVATION_UNAVAILABLE;
+  if (before != admitted->start_ticks) return TASK_OBSERVATION_IDENTITY_MISMATCH;
+  if (snprintf(path, sizeof(path), "/proc/%u/status", tid) >= (int)sizeof(path)) return TASK_OBSERVATION_UNAVAILABLE;
   FILE *file = fopen(path, "re");
-  if (!file) return false;
+  if (!file) return TASK_OBSERVATION_UNAVAILABLE;
   while (fgets(line, sizeof(line), file)) {
     if (!strncmp(line, "Tgid:", 5)) have_tgid = sscanf(line + 5, "%u", &observed_tgid) == 1;
     else if (!strncmp(line, "Pid:", 4)) have_tid = sscanf(line + 4, "%u", &observed_tid) == 1;
     else if (!strncmp(line, "State:", 6)) {
       char state = 0;
-      if (sscanf(line + 6, " %c", &state) == 1) live = state != 'Z' && state != 'X' && state != 'x';
+      if (sscanf(line + 6, " %c", &state) == 1) { have_state = true; live = state != 'Z' && state != 'X' && state != 'x'; }
     }
   }
   bool complete = !ferror(file);
   fclose(file);
-  return complete && have_tid && have_tgid && live && observed_tid == tid &&
-    observed_tgid == admitted->tgid && !read_start_ticks(pid, &after) && after == before;
+  if (!complete || !have_tid || !have_tgid || !have_state || read_start_ticks(pid, &after))
+    return TASK_OBSERVATION_UNAVAILABLE;
+  if (observed_tid != tid || observed_tgid != admitted->tgid || after != before)
+    return TASK_OBSERVATION_IDENTITY_MISMATCH;
+  return live ? TASK_OBSERVATION_MATCH : TASK_OBSERVATION_EXITED;
 }
 
 static uint64_t admitted_remainder(struct bpf_map *map, uint64_t *live) {
@@ -179,14 +186,25 @@ static uint64_t admitted_remainder(struct bpf_map *map, uint64_t *live) {
   bool has_previous = false;
   uint64_t gaps = 0;
   int error;
+  uint64_t unavailable = 0, mismatch = 0, exited = 0, map_unavailable = 0;
   *live = 0;
   while ((error = bpf_map_get_next_key(bpf_map__fd(map), has_previous ? &previous : NULL, &next)) == 0) {
     struct task_lifetime identity = {};
-    if (bpf_map_lookup_elem(bpf_map__fd(map), &next, &identity) || !live_admitted_task(next, &identity)) gaps++;
-    else (*live)++;
+    int lookup = bpf_map_lookup_elem(bpf_map__fd(map), &next, &identity);
+    enum task_observation observation = lookup ? TASK_OBSERVATION_UNAVAILABLE : observe_admitted_task(next, &identity);
+    if (lookup || observation != TASK_OBSERVATION_MATCH) {
+      gaps++;
+      if (lookup) map_unavailable++;
+      else if (observation == TASK_OBSERVATION_UNAVAILABLE) unavailable++;
+      else if (observation == TASK_OBSERVATION_IDENTITY_MISMATCH) mismatch++;
+      else if (observation == TASK_OBSERVATION_EXITED) exited++;
+    } else (*live)++;
     previous = next;
     has_previous = true;
   }
+  if (gaps) fprintf(stderr, "landlock-core: residual task observations unavailable=%llu identity_mismatch=%llu exited=%llu map_unavailable=%llu\n",
+    (unsigned long long)unavailable, (unsigned long long)mismatch,
+    (unsigned long long)exited, (unsigned long long)map_unavailable);
   return error == -ENOENT ? gaps : UINT64_MAX;
 }
 
