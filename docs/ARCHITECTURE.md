@@ -4,6 +4,9 @@ Pi's existing summary extension records a bounded, optional semantic marker
 sequence for observed turn and tool-execution starts and ends. Tool instances
 receive attempt-local opaque operation IDs, so concurrent calls remain distinct;
 arguments, results and provider call IDs are not retained in the marker stream.
+Pi emits tool-start callbacks before preparing the tool; its parallel mode can
+emit every tool-start before any tool actually executes. A callback sequence is
+therefore not an exact measurement of tool execution boundaries.
 Sequence overflow, unmatched or duplicate lifecycle events, and tools still
 active at a turn boundary mark the stream incomplete. The measurement session
 publishes validated callback evidence as `agent-semantic-markers.json`; a
