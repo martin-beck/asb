@@ -23,6 +23,7 @@ from asb_execution import ExecutionError, _gate_resume_section, principal_observ
 from asb_runtime import bundle, bundle_tool
 from asb_staging import upload, upload_files, stage_runtime, root_execute, prepare_guest_roots
 from asb_relay import HostRelay, ForwardingCancellation, forward_request
+from asb_replay_network_evidence import ReplayNetworkEvidence
 
 try:
     import fcntl
@@ -1131,6 +1132,7 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
     guest.update(project_root="/opt/asb-project", runtime_dir="/opt/asb-private", run_dir="/opt/asb-private/attempt")
     environment = dict(environment, ASB_GUEST_AGENT_REQUEST=json.dumps(guest))
     ended = False
+    network_evidence = None
     def finish_execution(result):
         nonlocal ended
         if not ended:
@@ -1140,6 +1142,7 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
     if lifetime_options:
         lifetime_options["on_execution_end"] = finish_execution
     def attach(target):
+        nonlocal network_evidence
         supervisor = getattr(task, '_asb_snapshot_supervisor', None)
         if supervisor is not None:
             supervisor.check()
@@ -1156,6 +1159,12 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
                 raise ExecutionError("isolated process did not return valid measurement identity") from None
         if before_resume is not None:
             before_resume(target)
+        if getattr(task, 'snapshot', False) and task.tool_mode == 'replay':
+            try:
+                command = getattr(supervisor, 'command', getattr(supervisor, 'docker_command', None))
+                network_evidence = ReplayNetworkEvidence(container, task.artifacts, command)
+            except Exception:
+                network_evidence = None
         if preparation_budget is not None:
             preparation_budget.remaining()
             preparation_budget.active = False
@@ -1184,15 +1193,22 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
     if supervisor is not None:
         supervisor.check()
     gate_options = {"private_gate": True} if getattr(task, 'snapshot', False) else {}
-    result = task.workspace.execute(["/opt/asb-runtime/asb", "__asb-agent"], environment=environment,
-                                    timeout=request.get("timeout", getattr(task, "agent_timeout", 900)), output_limit=256 * 1024,
-                                    gate="application", before_resume=attach,
-                                    preparation_timeout=preparation_budget.remaining() if preparation_budget else 90,
-                                    on_preparation_failure=preparation_budget.fail if preparation_budget else None,
-                                    on_output=agent_output, cancelled=ForwardingCancellation(cancelled, relays),
-                                    transport_factory=transport, on_release_accepted=on_release_accepted,
-                                    on_activation_accepted=on_activation_accepted,
-                                    **lifetime_options, **gate_options)
+    try:
+        result = task.workspace.execute(["/opt/asb-runtime/asb", "__asb-agent"], environment=environment,
+                                        timeout=request.get("timeout", getattr(task, "agent_timeout", 900)), output_limit=256 * 1024,
+                                        gate="application", before_resume=attach,
+                                        preparation_timeout=preparation_budget.remaining() if preparation_budget else 90,
+                                        on_preparation_failure=preparation_budget.fail if preparation_budget else None,
+                                        on_output=agent_output, cancelled=ForwardingCancellation(cancelled, relays),
+                                        transport_factory=transport, on_release_accepted=on_release_accepted,
+                                        on_activation_accepted=on_activation_accepted,
+                                        **lifetime_options, **gate_options)
+    finally:
+        if network_evidence is not None:
+            try:
+                network_evidence.finish()
+            except Exception:
+                pass
     finish_execution(result)
     # A timed-out/cancelled owned guest is torn down together with its private
     # relay.  Preserve the primary execution outcome for evaluation instead
