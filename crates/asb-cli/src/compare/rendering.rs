@@ -93,6 +93,12 @@ fn landlock_detail_files(prepared: &PreparedReport) -> Vec<String> {
         }
         for (kind, manifest) in [
             (
+                "hook",
+                row.collector_documents
+                    .get("landlock-analysis")
+                    .and_then(|value| value.get("captured_hook_event_pages")),
+            ),
+            (
                 "candidate",
                 row.collector_documents
                     .get("landlock-analysis")
@@ -150,8 +156,9 @@ fn write_landlock_detail_pages(
             let event = entry.get("event").unwrap_or(entry);
             let context = timeline.as_ref().and_then(|timeline| landlock_event_context(timeline, event));
             contexts.observe(context.as_ref());
-            event_contexts.push(json!({"id":event["id"],"partition":entry["partition"].as_str().unwrap_or("candidate"),"context":context}));
-            html.push_str(&format!("<tr><td>{}</td><td>{}</td><td><pre>{}</pre></td><td><pre>{}</pre></td></tr>", escape(entry["partition"].as_str().unwrap_or("candidate")), report_u64(&event["turn"]), escape(&context.map_or_else(|| "unavailable".into(), |value| serde_json::to_string(&value).unwrap_or_default())), escape(&serde_json::to_string(event).unwrap_or_default())));
+            let partition = entry["partition"].as_str().unwrap_or(kind);
+            event_contexts.push(json!({"id":event["id"],"partition":partition,"context":context}));
+            html.push_str(&format!("<tr><td>{}</td><td>{}</td><td><pre>{}</pre></td><td><pre>{}</pre></td></tr>", escape(partition), report_u64(&event["turn"]), escape(&context.map_or_else(|| "unavailable".into(), |value| serde_json::to_string(&value).unwrap_or_default())), escape(&serde_json::to_string(event).unwrap_or_default())));
         }
         html.push_str("</tbody></table><nav>");
         html.push_str(&format!("<a href=\"landlock-{kind}-{row_index}-{page_index}-attribution.json\">Download page attribution JSON</a> "));
@@ -1011,7 +1018,7 @@ pub(super) fn render(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         "results_directory": if single { json!(parent) } else { json!(sweep_results) },
         "comparison_directory": prepared.data.request.comparison_dir,
         "report": "report.html",
-        "agent_reports": agent_report_files(prepared).into_iter().filter(|name| name.ends_with(".html") && name != "agent-turn-report.html" && name != "landlock-analysis-report.html" && !name.starts_with("apparmor-details-") && !name.starts_with("landlock-candidate-") && !name.starts_with("landlock-turn-")).collect::<Vec<_>>(),
+        "agent_reports": agent_report_files(prepared).into_iter().filter(|name| name.ends_with(".html") && name != "agent-turn-report.html" && name != "landlock-analysis-report.html" && !name.starts_with("apparmor-details-") && !name.starts_with("landlock-candidate-") && !name.starts_with("landlock-hook-") && !name.starts_with("landlock-turn-")).collect::<Vec<_>>(),
         "agent_turn_report": "agent-turn-report.html",
         "landlock_analysis_report": landlock_report_file(prepared),
         "concurrency_report": concurrency::REPORT_FILE,
@@ -1165,6 +1172,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     .and_then(Value::as_str)
             {
                 for (kind, manifest) in [
+                    ("hook", document.get("captured_hook_event_pages")),
                     ("candidate", document.get("candidate_event_pages")),
                     (
                         "turn",
@@ -2698,6 +2706,28 @@ mod tests {
     }
 
     #[test]
+    fn landlock_hook_page_exposes_exempt_event_without_inventing_turn() {
+        use sha2::{Digest, Sha256};
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-hook-page-")
+            .unwrap();
+        let details = root.join("landlock-hook-details");
+        fs::create_dir(&details).unwrap();
+        let encoded = serde_json::to_vec(&json!({"schema_version":1,"events":[{"id":1,"classification":"exempt","entry_kernel_ns":10,"exit_kernel_ns":20}]})).unwrap();
+        fs::write(details.join("page-00001.json"), &encoded).unwrap();
+        let manifest = json!({"schema_version":1,"directory":"landlock-hook-details","events":1,"detail_bytes":encoded.len(),"pages":[{"file":"page-00001.json","count":1,"sha256":format!("{:x}", Sha256::digest(&encoded))}]});
+        write_landlock_detail_pages(&root, 0, "hook", &root, &manifest, false).unwrap();
+        let html = fs::read_to_string(root.join("landlock-hook-0-0.html")).unwrap();
+        assert!(html.contains("exempt"));
+        let data: Value = serde_json::from_slice(
+            &fs::read(root.join("landlock-hook-0-0-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["events"][0]["partition"], "hook");
+        assert!(data["events"][0]["context"].is_null());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn landlock_detail_page_links_json_and_labels_candidate_partition() {
         use sha2::{Digest, Sha256};
         let root =
@@ -2748,6 +2778,18 @@ mod tests {
         )
         .unwrap();
         assert!(data["events"][0]["context"].is_null());
+        let hook_dir = root.join("landlock-hook-details");
+        fs::create_dir(&hook_dir).unwrap();
+        fs::write(hook_dir.join("page-00001.json"), &encoded).unwrap();
+        let mut hook_manifest = manifest.clone();
+        hook_manifest["directory"] = json!("landlock-hook-details");
+        write_landlock_detail_pages(&root, 2, "hook", &root, &hook_manifest, true).unwrap();
+        let data: Value = serde_json::from_slice(
+            &fs::read(root.join("landlock-hook-2-0-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["events"][0]["context"]["turn"], 1);
+        assert_eq!(data["events"][0]["context"]["causal_ownership"], "unknown");
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -4,12 +4,15 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const DIRECTORY: &str = "landlock-candidate-details";
+const HOOK_DIRECTORY: &str = "landlock-hook-details";
 const TURN_DIRECTORY: &str = "landlock-turn-details";
 const OPERATION_DIRECTORY: &str = "landlock-observed-operations";
 const PAGE_EVENTS: usize = 64;
 // Count capacity covers the wire bound; encoded details have a separate byte bound.
 const MAX_PAGES: usize = (super::core_protocol::MAX_BYTES / 112).div_ceil(PAGE_EVENTS);
-const MAX_BYTES: usize = 256 * 1024 * 1024;
+// The 64 MiB wire limit permits nearly 600k events; decoded, classified
+// evidence can be considerably larger than its fixed-width wire frames.
+const MAX_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 #[cfg(test)]
@@ -255,6 +258,9 @@ pub(super) struct PageWriter {
 }
 
 impl PageWriter {
+    pub(super) fn hooks(directory: &Path) -> Result<Self, String> {
+        Self::new(directory, HOOK_DIRECTORY)
+    }
     pub(super) fn candidates(directory: &Path) -> Result<Self, String> {
         Self::new(directory, DIRECTORY)
     }
@@ -356,8 +362,10 @@ pub(crate) fn for_each_page_in(
     let name = manifest["directory"]
         .as_str()
         .ok_or("Landlock page directory missing")?;
-    if !matches!(name, DIRECTORY | TURN_DIRECTORY | OPERATION_DIRECTORY)
-        || manifest["schema_version"] != 1
+    if !matches!(
+        name,
+        DIRECTORY | HOOK_DIRECTORY | TURN_DIRECTORY | OPERATION_DIRECTORY
+    ) || manifest["schema_version"] != 1
         || expected_directory.is_some_and(|expected| expected != name)
     {
         return Err("invalid Landlock page manifest".into());
@@ -426,8 +434,10 @@ impl<'a> PageCursor<'a> {
         manifest: &'a Value,
         name: &'static str,
     ) -> Result<Self, String> {
-        if !matches!(name, DIRECTORY | TURN_DIRECTORY | OPERATION_DIRECTORY)
-            || manifest["directory"] != name
+        if !matches!(
+            name,
+            DIRECTORY | HOOK_DIRECTORY | TURN_DIRECTORY | OPERATION_DIRECTORY
+        ) || manifest["directory"] != name
             || manifest["schema_version"] != 1
             || manifest["pages"]
                 .as_array()
@@ -515,6 +525,34 @@ mod tests {
     #[test]
     fn page_count_covers_every_possible_wire_event() {
         const { assert!(MAX_PAGES * PAGE_EVENTS >= super::super::core_protocol::MAX_BYTES / 112) };
+    }
+
+    #[test]
+    fn encoded_capacity_covers_largest_current_hook_representation() {
+        use super::super::{core_protocol::Event, inventory::Inventory};
+        let inventory = Inventory::bundled().unwrap();
+        let event = Event {
+            stream: 0,
+            sequence: u64::MAX,
+            monotonic_ns: u64::MAX,
+            hook_id: 9,
+            outcome: i16::MIN,
+            pid: u32::MAX,
+            tid: u32::MAX,
+            start_ticks: u64::MAX,
+            entry_ns: u64::MAX - 2,
+            exit_ns: u64::MAX - 1,
+            operation: 11,
+            values: [u64::MAX; 4],
+        };
+        let detail = event.captured_detail(&inventory).unwrap();
+        assert!(detail["operation_attributes"].is_object());
+        let bytes = serde_json::to_vec(&detail).unwrap().len();
+        let max_events = super::super::core_protocol::MAX_BYTES / 112;
+        assert!(
+            (bytes + 1) * max_events + MAX_PAGES * 64 < MAX_BYTES,
+            "encoded bound too small for representative event size {bytes}"
+        );
     }
 
     #[test]
