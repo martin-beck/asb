@@ -438,7 +438,11 @@ fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_on
     assert!(!html.contains("verified partial bounded CO-RE evidence"));
     assert!(html.contains("Landlock event-level turn evidence"));
     assert!(html.contains("<td>7</td><td>1</td><td>whole-interval-time-window</td>"));
-    assert!(html.contains("<td>8</td><td>Unavailable</td><td>outside-completed-turn</td>"));
+    assert!(
+        html.contains(
+            "<td>8</td><td>Unavailable</td><td>crosses-turn-boundary (legacy receipt)</td>"
+        )
+    );
     assert!(html.contains("landlock_access_net_bind_tcp"));
 }
 

@@ -425,6 +425,147 @@ impl Boundaries {
     }
 }
 
+/// A temporal classification, not a claim that the turn caused the event.
+/// Lifecycle overhead can be allocated to an adjacent turn for accounting,
+/// but that allocation is deliberately distinct from `turn`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct TurnContext {
+    pub phase: &'static str,
+    pub turn: Option<u64>,
+    pub adjacent_turns: Vec<u64>,
+    pub allocated_turn: Option<u64>,
+    pub allocation_basis: Option<&'static str>,
+    pub causal_ownership: &'static str,
+}
+
+impl TurnContext {
+    fn new(
+        phase: &'static str,
+        turn: Option<u64>,
+        adjacent_turns: Vec<u64>,
+        allocated_turn: Option<u64>,
+        allocation_basis: Option<&'static str>,
+    ) -> Self {
+        Self {
+            phase,
+            turn,
+            adjacent_turns,
+            allocated_turn,
+            allocation_basis,
+            causal_ownership: "unknown",
+        }
+    }
+}
+
+/// The same validated timeline can be used by every agent adapter and collector.
+/// Half-open event intervals are only assigned when fully inside a raw turn.
+pub(crate) struct ContextTimeline {
+    boundaries: Boundaries,
+    execution: Option<EdgeAttributionEnvelope>,
+}
+
+impl ContextTimeline {
+    pub(crate) fn new(
+        boundaries: &Boundaries,
+        execution: Option<EdgeAttributionEnvelope>,
+    ) -> Option<Self> {
+        let boundaries = boundaries.with_edge_attribution_envelope(None);
+        boundaries.validate(Some(boundaries.total_turns)).ok()?;
+        if let Some(envelope) = &execution {
+            boundaries
+                .with_edge_attribution_envelope(Some(envelope.clone()))
+                .validate(Some(boundaries.total_turns))
+                .ok()?;
+        }
+        Some(Self {
+            boundaries,
+            execution,
+        })
+    }
+
+    pub(crate) fn classify(&self, domain: &str, start: u64, end: u64) -> TurnContext {
+        if domain != self.boundaries.clock_domain || end <= start {
+            return TurnContext::new("clock-unavailable", None, vec![], None, None);
+        }
+        let turns = &self.boundaries.turns;
+        let next = turns.partition_point(|turn| turn.start_ns <= start);
+        if next > 0 && end <= turns[next - 1].end_ns {
+            let turn = turns[next - 1].index;
+            return TurnContext::new(
+                "turn",
+                Some(turn),
+                vec![turn],
+                Some(turn),
+                Some("raw-turn-window"),
+            );
+        }
+        let first_overlap = turns.partition_point(|turn| turn.end_ns <= start);
+        let after_overlap = turns.partition_point(|turn| turn.start_ns < end);
+        let overlaps = turns[first_overlap..after_overlap.max(first_overlap)]
+            .iter()
+            .map(|turn| turn.index)
+            .collect::<Vec<_>>();
+        if !overlaps.is_empty() {
+            return TurnContext::new("boundary-crossing", None, overlaps, None, None);
+        }
+        let first = &turns[0];
+        let last = turns.last().expect("validated nonempty turns");
+        if end <= first.start_ns {
+            return match &self.execution {
+                Some(envelope) if start >= envelope.start_ns => TurnContext::new(
+                    "startup",
+                    None,
+                    vec![first.index],
+                    Some(first.index),
+                    Some("startup-to-first-turn"),
+                ),
+                Some(envelope) if end > envelope.start_ns => TurnContext::new(
+                    "execution-boundary-crossing",
+                    None,
+                    vec![first.index],
+                    None,
+                    None,
+                ),
+                Some(_) => TurnContext::new("outside-execution", None, vec![], None, None),
+                None => TurnContext::new("before-first-turn", None, vec![first.index], None, None),
+            };
+        }
+        if start >= last.end_ns {
+            return match &self.execution {
+                Some(envelope) if end <= envelope.end_ns => TurnContext::new(
+                    "teardown",
+                    None,
+                    vec![last.index],
+                    Some(last.index),
+                    Some("teardown-to-last-turn"),
+                ),
+                Some(envelope) if start < envelope.end_ns => TurnContext::new(
+                    "execution-boundary-crossing",
+                    None,
+                    vec![last.index],
+                    None,
+                    None,
+                ),
+                Some(_) => TurnContext::new("outside-execution", None, vec![], None, None),
+                None => TurnContext::new("after-last-turn", None, vec![last.index], None, None),
+            };
+        }
+        if next > 0 && next < turns.len() {
+            let pair = &turns[next - 1..=next];
+            if start >= pair[0].end_ns && end <= pair[1].start_ns {
+                return TurnContext::new(
+                    "inter-turn",
+                    None,
+                    vec![pair[0].index, pair[1].index],
+                    Some(pair[0].index),
+                    Some("inter-turn-to-previous-turn"),
+                );
+            }
+        }
+        TurnContext::new("unclassified", None, vec![], None, None)
+    }
+}
+
 fn kernel_monotonic_clock_from_evidence(
     boot: &str,
     seconds: i64,
@@ -608,7 +749,7 @@ fn validate_unattributed_events_with_limit(
                 .is_some()
             || event.adjacent_turns != expected_turns
             || matches!(event.reason, UnattributedReason::CrossesTurnBoundary)
-                && expected_turns.len() < 2
+                == expected_turns.is_empty()
         {
             return Err("malformed or falsely classified retained non-exclusive event".into());
         }
@@ -1534,6 +1675,90 @@ mod tests {
     }
 
     #[test]
+    fn shared_context_keeps_raw_turns_lifecycle_and_allocation_distinct() {
+        let mut raw = boundaries();
+        raw.turns[1].start_ns = 25;
+        let envelope = EdgeAttributionEnvelope {
+            source: "asb-controller-execution-phase-v1".into(),
+            start_ns: 5,
+            end_ns: 35,
+        };
+        let timeline = ContextTimeline::new(&raw, Some(envelope)).unwrap();
+        let classify = |start, end| timeline.classify(&raw.clock_domain, start, end);
+        let turn = classify(10, 20);
+        assert_eq!(
+            (turn.phase, turn.turn, turn.allocated_turn),
+            ("turn", Some(1), Some(1))
+        );
+        let startup = classify(5, 10);
+        assert_eq!(
+            (startup.phase, startup.turn, startup.allocated_turn),
+            ("startup", None, Some(1))
+        );
+        assert_eq!(startup.causal_ownership, "unknown");
+        let between = classify(20, 25);
+        assert_eq!(
+            (
+                between.phase,
+                between.adjacent_turns,
+                between.allocated_turn
+            ),
+            ("inter-turn", vec![1, 2], Some(1))
+        );
+        let teardown = classify(30, 35);
+        assert_eq!(
+            (teardown.phase, teardown.turn, teardown.allocated_turn),
+            ("teardown", None, Some(2))
+        );
+        for (start, end) in [(9, 11), (19, 21), (24, 26), (29, 31)] {
+            let crossing = classify(start, end);
+            assert_eq!(crossing.phase, "boundary-crossing");
+            assert_eq!(crossing.turn, None);
+            assert_eq!(crossing.allocated_turn, None);
+        }
+        assert_eq!(classify(4, 5).phase, "outside-execution");
+        assert_eq!(classify(4, 6).phase, "execution-boundary-crossing");
+        assert_eq!(classify(35, 36).phase, "outside-execution");
+        assert_eq!(classify(34, 36).phase, "execution-boundary-crossing");
+        assert_eq!(classify(10, 10).phase, "clock-unavailable");
+        assert_eq!(
+            timeline.classify(&"b".repeat(64), 10, 11).phase,
+            "clock-unavailable"
+        );
+        let no_envelope = ContextTimeline::new(&raw, None).unwrap();
+        assert_eq!(
+            no_envelope.classify(&raw.clock_domain, 1, 2).phase,
+            "before-first-turn"
+        );
+        assert_eq!(
+            no_envelope.classify(&raw.clock_domain, 31, 32).phase,
+            "after-last-turn"
+        );
+        assert_eq!(raw.turns[0].start_ns, 10);
+    }
+
+    #[test]
+    fn shared_context_scales_to_large_turn_streams_without_revalidating_each_event() {
+        let mut raw = boundaries();
+        raw.turns = (0..4096)
+            .map(|index| Turn {
+                index: index + 1,
+                start_ns: 10 + index * 10,
+                end_ns: 15 + index * 10,
+                ..Default::default()
+            })
+            .collect();
+        raw.total_turns = raw.turns.len() as u64;
+        raw.turn_end_events = raw.total_turns;
+        let timeline = ContextTimeline::new(&raw, None).unwrap();
+        for sample in 0..100_000u64 {
+            let index = sample % 4096;
+            let context = timeline.classify(&raw.clock_domain, 10 + index * 10, 12 + index * 10);
+            assert_eq!(context.turn, Some(index + 1));
+        }
+    }
+
+    #[test]
     fn publication_propagates_errors_created_during_event_attribution() {
         let dir =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-turn-error-").unwrap();
@@ -1920,6 +2145,27 @@ mod tests {
         assert!(
             validate_unattributed_events(std::slice::from_ref(&event), &boundaries, &source)
                 .is_ok()
+        );
+        let mut single_edge = event.clone();
+        single_edge.start_ns = 9;
+        single_edge.end_ns = 11;
+        single_edge.adjacent_turns = vec![1];
+        assert!(
+            validate_unattributed_events(std::slice::from_ref(&single_edge), &boundaries, &source)
+                .is_ok()
+        );
+        single_edge.reason = UnattributedReason::OutsideCompletedTurn;
+        assert!(
+            validate_unattributed_events(std::slice::from_ref(&single_edge), &boundaries, &source)
+                .is_err()
+        );
+        single_edge.reason = UnattributedReason::CrossesTurnBoundary;
+        single_edge.start_ns = 9;
+        single_edge.end_ns = 10;
+        single_edge.adjacent_turns.clear();
+        assert!(
+            validate_unattributed_events(std::slice::from_ref(&single_edge), &boundaries, &source)
+                .is_err()
         );
         let mut falsely_assigned = event.clone();
         falsely_assigned.start_ns = 11;

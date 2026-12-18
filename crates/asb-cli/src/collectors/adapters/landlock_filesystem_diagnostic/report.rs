@@ -5,6 +5,27 @@ use serde_json::{Value, json};
 use std::io::{BufReader, Seek, SeekFrom};
 use std::path::Path;
 
+// Old receipts classified a one-edge crossing as outside. The raw-derived
+// event still has to match exactly in every other field.
+fn compatible_turn_event(actual: Option<Value>, expected: Value) -> bool {
+    let Some(mut actual) = actual else {
+        return false;
+    };
+    if actual == expected {
+        return true;
+    }
+    if expected["reason"] == "crosses-turn-boundary"
+        && expected["adjacent_turns"]
+            .as_array()
+            .is_some_and(|turns| turns.len() == 1)
+        && actual["reason"] == "outside-completed-turn"
+    {
+        actual["reason"] = json!("crosses-turn-boundary");
+        return actual == expected;
+    }
+    false
+}
+
 pub(crate) fn verify_report_details(
     directory: &Path,
     analysis: &Value,
@@ -357,7 +378,7 @@ pub(crate) fn verify_report_details(
                     }),
                     None => inline.next().cloned(),
                 };
-                if actual != Some(expected) {
+                if !compatible_turn_event(actual, expected) {
                     return Err("Landlock turn event differs from raw capture".into());
                 }
                 if partition == "assigned" {
@@ -835,6 +856,67 @@ mod tests {
         document["collectors"]["landlock"]["unattributed_events"][0]["reason"] =
             json!("crosses-turn-boundary");
         assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_single_edge_crossing_receipts_reconcile_inline_and_paged() {
+        use sha2::{Digest, Sha256};
+        let root = std::env::temp_dir().join(format!(
+            "asb-landlock-old-crossing-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let (bytes, mut analysis, mut boundaries, execution, mut document) = fixture();
+        boundaries["turns"][0]["start_ns"] = json!(25);
+        document["turns"][0]["start_ns"] = json!(25);
+        document["phase_enriched_turns"][0]["start_ns"] = json!(25);
+        let mut event = document["collectors"]["landlock"]["events"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        event.as_object_mut().unwrap().remove("turn");
+        event["reason"] = json!("outside-completed-turn");
+        event["adjacent_turns"] = json!([1]);
+        document["collectors"]["landlock"]["unattributed_events"] = json!([event]);
+        document["collectors"]["landlock"]["event_coverage"]["accepted_events"] = json!(0);
+        document["collectors"]["landlock"]["retained_event_coverage"]["accepted_events"] = json!(0);
+        analysis["schema_version"] = json!(2);
+        analysis["raw_capture_sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+        fs::write(root.join("landlock.stdout"), bytes).unwrap();
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "verified"
+        );
+        let event = document["collectors"]["landlock"]["unattributed_events"][0].clone();
+        let manifest = detail::publish_turns(
+            &root,
+            std::iter::once(json!({"partition":"retained","event":event})),
+        )
+        .unwrap();
+        document["collectors"]["landlock"]["event_pages"] = manifest;
+        document["collectors"]["landlock"]["unattributed_events"] = json!([]);
+        let operations = detail::publish_operations(&root, std::iter::empty()).unwrap();
+        fs::write(
+            root.join("operation-events.json"),
+            json!({"observed_operation_pages":operations,
+            "observed_operations":[],"observed_collector_order":["landlock"]})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "verified"
+        );
+        let mut changed = event.clone();
+        changed["start_ns"] = json!(21);
+        assert!(!compatible_turn_event(Some(changed), {
+            let mut expected = event.clone();
+            expected["reason"] = json!("crosses-turn-boundary");
+            expected
+        }));
         fs::remove_dir_all(root).unwrap();
     }
 }

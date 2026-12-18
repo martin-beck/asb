@@ -106,8 +106,12 @@ fn landlock_detail_files(prepared: &PreparedReport) -> Vec<String> {
             ),
         ] {
             if let Some(pages) = manifest.and_then(|value| value["pages"].as_array()) {
+                files.push(format!("landlock-{kind}-{row_index}-attribution.json"));
                 for page in 0..pages.len() {
                     files.push(format!("landlock-{kind}-{row_index}-{page}.html"));
+                    files.push(format!(
+                        "landlock-{kind}-{row_index}-{page}-attribution.json"
+                    ));
                 }
             }
         }
@@ -121,131 +125,45 @@ fn write_landlock_detail_pages(
     kind: &str,
     directory: &Path,
     manifest: &Value,
-    turn_document: Option<&Value>,
     verified_clock: bool,
 ) -> Result<(), Error> {
     let mut page_index = 0usize;
-    let clock = verified_clock
+    let timeline = verified_clock
         .then(|| AppArmorPhaseWindows::from_evidence(directory))
-        .flatten()
-        .and_then(|windows| {
-            crate::measurements::turns::KernelMonotonicClock::from_recorded_domain(
-                windows.raw.clock_domain.clone(),
-                windows.raw.kernel_monotonic_offset_seconds?,
-                windows.raw.kernel_monotonic_offset_nanos?,
-            )
-        });
+        .flatten();
+    let mut contexts = ContextAccounting {
+        context_available: timeline.is_some(),
+        execution_envelope_available: timeline
+            .as_ref()
+            .map(|windows| windows.phase.edge_attribution_envelope.is_some()),
+        ..ContextAccounting::default()
+    };
     crate::collectors::adapters::landlock::implementation::visit_pages(directory, manifest, |events| {
         let mut html = String::from(HTML_HEAD);
-        html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Lifecycle windows describe temporal overlap, not causal ownership. Legacy phase-enriched partitions can include startup and teardown as turn assignments.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Recorded partition</th><th>Recorded turn</th><th>Raw logical window</th><th>Lifecycle phase</th><th>Event evidence</th></tr></thead><tbody>");
+        let mut event_contexts = Vec::with_capacity(events.len());
+        html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Temporal association and adjacent-turn overhead allocation do not establish causality. Inter-turn activity is allocated to the previous turn; startup and teardown are allocated only with a validated execution envelope. Without one, allocation is partial. Crossing and outside events remain unallocated.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Partition</th><th>Recorded turn</th><th>Shared temporal context</th><th>Event evidence</th></tr></thead><tbody>");
         for entry in events {
             let event = entry.get("event").unwrap_or(entry);
-            let normalized = normalize_landlock_page_event(event, clock.as_ref());
-            let (logical, phase) = landlock_lifecycle_association(turn_document, &normalized);
-            html.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>", escape(entry["partition"].as_str().unwrap_or("candidate")), report_u64(&event["turn"]), escape(&logical), escape(phase), escape(&serde_json::to_string(event).unwrap_or_default())));
+            let context = timeline.as_ref().and_then(|timeline| landlock_event_context(timeline, event));
+            contexts.observe(context.as_ref());
+            event_contexts.push(json!({"id":event["id"],"partition":entry["partition"].as_str().unwrap_or("candidate"),"context":context}));
+            html.push_str(&format!("<tr><td>{}</td><td>{}</td><td><pre>{}</pre></td><td><pre>{}</pre></td></tr>", escape(entry["partition"].as_str().unwrap_or("candidate")), report_u64(&event["turn"]), escape(&context.map_or_else(|| "unavailable".into(), |value| serde_json::to_string(&value).unwrap_or_default())), escape(&serde_json::to_string(event).unwrap_or_default())));
         }
         html.push_str("</tbody></table><nav>");
+        html.push_str(&format!("<a href=\"landlock-{kind}-{row_index}-{page_index}-attribution.json\">Download page attribution JSON</a> "));
         if page_index > 0 { html.push_str(&format!("<a href=\"landlock-{kind}-{row_index}-{}.html\">Previous page</a> ", page_index - 1)); }
         if page_index + 1 < manifest["pages"].as_array().map_or(0, Vec::len) { html.push_str(&format!("<a href=\"landlock-{kind}-{row_index}-{}.html\">Next page</a>", page_index + 1)); }
         html.push_str("</nav></main></body></html>");
         fs::write(stage.join(format!("landlock-{kind}-{row_index}-{page_index}.html")), html).map_err(|error| error.to_string())?;
+        fs::write(stage.join(format!("landlock-{kind}-{row_index}-{page_index}-attribution.json")), serde_json::to_vec(&json!({"schema_version":1,"collector":"landlock","partition":kind,"page":page_index,"events":event_contexts})).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
         page_index += 1;
         Ok(())
-    }).map_err(Error::Input)
-}
-
-fn normalize_landlock_page_event(
-    event: &Value,
-    clock: Option<&crate::measurements::turns::KernelMonotonicClock>,
-) -> Value {
-    if event["start_ns"].as_u64().is_some() && event["end_ns"].as_u64().is_some() {
-        return event.clone();
-    }
-    let mut normalized = event.clone();
-    if let Some((start, end)) = clock.and_then(|clock| {
-        Some((
-            clock.normalize(event["entry_kernel_ns"].as_u64()?)?,
-            clock.normalize(event["exit_kernel_ns"].as_u64()?)?,
-        ))
-    }) {
-        normalized["start_ns"] = json!(start);
-        normalized["end_ns"] = json!(end);
-    }
-    normalized
-}
-
-fn landlock_lifecycle_association(
-    document: Option<&Value>,
-    event: &Value,
-) -> (String, &'static str) {
-    let Some(document) = document else {
-        return ("Unavailable".into(), "Unavailable");
-    };
-    let Some(turns) = document["turns"].as_array() else {
-        return ("Unavailable".into(), "Unavailable");
-    };
-    let Some((start, end)) = event["start_ns"]
-        .as_u64()
-        .zip(event["end_ns"].as_u64())
-        .filter(|(start, end)| end > start)
-    else {
-        return ("Unavailable".into(), "Unavailable");
-    };
-    let windows = turns
-        .iter()
-        .map(|turn| {
-            Some((
-                turn["index"].as_u64()?,
-                turn["start_ns"].as_u64()?,
-                turn["end_ns"].as_u64()?,
-            ))
-        })
-        .collect::<Option<Vec<_>>>();
-    let Some(windows) = windows.filter(|windows| {
-        !windows.is_empty()
-            && windows.iter().enumerate().all(|(i, (index, a, b))| {
-                *index == i as u64 + 1 && a < b && (i == 0 || windows[i - 1].2 <= *a)
-            })
-    }) else {
-        return ("Unavailable".into(), "Unavailable");
-    };
-    if let Some((turn, _, _)) = windows.iter().find(|(_, a, b)| start >= *a && end <= *b) {
-        return (turn.to_string(), "logical turn window");
-    }
-    if windows.iter().any(|(_, a, b)| start < *b && end > *a) {
-        return ("Unassigned".into(), "crosses logical boundary");
-    }
-    let envelope = &document["controller_execution_envelope"];
-    if envelope["source"] != "asb-controller-execution-phase-v1" {
-        return (
-            "Unassigned".into(),
-            "outside logical turns; phase unavailable",
-        );
-    }
-    let Some((outer_start, outer_end)) = envelope["start_ns"]
-        .as_u64()
-        .zip(envelope["end_ns"].as_u64())
-        .filter(|(a, b)| *a <= windows[0].1 && *b >= windows.last().unwrap().2)
-    else {
-        return (
-            "Unassigned".into(),
-            "outside logical turns; phase unavailable",
-        );
-    };
-    let phase = if end <= outer_start {
-        "before execution"
-    } else if start >= outer_end {
-        "after execution"
-    } else if start < outer_start || end > outer_end {
-        "crosses execution boundary"
-    } else if end <= windows[0].1 {
-        "startup"
-    } else if start >= windows.last().unwrap().2 {
-        "teardown"
-    } else {
-        "between turns"
-    };
-    ("Unassigned".into(), phase)
+    }).map_err(Error::Input)?;
+    fs::write(
+        stage.join(format!("landlock-{kind}-{row_index}-attribution.json")),
+        serde_json::to_vec(&contexts).map_err(|error| Error::Input(error.to_string()))?,
+    )
+    .map_err(crate::io_error)
 }
 
 pub(super) fn apparmor_detail_page_files(prepared: &PreparedReport) -> Vec<String> {
@@ -270,8 +188,11 @@ pub(super) fn apparmor_detail_page_files(prepared: &PreparedReport) -> Vec<Strin
                 .into_iter()
                 .flatten()
                 .enumerate()
-                .map(move |(page_index, _)| {
-                    format!("apparmor-details-{row_index}-{page_index}.html")
+                .flat_map(move |(page_index, _)| {
+                    [
+                        format!("apparmor-details-{row_index}-{page_index}.html"),
+                        format!("apparmor-details-{row_index}-{page_index}-attribution.json"),
+                    ]
                 })
         })
         .collect()
@@ -295,15 +216,66 @@ fn apparmor_detail_files(prepared: &PreparedReport) -> Vec<String> {
             row.collector_documents
                 .get("apparmor-complete-event-details")
                 .filter(|_| !failed)
-                .filter(|document| {
+                .and_then(|document| {
                     document["manifest"]["pages"]
                         .as_array()
-                        .is_some_and(|pages| !pages.is_empty())
+                        .map(|pages| !pages.is_empty())
                 })
                 .into_iter()
-                .map(move |_| format!("apparmor-details-{row_index}-index.html"))
+                .flat_map(move |has_pages| {
+                    std::iter::once(format!("apparmor-details-{row_index}-attribution.json")).chain(
+                        has_pages.then(|| format!("apparmor-details-{row_index}-index.html")),
+                    )
+                })
         })
         .collect()
+}
+
+#[derive(serde::Serialize)]
+struct ContextAccounting {
+    schema_version: u32,
+    events: u64,
+    context_available: bool,
+    execution_envelope_available: Option<bool>,
+    phases: BTreeMap<String, u64>,
+    raw_turns: BTreeMap<u64, u64>,
+    allocated_turns: BTreeMap<u64, u64>,
+    allocation_policy: &'static str,
+}
+
+impl Default for ContextAccounting {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            events: 0,
+            context_available: false,
+            execution_envelope_available: None,
+            phases: BTreeMap::new(),
+            raw_turns: BTreeMap::new(),
+            allocated_turns: BTreeMap::new(),
+            allocation_policy: "Temporal allocation only; inter-turn to previous, and, only with a validated execution envelope, startup to first and teardown to last. This does not establish causal ownership.",
+        }
+    }
+}
+
+impl ContextAccounting {
+    fn observe(&mut self, context: Option<&crate::measurements::turns::TurnContext>) {
+        self.events += 1;
+        *self
+            .phases
+            .entry(
+                context
+                    .map_or("clock-or-context-unavailable", |c| c.phase)
+                    .into(),
+            )
+            .or_default() += 1;
+        if let Some(turn) = context.and_then(|c| c.turn) {
+            *self.raw_turns.entry(turn).or_default() += 1;
+        }
+        if let Some(turn) = context.and_then(|c| c.allocated_turn) {
+            *self.allocated_turns.entry(turn).or_default() += 1;
+        }
+    }
 }
 
 fn apparmor_event_turns(event: &Value) -> std::collections::BTreeSet<u64> {
@@ -320,10 +292,84 @@ fn apparmor_event_turns(event: &Value) -> std::collections::BTreeSet<u64> {
         .collect()
 }
 
+fn render_context_comparison(apparmor: Option<&Value>, landlock: Option<&Value>) -> String {
+    type ContextCounts<'a> = (
+        &'a serde_json::Map<String, Value>,
+        &'a serde_json::Map<String, Value>,
+    );
+
+    fn counts(value: Option<&Value>) -> Option<ContextCounts<'_>> {
+        let value = value?;
+        if value["context_available"] != true
+            || ["clock-or-context-unavailable", "clock-unavailable"]
+                .iter()
+                .any(|key| value["phases"][*key].as_u64().unwrap_or(0) != 0)
+        {
+            return None;
+        }
+        Some((
+            value["raw_turns"].as_object()?,
+            value["allocated_turns"].as_object()?,
+        ))
+    }
+    let scope = |value: Option<&Value>| match value
+        .and_then(|v| v["execution_envelope_available"].as_bool())
+    {
+        Some(true) => "execution envelope verified",
+        Some(false) => "partial: execution envelope unavailable",
+        None => "unavailable",
+    };
+    let scope_html = format!(
+        "<p>AppArmor allocation: {}; Landlock allocation: {}.</p>",
+        scope(apparmor),
+        scope(landlock)
+    );
+    let apparmor = counts(apparmor);
+    let landlock = counts(landlock);
+    let turns = [apparmor, landlock]
+        .into_iter()
+        .flatten()
+        .flat_map(|(raw, allocated)| raw.keys().chain(allocated.keys()))
+        .filter_map(|turn| turn.parse::<u64>().ok())
+        .collect::<std::collections::BTreeSet<_>>();
+    if turns.is_empty() {
+        return String::new();
+    }
+    let count = |values: Option<ContextCounts<'_>>, turn: u64, allocated: bool| {
+        values.map_or_else(
+            || "Unavailable".into(),
+            |(raw, alloc)| {
+                let map = if allocated { alloc } else { raw };
+                map.get(&turn.to_string())
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .to_string()
+            },
+        )
+    };
+    let mut html = String::from(
+        "<h3>Shared per-turn temporal accounting</h3><p>Raw counts are wholly inside the completed turn window. Allocated counts include inter-turn activity on the previous turn. Startup and teardown are included only when a validated execution envelope exists; otherwise allocation is partial and before-first/after-last events remain unallocated. Neither establishes causal ownership; crossing and outside events remain unallocated. AppArmor counts captured hook and audit records; Landlock counts candidate interface records. These are different observation surfaces, not equivalent security decisions.</p>",
+    );
+    html.push_str(&scope_html);
+    html.push_str("<table><thead><tr><th>Turn</th><th>AppArmor raw</th><th>AppArmor allocated</th><th>Landlock raw</th><th>Landlock allocated</th></tr></thead><tbody>");
+    for turn in turns {
+        html.push_str(&format!(
+            "<tr><td>{turn}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            count(apparmor, turn, false),
+            count(apparmor, turn, true),
+            count(landlock, turn, false),
+            count(landlock, turn, true)
+        ));
+    }
+    html.push_str("</tbody></table>");
+    html
+}
+
 /// A separate presentation-only view; raw turn assignments never change.
 struct AppArmorPhaseWindows {
     raw: crate::measurements::turns::Boundaries,
     phase: crate::measurements::turns::Boundaries,
+    timeline: crate::measurements::turns::ContextTimeline,
 }
 
 impl AppArmorPhaseWindows {
@@ -341,37 +387,54 @@ impl AppArmorPhaseWindows {
         let execution =
             source::read_apparmor_evidence(directory, "execution-window.json", 1024 * 1024).ok()?;
         let execution: Value = serde_json::from_slice(&execution).ok()?;
-        let envelope = controller_execution_envelope_from_document(&execution, &raw)?;
-        let phase = raw.with_edge_attribution_envelope(Some(envelope));
+        let witness = serde_json::json!({
+            "boot_domain": raw.kernel_monotonic_boot_domain,
+            "offset_seconds": raw.kernel_monotonic_offset_seconds,
+            "offset_nanos": raw.kernel_monotonic_offset_nanos,
+        });
+        if witness["boot_domain"].is_null()
+            || execution["phase_clock_begin"] != witness
+            || execution["phase_clock_end"] != witness
+        {
+            return None;
+        }
+        let phase = raw.with_edge_attribution_envelope(
+            controller_execution_envelope_from_document(&execution, &raw),
+        );
+        let timeline = crate::measurements::turns::ContextTimeline::new(
+            &raw,
+            phase.edge_attribution_envelope.clone(),
+        )?;
         phase.validate(Some(phase.total_turns)).ok()?;
         Some(Self {
             raw: raw.with_edge_attribution_envelope(None),
             phase,
+            timeline,
         })
     }
 
+    fn timeline(&self) -> &crate::measurements::turns::ContextTimeline {
+        &self.timeline
+    }
+
+    fn context(&self, event: &Value) -> crate::measurements::turns::TurnContext {
+        let interval = event["normalized_interval_ns"]
+            .as_array()
+            .and_then(|values| {
+                (values.len() == 2).then(|| Some((values[0].as_u64()?, values[1].as_u64()?)))?
+            });
+        let (start, end) = interval.unwrap_or((0, 0));
+        self.timeline().classify(&self.raw.clock_domain, start, end)
+    }
+
     fn classify(&self, event: &Value) -> (Option<u64>, &'static str) {
-        let Some((start, end)) = event["normalized_interval_ns"].as_array().and_then(|v| {
-            if v.len() != 2 {
-                return None;
-            }
-            Some((v[0].as_u64()?, v[1].as_u64()?))
-        }) else {
-            return (None, "clock-unavailable");
-        };
-        if end <= start {
-            return (None, "clock-unavailable");
+        let context = self.context(event);
+        match context.phase {
+            "turn" => (context.turn, "raw-turn-window"),
+            "startup" | "teardown" => (context.allocated_turn, "execution-edge-window"),
+            "clock-unavailable" => (None, "clock-unavailable"),
+            _ => (None, "outside-or-crossing"),
         }
-        if let Some(turn) = self.raw.interval_turn(&self.raw.clock_domain, start, end) {
-            return (Some(turn), "raw-turn-window");
-        }
-        if let Some(turn) = self
-            .phase
-            .interval_turn(&self.phase.clock_domain, start, end)
-        {
-            return (Some(turn), "execution-edge-window");
-        }
-        (None, "outside-or-crossing")
     }
 
     fn overlapping_turns(
@@ -391,12 +454,38 @@ impl AppArmorPhaseWindows {
         if end <= start {
             return Default::default();
         }
-        phase_turns
+        let first = phase_turns.partition_point(|turn| turn.end_ns <= start);
+        let after = phase_turns.partition_point(|turn| turn.start_ns < end);
+        phase_turns[first..after.max(first)]
             .iter()
-            .filter(|turn| start < turn.end_ns && end > turn.start_ns)
             .map(|turn| turn.index)
             .collect()
     }
+}
+
+fn landlock_event_context(
+    windows: &AppArmorPhaseWindows,
+    event: &Value,
+) -> Option<crate::measurements::turns::TurnContext> {
+    let (start, end) =
+        if let (Some(start), Some(end)) = (event["start_ns"].as_u64(), event["end_ns"].as_u64()) {
+            (start, end)
+        } else {
+            let clock = crate::measurements::turns::KernelMonotonicClock::from_recorded_domain(
+                windows.raw.clock_domain.clone(),
+                windows.raw.kernel_monotonic_offset_seconds?,
+                windows.raw.kernel_monotonic_offset_nanos?,
+            )?;
+            (
+                clock.normalize(event["entry_kernel_ns"].as_u64()?)?,
+                clock.normalize(event["exit_kernel_ns"].as_u64()?)?,
+            )
+        };
+    Some(
+        windows
+            .timeline()
+            .classify(&windows.raw.clock_domain, start, end),
+    )
 }
 
 const APPARMOR_FILTER_CONTROLS: &str = "<label>Turn view <select id=\"window-filter\"><option value=\"raw\">Raw lifecycle windows</option><option value=\"phase\">Execution-phase windows</option></select></label> <label>Filter by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned in selected view only</label><p>Crossing intervals appear for every overlapping turn but remain unassigned. Execution-phase windows extend only the outer edges of validated lifecycle windows; they indicate temporal overlap, not causal ownership. If phase evidence is unavailable, no phase turn is assigned.</p>";
@@ -417,15 +506,36 @@ pub(super) fn write_apparmor_detail_pages(
     let pages = manifest["pages"]
         .as_array()
         .ok_or_else(|| Error::Input("AppArmor detail pages are invalid".into()))?;
+    let phase_windows = (manifest["attribution"]["clock_unavailable"].as_u64() == Some(0))
+        .then(|| AppArmorPhaseWindows::from_evidence(Path::new(directory)))
+        .flatten();
     if pages.is_empty() {
+        let contexts = ContextAccounting {
+            context_available: phase_windows.is_some(),
+            execution_envelope_available: phase_windows
+                .as_ref()
+                .map(|windows| windows.phase.edge_attribution_envelope.is_some()),
+            ..ContextAccounting::default()
+        };
+        fs::write(
+            stage.join(format!("apparmor-details-{row_index}-attribution.json")),
+            serde_json::to_vec(&contexts).map_err(|error| Error::Input(error.to_string()))?,
+        )
+        .map_err(crate::io_error)?;
         return Ok(());
     }
-    let phase_windows = AppArmorPhaseWindows::from_evidence(Path::new(directory));
     let phase_turn_windows = phase_windows
         .as_ref()
         .map(|windows| windows.phase.attribution_turns())
         .unwrap_or_default();
     let mut phase_counts = [0u64; 4];
+    let mut contexts = ContextAccounting {
+        context_available: phase_windows.is_some(),
+        execution_envelope_available: phase_windows
+            .as_ref()
+            .map(|windows| windows.phase.edge_attribution_envelope.is_some()),
+        ..ContextAccounting::default()
+    };
     let mut phase_audit_counts = [0u64; 4];
     let index_path = stage.join(format!("apparmor-details-{row_index}-index.html"));
     let index_file = fs::File::create(&index_path).map_err(crate::io_error)?;
@@ -465,8 +575,9 @@ pub(super) fn write_apparmor_detail_pages(
         }
         let mut html = String::from(HTML_HEAD);
         html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. The execution-edge window is an additional temporal view, not a raw turn. Captured fields may be unavailable or truncated at source.</p><p><a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style>"));
+        html.push_str(&format!("<p><a href=\"apparmor-details-{row_index}-{page_index}-attribution.json\">Download page attribution JSON</a></p>"));
         html.push_str(APPARMOR_FILTER_CONTROLS);
-        html.push_str("<table><thead><tr><th>ID</th><th>Raw turn window</th><th>Raw attribution</th><th>Execution-phase window</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">");
+        html.push_str("<table><thead><tr><th>ID</th><th>Raw turn window</th><th>Raw attribution</th><th>Execution-phase window</th><th>Shared temporal context</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">");
         let mut turns = std::collections::BTreeSet::new();
         let mut audit_turns = std::collections::BTreeSet::new();
         let mut unassigned_turns = std::collections::BTreeSet::new();
@@ -480,8 +591,12 @@ pub(super) fn write_apparmor_detail_pages(
         let mut unassigned_audit_count = 0usize;
         let mut phase_unassigned_count = 0usize;
         let mut phase_unassigned_audit_count = 0usize;
+        let mut event_contexts = Vec::with_capacity(events.len());
         for event in events {
             let audit = event["hook_id"] == 0;
+            let context = phase_windows.as_ref().map(|windows| windows.context(event));
+            contexts.observe(context.as_ref());
+            event_contexts.push(json!({"id":event["id"],"context":context}));
             let (phase_turn, phase_reason) = phase_windows
                 .as_ref()
                 .map_or((None, "phase-view-unavailable"), |windows| {
@@ -540,7 +655,7 @@ pub(super) fn write_apparmor_detail_pages(
                 .collect::<Vec<_>>()
                 .join(",");
             html.push_str(&format!(
-                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-unassigned=\"{}\" data-turns=\"{}\" data-phase-unassigned=\"{}\" data-phase-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{} ({})</td><td>{}</td><td><pre>{}</pre></td></tr>",
+                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-unassigned=\"{}\" data-turns=\"{}\" data-phase-unassigned=\"{}\" data-phase-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{} ({})</td><td><pre>{}</pre></td><td>{}</td><td><pre>{}</pre></td></tr>",
                 audit,
                 unassigned,
                 event_turns,
@@ -551,6 +666,7 @@ pub(super) fn write_apparmor_detail_pages(
                 escape(&apparmor_value(event.get("attribution"))),
                 phase_turn.map_or_else(|| "Unassigned".into(), |turn| turn.to_string()),
                 phase_reason,
+                escape(&context.map_or_else(|| "unavailable".into(), |value| serde_json::to_string(&value).unwrap_or_default())),
                 escape(&apparmor_value(event.get("hook"))),
                 escape(&serde_json::to_string(event).unwrap_or_default())
             ));
@@ -576,6 +692,12 @@ pub(super) fn write_apparmor_detail_pages(
             html,
         )
         .map_err(crate::io_error)?;
+        fs::write(
+            stage.join(format!("apparmor-details-{row_index}-{page_index}-attribution.json")),
+            serde_json::to_vec(&json!({"schema_version":1,"collector":"apparmor","page":page_index,"events":event_contexts}))
+                .map_err(|error| Error::Input(error.to_string()))?,
+        )
+        .map_err(crate::io_error)?;
         let turn_list = |values: &std::collections::BTreeSet<u64>| {
             values
                 .iter()
@@ -589,6 +711,12 @@ pub(super) fn write_apparmor_detail_pages(
         ).map_err(crate::io_error)?;
     }
     write!(index_html, "</ol><p>Execution-phase view (all captured / audit): raw-turn windows {} / {}; additional edge windows {} / {}; outside or crossing {} / {}; phase view unavailable {} / {}. The edge view extends only the first and last turn windows using the validated controller envelope; it does not prove causal ownership.</p>", phase_counts[0],phase_audit_counts[0],phase_counts[1],phase_audit_counts[1],phase_counts[2],phase_audit_counts[2],phase_counts[3],phase_audit_counts[3]).map_err(crate::io_error)?;
+    write!(index_html, "<h2>Shared temporal accounting</h2><p>Allocated overhead is a reporting policy, not causal ownership. <a href=\"apparmor-details-{row_index}-attribution.json\">Machine-readable accounting</a></p><pre>{}</pre>", escape(&serde_json::to_string_pretty(&contexts).map_err(|error| Error::Input(error.to_string()))?)).map_err(crate::io_error)?;
+    fs::write(
+        stage.join(format!("apparmor-details-{row_index}-attribution.json")),
+        serde_json::to_vec(&contexts).map_err(|error| Error::Input(error.to_string()))?,
+    )
+    .map_err(crate::io_error)?;
     index_html
         .write_all(b"</main><script>")
         .map_err(crate::io_error)?;
@@ -1009,7 +1137,6 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                             kind,
                             Path::new(directory),
                             manifest,
-                            turn_document,
                             row.collector_documents
                                 .get("landlock-raw-verification")
                                 .is_some_and(|value| value["status"] == "verified"),
@@ -1019,6 +1146,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                             .is_some_and(|pages| !pages.is_empty())
                         {
                             html.push_str(&format!("<p><a href=\"landlock-{kind}-{row_index}-0.html\">Browse all {kind} event pages</a> ({} events).</p>", report_u64(&manifest["events"])));
+                            html.push_str(&format!("<p><a href=\"landlock-{kind}-{row_index}-attribution.json\">Download {kind} temporal attribution accounting</a>; allocation is not causal ownership.</p>"));
                         }
                     }
                 }
@@ -1039,7 +1167,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                         .as_array()
                         .is_some_and(|items| items.iter().any(|item| item == "landlock"))
                 }) {
-                    html.push_str("<p><strong>Legacy phase-enriched evidence:</strong> recorded turn counts can include startup or teardown activity outside raw logical turns. Consult the raw logical window and lifecycle phase in the event pages; phase overlap does not establish causal ownership.</p>");
+                    html.push_str("<p><strong>Legacy phase-enriched evidence:</strong> recorded turn assignments can include startup or teardown outside raw logical turns. Shared temporal context does not establish causal ownership.</p>");
                 }
             }
             let turn_collector = landlock_turn_collector(document);
@@ -1054,26 +1182,41 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             let typed_events = typed_collector
                 .filter(|collector| collector.get("event_pages").is_none())
                 .and_then(|collector| collector["events"].as_array());
-            let logical_events = typed_events.map(|events| {
-                events
-                    .iter()
-                    .filter(|event| landlock_matches_logical_turn(turn_document, event))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            });
+            let verified_clock = row
+                .collector_documents
+                .get("landlock-raw-verification")
+                .is_some_and(|value| value["status"] == "verified");
+            let directory = row
+                .collector_documents
+                .get("landlock-page-directory")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    row.collector_documents
+                        .get("apparmor-complete-event-details")
+                        .and_then(|value| value["measurement_directory"].as_str())
+                });
+            let windows = verified_clock
+                .then(|| {
+                    directory.and_then(|path| AppArmorPhaseWindows::from_evidence(Path::new(path)))
+                })
+                .flatten();
             let paged_turn_summary = match (
+                windows.as_ref(),
                 typed_collector.and_then(|collector| collector.get("event_pages")),
-                row.collector_documents
-                    .get("landlock-page-directory")
-                    .and_then(Value::as_str),
+                directory,
+                typed_events,
             ) {
-                (Some(manifest), Some(directory)) => Some(landlock_paged_turn_summaries(
-                    Path::new(directory),
-                    manifest,
-                    turn_document,
-                )?),
+                (Some(windows), Some(manifest), Some(directory), _) => Some(
+                    landlock_paged_turn_summaries(Path::new(directory), manifest, windows)?,
+                ),
+                (Some(windows), None, _, Some(events)) => {
+                    Some(landlock_inline_turn_summaries(events, windows))
+                }
                 _ => None,
             };
+            if paged_turn_summary.is_none() && typed_collector.is_some() {
+                html.push_str("<p>Comparable raw-window Landlock counts are unavailable because verified collector and execution-clock evidence is missing.</p>");
+            }
             // Older collector receipts contain a richer standalone event document.
             // Current core receipts publish the typed, per-turn event document instead.
             let events = legacy_events
@@ -1120,7 +1263,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 ));
             }
             html.push_str(&render_landlock_turn_section(
-                logical_events.as_ref(),
+                None,
                 apparmor_events,
                 typed_apparmor.and_then(|collector| collector["observations"].as_array()),
                 row.collector_documents.get("operation-events"),
@@ -1224,6 +1367,18 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             }
             html.push_str("</details>");
         }
+        let accounting = |name: &str| -> Option<Value> {
+            let bytes = fs::read(stage.join(name)).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        };
+        let apparmor_context =
+            accounting(&format!("apparmor-details-{row_index}-attribution.json"));
+        let landlock_context =
+            accounting(&format!("landlock-candidate-{row_index}-attribution.json"));
+        html.push_str(&render_context_comparison(
+            apparmor_context.as_ref(),
+            landlock_context.as_ref(),
+        ));
         html.push_str("</section>");
     }
     html.push_str("</main></body></html>");
@@ -1334,7 +1489,7 @@ fn render_landlock_event_attribution(
                         })
                         && matches!(
                             (event["reason"].as_str(), adjacent.len()),
-                            (Some("crosses-turn-boundary"), 2..)
+                            (Some("crosses-turn-boundary"), 1..)
                                 | (Some("outside-completed-turn"), 0..=1)
                         )
                 })
@@ -1358,11 +1513,20 @@ fn render_landlock_event_attribution(
     for (event, attribution) in assigned
         .iter()
         .map(|event| (event, "whole-interval-time-window"))
-        .chain(
-            unassigned
-                .iter()
-                .map(|event| (event, event["reason"].as_str().unwrap_or("unavailable"))),
-        )
+        .chain(unassigned.iter().map(|event| {
+            (
+                event,
+                if event["reason"] == "outside-completed-turn"
+                    && event["adjacent_turns"]
+                        .as_array()
+                        .is_some_and(|turns| turns.len() == 1)
+                {
+                    "crosses-turn-boundary (legacy receipt)"
+                } else {
+                    event["reason"].as_str().unwrap_or("unavailable")
+                },
+            )
+        }))
     {
         html.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
@@ -1485,7 +1649,7 @@ fn render_landlock_turn_section(
 fn landlock_paged_turn_summaries(
     directory: &Path,
     manifest: &Value,
-    turn_document: Option<&Value>,
+    windows: &AppArmorPhaseWindows,
 ) -> Result<PagedTurnSummary, Error> {
     let mut summaries = BTreeMap::<u64, (usize, BTreeMap<String, usize>)>::new();
     crate::collectors::adapters::landlock::implementation::visit_pages(
@@ -1500,9 +1664,13 @@ fn landlock_paged_turn_summaries(
                 let turn = event["turn"]
                     .as_u64()
                     .ok_or("paged Landlock event turn missing")?;
-                if !landlock_matches_logical_turn(turn_document, event) {
+                // Compare only the identical raw windows used for AppArmor.
+                if landlock_event_context(windows, event).and_then(|context| context.turn)
+                    != Some(turn)
+                {
                     continue;
                 }
+
                 let summary = summaries.entry(turn).or_default();
                 summary.0 += 1;
                 for element in event["fields"]["interfaces"]
@@ -1521,17 +1689,30 @@ fn landlock_paged_turn_summaries(
     Ok(summaries)
 }
 
-fn landlock_matches_logical_turn(document: Option<&Value>, event: &Value) -> bool {
-    let Some(turn) = event["turn"].as_u64() else {
-        return false;
-    };
-    if document
-        .and_then(|value| value["turns"].as_array())
-        .is_none()
-    {
-        return true;
+fn landlock_inline_turn_summaries(
+    events: &[Value],
+    windows: &AppArmorPhaseWindows,
+) -> PagedTurnSummary {
+    let mut summaries = PagedTurnSummary::new();
+    for event in events {
+        let Some(turn) = event["turn"].as_u64() else {
+            continue;
+        };
+        if landlock_event_context(windows, event).and_then(|context| context.turn) != Some(turn) {
+            continue;
+        }
+        let summary = summaries.entry(turn).or_default();
+        summary.0 += 1;
+        for element in event["fields"]["interfaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            *summary.1.entry(element.to_owned()).or_default() += 1;
+        }
     }
-    landlock_lifecycle_association(document, event).0 == turn.to_string()
+    summaries
 }
 
 fn landlock_turn_summaries(
@@ -2412,106 +2593,97 @@ mod tests {
     use super::*;
 
     #[test]
-    fn landlock_lifecycle_windows_do_not_turn_startup_into_turn_one() {
-        let document = json!({"turns":[
-            {"index":1,"start_ns":100,"end_ns":200},
-            {"index":2,"start_ns":300,"end_ns":400}],
-            "controller_execution_envelope":{"source":"asb-controller-execution-phase-v1","start_ns":50,"end_ns":450}});
-        let association = |start, end| {
-            landlock_lifecycle_association(Some(&document), &json!({"start_ns":start,"end_ns":end}))
-        };
-        assert_eq!(association(40, 45).1, "before execution");
-        assert_eq!(association(60, 70), ("Unassigned".into(), "startup"));
-        assert_eq!(association(110, 120), ("1".into(), "logical turn window"));
-        assert_eq!(association(210, 220).1, "between turns");
-        assert_eq!(association(190, 310).1, "crosses logical boundary");
-        assert_eq!(association(410, 420), ("Unassigned".into(), "teardown"));
-        assert_eq!(association(460, 470).1, "after execution");
-        assert_eq!(association(45, 55).1, "crosses execution boundary");
-        assert_eq!(association(110, 110).1, "Unavailable");
-        assert!(!landlock_matches_logical_turn(
-            Some(&document),
-            &json!({"turn":1,"start_ns":60,"end_ns":70})
-        ));
-        assert!(landlock_matches_logical_turn(
-            Some(&document),
-            &json!({"turn":1,"start_ns":110,"end_ns":120})
-        ));
-        let invalid = json!({"turns":[{"index":1,"start_ns":100,"end_ns":200}],"controller_execution_envelope":{"start_ns":150,"end_ns":250}});
-        assert_eq!(
-            landlock_lifecycle_association(Some(&invalid), &json!({"start_ns":90,"end_ns":95})).1,
-            "outside logical turns; phase unavailable"
+    fn shared_context_comparison_labels_allocation_and_missing_evidence() {
+        let apparmor = json!({"context_available":true,"execution_envelope_available":false,"phases":{},"raw_turns":{"1":4,"2":3},"allocated_turns":{"1":10,"2":5}});
+        let landlock = json!({"context_available":true,"execution_envelope_available":true,"phases":{},"raw_turns":{"1":2},"allocated_turns":{"1":7}});
+        let html = render_context_comparison(Some(&apparmor), Some(&landlock));
+        assert!(html.contains("<td>1</td><td>4</td><td>10</td><td>2</td><td>7</td>"));
+        assert!(html.contains("<td>2</td><td>3</td><td>5</td><td>0</td><td>0</td>"));
+        assert!(html.contains("Neither establishes causal ownership"));
+        assert!(html.contains("AppArmor allocation: partial: execution envelope unavailable"));
+        assert!(html.contains("Landlock allocation: execution envelope verified"));
+        let unavailable = json!({"phases":{"clock-or-context-unavailable":1},"raw_turns":{},"allocated_turns":{}});
+        let html = render_context_comparison(Some(&apparmor), Some(&unavailable));
+        assert!(
+            html.contains(
+                "<td>1</td><td>4</td><td>10</td><td>Unavailable</td><td>Unavailable</td>"
+            )
         );
+        assert!(render_context_comparison(None, Some(&unavailable)).is_empty());
+        let wrong_clock =
+            json!({"phases":{"clock-unavailable":1},"raw_turns":{"1":4},"allocated_turns":{"1":4}});
+        assert!(
+            render_context_comparison(Some(&wrong_clock), Some(&landlock))
+                .contains("<td>Unavailable</td><td>Unavailable</td>")
+        );
+        let empty_verified =
+            json!({"context_available":true,"phases":{},"raw_turns":{},"allocated_turns":{}});
+        assert!(
+            render_context_comparison(Some(&apparmor), Some(&empty_verified))
+                .contains("<td>1</td><td>4</td><td>10</td><td>0</td><td>0</td>")
+        );
+        let empty_unverified =
+            json!({"context_available":false,"phases":{},"raw_turns":{},"allocated_turns":{}});
+        assert!(
+            render_context_comparison(Some(&apparmor), Some(&empty_unverified)).contains(
+                "<td>1</td><td>4</td><td>10</td><td>Unavailable</td><td>Unavailable</td>"
+            )
+        );
+        assert!(html.contains("different observation surfaces"));
     }
 
     #[test]
-    fn candidate_page_normalizes_only_with_verified_clock_and_keeps_raw_evidence() {
-        use crate::measurements::turns::Boundaries;
-        let root = std::env::temp_dir().join(format!(
-            "asb-landlock-candidate-page-{}",
-            crate::tools::runtime::unique_id()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let clock = crate::measurements::turns::KernelMonotonicClock::from_recorded_domain(
-            "a".repeat(64),
-            1,
-            0,
+    fn landlock_detail_page_links_json_and_labels_candidate_partition() {
+        use sha2::{Digest, Sha256};
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-context-page-")
+                .unwrap();
+        let details = root.join("landlock-candidate-details");
+        fs::create_dir(&details).unwrap();
+        let encoded = serde_json::to_vec(&json!({"schema_version":1,"events":[{"id":1}]})).unwrap();
+        fs::write(details.join("page-00001.json"), &encoded).unwrap();
+        let manifest = json!({"schema_version":1,"directory":"landlock-candidate-details","events":1,"detail_bytes":encoded.len(),"pages":[{"file":"page-00001.json","count":1,"sha256":format!("{:x}", Sha256::digest(&encoded))}]});
+        write_landlock_detail_pages(&root, 0, "candidate", &root, &manifest, false).unwrap();
+        let html = fs::read_to_string(root.join("landlock-candidate-0-0.html")).unwrap();
+        assert!(html.contains("href=\"landlock-candidate-0-0-attribution.json\""));
+        let data: Value = serde_json::from_slice(
+            &fs::read(root.join("landlock-candidate-0-0-attribution.json")).unwrap(),
         )
         .unwrap();
-        let candidate = json!({"id":1,"entry_kernel_ns":100,"exit_kernel_ns":200});
+        assert_eq!(data["events"][0]["partition"], "candidate");
+        assert!(data["events"][0]["context"].is_null());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn landlock_candidate_page_uses_verified_nonzero_clock_offset() {
+        use sha2::{Digest, Sha256};
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-clock-page-")
+                .unwrap();
+        let details = root.join("landlock-candidate-details");
+        fs::create_dir(&details).unwrap();
+        let boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":1,"kernel_monotonic_offset_nanos":0,"completed":true,"turn_end_events":1,"total_turns":1,"turns":[{"index":1,"start_ns":1000000050u64,"end_ns":1000000250u64}]});
         let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":1,"offset_nanos":0});
-        let boundaries: Boundaries = serde_json::from_value(json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":1,"kernel_monotonic_offset_nanos":0,"completed":true,"turn_end_events":1,"total_turns":1,"turns":[{"index":1,"start_ns":1000000050u64,"end_ns":1000000250u64}]})).unwrap();
-        std::fs::write(
-            root.join("agent-turns.json"),
-            serde_json::to_vec(&boundaries).unwrap(),
+        let execution = json!({"schema_version":1,"status":"observed","scope":"controller-observed-execution-phase","clock":"CLOCK_MONOTONIC","root":null,"live_observations":0,"release_bound_ns":1000000000u64,"exit_bound_ns":1000000300u64,"phase_clock_begin":witness,"phase_clock_end":witness});
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        let encoded = serde_json::to_vec(&json!({"schema_version":1,"events":[{"id":1,"entry_kernel_ns":100,"exit_kernel_ns":200}]})).unwrap();
+        fs::write(details.join("page-00001.json"), &encoded).unwrap();
+        let manifest = json!({"schema_version":1,"directory":"landlock-candidate-details","events":1,"detail_bytes":encoded.len(),"pages":[{"file":"page-00001.json","count":1,"sha256":format!("{:x}", Sha256::digest(&encoded))}]});
+        write_landlock_detail_pages(&root, 0, "candidate", &root, &manifest, true).unwrap();
+        let data: Value = serde_json::from_slice(
+            &fs::read(root.join("landlock-candidate-0-0-attribution.json")).unwrap(),
         )
         .unwrap();
-        std::fs::write(root.join("execution-window.json"), serde_json::to_vec(&json!({"schema_version":1,"status":"observed","scope":"controller-observed-execution-phase","clock":"CLOCK_MONOTONIC","root":null,"live_observations":0,"release_bound_ns":1000000000u64,"exit_bound_ns":1000000300u64,"phase_clock_begin":witness,"phase_clock_end":witness})).unwrap()).unwrap();
-        let document = json!({"turns":boundaries.turns});
-        let normalized = normalize_landlock_page_event(&candidate, Some(&clock));
-        assert_eq!(
-            landlock_lifecycle_association(Some(&document), &normalized).0,
-            "1"
-        );
-        assert_eq!(
-            landlock_lifecycle_association(
-                Some(&document),
-                &normalize_landlock_page_event(&candidate, None)
-            )
-            .0,
-            "Unavailable"
-        );
-        assert!(candidate.get("start_ns").is_none());
-        let manifest = crate::collectors::adapters::landlock::implementation::publish_turn_pages(
-            &root,
-            std::iter::once(candidate),
+        assert_eq!(data["events"][0]["context"]["turn"], 1);
+        write_landlock_detail_pages(&root, 1, "candidate", &root, &manifest, false).unwrap();
+        let data: Value = serde_json::from_slice(
+            &fs::read(root.join("landlock-candidate-1-0-attribution.json")).unwrap(),
         )
         .unwrap();
-        write_landlock_detail_pages(
-            &root,
-            0,
-            "candidate",
-            &root,
-            &manifest,
-            Some(&document),
-            true,
-        )
-        .unwrap();
-        let html = std::fs::read_to_string(root.join("landlock-candidate-0-0.html")).unwrap();
-        assert!(html.contains("<td>1</td><td>logical turn window</td>"));
-        write_landlock_detail_pages(
-            &root,
-            1,
-            "candidate",
-            &root,
-            &manifest,
-            Some(&document),
-            false,
-        )
-        .unwrap();
-        let html = std::fs::read_to_string(root.join("landlock-candidate-1-0.html")).unwrap();
-        assert!(html.contains("<td>Unavailable</td><td>Unavailable</td>"));
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(data["events"][0]["context"].is_null());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2596,7 +2768,16 @@ mod tests {
                 end_ns: 310,
             },
         ));
-        let windows = AppArmorPhaseWindows { raw, phase };
+        let timeline = crate::measurements::turns::ContextTimeline::new(
+            &raw,
+            phase.edge_attribution_envelope.clone(),
+        )
+        .unwrap();
+        let windows = AppArmorPhaseWindows {
+            raw,
+            phase,
+            timeline,
+        };
         let event = |start, end| serde_json::json!({"normalized_interval_ns":[start,end]});
         assert_eq!(
             windows.classify(&event(100, 200)),
@@ -2659,6 +2840,43 @@ mod tests {
         fs::write(root.join("agent-turns.json"), raw.to_string()).unwrap();
         fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
         assert!(AppArmorPhaseWindows::from_evidence(&root).is_some());
+        execution["scope"] = serde_json::json!("native-execution");
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        let native = AppArmorPhaseWindows::from_evidence(&root).unwrap();
+        assert_eq!(
+            native
+                .timeline
+                .classify(&native.raw.clock_domain, 110, 120)
+                .turn,
+            Some(1)
+        );
+        assert_eq!(
+            native
+                .timeline
+                .classify(&native.raw.clock_domain, 90, 95)
+                .turn,
+            None
+        );
+        let before = native.timeline.classify(&native.raw.clock_domain, 90, 95);
+        let after = native.timeline.classify(&native.raw.clock_domain, 201, 205);
+        assert_eq!(
+            (before.phase, before.allocated_turn),
+            ("before-first-turn", None)
+        );
+        assert_eq!(
+            (after.phase, after.allocated_turn),
+            ("after-last-turn", None)
+        );
+        let mut counts = ContextAccounting::default();
+        for context in [
+            &before,
+            &native.timeline.classify(&native.raw.clock_domain, 110, 120),
+            &after,
+        ] {
+            counts.observe(Some(context));
+        }
+        assert_eq!(counts.allocated_turns.get(&1), Some(&1));
+        execution["scope"] = serde_json::json!("controller-observed-execution-phase");
         execution["phase_clock_end"]["offset_seconds"] = serde_json::json!(1);
         fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
         assert!(AppArmorPhaseWindows::from_evidence(&root).is_none());
@@ -2695,7 +2913,7 @@ mod tests {
             fs::write(details.join(&name), &text).unwrap();
             pages.push(serde_json::json!({"file":name,"count":1,"sha256":format!("{:x}", Sha256::digest(text.as_bytes()))}));
         }
-        write_apparmor_detail_pages(&root, 0, &serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":pages}})).unwrap();
+        write_apparmor_detail_pages(&root, 0, &serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":pages,"events":3,"attribution":{"clock_unavailable":0}}})).unwrap();
         let index = fs::read_to_string(root.join("apparmor-details-0-index.html")).unwrap();
         assert!(index.contains("data-turns=\"\" data-audit-turns=\"\" data-unassigned-turns=\"\""));
         assert!(index.contains(
@@ -2795,6 +3013,7 @@ mod tests {
         assert!(index.contains("data-phase-turns=\"\""));
         let last = fs::read_to_string(root.join("apparmor-details-4-255.html")).unwrap();
         assert!(last.contains("href=\"apparmor-details-4-index.html\""));
+        assert!(last.contains("href=\"apparmor-details-4-255-attribution.json\""));
         assert!(last.contains("href=\"apparmor-details-4-254.html\""));
         fs::remove_dir_all(root).unwrap();
     }
@@ -2809,6 +3028,12 @@ mod tests {
         assert!(!root.join("apparmor-details-1-index.html").exists());
         let blocked = root.join("apparmor-details-1-index.html");
         fs::create_dir(&blocked).unwrap();
+        let accounting: Value = serde_json::from_slice(
+            &fs::read(root.join("apparmor-details-1-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(accounting["events"], 0);
+        assert_eq!(accounting["context_available"], false);
         let nonempty = serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":[{}]}});
         assert!(write_apparmor_detail_pages(&root, 1, &nonempty).is_err());
         fs::remove_dir_all(root).unwrap();
@@ -3121,8 +3346,9 @@ mod tests {
         ));
         std::fs::create_dir(&root).unwrap();
         let entries = vec![
-            json!({"partition":"assigned","event":{"turn":7,"fields":{"interfaces":["landlock_access_fs_read_file"]}}}),
-            json!({"partition":"assigned","event":{"turn":7,"fields":{"interfaces":["landlock_access_fs_read_file"]}}}),
+            json!({"partition":"assigned","event":{"turn":1,"start_ns":100,"end_ns":110,"fields":{"interfaces":["landlock_access_fs_read_file"]}}}),
+            json!({"partition":"assigned","event":{"turn":1,"start_ns":120,"end_ns":130,"fields":{"interfaces":["landlock_access_fs_read_file"]}}}),
+            json!({"partition":"assigned","event":{"turn":1,"start_ns":90,"end_ns":95,"fields":{"interfaces":["landlock_access_fs_write_file"]}}}),
             json!({"partition":"retained","event":{"turn":7,"fields":{"interfaces":["landlock_access_fs_write_file"]}}}),
         ];
         let manifest = crate::collectors::adapters::landlock::implementation::publish_turn_pages(
@@ -3130,9 +3356,43 @@ mod tests {
             entries.into_iter(),
         )
         .unwrap();
-        let summary = landlock_paged_turn_summaries(&root, &manifest, None).unwrap();
+        let raw: crate::measurements::turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200}]
+        }))
+        .unwrap();
+        let phase = raw.with_edge_attribution_envelope(Some(
+            crate::measurements::turns::EdgeAttributionEnvelope {
+                source: "asb-controller-execution-phase-v1".into(),
+                start_ns: 90,
+                end_ns: 210,
+            },
+        ));
+        let timeline = crate::measurements::turns::ContextTimeline::new(
+            &raw,
+            phase.edge_attribution_envelope.clone(),
+        )
+        .unwrap();
+        let windows = AppArmorPhaseWindows {
+            raw,
+            phase,
+            timeline,
+        };
+        let summary = landlock_paged_turn_summaries(&root, &manifest, &windows).unwrap();
+        let inline = vec![
+            json!({"turn":1,"start_ns":100,"end_ns":110,"fields":{"interfaces":["landlock_access_fs_read_file"]}}),
+            json!({"turn":1,"start_ns":90,"end_ns":95,"fields":{"interfaces":["landlock_access_fs_write_file"]}}),
+        ];
+        let inline_summary = landlock_inline_turn_summaries(&inline, &windows);
+        assert_eq!(inline_summary[&1].0, 1);
+        assert!(
+            !inline_summary[&1]
+                .1
+                .contains_key("landlock_access_fs_write_file")
+        );
         let operations =
-            json!({"status":"partial","semantic_operations":[{"turn":7,"kind":"filesystem.read"}]});
+            json!({"status":"partial","semantic_operations":[{"turn":1,"kind":"filesystem.read"}]});
         let html = render_landlock_turn_section(None, None, None, Some(&operations), Some(summary));
         assert!(html.contains("<code>filesystem.read</code>"));
         assert!(html.contains("<code>landlock_access_fs_read_file</code> (2)"));

@@ -4,9 +4,12 @@ use crate::install::{
     InstallResult, OperationContext, ProducerDirectory, Purpose, Recipe, make_executable,
     process::Capture,
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -30,6 +33,103 @@ const HELPER_SOURCE: &str = include_str!("../collectors/adapters/apparmor/core/a
 const PROFILE: &str =
     include_str!("../collectors/adapters/apparmor/core/asb-observe-complain.profile");
 const BTF_HEADER_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+const BINARY_LIMIT: u64 = 128 * 1024 * 1024;
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct BuildReceipt {
+    schema_version: u32,
+    source_sha256: String,
+    object_sha256: String,
+    helper_sha256: String,
+}
+
+fn source_digest(header: &str) -> String {
+    let mut digest = Sha256::new();
+    for source in [BPF_SOURCE, HELPER_SOURCE, INVENTORY, header] {
+        digest.update((source.len() as u64).to_le_bytes());
+        digest.update(source.as_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+fn binary_digest(path: &Path) -> Result<String, String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).map_err(|error| error.to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > BINARY_LIMIT {
+        return Err("collector binary is not a bounded nonempty regular file".into());
+    }
+    let mut reader = file.take(BINARY_LIMIT + 1);
+    let mut hash = Sha256::new();
+    let mut count = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let size = reader
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if size == 0 {
+            break;
+        }
+        count += size as u64;
+        if count > BINARY_LIMIT {
+            return Err("collector binary exceeds its size bound".into());
+        }
+        hash.update(&buffer[..size]);
+    }
+    if count == 0 {
+        return Err("collector binary is empty".into());
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn build_receipt(root: &Path, header: &str) -> Result<BuildReceipt, String> {
+    Ok(BuildReceipt {
+        schema_version: 1,
+        source_sha256: source_digest(header),
+        object_sha256: binary_digest(&root.join("apparmor_core.bpf.o"))?,
+        helper_sha256: binary_digest(&root.join("bin/apparmor-core"))?,
+    })
+}
+
+pub(crate) fn require_current_sources(root: &Path) -> Result<(), String> {
+    let expected_header =
+        hook_header(INVENTORY).map_err(|error| format!("AppArmor inventory: {error}"))?;
+    for (name, expected) in [
+        ("source/apparmor_core.bpf.c", BPF_SOURCE),
+        ("source/apparmor_core.c", HELPER_SOURCE),
+        ("apparmor_hooks.h", expected_header.as_str()),
+    ] {
+        let path = Path::new(name);
+        let parent = path
+            .parent()
+            .map_or_else(|| root.to_path_buf(), |p| root.join(p));
+        let filename = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or("invalid AppArmor source name")?;
+        let actual =
+            crate::compare::read_apparmor_evidence(&parent, filename, expected.len() as u64 + 1);
+        if actual.ok().as_deref() != Some(expected.as_bytes()) {
+            return Err(format!(
+                "The project-local AppArmor collector is stale or incomplete ({name} does not match this ASB build). Run `asb tool install apparmor-core` and retry. Existing captures are not modified."
+            ));
+        }
+    }
+    let receipt = crate::compare::read_apparmor_evidence(root, "build-receipt.json", 4096)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BuildReceipt>(&bytes).ok());
+    if receipt != build_receipt(root, &expected_header).ok() || receipt.is_none() {
+        return Err("The project-local AppArmor collector build receipt is missing, stale or does not match the installed binaries. Run `asb tool install apparmor-core` and retry; existing captures are not modified.".into());
+    }
+    Ok(())
+}
 
 fn identifier(value: &str) -> bool {
     !value.is_empty()
@@ -129,6 +229,11 @@ fn install(
     {
         return Err(Error::Input(missing("libbpf development headers")).into());
     }
+    let root = std::path::absolute(root).map_err(crate::io_error)?;
+    let destination = root.clone();
+    let stage = root.join(format!(".build-{}", super::runtime::unique_id()));
+    fs::create_dir(&stage).map_err(crate::io_error)?;
+    let root = stage.as_path();
     fs::create_dir_all(root.join("bin")).map_err(crate::io_error)?;
     fs::create_dir_all(root.join("source")).map_err(crate::io_error)?;
     fs::write(root.join("asb-observe-complain.profile"), PROFILE).map_err(crate::io_error)?;
@@ -215,13 +320,108 @@ fn install(
     }
     make_executable(&executable)?;
     owner.consume(scope.finish()?)?;
+    let receipt =
+        build_receipt(root, &hook_header(INVENTORY).map_err(Error::Input)?).map_err(Error::Io)?;
+    let source = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Input("AppArmor build path is not valid UTF-8".into()))
+    };
+    for (name, label) in [
+        ("source/apparmor_core.bpf.c", "AppArmor BPF source"),
+        ("source/apparmor_core.c", "AppArmor helper source"),
+        ("apparmor_hooks.h", "AppArmor hook header"),
+        ("asb-observe-complain.profile", "AppArmor profile"),
+        ("vmlinux.h", "AppArmor kernel header"),
+        ("apparmor_core.bpf.o", "AppArmor BPF object"),
+    ] {
+        let target = destination.join(name);
+        fs::create_dir_all(target.parent().expect("AppArmor target parent"))
+            .map_err(crate::io_error)?;
+        crate::install::install_source_bounded_in(
+            context,
+            &source(&root.join(name))?,
+            &target,
+            label,
+            BINARY_LIMIT,
+        )?;
+    }
+    fs::create_dir_all(destination.join("bin")).map_err(crate::io_error)?;
+    crate::install::install_executable_source_in(
+        context,
+        &source(&executable)?,
+        &destination.join("bin/apparmor-core"),
+        "AppArmor collector helper",
+    )?;
+    crate::evidence::write_json(&destination.join("build-receipt.json"), &receipt)
+        .map_err(Error::Io)?;
+    require_current_sources(&destination).map_err(Error::Io)?;
+    fs::remove_dir_all(&stage).map_err(crate::io_error)?;
     progress(100, crate::install::ProgressStage::Ready);
-    Ok(executable)
+    Ok(destination.join("bin/apparmor-core"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_collector_source_requires_reinstall() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-source-version-")
+                .unwrap();
+        fs::create_dir(root.join("source")).unwrap();
+        assert!(
+            require_current_sources(&root)
+                .unwrap_err()
+                .contains("asb tool install apparmor-core")
+        );
+        fs::write(root.join("source/apparmor_core.bpf.c"), BPF_SOURCE).unwrap();
+        fs::write(root.join("source/apparmor_core.c"), HELPER_SOURCE).unwrap();
+        fs::write(
+            root.join("apparmor_hooks.h"),
+            hook_header(INVENTORY).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        fs::write(root.join("apparmor_core.bpf.o"), b"new object").unwrap();
+        fs::write(root.join("bin/apparmor-core"), b"new helper").unwrap();
+        assert!(require_current_sources(&root).is_err());
+        let receipt = build_receipt(&root, &hook_header(INVENTORY).unwrap()).unwrap();
+        crate::evidence::write_json(&root.join("build-receipt.json"), &receipt).unwrap();
+        assert!(require_current_sources(&root).is_ok());
+        fs::write(root.join("apparmor_core.bpf.o"), b"old object").unwrap();
+        assert!(require_current_sources(&root).is_err());
+        fs::write(root.join("apparmor_core.bpf.o"), b"new object").unwrap();
+        fs::write(root.join("bin/apparmor-core"), b"old helper").unwrap();
+        assert!(require_current_sources(&root).is_err());
+        fs::write(root.join("bin/apparmor-core"), b"new helper").unwrap();
+        assert!(require_current_sources(&root).is_ok());
+        fs::write(root.join("source/apparmor_core.bpf.c"), "outdated").unwrap();
+        assert!(
+            require_current_sources(&root)
+                .unwrap_err()
+                .contains("stale or incomplete")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let source = root.join("source/apparmor_core.bpf.c");
+            fs::remove_file(&source).unwrap();
+            symlink("/dev/zero", &source).unwrap();
+            assert!(require_current_sources(&root).is_err());
+            fs::remove_file(&source).unwrap();
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&source)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(require_current_sources(&root).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn inventory_generates_exact_shared_table() {

@@ -6,11 +6,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef ASB_FALLBACK_SELECTION_TEST
 #include <time.h>
 #include <unistd.h>
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
+#endif
 
 #define MAGIC 0x41534c4cU
 #define VERSION 1U
@@ -18,6 +20,26 @@
 #define HOOK_COUNT 33U
 #define FALLBACK_COUNT 4U
 #define MAX_LINKS (5U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
+
+/* Try every available subset in descending size. Four optional probes bound
+ * this to sixteen loads, including the direct-only object. */
+static unsigned fallback_candidates(unsigned available, unsigned size, unsigned previous) {
+  for (unsigned mask = previous; mask-- > 0;) {
+    if ((mask & ~available) != 0) continue;
+    unsigned count = 0;
+    for (unsigned bits = mask; bits; bits >>= 1) count += bits & 1U;
+    if (count == size) return mask;
+  }
+  return 1U << FALLBACK_COUNT;
+}
+
+static unsigned fallback_next(unsigned available, unsigned mask, unsigned *size) {
+  unsigned next = fallback_candidates(available, *size, mask);
+  if (next != (1U << FALLBACK_COUNT) || !*size) return next;
+  return fallback_candidates(available, --*size, 1U << FALLBACK_COUNT);
+}
+
+#ifndef ASB_FALLBACK_SELECTION_TEST
 
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; } __attribute__((packed));
@@ -206,22 +228,24 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   if (!owner_tracking)
     states[21].status = HOOK_UNSUPPORTED;
   btf__free(btf);
-  /* If an optional probe rejects the whole object, retry from a fresh object
-   * with fallbacks removed one at a time; direct probes are never disabled. */
+  unsigned available = 0;
+  for (size_t index = 0; index < FALLBACK_COUNT; index++)
+    if (states[27 + index].fallback == FALLBACK_ATTACHED) available |= 1U << index;
+  unsigned mask = available;
+  unsigned size = 0;
+  for (unsigned bits = available; bits; bits >>= 1) size += bits & 1U;
   for (;;) {
+    for (size_t index = 0; index < FALLBACK_COUNT; index++)
+      if (available & (1U << index))
+        states[27 + index].fallback = mask & (1U << index) ? FALLBACK_ATTACHED : FALLBACK_LOAD_FAILED;
     instance->object = bpf_object__open_file(path, NULL);
     if (!instance->object || libbpf_get_error(instance->object)) { instance->object = NULL; mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1; }
     if (!configure_autoload(instance->object, states, owner_tracking) && !bpf_object__load(instance->object)) break;
     bpf_object__close(instance->object);
     instance->object = NULL;
-    size_t index;
-    for (index = 0; index < FALLBACK_COUNT; index++) {
-      if (states[27 + index].fallback == FALLBACK_ATTACHED) {
-        states[27 + index].fallback = FALLBACK_LOAD_FAILED;
-        break;
-      }
-    }
-    if (index == FALLBACK_COUNT) { mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1; }
+    unsigned next = fallback_next(available, mask, &size);
+    if (next == (1U << FALLBACK_COUNT)) { mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1; }
+    mask = next;
   }
   if (seed(instance->object, root, base, minimum)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
   const char *lifecycle[] = { "landlock_admit_fork", "landlock_admit_exec", "landlock_release_exit" };
@@ -337,3 +361,4 @@ fail:
   close_instance(&instance);
   return 1;
 }
+#endif

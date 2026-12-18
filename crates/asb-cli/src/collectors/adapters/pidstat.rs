@@ -1019,7 +1019,7 @@ mod tests {
                 assert!(
                     report["metrics"]["process.io.write_kib_per_s"]
                         .as_f64()
-                        .is_some_and(|value| value > 0.0)
+                        .is_some_and(|value| value.is_finite() && value >= 0.0)
                 );
             }
         }

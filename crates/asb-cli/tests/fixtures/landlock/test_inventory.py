@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -201,6 +202,49 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         document = (CORE.parent / "landlock_core.c").read_text()
         self.assertIn("return fflush(stdout) == 0 ? 0 : -1;", document)
         self.assertNotIn("if (emit(3, &total, sizeof(total))) goto fail;\n  fflush(stdout);", document)
+
+    def test_core_fallback_selection_retains_maximal_loadable_subset(self):
+        # Compile and exercise the same bounded selector used by the reader.
+        harness = self.source / "selection.c"
+        harness.write_text('''
+#define ASB_FALLBACK_SELECTION_TEST
+#include "landlock_core.c"
+#include <assert.h>
+
+static unsigned bits(unsigned value) {
+  unsigned count = 0;
+  for (; value; value >>= 1) count += value & 1U;
+  return count;
+}
+int main(void) {
+  for (unsigned available = 0; available < 16; available++) {
+    unsigned seen = 0, mask = available, size = bits(available), previous = 4;
+    do {
+      assert(!(mask & ~available));
+      assert(!(seen & (1U << mask)));
+      assert(bits(mask) <= previous);
+      previous = bits(mask);
+      seen |= 1U << mask;
+      mask = fallback_next(available, mask, &size);
+    } while (mask != 16);
+    for (unsigned candidate = 0; candidate < 16; candidate++)
+      assert(!!(seen & (1U << candidate)) == !(candidate & ~available));
+  }
+  /* If only the last probe fails, retain all three earlier probes. */
+  unsigned mask = 15, size = 4;
+  while (mask != 16 && (mask & 8)) mask = fallback_next(15, mask, &size);
+  assert(mask == 7);
+  /* Incompatible pairs retain a maximum-sized compatible set. */
+  mask = 15; size = 4;
+  while (mask != 16 && (mask & 3) == 3) mask = fallback_next(15, mask, &size);
+  assert(mask != 16 && bits(mask) == 3);
+  return 0;
+}
+''')
+        binary = self.source / "selection"
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(CORE.parent),
+                        str(harness), "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
 
     def test_core_fexit_matrix_has_target_accurate_return_slots(self):
         document = CORE.read_text()
