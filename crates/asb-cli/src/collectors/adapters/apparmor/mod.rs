@@ -551,7 +551,7 @@ impl CollectorAdapter for AppArmorCollector {
             state.timing_partition = Some(counter.partition);
         }
         state.reason = Some(format!(
-            "All {} captured hook and audit details are stored in paged evidence; full-stream hook counts are time-window observations, not causal ownership. Process lineage does not prove causal ownership. Object-lifecycle coverage remains unqualified.",
+            "All {} retained hook and audit details are stored in paged evidence; shutdown completeness is unproven. Counts are time-window observations, not causal ownership. Process lineage does not prove causal ownership. Object-lifecycle coverage remains unqualified.",
             detail.total
         ));
         let candidate_rules = stream

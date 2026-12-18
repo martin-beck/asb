@@ -2048,7 +2048,7 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         ),
         1,
     );
-    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Agent turn measurements</h1><p>Complete same-clock observations inside raw lifecycle turns are exclusive per-turn evidence. A collector explicitly opted into phase enrichment can additionally attribute first and final edge observations inside a validated controller/adapter outer envelope; raw lifecycle turns are never rewritten. Crossing and interior-gap evidence remains retained without invented allocation; missing values are unavailable.</p></header>");
+    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Agent turn measurements</h1><p>Same-clock records inside raw lifecycle turns provide temporal evidence, not causal ownership. AppArmor and Landlock shutdown completeness is unproven; their counts describe retained observations only, and zero does not establish absence of activity. A collector explicitly opted into phase enrichment can additionally attribute first and final edge observations inside a validated controller/adapter outer envelope; raw lifecycle turns are never rewritten. Crossing and interior-gap evidence remains retained without invented allocation; missing values are unavailable.</p></header>");
     if landlock_report_file(prepared).is_some() {
         html.push_str(
             "<section><a href=\"landlock-analysis-report.html\">Interface analysis</a></section>",
