@@ -72,10 +72,13 @@ int main(int argc, char **argv) {
     struct failure_counts failures = {0};
     if (bpf_map_update_elem(map, &key, &state, BPF_ANY) || control(fd, 2, 1)) return 7;
     syscall(SYS_getpgid, 0);
-    if (control(fd, 1, 0) || bpf_map_lookup_elem(map, &key, &state)) return 8;
-    if (state != (CLOSED | (1ULL << 32))) return 9;
+    /* Hold one admission across close; reopen must fail until it finishes. */
+    if (control(fd, 5, 1ULL << 32) || control(fd, 1, 0) || bpf_map_lookup_elem(map, &key, &state)) return 8;
+    if (state != (CLOSED | (1ULL << 32) | 1) || control(fd, 2, 2) != 2) return 9;
     /* A callback that loaded the old epoch before closure must fail its CAS. */
     if (control(fd, 4, 1ULL << 32) != 5) return 17;
+    if (control(fd, 6, 0) || bpf_map_lookup_elem(map, &key, &state)) return 26;
+    if (state != (CLOSED | (1ULL << 32))) return 27;
     syscall(SYS_getpgid, 0);
     if (control(fd, 3, 42)) return 10;
     if (control(fd, 2, 2)) return 14;
