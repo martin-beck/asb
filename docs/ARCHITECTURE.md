@@ -16,6 +16,8 @@ post-execution adapter evidence, not an interprocess barrier or proof that a
 kernel event belongs to a tool. A missing terminal callback (including an agent
 crash), malformed markers, or a mismatch is published as unavailable; partial
 but valid marker streams retain their explicit incomplete and loss fields.
+Marker publication is best-effort; a publication failure emits a warning and
+leaves this optional evidence unavailable without failing turn measurements.
 
 Landlock CO-RE observations retain the distinction between direct
 implementation hooks and optional generic security-dispatcher fallback probes.

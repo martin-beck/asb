@@ -1048,19 +1048,24 @@ pub(crate) fn publish(
     let semantic_markers = state.semantic_markers.clone();
     let proxy_call_key = state.proxy_call_key;
     drop(state);
-    if let Some(markers) = &semantic_markers.filter(|markers| {
+    let marker_publication = if let Some(markers) = &semantic_markers.filter(|markers| {
         markers.valid()
             && raw_boundaries
                 .as_ref()
                 .is_some_and(|boundaries| markers.reconciles(boundaries))
     }) {
-        super::write_json(&session.dir.join("agent-semantic-markers.json"), markers)?;
+        super::write_json(&session.dir.join("agent-semantic-markers.json"), markers)
     } else {
         super::write_json(
             &session.dir.join("agent-semantic-markers.json"),
             &serde_json::json!({"schema_version":1,"status":"unavailable",
                 "reason":"adapter markers are absent, invalid, or inconsistent with turn evidence"}),
-        )?;
+        )
+    };
+    if marker_publication.is_err() {
+        eprintln!(
+            "ASB: optional semantic marker evidence could not be published; turn measurements continue without it"
+        );
     }
     let Some(raw_boundaries) = raw_boundaries else {
         super::write_json(
@@ -1632,6 +1637,20 @@ fn offset_ns(evidence: &MonotonicClockEvidence) -> Option<i128> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn optional_marker_publication_failure_does_not_fail_turn_reporting() {
+        use super::*;
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-markers-blocked-")
+            .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        std::fs::create_dir(dir.join("agent-semantic-markers.json")).unwrap();
+        session.state::<State>().borrow_mut().boundaries = Some(boundaries());
+        publish(&mut session, Some(2), &[]).unwrap();
+        assert!(dir.join("agent-semantic-markers.json").is_dir());
+        assert!(dir.join("agent-turns.json").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn optional_semantic_markers_publish_only_after_turn_reconciliation() {
         use super::*;
