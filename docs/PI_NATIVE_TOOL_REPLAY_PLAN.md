@@ -41,6 +41,13 @@ connections through those Docker networks, but does not by itself prove that
 all tools were captured, that all filesystem effects are covered, or that a
 configured loopback service cannot itself reach another network.
 
+For successful built-in provider replays, the private replay-success receipt
+also carries bounded counts of requests received by the tape proxy and calls
+to its upstream-fetch path. Missing or malformed counters are unavailable,
+not zero. These application-path counters do not observe proxy descendants,
+kernel network activity or any external proxy, and cannot prove that replay
+was offline. Failed or incomplete replays do not publish a success receipt.
+
 Snapshot replay also attempts to write `replay-network-evidence.json` to the
 private attempt artifacts. It records the initial Docker topology and a
 bounded, best-effort query for Docker network attachment events during the

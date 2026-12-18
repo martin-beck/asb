@@ -1663,6 +1663,35 @@ impl Scratch {
             directory.unwrap_or_else(|| self.path.parent().unwrap_or_else(|| Path::new(".")));
         prepare_receipt_directory(directory)?;
         let destination = directory.join(format!("{}.replay-success.json", name.to_string_lossy()));
+        let network = progress
+            .get("network_observation")
+            .and_then(|value| {
+                let requests = value.get("requests")?.as_u64()?;
+                let upstream = value.get("upstream_fetch_attempts")?.as_u64()?;
+                let saturated = value.get("saturated")?.as_bool()?;
+                if requests > 9_007_199_254_740_991 || upstream > 9_007_199_254_740_991 {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "status": "partial",
+                    "scope": "embedded-llmtape-proxy-application-path-only",
+                    "requests": requests,
+                    "upstream_fetch_attempts": upstream,
+                    "counter_saturated": saturated,
+                    "proxy_descendants_and_kernel_activity": "unobserved",
+                    "external_proxy_and_provider": "unobserved",
+                    "offline_proof": false,
+                }))
+            })
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "status":"unavailable",
+                    "scope":"embedded-llmtape-proxy-application-path-only",
+                    "requests":null,"upstream_fetch_attempts":null,
+                    "proxy_descendants_and_kernel_activity":"unobserved",
+                    "external_proxy_and_provider":"unobserved","offline_proof":false,
+                })
+            });
         let receipt = serde_json::json!({
             "schema_version": 1,
             "kind": "provider-replay-consumption",
@@ -1671,6 +1700,7 @@ impl Scratch {
             "rejected": rejected,
             "ignored_mismatches": ignored,
             "unrequested_optional_probes": omitted,
+            "network_observation": network,
         });
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -2559,7 +2589,13 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
             serde_json::json!({
                 "schema_version":1,"kind":"provider-replay-consumption","consumed":1,"total":1,
-                "rejected":0,"ignored_mismatches":0,"unrequested_optional_probes":0
+                "rejected":0,"ignored_mismatches":0,"unrequested_optional_probes":0,
+                "network_observation":{
+                    "status":"partial","scope":"embedded-llmtape-proxy-application-path-only",
+                    "requests":1,"upstream_fetch_attempts":0,"counter_saturated":false,
+                    "proxy_descendants_and_kernel_activity":"unobserved",
+                    "external_proxy_and_provider":"unobserved","offline_proof":false
+                }
             })
         );
         assert!(!String::from_utf8_lossy(&bytes).contains("work in"));
@@ -2746,6 +2782,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(destination).unwrap(), "existing");
         drop(scratch);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_network_observation_is_optional_and_content_free() {
+        for network in [
+            serde_json::json!({"requests":3,"upstream_fetch_attempts":0,"saturated":false,"secret":"do not retain"}),
+            serde_json::json!({"requests":"bad","upstream_fetch_attempts":0,"saturated":false}),
+        ] {
+            let root = test_root();
+            let scratch = super::Scratch::create(&root).unwrap();
+            let progress = serde_json::json!({"schema_version":2,"consumed":1,"total":1,
+                "rejected":0,"ignored_mismatches":0,"unrequested_optional_probes":0,
+                "network_observation":network});
+            let receipt = scratch.retain_replay_success(&progress, None).unwrap();
+            let text = std::fs::read_to_string(&receipt).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(!text.contains("do not retain"));
+            assert_eq!(value["network_observation"]["offline_proof"], false);
+            if network["requests"].is_number() {
+                assert_eq!(value["network_observation"]["requests"], 3);
+                assert_eq!(value["network_observation"]["upstream_fetch_attempts"], 0);
+            } else {
+                assert_eq!(value["network_observation"]["status"], "unavailable");
+                assert!(value["network_observation"]["requests"].is_null());
+            }
+            drop(scratch);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

@@ -741,6 +741,12 @@ function promoteProgressedCandidates(sequence) {
 // advance the cursor. Delivery itself is also outside the lock.
 let replayCommitPending = null;
 let replayCommitWaiters = 0;
+// Diagnostic counters only. A replay receipt cannot establish kernel egress.
+const networkObservation = { requests: 0, upstream_fetch_attempts: 0, saturated: false };
+function observeNetwork(key) {
+  if (networkObservation[key] >= Number.MAX_SAFE_INTEGER) networkObservation.saturated = true;
+  else networkObservation[key] += 1;
+}
 const progressPath = `${cassette}.progress.json`;
 function writeProgress() {
   if (mode === "replay") {
@@ -749,6 +755,7 @@ function writeProgress() {
       consumed: cursor,
       total: interactions.length,
       rejected,
+      network_observation: networkObservation,
       ignored_mismatches: ignoredMismatchCount,
       ...(discoveryPath ? {normalizer_exploration: {progressed:discoveredNormalizers.filter(candidate => candidate.progressed).length, progressed_sequences:discoveredNormalizers.filter(candidate => candidate.progressed).map(candidate => candidate.sequence), promoted:discoveryStorePromoted, failures:discoveryStoreFailures, catalog_failures:discoveryCatalogFailures, limit_reached:discoveryLimitReached}} : {}),
       unrequested_optional_probes: deferredProbes.length,
@@ -1234,6 +1241,7 @@ async function handle(request, response, recording) {
   delete forwardedHeaders.host;
   delete forwardedHeaders.connection;
   delete forwardedHeaders["content-length"];
+  observeNetwork("upstream_fetch_attempts");
   const upstreamResponse = await networkFetch(target, {
     method: recordedRequest.method,
     headers: forwardedHeaders,
@@ -1281,6 +1289,7 @@ async function handle(request, response, recording) {
 }
 
 const server = http.createServer((request, response) => {
+  observeNetwork("requests");
   const observation = requestTracing.begin();
   let observationSettled = false;
   const settleObservation = (reason) => {
