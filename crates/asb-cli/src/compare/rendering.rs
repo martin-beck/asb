@@ -1162,6 +1162,13 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     "<p><strong>Raw capture verification:</strong> {}</p>",
                     escape(explanation)
                 ));
+                if turn_document.is_some_and(|turns| {
+                    turns["phase_enrichment_applies_to"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item == "landlock"))
+                }) {
+                    html.push_str("<p><strong>Legacy phase-enriched evidence:</strong> recorded turn assignments can include startup or teardown outside raw logical turns. Shared temporal context does not establish causal ownership.</p>");
+                }
             }
             let turn_collector = landlock_turn_collector(document);
             let failed = matches!(document["status"].as_str(), Some("failed" | "unavailable"));
@@ -1325,7 +1332,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     .as_u64()
                     .or_else(|| typed_events.map(|turns| turns.len() as u64));
                 if let Some(count) = count {
-                    html.push_str(&format!("<p>Exclusively attributed completed-turn events: {count}. See agent-turn-report.html for per-turn and retained boundary evidence.</p>"));
+                    html.push_str(&format!("<p>Events assigned to the recorded turn windows: {count}. See agent-turn-report.html for the window scope and retained boundary evidence; temporal assignment does not establish causal ownership.</p>"));
                 }
             }
         }
@@ -1591,7 +1598,7 @@ fn render_landlock_turn_section(
             .as_array()
             .map(Vec::len);
         if let (Some(assigned), Some(unassigned)) = (assigned, unassigned) {
-            html.push_str(&format!("<p>Provider cassette call identity links: {assigned} linked to Pi tool-result turns, {unassigned} unassigned. A matching identity does not establish replay-time provider delivery or causation; native replay may supply the tool result independently.</p>"));
+            html.push_str(&format!("<p>Provider cassette call identity links: {assigned} linked to adapter tool-result turns, {unassigned} unassigned. A matching identity does not establish replay-time provider delivery or causation; native replay may supply the tool result independently.</p>"));
         }
     }
     html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Provider cassette identity links</th><th>Landlock events</th><th>Landlock-restrictable elements</th><th>AppArmor audit attempts (time window)</th><th>AppArmor retained events</th><th>AppArmor rule candidates</th></tr></thead><tbody>");
@@ -2649,6 +2656,37 @@ mod tests {
     }
 
     #[test]
+    fn landlock_candidate_page_uses_verified_nonzero_clock_offset() {
+        use sha2::{Digest, Sha256};
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-clock-page-")
+                .unwrap();
+        let details = root.join("landlock-candidate-details");
+        fs::create_dir(&details).unwrap();
+        let boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":1,"kernel_monotonic_offset_nanos":0,"completed":true,"turn_end_events":1,"total_turns":1,"turns":[{"index":1,"start_ns":1000000050u64,"end_ns":1000000250u64}]});
+        let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":1,"offset_nanos":0});
+        let execution = json!({"schema_version":1,"status":"observed","scope":"controller-observed-execution-phase","clock":"CLOCK_MONOTONIC","root":null,"live_observations":0,"release_bound_ns":1000000000u64,"exit_bound_ns":1000000300u64,"phase_clock_begin":witness,"phase_clock_end":witness});
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        let encoded = serde_json::to_vec(&json!({"schema_version":1,"events":[{"id":1,"entry_kernel_ns":100,"exit_kernel_ns":200}]})).unwrap();
+        fs::write(details.join("page-00001.json"), &encoded).unwrap();
+        let manifest = json!({"schema_version":1,"directory":"landlock-candidate-details","events":1,"detail_bytes":encoded.len(),"pages":[{"file":"page-00001.json","count":1,"sha256":format!("{:x}", Sha256::digest(&encoded))}]});
+        write_landlock_detail_pages(&root, 0, "candidate", &root, &manifest, true).unwrap();
+        let data: Value = serde_json::from_slice(
+            &fs::read(root.join("landlock-candidate-0-0-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["events"][0]["context"]["turn"], 1);
+        write_landlock_detail_pages(&root, 1, "candidate", &root, &manifest, false).unwrap();
+        let data: Value = serde_json::from_slice(
+            &fs::read(root.join("landlock-candidate-1-0-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(data["events"][0]["context"].is_null());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn legacy_landlock_verification_warning_explains_missing_identity_binding() {
         let explanation = landlock_verification_explanation("legacy-unbound");
         assert!(explanation.contains("no collection-time capture digest"));
@@ -3273,7 +3311,7 @@ mod tests {
         let summaries = landlock_turn_summaries(None, None, None, Some(&document));
         assert_eq!(summaries[0].proxy_links, 1);
         let html = render_landlock_turn_section(None, None, None, Some(&document), None);
-        assert!(html.contains("1 linked to Pi tool-result turns, 1 unassigned"));
+        assert!(html.contains("1 linked to adapter tool-result turns, 1 unassigned"));
         assert!(html.contains("does not establish replay-time provider delivery or causation"));
         assert!(html.contains("<th>Provider cassette identity links</th>"));
     }

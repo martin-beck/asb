@@ -293,6 +293,25 @@ pub(crate) fn verify_report_details(
         .or_else(|| boundaries.edge_attribution_envelope.clone());
     let phase = boundaries.with_edge_attribution_envelope(envelope.clone());
     phase.validate(Some(boundaries.total_turns))?;
+    let phase_collectors = document["phase_enrichment_applies_to"]
+        .as_array()
+        .ok_or("Landlock phase attribution scope is missing or malformed")?;
+    let legacy_phase_attribution = phase_collectors.iter().any(|item| item == "landlock");
+    match document.get("landlock_turn_attribution") {
+        None => {} // Retained schema-1 documents recorded their choice in the scope list.
+        Some(value) if value == "raw-logical-v1" && !legacy_phase_attribution => {}
+        _ => {
+            return Err(
+                "Landlock turn attribution mode conflicts with recorded phase scope".into(),
+            );
+        }
+    }
+    let logical = boundaries.with_edge_attribution_envelope(None);
+    let attribution = if legacy_phase_attribution {
+        &phase
+    } else {
+        &logical
+    };
     if document["clock_domain"] != boundaries.clock_domain
         || document["collectors"]["landlock"]["source_evidence"]["clock_domain"]
             != boundaries.clock_domain
@@ -302,9 +321,6 @@ pub(crate) fn verify_report_details(
             != json!(boundaries.edge_attribution_envelope)
         || document["controller_execution_envelope"] != json!(controller)
         || document["attribution_edge_envelope"] != json!(envelope)
-        || !document["phase_enrichment_applies_to"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item == "landlock"))
     {
         return Err("Landlock turn windows, envelope or clock evidence differs from independently recorded boundaries".into());
     }
@@ -342,12 +358,12 @@ pub(crate) fn verify_report_details(
             };
             let expected = if partition == "assigned" {
                 usage
-                    .turn_event(event.sequence, &inventory, &clock, &phase)?
+                    .turn_event(event.sequence, &inventory, &clock, attribution)?
                     .map(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
                     .transpose()?
             } else {
                 usage
-                    .retained_turn_event(event.sequence, &inventory, &clock, &phase)?
+                    .retained_turn_event(event.sequence, &inventory, &clock, attribution)?
                     .map(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
                     .transpose()?
             };
@@ -431,7 +447,7 @@ pub(crate) fn verify_report_details(
                 let verified = core_protocol::visit(BufReader::new(&mut raw), |event| {
                     if let Some(usage) = event.usage(&inventory)?
                         && let Some(value) =
-                            usage.turn_event(event.sequence, &inventory, &clock, &phase)?
+                            usage.turn_event(event.sequence, &inventory, &clock, attribution)?
                     {
                         visit(serde_json::to_value(value).map_err(|error| error.to_string())?)?;
                     }
@@ -561,6 +577,26 @@ mod tests {
         assert_eq!(
             verify_report_details(&root, &analysis, Some(&document)).unwrap(),
             "legacy-unbound"
+        );
+        let mut logical_document = document.clone();
+        logical_document["landlock_turn_attribution"] = json!("raw-logical-v1");
+        logical_document["phase_enrichment_applies_to"] = json!([]);
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&logical_document)).unwrap(),
+            "legacy-unbound"
+        );
+        logical_document["phase_enrichment_applies_to"] = json!(["landlock"]);
+        assert!(
+            verify_report_details(&root, &analysis, Some(&logical_document))
+                .unwrap_err()
+                .contains("conflicts")
+        );
+        logical_document["phase_enrichment_applies_to"] = json!([]);
+        logical_document["landlock_turn_attribution"] = json!("unrecognized");
+        assert!(
+            verify_report_details(&root, &analysis, Some(&logical_document))
+                .unwrap_err()
+                .contains("conflicts")
         );
         let mut changed = document.clone();
         changed["collectors"]["landlock"]["events"][0]["turn"] = json!(2);

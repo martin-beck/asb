@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, openSync, fsyncSync, closeSync, renameSync } from 'node:fs';
 import { dirname } from 'node:path';
 
@@ -52,11 +52,16 @@ function toolKind(name) {
   return 'tool.call';
 }
 
-export function createTurnObserver(destination, clock = clockEvidence, now = () => process.hrtime.bigint()) {
+export function createTurnObserver(destination, clock = clockEvidence, now = () => process.hrtime.bigint(), keyText) {
   const evidence = clock();
   let root, active, valid = true, ended = false, finishes = 0;
   const turns = [], operations = [];
+  const key = /^[0-9a-f]{64}$/.test(keyText || '') ? Buffer.from(keyText, 'hex') : undefined;
   const completedTools = new Set();
+  function callDigest(id) {
+    if (!key || typeof id !== 'string' || Buffer.byteLength(id, 'utf8') === 0 || Buffer.byteLength(id, 'utf8') > 256) return undefined;
+    return createHmac('sha256', key).update(id, 'utf8').digest('hex');
+  }
   const timestamp = () => {
     const value = now();
     if (value <= 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('invalid timestamp');
@@ -107,7 +112,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       if (!active || part.messageID !== active.message) throw new Error('tool outside a step');
       if (['completed', 'error'].includes(part.state?.status)) {
         active.pending.delete(part.id);
-        active.tools.set(part.id, toolKind(part.tool));
+        active.tools.set(part.id, {kind:toolKind(part.tool), digest:callDigest(part.callID)});
         completedTools.add(part.id);
       } else if (['pending', 'running'].includes(part.state?.status)) {
         if (active.tools.has(part.id)) throw new Error('tool result regressed');
@@ -124,7 +129,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       operations.push({id, turn:index, parent:null, kind:'agent.turn', source});
       operations.push({id:`${id}-model`, turn:index, parent:id, kind:'model.response', source});
       let ordinal = 0;
-      for (const kind of active.tools.values()) operations.push({id:`${id}-tool-${++ordinal}`, turn:index, parent:id, kind, source});
+      for (const {kind, digest} of active.tools.values()) operations.push({id:`${id}-tool-${++ordinal}`, turn:index, parent:id, kind, source, ...(digest ? {proxy_call_id_sha256:digest} : {})});
       active = undefined;
       write();
     }
@@ -139,5 +144,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
 export default async function () {
   const destination = process.env.ASB_OPENCODE_TURNS_PATH;
   if (!destination) throw new Error('OpenCode turn evidence destination is unavailable');
-  return createTurnObserver(destination, clockEvidence, await monotonicClock());
+  const key = process.env.ASB_OPENCODE_CALL_JOIN_KEY;
+  delete process.env.ASB_OPENCODE_CALL_JOIN_KEY;
+  return createTurnObserver(destination, clockEvidence, await monotonicClock(), key);
 }
