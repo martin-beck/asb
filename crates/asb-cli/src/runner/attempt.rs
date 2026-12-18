@@ -9,6 +9,20 @@ fn requires_recorded_material(mode: Option<tape::Mode>, ignore_compatibility: bo
     mode == Some(tape::Mode::Replay) && !ignore_compatibility
 }
 
+fn replay_observer_requested(replay: bool, opt_in: Option<&std::ffi::OsStr>) -> bool {
+    replay && opt_in == Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(test)]
+#[test]
+fn replay_observer_requires_explicit_opt_in() {
+    use std::ffi::OsStr;
+    assert!(!replay_observer_requested(true, None));
+    assert!(!replay_observer_requested(true, Some(OsStr::new("0"))));
+    assert!(!replay_observer_requested(false, Some(OsStr::new("1"))));
+    assert!(replay_observer_requested(true, Some(OsStr::new("1"))));
+}
+
 struct Context<'a> {
     config_path: PathBuf,
     publication_config: PathBuf,
@@ -219,7 +233,10 @@ impl<'a> ConfiguredAttempt<'a> {
             measurement_session.as_mut(),
         );
         if let Some(session) = measurement_session.as_mut() {
-            if options.replay_selection(&config.agent).is_some() {
+            if replay_observer_requested(
+                options.replay_selection(&config.agent).is_some(),
+                std::env::var_os("ASB_EXPERIMENTAL_REPLAY_OBSERVER").as_deref(),
+            ) {
                 session.enable_replay_observer();
             }
             if config.runtime.perf_record_scope
