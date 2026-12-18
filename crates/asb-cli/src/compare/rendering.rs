@@ -427,14 +427,20 @@ impl AppArmorPhaseWindows {
         self.timeline().classify(&self.raw.clock_domain, start, end)
     }
 
-    fn classify(&self, event: &Value) -> (Option<u64>, &'static str) {
-        let context = self.context(event);
+    fn classify_context(
+        context: &crate::measurements::turns::TurnContext,
+    ) -> (Option<u64>, &'static str) {
         match context.phase {
             "turn" => (context.turn, "raw-turn-window"),
             "startup" | "teardown" => (context.allocated_turn, "execution-edge-window"),
             "clock-unavailable" => (None, "clock-unavailable"),
             _ => (None, "outside-or-crossing"),
         }
+    }
+
+    #[cfg(test)]
+    fn classify(&self, event: &Value) -> (Option<u64>, &'static str) {
+        Self::classify_context(&self.context(event))
     }
 
     fn overlapping_turns(
@@ -596,12 +602,11 @@ pub(super) fn write_apparmor_detail_pages(
             let audit = event["hook_id"] == 0;
             let context = phase_windows.as_ref().map(|windows| windows.context(event));
             contexts.observe(context.as_ref());
+            let (phase_turn, phase_reason) = context.as_ref().map_or(
+                (None, "phase-view-unavailable"),
+                AppArmorPhaseWindows::classify_context,
+            );
             event_contexts.push(json!({"id":event["id"],"context":context}));
-            let (phase_turn, phase_reason) = phase_windows
-                .as_ref()
-                .map_or((None, "phase-view-unavailable"), |windows| {
-                    windows.classify(event)
-                });
             let bucket = match phase_reason {
                 "raw-turn-window" => 0,
                 "execution-edge-window" => 1,
@@ -2766,6 +2771,18 @@ mod tests {
             (None, "outside-or-crossing")
         );
         assert_eq!(windows.classify(&event(1, 1)), (None, "clock-unavailable"));
+        for sample in [
+            event(100, 200),
+            event(90, 100),
+            event(200, 210),
+            event(1, 1),
+        ] {
+            let context = windows.context(&sample);
+            assert_eq!(
+                AppArmorPhaseWindows::classify_context(&context),
+                windows.classify(&sample)
+            );
+        }
         assert_eq!(
             windows.classify(&serde_json::json!({})),
             (None, "clock-unavailable")

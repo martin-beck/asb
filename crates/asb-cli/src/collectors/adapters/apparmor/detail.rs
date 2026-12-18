@@ -1,6 +1,8 @@
 //! Bounded complete AppArmor event pages. The ordinary turn document remains
 //! a bounded audit sample; these pages preserve every validated wire event.
-use super::{measurements, protocol, turns};
+#[cfg(test)]
+use super::measurements;
+use super::{protocol, turns};
 use serde_json::{Value, json};
 use std::{io::Read, path::Path};
 
@@ -341,7 +343,7 @@ pub(super) fn publish(
         total_bytes = check_page_limits(pages.len(), total_bytes, encoded.len())?;
         use sha2::{Digest, Sha256};
         let digest = format!("{:x}", Sha256::digest(&encoded));
-        measurements::write_json(&target, &document)?;
+        crate::evidence::write_prepared_json(&target, &encoded)?;
         pages.push(json!({"file":name,"count":count,"sha256":digest}));
         page.clear();
         Ok(())
@@ -457,7 +459,7 @@ pub(super) fn attribute_existing(
         }
         let encoded = crate::evidence::json_bytes(&document)?;
         total_bytes = check_page_limits(index, total_bytes, encoded.len())?;
-        measurements::write_json(&staging_dir.join(&expected), &document)?;
+        crate::evidence::write_prepared_json(&staging_dir.join(&expected), &encoded)?;
         rewritten.push(json!({"file":expected,"count":page["count"],"sha256":format!("{:x}",Sha256::digest(&encoded))}));
     }
     if manifest["events"].as_u64() != Some(total_events) {

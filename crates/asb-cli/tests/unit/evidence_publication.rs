@@ -8,6 +8,25 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 
 #[test]
+fn prepared_json_publication_preserves_exact_bytes_and_bounds() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("prepared.json");
+    let value = serde_json::json!({"events":[{"id":1,"text":"<&\\\""}]});
+    let bytes = json_bytes(&value).unwrap();
+    write_prepared_json(&path, &bytes).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let oversized = vec![b' '; MAX_RECORD + 1];
+    assert!(write_prepared_json(&path, &oversized).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let scope = Scope::new(path.clone(), Some(FaultPoint::FileSync), vec![]);
+    assert!(
+        write_prepared_json(&path, &json_bytes(&serde_json::json!({"id":2})).unwrap()).is_err()
+    );
+    assert_eq!(scope.hits(), 1);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
 fn platform_confirmation_calls_directory_sync_only_for_unix() {
     for policy in [
         ConfirmationPolicy::UnixDirectory,
