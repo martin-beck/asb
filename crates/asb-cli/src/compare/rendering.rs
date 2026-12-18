@@ -1598,7 +1598,7 @@ fn render_landlock_turn_section(
             .as_array()
             .map(Vec::len);
         if let (Some(assigned), Some(unassigned)) = (assigned, unassigned) {
-            html.push_str(&format!("<p>Provider cassette call identity links: {assigned} linked to Pi tool-result turns, {unassigned} unassigned. A matching identity does not establish replay-time provider delivery or causation; native replay may supply the tool result independently.</p>"));
+            html.push_str(&format!("<p>Provider cassette call identity links: {assigned} linked to adapter tool-result turns, {unassigned} unassigned. A matching identity does not establish replay-time provider delivery or causation; native replay may supply the tool result independently.</p>"));
         }
     }
     html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Provider cassette identity links</th><th>Landlock events</th><th>Landlock-restrictable elements</th><th>AppArmor audit attempts (time window)</th><th>AppArmor retained events</th><th>AppArmor rule candidates</th></tr></thead><tbody>");
@@ -3311,7 +3311,7 @@ mod tests {
         let summaries = landlock_turn_summaries(None, None, None, Some(&document));
         assert_eq!(summaries[0].proxy_links, 1);
         let html = render_landlock_turn_section(None, None, None, Some(&document), None);
-        assert!(html.contains("1 linked to Pi tool-result turns, 1 unassigned"));
+        assert!(html.contains("1 linked to adapter tool-result turns, 1 unassigned"));
         assert!(html.contains("does not establish replay-time provider delivery or causation"));
         assert!(html.contains("<th>Provider cassette identity links</th>"));
     }
