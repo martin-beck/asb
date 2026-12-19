@@ -1016,9 +1016,14 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/collector-producer-fixtures")
-                .join(crate::workloads::TaskIdentity::local("producer", None).attempt_id);
+            let root = std::env::var_os("ASB_TEST_COLLECTOR_FIXTURE_ROOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../target/collector-producer-fixtures")
+                });
+            let path =
+                root.join(crate::workloads::TaskIdentity::local("producer", None).attempt_id);
             std::fs::create_dir_all(&path).unwrap();
             Self {
                 path,
@@ -1232,6 +1237,101 @@ mod tests {
     #[ignore = "requires local passwordless sudo; run explicitly in a disposable environment"]
     fn managed_guardian_sudo_launcher_uses_dedicated_channel() {
         exercise_managed_launcher(true);
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Linux KVM guest, real Landlock helper/object, and passwordless sudo"]
+    fn managed_real_landlock_boundary_channel() {
+        use std::path::PathBuf;
+        let helper = PathBuf::from(
+            std::env::var_os("ASB_TEST_LANDLOCK_HELPER").expect("ASB_TEST_LANDLOCK_HELPER"),
+        );
+        let object = PathBuf::from(
+            std::env::var_os("ASB_TEST_LANDLOCK_OBJECT").expect("ASB_TEST_LANDLOCK_OBJECT"),
+        );
+        let runtime = super::super::snapshot::runtime().unwrap();
+        let fixture = Fixture::new();
+        let mut launch = if std::env::var_os("ASB_TEST_LANDLOCK_DIRECT").is_some() {
+            crate::launch::ProcessLaunch::new(&runtime)
+        } else {
+            let mut launch = crate::launch::ProcessLaunch::new("sudo");
+            launch.arg("-n").arg("--").arg(&runtime);
+            launch
+        };
+        launch
+            .arg("__asb-collector-channel")
+            .arg(&helper)
+            .arg(&object)
+            .arg(std::process::id().to_string());
+        let (mut command, route) = super::command(&mut launch).unwrap();
+        let mut producer = Producer::spawn_with_owned_channel(
+            &mut command,
+            route,
+            Policy {
+                stream_bytes: 1024 * 1024,
+                graceful: Some(Duration::from_secs(5)),
+            },
+            [
+                File::create(fixture.path.join("stdout")).unwrap(),
+                File::create(fixture.path.join("stderr")).unwrap(),
+            ],
+            None,
+            None,
+            &helper,
+        )
+        .unwrap();
+        // Header and all 33 hook receipts must be visible before the first request.
+        until(|| {
+            std::fs::metadata(fixture.path.join("stdout")).is_ok_and(|m| m.len() >= 32 + 33 * 40)
+        });
+        for sequence in 1u64..=2 {
+            let mut frame = [0u8; 40];
+            frame[..4].copy_from_slice(b"ASBC");
+            frame[4] = 1;
+            frame[5] = 1;
+            frame[6] = sequence as u8;
+            frame[8..24].fill(7);
+            frame[24..32].copy_from_slice(&sequence.to_be_bytes());
+            frame[32..40].copy_from_slice(&1u64.to_be_bytes());
+            assert_eq!(producer.channel_write(&frame).unwrap(), frame.len());
+            frame[5] = 2;
+            let mut reply = [0u8; 40];
+            let mut used = 0;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while used < reply.len() {
+                match producer.channel_read(&mut reply[used..]) {
+                    Ok(0) => panic!("premature boundary EOF"),
+                    Ok(count) => used += count,
+                    Err(error) if error.contains("read pending") && Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(error) => panic!("boundary read failed: {error}"),
+                }
+            }
+            assert_eq!(reply, frame);
+        }
+        producer.channel_close_writes().unwrap();
+        let mut reply = [0u8; 1];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match producer.channel_read(&mut reply) {
+                Ok(0) => break,
+                Err(error) if error.contains("read pending") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                result => panic!("boundary close failed: {result:?}"),
+            }
+        }
+        let completion = producer.stop();
+        assert!(completion.capture_complete, "{:?}", completion.error);
+        let capture = std::fs::read(fixture.path.join("stdout")).unwrap();
+        assert!(capture.len() >= 80);
+        let final_frame = &capture[capture.len() - 80..];
+        assert_eq!(u16::from_ne_bytes(final_frame[6..8].try_into().unwrap()), 3);
+        assert_eq!(
+            u64::from_ne_bytes(final_frame[64..72].try_into().unwrap()),
+            0
+        );
     }
 
     #[test]

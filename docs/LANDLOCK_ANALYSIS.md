@@ -406,6 +406,16 @@ helper's libbpf dependencies and checks that a delayed ring callback cannot
 produce an acknowledgement and that duplicate markers are rejected. It does
 not exercise a kernel ring or establish hook quiescence.
 
+The ignored `managed_real_landlock_boundary_channel` producer test exercises
+the proposed managed launcher and real helper in a disposable KVM guest. Set
+`ASB_TEST_LANDLOCK_HELPER`, `ASB_TEST_LANDLOCK_OBJECT`, and
+`ASB_TEST_COLLECTOR_FIXTURE_ROOT` to guest-local paths and run the test with
+`--ignored`. It uses passwordless sudo by default; `ASB_TEST_LANDLOCK_DIRECT`
+selects direct execution and requires equivalent BPF privileges. The current
+owner cannot inspect a root helper's `/proc/PID/exe` on the tested guest, so
+the sudo test currently fails closed before completing the handshake. This
+fixture is not production integration or attribution evidence.
+
 #### Proposed acknowledged admission epochs
 
 The probe does not establish exact hook-start timing. A callback can be paused
