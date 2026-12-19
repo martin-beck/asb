@@ -9,6 +9,8 @@ pub(super) struct TaskLifetime {
     pub pid: u32,
     pub tid: u32,
     pub start_ticks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_boottime_ns: Option<u64>,
 }
 
 /// A checked interval at a generic security entry point. Dispatcher results
@@ -33,14 +35,16 @@ pub(super) struct Usage {
     pub object: Object,
 }
 
-/// Delayed SIGIO deliveries are charged to the admitted task that registered
-/// the file owner, not to an unrelated delivery-context process.
+/// A delayed SIGIO record identifies the admitted task that set the file
+/// owner. That task may differ from both the owner and the delivery task.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum SourceContext {
     AdmittedAgentTree,
-    RegisteredFileOwner {
-        owner: TaskLifetime,
+    #[serde(alias = "registered-file-owner")]
+    FileOwnerSetter {
+        #[serde(alias = "owner")]
+        setter: TaskLifetime,
         registered_kernel_ns: u64,
     },
 }
@@ -56,12 +60,19 @@ impl Usage {
             (self.subsystem, &self.object),
             (Subsystem::Filesystem, Object::Filesystem { .. })
                 | (Subsystem::Network, Object::Socket { .. })
-                | (Subsystem::Ipc, Object::Socket { .. } | Object::Task { .. })
+                | (
+                    Subsystem::Ipc,
+                    Object::Socket { .. } | Object::Task { .. } | Object::UnknownTask
+                )
                 | (Subsystem::Capabilities, Object::Capability { .. })
                 | (Subsystem::Namespaces, Object::Namespace { .. })
         );
-        let valid_actor =
-            |actor: &TaskLifetime| actor.pid > 0 && actor.tid > 0 && actor.start_ticks > 0;
+        let valid_actor = |actor: &TaskLifetime| {
+            actor.pid > 0
+                && actor.tid > 0
+                && actor.start_ticks > 0
+                && actor.start_boottime_ns != Some(0)
+        };
         let mut ids = std::collections::BTreeSet::new();
         if !valid_actor(&self.actor)
             || self.entry_kernel_ns == 0
@@ -99,18 +110,18 @@ impl Usage {
         }
         match &self.source_context {
             SourceContext::AdmittedAgentTree if self.dispatcher == "file_send_sigiotask" => {
-                return Err("SIGIO delivery requires proven file-owner registration".into());
+                return Err("SIGIO delivery requires a proven file-owner setter".into());
             }
-            SourceContext::RegisteredFileOwner {
-                owner,
+            SourceContext::FileOwnerSetter {
+                setter,
                 registered_kernel_ns,
             } if self.dispatcher != "file_send_sigiotask"
-                || !valid_actor(owner)
-                || owner != &self.actor
+                || !valid_actor(setter)
+                || setter != &self.actor
                 || *registered_kernel_ns == 0
                 || *registered_kernel_ns > self.entry_kernel_ns =>
             {
-                return Err("invalid asynchronous file-owner provenance".into());
+                return Err("invalid asynchronous file-owner setter provenance".into());
             }
             _ => {}
         }
@@ -263,6 +274,7 @@ pub(super) enum Object {
         start_ticks: u64,
         signal: Option<i32>,
     },
+    UnknownTask,
     Namespace {
         namespace_type: u64,
         namespace_id: u64,
@@ -301,6 +313,7 @@ mod tests {
                 pid: 42,
                 tid: 43,
                 start_ticks: 9,
+                start_boottime_ns: None,
             },
             source_context: SourceContext::AdmittedAgentTree,
             entry_kernel_ns: start,
@@ -378,8 +391,8 @@ mod tests {
         usage.result_semantics = ResultSemantics::MemoryAllocationAccounting;
         assert!(usage.validate(&inventory).is_err());
         usage.result_semantics = ResultSemantics::GenericSecurityDispatcher;
-        usage.source_context = SourceContext::RegisteredFileOwner {
-            owner: usage.actor.clone(),
+        usage.source_context = SourceContext::FileOwnerSetter {
+            setter: usage.actor.clone(),
             registered_kernel_ns: 10,
         };
         assert!(usage.validate(&inventory).is_err());
@@ -493,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn asynchronous_delivery_requires_admitted_owner_lifetime_and_registration_before_event() {
+    fn asynchronous_delivery_requires_admitted_setter_lifetime_and_registration_before_event() {
         let inventory = Inventory::bundled().unwrap();
         let mut event = event(11, 19);
         event.subsystem = Subsystem::Ipc;
@@ -505,13 +518,30 @@ mod tests {
             signal: Some(29),
         };
         assert!(event.validate(&inventory).is_err());
-        event.source_context = SourceContext::RegisteredFileOwner {
-            owner: event.actor.clone(),
+        event.source_context = SourceContext::FileOwnerSetter {
+            setter: event.actor.clone(),
             registered_kernel_ns: 10,
         };
         assert!(event.validate(&inventory).is_ok());
-        event.source_context = SourceContext::RegisteredFileOwner {
-            owner: event.actor.clone(),
+        let serialized = serde_json::to_value(&event).unwrap();
+        assert_eq!(serialized["source_context"]["kind"], "file-owner-setter");
+        assert_eq!(
+            serialized["source_context"]["setter"]["pid"],
+            event.actor.pid
+        );
+        assert!(serialized["source_context"].get("owner").is_none());
+        let mut legacy = serialized.clone();
+        legacy["source_context"]["kind"] = serde_json::json!("registered-file-owner");
+        let setter = legacy["source_context"]
+            .as_object_mut()
+            .unwrap()
+            .remove("setter")
+            .unwrap();
+        legacy["source_context"]["owner"] = setter;
+        let decoded: Usage = serde_json::from_value(legacy).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), serialized);
+        event.source_context = SourceContext::FileOwnerSetter {
+            setter: event.actor.clone(),
             registered_kernel_ns: 12,
         };
         assert!(event.validate(&inventory).is_err());
