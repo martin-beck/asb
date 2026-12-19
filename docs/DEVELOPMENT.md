@@ -1,5 +1,19 @@
 # Development
 
+The opt-in Pi SDK turn prototype in `assets/scripts/pi-sdk-turn-prototype.mjs`
+is not called by ASB. Its offline fixture exercises an awaited direct core-agent
+subscriber with injected acknowledgements and a fake SDK. It does not test the
+installed Pi CLI, snapshot replay, collector synchronization, subprocess
+quiescence, or network isolation. It accepts only the pinned Pi 0.73.1 SDK,
+rejects session replacement, and is not a production launcher. Run its fixture
+with `node crates/asb-cli/tests/pi_sdk_turn_prototype.mjs`.
+An opt-in loopback-only installed SDK check additionally requires
+`ASB_TEST_PI_INDEX` pointing to the installed package's `dist/index.js`; run
+`node crates/asb-cli/tests/pi_sdk_installed_prototype.mjs`. It compares one text
+turn's output, model messages and tool schemas with stock Pi. It does not
+qualify executed tools, arbitrary CLI options, recording or replay. It disables
+automatic compaction in both fixture runs to avoid unrelated provider calls.
+
 The Pi summary extension records an optional bounded semantic marker stream
 from Pi lifecycle callbacks. `agents::adapters::pi::tests::pi_semantic_markers`
 exercises concurrent calls, missing or duplicate events, overflow and privacy

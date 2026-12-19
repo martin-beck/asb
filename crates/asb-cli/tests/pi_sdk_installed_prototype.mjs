@@ -1,0 +1,99 @@
+// Opt-in local fixture against an already installed Pi 0.73.1 SDK.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { runPiSdkTurnPrototype } from '../assets/scripts/pi-sdk-turn-prototype.mjs';
+
+if (process.argv[2] === 'wrapper') {
+  const sdk = await import(pathToFileURL(process.env.ASB_TEST_PI_INDEX));
+  const result = await runPiSdkTurnPrototype(sdk, {
+    cwd: process.cwd(), agentDir: process.env.PI_CODING_AGENT_DIR,
+    model: 'fixture', prompt: 'fixture task', noExtensions: true,
+  }, async boundary => {
+    process.stderr.write(`BOUNDARY ${boundary.kind}:${boundary.turn}\n`);
+    if (boundary.kind === 'begin') await once(process.stdin, 'data');
+  });
+  process.exitCode = result.exitCode;
+} else {
+  const index = process.env.ASB_TEST_PI_INDEX;
+  if (!index) throw new Error('ASB_TEST_PI_INDEX must name an installed Pi SDK index.js');
+  const root = mkdtempSync(join(tmpdir(), 'asb-pi-sdk-'));
+  const requests = [];
+  const server = createServer((request, response) => {
+    let body = '';
+    request.on('data', chunk => { body += chunk; });
+    request.on('end', () => {
+      requests.push({ method: request.method, url: request.url, body: JSON.parse(body) });
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'connection': 'close' });
+      response.end('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk',
+        created: 1, model: 'fixture', choices: [{ index: 0, delta: { role: 'assistant', content: 'fixture answer' }, finish_reason: 'stop' }] })
+        + '\n\ndata: [DONE]\n\n');
+    });
+  });
+  await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+  const config = join(root, 'config');
+  mkdirSync(config);
+  writeFileSync(join(config, 'settings.json'), JSON.stringify({ compaction: { enabled: false },
+    retry: { enabled: false, provider: { maxRetries: 0 } } }));
+  writeFileSync(join(config, 'models.json'), JSON.stringify({ providers: { asb: {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'fixture',
+    models: [{ id: 'fixture', name: 'fixture', reasoning: false, input: ['text'],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 1024 }],
+  } } }));
+  const env = { PATH: process.env.PATH, HOME: root, PI_CODING_AGENT_DIR: config,
+    PI_SKIP_VERSION_CHECK: '1', ASB_TEST_PI_INDEX: resolve(index) };
+  const child = spawn(process.execPath, [process.argv[1], 'wrapper'], { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const timeout = setTimeout(() => child.kill('SIGKILL'), 30000);
+  try {
+    while (!stderr.includes('BOUNDARY begin:1')) {
+      const event = await Promise.race([once(child.stderr, 'data'), once(child, 'exit').then(() => { throw new Error(stderr); })]);
+      if (!event) throw new Error('Pi exited before its boundary');
+    }
+    assert.deepEqual(requests, [], 'Pi contacted the provider before boundary acknowledgement');
+    child.stdin.end('ack\n');
+    const [code] = await once(child, 'exit');
+    assert.equal(code, 0, stderr);
+    assert.equal(requests.length, 1);
+    assert.equal(`${requests[0].method} ${requests[0].url}`, 'POST /v1/chat/completions');
+    assert.match(stdout, /fixture answer/);
+    assert.match(stderr, /BOUNDARY end:1/);
+    const stockEnv = { ...env, PI_CODING_AGENT_DIR: join(root, 'stock-config') };
+    mkdirSync(stockEnv.PI_CODING_AGENT_DIR);
+    writeFileSync(join(stockEnv.PI_CODING_AGENT_DIR, 'models.json'),
+      JSON.stringify({ providers: { asb: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+        api: 'openai-completions', apiKey: 'fixture', models: [{ id: 'fixture', name: 'fixture',
+          reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 8192, maxTokens: 1024 }] } } }));
+    writeFileSync(join(stockEnv.PI_CODING_AGENT_DIR, 'settings.json'),
+      JSON.stringify({ compaction: { enabled: false }, retry: { enabled: false, provider: { maxRetries: 0 } } }));
+    const cli = join(dirname(index), 'cli.js');
+    const stock = spawn(process.execPath, [cli, '--provider', 'asb', '--model', 'fixture',
+      '--print', '--mode', 'text', '--no-extensions', 'fixture task'],
+    { cwd: root, env: stockEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stockOut = '', stockErr = '';
+    const stockTimeout = setTimeout(() => stock.kill('SIGKILL'), 30000);
+    stock.stdout.on('data', chunk => { stockOut += chunk; });
+    stock.stderr.on('data', chunk => { stockErr += chunk; });
+    const [stockCode] = await once(stock, 'exit');
+    clearTimeout(stockTimeout);
+    assert.equal(stockCode, 0, stockErr);
+    assert.equal(stockOut, stdout);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[0].body.tools, requests[1].body.tools);
+    assert.deepEqual(requests[0].body.messages, requests[1].body.messages);
+    console.log('installed Pi SDK direct turn subscriber passed');
+  } finally {
+    clearTimeout(timeout);
+    await new Promise(resolveClose => server.close(resolveClose));
+    if (!process.env.ASB_TEST_KEEP_PI_FIXTURE) rmSync(root, { recursive: true, force: true });
+    else console.error(`retained fixture: ${root}`);
+  }
+}
