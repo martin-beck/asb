@@ -969,6 +969,13 @@ impl Session {
 
     /// Dispatch every hook and stop scoped capture even when a hook fails.
     pub(crate) fn event(&mut self, event: collectors::LifecycleEvent) -> Result<(), String> {
+        if matches!(
+            event,
+            collectors::LifecycleEvent::AgentExecuteEnd | collectors::LifecycleEvent::RunFailed
+        ) && let Some(observer) = &self.replay_observer
+        {
+            observer.request_stop();
+        }
         let mut errors = Vec::new();
         #[cfg(test)]
         if self.test_event_failure == Some(event) {

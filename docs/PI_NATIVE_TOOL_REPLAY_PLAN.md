@@ -49,8 +49,11 @@ the observer is not ready at the release boundary, evidence is unavailable.
 It uses the project-local helper with ambient capabilities or an
 already-approved noninteractive Landlock collector sudo route; it does not
 request additional elevation. It never makes replay success depend on observer
-startup or settlement. After configured collectors stop, optional observer
-teardown uses a bounded producer cleanup budget (60 seconds for graceful
+startup or settlement. At agent execution end or run failure, ASB requests
+observer shutdown without waiting; helper detach is asynchronous and its exact
+boundary remains unproven, so later activity may still appear in the capture.
+An early or unsuccessful helper exit makes its observation unavailable.
+Final observer teardown uses a bounded producer cleanup budget (60 seconds for graceful
 flush plus up to 30 seconds for guardian settlement); a slow kernel BPF
 detach can delay finalization while retaining output custody. The observer adds a helper process and a bounded raw
 capture (up to 64 MiB per stream), even when Landlock is already configured,

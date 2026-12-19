@@ -4,8 +4,8 @@ use crate::measurements::{self, Collector, ProcessIdentity};
 use serde_json::{Value, json};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // The shared process gate accepts startup deadlines only from 5 to 60 seconds.
@@ -18,6 +18,12 @@ const READY: u8 = 1;
 const RELEASED: u8 = 2;
 const RELEASED_READY: u8 = 3;
 
+#[derive(Default)]
+struct StopState {
+    requested: bool,
+    producer: Option<Arc<AtomicBool>>,
+}
+
 pub(crate) struct Observer {
     collector: Option<Collector>,
     target: Option<ProcessIdentity>,
@@ -27,6 +33,7 @@ pub(crate) struct Observer {
     owner: Arc<crate::output_lock::OutputLock>,
     attach_finished: bool,
     release: Arc<AtomicU8>,
+    stop: Arc<Mutex<StopState>>,
     abandon: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<Observer>>,
 }
@@ -42,6 +49,7 @@ impl Observer {
             owner,
             attach_finished: false,
             release: Arc::new(AtomicU8::new(PENDING)),
+            stop: Arc::new(Mutex::new(StopState::default())),
             abandon: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             worker: None,
         }
@@ -59,6 +67,7 @@ impl Observer {
         let sudo = session.collector_sudo_approved("landlock-core");
         let mut worker = Self::new(&self.output, self.owner.clone());
         worker.release = self.release.clone();
+        worker.stop = self.stop.clone();
         worker.abandon = self.abandon.clone();
         self.reason = "attachment-pending";
         match std::thread::Builder::new()
@@ -148,6 +157,14 @@ impl Observer {
                 return;
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Some(request) = collector.producer.stop_request_handle() {
+            let mut stop = self.stop.lock().unwrap_or_else(|error| error.into_inner());
+            if stop.requested {
+                request.store(true, Ordering::Release);
+            }
+            stop.producer = Some(request);
+        }
         let deadline = Instant::now() + STARTUP;
         loop {
             if !target.matches() {
@@ -214,10 +231,24 @@ impl Observer {
                 });
     }
 
+    /// Request capture shutdown at the execution boundary without waiting for it.
+    pub(crate) fn request_stop(&self) {
+        let mut stop = self.stop.lock().unwrap_or_else(|error| error.into_inner());
+        stop.requested = true;
+        if let Some(producer) = &stop.producer {
+            producer.store(true, Ordering::Release);
+        }
+    }
+
     fn mark_ready(&self) -> bool {
         self.release
             .compare_exchange(PENDING, READY, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_requested_for_test(&self) -> bool {
+        self.stop.lock().unwrap().requested
     }
 
     #[cfg(test)]
@@ -227,6 +258,7 @@ impl Observer {
 
     pub(crate) fn finish(&mut self) {
         self.release();
+        self.request_stop();
         if let Some(worker) = self.worker.take() {
             let deadline = Instant::now() + STARTUP + STOP;
             while !worker.is_finished() && Instant::now() < deadline {
@@ -283,6 +315,8 @@ impl Observer {
                             completion.error
                         ));
                     }
+                } else if !continuous_capture_valid(&completion) {
+                    receipt["reason"] = json!("producer-ended-before-requested-stop");
                 } else if let Err(error) = collector.captures[0].freeze() {
                     receipt["reason"] = json!("capture-freeze-unavailable");
                     #[cfg(test)]
@@ -385,6 +419,13 @@ impl Observer {
     }
 }
 
+fn continuous_capture_valid(completion: &measurements::ProducerCompletion) -> bool {
+    completion.stop_preceded_terminal_observation == Some(true)
+        && completion.interruption_requested
+        && completion.interruption_acknowledged
+        && completion.exit.is_some_and(|status| status.success())
+}
+
 impl Drop for Observer {
     fn drop(&mut self) {
         if self.abandon.load(std::sync::atomic::Ordering::Acquire)
@@ -406,6 +447,61 @@ fn unavailable(reason: &str) -> Value {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(unix)]
+    #[test]
+    fn observation_requires_live_producer_until_controlled_stop() {
+        use std::os::unix::process::ExitStatusExt;
+        let success = std::process::ExitStatus::from_raw(0);
+        let valid = measurements::ProducerCompletion::test_completed(success)
+            .with_stop_observation(Some(true))
+            .with_interruption(true, true);
+        assert!(continuous_capture_valid(&valid));
+        assert!(!continuous_capture_valid(
+            &valid.clone().with_stop_observation(Some(false))
+        ));
+        assert!(!continuous_capture_valid(
+            &valid.clone().with_stop_observation(None)
+        ));
+        assert!(!continuous_capture_valid(
+            &valid.clone().with_interruption(false, true)
+        ));
+        assert!(!continuous_capture_valid(
+            &valid.clone().with_interruption(true, false)
+        ));
+        let failure = measurements::ProducerCompletion::test_completed(
+            std::process::ExitStatus::from_raw(1 << 8),
+        )
+        .with_stop_observation(Some(true))
+        .with_interruption(true, true);
+        assert!(!continuous_capture_valid(&failure));
+    }
+
+    #[test]
+    fn boundary_stop_reaches_late_or_existing_producer() {
+        for request_first in [true, false] {
+            let directory = Directory::new();
+            let owner = Arc::new(
+                crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
+            );
+            let observer = Observer::new(&directory.0, owner);
+            let producer = Arc::new(AtomicBool::new(false));
+            if request_first {
+                observer.request_stop();
+            }
+            {
+                let mut state = observer.stop.lock().unwrap();
+                if state.requested {
+                    producer.store(true, Ordering::Release);
+                }
+                state.producer = Some(producer.clone());
+            }
+            if !request_first {
+                observer.request_stop();
+            }
+            assert!(producer.load(Ordering::Acquire));
+        }
+    }
 
     struct Directory(PathBuf);
     impl Directory {

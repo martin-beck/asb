@@ -114,6 +114,24 @@ fn optional_replay_observer_never_uses_an_unvalidated_fallback() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn replay_observer_stop_requested_at_execution_end_and_failure() {
+    for event in [LifecycleEvent::AgentExecuteEnd, LifecycleEvent::RunFailed] {
+        let fixture = Fixture::new();
+        let mut session = Session::start_with_collectors(&fixture.0, &[], None).unwrap();
+        session.enable_replay_observer();
+        session.event(event).unwrap();
+        assert!(
+            session
+                .replay_observer
+                .as_ref()
+                .unwrap()
+                .stop_requested_for_test()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 #[ignore = "requires explicitly reserved privileged Linux/KVM fixture"]
 fn privileged_replay_observer_stopped_target_smoke() {
     use std::process::{Command, Stdio};
