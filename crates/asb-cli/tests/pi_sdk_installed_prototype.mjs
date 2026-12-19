@@ -16,7 +16,7 @@ if (process.argv[2] === 'wrapper') {
     model: 'fixture', prompt: 'fixture task', noExtensions: true,
   }, async boundary => {
     process.stderr.write(`BOUNDARY ${boundary.kind}:${boundary.turn}\n`);
-    if (boundary.kind === 'begin') await once(process.stdin, 'data');
+    await once(process.stdin, 'data');
   });
   process.exitCode = result.exitCode;
 } else {
@@ -66,7 +66,20 @@ if (process.argv[2] === 'wrapper') {
     });
     assert.deepEqual(requests, [], 'Pi contacted the provider before boundary acknowledgement');
     if (process.env.ASB_TEST_PI_FAIL_BEFORE_ACK === '1') throw new Error('forced pre-ack failure');
-    child.stdin.end('ack\n');
+    child.stdin.write('ack-begin\n');
+    await new Promise((resolveBoundary, rejectBoundary) => {
+      const cleanup = () => { child.stderr.off('data', onData); child.off('exit', onExit); child.off('error', onError); };
+      const onData = () => { if (stderr.includes('BOUNDARY end:1')) { cleanup(); resolveBoundary(); } };
+      const onExit = () => { cleanup(); rejectBoundary(new Error(`Pi exited before end boundary: ${stderr}`)); };
+      const onError = error => { cleanup(); rejectBoundary(error); };
+      child.stderr.on('data', onData);
+      child.once('exit', onExit);
+      child.once('error', onError);
+      onData();
+    });
+    assert.equal(requests.length, 1);
+    assert.equal(child.exitCode, null, 'Pi completed before turn-end acknowledgement');
+    child.stdin.end('ack-end\n');
     const [code] = await childExit;
     assert.equal(code, 0, stderr);
     assert.equal(requests.length, 1);

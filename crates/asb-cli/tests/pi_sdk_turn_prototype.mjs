@@ -25,6 +25,7 @@ function fixture() {
       await listener({ type: 'turn_start' }, signal);
       observed.push('tool');
       await listener({ type: 'turn_end' }, signal);
+      observed.push('after-end');
       return 0;
     },
   };
@@ -34,22 +35,28 @@ function fixture() {
 const options = { cwd: '/project', agentDir: '/agent', model: 'fixture', prompt: 'task',
   extensions: ['/summary.mjs', '/tools.ts'], noExtensions: true, noBuiltinTools: true, thinking: 'high' };
 const { sdk, observed } = fixture();
-let release;
-let firstBoundary;
+let release, releaseEnd, firstBoundary, endBoundary;
 const entered = new Promise(resolve => { firstBoundary = resolve; });
+const endEntered = new Promise(resolve => { endBoundary = resolve; });
 const pending = runPiSdkTurnPrototype(sdk, options, async boundary => {
   observed.push(`${boundary.kind}:${boundary.turn}`);
   if (boundary.kind === 'begin') {
     firstBoundary();
     await new Promise(resolve => { release = resolve; });
+  } else {
+    endBoundary();
+    await new Promise(resolve => { releaseEnd = resolve; });
   }
 });
 await entered;
 assert(!observed.includes('tool'), 'tool execution passed the unacknowledged turn start');
 release();
+await endEntered;
+assert(!observed.includes('after-end'), 'agent execution passed the unacknowledged turn end');
+releaseEnd();
 assert.deepEqual(await pending, { exitCode: 0, completedTurns: 1 });
 assert.deepEqual(observed.filter(value => typeof value === 'string'),
-  ['thinking:high', 'begin:1', 'tool', 'end:1', 'unsubscribed']);
+  ['thinking:high', 'begin:1', 'tool', 'end:1', 'after-end', 'unsubscribed']);
 assert.deepEqual(observed[0].resourceLoaderOptions,
   { additionalExtensionPaths: options.extensions, noExtensions: true });
 assert.equal(observed[1].noTools, 'builtin');
