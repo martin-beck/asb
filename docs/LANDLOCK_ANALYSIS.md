@@ -341,6 +341,10 @@ only a same-ring observation: it neither closes admission nor proves hook
 quiescence, final loss-free capture, attribution, or descendant completion.
 The `landlock_boundary_test.py` guest fixture runs this path against the actual
 helper and object; it requires BPF privileges and a disposable guest.
+The separate `landlock_boundary_callback_test.c` fixture compiles with the
+helper's libbpf dependencies and checks that a delayed ring callback cannot
+produce an acknowledgement and that duplicate markers are rejected. It does
+not exercise a kernel ring or establish hook quiescence.
 
 #### Proposed acknowledged admission epochs
 

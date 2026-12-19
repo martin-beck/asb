@@ -545,6 +545,15 @@ static int boundary_ack(struct boundary_channel *channel, struct instance *insta
   reader->expected_marker = 0; reader->marker_seen = false;
   return 0;
 }
+static int boundary_shutdown(struct boundary_channel *channel) {
+  unsigned char byte;
+  for (;;) {
+    ssize_t n = recv(channel->fd, &byte, sizeof(byte), MSG_PEEK | MSG_DONTWAIT);
+    if (n >= 0) return -1;
+    if (errno == EINTR) continue;
+    return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+  }
+}
 int main(int argc, char **argv) {
   if (argc != 3 && argc != 5) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID [--boundary-fd FD]\n"); return 2; }
   struct boundary_channel boundary = { .fd = -1, .next = 1, .turn = 1 };
@@ -609,6 +618,7 @@ int main(int argc, char **argv) {
   if (boundary.pending) reader.truncations++;
   if (boundary.fd >= 0 && !(boundary.next & 1)) reader.truncations++;
   if (boundary.fd >= 0 && boundary.used) reader.truncations++;
+  if (boundary.fd >= 0 && boundary_shutdown(&boundary)) reader.truncations++;
   struct final total = {0};
   if (instance.object) drain_and_receipt(&instance, &total, &reader);
   total.reader_truncations += reader.truncations;

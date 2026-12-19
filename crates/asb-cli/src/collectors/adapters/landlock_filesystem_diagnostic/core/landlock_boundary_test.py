@@ -7,6 +7,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 if len(sys.argv) != 3:
     raise SystemExit("usage: python3 landlock_boundary_test.py HELPER BPF_OBJECT")
@@ -90,6 +91,27 @@ def stop(sock, process):
     assert frames and frames[-1][0] == 3, stderr.decode(errors="replace")
     return struct.unpack("=6Q", frames[-1][1])
 
+
+def pause(process):
+    process.send_signal(signal.SIGSTOP)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        with open(f"/proc/{process.pid}/status", encoding="ascii") as status:
+            state = next(line for line in status if line.startswith("State:"))
+        if state.split()[1] == "T":
+            return
+        time.sleep(0.01)
+    raise RuntimeError("collector did not stop")
+
+
+for queued in (frame(1, 1), frame(1, 1)[:17]):
+    sock, process = start()
+    pause(process)
+    sock.sendall(queued)
+    process.send_signal(signal.SIGTERM)
+    process.send_signal(signal.SIGCONT)
+    assert recv_exact(sock, 40) == b""
+    assert stop(sock, process)[4] > 0
 
 sock, process = start()
 for seq, kind in ((1, 1), (2, 2)):
