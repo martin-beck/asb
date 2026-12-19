@@ -9,6 +9,8 @@ pub(super) struct TaskLifetime {
     pub pid: u32,
     pub tid: u32,
     pub start_ticks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_boottime_ns: Option<u64>,
 }
 
 /// A checked interval at a generic security entry point. Dispatcher results
@@ -60,8 +62,12 @@ impl Usage {
                 | (Subsystem::Capabilities, Object::Capability { .. })
                 | (Subsystem::Namespaces, Object::Namespace { .. })
         );
-        let valid_actor =
-            |actor: &TaskLifetime| actor.pid > 0 && actor.tid > 0 && actor.start_ticks > 0;
+        let valid_actor = |actor: &TaskLifetime| {
+            actor.pid > 0
+                && actor.tid > 0
+                && actor.start_ticks > 0
+                && actor.start_boottime_ns != Some(0)
+        };
         let mut ids = std::collections::BTreeSet::new();
         if !valid_actor(&self.actor)
             || self.entry_kernel_ns == 0
@@ -301,6 +307,7 @@ mod tests {
                 pid: 42,
                 tid: 43,
                 start_ticks: 9,
+                start_boottime_ns: None,
             },
             source_context: SourceContext::AdmittedAgentTree,
             entry_kernel_ns: start,
