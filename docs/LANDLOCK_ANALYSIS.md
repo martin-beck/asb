@@ -335,8 +335,13 @@ at spawn; the parent must wait for all startup hook receipts before sending
 not wired into normal ASB launches. The helper loads an optional marker BPF
 program only for this mode, validates ordered attempt/turn frames, and replies
 only after its own ring callback observes the matching marker and current
-integrity counters remain zero. EOF, malformed or duplicate input, incomplete
-turns, and delivery failure invalidate the final capture receipt. A reply is
+integrity counters remain zero. After the last acknowledged complete turn, the
+owner must half-close its write side and wait for EOF on the response side,
+which confirms the helper observed clean EOF, then wait for the final capture
+receipt on the separate output stream. The helper must observe clean EOF before termination; partial frames,
+open turns, missing EOF, malformed or duplicate input, and delivery failure
+invalidate that receipt. The ASB owner does not yet implement this handshake,
+so this interface is not ready for integration. A reply is
 only a same-ring observation: it neither closes admission nor proves hook
 quiescence, final loss-free capture, attribution, or descendant completion.
 The `landlock_boundary_test.py` guest fixture runs this path against the actual

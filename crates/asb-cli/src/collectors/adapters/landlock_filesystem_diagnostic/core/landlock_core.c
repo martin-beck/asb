@@ -466,7 +466,7 @@ struct boundary_channel {
   unsigned char frame[40], nonce[16];
   size_t used;
   uint64_t next, turn;
-  bool pending;
+  bool pending, closed;
 };
 static uint64_t boundary_be64(const unsigned char *p) {
   uint64_t value = 0;
@@ -499,7 +499,12 @@ static int boundary_read(struct boundary_channel *channel, struct instance *inst
     void *destination = channel->pending ? &extra : channel->frame + channel->used;
     size_t available = channel->pending ? 1 : sizeof(channel->frame) - channel->used;
     ssize_t n = recv(channel->fd, destination, available, 0);
-    if (!n) return -1;
+    if (!n) {
+      if (channel->pending || channel->used || !(channel->next & 1)) return -1;
+      channel->closed = true;
+      if (shutdown(channel->fd, SHUT_WR)) return -1;
+      return 0;
+    }
     if (n < 0) {
       if (errno == EINTR) continue;
       return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
@@ -544,15 +549,6 @@ static int boundary_ack(struct boundary_channel *channel, struct instance *insta
   channel->used = 0; channel->pending = false;
   reader->expected_marker = 0; reader->marker_seen = false;
   return 0;
-}
-static int boundary_shutdown(struct boundary_channel *channel) {
-  unsigned char byte;
-  for (;;) {
-    ssize_t n = recv(channel->fd, &byte, sizeof(byte), MSG_PEEK | MSG_DONTWAIT);
-    if (n >= 0) return -1;
-    if (errno == EINTR) continue;
-    return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
-  }
 }
 int main(int argc, char **argv) {
   if (argc != 3 && argc != 5) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID [--boundary-fd FD]\n"); return 2; }
@@ -602,13 +598,13 @@ int main(int argc, char **argv) {
   }
   signal(SIGINT, halt); signal(SIGTERM, halt);
   while (!stop && instance.ring) {
-    if (boundary.fd >= 0 && boundary_read(&boundary, &instance, &reader)) {
+    if (boundary.fd >= 0 && !boundary.closed && boundary_read(&boundary, &instance, &reader)) {
       fprintf(stderr, "landlock-core: boundary channel failed; attribution unavailable\n");
       reader.truncations++; break;
     }
     int poll = ring_buffer__poll(instance.ring, 100);
     if (poll < 0 && poll != -EINTR) reader.truncations++;
-    if (boundary.fd >= 0 && (reader.truncations || boundary_read(&boundary, &instance, &reader) ||
+    if (boundary.fd >= 0 && (reader.truncations || (!boundary.closed && boundary_read(&boundary, &instance, &reader)) ||
         boundary_ack(&boundary, &instance, &reader))) {
       fprintf(stderr, "landlock-core: boundary observation failed; attribution unavailable\n");
       reader.truncations++; break;
@@ -618,7 +614,7 @@ int main(int argc, char **argv) {
   if (boundary.pending) reader.truncations++;
   if (boundary.fd >= 0 && !(boundary.next & 1)) reader.truncations++;
   if (boundary.fd >= 0 && boundary.used) reader.truncations++;
-  if (boundary.fd >= 0 && boundary_shutdown(&boundary)) reader.truncations++;
+  if (boundary.fd >= 0 && !boundary.closed) reader.truncations++;
   struct final total = {0};
   if (instance.object) drain_and_receipt(&instance, &total, &reader);
   total.reader_truncations += reader.truncations;

@@ -76,7 +76,8 @@ def start(control=True):
 
 
 def stop(sock, process):
-    process.send_signal(signal.SIGTERM)
+    if process.poll() is None:
+        process.send_signal(signal.SIGTERM)
     # Closing the peer after the stop request permits an incomplete channel to
     # terminate; preserve all capture and inspect the terminal receipt.
     stdout, stderr = process.communicate(timeout=30)
@@ -118,6 +119,14 @@ for seq, kind in ((1, 1), (2, 2)):
     request = frame(seq, kind)
     sock.sendall(request)
     assert recv_exact(sock, 40) == request[:5] + b"\x02" + request[6:]
+sock.shutdown(socket.SHUT_WR)
+try:
+    sock.sendall(frame(3, 1))
+    raise AssertionError("half-closed write unexpectedly succeeded")
+except BrokenPipeError:
+    pass
+# The helper closes its response side only after observing clean EOF.
+assert recv_exact(sock, 1) == b""
 receipt = stop(sock, process)
 assert receipt[:5] == (0, 0, 0, 0, 0), receipt
 
@@ -160,7 +169,17 @@ assert stop(sock, process)[4] > 0
 
 sock, process = start()
 sock.shutdown(socket.SHUT_WR)
+assert recv_exact(sock, 1) == b""
+assert stop(sock, process)[4] == 0
+
+sock, process = start()
+sock.sendall(frame(1, 1))
+assert len(recv_exact(sock, 40)) == 40
+sock.shutdown(socket.SHUT_WR)
 assert recv_exact(sock, 40) == b""
+assert stop(sock, process)[4] > 0
+
+sock, process = start()
 assert stop(sock, process)[4] > 0
 
 sock, process = start(control=False)
