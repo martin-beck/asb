@@ -880,12 +880,14 @@ fn actor_identity(event: &protocol::Event) -> serde_json::Value {
     actor
 }
 
+type LineageOrigins = BTreeMap<(u32, u64, Option<u64>), Option<u64>>;
+
 fn lineage_origins(
     forks: &[protocol::Fork],
     root_pid: Option<u32>,
     clock: &turns::KernelMonotonicClock,
     boundaries: &turns::Boundaries,
-) -> Result<BTreeMap<(u32, u64, Option<u64>), Option<u64>>, String> {
+) -> Result<LineageOrigins, String> {
     let root_pid = root_pid.ok_or("AppArmor root process identity unavailable")?;
     let mut ordered = forks.to_vec();
     ordered.sort_by_key(|fork| fork.fork_ns);
@@ -1407,6 +1409,26 @@ mod tests {
         assert_eq!(lineage[&(30, 3, None)], Some(1));
         assert_eq!(lineage[&(20, 4, None)], Some(2));
         assert_eq!(lineage[&(40, 5, None)], None);
+        let precise_first = protocol::Fork {
+            parent_start_boottime_ns: Some(100),
+            child_start_boottime_ns: Some(200),
+            ..first.clone()
+        };
+        let precise_reused = protocol::Fork {
+            child_start_boottime_ns: Some(201),
+            fork_ns: 230,
+            ..precise_first.clone()
+        };
+        let precise = lineage_origins(
+            &[precise_first, precise_reused],
+            Some(10),
+            &clock,
+            &boundaries,
+        )
+        .unwrap();
+        assert_eq!(precise[&(20, 2, Some(200))], Some(1));
+        assert_eq!(precise[&(20, 2, Some(201))], Some(2));
+        assert!(!precise.contains_key(&(20, 2, None)));
         assert!(lineage_origins(&[first.clone(), first], Some(10), &clock, &boundaries).is_err());
         assert!(lineage_origins(&[nested], None, &clock, &boundaries).is_err());
     }
