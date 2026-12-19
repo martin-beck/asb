@@ -55,6 +55,7 @@ impl Capture {
             clock_domain: self.clock_domain.clone(),
             intervals_observed: (self.samples as usize).saturating_mul(if include_gauges {2}else{1}).saturating_sub(1),
             events_observed: None,
+            classification: None,
             reason: self.downsampled.then(|| "Capture exceeded the retained sample budget; retained intervals only are attributed.".into()),
         }
     }

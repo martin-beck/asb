@@ -29,7 +29,8 @@ mod program;
 pub(crate) mod replay_observer;
 mod report;
 
-pub(crate) use report::verify_report_details;
+pub(crate) use report::normalize_legacy_setter_display;
+pub(crate) use report::verify_report_details_and_qualification;
 
 pub(crate) fn publish_turn_pages(
     directory: &Path,
@@ -73,6 +74,7 @@ struct CoreState {
     events: Vec<(u64, events::Usage)>,
     capture: Option<crate::evidence::Capture>,
     candidate_count: usize,
+    classification_complete: Option<bool>,
     capture_summary: Option<core_protocol::StreamSummary>,
     reason: Option<String>,
     turn_attribution_error: Option<String>,
@@ -213,8 +215,10 @@ impl CollectorAdapter for LandlockCoreCollector {
         let capture = context.retain_stdout()?;
         let mut events = Vec::new();
         let mut count = 0usize;
+        let mut classification_complete = true;
         let mut network = network_observation::NetworkObservation::default();
         let stream = core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
+            classification_complete &= !event.classification_unqualified(&inventory);
             if let Some(usage) = event.usage(&inventory)? {
                 usage.validate(&inventory)?;
                 network.observe(&usage);
@@ -226,10 +230,9 @@ impl CollectorAdapter for LandlockCoreCollector {
             Ok(())
         })?;
         capture.verify_stopped()?;
-        let coverage = core_coverage(session, &inventory, &stream, true)?;
+        let coverage = core_coverage(session, &inventory, &stream, classification_complete)?;
         if !coverage.integrity.admission_precedes_execution
             || !coverage.integrity.root_clock_proven
-            || !coverage.integrity.classification_complete
             || coverage.hooks.iter().any(|hook| {
                 matches!(
                     hook.state,
@@ -243,20 +246,21 @@ impl CollectorAdapter for LandlockCoreCollector {
                 .iter()
                 .any(|hook| hook.state == coverage::HookQualification::Attached)
         {
-            return Err("Landlock admission, clock, classification or hook attachment is incomplete; preserve the raw capture".into());
+            return Err("Landlock admission, clock or hook attachment is incomplete; preserve the raw capture".into());
         }
-        data.metrics
-            .insert("landlock.candidate_events".into(), count as f64);
+        publish_candidate_metric(&mut data.metrics, count, classification_complete);
         data.metrics
             .insert("landlock.captured_events".into(), stream.event_count as f64);
         let state = session.state::<CoreState>();
         let mut state = state.borrow_mut();
         state.events = events;
         state.candidate_count = count;
-        state.reason = Some(
+        state.classification_complete = Some(classification_complete);
+        state.reason = Some(if classification_complete {
             "observed events only: callback quiescence at collector shutdown has not been proven"
-                .into(),
-        );
+        } else {
+            "observed events only: SIGIO exemption semantics and shutdown quiescence are unproven"
+        }.into());
         let many_events = count > 1024;
         let mut document = core_analysis_document(
             &coverage,
@@ -315,6 +319,7 @@ impl CollectorAdapter for LandlockCoreCollector {
             state.events.clear();
             state.capture = None;
             state.candidate_count = 0;
+            state.classification_complete = None;
             state.capture_summary = None;
             state.reason =
                 Some("capture processing or stopped-source verification failed; observations are unavailable".into());
@@ -721,6 +726,7 @@ impl CollectorAdapter for LandlockCollector {
             intervals_observed: state.events.len(),
             events_observed: (state.enabled && state.turn_clock.is_some())
                 .then_some(state.events.len()),
+            classification: None,
             reason: if !state.enabled {
                 Some("landlock collector was not selected".into())
             } else if state.turn_clock.is_none() {
@@ -1028,6 +1034,14 @@ fn core_turn_source(session: &mut measurements::Session) -> turns::Source {
         intervals_observed: state.candidate_count,
         events_observed: (state.enabled && state.turn_clock.is_some())
             .then_some(state.candidate_count),
+        classification: Some(turns::SourceClassification {
+            complete: state.classification_complete,
+            count_scope: if state.classification_complete.is_some() {
+                "classified-candidate-subset"
+            } else {
+                "unknown"
+            },
+        }),
         reason: if !state.enabled {
             Some("landlock collector was not selected".into())
         } else if state.turn_clock.is_none() {
@@ -1035,6 +1049,14 @@ fn core_turn_source(session: &mut measurements::Session) -> turns::Source {
         } else {
             state.reason.clone()
         },
+    }
+}
+
+fn publish_candidate_metric(metrics: &mut BTreeMap<String, f64>, count: usize, complete: bool) {
+    if complete {
+        metrics.insert("landlock.candidate_events".into(), count as f64);
+    } else {
+        metrics.remove("landlock.candidate_events");
     }
 }
 
@@ -1408,6 +1430,50 @@ fn hook_attachable(executable: &Path, hook: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod disabled_turn_tests {
     use super::*;
+
+    #[test]
+    fn mixed_classified_and_unqualified_sigio_omits_ordinary_candidate_metric() {
+        let inventory = inventory::Inventory::bundled().unwrap();
+        let ordinary = core_protocol::Event {
+            stream: 0,
+            sequence: 1,
+            monotonic_ns: 2,
+            hook_id: 20,
+            outcome: 0,
+            pid: 3,
+            tid: 4,
+            start_ticks: 5,
+            start_boottime_ns: None,
+            entry_ns: 6,
+            exit_ns: 7,
+            operation: 7,
+            values: [
+                2 | (6 << 16) | (1 << 32),
+                2 | (443 << 16) | (0x0100_007f << 32),
+                0,
+                1,
+            ],
+        };
+        let sigio = core_protocol::Event {
+            sequence: 2,
+            hook_id: 22,
+            operation: 22,
+            values: [0, 99, 0, 0],
+            ..ordinary.clone()
+        };
+        assert!(ordinary.usage(&inventory).unwrap().is_some());
+        assert!(sigio.usage(&inventory).unwrap().is_none());
+        let complete = [&ordinary, &sigio]
+            .iter()
+            .all(|event| !event.classification_unqualified(&inventory));
+        let mut metrics = BTreeMap::new();
+        publish_candidate_metric(&mut metrics, 1, complete);
+        assert!(!metrics.contains_key("landlock.candidate_events"));
+        publish_candidate_metric(&mut metrics, 1, true);
+        assert_eq!(metrics["landlock.candidate_events"], 1.0);
+        publish_candidate_metric(&mut metrics, 1, false);
+        assert!(!metrics.contains_key("landlock.candidate_events"));
+    }
 
     #[test]
     fn disabled_collectors_do_not_require_a_disappeared_target() {

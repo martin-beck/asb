@@ -8,6 +8,9 @@
 #include <string.h>
 #ifndef ASB_FALLBACK_SELECTION_TEST
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <poll.h>
+#include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
 #include <bpf/bpf.h>
@@ -16,11 +19,11 @@
 #endif
 
 #define MAGIC 0x41534c4cU
-#define VERSION 1U
+#define VERSION 2U
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
 #define FALLBACK_COUNT 4U
-#define MAX_LINKS (5U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
+#define MAX_LINKS (6U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
 
 /* Try every available subset in descending size. Four optional probes bound
  * this to sixteen loads, including the direct-only object. */
@@ -43,7 +46,8 @@ static unsigned fallback_next(unsigned available, unsigned mask, unsigned *size)
 #ifndef ASB_FALLBACK_SELECTION_TEST
 
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
-struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; } __attribute__((packed));
+struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; uint64_t start_boottime_ns; } __attribute__((packed));
+_Static_assert(sizeof(struct event) == 88, "Landlock v2 event ABI");
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; } __attribute__((packed));
 struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes; };
 #define LIFECYCLE_DIAGNOSTIC_V1 (1ULL << 63)
@@ -55,7 +59,8 @@ struct time_base { uint64_t ticks_per_second; };
 struct mmap_minimum { uint64_t value, known; };
 struct hook_spec { uint16_t id; const char *name; };
 struct hook_state { struct hook_spec spec; uint8_t status; uint8_t fallback; };
-struct reader { uint64_t truncations; };
+struct reader { uint64_t truncations, expected_marker; bool marker_seen; };
+struct boundary_marker { uint64_t kind, sequence; };
 struct instance {
   struct bpf_object *object;
   struct bpf_link *links[MAX_LINKS];
@@ -100,6 +105,14 @@ static int emit(uint16_t kind, const void *body, uint32_t size) {
 }
 static int receive(void *ctx, void *data, size_t size) {
   struct reader *reader = ctx;
+  if (size == sizeof(struct boundary_marker)) {
+    struct boundary_marker marker;
+    memcpy(&marker, data, sizeof(marker));
+    if (marker.kind != 0x4153424dULL || !reader->expected_marker || reader->marker_seen ||
+        marker.sequence != reader->expected_marker) { reader->truncations++; return -1; }
+    reader->marker_seen = true;
+    return 0;
+  }
   if (size != sizeof(struct event)) { reader->truncations++; return -1; }
   return emit(2, data, size);
 }
@@ -221,7 +234,7 @@ static bool lifecycle_name(const char *name) {
     !strcmp(name, "landlock_release_exit");
 }
 static bool auxiliary_name(const char *name) {
-  return !strcmp(name, "landlock_file_owner_register") || !strcmp(name, "landlock_file_owner_release");
+  return !strcmp(name, "landlock_file_owner_register") || !strcmp(name, "landlock_file_owner_registered") || !strcmp(name, "landlock_file_owner_release");
 }
 static bool hook_name(const char *name, const char *hook) {
   char enter[128], exit[128];
@@ -235,11 +248,12 @@ static bool fallback_name(const char *name, const char *fallback) {
   snprintf(exit, sizeof(exit), "landlock_%s_exit", fallback);
   return !strcmp(name, enter) || !strcmp(name, exit);
 }
-static int configure_autoload(struct bpf_object *object, const struct hook_state states[HOOK_COUNT], bool owner_tracking) {
+static int configure_autoload(struct bpf_object *object, const struct hook_state states[HOOK_COUNT], bool owner_tracking, bool boundary) {
   struct bpf_program *program;
   bpf_object__for_each_program(program, object) {
     const char *name = bpf_program__name(program);
-    bool enabled = lifecycle_name(name) || (owner_tracking && auxiliary_name(name));
+    bool enabled = lifecycle_name(name) || (owner_tracking && auxiliary_name(name)) ||
+      (boundary && !strcmp(name, "landlock_boundary_marker"));
     for (size_t index = 0; !enabled && index < HOOK_COUNT; index++)
       enabled = states[index].status == HOOK_ATTACHED && hook_name(name, states[index].spec.name);
     for (size_t index = 0; !enabled && index < FALLBACK_COUNT; index++)
@@ -300,7 +314,7 @@ static void mark_loaded_hooks(struct hook_state states[HOOK_COUNT], uint8_t stat
 }
 static int load(const char *path, const struct task_lifetime *root, const struct time_base *base,
   const struct mmap_minimum *minimum,
-  struct reader *reader, struct hook_state states[HOOK_COUNT], struct instance *instance) {
+  struct reader *reader, struct hook_state states[HOOK_COUNT], struct instance *instance, bool boundary) {
   for (size_t index = 0; index < HOOK_COUNT; index++) {
     states[index].spec = hooks[index];
     states[index].status = HOOK_VERIFIER_REJECTED;
@@ -337,7 +351,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
       mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED);
       return -1;
     }
-    if (!configure_autoload(instance->object, states, owner_tracking) && !bpf_object__load(instance->object)) break;
+    if (!configure_autoload(instance->object, states, owner_tracking, boundary) && !bpf_object__load(instance->object)) break;
     bpf_object__close(instance->object);
     instance->object = NULL;
     unsigned next = fallback_next(available, mask, &size);
@@ -353,6 +367,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   if (owner_tracking) {
     size_t before = instance->links_count;
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_register")) ||
+        attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_registered")) ||
         attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_release"))) {
       while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
       /* Some kernels expose these symbols in BTF but cannot fentry-attach
@@ -445,8 +460,110 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
     if (admitted_left) total->reserved |= LIFECYCLE_RESIDUAL_ADMITTED;
   }
 }
+
+/* Incomplete opt-in boundary channel. Observed means this reader consumed a
+ * same-ring marker, not that in-flight hooks or descendants have settled. */
+struct boundary_channel {
+  int fd;
+  unsigned char frame[40], nonce[16];
+  size_t used;
+  uint64_t next, turn;
+  bool pending, closed;
+};
+static uint64_t boundary_be64(const unsigned char *p) {
+  uint64_t value = 0;
+  for (size_t i = 0; i < 8; i++) value = (value << 8) | p[i];
+  return value;
+}
+static int boundary_fd(const char *text) {
+  char *end = NULL;
+  errno = 0;
+  long value = strtol(text, &end, 10);
+  if (errno || !*text || *end || value < 3 || value > 1048576) return -1;
+  int fd = (int)value, type = 0;
+  socklen_t len = sizeof(type);
+  struct sockaddr_storage peer;
+  socklen_t peer_len = sizeof(peer);
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_STREAM ||
+      getpeername(fd, (struct sockaddr *)&peer, &peer_len) || peer.ss_family != AF_UNIX) return -1;
+  struct stat channel_stat, stdio_stat;
+  if (fstat(fd, &channel_stat)) return -1;
+  for (int stdio = 0; stdio <= 2; stdio++)
+    if (!fstat(stdio, &stdio_stat) && channel_stat.st_dev == stdio_stat.st_dev &&
+        channel_stat.st_ino == stdio_stat.st_ino) return -1;
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) || fcntl(fd, F_SETFD, FD_CLOEXEC)) return -1;
+  return fd;
+}
+static int boundary_read(struct boundary_channel *channel, struct instance *instance, struct reader *reader) {
+  for (;;) {
+    unsigned char extra;
+    void *destination = channel->pending ? &extra : channel->frame + channel->used;
+    size_t available = channel->pending ? 1 : sizeof(channel->frame) - channel->used;
+    ssize_t n = recv(channel->fd, destination, available, 0);
+    if (!n) {
+      if (channel->pending || channel->used || !(channel->next & 1)) return -1;
+      channel->closed = true;
+      if (shutdown(channel->fd, SHUT_WR)) return -1;
+      return 0;
+    }
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+    }
+    if (channel->pending) return -1;
+    channel->used += (size_t)n;
+    if (channel->used != sizeof(channel->frame)) continue;
+    unsigned char *f = channel->frame;
+    uint64_t seq = boundary_be64(f + 24), turn = boundary_be64(f + 32);
+    unsigned nonzero = 0;
+    for (size_t i = 8; i < 24; i++) nonzero |= f[i];
+    if (memcmp(f, "ASBC", 4) || f[4] != 1 || f[5] != 1 || f[7] || !nonzero ||
+        seq != channel->next || turn != channel->turn || seq > 8192 ||
+        f[6] != ((seq & 1) ? 1 : 2)) return -1;
+    if (seq == 1) memcpy(channel->nonce, f + 8, 16);
+    else if (memcmp(channel->nonce, f + 8, 16)) return -1;
+    struct bpf_program *program = bpf_object__find_program_by_name(instance->object, "landlock_boundary_marker");
+    struct { uint64_t sequence; } request = { seq };
+    LIBBPF_OPTS(bpf_test_run_opts, opts, .ctx_in = &request, .ctx_size_in = sizeof(request));
+    if (!program || bpf_program__fd(program) < 0 ||
+        bpf_prog_test_run_opts(bpf_program__fd(program), &opts) || opts.retval) return -1;
+    reader->expected_marker = seq;
+    reader->marker_seen = false;
+    channel->pending = true;
+  }
+}
+static int boundary_ack(struct boundary_channel *channel, struct instance *instance, struct reader *reader) {
+  if (!channel->pending || !reader->marker_seen) return 0;
+  uint32_t zero = ROOT_SLOT;
+  struct bpf_integrity integrity = {0};
+  struct bpf_map *map = bpf_object__find_map_by_name(instance->object, "integrity");
+  struct pollfd peer = { .fd = channel->fd, .events = POLLIN };
+  if (poll(&peer, 1, 0) != 0) return -1;
+  if (reader->truncations || !map || bpf_map_lookup_elem(bpf_map__fd(map), &zero, &integrity) ||
+      integrity.ring_drops || integrity.correlation_overflows || integrity.unmatched_entries ||
+      integrity.lifecycle_gaps || integrity.reader_truncations) return -1;
+  channel->frame[5] = 2;
+  ssize_t written = send(channel->fd, channel->frame, sizeof(channel->frame), MSG_NOSIGNAL);
+  if (written != sizeof(channel->frame)) return -1;
+  channel->next++;
+  if (channel->frame[6] == 2) channel->turn++;
+  channel->used = 0; channel->pending = false;
+  reader->expected_marker = 0; reader->marker_seen = false;
+  return 0;
+}
 int main(int argc, char **argv) {
-  if (argc != 3) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID\n"); return 2; }
+  if (argc != 3 && argc != 5) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID [--boundary-fd FD]\n"); return 2; }
+  struct boundary_channel boundary = { .fd = -1, .next = 1, .turn = 1 };
+  if (argc == 5 && (strcmp(argv[3], "--boundary-fd") || (boundary.fd = boundary_fd(argv[4])) < 0)) {
+    fprintf(stderr, "landlock-core: boundary channel must be a connected Unix stream descriptor\n"); return 2;
+  }
+  if (boundary.fd >= 0) {
+    /* A peer inherited across exec may already have queued bytes. The parent
+     * must wait for the capture-ready record before issuing boundaries. */
+    struct pollfd peer = { .fd = boundary.fd, .events = POLLIN };
+    if (poll(&peer, 1, 0) != 0) { fprintf(stderr, "landlock-core: premature boundary input\n"); return 2; }
+  }
   char *end = NULL; unsigned long parsed = strtoul(argv[2], &end, 10);
   struct task_lifetime root = { .tgid = parsed };
   struct time_base base = { .ticks_per_second = sysconf(_SC_CLK_TCK) };
@@ -470,7 +587,11 @@ int main(int argc, char **argv) {
   struct reader reader = {0};
   struct hook_state states[HOOK_COUNT] = {0};
   struct instance instance = {0};
-  if (load(argv[1], &root, &base, &minimum, &reader, states, &instance)) reader.truncations++;
+  if (load(argv[1], &root, &base, &minimum, &reader, states, &instance, boundary.fd >= 0)) reader.truncations++;
+  if (boundary.fd >= 0 && reader.truncations) {
+    fprintf(stderr, "landlock-core: boundary-capable collector failed to load\n");
+    close_instance(&instance); close(boundary.fd); return 1;
+  }
   if (emit(1, NULL, 0)) goto fail;
   for (size_t index = 0; index < HOOK_COUNT; index++) {
     struct hook_receipt receipt = { .hook_id = states[index].spec.id, .status = states[index].status,
@@ -479,14 +600,29 @@ int main(int argc, char **argv) {
   }
   signal(SIGINT, halt); signal(SIGTERM, halt);
   while (!stop && instance.ring) {
+    if (boundary.fd >= 0 && !boundary.closed && boundary_read(&boundary, &instance, &reader)) {
+      fprintf(stderr, "landlock-core: boundary channel failed; attribution unavailable\n");
+      reader.truncations++; break;
+    }
     int poll = ring_buffer__poll(instance.ring, 100);
     if (poll < 0 && poll != -EINTR) reader.truncations++;
+    if (boundary.fd >= 0 && (reader.truncations || (!boundary.closed && boundary_read(&boundary, &instance, &reader)) ||
+        boundary_ack(&boundary, &instance, &reader))) {
+      fprintf(stderr, "landlock-core: boundary observation failed; attribution unavailable\n");
+      reader.truncations++; break;
+    }
   }
+  if (boundary.fd >= 0 && !stop) reader.truncations++;
+  if (boundary.pending) reader.truncations++;
+  if (boundary.fd >= 0 && !(boundary.next & 1)) reader.truncations++;
+  if (boundary.fd >= 0 && boundary.used) reader.truncations++;
+  if (boundary.fd >= 0 && !boundary.closed) reader.truncations++;
   struct final total = {0};
   if (instance.object) drain_and_receipt(&instance, &total, &reader);
   total.reader_truncations += reader.truncations;
   if (emit(3, &total, sizeof(total))) goto fail;
   close_instance(&instance);
+  if (boundary.fd >= 0) close(boundary.fd);
   return 0;
 fail:
   close_instance(&instance);

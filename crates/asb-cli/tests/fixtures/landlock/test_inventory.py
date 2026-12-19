@@ -53,7 +53,7 @@ class InventoryTests(unittest.TestCase):
     def test_lifecycle_diagnostic_bits_cover_all_gap_sites(self):
         bpf = (CORE.parent / "landlock_core.bpf.c").read_text()
         helper = (CORE.parent / "landlock_core.c").read_text()
-        self.assertEqual(bpf.count("__sync_fetch_and_add(&stats->lifecycle_gaps, 1)"), 5)
+        self.assertEqual(bpf.count("__sync_fetch_and_add(&stats->lifecycle_gaps, 1)"), 6)
         for cause in ("LIFECYCLE_IDENTITY_MISMATCH", "LIFECYCLE_FORK_MISSING_START",
                       "LIFECYCLE_FORK_MAP_UPDATE", "LIFECYCLE_FORK_PARENT_MISMATCH",
                       "LIFECYCLE_AMBIGUOUS_EXEC"):
@@ -61,6 +61,9 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("if (depths_left) total->reserved |= LIFECYCLE_RESIDUAL_DEPTH", helper)
         self.assertIn("if (admitted_left) total->reserved |= LIFECYCLE_RESIDUAL_ADMITTED", helper)
         self.assertIn("LIFECYCLE_DIAGNOSTIC_V1 | instance->receipt.lifecycle_causes", helper)
+        self.assertIn("lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH)", bpf)
+        self.assertIn("lifecycle_failure(LIFECYCLE_OWNER_RACE)", bpf)
+        self.assertIn("landlock_file_owner_registered", helper)
 
     def setUp(self):
         (ROOT / "target").mkdir(exist_ok=True)
@@ -214,6 +217,26 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         document = (CORE.parent / "landlock_core.c").read_text()
         self.assertIn("return fflush(stdout) == 0 ? 0 : -1;", document)
         self.assertNotIn("if (emit(3, &total, sizeof(total))) goto fail;\n  fflush(stdout);", document)
+
+    def test_owner_generation_guards_use_locked_updates_and_both_hook_boundaries(self):
+        document = CORE.read_text()
+        registration = document.split("SEC(\"fentry/hook_file_set_fowner\")", 1)[1].split("SEC(\"fexit/hook_file_set_fowner\")", 1)[0]
+        self.assertIn("if (!owner && !admitted) return 0;", registration)
+        self.assertIn("owner->pid = admitted && generation ? identity.tgid : 0;", registration)
+        self.assertIn("owner->active++", registration)
+        self.assertIn("owner->sequence++", registration)
+        self.assertIn("ambiguous = owner->active", registration)
+        self.assertIn("registered <= owner->delivery_high_water_ns", registration)
+        self.assertIn("bpf_spin_lock(&owner->lock)", registration)
+        complete = document.split("SEC(\"fexit/hook_file_set_fowner\")", 1)[1].split("SEC(\"fentry/hook_file_free_security\")", 1)[0]
+        self.assertIn("owner->active--", complete)
+        delivery = document.split("static __always_inline int enter_async_signal", 1)[1].split("static __always_inline void release_task", 1)[0]
+        self.assertIn("pending.owner_sequence = owner->sequence", delivery)
+        self.assertIn("owner->delivery_high_water_ns = delivery_ns", delivery)
+        self.assertIn("delivery_ns <= owner->registered_ns", delivery)
+        self.assertIn("owner->active || owner->sequence != pending->owner_sequence", delivery)
+        self.assertIn("lifecycle_failure(LIFECYCLE_OWNER_RACE)", delivery)
+        self.assertGreaterEqual(document.count("pending->delivery_start_boottime_ns != BPF_CORE_READ"), 2)
 
     def test_core_fallback_selection_retains_maximal_loadable_subset(self):
         # Compile and exercise the same bounded selector used by the reader.
