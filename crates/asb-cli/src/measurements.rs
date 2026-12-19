@@ -8,6 +8,8 @@
 use crate::collectors;
 pub(crate) mod analysis;
 mod arm_clock;
+#[cfg(test)]
+mod boundary_coordinator;
 mod cohort;
 mod execution_window;
 pub(crate) mod phase_alignment;
