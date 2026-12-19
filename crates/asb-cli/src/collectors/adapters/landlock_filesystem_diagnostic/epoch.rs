@@ -304,7 +304,7 @@ impl Timeline {
         {
             return LogicalObservation::Unknown;
         }
-        if entry_epoch == 0 || exit_epoch == 0 {
+        if !(1..=MAX_EPOCH).contains(&entry_epoch) || !(1..=MAX_EPOCH).contains(&exit_epoch) {
             return LogicalObservation::Unknown;
         }
         if entry_epoch != exit_epoch {
@@ -557,7 +557,15 @@ mod tests {
                 exit_epoch: 4
             }
         );
-        for (entry, exit) in [(0, 3), (3, 0), (0, 0), (4, 4)] {
+        for (entry, exit) in [
+            (0, 3),
+            (3, 0),
+            (0, 0),
+            (4, 4),
+            (MAX_EPOCH + 1, 3),
+            (3, MAX_EPOCH + 1),
+            (MAX_EPOCH + 1, MAX_EPOCH + 2),
+        ] {
             assert_eq!(
                 timeline.classify(entry, exit, &markers, clean),
                 LogicalObservation::Unknown
