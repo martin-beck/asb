@@ -1082,6 +1082,44 @@ mod tests {
             )
             .unwrap()
         }
+
+        fn spawn_channel_launcher(&self, elevated: bool) -> Producer {
+            let runtime = super::super::snapshot::runtime().unwrap();
+            let python = crate::tools::host_executable(Path::new("python3")).unwrap();
+            let mut launch = if elevated {
+                let mut launch = crate::launch::ProcessLaunch::new("sudo");
+                launch.arg("-n").arg("--").arg(&runtime);
+                launch
+            } else {
+                crate::launch::ProcessLaunch::new(&runtime)
+            };
+            let script = "import os,sys,time\nf=int(sys.argv[-1]); assert sys.argv[-2]=='--boundary-fd' and f>=3\nassert os.read(0,1)==b''\nprint('READY',flush=True)\nassert os.read(f,1)==b'Q'\nos.write(f,b'R')\nassert os.read(f,1)==b''\nos.write(f,b'T')\nprint('TERMINAL',flush=True)\ntime.sleep(2)";
+            launch
+                .arg("__asb-collector-channel")
+                .arg(&python)
+                .arg("-I")
+                .arg("-S")
+                .arg("-u")
+                .arg("-c")
+                .arg(script);
+            let (mut command, route) = super::command(&mut launch).unwrap();
+            Producer::spawn_with_owned_channel(
+                &mut command,
+                route,
+                Policy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(Duration::from_secs(2)),
+                },
+                [
+                    File::create(self.path.join("stdout")).unwrap(),
+                    File::create(self.path.join("stderr")).unwrap(),
+                ],
+                None,
+                None,
+                &python,
+            )
+            .unwrap()
+        }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -1120,7 +1158,16 @@ mod tests {
         });
         assert_eq!(producer.channel_write(b"a").unwrap(), 1);
         let mut reply = [0];
-        until(|| matches!(producer.channel_read(&mut reply), Ok(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match producer.channel_read(&mut reply) {
+                Ok(1) => break,
+                Err(error) if error.contains("read pending") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => panic!("collector reply failed: {result:?}"),
+            }
+        }
         assert_eq!(reply, *b"A");
         producer.request_stop();
         assert!(
@@ -1144,6 +1191,47 @@ mod tests {
         let mut exited = fixture.spawn_channel("print('EXITING',flush=True)");
         until(|| exited.poll().is_ok_and(|result| result.is_some()));
         assert!(exited.channel_write(b"x").is_err());
+    }
+
+    fn exercise_managed_launcher(elevated: bool) {
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn_channel_launcher(elevated);
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(5).any(|window| window == b"READY"))
+        });
+        assert_eq!(producer.channel_write(b"Q").unwrap(), 1);
+        let mut reply = [0];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match producer.channel_read(&mut reply) {
+                Ok(1) => break,
+                Err(error) if error.contains("read pending") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => panic!("managed collector reply failed: {result:?}"),
+            }
+        }
+        assert_eq!(reply, *b"R");
+        producer.channel_close_writes().unwrap();
+        until(|| matches!(producer.channel_read(&mut reply), Ok(1)));
+        assert_eq!(reply, *b"T");
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(8).any(|window| window == b"TERMINAL"))
+        });
+        producer.stop();
+    }
+
+    #[test]
+    fn managed_guardian_launcher_uses_dedicated_channel() {
+        exercise_managed_launcher(false);
+    }
+
+    #[test]
+    #[ignore = "requires local passwordless sudo; run explicitly in a disposable environment"]
+    fn managed_guardian_sudo_launcher_uses_dedicated_channel() {
+        exercise_managed_launcher(true);
     }
 
     #[test]
