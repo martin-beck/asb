@@ -582,6 +582,58 @@ mod tests {
     }
 
     #[test]
+    fn v2_paged_hook_evidence_reconciles_generation_and_rejects_tampering() {
+        use sha2::{Digest, Sha256};
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-v2-pages-")
+            .unwrap();
+        let (legacy, mut analysis, _, _, _) = fixture();
+        let mut bytes = Vec::new();
+        let mut offset = 0;
+        while offset < legacy.len() {
+            let length =
+                u32::from_le_bytes(legacy[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            let kind = u16::from_le_bytes(legacy[offset + 6..offset + 8].try_into().unwrap());
+            let mut item = legacy[offset..offset + length].to_vec();
+            item[4..6].copy_from_slice(&2u16.to_le_bytes());
+            if kind == 2 {
+                item[8..12].copy_from_slice(&((length + 8) as u32).to_le_bytes());
+                item.extend(123456789u64.to_le_bytes());
+            }
+            bytes.extend(item);
+            offset += length;
+        }
+        fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+        let event = core_protocol::decode(&bytes).unwrap().events.remove(0);
+        let inventory = inventory::Inventory::bundled().unwrap();
+        let usage = event.usage(&inventory).unwrap().unwrap();
+        let candidate = super::super::candidate_event(event.sequence, &usage);
+        analysis["candidate_interface_events"] = json!([]);
+        analysis["candidate_event_pages"] = detail::publish(&root, [candidate].into_iter()).unwrap();
+        let mut hooks = detail::PageWriter::hooks(&root).unwrap();
+        hooks
+            .push(event.captured_detail(&inventory).unwrap())
+            .unwrap();
+        analysis["captured_hook_event_pages"] = hooks.finish().unwrap();
+        analysis["schema_version"] = json!(2);
+        analysis["raw_capture_sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(
+            verify_report_details(&root, &analysis, None).unwrap(),
+            "turn-evidence-unavailable"
+        );
+        let page = root.join("landlock-hook-details/page-00001.json");
+        let mut content: Value = serde_json::from_slice(&fs::read(&page).unwrap()).unwrap();
+        content["events"][0]["actor"]["start_boottime_ns"] = json!(123456790);
+        let encoded = crate::evidence::json_bytes(&content).unwrap();
+        fs::write(&page, &encoded).unwrap();
+        analysis["captured_hook_event_pages"]["pages"][0]["sha256"] =
+            json!(format!("{:x}", Sha256::digest(&encoded)));
+        analysis["captured_hook_event_pages"]["pages"][0]["bytes"] = json!(encoded.len());
+        analysis["captured_hook_event_pages"]["detail_bytes"] = json!(encoded.len());
+        assert!(verify_report_details(&root, &analysis, None).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn full_hook_pages_are_reconciled_against_capture() {
         let root = std::env::temp_dir().join(format!(
             "asb-landlock-hooks-{}",

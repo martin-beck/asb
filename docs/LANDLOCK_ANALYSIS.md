@@ -189,6 +189,32 @@ Landlock element identifiers, and a tagged fixed-size object union. No frame
 may contain a pathname, command line, prompt, transcript, arbitrary user
 memory, or an unbounded string. The final frame contains every per-CPU drop,
 ring-reservation, correlation, nesting, lifecycle, and reader-drain counter.
+Version 2 usage frames additionally retain the kernel task `start_boottime`
+in nanoseconds. Version 1 frames remain readable without that field. For an
+asynchronous signal the timestamp identifies the registered file owner, not
+the task delivering the signal. This timestamp strengthens the recorded task
+identity, but is neither a turn identifier nor proof of root admission or
+causal ownership. Task admission still uses the tick-granularity lifetime
+described below.
+Owner-setting hooks invalidate an earlier admitted owner even when the new
+setter is outside the measured tree. Owner updates and signal delivery use
+an in-kernel sequence protected by a spin lock; a detected overlapping update
+or delivery invalidates the capture instead of guessing its provenance.
+Each tracked delivery also advances a timestamp high-water mark, so a setter
+that entered earlier but acquired the owner lock later invalidates the capture.
+The paired hook interval does not observe owner changes made without this
+Landlock hook or activity before attachment, and the admitted root is still
+identified only at tick granularity. Entry and exit also compare the delivery
+task generation; this is identity evidence, not proof of turn ownership.
+An invalidated owner remains in the bounded 8,192-entry map until file release
+to prevent deletion racing another registration. Many long-lived shared files
+can therefore exhaust this map; insertion failure invalidates the capture.
+Free racing an in-flight delivery removes the entry and invalidates that
+delivery. Signals for untracked owners remain outside this evidence.
+On an isolated supported guest, `sudo python3
+crates/asb-cli/tests/fixtures/landlock/owner_handoff.py --helper <helper>
+--object <object>` checks an admitted SIGIO owner followed by a shared-file
+owner reset outside the admitted tree. It is not a proof of all race schedules.
 ASB rejects a stream without exactly one final frame, a duplicate or gap in a
 reader-stream sequence, an unknown frame/schema, an over-sized frame, or a nonzero
 integrity counter.
