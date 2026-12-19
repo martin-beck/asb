@@ -70,23 +70,31 @@ int main(int argc, char **argv) {
     uint32_t key = 0;
     uint64_t state = CLOSED;
     struct failure_counts failures = {0};
-    if (bpf_map_update_elem(map, &key, &state, BPF_ANY) || control(fd, 2, 1)) return 7;
+    if (bpf_map_update_elem(map, &key, &state, BPF_ANY)) return 7;
+    if (control(fd, 2, 0) != 2 || control(fd, 2, 0x80000000ULL) != 2 || control(fd, 2, 1)) return 34;
+    if (control(fd, 3, 42) != 2 || control(fd, 3, 0) != 3 || control(fd, 2, 2) != 2) return 35;
     syscall(SYS_getpgid, 0);
     /* Hold one admission across close; reopen must fail until it finishes. */
     if (control(fd, 5, 1ULL << 32) || control(fd, 1, 0) || bpf_map_lookup_elem(map, &key, &state)) return 8;
-    if (state != (CLOSED | (1ULL << 32) | 1) || control(fd, 2, 2) != 2) return 9;
+    if (state != (CLOSED | (1ULL << 32) | 1) || control(fd, 2, 2) != 2 || control(fd, 3, 42) != 2) return 9;
     /* A callback that loaded the old epoch before closure must fail its CAS. */
     if (control(fd, 4, 1ULL << 32) != 5) return 17;
     if (control(fd, 6, 0) || bpf_map_lookup_elem(map, &key, &state)) return 26;
-    if (state != (CLOSED | (1ULL << 32))) return 27;
+    if (state != (CLOSED | (1ULL << 32)) || control(fd, 2, 0) != 2 || control(fd, 2, 1) != 2) return 27;
     if (control(fd, 6, 0) != 6 || bpf_map_lookup_elem(map, &key, &state)) return 28;
     if (state != (CLOSED | (1ULL << 32))) return 29;
     syscall(SYS_getpgid, 0);
     if (control(fd, 3, 42)) return 10;
     if (control(fd, 2, 2)) return 14;
+    /* A delayed CAS must not retry into the newly opened generation. */
+    if (control(fd, 7, 1ULL << 32) != 5) return 30;
+    if (bpf_map_lookup_elem(map, &key, &state) || state != (2ULL << 32)) return 31;
+    if (control(fd, 7, 2ULL << 32)) return 32;
+    if (bpf_map_lookup_elem(map, &key, &state) || state != (2ULL << 32)) return 33;
     syscall(SYS_getpgid, 0);
     if (control(fd, 1, 0) || bpf_map_lookup_elem(map, &key, &state)) return 15;
-    if (state != (CLOSED | (2ULL << 32)) || control(fd, 3, 43)) return 16;
+    if (state != (CLOSED | (2ULL << 32)) || control(fd, 2, 1) != 2 ||
+        control(fd, 2, 2) != 2 || control(fd, 3, 43)) return 16;
     for (int i = 0; i < 10 && markers != 2; i++) if (ring_buffer__poll(ring, 100) < 0) return 11;
     if (bpf_map_lookup_elem(bpf_map__fd(fail_map), &key, &failures)) return 12;
     printf("events=%u markers=%u errors=%u reservation=%llu contention=%llu overflow=%llu state=%llx\n", events, markers, errors,
@@ -113,6 +121,7 @@ int main(int argc, char **argv) {
     if (control(fd, 1, 0) || bpf_map_lookup_elem(map, &key, &state)) return 21;
     if (state != (CLOSED | (3ULL << 32))) return 22;
     int marker_result = control(fd, 3, 44);
+    int first_marker_result = marker_result;
     if (marker_result == 4) {
         /* Free capacity but do not infer a boundary from this drain. */
         if (ring_buffer__poll(ring, 100) < 0) return 23;
@@ -126,6 +135,7 @@ int main(int argc, char **argv) {
            (unsigned long long)failures.contention, (unsigned long long)failures.overflow,
            (unsigned long long)failures.marker);
     result = markers == 1 && !errors && !failures.overflow &&
+             failures.marker == (uint64_t)(first_marker_result == 4) &&
              events + failures.reservation + failures.contention == 800 ? 0 : 25;
     ring_buffer__free(ring);
     bpf_link__destroy(link);
