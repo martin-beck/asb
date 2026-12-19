@@ -1637,6 +1637,7 @@ impl<'a> CompletedAttempt<'a> {
             settled.issues.run_error(error.clone());
         }
         settled.retain_turns(adapter_artifacts.turns.clone());
+        settled.retain_sessions(adapter_artifacts.sessions.clone());
         settled.retain_semantic_markers(adapter_artifacts.semantic_markers.clone());
         settled.retain_operations(
             adapter_artifacts.operations.clone(),
