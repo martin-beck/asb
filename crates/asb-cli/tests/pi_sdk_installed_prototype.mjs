@@ -16,6 +16,8 @@ if (process.argv[2] === 'wrapper') {
     model: 'fixture', prompt: 'fixture task', noExtensions: true,
   }, async boundary => {
     process.stderr.write(`BOUNDARY ${boundary.kind}:${boundary.turn}\n`);
+    process.stdin.resume();
+    setImmediate(() => process.stderr.write(`WAITING ${boundary.kind}:${boundary.turn}\n`));
     await once(process.stdin, 'data');
   });
   process.exitCode = result.exitCode;
@@ -56,7 +58,7 @@ if (process.argv[2] === 'wrapper') {
   try {
     await new Promise((resolveBoundary, rejectBoundary) => {
       const cleanup = () => { child.stderr.off('data', onData); child.off('exit', onExit); child.off('error', onError); };
-      const onData = () => { if (stderr.includes('BOUNDARY begin:1')) { cleanup(); resolveBoundary(); } };
+      const onData = () => { if (stderr.includes('WAITING begin:1')) { cleanup(); resolveBoundary(); } };
       const onExit = () => { cleanup(); rejectBoundary(new Error(`Pi exited before its boundary: ${stderr}`)); };
       const onError = error => { cleanup(); rejectBoundary(error); };
       child.stderr.on('data', onData);
@@ -69,7 +71,7 @@ if (process.argv[2] === 'wrapper') {
     child.stdin.write('ack-begin\n');
     await new Promise((resolveBoundary, rejectBoundary) => {
       const cleanup = () => { child.stderr.off('data', onData); child.off('exit', onExit); child.off('error', onError); };
-      const onData = () => { if (stderr.includes('BOUNDARY end:1')) { cleanup(); resolveBoundary(); } };
+      const onData = () => { if (stderr.includes('WAITING end:1')) { cleanup(); resolveBoundary(); } };
       const onExit = () => { cleanup(); rejectBoundary(new Error(`Pi exited before end boundary: ${stderr}`)); };
       const onError = error => { cleanup(); rejectBoundary(error); };
       child.stderr.on('data', onData);
