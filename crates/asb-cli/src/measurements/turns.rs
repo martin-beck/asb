@@ -1323,6 +1323,17 @@ pub(crate) fn publish(
     )?;
     let (assigned_proxy_observations, proxy_observations) =
         correlate_proxy_operations(&semantic_operations, tool_calls, proxy_call_key.as_ref());
+    let proxy_join_diagnostics = semantic_operations
+        .iter()
+        .any(|operation| operation.source == PI_OPERATION_SOURCE)
+        .then(|| {
+            proxy_join_diagnostics(
+                &semantic_operations,
+                tool_calls,
+                proxy_call_key.is_some(),
+                assigned_proxy_observations.len(),
+            )
+        });
     let mut public_semantic_operations = semantic_operations.clone();
     for operation in &mut public_semantic_operations {
         operation.proxy_call_id_sha256 = None;
@@ -1345,9 +1356,70 @@ pub(crate) fn publish(
             "observed_collector_order":collector_order,
             "assigned_proxy_observations":assigned_proxy_observations,
             "unassigned_proxy_observations":proxy_observations,
+            "proxy_join_diagnostics":proxy_join_diagnostics,
             "limitations":"Semantic operations are emitted only by an adapter. A provider-cassette observation is linked to a current-turn tool result only by a unique matching keyed call-ID digest on both sides; ambiguous or absent identities remain unassigned. This establishes identity correspondence, not that replay-time provider delivery caused the tool result: native replay may supply it independently. Collector events are observed effects. This document does not establish intent, completeness, isolation, or task correctness.",
         }),
     )
+}
+
+#[derive(Serialize)]
+struct ProxyJoinDiagnostics {
+    schema_version: u32,
+    key_available: bool,
+    semantic_tool_operations: usize,
+    semantic_with_join_digest: usize,
+    semantic_duplicate_digest_operations: usize,
+    provider_observations: usize,
+    provider_ids_eligible: usize,
+    provider_duplicate_id_observations: usize,
+    assigned: usize,
+}
+
+fn proxy_join_diagnostics(
+    semantic: &[SemanticOperation],
+    calls: &[crate::proxy::tool_calls::ToolCall],
+    key_available: bool,
+    assigned: usize,
+) -> ProxyJoinDiagnostics {
+    let mut semantic_counts = std::collections::BTreeMap::<&str, usize>::new();
+    let tools = semantic
+        .iter()
+        .filter(|operation| {
+            operation.source == PI_OPERATION_SOURCE
+                && !matches!(operation.kind.as_str(), "agent.turn" | "model.response")
+        })
+        .collect::<Vec<_>>();
+    for digest in tools
+        .iter()
+        .filter_map(|operation| operation.proxy_call_id_sha256.as_deref())
+    {
+        *semantic_counts.entry(digest).or_default() += 1;
+    }
+    let mut provider_counts = std::collections::BTreeMap::<&str, usize>::new();
+    for id in calls
+        .iter()
+        .filter_map(|call| call.id.as_deref())
+        .filter(|id| !id.is_empty() && id.len() <= 256)
+    {
+        *provider_counts.entry(id).or_default() += 1;
+    }
+    ProxyJoinDiagnostics {
+        schema_version: 1,
+        key_available,
+        semantic_tool_operations: tools.len(),
+        semantic_with_join_digest: semantic_counts.values().sum(),
+        semantic_duplicate_digest_operations: semantic_counts
+            .values()
+            .filter(|count| **count > 1)
+            .sum(),
+        provider_observations: calls.len(),
+        provider_ids_eligible: provider_counts.values().sum(),
+        provider_duplicate_id_observations: provider_counts
+            .values()
+            .filter(|count| **count > 1)
+            .sum(),
+        assigned,
+    }
 }
 
 fn correlate_proxy_operations(
@@ -1942,13 +2014,13 @@ mod tests {
                 "turn-1-tool-1",
                 "process.execute",
                 Some("turn-1"),
-                Some(proxy_call_hmac(&key, b"unique")),
+                Some(proxy_call_hmac(&key, b"private-call-alpha")),
             ),
             operation(
                 "turn-1-tool-2",
                 "process.execute",
                 Some("turn-1"),
-                Some(proxy_call_hmac(&key, b"duplicate")),
+                Some(proxy_call_hmac(&key, b"private-call-beta")),
             ),
         ];
         operations.extend([
@@ -1991,9 +2063,9 @@ mod tests {
             &mut session,
             Some(2),
             &[
-                call(Some("unique")),
-                call(Some("duplicate")),
-                call(Some("duplicate")),
+                call(Some("private-call-alpha")),
+                call(Some("private-call-beta")),
+                call(Some("private-call-beta")),
                 call(None),
             ],
         )
@@ -2015,10 +2087,69 @@ mod tests {
                 .len(),
             3
         );
+        assert_eq!(
+            document["proxy_join_diagnostics"],
+            serde_json::json!({
+                "schema_version":1,"key_available":true,"semantic_tool_operations":2,
+                "semantic_with_join_digest":2,"semantic_duplicate_digest_operations":0,
+                "provider_observations":4,"provider_ids_eligible":3,
+                "provider_duplicate_id_observations":2,"assigned":1
+            })
+        );
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains("proxy_call_id_sha256"));
-        assert!(!text.contains(&proxy_call_hmac(&key, b"unique")));
+        assert!(!text.contains(&proxy_call_hmac(&key, b"private-call-alpha")));
         assert!(!text.contains(&"2a".repeat(32)));
+        assert!(!text.contains("private-call-alpha"));
+        assert!(!text.contains("private-call-beta"));
+    }
+
+    #[test]
+    fn pi_join_diagnostics_count_missing_and_duplicate_inputs_without_identity_data() {
+        let key = [7; 32];
+        let operation = |digest| SemanticOperation {
+            id: "turn-1-tool-1".into(),
+            turn: 1,
+            parent: Some("turn-1".into()),
+            kind: "tool.call".into(),
+            source: PI_OPERATION_SOURCE.into(),
+            proxy_call_id_sha256: digest,
+        };
+        let digest = proxy_call_hmac(&key, b"private-semantic-identity");
+        let semantic = vec![
+            operation(Some(digest.clone())),
+            operation(Some(digest)),
+            operation(None),
+        ];
+        let call = |id: Option<&str>| crate::proxy::tool_calls::ToolCall {
+            ordinal: 1,
+            source: "fixture",
+            kind: "tool_call".into(),
+            name: None,
+            id: id.map(str::to_owned),
+            arguments_present: false,
+            response_observed_unix_ms: None,
+            execution_duration_ms: None,
+            classes: vec![],
+        };
+        let calls = [
+            call(Some("private-provider-identity")),
+            call(Some("private-provider-identity")),
+            call(None),
+            call(Some("")),
+        ];
+        let value =
+            serde_json::to_value(proxy_join_diagnostics(&semantic, &calls, false, 0)).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"schema_version":1,"key_available":false,
+            "semantic_tool_operations":3,"semantic_with_join_digest":2,"semantic_duplicate_digest_operations":2,
+            "provider_observations":4,"provider_ids_eligible":2,"provider_duplicate_id_observations":2,"assigned":0})
+        );
+        let text = value.to_string();
+        assert!(!text.contains("private-semantic-identity"));
+        assert!(!text.contains("private-provider-identity"));
+        assert!(!text.contains(&proxy_call_hmac(&key, b"private-semantic-identity")));
     }
 
     fn boundaries() -> Boundaries {
