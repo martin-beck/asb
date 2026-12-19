@@ -561,7 +561,7 @@ impl CollectorAdapter for AppArmorCollector {
             .collect::<std::collections::BTreeSet<_>>();
         let observations = stream.events.iter().map(|event| {
             let hook = if event.id == 0 { "common_lsm_audit:apparmor".to_owned() } else { inventory[event.id as usize - 1].clone() };
-            serde_json::json!({"id":event.sequence,"hook":hook,"actor":{"pid":event.pid,"tid":event.tid,"start_ticks":event.start_ticks},
+            serde_json::json!({"id":event.sequence,"hook":hook,"actor":actor_identity(event),
                 "entry_kernel_ns":event.entry_ns,"exit_kernel_ns":event.exit_ns,"operation":if event.id == 0 { "audit-attempt" } else { "hook-call" },
                 "result":if event.id == 0 { None } else { Some(event.result) }, "flags":event.flags,
                 "audit_type_and_class":if event.id == 0 { Some(event.values[0]) } else { None },
@@ -871,19 +871,38 @@ impl measurements::Session {
     }
 }
 
+fn actor_identity(event: &protocol::Event) -> serde_json::Value {
+    let mut actor =
+        serde_json::json!({"pid":event.pid,"tid":event.tid,"start_ticks":event.start_ticks});
+    if let Some(generation) = event.start_boottime_ns {
+        actor["start_boottime_ns"] = serde_json::json!(generation);
+    }
+    actor
+}
+
+type LineageOrigins = BTreeMap<(u32, u64, Option<u64>), Option<u64>>;
+
 fn lineage_origins(
     forks: &[protocol::Fork],
     root_pid: Option<u32>,
     clock: &turns::KernelMonotonicClock,
     boundaries: &turns::Boundaries,
-) -> Result<BTreeMap<(u32, u64), Option<u64>>, String> {
+) -> Result<LineageOrigins, String> {
     let root_pid = root_pid.ok_or("AppArmor root process identity unavailable")?;
     let mut ordered = forks.to_vec();
     ordered.sort_by_key(|fork| fork.fork_ns);
     let mut known = BTreeMap::new();
     for fork in ordered {
-        let parent_key = (fork.parent_tid, fork.parent_start_ticks);
-        let child_key = (fork.child_tid, fork.child_start_ticks);
+        let parent_key = (
+            fork.parent_tid,
+            fork.parent_start_ticks,
+            fork.parent_start_boottime_ns,
+        );
+        let child_key = (
+            fork.child_tid,
+            fork.child_start_ticks,
+            fork.child_start_boottime_ns,
+        );
         let origin = if fork.child_tgid == root_pid {
             None
         } else if fork.parent_tgid == root_pid {
@@ -994,7 +1013,7 @@ fn attributed(
                     "lineage_spawn_turn".into(),
                     serde_json::json!(
                         lineage
-                            .get(&(event.tid, event.start_ticks))
+                            .get(&(event.tid, event.start_ticks, event.start_boottime_ns))
                             .copied()
                             .flatten()
                     ),
@@ -1007,7 +1026,7 @@ fn attributed(
                 ),
                 (
                     "actor".into(),
-                    serde_json::json!({"pid":event.pid,"tid":event.tid,"start_ticks":event.start_ticks}),
+                    actor_identity(&event),
                 ),
                 ("profile".into(), serde_json::json!(event.profile_name)),
                 (
@@ -1233,6 +1252,7 @@ mod tests {
             pid: 7,
             tid: 7,
             start_ticks: 1,
+            start_boottime_ns: None,
             entry_ns: 10,
             exit_ns: 11,
             operation: 1,
@@ -1338,36 +1358,44 @@ mod tests {
             parent_tgid: 10,
             parent_tid: 10,
             parent_start_ticks: 1,
+            parent_start_boottime_ns: None,
             child_tgid: 20,
             child_tid: 20,
             child_start_ticks: 2,
+            child_start_boottime_ns: None,
             fork_ns: 150,
         };
         let nested = protocol::Fork {
             parent_tgid: 20,
             parent_tid: 20,
             parent_start_ticks: 2,
+            parent_start_boottime_ns: None,
             child_tgid: 30,
             child_tid: 30,
             child_start_ticks: 3,
+            child_start_boottime_ns: None,
             fork_ns: 220,
         };
         let reused = protocol::Fork {
             parent_tgid: 10,
             parent_tid: 10,
             parent_start_ticks: 1,
+            parent_start_boottime_ns: None,
             child_tgid: 20,
             child_tid: 20,
             child_start_ticks: 4,
+            child_start_boottime_ns: None,
             fork_ns: 230,
         };
         let gap = protocol::Fork {
             parent_tgid: 10,
             parent_tid: 10,
             parent_start_ticks: 1,
+            parent_start_boottime_ns: None,
             child_tgid: 40,
             child_tid: 40,
             child_start_ticks: 5,
+            child_start_boottime_ns: None,
             fork_ns: 205,
         };
         let lineage = lineage_origins(
@@ -1377,10 +1405,30 @@ mod tests {
             &boundaries,
         )
         .unwrap();
-        assert_eq!(lineage[&(20, 2)], Some(1));
-        assert_eq!(lineage[&(30, 3)], Some(1));
-        assert_eq!(lineage[&(20, 4)], Some(2));
-        assert_eq!(lineage[&(40, 5)], None);
+        assert_eq!(lineage[&(20, 2, None)], Some(1));
+        assert_eq!(lineage[&(30, 3, None)], Some(1));
+        assert_eq!(lineage[&(20, 4, None)], Some(2));
+        assert_eq!(lineage[&(40, 5, None)], None);
+        let precise_first = protocol::Fork {
+            parent_start_boottime_ns: Some(100),
+            child_start_boottime_ns: Some(200),
+            ..first.clone()
+        };
+        let precise_reused = protocol::Fork {
+            child_start_boottime_ns: Some(201),
+            fork_ns: 230,
+            ..precise_first.clone()
+        };
+        let precise = lineage_origins(
+            &[precise_first, precise_reused],
+            Some(10),
+            &clock,
+            &boundaries,
+        )
+        .unwrap();
+        assert_eq!(precise[&(20, 2, Some(200))], Some(1));
+        assert_eq!(precise[&(20, 2, Some(201))], Some(2));
+        assert!(!precise.contains_key(&(20, 2, None)));
         assert!(lineage_origins(&[first.clone(), first], Some(10), &clock, &boundaries).is_err());
         assert!(lineage_origins(&[nested], None, &clock, &boundaries).is_err());
     }

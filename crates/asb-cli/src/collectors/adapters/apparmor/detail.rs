@@ -294,7 +294,7 @@ fn detail_event(
         classify_interval(event.entry_ns, event.exit_ns, attribution)?;
     Ok(json!({
         "id":event.sequence,"hook_id":event.id,"hook":hook,
-        "actor":{"pid":event.pid,"tid":event.tid,"start_ticks":event.start_ticks},
+        "actor":super::actor_identity(event),
         "entry_kernel_ns":event.entry_ns,"exit_kernel_ns":event.exit_ns,
         "normalized_interval_ns":normalized,"turn":turn,"attribution":reason,"adjacent_turns":adjacent,
         "causal_ownership":"unknown","wire_operation":event.operation,"flags":event.flags,
@@ -667,9 +667,13 @@ mod tests {
     }
 
     fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
+        versioned_frame(4, kind, sequence, body)
+    }
+
+    fn versioned_frame(version: u16, kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0; 32 + body.len()];
         bytes[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
-        bytes[4..6].copy_from_slice(&4u16.to_le_bytes());
+        bytes[4..6].copy_from_slice(&version.to_le_bytes());
         bytes[6..8].copy_from_slice(&kind.to_le_bytes());
         bytes[8..12].copy_from_slice(&((32 + body.len()) as u32).to_le_bytes());
         bytes[16..24].copy_from_slice(&sequence.to_le_bytes());
@@ -686,6 +690,7 @@ mod tests {
             pid: 4,
             tid: 5,
             start_ticks: 6,
+            start_boottime_ns: None,
             entry_ns: start,
             exit_ns: end,
             operation: 0,
@@ -706,10 +711,57 @@ mod tests {
         let value = detail_event(&event(10, 20), &["file_open".into()], None).unwrap();
         assert_eq!(value["hook"], "file_open");
         assert_eq!(value["actor"]["tid"], 5);
+        assert!(value["actor"].get("start_boottime_ns").is_none());
         assert_eq!(value["observed_result"], -13);
         assert_eq!(value["attribution"], "turn-clock-unavailable");
         assert!(value["turn"].is_null());
         assert!(detail_event(&event(10, 20), &[], None).is_err());
+    }
+
+    #[test]
+    fn full_task_generation_is_reported_only_when_present() {
+        let mut captured = event(10, 20);
+        captured.start_boottime_ns = Some(123456789);
+        let value = detail_event(&captured, &["file_open".into()], None).unwrap();
+        assert_eq!(value["actor"]["start_boottime_ns"], 123456789);
+        assert_eq!(value["causal_ownership"], "unknown");
+    }
+
+    #[test]
+    fn v5_generation_survives_paged_report_verification_and_rendering() {
+        let mut bytes = versioned_frame(5, 1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(5, 4, id as u64 + 2, &receipt));
+        }
+        let mut audit = [0u8; 640];
+        audit[4..8].copy_from_slice(&12u32.to_le_bytes());
+        audit[8..12].copy_from_slice(&13u32.to_le_bytes());
+        audit[16..24].copy_from_slice(&3u64.to_le_bytes());
+        audit[24..32].copy_from_slice(&12u64.to_le_bytes());
+        audit[32..40].copy_from_slice(&13u64.to_le_bytes());
+        audit[40..42].copy_from_slice(&1u16.to_le_bytes());
+        audit[632..640].copy_from_slice(&123456789u64.to_le_bytes());
+        bytes.extend(versioned_frame(5, 2, 84, &audit));
+        bytes.extend(versioned_frame(5, 3, 85, &[0; 48]));
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-v5-pages-")
+            .unwrap();
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let published = publish(&root, &bytes[..], &[], None, None).unwrap();
+        verify_report(&root, &published.manifest, &[]).unwrap();
+        let first: Value = serde_json::from_slice(
+            &std::fs::read(root.join(DETAIL_DIR).join("page-00001.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["events"][0]["actor"]["start_boottime_ns"], 123456789);
+        assert_eq!(first["events"][0]["causal_ownership"], "unknown");
+        measurements::write_json(&root.join("apparmor-analysis.json"), &json!({"captured_hook_events":published.total,"audit_events":published.manifest["audit_events"],"complete_event_details":published.manifest})).unwrap();
+        let report_dir = root.join("rendered");
+        std::fs::create_dir(&report_dir).unwrap();
+        assert!(crate::compare::test_render_apparmor_details(&root, &report_dir).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
