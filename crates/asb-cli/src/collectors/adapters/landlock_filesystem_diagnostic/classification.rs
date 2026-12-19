@@ -89,7 +89,7 @@ pub(super) enum Operation {
         explicit_credentials: bool,
     },
     AsyncSignal {
-        owner_same_thread_group: bool,
+        setter_same_thread_group: bool,
     },
     Ptrace {
         trace_me: bool,
@@ -193,8 +193,8 @@ impl Operation {
                 json!({"kind":"signal","same_thread_group":same_thread_group,"explicit_credentials":explicit_credentials})
             }
             Self::AsyncSignal {
-                owner_same_thread_group,
-            } => json!({"kind":"async-signal","owner_same_thread_group":owner_same_thread_group}),
+                setter_same_thread_group,
+            } => json!({"kind":"async-signal","setter_same_thread_group":setter_same_thread_group}),
             Self::Ptrace { trace_me } => json!({"kind":"ptrace","trace_me":trace_me}),
             Self::Capability(number) => json!({"kind":"capability","number":number}),
             Self::Capset {
@@ -421,10 +421,10 @@ impl Operation {
                 rights.push("landlock_scope_signal".into());
             }
             Self::AsyncSignal {
-                owner_same_thread_group,
+                setter_same_thread_group,
             } => {
-                if owner_same_thread_group {
-                    return Exempt("asynchronous signal targets owner's own thread group");
+                if setter_same_thread_group {
+                    return Exempt("asynchronous signal targets setter's own thread group");
                 }
                 rights.push("landlock_scope_signal".into());
             }
@@ -548,7 +548,7 @@ mod tests {
                 explicit_credentials: false,
             },
             Operation::AsyncSignal {
-                owner_same_thread_group: false,
+                setter_same_thread_group: false,
             },
             Operation::Ptrace { trace_me: false },
             Operation::Ptrace { trace_me: true },
@@ -861,7 +861,7 @@ mod tests {
                 explicit_credentials: false,
             },
             Operation::AsyncSignal {
-                owner_same_thread_group: true,
+                setter_same_thread_group: true,
             },
             Operation::Capset {
                 inheritable: 3,

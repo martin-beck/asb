@@ -153,7 +153,9 @@ fn write_landlock_detail_pages(
         let mut event_contexts = Vec::with_capacity(events.len());
         html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Shutdown completeness is unproven; retained records do not establish absent activity. Recorded turn assignments can use historical phase-enriched windows and are not necessarily raw logical turns. Shared temporal context uses raw windows where available. Temporal association and adjacent-turn overhead allocation do not establish causality. Inter-turn activity is allocated to the previous turn; startup and teardown are allocated only with a validated execution envelope. Without one, allocation is partial. Crossing and outside events remain unallocated.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Partition</th><th>Recorded turn</th><th>Shared temporal context</th><th>Event evidence</th></tr></thead><tbody>");
         for entry in events {
-            let event = entry.get("event").unwrap_or(entry);
+            let mut display_event = entry.get("event").unwrap_or(entry).clone();
+            crate::collectors::adapters::landlock::implementation::normalize_legacy_setter_display(&mut display_event);
+            let event = &display_event;
             let context = timeline.as_ref().and_then(|timeline| landlock_event_context(timeline, event));
             contexts.observe(context.as_ref());
             let partition = entry["partition"].as_str().unwrap_or(kind);
@@ -1403,6 +1405,9 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             }
             html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Subsystem</th><th>Object</th><th>Actor</th><th>Source provenance</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
             for event in events.into_iter().flatten() {
+                let mut display_event = event.clone();
+                crate::collectors::adapters::landlock::implementation::normalize_legacy_setter_display(&mut display_event);
+                let event = &display_event;
                 let fields = event.get("fields").unwrap_or(event);
                 let dispatcher = event["dispatcher"]
                     .as_str()
@@ -1423,6 +1428,12 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                         .get("usage")
                         .and_then(|usage| usage.get("source_context"))
                 });
+                let mut display_source_context = source_context.cloned();
+                if let Some(context) = &mut display_source_context {
+                    crate::collectors::adapters::landlock::implementation::normalize_legacy_setter_display(
+                        context,
+                    );
+                }
                 let entry = event["entry_kernel_ns"]
                     .as_u64()
                     .or_else(|| event["start_ns"].as_u64());
@@ -1440,7 +1451,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 escape(&report_json(subsystem)),
                 escape(&report_json(object)),
                 escape(&report_json(actor)),
-                escape(&report_json(source_context)),
+                escape(&report_json(display_source_context.as_ref())),
                 entry.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
                 exit.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
                 result.map_or_else(|| "Unavailable".into(), |value| value.to_string())
@@ -2283,13 +2294,19 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                         html.push_str("<details><summary>Attributed interface and collector events</summary><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Turn</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
                     }
                     for event in events {
+                        let mut display_fields = event["fields"].clone();
+                        if collector == "landlock" {
+                            let mut display_event = event.clone();
+                            crate::collectors::adapters::landlock::implementation::normalize_legacy_setter_display(&mut display_event);
+                            display_fields = display_event["fields"].clone();
+                        }
                         html.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
                             event["id"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
                             event["turn"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
                             escape(event["name"].as_str().unwrap_or("Unavailable")),
                             event["start_ns"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
                             event["end_ns"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
-                            escape(&serde_json::to_string(&event["fields"]).unwrap_or_default())));
+                            escape(&serde_json::to_string(&display_fields).unwrap_or_default())));
                     }
                     html.push_str("</tbody></table></div></details>");
                 }
@@ -2299,6 +2316,12 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                 {
                     html.push_str("<details><summary>Retained non-exclusive events</summary><p>These admitted events are preserved but not charged to a single turn. `crosses-turn-boundary` names an operation touching two completed turns; `outside-completed-turn` is within the agent execution capture but falls in no completed turn; `causal-turn-unknown` is contained in a turn window but its causal owner is unknown.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Reason</th><th>Adjacent turns</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
                     for event in events {
+                        let mut display_fields = event["fields"].clone();
+                        if collector == "landlock" {
+                            let mut display_event = event.clone();
+                            crate::collectors::adapters::landlock::implementation::normalize_legacy_setter_display(&mut display_event);
+                            display_fields = display_event["fields"].clone();
+                        }
                         html.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
                             event["id"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
                             escape(event["reason"].as_str().unwrap_or("Unavailable")),
@@ -2306,7 +2329,7 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                             escape(event["name"].as_str().unwrap_or("Unavailable")),
                             event["start_ns"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
                             event["end_ns"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
-                            escape(&serde_json::to_string(&event["fields"]).unwrap_or_default())));
+                            escape(&serde_json::to_string(&display_fields).unwrap_or_default())));
                     }
                     html.push_str("</tbody></table></div></details>");
                 }
@@ -2803,6 +2826,26 @@ mod tests {
         .unwrap();
         assert_eq!(data["events"][0]["partition"], "hook");
         assert!(data["events"][0]["context"].is_null());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn landlock_hook_page_corrects_historical_setter_provenance() {
+        use sha2::{Digest, Sha256};
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-setter-page-")
+                .unwrap();
+        let details = root.join("landlock-hook-details");
+        fs::create_dir(&details).unwrap();
+        let encoded = serde_json::to_vec(&json!({"schema_version":1,"events":[{"id":1,"source_context":{"kind":"registered-file-owner","registered_kernel_ns":19,"actor_is_owner_not_delivery_task":true},"operation_attributes":{"kind":"async-signal","owner_same_thread_group":false}}]})).unwrap();
+        fs::write(details.join("page-00001.json"), &encoded).unwrap();
+        let manifest = json!({"schema_version":1,"directory":"landlock-hook-details","events":1,"detail_bytes":encoded.len(),"pages":[{"file":"page-00001.json","count":1,"sha256":format!("{:x}", Sha256::digest(&encoded))}]});
+        write_landlock_detail_pages(&root, 0, "hook", &root, &manifest, false).unwrap();
+        let html = fs::read_to_string(root.join("landlock-hook-0-0.html")).unwrap();
+        assert!(html.contains("file-owner-setter"));
+        assert!(html.contains("setter_same_thread_group"));
+        assert!(!html.contains("registered-file-owner"));
+        assert!(!html.contains("actor_is_owner_not_delivery_task"));
         fs::remove_dir_all(root).unwrap();
     }
 

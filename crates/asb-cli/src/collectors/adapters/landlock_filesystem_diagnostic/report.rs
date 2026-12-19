@@ -5,12 +5,130 @@ use serde_json::{Value, json};
 use std::io::{BufReader, Seek, SeekFrom};
 use std::path::Path;
 
+// Previous captures called the setter an owner. Reconcile only the known old
+// representation, then render the corrected meaning without changing evidence.
+pub(crate) fn normalize_legacy_setter(value: &mut Value) {
+    match value {
+        Value::Array(values) => values.iter_mut().for_each(normalize_legacy_setter),
+        Value::Object(object) => {
+            if object.get("kind") == Some(&json!("registered-file-owner")) {
+                object.insert("kind".into(), json!("file-owner-setter"));
+                if !object.contains_key("setter")
+                    && let Some(setter) = object.remove("owner")
+                {
+                    object.insert("setter".into(), setter);
+                }
+                if object.get("actor_is_owner_not_delivery_task") == Some(&json!(true))
+                    && !object.contains_key("actor_is_setter")
+                    && !object.contains_key("owner_identity")
+                    && !object.contains_key("delivery_identity")
+                {
+                    object.remove("actor_is_owner_not_delivery_task");
+                    object.insert("actor_is_setter".into(), json!(true));
+                    object.insert("owner_identity".into(), json!("unknown"));
+                    object.insert("delivery_identity".into(), json!("unknown"));
+                }
+            }
+            if object.get("kind") == Some(&json!("async-signal"))
+                && !object.contains_key("setter_same_thread_group")
+                && let Some(same) = object.remove("owner_same_thread_group")
+            {
+                object.insert("setter_same_thread_group".into(), same);
+            }
+            object.values_mut().for_each(normalize_legacy_setter);
+        }
+        _ => {}
+    }
+}
+
+fn normalize_legacy_display_task(object: &mut serde_json::Map<String, Value>) {
+    let Some(actor) = object.get("actor") else {
+        return;
+    };
+    if object.get("object").is_some_and(|target| {
+        *target
+            == json!({"kind":"task", "pid":actor["pid"],
+            "start_ticks":actor["start_ticks"], "signal":null})
+    }) {
+        object.insert("object".into(), json!({"kind":"unknown-task"}));
+    }
+}
+
+pub(crate) fn normalize_legacy_setter_display(value: &mut Value) {
+    normalize_legacy_setter(value);
+    match value {
+        Value::Array(values) => values.iter_mut().for_each(normalize_legacy_setter_display),
+        Value::Object(object) => {
+            if object.get("dispatcher") == Some(&json!("file_send_sigiotask")) {
+                normalize_legacy_display_task(object);
+            }
+            if object.get("name") == Some(&json!("file_send_sigiotask"))
+                && let Some(fields) = object.get_mut("fields").and_then(Value::as_object_mut)
+            {
+                normalize_legacy_display_task(fields);
+            }
+            object
+                .values_mut()
+                .for_each(normalize_legacy_setter_display);
+        }
+        _ => {}
+    }
+}
+
+fn compatible_evidence(actual: Option<Value>, expected: Value) -> bool {
+    let Some(mut actual) = actual else {
+        return false;
+    };
+    normalize_legacy_setter(&mut actual);
+    normalize_legacy_task_object(&mut actual, &expected);
+    actual == expected
+}
+
+// Older async records placed the setter in the target-object field. Only
+// accept that exact historical duplication, and never present it as a target.
+fn normalize_legacy_task_object(actual: &mut Value, expected: &Value) {
+    match (actual, expected) {
+        (Value::Object(actual), Value::Object(expected)) => {
+            if expected.get("dispatcher") == Some(&json!("file_send_sigiotask"))
+                && expected.get("object") == Some(&json!({"kind":"unknown-task"}))
+                && actual.get("object").is_some_and(|object| {
+                    *object
+                        == json!({"kind":"task", "pid":expected["actor"]["pid"],
+                        "start_ticks":expected["actor"]["start_ticks"], "signal":null})
+                })
+            {
+                actual.insert("object".into(), json!({"kind":"unknown-task"}));
+            }
+            for (key, value) in actual {
+                if let Some(expected) = expected.get(key) {
+                    normalize_legacy_task_object(value, expected);
+                }
+            }
+        }
+        (Value::Array(actual), Value::Array(expected)) => {
+            for (actual, expected) in actual.iter_mut().zip(expected) {
+                normalize_legacy_task_object(actual, expected);
+            }
+        }
+        _ => {}
+    }
+}
+
 // Old receipts classified a one-edge crossing as outside. The raw-derived
 // event still has to match exactly in every other field.
 fn compatible_turn_event(actual: Option<Value>, expected: Value) -> bool {
     let Some(mut actual) = actual else {
         return false;
     };
+    normalize_legacy_setter(&mut actual);
+    if expected["name"] == "file_send_sigiotask"
+        && expected["fields"]["object"] == json!({"kind":"unknown-task"})
+        && actual["fields"]["object"]
+            == json!({"kind":"task", "pid":expected["fields"]["actor"]["pid"],
+            "start_ticks":expected["fields"]["actor"]["start_ticks"], "signal":null})
+    {
+        actual["fields"]["object"] = json!({"kind":"unknown-task"});
+    }
     if actual == expected {
         return true;
     }
@@ -78,7 +196,7 @@ pub(crate) fn verify_report_details(
     let mut derived_event_count = 0usize;
     let stream = core_protocol::visit(BufReader::new(&mut raw), |event| {
         if let Some(cursor) = hooks.as_mut()
-            && cursor.next()? != Some(event.captured_detail(&inventory)?)
+            && !compatible_evidence(cursor.next()?, event.captured_detail(&inventory)?)
         {
             return Err("Landlock captured hook details differ from raw capture".into());
         }
@@ -89,7 +207,7 @@ pub(crate) fn verify_report_details(
                 Some(cursor) => cursor.next()?,
                 None => inline.next().cloned(),
             };
-            if actual != Some(super::candidate_event(event.sequence, &usage)) {
+            if !compatible_evidence(actual, super::candidate_event(event.sequence, &usage)) {
                 return Err("Landlock candidate events differ from raw capture".into());
             }
         }
@@ -497,6 +615,42 @@ pub(crate) fn verify_report_details(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn legacy_setter_provenance_is_reconciled_without_weakening_checks() {
+        let legacy = json!({"usage":{"source_context":{"kind":"registered-file-owner", "owner":{"pid":42}, "registered_kernel_ns":19}},"operation_attributes":{"kind":"async-signal","owner_same_thread_group":false}});
+        let expected = json!({"usage":{"source_context":{"kind":"file-owner-setter", "setter":{"pid":42}, "registered_kernel_ns":19}},"operation_attributes":{"kind":"async-signal","setter_same_thread_group":false}});
+        assert!(compatible_evidence(Some(legacy.clone()), expected.clone()));
+        let mut wrong = legacy.clone();
+        wrong["usage"]["source_context"]["owner"]["pid"] = json!(43);
+        assert!(!compatible_evidence(Some(wrong), expected.clone()));
+        let mut ambiguous = legacy.clone();
+        ambiguous["usage"]["source_context"]["setter"] = json!({"pid":42});
+        assert!(!compatible_evidence(Some(ambiguous), expected));
+
+        let legacy_detail = json!({"kind":"registered-file-owner", "registered_kernel_ns":19,"actor_is_owner_not_delivery_task":true});
+        let expected_detail = json!({"kind":"file-owner-setter", "registered_kernel_ns":19,"actor_is_setter":true,"owner_identity":"unknown","delivery_identity":"unknown"});
+        assert!(compatible_evidence(
+            Some(legacy_detail.clone()),
+            expected_detail.clone()
+        ));
+        let mut forged = legacy_detail;
+        forged["actor_is_owner_not_delivery_task"] = json!(false);
+        assert!(!compatible_evidence(Some(forged), expected_detail));
+
+        let legacy_target = json!({"usage":{"dispatcher":"file_send_sigiotask", "actor":{"pid":42,"start_ticks":7},"object":{"kind":"task","pid":42,"start_ticks":7,"signal":null}}});
+        let expected_target = json!({"usage":{"dispatcher":"file_send_sigiotask", "actor":{"pid":42,"start_ticks":7},"object":{"kind":"unknown-task"}}});
+        assert!(compatible_evidence(
+            Some(legacy_target.clone()),
+            expected_target.clone()
+        ));
+        let mut wrong_target = legacy_target.clone();
+        wrong_target["usage"]["object"]["pid"] = json!(99);
+        assert!(!compatible_evidence(Some(wrong_target), expected_target));
+        let mut display = legacy_target;
+        normalize_legacy_setter_display(&mut display);
+        assert_eq!(display["usage"]["object"]["kind"], "unknown-task");
+    }
 
     fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();

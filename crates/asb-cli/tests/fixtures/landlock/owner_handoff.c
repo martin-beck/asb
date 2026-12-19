@@ -35,6 +35,15 @@ int main(void)
         assert(fcntl(pipefd[0], F_SETOWN, getpid()) == 0);
         byte_write(ready[1]);
         byte_read(proceed[0]);
+        /* The setter is admitted, but the selected owner is another process. */
+        assert(fcntl(pipefd[0], F_SETOWN, getppid()) == 0);
+        byte_write(ready[1]);
+        byte_read(proceed[0]);
+        /* A process group may contain both the setter and another recipient. */
+        struct f_owner_ex group = { .type = F_OWNER_PGRP, .pid = getpgrp() };
+        assert(fcntl(pipefd[0], F_SETOWN_EX, &group) == 0);
+        byte_write(ready[1]);
+        byte_read(proceed[0]);
         _exit(0);
     }
     int status;
@@ -48,6 +57,18 @@ int main(void)
     byte_read(ready[0]);
     /* Only the observed admitted registration may produce an owner event. */
     assert(signal(SIGIO, SIG_IGN) != SIG_ERR);
+    byte_write(pipefd[1]);
+    byte_read(pipefd[0]);
+    byte_write(proceed[1]);
+    byte_read(ready[0]);
+    assert(fcntl(pipefd[0], F_GETOWN) == getpid());
+    byte_write(pipefd[1]);
+    byte_read(pipefd[0]);
+    byte_write(proceed[1]);
+    byte_read(ready[0]);
+    struct f_owner_ex group;
+    assert(fcntl(pipefd[0], F_GETOWN_EX, &group) == 0);
+    assert(group.type == F_OWNER_PGRP && group.pid == getpgrp());
     byte_write(pipefd[1]);
     byte_read(pipefd[0]);
     assert(fcntl(pipefd[0], F_SETOWN, 0) == 0);

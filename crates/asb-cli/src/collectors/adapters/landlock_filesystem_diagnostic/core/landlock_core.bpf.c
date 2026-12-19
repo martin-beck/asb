@@ -372,6 +372,7 @@ static __always_inline int enter_async_signal(struct task_struct *target,
     key.depth = next;
     pending.entry_ns = delivery_ns;
     pending.operation = OPERATION_ASYNC_SIGNAL;
+    /* The admitted actor is the setter, not necessarily the selected owner. */
     pending.values[0] = target && BPF_CORE_READ(target, tgid) == pending.pid;
     if (bpf_map_update_elem(&inflight, &key, &pending, BPF_NOEXIST)) {
         struct integrity *stats = receipt();

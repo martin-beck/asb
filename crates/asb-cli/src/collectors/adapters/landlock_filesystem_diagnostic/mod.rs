@@ -26,6 +26,7 @@ mod program;
 pub(crate) mod replay_observer;
 mod report;
 
+pub(crate) use report::normalize_legacy_setter_display;
 pub(crate) use report::verify_report_details;
 
 pub(crate) fn publish_turn_pages(

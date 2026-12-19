@@ -137,7 +137,7 @@ impl Event {
             "source_context":if self.operation == OPERATION_ASYNC_SIGNAL
                 && self.hook_id == 22 && self.pid != 0 && self.tid != 0 && self.start_ticks != 0
                 && self.values[1] != 0 && self.values[1] <= self.entry_ns {
-                serde_json::json!({"kind":"registered-file-owner", "registered_kernel_ns":self.values[1], "actor_is_owner_not_delivery_task":true})
+                serde_json::json!({"kind":"file-owner-setter", "registered_kernel_ns":self.values[1], "actor_is_setter":true, "owner_identity":"unknown", "delivery_identity":"unknown"})
             } else if self.operation == OPERATION_ASYNC_SIGNAL || self.hook_id == 22
                 || self.pid == 0 || self.tid == 0 || self.start_ticks == 0 {
                 serde_json::json!({"kind":"unavailable"})
@@ -225,7 +225,7 @@ impl Event {
                 })
             }
             OPERATION_ASYNC_SIGNAL => Some(Operation::AsyncSignal {
-                owner_same_thread_group: self.values[0] != 0,
+                setter_same_thread_group: self.values[0] != 0,
             }),
             OPERATION_NETWORK_BIND | OPERATION_NETWORK_CONNECT | OPERATION_NETWORK_SEND => {
                 let socket = self.values[0];
@@ -326,17 +326,15 @@ impl Event {
                     },
                 )
             }
-            Operation::Ptrace { .. } | Operation::Signal { .. } | Operation::AsyncSignal { .. } => {
-                (
-                    Subsystem::Ipc,
-                    Object::Task {
-                        pid: self.pid,
-                        start_ticks: self.start_ticks,
-                        signal: (self.operation == OPERATION_SIGNAL)
-                            .then_some(self.values[2] as i32),
-                    },
-                )
-            }
+            Operation::AsyncSignal { .. } => (Subsystem::Ipc, Object::UnknownTask),
+            Operation::Ptrace { .. } | Operation::Signal { .. } => (
+                Subsystem::Ipc,
+                Object::Task {
+                    pid: self.pid,
+                    start_ticks: self.start_ticks,
+                    signal: (self.operation == OPERATION_SIGNAL).then_some(self.values[2] as i32),
+                },
+            ),
             Operation::AbstractUnix { .. } | Operation::ResolveUnix { .. } => (
                 Subsystem::Ipc,
                 Object::Socket {
@@ -366,11 +364,11 @@ impl Event {
         let source_context = if self.operation == OPERATION_ASYNC_SIGNAL {
             if self.values[1] == 0 {
                 return Err(
-                    "Landlock asynchronous signal has no owner registration timestamp".into(),
+                    "Landlock asynchronous signal has no setter registration timestamp".into(),
                 );
             }
-            SourceContext::RegisteredFileOwner {
-                owner: TaskLifetime {
+            SourceContext::FileOwnerSetter {
+                setter: TaskLifetime {
                     pid: self.pid,
                     tid: self.tid,
                     start_ticks: self.start_ticks,
@@ -1042,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn captured_hook_details_require_valid_async_owner_provenance() {
+    fn captured_hook_details_require_valid_async_setter_provenance() {
         let inventory = Inventory::bundled().unwrap();
         let mut event = Event {
             stream: 0,
@@ -1061,7 +1059,15 @@ mod tests {
         };
         assert_eq!(
             event.captured_detail(&inventory).unwrap()["source_context"]["kind"],
-            "registered-file-owner"
+            "file-owner-setter"
+        );
+        let detail = event.captured_detail(&inventory).unwrap();
+        assert_eq!(detail["source_context"]["owner_identity"], "unknown");
+        assert_eq!(detail["source_context"]["delivery_identity"], "unknown");
+        assert!(
+            detail["source_context"]
+                .get("actor_is_owner_not_delivery_task")
+                .is_none()
         );
         for timestamp in [0, 21] {
             event.values[1] = timestamp;
@@ -1173,11 +1179,8 @@ mod tests {
             let detail = visited[0].captured_detail(&inventory).unwrap();
             assert_eq!(detail["actor"]["start_boottime_ns"], 123456789);
             if owner {
-                assert_eq!(detail["source_context"]["kind"], "registered-file-owner");
-                assert_eq!(
-                    detail["source_context"]["actor_is_owner_not_delivery_task"],
-                    true
-                );
+                assert_eq!(detail["source_context"]["kind"], "file-owner-setter");
+                assert_eq!(detail["source_context"]["actor_is_setter"], true);
             }
         }
         let mut legacy = frame(1, 0, 1, 1, &[]);
@@ -1710,9 +1713,14 @@ mod tests {
         assert_eq!(
             async_signal.operation(),
             Some(Operation::AsyncSignal {
-                owner_same_thread_group: false,
+                setter_same_thread_group: false,
             })
         );
+        let usage = async_signal
+            .usage(&Inventory::bundled().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(usage.object, Object::UnknownTask));
     }
 
     #[test]

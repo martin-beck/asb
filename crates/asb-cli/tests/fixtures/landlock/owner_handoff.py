@@ -9,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from collections import Counter
 
 
 def main():
@@ -21,7 +22,7 @@ def main():
     with tempfile.TemporaryDirectory() as temporary:
         binary = Path(temporary) / "owner-handoff"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(Path(__file__).with_suffix(".c")), "-o", str(binary)], check=True)
-        workload = subprocess.Popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        workload = subprocess.Popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
         helper = None
         try:
             child = struct.unpack("=i", workload.stdout.read(4))[0]
@@ -52,14 +53,14 @@ def main():
                 assert magic == 0x41534c4c and version == 2 and stream == 0 and stamp and length >= 32
                 body = data[offset + 32:offset + length]
                 if kind == 2 and struct.unpack_from("<H", body)[0] == 22:
-                    events.append((struct.unpack_from("<I", body, 4)[0], struct.unpack_from("<Q", body, 80)[0]))
+                    events.append((struct.unpack_from("<I", body, 4)[0], struct.unpack_from("<Q", body, 80)[0], struct.unpack_from("<Q", body, 48)[0]))
                 if kind == 3:
                     final = struct.unpack("<6Q", body)
                 offset += length
-            assert events and all(pid == child and generation > 0 for pid, generation in events), events
-            assert len(events) == 1, events
+            assert events and all(pid == child and generation > 0 for pid, generation, _same in events), events
+            assert Counter(same for _pid, _generation, same in events) == {0: 2, 1: 2}, events
             assert final and not any(final[:5]), final
-            print("verified one admitted-owner delivery; pre-attachment, clear and outside-owner cases produced no stale events")
+            print("verified setter identity for self, cross-process and group recipients; pre-attachment, clear and outside setter produced no stale events")
         finally:
             if helper and helper.poll() is None:
                 helper.kill()

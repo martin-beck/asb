@@ -191,9 +191,13 @@ memory, or an unbounded string. The final frame contains every per-CPU drop,
 ring-reservation, correlation, nesting, lifecycle, and reader-drain counter.
 Version 2 usage frames additionally retain the kernel task `start_boottime`
 in nanoseconds. Version 1 frames remain readable without that field. For an
-asynchronous signal the timestamp identifies the registered file owner, not
-the task delivering the signal. This timestamp strengthens the recorded task
-identity, but is neither a turn identifier nor proof of root admission or
+asynchronous signal the timestamp identifies the task that set the file owner.
+The selected owner can be a different task or process group, and the delivery
+task can also differ; neither identity is established by this record. The
+same-thread-group flag compares the delivery target to the setter, not to the
+selected owner, and the target task object is reported as unknown. This
+timestamp strengthens the recorded task identity, but is neither a turn
+identifier nor proof of root admission or
 causal ownership. Task admission still uses the tick-granularity lifetime
 described below.
 Observed non-null owner-setting hooks invalidate an earlier admitted owner even
@@ -226,9 +230,10 @@ delivery. Signals for untracked owners remain outside this evidence.
 On an isolated supported guest, `sudo python3
 crates/asb-cli/tests/fixtures/landlock/owner_handoff.py --helper <helper>
 --object <object>` checks pre-attachment and observed SIGIO registrations,
-`F_SETOWN 0`, and a shared-file owner reset outside the admitted tree. It is
-not a proof of all race schedules or other kernel versions. Coverage remains
-incomplete even when this fixture observes no unexpected events.
+cross-process `F_SETOWN`, process-group `F_SETOWN_EX`, `F_SETOWN 0`, and a
+shared-file owner reset outside the admitted tree. It is not a proof of all
+race schedules or other kernel versions. Coverage remains incomplete even
+when this fixture observes no unexpected events.
 ASB rejects a stream without exactly one final frame, a duplicate or gap in a
 reader-stream sequence, an unknown frame/schema, an over-sized frame, or a nonzero
 integrity counter.
