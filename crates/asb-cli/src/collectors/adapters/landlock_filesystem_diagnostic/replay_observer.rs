@@ -266,7 +266,12 @@ impl Observer {
             }
             if worker.is_finished() {
                 match worker.join() {
-                    Ok(mut worker) => worker.finish(),
+                    Ok(mut worker) => {
+                        if self.reason == "multiple-targets-unavailable" {
+                            worker.reason = self.reason;
+                        }
+                        worker.finish();
+                    }
                     Err(_) => {
                         let _ = measurements::write_json(
                             &self.output.join("replay-agent-network-observation.json"),
@@ -738,6 +743,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(receipt["reason"], "fixture-worker-result");
+        assert_eq!(receipt["offline_proof"], false);
+    }
+
+    #[test]
+    fn multiple_targets_override_joined_worker_receipt() {
+        let directory = Directory::new();
+        let owner = Arc::new(
+            crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
+        );
+        let mut observer = Observer::new(&directory.0, owner.clone());
+        let mut worker = Observer::new(&directory.0, owner);
+        worker.reason = "attached";
+        observer.reason = "multiple-targets-unavailable";
+        observer.worker = Some(std::thread::spawn(move || worker));
+
+        observer.finish();
+        let receipt: Value = serde_json::from_slice(
+            &std::fs::read(directory.0.join("replay-agent-network-observation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["status"], "unavailable");
+        assert_eq!(receipt["reason"], "multiple-targets-unavailable");
+        assert!(receipt["hooks"].is_null());
         assert_eq!(receipt["offline_proof"], false);
     }
 
