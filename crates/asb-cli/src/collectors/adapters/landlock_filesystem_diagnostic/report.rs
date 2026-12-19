@@ -608,7 +608,8 @@ mod tests {
         let usage = event.usage(&inventory).unwrap().unwrap();
         let candidate = super::super::candidate_event(event.sequence, &usage);
         analysis["candidate_interface_events"] = json!([]);
-        analysis["candidate_event_pages"] = detail::publish(&root, [candidate].into_iter()).unwrap();
+        analysis["candidate_event_pages"] =
+            detail::publish(&root, [candidate].into_iter()).unwrap();
         let mut hooks = detail::PageWriter::hooks(&root).unwrap();
         hooks
             .push(event.captured_detail(&inventory).unwrap())

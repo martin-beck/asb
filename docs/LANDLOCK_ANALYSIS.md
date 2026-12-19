@@ -196,14 +196,26 @@ the task delivering the signal. This timestamp strengthens the recorded task
 identity, but is neither a turn identifier nor proof of root admission or
 causal ownership. Task admission still uses the tick-granularity lifetime
 described below.
-Owner-setting hooks invalidate an earlier admitted owner even when the new
-setter is outside the measured tree. Owner updates and signal delivery use
-an in-kernel sequence protected by a spin lock; a detected overlapping update
-or delivery invalidates the capture instead of guessing its provenance.
+Observed non-null owner-setting hooks invalidate an earlier admitted owner even
+when the new setter is outside the measured tree. Owner updates and signal
+delivery use an in-kernel sequence protected by a spin lock; a detected
+overlapping update or delivery invalidates the capture instead of guessing its
+provenance.
 Each tracked delivery also advances a timestamp high-water mark, so a setter
 that entered earlier but acquired the owner lock later invalidates the capture.
+For the inspected Linux 7.3.8 source, `fs/fcntl.c::__f_setown` holds the
+file-owner write lock across `security_file_set_fowner`, and `send_sigio`
+holds the corresponding read lock during `security_file_send_sigiotask`.
+The Landlock implementation also asserts that registration lock. This is a
+reviewed kernel-specific assumption, not a guarantee for other kernels.
+Clearing an owner with `F_SETOWN 0` (a null PID) skips the registration hook
+in that kernel, so the collector does not observe the clear and retains the
+prior entry until a later non-null registration or file release. No signal is
+emitted while the owner is null, but the retained entry is not proof of the
+current owner.
 The paired hook interval does not observe owner changes made without this
-Landlock hook or activity before attachment, and the admitted root is still
+Landlock hook or registrations before attachment: signals to those initial
+owners are absent until an observed registration. The admitted root is still
 identified only at tick granularity. Entry and exit also compare the delivery
 task generation; this is identity evidence, not proof of turn ownership.
 An invalidated owner remains in the bounded 8,192-entry map until file release
@@ -213,8 +225,10 @@ Free racing an in-flight delivery removes the entry and invalidates that
 delivery. Signals for untracked owners remain outside this evidence.
 On an isolated supported guest, `sudo python3
 crates/asb-cli/tests/fixtures/landlock/owner_handoff.py --helper <helper>
---object <object>` checks an admitted SIGIO owner followed by a shared-file
-owner reset outside the admitted tree. It is not a proof of all race schedules.
+--object <object>` checks pre-attachment and observed SIGIO registrations,
+`F_SETOWN 0`, and a shared-file owner reset outside the admitted tree. It is
+not a proof of all race schedules or other kernel versions. Coverage remains
+incomplete even when this fixture observes no unexpected events.
 ASB rejects a stream without exactly one final frame, a duplicate or gap in a
 reader-stream sequence, an unknown frame/schema, an over-sized frame, or a nonzero
 integrity counter.

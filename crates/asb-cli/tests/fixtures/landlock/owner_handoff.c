@@ -17,10 +17,22 @@ int main(void)
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
-        assert(signal(SIGIO, SIG_IGN) != SIG_ERR);
-        assert(raise(SIGSTOP) == 0);
+        sigset_t blocked, pending;
+        sigemptyset(&blocked);
+        sigaddset(&blocked, SIGIO);
+        assert(sigprocmask(SIG_BLOCK, &blocked, NULL) == 0);
+        /* This registration predates collector attachment. */
         assert(fcntl(pipefd[0], F_SETOWN, getpid()) == 0);
         assert(fcntl(pipefd[0], F_SETFL, O_ASYNC | O_NONBLOCK) == 0);
+        assert(raise(SIGSTOP) == 0);
+        assert(sigpending(&pending) == 0 && sigismember(&pending, SIGIO) == 1);
+        int received;
+        assert(sigwait(&blocked, &received) == 0 && received == SIGIO);
+        assert(signal(SIGIO, SIG_IGN) != SIG_ERR);
+        assert(sigprocmask(SIG_UNBLOCK, &blocked, NULL) == 0);
+        byte_read(pipefd[0]);
+        /* Register again after attachment, making the owner observable. */
+        assert(fcntl(pipefd[0], F_SETOWN, getpid()) == 0);
         byte_write(ready[1]);
         byte_read(proceed[0]);
         _exit(0);
@@ -30,11 +42,18 @@ int main(void)
     /* The driver waits for this stopped child and attaches the collector. */
     assert(write(STDOUT_FILENO, &child, sizeof(child)) == sizeof(child));
     byte_read(STDIN_FILENO);
+    /* A real signal from the pre-attachment owner must remain untracked. */
+    byte_write(pipefd[1]);
     assert(kill(child, SIGCONT) == 0);
     byte_read(ready[0]);
-    /* First delivery uses the admitted owner; second follows an outside setter. */
+    /* Only the observed admitted registration may produce an owner event. */
     assert(signal(SIGIO, SIG_IGN) != SIG_ERR);
     byte_write(pipefd[1]);
+    byte_read(pipefd[0]);
+    assert(fcntl(pipefd[0], F_SETOWN, 0) == 0);
+    assert(fcntl(pipefd[0], F_GETOWN) == 0);
+    byte_write(pipefd[1]);
+    byte_read(pipefd[0]);
     assert(fcntl(pipefd[0], F_SETOWN, getpid()) == 0);
     byte_write(pipefd[1]);
     byte_write(proceed[1]);

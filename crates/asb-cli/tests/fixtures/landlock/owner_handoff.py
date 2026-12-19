@@ -59,7 +59,7 @@ def main():
             assert events and all(pid == child and generation > 0 for pid, generation in events), events
             assert len(events) == 1, events
             assert final and not any(final[:5]), final
-            print("verified one admitted-owner delivery; outside owner reset produced no stale event")
+            print("verified one admitted-owner delivery; pre-attachment, clear and outside-owner cases produced no stale events")
         finally:
             if helper and helper.poll() is None:
                 helper.kill()

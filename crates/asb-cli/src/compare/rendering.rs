@@ -2080,7 +2080,7 @@ fn render_apparmor_section(
 }
 
 fn landlock_turn_qualification(_status: &str, _source: &serde_json::Value) -> &'static str {
-    "Observation is incomplete: shutdown callback quiescence is unproven, regardless of any historical completeness claim. Counts describe retained records only; zero does not establish absence of activity."
+    landlock_qualification(&serde_json::Value::Null, &serde_json::Value::Null)
 }
 
 fn landlock_unavailable_hooks(document: &serde_json::Value) -> BTreeSet<&str> {
@@ -2110,7 +2110,7 @@ fn landlock_qualification(
     _document: &serde_json::Value,
     _coverage: &serde_json::Value,
 ) -> &'static str {
-    "Observation is incomplete: shutdown callback quiescence is unproven, regardless of any historical completeness claim. Counts describe retained records only; zero does not establish absence of activity."
+    "Observation is incomplete: shutdown callback quiescence is unproven, regardless of any historical completeness claim. Asynchronous owner history is also unproven: pre-attachment registrations and owner clears may not be observed. Counts describe retained records only; zero does not establish absence of activity."
 }
 
 fn landlock_turn_collector(document: &serde_json::Value) -> &'static str {
@@ -3447,6 +3447,10 @@ mod tests {
         for document in [&complete, &diagnostic] {
             for coverage in [&observed_complete, &observed_partial] {
                 assert!(landlock_qualification(document, coverage).contains("unproven"));
+                assert!(
+                    landlock_qualification(document, coverage)
+                        .contains("pre-attachment registrations and owner clears")
+                );
             }
         }
         assert!(
