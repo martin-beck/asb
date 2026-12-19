@@ -311,6 +311,23 @@ cc -O2 -Wall -Wextra -Werror -pthread epoch_probe_test.c -lbpf -lelf -lz -o epoc
 sudo ./epoch_probe_test epoch_probe.bpf.o
 ```
 
+The opt-in `epoch_transport_probe.c` and `epoch_transport_test.py` connect the
+same isolated probe to the test-only coordinator's 40-byte ASBC framing. The
+helper emits an observed response only after its ring callback receives the
+matching marker and the current loss counters are zero. From the same guest
+and directory as the commands above, run:
+
+```sh
+cc -O2 -Wall -Wextra -Werror epoch_transport_probe.c -lbpf -lelf -lz -o epoch_transport_probe
+sudo python3 epoch_transport_test.py ./epoch_transport_probe ./epoch_probe.bpf.o
+```
+
+The test uses socketpairs and explicit test-only pauses to check ordering and
+disconnects. It does not launch Pi, attach the production Landlock or AppArmor
+collectors, or establish that a normal agent turn owns all observed activity.
+The synthetic probe does not cover entry/exit hook pairs or asynchronous
+descendants. Its result is not production attribution evidence.
+
 #### Proposed acknowledged admission epochs
 
 The probe does not establish exact hook-start timing. A callback can be paused
