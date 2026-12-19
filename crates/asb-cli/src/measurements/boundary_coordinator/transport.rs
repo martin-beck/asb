@@ -44,6 +44,10 @@ fn encode(boundary: Boundary, message: Message) -> [u8; FRAME_BYTES] {
     bytes
 }
 
+pub(super) fn fixture_reply(boundary: Boundary) -> [u8; FRAME_BYTES] {
+    encode(boundary, Message::Observed)
+}
+
 fn decode(bytes: &[u8; FRAME_BYTES]) -> Result<(Boundary, Message), ()> {
     if bytes[..4] != MAGIC || bytes[4] != 1 || bytes[7] != 0 {
         return Err(());
@@ -84,14 +88,14 @@ struct Peer {
     outgoing: Option<([u8; FRAME_BYTES], usize)>,
 }
 
-struct Driver {
+pub(super) struct Driver {
     coordinator: Coordinator,
     peers: BTreeMap<String, Peer>,
     cancel: UnixStream,
 }
 
 impl Driver {
-    fn new(
+    pub(super) fn new(
         nonce: [u8; 16],
         peers: Vec<(&str, UnixStream)>,
         cancel: UnixStream,
@@ -120,7 +124,7 @@ impl Driver {
         })
     }
 
-    fn request(&mut self, boundary: Boundary) -> Status {
+    pub(super) fn request(&mut self, boundary: Boundary) -> Status {
         let status = self.coordinator.request(boundary);
         if matches!(status, Status::Pending { .. }) {
             for peer in self.peers.values_mut() {
@@ -133,7 +137,7 @@ impl Driver {
     /// Blocks on readiness, not a clock. Cancellation is a byte or closure of
     /// the cancellation socket; a peer EOF is a missing receipt. A caller
     /// must keep driving after an acknowledgement to observe late messages.
-    fn drive(&mut self) -> Status {
+    pub(super) fn drive(&mut self) -> Status {
         let state = self.coordinator.status();
         if matches!(state, Status::Unavailable(_) | Status::Finished) {
             return state;
