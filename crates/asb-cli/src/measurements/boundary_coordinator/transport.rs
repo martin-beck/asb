@@ -187,6 +187,9 @@ impl Driver {
                     }
                     if peer.incoming_len == FRAME_BYTES {
                         peer.incoming_len = 0;
+                        if peer.outgoing.is_some() {
+                            return self.coordinator.fail(Unavailable::UnexpectedReceipt);
+                        }
                         let Ok((boundary, message)) = decode(&peer.incoming) else {
                             return self.coordinator.fail(Unavailable::UnexpectedReceipt);
                         };
@@ -367,5 +370,27 @@ mod tests {
             driver.drive(),
             Status::Unavailable(Unavailable::UnexpectedReceipt)
         );
+    }
+
+    #[test]
+    fn unsolicited_receipt_before_full_request_is_rejected() {
+        let begin = boundary(1, 1, BoundaryKind::Begin);
+        for offset in [0, FRAME_BYTES - 1] {
+            let (mut driver, mut a, _b, _cancel) = setup();
+            assert!(matches!(driver.request(begin), Status::Pending { .. }));
+            driver
+                .peers
+                .get_mut("landlock")
+                .unwrap()
+                .outgoing
+                .as_mut()
+                .unwrap()
+                .1 = offset;
+            a.write_all(&encode(begin, Message::Observed)).unwrap();
+            assert_eq!(
+                driver.drive(),
+                Status::Unavailable(Unavailable::UnexpectedReceipt)
+            );
+        }
     }
 }
