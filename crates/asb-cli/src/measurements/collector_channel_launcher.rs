@@ -3,8 +3,9 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::process::CommandExt;
-use std::process::{Command, ExitCode};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::process::ExitCode;
 
 pub(crate) fn entry(args: &[OsString]) -> ExitCode {
     match launch(args) {
@@ -56,7 +57,7 @@ fn launch(args: &[OsString]) -> io::Result<()> {
     if boundary_fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{FromRawFd, OwnedFd};
     // SAFETY: fcntl returned a newly owned descriptor.
     let boundary = unsafe { OwnedFd::from_raw_fd(boundary_fd) };
     let null = std::fs::File::open("/dev/null")?;
@@ -64,24 +65,63 @@ fn launch(args: &[OsString]) -> io::Result<()> {
     if unsafe { libc::dup2(null.as_raw_fd(), 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut command = Command::new(helper);
-    command
-        .args(helper_args)
-        .arg("--boundary-fd")
-        .arg(boundary_fd.to_string());
-    // SAFETY: the launcher is single-threaded; only this descriptor must
-    // survive its successful exec. Failure still closes it via OwnedFd.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(boundary_fd, libc::F_SETFD, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    let executable = std::fs::File::open(helper)?;
+    if !executable.metadata()?.is_file() {
+        return Err(io::Error::other("collector helper is not a regular file"));
     }
-    let error = command.exec();
+    let mut arguments = vec![helper.clone()];
+    arguments.extend_from_slice(helper_args);
+    arguments.push(OsString::from("--boundary-fd"));
+    arguments.push(OsString::from(boundary_fd.to_string()));
+    let arguments = arguments
+        .iter()
+        .map(|arg| std::ffi::CString::new(arg.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| io::Error::other("collector argument contains NUL"))?;
+    let environment = std::env::vars_os()
+        .map(|(key, value)| {
+            let mut item = key.into_vec();
+            item.push(b'=');
+            item.extend_from_slice(value.as_bytes());
+            std::ffi::CString::new(item)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| io::Error::other("collector environment contains NUL"))?;
+    let mut argv = arguments.iter().map(|arg| arg.as_ptr()).collect::<Vec<_>>();
+    argv.push(std::ptr::null());
+    let mut envp = environment
+        .iter()
+        .map(|arg| arg.as_ptr())
+        .collect::<Vec<_>>();
+    envp.push(std::ptr::null());
+    unsafe { exec_pinned(&executable, &argv, &envp, boundary_fd) }?;
     drop(boundary);
-    Err(error)
+    Ok(())
+}
+
+/// The argv and envp pointers must remain valid and null-terminated for exec.
+unsafe fn exec_pinned(
+    executable: &std::fs::File,
+    argv: &[*const libc::c_char],
+    envp: &[*const libc::c_char],
+    boundary_fd: libc::c_int,
+) -> io::Result<()> {
+    // SAFETY: the pinned executable and NUL-terminated argument arrays remain
+    // alive throughout execveat. Only the dedicated boundary FD survives exec.
+    if unsafe { libc::fcntl(boundary_fd, libc::F_SETFD, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe {
+        libc::syscall(
+            libc::SYS_execveat,
+            executable.as_raw_fd(),
+            c"".as_ptr(),
+            argv.as_ptr(),
+            envp.as_ptr(),
+            libc::AT_EMPTY_PATH,
+        );
+    }
+    Err(io::Error::last_os_error())
 }
 
 #[cfg(test)]
@@ -90,7 +130,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
-    use std::process::Stdio;
+    use std::process::{Command, Stdio};
 
     fn runtime() -> std::path::PathBuf {
         super::super::snapshot::runtime().unwrap()
@@ -180,5 +220,55 @@ mod tests {
         );
         let mut byte = [0];
         assert_eq!(owner.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn pinned_exec_ignores_path_replacement() {
+        use std::os::unix::process::CommandExt;
+        let directory =
+            std::env::temp_dir().join(format!("asb-pinned-exec-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("helper");
+        std::os::unix::fs::symlink("/bin/true", &path).unwrap();
+        let pinned = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/bin/false", &path).unwrap();
+        let mut command = Command::new("/proc/self/exe");
+        command
+            .arg("--exact")
+            .arg("measurements::collector_channel_launcher::tests::pinned_exec_child")
+            .env("ASB_TEST_PINNED_EXEC", "1");
+        let fd = pinned.as_raw_fd();
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.env("ASB_TEST_PINNED_FD", fd.to_string());
+        let status = command.status().unwrap();
+        assert!(status.success());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[test]
+    fn pinned_exec_child() {
+        if std::env::var_os("ASB_TEST_PINNED_EXEC").is_none() {
+            return;
+        }
+        use std::os::fd::FromRawFd;
+        let fd: i32 = std::env::var("ASB_TEST_PINNED_FD")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let argv = [c"helper".as_ptr(), std::ptr::null()];
+        let envp = [std::ptr::null()];
+        // SAFETY: argv and envp remain valid and null-terminated during exec.
+        unsafe { exec_pinned(&file, &argv, &envp, libc::STDOUT_FILENO) }.unwrap();
     }
 }
