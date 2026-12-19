@@ -351,11 +351,54 @@ cc -O2 -Wall -Wextra -Werror -pthread epoch_probe_test.c -lbpf -lelf -lz -o epoc
 sudo ./epoch_probe_test epoch_probe.bpf.o
 ```
 
+#### Proposed acknowledged admission epochs
+
+The probe does not establish exact hook-start timing. A callback can be paused
+before it first observes the admission state, including before its first BPF
+instruction. Equal admission generations therefore mean only that both
+collector observations joined the same logical generation; they do not prove
+that the operation started inside that turn or was caused by it. A zero
+generation remains unknown, and different nonzero generations indicate a
+crossing observation. Neither is silently assigned to an adjacent turn.
+
+One proposed transport is a private, per-attempt local socket from a synchronous
+agent lifecycle observer to the collector helper. The runner would prepare its
+address for native execution and provide a guest-local address for isolated
+workloads. The observer would send a bounded, ordered begin or end request and
+wait for its matching acknowledgement. The collector would serialize requests,
+close admission, wait for admitted callbacks, write the boundary marker to its
+own ring, observe the marker there, and only then acknowledge it. An
+acknowledgement would prove this ordered observation, not global callback
+quiescence. Socket failure, malformed or duplicate requests, missing ring
+markers, bounded-queue loss, incomplete adapter lifecycles, and incomplete
+collector shutdown must remain explicit unavailable evidence.
+
+Pi 0.73.1's normal extension `turn_start` and `turn_end` handlers are queued
+by the agent session and do not gate the agent loop, even when an extension
+handler awaits a response. They cannot implement this synchronization point.
+The SDK's direct `Agent.subscribe` listeners are awaited, but a normal
+extension does not receive that `Agent` instance. A custom SDK host or an
+upstream change would be needed to gate logical agent-loop boundaries; neither
+is currently implemented. Even such a gate would not stop independent child
+processes or prove which turn caused their work. Tool and context extension
+hooks have narrower semantics and cannot substitute for a complete turn gate.
+
+The initial epoch and wire prototypes are not enabled in the collector. Before
+enabling them, the helper, fixed-width capture decoder, guest evidence export,
+turn report and verification paths must accept the same versioned frames and
+preserve unknown and crossing events. AppArmor requires its own compatible
+transport and independent coverage. A clean marker prefix or loss-counter
+snapshot alone is not a terminal producer-completion receipt. The experimental
+receipt binds the last observed boundary sequence and requires both epoch and
+ordinary capture integrity counters to be zero; a matching turn count is still
+not proof that individual adapter callbacks were bound to those boundaries.
+
 The probe targets `__arm64_sys_getpgid` and requires at least four available
 guest CPUs. `EPOCH_PROBE_RING_BYTES` selects a power-of-two ring size;
 the default deliberately forces reservation loss. The harness verifies
 successive epochs, a synthetic outstanding admission held across close,
-stale-state CAS rejection, pinned workers, explicit loss
+stale-state CAS rejection, strictly increasing nonzero generations, rejection
+of markers while admission is open or busy, pinned workers, explicit loss
 accounting, and delivery of a same-ring marker. It does not test actual
 paused callbacks, Landlock hook pairs, asynchronous SIGIO, adapter acknowledgements, epoch
 crossings, a callback-quiescence barrier, or complete capture. In particular,
