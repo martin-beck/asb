@@ -1,12 +1,13 @@
-//! Validated logical turn boundaries for direct Landlock observations.
+//! Experimental logical admission ordering for direct Landlock observations.
 //!
-//! This is deliberately separate from clock-based attribution. A marker is
-//! useful only after the collector has read its corresponding ring record.
-#![allow(dead_code)] // The collector transport is integrated separately.
+//! This model is not connected to the collector or an agent lifecycle. It
+//! cannot establish hook-start timing, causal ownership, or a complete capture.
+#![allow(dead_code)] // The collector transport has not been implemented.
 
 use std::collections::BTreeMap;
 
 const MAX_TURNS: usize = 4096;
+const MAX_EPOCH: u64 = 0x7fff_ffff;
 const WIRE_BYTES: usize = 48;
 const WIRE_MAGIC: [u8; 4] = *b"ASEP";
 const WIRE_VERSION: u8 = 1;
@@ -27,14 +28,15 @@ pub(super) fn hook_epochs(body: &[u8]) -> Result<(u64, u64), &'static str> {
     };
     let entry = read(80);
     let exit = read(88);
-    if entry > 0x7fff_ffff || exit > 0x7fff_ffff {
+    if entry > MAX_EPOCH || exit > MAX_EPOCH {
         return Err("Landlock epoch exceeds the kernel generation range");
     }
     Ok((entry, exit))
 }
 
-/// A terminal marker and process settlement are distinct facts. Neither
-/// asserts kernel callbacks have quiesced; that remains a reported limitation.
+/// A proposed receipt carrying the reader's last observed boundary and loss
+/// counters. Its fields are not proof that the producer settled, the reader
+/// observed every marker, or kernel callbacks quiesced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Terminal {
     /// Sequence of the last boundary marker observed by the ring reader.
@@ -120,8 +122,9 @@ pub(super) struct Marker {
     pub boundary: Boundary,
 }
 
-/// A bounded marker request or its same-ring-observed acknowledgement.
-/// The nonce correlates an attempt; it is not an authentication mechanism.
+/// A proposed bounded marker request or acknowledgement. The nonce correlates
+/// frames but does not authenticate them. An acknowledgement bit and matching
+/// fields alone do not prove that a collector observed a same-ring marker.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Frame {
     pub nonce: [u8; 16],
@@ -174,8 +177,12 @@ impl Frame {
             epoch: read(40),
             boundary,
         };
-        if nonce == [0; 16] || marker.sequence == 0 || marker.turn == 0 || marker.epoch == 0 {
-            return Err("marker frame contains a zero identity");
+        if nonce == [0; 16]
+            || marker.sequence == 0
+            || marker.turn == 0
+            || !(1..=MAX_EPOCH).contains(&marker.epoch)
+        {
+            return Err("marker frame contains an invalid identity or epoch");
         }
         Ok(Self {
             nonce,
@@ -197,9 +204,9 @@ impl Frame {
     }
 }
 
-/// A provisional marker prefix only. This type has no completion or
-/// attribution operation: a clean integrity receipt does not prove producer
-/// closure or settle callbacks that have not reserved a record.
+/// A provisional marker prefix only. Classification labels admission order;
+/// it does not establish final turn attribution or completion. A clean
+/// receipt cannot settle callbacks that have not reserved a record.
 #[derive(Default)]
 pub(super) struct Timeline {
     next_sequence: u64,
@@ -218,7 +225,8 @@ impl Timeline {
         }
     }
 
-    /// Accept only a marker that the same-ring reader actually observed.
+    /// Record a marker supplied by the caller. A future integration must prove
+    /// it came from the same-ring reader; this method cannot verify provenance.
     /// Once the stream is invalid it cannot become trustworthy again.
     pub fn observe(&mut self, marker: Marker) -> Result<(), &'static str> {
         if self.invalid {
@@ -226,12 +234,15 @@ impl Timeline {
         }
         let valid = marker.sequence == self.next_sequence
             && marker.turn == self.next_turn
-            && marker.epoch != 0
+            && (1..=MAX_EPOCH).contains(&marker.epoch)
             && match marker.boundary {
                 Boundary::Begin => {
                     self.active.is_none()
                         && self.completed.len() < MAX_TURNS
-                        && !self.completed.contains_key(&marker.epoch)
+                        && self
+                            .completed
+                            .last_key_value()
+                            .is_none_or(|(&previous, _)| marker.epoch > previous)
                 }
                 Boundary::End => self.active == Some((marker.turn, marker.epoch)),
             };
@@ -275,11 +286,11 @@ impl Timeline {
             && markers.completed_turn_count() == Some(self.completed.len())
     }
 
-    /// Label a provisional admission order only when the adapter's completed
-    /// lifecycle and collector marker prefix agree and the receipt reports
-    /// no loss.
-    /// This does not certify kernel callback quiescence, hook start, causation,
-    /// or that a later callback cannot be emitted after the receipt.
+    /// Label provisional admission order when completed adapter turn counts,
+    /// marker sequence and receipt counters agree. Counts do not bind
+    /// individual lifecycle boundaries to markers. This does not certify
+    /// marker provenance, producer settlement, kernel callback quiescence,
+    /// hook start, causation, or that a later callback cannot be emitted.
     pub fn classify(
         &self,
         entry_epoch: u64,
@@ -344,6 +355,11 @@ mod tests {
             bad[range].fill(0);
             assert!(Frame::decode(&bad).is_err());
         }
+        let mut bad = bytes;
+        bad[40..48].copy_from_slice(&(MAX_EPOCH + 1).to_be_bytes());
+        assert!(Frame::decode(&bad).is_err());
+        bad[40..48].copy_from_slice(&MAX_EPOCH.to_be_bytes());
+        assert!(Frame::decode(&bad).is_ok());
         let ack = Frame {
             acknowledged: true,
             ..request
@@ -421,6 +437,7 @@ mod tests {
         for bad in [
             marker(2, 1, 3, Boundary::Begin),
             marker(1, 1, 0, Boundary::Begin),
+            marker(1, 1, MAX_EPOCH + 1, Boundary::Begin),
             marker(1, 1, 3, Boundary::End),
             marker(1, 2, 3, Boundary::Begin),
         ] {
@@ -446,11 +463,17 @@ mod tests {
             assert!(timeline.observe(bad).is_err());
             assert!(timeline.invalid);
         }
-        let mut timeline = Timeline::new();
-        timeline.observe(marker(1, 1, 3, Boundary::Begin)).unwrap();
-        timeline.observe(marker(2, 1, 3, Boundary::End)).unwrap();
-        assert!(timeline.observe(marker(3, 2, 3, Boundary::Begin)).is_err());
-        assert!(timeline.invalid);
+        for invalid_epoch in [2, 3, MAX_EPOCH + 1] {
+            let mut timeline = Timeline::new();
+            timeline.observe(marker(1, 1, 3, Boundary::Begin)).unwrap();
+            timeline.observe(marker(2, 1, 3, Boundary::End)).unwrap();
+            assert!(
+                timeline
+                    .observe(marker(3, 2, invalid_epoch, Boundary::Begin))
+                    .is_err()
+            );
+            assert!(timeline.invalid);
+        }
         let mut timeline = Timeline::new();
         timeline.observe(marker(1, 1, 3, Boundary::Begin)).unwrap();
         timeline.observe(marker(2, 1, 3, Boundary::End)).unwrap();
