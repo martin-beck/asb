@@ -1202,25 +1202,31 @@ mod tests {
         });
         assert_eq!(producer.channel_write(b"Q").unwrap(), 1);
         let mut reply = [0];
+        read_managed_reply(&mut producer, &mut reply);
+        assert_eq!(reply, *b"R");
+        producer.channel_close_writes().unwrap();
+        read_managed_reply(&mut producer, &mut reply);
+        assert_eq!(reply, *b"T");
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(8).any(|window| window == b"TERMINAL"))
+        });
+        let completion = producer.stop();
+        assert!(completion.capture_complete, "{:?}", completion.error);
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+    }
+
+    fn read_managed_reply(producer: &mut Producer, reply: &mut [u8]) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match producer.channel_read(&mut reply) {
-                Ok(1) => break,
+            match producer.channel_read(reply) {
+                Ok(1) => return,
                 Err(error) if error.contains("read pending") && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 result => panic!("managed collector reply failed: {result:?}"),
             }
         }
-        assert_eq!(reply, *b"R");
-        producer.channel_close_writes().unwrap();
-        until(|| matches!(producer.channel_read(&mut reply), Ok(1)));
-        assert_eq!(reply, *b"T");
-        until(|| {
-            std::fs::read(fixture.path.join("stdout"))
-                .is_ok_and(|data| data.windows(8).any(|window| window == b"TERMINAL"))
-        });
-        producer.stop();
     }
 
     #[test]
