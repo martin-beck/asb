@@ -65,6 +65,7 @@ if (process.argv[2] === 'wrapper') {
       onData();
     });
     assert.deepEqual(requests, [], 'Pi contacted the provider before boundary acknowledgement');
+    if (process.env.ASB_TEST_PI_FAIL_BEFORE_ACK === '1') throw new Error('forced pre-ack failure');
     child.stdin.end('ack\n');
     const [code] = await childExit;
     assert.equal(code, 0, stderr);
@@ -99,6 +100,8 @@ if (process.argv[2] === 'wrapper') {
     console.log('installed Pi SDK direct turn subscriber passed');
   } finally {
     clearTimeout(timeout);
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await childExit.catch(() => {});
     await new Promise(resolveClose => server.close(resolveClose));
     if (!process.env.ASB_TEST_KEEP_PI_FIXTURE) rmSync(root, { recursive: true, force: true });
     else console.error(`retained fixture: ${root}`);

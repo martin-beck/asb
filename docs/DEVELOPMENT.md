@@ -13,6 +13,8 @@ An opt-in loopback-only installed SDK check additionally requires
 turn's output, model messages and tool schemas with stock Pi. It does not
 qualify executed tools, arbitrary CLI options, recording or replay. It disables
 automatic compaction in both fixture runs to avoid unrelated provider calls.
+Setting `ASB_TEST_PI_FAIL_BEFORE_ACK=1` exercises fixture cleanup after a
+deliberate pre-acknowledgement failure; that invocation exits unsuccessfully.
 
 Pi turn-operation evidence includes bounded aggregate proxy-join diagnostics:
 key availability, input and duplicate counts, and assigned totals. It contains
