@@ -26,6 +26,7 @@ impl CollectorAdapter for ToolCallsCollector {
             clock_domain: boundaries.as_ref().map(|b| b.clock_domain.clone()),
             intervals_observed: boundaries.as_ref().map_or(0, |b| b.turns.len()),
             events_observed: None,
+            classification: None,
             reason: None,
         }
     }

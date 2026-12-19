@@ -198,14 +198,14 @@ fn legacy_only_landlock_has_no_raw_turn_chart_and_keeps_historical_count() {
     run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
     let root = fixture.0.join("results/sweep-comparison");
     let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
-    assert!(html.contains("Historical phase-enriched Landlock evidence"));
-    assert!(html.contains("Historical phase-enriched observations"));
-    assert!(html.contains("987654"));
+    assert!(
+        html.contains("Unavailable: the collector failed or did not produce usable turn evidence")
+    );
+    assert!(!html.contains("987654"));
     assert!(!html.contains("<td>1</td><td>987654</td>"));
     assert!(!root.join("agent-turn-0.svg").exists());
     let interface = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
-    assert!(interface.contains("Historical phase-enriched assignments: 5"));
-    assert!(interface.contains("not raw-turn counts"));
+    assert!(!interface.contains("Historical phase-enriched assignments: 5"));
     assert!(!interface.contains("Events assigned to the recorded turn windows: 5"));
 }
 
@@ -248,20 +248,29 @@ fn unknown_landlock_scopes_are_preserved_but_never_rendered_as_raw() {
                 run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
                 let root = fixture.0.join("results/sweep-comparison");
                 let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
-                assert!(
-                    html.contains("Unknown-scope Landlock evidence"),
-                    "{collector} {scope}"
-                );
-                assert!(html.contains("Unknown-scope observations"));
-                assert!(html.contains("Recorded turn with unknown scope"));
-                assert!(html.contains("987654"));
+                let unqualified = with_analysis && collector == "landlock";
+                if unqualified {
+                    assert!(html.contains(
+                        "Unavailable: the collector failed or did not produce usable turn evidence"
+                    ));
+                    assert!(!html.contains("987654"));
+                } else {
+                    assert!(
+                        html.contains("Unknown-scope Landlock evidence"),
+                        "{collector} {scope}"
+                    );
+                    assert!(html.contains("Unknown-scope observations"));
+                    assert!(html.contains("Recorded turn with unknown scope"));
+                    assert!(html.contains("987654"));
+                }
                 assert!(!html.contains("<td>1</td><td>987654</td>"));
                 assert!(!root.join("agent-turn-0.svg").exists());
                 if with_analysis {
                     let interface =
                         fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
-                    assert!(
+                    assert_eq!(
                         interface.contains("Recorded assignments with unknown turn scope: 5"),
+                        !unqualified,
                         "{collector} {scope}"
                     );
                     assert!(!interface.contains("Events assigned to the recorded turn windows: 5"));
@@ -437,8 +446,57 @@ fn completed_landlock_core_evidence_is_published_with_turn_attribution() {
     assert!(html.contains("Landlock-restrictable interface usage"));
     assert!(html.contains("landlock_access_fs_read_file"));
     assert!(html.contains("&quot;filesystem&quot;"));
-    assert!(html.contains("Events assigned to the recorded turn windows: 1"));
+    assert!(!html.contains("Events assigned to the recorded turn windows: 1"));
     assert!(!html.contains("This is a diagnostic collector"));
+}
+
+#[test]
+fn historical_sigio_without_raw_capture_never_becomes_qualified_evidence() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock.json",
+        json!({"collector":"landlock","status":"completed",
+            "metrics":{"landlock.candidate_events":987654}})
+        .to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock-analysis.json",
+        json!({"schema_version":1,"collector":"landlock","status":"observed-complete",
+            "coverage":{"status":"observed-complete","integrity":{"classification_complete":true}},
+            "captured_hook_events":1,"candidate_interface_events":[{
+                "id":1,"dispatcher":"file_send_sigiotask","interfaces":["landlock_scope_signal"],
+                "usage":{"dispatcher":"file_send_sigiotask","interfaces":["landlock_scope_signal"]}}]}).to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/turn-measurements.json",
+        json!({"schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}],"landlock_turn_attribution":"raw-logical-v1",
+            "phase_enrichment_applies_to":[],"collectors":{"landlock":{"status":"observed",
+                "event_coverage":{"accepted_events":1},
+                "observations":[{"turn":1,"metric":"landlock.candidate_events","value":987654,"unit":"count","semantics":"delta"}],
+                "events":[{"id":1,"turn":1,"start_ns":10,"end_ns":12,"name":"file_send_sigiotask",
+                    "fields":{"interfaces":["landlock_scope_signal"]}}]}}}).to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let root = fixture.0.join("results/sweep-comparison");
+    let interface = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
+    assert!(interface.contains("Raw capture unavailable"));
+    assert!(interface.contains("Candidate interface events: Unavailable"));
+    assert!(interface.contains("historical, unqualified"));
+    assert!(!interface.contains("landlock_scope_signal"));
+    assert!(!interface.contains("Events assigned to the recorded turn windows: 1"));
+    let turns = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+    assert!(!turns.contains("987654"));
+    assert!(!turns.contains("landlock_scope_signal"));
+    assert!(!root.join("agent-turn-0.svg").exists());
+    let main = fs::read_to_string(root.join("report.html")).unwrap();
+    assert!(!main.contains("987654"));
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("comparison.json")).unwrap()).unwrap();
+    let qualification = &summary["benchmarks"][0]["landlock_effective_qualification"];
+    assert_eq!(qualification["classification_complete"], false);
+    assert_eq!(qualification["count_scope"], "unknown");
 }
 
 #[test]

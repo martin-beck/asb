@@ -44,10 +44,15 @@ struct task_lifetime {
     __u64 start_ticks;
 };
 struct file_owner {
+    struct bpf_spin_lock lock;
+    __u32 active;
     __u32 pid;
     __u32 tid;
     __u64 start_ticks;
     __u64 registered_ns;
+    __u64 start_boottime_ns;
+    __u64 sequence;
+    __u64 delivery_high_water_ns;
 };
 struct time_base {
     __u64 ticks_per_second;
@@ -82,6 +87,10 @@ struct pending {
     __u32 reserved;
     __u64 actor_start_ticks;
     __u64 values[4];
+    __u64 actor_start_boottime_ns;
+    __u64 delivery_start_boottime_ns;
+    __u64 owner_file_key;
+    __u64 owner_sequence;
 };
 struct event {
     __u16 hook_id;
@@ -96,6 +105,7 @@ struct event {
     __u16 flags;
     __u32 reserved;
     __u64 values[4];
+    __u64 start_boottime_ns;
 };
 struct integrity {
     __u64 ring_drops;
@@ -116,6 +126,8 @@ struct boundary_marker { __u64 kind; __u64 sequence; };
 #define LIFECYCLE_FORK_MAP_UPDATE (1ULL << 2)
 #define LIFECYCLE_FORK_PARENT_MISMATCH (1ULL << 5)
 #define LIFECYCLE_AMBIGUOUS_EXEC (1ULL << 6)
+#define LIFECYCLE_GENERATION_MISMATCH (1ULL << 7)
+#define LIFECYCLE_OWNER_RACE (1ULL << 8)
 
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 20); } events SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct task_lifetime); } root_task SEC(".maps");
@@ -143,6 +155,15 @@ static __always_inline struct integrity *receipt(void)
 {
     __u32 index = ROOT_SLOT;
     return bpf_map_lookup_elem(&integrity, &index);
+}
+
+static __always_inline void lifecycle_failure(__u64 cause)
+{
+    struct integrity *stats = receipt();
+    if (stats) {
+        __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+        __sync_fetch_and_or(&stats->lifecycle_causes, cause);
+    }
 }
 
 static __always_inline __u64 task_start_ticks(struct task_struct *task)
@@ -223,6 +244,13 @@ static __always_inline int enter_hook(__u16 hook_id, __u16 operation, __u64 valu
     pending.tid = key.tid;
     pending.operation = operation;
     pending.actor_start_ticks = identity.start_ticks;
+    pending.actor_start_boottime_ns = BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime);
+    pending.delivery_start_boottime_ns = pending.actor_start_boottime_ns;
+    if (!pending.actor_start_boottime_ns) {
+        lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH);
+        bpf_map_delete_elem(&depths, &depth_key);
+        return 0;
+    }
     pending.values[0] = value0;
     pending.values[1] = value1;
     pending.values[2] = value2;
@@ -264,6 +292,9 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
     if (!pending) {
         struct integrity *stats = receipt();
         if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+    } else if (pending->delivery_start_boottime_ns != BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime)) {
+        lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH);
+        bpf_map_delete_elem(&inflight, &key);
     } else {
         struct event *record = bpf_ringbuf_reserve(&events, sizeof(*record), 0);
         if (!record) {
@@ -276,6 +307,7 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
             record->tid = pending->tid;
             record->pad = 0;
             record->start_ticks = pending->actor_start_ticks;
+            record->start_boottime_ns = pending->actor_start_boottime_ns;
             record->entry_ns = pending->entry_ns;
             record->exit_ns = bpf_ktime_get_ns();
             record->operation = pending->operation;
@@ -306,8 +338,10 @@ static __always_inline int enter_async_signal(struct task_struct *target,
     struct pending_key key = {};
     struct pending pending = {};
     struct file_owner *owner;
+    __u32 active = 0, raced = 0;
     struct file *file = fown ? BPF_CORE_READ(fown, file) : NULL;
     __u64 file_key = (__u64)file;
+    __u64 delivery_ns = bpf_ktime_get_ns();
     __u8 *depth;
     __u8 next;
     __u64 pid_tgid;
@@ -315,8 +349,29 @@ static __always_inline int enter_async_signal(struct task_struct *target,
     if (!file || !current_identity(&delivery))
         return 0;
     owner = bpf_map_lookup_elem(&file_owners, &file_key);
-    if (!owner)
-        return 0;
+    if (!owner) return 0;
+    bpf_spin_lock(&owner->lock);
+    active = owner->active;
+    if (!active && owner->pid) {
+        raced = delivery_ns <= owner->registered_ns;
+        if (delivery_ns > owner->delivery_high_water_ns)
+            owner->delivery_high_water_ns = delivery_ns;
+        pending.pid = owner->pid;
+        pending.tid = owner->tid;
+        pending.actor_start_ticks = owner->start_ticks;
+        pending.actor_start_boottime_ns = owner->start_boottime_ns;
+        pending.values[1] = owner->registered_ns;
+        pending.owner_sequence = owner->sequence;
+    }
+    bpf_spin_unlock(&owner->lock);
+    if (active) { lifecycle_failure(LIFECYCLE_OWNER_RACE); return 0; }
+    if (raced) { lifecycle_failure(LIFECYCLE_OWNER_RACE); return 0; }
+    if (!pending.pid) return 0;
+    pending.delivery_start_boottime_ns = BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime);
+    if (!pending.delivery_start_boottime_ns || !pending.actor_start_boottime_ns) {
+        lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH); return 0;
+    }
+    pending.owner_file_key = file_key;
     pid_tgid = bpf_get_current_pid_tgid();
     depth_key.tid = (__u32)pid_tgid;
     depth_key.start_ticks = delivery.start_ticks;
@@ -332,13 +387,10 @@ static __always_inline int enter_async_signal(struct task_struct *target,
     key.start_ticks = delivery.start_ticks;
     key.hook_id = 22;
     key.depth = next;
-    pending.entry_ns = bpf_ktime_get_ns();
-    pending.pid = owner->pid;
-    pending.tid = owner->tid;
-    pending.actor_start_ticks = owner->start_ticks;
+    pending.entry_ns = delivery_ns;
     pending.operation = OPERATION_ASYNC_SIGNAL;
-    pending.values[0] = target && BPF_CORE_READ(target, tgid) == owner->pid;
-    pending.values[1] = owner->registered_ns;
+    /* The admitted actor is the setter, not necessarily the selected owner. */
+    pending.values[0] = target && BPF_CORE_READ(target, tgid) == pending.pid;
     if (bpf_map_update_elem(&inflight, &key, &pending, BPF_NOEXIST)) {
         struct integrity *stats = receipt();
         if (stats) __sync_fetch_and_add(&stats->correlation_overflows, 1);
@@ -353,6 +405,8 @@ static __always_inline int exit_async_signal(__s16 outcome)
     struct depth_key depth_key = {};
     struct pending_key key = {};
     struct pending *pending;
+    struct file_owner *owner;
+    __u32 changed = 0;
     __u8 *depth;
     __u64 pid_tgid;
 
@@ -373,7 +427,22 @@ static __always_inline int exit_async_signal(__s16 outcome)
     if (!pending) {
         struct integrity *stats = receipt();
         if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+    } else if (pending->delivery_start_boottime_ns != BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime)) {
+        lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH);
+        bpf_map_delete_elem(&inflight, &key);
     } else {
+        owner = bpf_map_lookup_elem(&file_owners, &pending->owner_file_key);
+        if (!owner) changed = 1;
+        else {
+            bpf_spin_lock(&owner->lock);
+            changed = owner->active || owner->sequence != pending->owner_sequence;
+            bpf_spin_unlock(&owner->lock);
+        }
+        if (changed) {
+            lifecycle_failure(LIFECYCLE_OWNER_RACE);
+            bpf_map_delete_elem(&inflight, &key);
+            goto async_done;
+        }
         struct event *record = bpf_ringbuf_reserve(&events, sizeof(*record), 0);
         if (!record) {
             struct integrity *stats = receipt();
@@ -385,6 +454,7 @@ static __always_inline int exit_async_signal(__s16 outcome)
             record->tid = pending->tid;
             record->pad = 0;
             record->start_ticks = pending->actor_start_ticks;
+            record->start_boottime_ns = pending->actor_start_boottime_ns;
             record->entry_ns = pending->entry_ns;
             record->exit_ns = bpf_ktime_get_ns();
             record->operation = pending->operation;
@@ -398,6 +468,7 @@ static __always_inline int exit_async_signal(__s16 outcome)
         }
         bpf_map_delete_elem(&inflight, &key);
     }
+async_done:
     if (*depth == 1)
         bpf_map_delete_elem(&depths, &depth_key);
     else {
@@ -644,20 +715,49 @@ SEC("fentry/hook_file_set_fowner")
 int BPF_PROG(landlock_file_owner_register, struct file *file)
 {
     struct task_lifetime identity = {};
-    struct file_owner owner = {};
+    struct file_owner empty = {};
+    struct file_owner *owner;
     __u64 key = (__u64)file;
-    __u64 pid_tgid;
-    if (!file || !admitted_current(&identity))
-        return 0;
-    pid_tgid = bpf_get_current_pid_tgid();
-    owner.pid = identity.tgid;
-    owner.tid = (__u32)pid_tgid;
-    owner.start_ticks = identity.start_ticks;
-    owner.registered_ns = bpf_ktime_get_ns();
-    if (bpf_map_update_elem(&file_owners, &key, &owner, BPF_ANY)) {
-        struct integrity *stats = receipt();
-        if (stats) __sync_fetch_and_add(&stats->correlation_overflows, 1);
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u64 generation = BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime);
+    __u64 registered = bpf_ktime_get_ns();
+    __u32 admitted = admitted_current(&identity), ambiguous;
+    if (!file) return 0;
+    owner = bpf_map_lookup_elem(&file_owners, &key);
+    if (!owner && !admitted) return 0;
+    if (!owner) {
+        bpf_map_update_elem(&file_owners, &key, &empty, BPF_NOEXIST);
+        owner = bpf_map_lookup_elem(&file_owners, &key);
+        if (!owner) { lifecycle_failure(LIFECYCLE_OWNER_RACE); return 0; }
     }
+    bpf_spin_lock(&owner->lock);
+    ambiguous = owner->active || owner->sequence == ~0ULL
+        || (owner->delivery_high_water_ns && registered <= owner->delivery_high_water_ns);
+    owner->active++;
+    owner->sequence++;
+    owner->pid = admitted && generation ? identity.tgid : 0;
+    owner->tid = (__u32)pid_tgid;
+    owner->start_ticks = identity.start_ticks;
+    owner->start_boottime_ns = generation;
+    owner->registered_ns = registered;
+    bpf_spin_unlock(&owner->lock);
+    if (ambiguous) lifecycle_failure(LIFECYCLE_OWNER_RACE);
+    if (admitted && !generation) lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH);
+    return 0;
+}
+
+SEC("fexit/hook_file_set_fowner")
+int BPF_PROG(landlock_file_owner_registered, struct file *file)
+{
+    __u64 key = (__u64)file;
+    struct file_owner *owner = file ? bpf_map_lookup_elem(&file_owners, &key) : NULL;
+    __u32 missing = 0;
+    if (!owner) return 0;
+    bpf_spin_lock(&owner->lock);
+    if (!owner->active) missing = 1;
+    else owner->active--;
+    bpf_spin_unlock(&owner->lock);
+    if (missing) lifecycle_failure(LIFECYCLE_OWNER_RACE);
     return 0;
 }
 

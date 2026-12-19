@@ -631,6 +631,7 @@ impl CollectorAdapter for AppArmorCollector {
             intervals_observed: state.events.len(),
             events_observed: (state.enabled && state.turn_clock.is_some())
                 .then_some(state.events.len()),
+            classification: None,
             reason: if !state.enabled {
                 Some("AppArmor collector was not selected".into())
             } else {

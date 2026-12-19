@@ -16,12 +16,14 @@ use super::inventory::{Inventory, Subsystem};
 
 const MAGIC: u32 = 0x4153_4c4c; // "ASLL"
 const VERSION: u16 = 1;
+const GENERATION_VERSION: u16 = 2;
 const HEADER_BYTES: usize = 32;
 // Keep decoded event storage bounded independently of the 64 MiB wire limit.
 // This accommodates paged evidence beyond the former 65,536-event limit.
 const MAX_EVENTS: usize = 100_000;
 pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
 const EVENT_BYTES: usize = 80;
+const GENERATION_EVENT_BYTES: usize = 88;
 const FINAL_BYTES: usize = 48;
 const HOOK_RECEIPT_BYTES: usize = 8;
 const EXPECTED_HOOK_RECEIPTS: usize = 33;
@@ -95,6 +97,7 @@ pub(super) struct Event {
     pub pid: u32,
     pub tid: u32,
     pub start_ticks: u64,
+    pub start_boottime_ns: Option<u64>,
     pub entry_ns: u64,
     pub exit_ns: u64,
     pub operation: u16,
@@ -111,6 +114,7 @@ impl Event {
                 Classification::Candidate(interfaces) => ("candidate", None, interfaces),
                 Classification::Exempt(reason) => ("exempt", Some(reason), Vec::new()),
                 Classification::Unavailable(reason) => ("unavailable", Some(reason), Vec::new()),
+                Classification::Unqualified(reason) => ("unavailable", Some(reason), Vec::new()),
             },
             None => (
                 "unavailable",
@@ -118,9 +122,14 @@ impl Event {
                 Vec::new(),
             ),
         };
+        let mut actor =
+            serde_json::json!({"pid":self.pid,"tid":self.tid,"start_ticks":self.start_ticks});
+        if let Some(generation) = self.start_boottime_ns {
+            actor["start_boottime_ns"] = serde_json::json!(generation);
+        }
         Ok(serde_json::json!({
             "id":self.sequence,"hook_id":self.hook_id,"dispatcher":dispatcher(self.hook_id)?,
-            "actor":{"pid":self.pid,"tid":self.tid,"start_ticks":self.start_ticks},
+            "actor":actor,
             "entry_kernel_ns":self.entry_ns,"exit_kernel_ns":self.exit_ns,
             "observed_dispatcher_result":self.outcome,"wire_operation":self.operation,
             "classification":classification,
@@ -129,7 +138,7 @@ impl Event {
             "source_context":if self.operation == OPERATION_ASYNC_SIGNAL
                 && self.hook_id == 22 && self.pid != 0 && self.tid != 0 && self.start_ticks != 0
                 && self.values[1] != 0 && self.values[1] <= self.entry_ns {
-                serde_json::json!({"kind":"registered-file-owner", "registered_kernel_ns":self.values[1], "actor_is_owner_not_delivery_task":true})
+                serde_json::json!({"kind":"file-owner-setter", "registered_kernel_ns":self.values[1], "actor_is_setter":true, "owner_identity":"unknown", "delivery_identity":"unknown"})
             } else if self.operation == OPERATION_ASYNC_SIGNAL || self.hook_id == 22
                 || self.pid == 0 || self.tid == 0 || self.start_ticks == 0 {
                 serde_json::json!({"kind":"unavailable"})
@@ -217,7 +226,7 @@ impl Event {
                 })
             }
             OPERATION_ASYNC_SIGNAL => Some(Operation::AsyncSignal {
-                owner_same_thread_group: self.values[0] != 0,
+                setter_same_thread_group: self.values[0] != 0,
             }),
             OPERATION_NETWORK_BIND | OPERATION_NETWORK_CONNECT | OPERATION_NETWORK_SEND => {
                 let socket = self.values[0];
@@ -261,12 +270,32 @@ impl Event {
     /// evidence contract used by the legacy diagnostic collector. The helper
     /// retains only numeric objects, never filesystem names or user payloads.
     pub(super) fn usage(&self, inventory: &Inventory) -> Result<Option<Usage>, String> {
+        self.usage_inner(inventory, false)
+    }
+
+    pub(super) fn historical_usage(&self, inventory: &Inventory) -> Result<Option<Usage>, String> {
+        self.usage_inner(inventory, true)
+    }
+
+    fn usage_inner(
+        &self,
+        inventory: &Inventory,
+        historical: bool,
+    ) -> Result<Option<Usage>, String> {
         let Some(operation) = self.operation() else {
             return Ok(None);
         };
         let interfaces = match operation.classify(inventory) {
             Classification::Candidate(interfaces) => interfaces,
             Classification::Exempt(_) => return Ok(None),
+            Classification::Unqualified(_)
+                if historical
+                    && self.operation == OPERATION_ASYNC_SIGNAL
+                    && self.values[0] == 0 =>
+            {
+                vec!["landlock_scope_signal".into()]
+            }
+            Classification::Unqualified(_) => return Ok(None),
             Classification::Unavailable(reason) => {
                 return Err(format!(
                     "Landlock CO-RE event cannot be classified: {reason}"
@@ -318,17 +347,15 @@ impl Event {
                     },
                 )
             }
-            Operation::Ptrace { .. } | Operation::Signal { .. } | Operation::AsyncSignal { .. } => {
-                (
-                    Subsystem::Ipc,
-                    Object::Task {
-                        pid: self.pid,
-                        start_ticks: self.start_ticks,
-                        signal: (self.operation == OPERATION_SIGNAL)
-                            .then_some(self.values[2] as i32),
-                    },
-                )
-            }
+            Operation::AsyncSignal { .. } => (Subsystem::Ipc, Object::UnknownTask),
+            Operation::Ptrace { .. } | Operation::Signal { .. } => (
+                Subsystem::Ipc,
+                Object::Task {
+                    pid: self.pid,
+                    start_ticks: self.start_ticks,
+                    signal: (self.operation == OPERATION_SIGNAL).then_some(self.values[2] as i32),
+                },
+            ),
             Operation::AbstractUnix { .. } | Operation::ResolveUnix { .. } => (
                 Subsystem::Ipc,
                 Object::Socket {
@@ -358,14 +385,15 @@ impl Event {
         let source_context = if self.operation == OPERATION_ASYNC_SIGNAL {
             if self.values[1] == 0 {
                 return Err(
-                    "Landlock asynchronous signal has no owner registration timestamp".into(),
+                    "Landlock asynchronous signal has no setter registration timestamp".into(),
                 );
             }
-            SourceContext::RegisteredFileOwner {
-                owner: TaskLifetime {
+            SourceContext::FileOwnerSetter {
+                setter: TaskLifetime {
                     pid: self.pid,
                     tid: self.tid,
                     start_ticks: self.start_ticks,
+                    start_boottime_ns: self.start_boottime_ns,
                 },
                 registered_kernel_ns: self.values[1],
             }
@@ -387,6 +415,7 @@ impl Event {
                 pid: self.pid,
                 tid: self.tid,
                 start_ticks: self.start_ticks,
+                start_boottime_ns: self.start_boottime_ns,
             },
             source_context,
             entry_kernel_ns: self.entry_ns,
@@ -400,6 +429,14 @@ impl Event {
             interfaces,
             object,
         }))
+    }
+
+    pub(super) fn classification_unqualified(&self, inventory: &Inventory) -> bool {
+        matches!(
+            self.operation()
+                .map(|operation| operation.classify(inventory)),
+            Some(Classification::Unqualified(_))
+        )
     }
 }
 
@@ -463,11 +500,15 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
     }
     let mut offset = 0usize;
     let mut sequence = 0u64;
+    let version = u16_at(bytes, 4)?;
     for frame_index in 0..=EXPECTED_HOOK_RECEIPTS {
         let header = bytes
             .get(offset..offset + HEADER_BYTES)
             .ok_or("truncated Landlock CO-RE startup frame")?;
-        if u32_at(header, 0)? != MAGIC || u16_at(header, 4)? != VERSION || u32_at(header, 12)? != 0
+        if u32_at(header, 0)? != MAGIC
+            || !matches!(version, VERSION | GENERATION_VERSION)
+            || u16_at(header, 4)? != version
+            || u32_at(header, 12)? != 0
         {
             return Err("invalid Landlock CO-RE startup frame header".into());
         }
@@ -518,7 +559,7 @@ pub(super) struct Integrity {
 impl Integrity {
     fn validate(&self) -> Result<(), String> {
         const DIAGNOSTIC_V1: u64 = 1 << 63;
-        const CAUSE_MASK: u64 = 127;
+        const CAUSE_MASK: u64 = 511;
         if self.lifecycle_diagnostics != 0
             && (self.lifecycle_diagnostics & DIAGNOSTIC_V1 == 0
                 || self.lifecycle_diagnostics & !(DIAGNOSTIC_V1 | CAUSE_MASK) != 0)
@@ -540,7 +581,7 @@ impl Integrity {
         }
         let causes = match self.lifecycle_diagnostics {
             0 => "unavailable (legacy receipt)".to_owned(),
-            flags if flags & (1 << 63) != 0 && flags & !(1 << 63 | 127) == 0 => {
+            flags if flags & (1 << 63) != 0 && flags & !(1 << 63 | 511) == 0 => {
                 let names = [
                     (1, "exit_identity_mismatch"),
                     (2, "fork_missing_start"),
@@ -549,6 +590,8 @@ impl Integrity {
                     (16, "residual_admitted"),
                     (32, "fork_parent_mismatch"),
                     (64, "ambiguous_exec"),
+                    (128, "task_generation_mismatch"),
+                    (256, "owner_registration_race"),
                 ];
                 let selected = names
                     .into_iter()
@@ -599,6 +642,7 @@ pub(super) fn visit<R: Read>(
 ) -> Result<StreamSummary, String> {
     let mut consumed = 0usize;
     let mut ready = false;
+    let mut version = None;
     let mut final_receipt = None;
     let mut event_count = 0usize;
     let mut hooks = BTreeMap::new();
@@ -622,16 +666,26 @@ pub(super) fn visit<R: Read>(
             .filter(|total| *total <= MAX_BYTES)
             .ok_or("Landlock CO-RE stream exceeds the 64 MiB evidence bound")?;
         let kind = frame_kind(u16_at(&header, 6)?)?;
+        let frame_version = u16_at(&header, 4)?;
+        if !matches!(frame_version, VERSION | GENERATION_VERSION)
+            || version.is_some_and(|value| value != frame_version)
+        {
+            return Err("unknown or mixed Landlock CO-RE version".into());
+        }
+        version = Some(frame_version);
         let expected = match kind {
             FrameKind::Ready => 0,
-            FrameKind::Event => EVENT_BYTES,
+            FrameKind::Event => {
+                if frame_version == GENERATION_VERSION {
+                    GENERATION_EVENT_BYTES
+                } else {
+                    EVENT_BYTES
+                }
+            }
             FrameKind::Final => FINAL_BYTES,
             FrameKind::HookReceipt => HOOK_RECEIPT_BYTES,
         };
-        if u32_at(&header, 0)? != MAGIC
-            || u16_at(&header, 4)? != VERSION
-            || length != HEADER_BYTES + expected
-        {
+        if u32_at(&header, 0)? != MAGIC || length != HEADER_BYTES + expected {
             return Err("unknown or malformed Landlock CO-RE frame".into());
         }
         let stream = u32_at(&header, 12)?;
@@ -641,7 +695,7 @@ pub(super) fn visit<R: Read>(
             return Err("Landlock CO-RE reader-stream sequence is missing or duplicated".into());
         }
         sequence = current_sequence;
-        let mut buffer = [0u8; EVENT_BYTES];
+        let mut buffer = [0u8; GENERATION_EVENT_BYTES];
         reader
             .read_exact(&mut buffer[..expected])
             .map_err(|_| "truncated Landlock CO-RE frame body")?;
@@ -665,6 +719,7 @@ pub(super) fn visit<R: Read>(
             {
                 let entry_ns = u64_at(body, 24)?;
                 let exit_ns = u64_at(body, 32)?;
+                let generation = task_generation(frame_version, body)?;
                 if monotonic_ns == 0 || entry_ns == 0 || exit_ns <= entry_ns {
                     return Err("Landlock CO-RE event has an invalid interval".into());
                 }
@@ -695,6 +750,7 @@ pub(super) fn visit<R: Read>(
                     pid: u32_at(body, 4)?,
                     tid: u32_at(body, 8)?,
                     start_ticks: u64_at(body, 16)?,
+                    start_boottime_ns: generation,
                     entry_ns,
                     exit_ns,
                     operation: u16_at(body, 40)?,
@@ -751,6 +807,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     }
     let mut offset = 0;
     let mut ready = false;
+    let mut stream_version = None;
     let mut final_receipt = None;
     let mut events = Vec::new();
     let mut hooks = BTreeMap::new();
@@ -767,9 +824,14 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
         let stream = u32_at(header, 12)?;
         let current_sequence = u64_at(header, 16)?;
         let monotonic_ns = u64_at(header, 24)?;
-        if magic != MAGIC || version != VERSION || !(HEADER_BYTES..=MAX_BYTES).contains(&length) {
+        if magic != MAGIC
+            || !matches!(version, VERSION | GENERATION_VERSION)
+            || stream_version.is_some_and(|value| value != version)
+            || !(HEADER_BYTES..=MAX_BYTES).contains(&length)
+        {
             return Err("unknown or malformed Landlock CO-RE frame".into());
         }
+        stream_version = Some(version);
         let end = offset
             .checked_add(length)
             .filter(|end| *end <= bytes.len())
@@ -800,7 +862,12 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                 if ready
                     && final_receipt.is_none()
                     && hooks.len() == EXPECTED_HOOK_RECEIPTS
-                    && body.len() == EVENT_BYTES =>
+                    && body.len()
+                        == if version == GENERATION_VERSION {
+                            GENERATION_EVENT_BYTES
+                        } else {
+                            EVENT_BYTES
+                        } =>
             {
                 if events.len() == MAX_EVENTS {
                     return Err(format!(
@@ -809,6 +876,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                 }
                 let entry_ns = u64_at(body, 24)?;
                 let exit_ns = u64_at(body, 32)?;
+                let generation = task_generation(version, body)?;
                 if monotonic_ns == 0 || entry_ns == 0 || exit_ns <= entry_ns {
                     return Err("Landlock CO-RE event has an invalid interval".into());
                 }
@@ -821,6 +889,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     pid: u32_at(body, 4)?,
                     tid: u32_at(body, 8)?,
                     start_ticks: u64_at(body, 16)?,
+                    start_boottime_ns: generation,
                     entry_ns,
                     exit_ns,
                     operation: u16_at(body, 40)?,
@@ -881,6 +950,20 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
             .collect(),
         integrity,
     })
+}
+
+fn task_generation(version: u16, body: &[u8]) -> Result<Option<u64>, String> {
+    if version != GENERATION_VERSION {
+        return Ok(None);
+    }
+    if u32_at(body, 12)? != 0 || u16_at(body, 42)? != 0 || u32_at(body, 44)? != 0 {
+        return Err("Landlock CO-RE event contains unsupported reserved fields".into());
+    }
+    let generation = u64_at(body, 80)?;
+    if generation == 0 {
+        return Err("Landlock CO-RE task generation is unavailable".into());
+    }
+    Ok(Some(generation))
 }
 
 fn valid_fallback_receipt(hook_id: u16, status: HookStatus, reserved: &[u8]) -> bool {
@@ -952,6 +1035,7 @@ mod tests {
             pid: 10,
             tid: 11,
             start_ticks: 12,
+            start_boottime_ns: None,
             entry_ns: 20,
             exit_ns: 30,
             operation: OPERATION_OPEN,
@@ -985,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn captured_hook_details_require_valid_async_owner_provenance() {
+    fn captured_hook_details_require_valid_async_setter_provenance() {
         let inventory = Inventory::bundled().unwrap();
         let mut event = Event {
             stream: 0,
@@ -996,6 +1080,7 @@ mod tests {
             pid: 10,
             tid: 11,
             start_ticks: 12,
+            start_boottime_ns: None,
             entry_ns: 20,
             exit_ns: 30,
             operation: OPERATION_ASYNC_SIGNAL,
@@ -1003,7 +1088,15 @@ mod tests {
         };
         assert_eq!(
             event.captured_detail(&inventory).unwrap()["source_context"]["kind"],
-            "registered-file-owner"
+            "file-owner-setter"
+        );
+        let detail = event.captured_detail(&inventory).unwrap();
+        assert_eq!(detail["source_context"]["owner_identity"], "unknown");
+        assert_eq!(detail["source_context"]["delivery_identity"], "unknown");
+        assert!(
+            detail["source_context"]
+                .get("actor_is_owner_not_delivery_task")
+                .is_none()
         );
         for timestamp in [0, 21] {
             event.values[1] = timestamp;
@@ -1072,6 +1165,93 @@ mod tests {
         bytes
     }
 
+    fn generation_stream(generation: u64, async_owner: bool) -> Vec<u8> {
+        let mut bytes = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        sequence += 1;
+        let mut body = event();
+        if async_owner {
+            body[0..2].copy_from_slice(&22u16.to_le_bytes());
+            body[40..42].copy_from_slice(&OPERATION_ASYNC_SIGNAL.to_le_bytes());
+            body[56..64].copy_from_slice(&19u64.to_le_bytes());
+        }
+        body.extend(generation.to_le_bytes());
+        bytes.extend(frame(2, 0, sequence, 30, &body));
+        sequence += 1;
+        bytes.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let length =
+                u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            bytes[offset + 4..offset + 6].copy_from_slice(&GENERATION_VERSION.to_le_bytes());
+            offset += length;
+        }
+        bytes
+    }
+
+    #[test]
+    fn generation_wire_round_trips_and_preserves_legacy_evidence() {
+        let inventory = Inventory::bundled().unwrap();
+        for owner in [false, true] {
+            let bytes = generation_stream(123456789, owner);
+            assert!(startup_ready(&bytes).unwrap());
+            let decoded = decode(&bytes).unwrap();
+            let mut visited = Vec::new();
+            visit(bytes.as_slice(), |event| {
+                visited.push(event);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(decoded.events, visited);
+            assert_eq!(visited[0].start_boottime_ns, Some(123456789));
+            let detail = visited[0].captured_detail(&inventory).unwrap();
+            assert_eq!(detail["actor"]["start_boottime_ns"], 123456789);
+            if owner {
+                assert_eq!(detail["source_context"]["kind"], "file-owner-setter");
+                assert_eq!(detail["source_context"]["actor_is_setter"], true);
+            }
+        }
+        let mut legacy = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        legacy.extend(matrix(&mut sequence));
+        sequence += 1;
+        legacy.extend(frame(2, 0, sequence, 30, &event()));
+        sequence += 1;
+        legacy.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
+        let event = decode(&legacy).unwrap().events.remove(0);
+        assert_eq!(event.start_boottime_ns, None);
+        assert!(
+            event.captured_detail(&inventory).unwrap()["actor"]
+                .get("start_boottime_ns")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn generation_wire_rejects_mixed_versions_missing_and_zero_generation() {
+        let good = generation_stream(123, false);
+        let mut mixed = good.clone();
+        mixed[HEADER_BYTES + 4..HEADER_BYTES + 6].copy_from_slice(&VERSION.to_le_bytes());
+        assert!(startup_ready(&mixed).is_err());
+        for bad in [
+            mixed,
+            generation_stream(0, false),
+            good[..good.len() - 1].to_vec(),
+        ] {
+            assert!(decode(&bad).is_err());
+            assert!(visit(bad.as_slice(), |_| Ok(())).is_err());
+        }
+        let event_offset =
+            HEADER_BYTES + EXPECTED_HOOK_RECEIPTS * (HEADER_BYTES + HOOK_RECEIPT_BYTES);
+        for offset in [12, 42, 44] {
+            let mut bad = good.clone();
+            bad[event_offset + HEADER_BYTES + offset] = 1;
+            assert!(decode(&bad).is_err());
+            assert!(visit(bad.as_slice(), |_| Ok(())).is_err());
+        }
+    }
+
     #[test]
     fn both_decoders_identify_each_nonzero_integrity_counter() {
         let names = [
@@ -1116,12 +1296,14 @@ mod tests {
             ((1u64 << 63) | 16, "residual_admitted"),
             ((1u64 << 63) | 32, "fork_parent_mismatch"),
             ((1u64 << 63) | 64, "ambiguous_exec"),
+            ((1u64 << 63) | 128, "task_generation_mismatch"),
+            ((1u64 << 63) | 256, "owner_registration_race"),
             (
                 (1u64 << 63) | 17,
                 "exit_identity_mismatch,residual_admitted",
             ),
             (
-                (1u64 << 63) | 128,
+                (1u64 << 63) | 512,
                 "unrecognized Landlock lifecycle diagnostic encoding",
             ),
         ] {
@@ -1135,7 +1317,7 @@ mod tests {
             bytes.extend(frame(3, 0, sequence, sequence, &receipt));
             let decoded = decode(&bytes).unwrap_err();
             let streamed = visit(bytes.as_slice(), |_| Ok(())).unwrap_err();
-            if flags & !(1u64 << 63 | 127) == 0 {
+            if flags & !(1u64 << 63 | 511) == 0 {
                 assert!(decoded.contains("lifecycle_gaps=1"));
             }
             assert!(decoded.contains(expected), "{decoded}");
@@ -1386,6 +1568,7 @@ mod tests {
             pid: 3,
             tid: 4,
             start_ticks: 5,
+            start_boottime_ns: None,
             entry_ns: 6,
             exit_ns: 7,
             operation: OPERATION_NETWORK_CONNECT,
@@ -1424,6 +1607,7 @@ mod tests {
             pid: 3,
             tid: 4,
             start_ticks: 5,
+            start_boottime_ns: None,
             entry_ns: 6,
             exit_ns: 7,
             operation: OPERATION_MAKE,
@@ -1558,9 +1742,12 @@ mod tests {
         assert_eq!(
             async_signal.operation(),
             Some(Operation::AsyncSignal {
-                owner_same_thread_group: false,
+                setter_same_thread_group: false,
             })
         );
+        let inventory = Inventory::bundled().unwrap();
+        assert!(async_signal.classification_unqualified(&inventory));
+        assert!(async_signal.usage(&inventory).unwrap().is_none());
     }
 
     #[test]
@@ -1574,6 +1761,7 @@ mod tests {
             pid: 3,
             tid: 4,
             start_ticks: 5,
+            start_boottime_ns: None,
             entry_ns: 6,
             exit_ns: 7,
             operation: OPERATION_NETWORK_CONNECT,
