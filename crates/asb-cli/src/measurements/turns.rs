@@ -960,6 +960,20 @@ struct SemanticMarker {
 }
 
 impl SemanticMarkers {
+    /// Validate the adapter callback sequence independently of clock evidence.
+    /// A count alone is not a kernel synchronization or causal witness.
+    pub(crate) fn completed_turn_count(&self) -> Option<usize> {
+        if !self.valid() || !self.completed {
+            return None;
+        }
+        let count = self
+            .markers
+            .iter()
+            .filter(|marker| marker.kind == "turn-end")
+            .count();
+        (count > 0).then_some(count)
+    }
+
     pub(crate) fn valid(&self) -> bool {
         const REASONS: &[&str] = &[
             "overlapping-turn",
@@ -1927,6 +1941,7 @@ mod tests {
         };
         let valid = parse(&value);
         assert!(valid.valid());
+        assert_eq!(valid.completed_turn_count(), Some(2));
         let mut turns = boundaries();
         turns.turns[0].tool_calls = Some(1);
         turns.turns[1].tool_calls = Some(0);
@@ -1946,8 +1961,16 @@ mod tests {
                 5 => bad["markers"][1]["operation"] = "private-call".into(),
                 _ => unreachable!(),
             }
-            assert!(!parse(&bad).valid(), "mutation {mutation}");
+            let bad = parse(&bad);
+            assert!(!bad.valid(), "mutation {mutation}");
+            assert_eq!(bad.completed_turn_count(), None);
         }
+        let incomplete = serde_json::json!({"schema_version":1,"source":"pi-extension-lifecycle-v1",
+            "completed":false,"observed_sequences":1,"overflow":false,"anomaly_count":0,
+            "active_tools":0,"markers":[{"sequence":1,"kind":"turn-start","turn":1}]});
+        let incomplete = parse(&incomplete);
+        assert!(incomplete.valid());
+        assert_eq!(incomplete.completed_turn_count(), None);
         let mut bad = value.clone();
         bad["unexpected"] = true.into();
         assert!(serde_json::from_value::<SemanticMarkers>(bad).is_err());
