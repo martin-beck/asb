@@ -56,8 +56,9 @@ static void check_buffered_burst(void)
     struct stat visible;
     assert(fstat(fileno(capture), &visible) == 0);
     assert(visible.st_size == 32 + 82 * 40);
-    struct event hook = { .id = 1 }, audit = { .id = 0 };
-    struct fork_event forked = {};
+    struct event hook = { .id = 1, .start_boottime_ns = 0x123456789ULL };
+    struct event audit = { .id = 0, .start_boottime_ns = 0x123456789ULL };
+    struct fork_event forked = { .parent_start_boottime_ns = 0x123456789ULL, .child_start_boottime_ns = 0x987654321ULL };
     for (unsigned i = 0; i < 100000; i++) {
         assert(receive(NULL, i % 2 ? &audit : &hook, sizeof(hook)) == 0);
         if (i % 100 == 0) assert(receive(NULL, &forked, sizeof(forked)) == 0);
@@ -75,8 +76,22 @@ static void check_buffered_burst(void)
         assert((size_t)length - pos >= sizeof(struct header));
         struct header header;
         memcpy(&header, data + pos, sizeof(header));
-        assert(header.magic == 0x41534c4cU && header.version == 4 && header.sequence == expected++);
+        assert(header.magic == 0x41534c4cU && header.version == 5 && header.sequence == expected++);
         assert(header.length >= sizeof(header) && header.length <= (size_t)length - pos);
+        if (header.kind == 2) {
+            uint16_t id;
+            uint64_t generation;
+            memcpy(&id, data + pos + sizeof(header), sizeof(id));
+            assert(header.length == sizeof(header) + (id ? 88 : sizeof(audit)));
+            memcpy(&generation, data + pos + header.length - sizeof(generation), sizeof(generation));
+            assert(generation == hook.start_boottime_ns);
+        } else if (header.kind == 5) {
+            struct fork_event decoded;
+            assert(header.length == sizeof(header) + sizeof(decoded));
+            memcpy(&decoded, data + pos + sizeof(header), sizeof(decoded));
+            assert(decoded.parent_start_boottime_ns == forked.parent_start_boottime_ns);
+            assert(decoded.child_start_boottime_ns == forked.child_start_boottime_ns);
+        }
         pos += header.length;
     }
     assert(pos == (size_t)length && expected == 101085);
