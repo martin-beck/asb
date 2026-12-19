@@ -265,7 +265,9 @@ mod tests {
 
     fn request(driver: &mut Driver, a: &mut UnixStream, b: &mut UnixStream, boundary: Boundary) {
         assert!(matches!(driver.request(boundary), Status::Pending { .. }));
-        assert!(matches!(driver.drive(), Status::Pending { .. }));
+        while driver.peers.values().any(|peer| peer.outgoing.is_some()) {
+            assert!(matches!(driver.drive(), Status::Pending { .. }));
+        }
         let mut frame = [0; FRAME_BYTES];
         a.read_exact(&mut frame).unwrap();
         assert_eq!(decode(&frame), Ok((boundary, Message::Request)));
