@@ -1,11 +1,39 @@
 # Development
 
+The opt-in Pi SDK turn prototype in `assets/scripts/pi-sdk-turn-prototype.mjs`
+is not called by ASB. Its offline fixture exercises an awaited direct core-agent
+subscriber with injected acknowledgements and a fake SDK. It does not test the
+installed Pi CLI, snapshot replay, collector synchronization, subprocess
+quiescence, or network isolation. It accepts only the pinned Pi 0.73.1 SDK,
+rejects session replacement, and is not a production launcher. Run its fixture
+with `node crates/asb-cli/tests/pi_sdk_turn_prototype.mjs`.
+An opt-in loopback-only installed SDK check additionally requires
+`ASB_TEST_PI_INDEX` pointing to the installed package's `dist/index.js`; run
+`node crates/asb-cli/tests/pi_sdk_installed_prototype.mjs`. It compares one text
+turn's output, model messages and tool schemas with stock Pi. It does not
+qualify executed tools, arbitrary CLI options, recording or replay. It disables
+automatic compaction in both fixture runs to avoid unrelated provider calls.
+Setting `ASB_TEST_PI_FAIL_BEFORE_ACK=1` exercises fixture cleanup after a
+deliberate pre-acknowledgement failure; that invocation exits unsuccessfully.
+
 The test-only `measurements::boundary_coordinator` model exercises ordered,
 per-attempt acknowledgements from a fixed collector set without a clock. It
 does not launch collectors or validate their receipts and is not connected to
 benchmark execution. A successful modeled handshake proves neither kernel
 callback quiescence nor causal turn ownership. Run its tests with
 `cargo test -p asb-cli --lib measurements::boundary_coordinator`.
+
+On Unix, the same test-only module includes an experimental fixed-frame,
+collector-bound socket driver with explicit cancellation and closure handling.
+It neither launches collectors nor proves marker provenance. Its collector
+frames differ from the separate proposed ASEP epoch frames; production use
+requires a reviewed translation or a unified protocol, a real lifecycle gate,
+and independent qualification. It does not replace existing measurements.
+The test-only epoch bridge exercises such a translation: coordinator identity
+and monotonic epoch must match exactly, and unknown or failed outcomes cannot
+become ASEP acknowledgements. A matching frame remains a peer assertion, not
+proof of same-ring provenance, agent settlement, kernel quiescence, or causal
+ownership. Neither the bridge nor the socket driver is a production path.
 
 Pi turn-operation evidence includes bounded aggregate proxy-join diagnostics:
 key availability, input and duplicate counts, and assigned totals. It contains

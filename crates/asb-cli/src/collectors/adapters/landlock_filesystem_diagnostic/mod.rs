@@ -18,7 +18,10 @@ mod core_protocol;
 mod coverage;
 mod decoder;
 mod detail;
+#[cfg(not(test))]
 mod epoch;
+#[cfg(test)]
+pub(crate) mod epoch;
 mod events;
 mod inventory;
 mod network_observation;
