@@ -56,6 +56,8 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
   const evidence = clock();
   let root, active, valid = true, ended = false, finishes = 0;
   const turns = [], operations = [];
+  const sessions = new Map();
+  let sessionValid = true, sessionTurns = 0;
   const key = /^[0-9a-f]{64}$/.test(keyText || '') ? Buffer.from(keyText, 'hex') : undefined;
   const completedTools = new Set();
   function callDigest(id) {
@@ -67,16 +69,68 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
     if (value <= 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('invalid timestamp');
     return Number(value);
   };
-  function write(completed = false) {
+  function write(completed = ended) {
     const boundaries = {schema_version:1, clock:'CLOCK_MONOTONIC', ...evidence,
       completed:completed && valid && !active, turn_end_events:finishes, total_turns:turns.length,
       turns:turns.map(({finish_reason:_, ...turn}) => turn)};
     mkdirSync(dirname(destination), {recursive:true, mode:0o700});
     const temporary = `${destination}.${process.pid}.tmp`;
-    writeFileSync(temporary, JSON.stringify({turn_boundaries:boundaries, semantic_operations:operations}), {mode:0o600});
+    const timeline = sessionValid && sessions.size ? {schema_version:1, source, clock:'CLOCK_MONOTONIC', clock_domain:evidence.clock_domain,
+      sessions:[...sessions.values()].map(s => ({id:s.id, parent:s.parent, completed:s.completed && !s.active,
+        turns:s.id === 1 ? boundaries.turns : s.turns}))} : undefined;
+    writeFileSync(temporary, JSON.stringify({turn_boundaries:boundaries, semantic_operations:operations,
+      ...(timeline ? {session_timeline:timeline} : {})}), {mode:0o600});
     const fd = openSync(temporary, 'r');
     try { fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(temporary, destination);
+  }
+  function observeSession(event) {
+    if (!sessionValid) return;
+    try {
+      const p = event.properties;
+      if (event.type === 'session.created') {
+        const info = p?.info;
+        if (!info || typeof info.id !== 'string' || !info.id || sessions.has(info.id) || sessions.size >= 1024) throw new Error('invalid session');
+        const parent = info.parentID == null ? null : sessions.get(info.parentID)?.id;
+        if ((sessions.size === 0 && parent !== null) || (sessions.size > 0 && !parent)) throw new Error('unknown parent');
+        sessions.set(info.id, {id:sessions.size + 1, parent, completed:false, failed:false, terminal:false, turns:[], active:undefined, pending:new Set(), tools:new Set()});
+      } else if (event.type === 'session.status') {
+        const s = sessions.get(p.sessionID);
+        if (s && s.id !== 1) s.completed = p?.status?.type === 'idle' && !s.failed && s.terminal && !s.active && !s.pending.size;
+      } else if (event.type === 'session.error') {
+        const s = sessions.get(p?.sessionID);
+        if (s && s.id !== 1) { s.completed = false; s.failed = true; }
+      } else if (event.type === 'message.part.updated') {
+        const part = p?.part, s = sessions.get(part?.sessionID);
+        if (!s) {
+          if (part?.sessionID && ['step-start', 'step-finish'].includes(part.type)) throw new Error('unobserved session');
+          return;
+        }
+        if (s.id === 1) return;
+        if (p.sessionID !== undefined && p.sessionID !== part.sessionID) throw new Error('inconsistent session');
+        if (part.type === 'step-start') {
+          if (s.active || typeof part.messageID !== 'string' || !part.messageID || turns.length + (active ? 1 : 0) + ++sessionTurns > maxTurns) throw new Error('invalid child step');
+          s.active = {message:part.messageID, start:timestamp()};
+          s.completed = false;
+          s.terminal = false;
+        } else if (part.type === 'tool') {
+          if (typeof part.id !== 'string' || !part.id || !s.active || part.messageID !== s.active.message) throw new Error('invalid child tool');
+          if (s.tools.has(part.id)) return;
+          if (['pending', 'running'].includes(part.state?.status)) s.pending.add(part.id);
+          else if (['completed', 'error'].includes(part.state?.status)) { s.pending.delete(part.id); s.tools.add(part.id); }
+          else throw new Error('unknown child tool state');
+          if (s.pending.size + s.tools.size > maxOperations) throw new Error('too many child tools');
+        } else if (part.type === 'step-finish') {
+          if (!s.active || s.active.message !== part.messageID || s.pending.size || typeof part.reason !== 'string' || !part.reason) throw new Error('invalid child finish');
+          const end = timestamp();
+          if (end <= s.active.start) throw new Error('invalid child interval');
+          s.turns.push({index:s.turns.length + 1, start_ns:s.active.start, end_ns:end});
+          s.active = undefined;
+          s.terminal = ['stop', 'length'].includes(part.reason);
+          if (!s.terminal && part.reason !== 'tool-calls') s.failed = true;
+        }
+      }
+    } catch { sessionValid = false; }
   }
   function handle(event) {
     if (!valid || ended || !event || typeof event !== 'object') return;
@@ -95,6 +149,8 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
     if (event.type === 'session.status' && p?.sessionID === root && p?.status?.type === 'idle') {
       ended = true;
       if (active || !turns.length || !['stop', 'length'].includes(turns.at(-1).finish_reason)) throw new Error('incomplete step at session end');
+      const rootSession = sessions.get(root);
+      if (rootSession) rootSession.completed = true;
       write(true);
       return;
     }
@@ -103,6 +159,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
     if (!part || part.sessionID !== root) return;
     if (p.sessionID !== undefined && p.sessionID !== part.sessionID) throw new Error('inconsistent session');
     if (part.type === 'step-start') {
+      if (turns.length + sessionTurns >= maxTurns) sessionValid = false;
       if (active || turns.length >= maxTurns || typeof part.messageID !== 'string' || !part.messageID) throw new Error('invalid step start');
       active = {message:part.messageID, start:timestamp(), tools:new Map(), pending:new Set()};
       write();
@@ -135,7 +192,12 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
     }
   }
   return {event({event}) {
-    try { handle(event); }
+    if (ended && event?.type === 'session.status' && event.properties?.sessionID === root
+        && event.properties?.status?.type !== 'idle') sessionValid = false;
+    if (ended && event?.type === 'message.part.updated' && event.properties?.part?.sessionID === root
+        && event.properties.part.type === 'step-start') sessionValid = false;
+    if (event && typeof event === 'object') observeSession(event);
+    try { handle(event); if (ended) write(); }
     catch { valid = false; try { write(); } catch {} }
     return Promise.resolve();
   }};

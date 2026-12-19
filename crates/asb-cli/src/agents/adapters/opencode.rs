@@ -826,6 +826,19 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
                 artifacts.steps = Some(boundaries.total_turns);
                 artifacts.turns = Some(boundaries);
                 artifacts.operations = operations;
+                if let Some(value) = document.get("session_timeline") {
+                    let timeline = serde_json::from_value::<
+                        crate::measurements::turns::SessionTimeline,
+                    >(value.clone());
+                    match timeline {
+                        Ok(timeline)
+                            if timeline.validate(artifacts.turns.as_ref().unwrap()).is_ok() =>
+                        {
+                            artifacts.sessions = Some(timeline);
+                        }
+                        _ => eprintln!("ASB: OpenCode session timeline is unavailable or invalid"),
+                    }
+                }
             }
             Err(error) => artifacts.errors.push(error),
         }
