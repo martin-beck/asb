@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod epoch_bridge;
 #[cfg(unix)]
 mod transport;
 

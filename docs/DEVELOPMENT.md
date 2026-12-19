@@ -13,6 +13,11 @@ It neither launches collectors nor proves marker provenance. Its collector
 frames differ from the separate proposed ASEP epoch frames; production use
 requires a reviewed translation or a unified protocol, a real lifecycle gate,
 and independent qualification. It does not replace existing measurements.
+The test-only epoch bridge exercises such a translation: coordinator identity
+and monotonic epoch must match exactly, and unknown or failed outcomes cannot
+become ASEP acknowledgements. A matching frame remains a peer assertion, not
+proof of same-ring provenance, agent settlement, kernel quiescence, or causal
+ownership. Neither the bridge nor the socket driver is a production path.
 
 Pi turn-operation evidence includes bounded aggregate proxy-join diagnostics:
 key availability, input and duplicate counts, and assigned totals. It contains
