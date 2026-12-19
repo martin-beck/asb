@@ -30,7 +30,7 @@ pub(crate) struct Completion {
     pub interruption_requested: bool,
     pub interruption_acknowledged: bool,
     pub error: Option<String>,
-    pub(super) stop_preceded_terminal_observation: Option<bool>,
+    pub(crate) stop_preceded_terminal_observation: Option<bool>,
     custody_receipt: Option<Arc<AtomicBool>>,
 }
 impl Completion {
@@ -64,12 +64,12 @@ impl Completion {
         }
     }
     #[cfg(test)]
-    pub(super) fn with_stop_observation(mut self, before: Option<bool>) -> Self {
+    pub(crate) fn with_stop_observation(mut self, before: Option<bool>) -> Self {
         self.stop_preceded_terminal_observation = before;
         self
     }
     #[cfg(test)]
-    pub(super) fn with_interruption(mut self, requested: bool, acknowledged: bool) -> Self {
+    pub(crate) fn with_interruption(mut self, requested: bool, acknowledged: bool) -> Self {
         self.interruption_requested = requested;
         self.interruption_acknowledged = acknowledged;
         self
@@ -229,6 +229,15 @@ impl Producer {
             #[cfg(test)]
             Some(Active::Snapshot(snapshot)) => snapshot.request_stop(),
             None => {}
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stop_request_handle(&self) -> Option<Arc<AtomicBool>> {
+        match self.active.as_ref() {
+            Some(Active::Process(process)) => Some(process.stop.clone()),
+            #[cfg(test)]
+            Some(Active::Snapshot(_)) => None,
+            None => None,
         }
     }
     pub fn stop_budget(&self) -> Duration {

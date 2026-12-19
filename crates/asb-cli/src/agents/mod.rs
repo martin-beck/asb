@@ -504,6 +504,8 @@ pub(crate) struct AgentArtifacts {
     /// distinct from collector/proxy observations and retain their causal
     /// parent link only when the adapter explicitly supplied it.
     pub operations: Vec<crate::measurements::turns::SemanticOperation>,
+    /// Validated optional adapter callback order; this is not kernel causality.
+    pub semantic_markers: Option<crate::measurements::turns::SemanticMarkers>,
     pub final_response: Option<String>,
     pub token_usage: Option<crate::measurements::TokenUsage>,
     /// Agent-reported completed model/tool calls, when the adapter exposes a

@@ -9,7 +9,7 @@ struct lifetime { __u32 tgid, pad; __u64 start_ticks; };
 struct depth_key { __u32 tid, pad; __u64 start_ticks; __u16 id, reserved; __u32 zero; };
 struct pending_key { struct depth_key task; __u32 depth, pad; };
 struct pending {
-    __u64 entry_ns; __u32 pid, tid; __u64 start_ticks;
+    __u64 entry_ns; __u32 pid, tid; __u64 start_ticks, start_boottime_ns;
     __u16 operation, flags; __u32 pad; __u64 values[4];
     char audit_op[32], audit_name[256];
     __u32 profile_status, profile_mode;
@@ -22,10 +22,12 @@ struct event {
     char audit_op[32], audit_name[256];
     __u32 profile_status, profile_mode;
     char profile_name[128], profile_namespace[128];
+    __u64 start_boottime_ns;
 };
 struct fork_event {
     __u32 parent_tgid, parent_tid, child_tgid, child_tid;
     __u64 parent_start_ticks, child_start_ticks, fork_ns;
+    __u64 parent_start_boottime_ns, child_start_boottime_ns;
 };
 struct integrity { __u64 ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; };
 /* A bounded burst reserve; loss remains fatal even when this fills. */
@@ -88,6 +90,8 @@ static __always_inline int enter(__u16 id)
     value->pid = actor.tgid;
     value->tid = key.tid;
     value->start_ticks = actor.start_ticks;
+    value->start_boottime_ns = BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime);
+    if (!value->start_boottime_ns) { LOSS(lifecycle_gaps); bpf_map_delete_elem(&inflight, &pair); return 0; }
     return 0;
 }
 static __always_inline int leave(__u16 id, __s64 result, __u16 flags)
@@ -102,6 +106,7 @@ static __always_inline int leave(__u16 id, __s64 result, __u16 flags)
         struct pending_key pair = { .task = key, .depth = current };
         struct pending *value = bpf_map_lookup_elem(&inflight, &pair);
         if (!value) LOSS(unmatched_entries);
+        else if (value->start_boottime_ns != BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime)) LOSS(lifecycle_gaps);
         else if (value->operation != 2) {
             struct event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
             if (!e) LOSS(ring_drops);
@@ -110,6 +115,7 @@ static __always_inline int leave(__u16 id, __s64 result, __u16 flags)
                 e->hook_id = id; e->operation = value->operation;
                 e->flags = flags | value->flags;
                 e->pid = value->pid; e->tid = value->tid; e->start_ticks = value->start_ticks;
+                e->start_boottime_ns = value->start_boottime_ns;
                 e->entry_ns = value->entry_ns; e->exit_ns = bpf_ktime_get_ns();
                 if (id) {
                     e->values[0] = result;
@@ -248,6 +254,11 @@ SEC("tp_btf/sched_process_fork") int BPF_PROG(apparmor_fork, struct task_struct 
     event->parent_start_ticks = previous.start_ticks;
     event->child_start_ticks = next.start_ticks;
     event->fork_ns = bpf_ktime_get_ns();
+    event->parent_start_boottime_ns = BPF_CORE_READ(parent, start_boottime);
+    event->child_start_boottime_ns = BPF_CORE_READ(child, start_boottime);
+    if (!event->parent_start_boottime_ns || !event->child_start_boottime_ns) {
+        LOSS(lifecycle_gaps); bpf_ringbuf_discard(event, 0); return 0;
+    }
     bpf_ringbuf_submit(event, 0);
     return 0;
 }

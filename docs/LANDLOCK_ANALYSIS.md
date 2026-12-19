@@ -321,6 +321,29 @@ and userspace witnesses, and test that every missing or contradictory witness
 remains partial. Independent review must cover the selected kernel source and
 attachment semantics as well as the loader, protocol decoder and actual run.
 
+The opt-in `core/epoch_probe.bpf.c` and `core/epoch_probe_test.c` are a
+feasibility harness, not a production boundary. On an isolated Ubuntu aarch64
+guest with clang, libbpf and libelf development headers and BPF privileges,
+run from the collector's `core` directory:
+
+```sh
+clang -O2 -g -target bpf -I/usr/include/aarch64-linux-gnu -c epoch_probe.bpf.c -o epoch_probe.bpf.o
+cc -O2 -Wall -Wextra -Werror -pthread epoch_probe_test.c -lbpf -lelf -lz -o epoch_probe_test
+sudo ./epoch_probe_test epoch_probe.bpf.o
+```
+
+The probe targets `__arm64_sys_getpgid` and requires at least four available
+guest CPUs. `EPOCH_PROBE_RING_BYTES` selects a power-of-two ring size;
+the default deliberately forces reservation loss. The harness verifies
+successive epochs, a synthetic outstanding admission held across close,
+stale-state CAS rejection, pinned workers, explicit loss
+accounting, and delivery of a same-ring marker. It does not test actual
+paused callbacks, Landlock hook pairs, asynchronous SIGIO, adapter acknowledgements, epoch
+crossings, a callback-quiescence barrier, or complete capture. In particular,
+a marker orders only earlier successful reservations, not callbacks that have
+not reserved. Exhausted atomic retries and ring reservation failures are
+losses, and a successful test does not establish a general no-loss guarantee.
+
 ## Enumerated interface elements
 
 The following tables are generated from the bundled inventory. Hook names

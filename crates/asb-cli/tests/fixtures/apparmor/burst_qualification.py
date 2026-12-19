@@ -60,7 +60,9 @@ def main():
             for index in range(83):
                 offset = 0 if index == 0 else 32 + (index - 1) * 40
                 magic, version, kind, length, stream, sequence, stamp = struct.unpack_from("<IHHIIQQ", prefix, offset)
-                if (magic, version, stream, sequence) != (0x41534c4c, 4, 0, index + 1) or not stamp:
+                if index == 0:
+                    wire_version = version
+                if (magic, stream, sequence) != (0x41534c4c, 0, index + 1) or version not in (4, 5) or version != wire_version or not stamp:
                     raise RuntimeError("invalid readiness frame")
                 if index == 0:
                     if (kind, length) != (1, 32):
@@ -95,11 +97,15 @@ def main():
                 if len(data) - offset < 32:
                     raise RuntimeError("truncated burst header")
                 magic, version, kind, length, stream, sequence, stamp = struct.unpack_from("<IHHIIQQ", data, offset)
-                if ((magic, version, stream, sequence) != (0x41534c4c, 4, 0, expected)
-                        or not stamp or (kind, length) not in ((1, 32), (2, 112), (2, 664),
-                                                               (3, 80), (4, 40), (5, 72))
+                lengths = ((1, 32), (2, 112), (2, 664), (3, 80), (4, 40), (5, 72)) if wire_version == 4 else ((1, 32), (2, 120), (2, 672), (3, 80), (4, 40), (5, 88))
+                if ((magic, version, stream, sequence) != (0x41534c4c, wire_version, 0, expected)
+                        or not stamp or (kind, length) not in lengths
                         or offset + length > len(data)):
                     raise RuntimeError("invalid burst framing")
+                if wire_version == 5 and kind == 2 and not struct.unpack_from("<Q", data, offset + length - 8)[0]:
+                    raise RuntimeError("event lacks full task generation")
+                if wire_version == 5 and kind == 5 and not all(struct.unpack_from("<2Q", data, offset + length - 16)):
+                    raise RuntimeError("fork lacks full task generations")
                 if kind == 2:
                     events += 1
                 if kind == 3:

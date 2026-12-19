@@ -1,5 +1,11 @@
 # Development
 
+The Pi summary extension records an optional bounded semantic marker stream
+from Pi lifecycle callbacks. `agents::adapters::pi::tests::pi_semantic_markers`
+exercises concurrent calls, missing or duplicate events, overflow and privacy
+without an online provider. The markers describe callback order only; they do
+not synchronize a collector or establish kernel-event causality.
+
 Snapshot replay writes bounded, best-effort boundary progress to its private
 supervisor stderr: an ordinal and freeze/apply/thaw phases with monotonic
 elapsed milliseconds, without marker names, paths, or tool contents. The
@@ -84,7 +90,11 @@ The AppArmor CO-RE reader batches event frames in a bounded 256 KiB output
 buffer and uses a 32 MiB kernel ring to absorb bursts. Readiness receipts and
 the final integrity frame are flushed explicitly; ring drops and output errors
 still invalidate the capture. `apparmor_core_test.c` exercises mixed-frame
-buffering, immediate readiness, and output failure. On a disposable supported
+buffering, immediate readiness, and output failure. Wire v5 records the
+kernel task `start_boottime` in nanoseconds for each actor and both fork
+participants; v4 remains readable without that generation field. Existing
+root admission remains tick-based. A generation or a fork is not proof of
+causal turn ownership. On a disposable supported
 Linux 7.3.8 host with AppArmor and the project-local helper installed, run
 `sudo python3 crates/asb-cli/tests/fixtures/apparmor/burst_qualification.py
 --helper <helper> --object <object> --output <new-project-local-directory>`

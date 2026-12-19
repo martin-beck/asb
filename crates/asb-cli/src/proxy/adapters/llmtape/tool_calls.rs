@@ -8,6 +8,10 @@ const INVALID_IDENTITY: &str = "";
 
 pub(crate) fn from_cassette(path: &Path) -> Option<Vec<ToolCall>> {
     let text = crate::models::read_replay_cassette(path).ok()?;
+    from_cassette_text(&text)
+}
+
+fn from_cassette_text(text: &str) -> Option<Vec<ToolCall>> {
     let interactions = text
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -421,16 +425,29 @@ fn complete_chat_stream(response: &str) -> Option<BTreeMap<(u64, u64), Value>> {
 fn complete_responses_stream(response: &str) -> Option<BTreeMap<u64, Value>> {
     let mut added = BTreeMap::new();
     let mut done = BTreeMap::new();
+    let mut arguments = BTreeMap::<u64, (String, Option<String>)>::new();
     let mut final_output = None;
     let mut completed = false;
     let mut ended = false;
     let mut event_data = false;
+    let mut event_type = None;
     for line in response.lines() {
         if line.is_empty() {
+            if event_type.is_some() && !event_data {
+                return None;
+            }
             event_data = false;
+            event_type = None;
             continue;
         }
         if line.starts_with(":") {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("event:") {
+            if event_data || event_type.is_some() || name.trim().is_empty() {
+                return None;
+            }
+            event_type = Some(name.trim());
             continue;
         }
         if event_data {
@@ -439,7 +456,7 @@ fn complete_responses_stream(response: &str) -> Option<BTreeMap<u64, Value>> {
         event_data = true;
         let line = line.strip_prefix("data:")?.trim();
         if line == "[DONE]" {
-            if ended || !completed {
+            if ended || !completed || event_type.is_some() {
                 return None;
             }
             ended = true;
@@ -449,7 +466,11 @@ fn complete_responses_stream(response: &str) -> Option<BTreeMap<u64, Value>> {
             return None;
         }
         let value: Value = serde_json::from_str(line).ok()?;
-        match value.get("type").and_then(Value::as_str)? {
+        let kind = value.get("type").and_then(Value::as_str)?;
+        if event_type.is_some_and(|name| name != kind) {
+            return None;
+        }
+        match kind {
             "response.output_item.added" | "response.output_item.done" => {
                 let item = value.get("item")?;
                 if item.get("type").and_then(Value::as_str) != Some("function_call") {
@@ -489,18 +510,53 @@ fn complete_responses_stream(response: &str) -> Option<BTreeMap<u64, Value>> {
                 }
                 final_output = Some(output);
             }
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                let index = value.get("output_index")?.as_u64()?;
+                let item = added.get(&index)?;
+                if done.contains_key(&index)
+                    || value.get("item_id")?.as_str()? != item.get("id")?.as_str()?
+                {
+                    return None;
+                }
+                let state = arguments.entry(index).or_default();
+                if state.1.is_some() {
+                    return None;
+                }
+                if kind.ends_with(".delta") {
+                    let delta = value.get("delta")?.as_str()?;
+                    if state.0.len().saturating_add(delta.len()) > 256 * 1024 * 1024 {
+                        return None;
+                    }
+                    state.0.push_str(delta);
+                } else {
+                    let final_arguments = value.get("arguments")?.as_str()?;
+                    if state.0 != final_arguments {
+                        return None;
+                    }
+                    state.1 = Some(final_arguments.to_owned());
+                }
+            }
             "response.failed" | "response.incomplete" | "error" => return None,
+            event if event.starts_with("response.function_call_arguments.") => return None,
             _ if contains_tool_call(&value) => return None,
             _ => {}
         }
     }
     let output = final_output?;
-    if done != output || done.is_empty() || added.len() != done.len() {
+    if event_type.is_some() && !event_data {
+        return None;
+    }
+    if done != output || added.len() != done.len() {
         return None;
     }
     let mut ids = HashSet::new();
     for (index, item) in &done {
         let initial = added.get(index)?;
+        if let Some((_, streamed)) = arguments.get(index)
+            && streamed.as_deref() != item.get("arguments").and_then(Value::as_str)
+        {
+            return None;
+        }
         let id = item.get("call_id")?.as_str()?;
         if id.is_empty()
             || id.len() > 256
@@ -923,6 +979,15 @@ mod tests {
         ]
     }
 
+    fn tool_free_response_events() -> Vec<Value> {
+        let item = serde_json::json!({"type":"message", "id":"message-1", "status":"completed"});
+        vec![
+            serde_json::json!({"type":"response.output_item.added", "output_index":0, "item":item}),
+            serde_json::json!({"type":"response.output_item.done", "output_index":0, "item":item}),
+            serde_json::json!({"type":"response.completed", "response":{"status":"completed", "output":[item]}}),
+        ]
+    }
+
     fn stream(events: &[Value]) -> String {
         events
             .iter()
@@ -1148,6 +1213,125 @@ mod tests {
         assert_eq!(calls[0].name.as_deref(), Some("bash"));
         assert!(!serde_json::to_string(&calls).unwrap().contains("call-1"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tool_free_responses_stream_preserves_other_verified_identities() {
+        let empty = stream(&tool_free_response_events());
+        assert_eq!(complete_responses_stream(&empty), Some(BTreeMap::new()));
+        let body = stream(&response_events());
+        let path = std::env::temp_dir().join(format!(
+            "asb-responses-no-tools-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        for bodies in [[&body, &empty], [&empty, &body]] {
+            let records = bodies
+                .map(|body| serde_json::json!({"response":{"body":body}}).to_string())
+                .join("\n");
+            std::fs::write(&path, records).unwrap();
+            let calls = from_cassette(&path).unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].id.as_deref(), Some("call-1"));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tool_free_responses_stream_rejects_unverified_tool_fragments() {
+        let original = tool_free_response_events();
+        let mut cases = vec![original[..2].to_vec()];
+        for event_type in [
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+            "response.function_call_arguments.unknown",
+        ] {
+            let mut events = original.clone();
+            events.insert(
+                1,
+                serde_json::json!({"type":event_type, "output_index":0,
+                "item_id":"hidden", "delta":"{}", "arguments":"{}"}),
+            );
+            cases.push(events);
+        }
+        for events in cases {
+            assert!(complete_responses_stream(&stream(&events)).is_none());
+        }
+    }
+
+    #[test]
+    fn responses_stream_checks_named_events_and_streamed_arguments() {
+        let mut events = response_events();
+        events.insert(
+            1,
+            serde_json::json!({"type":"response.function_call_arguments.delta",
+            "output_index":0, "item_id":"item-1", "delta":"{"}),
+        );
+        events.insert(
+            2,
+            serde_json::json!({"type":"response.function_call_arguments.delta",
+            "output_index":0, "item_id":"item-1", "delta":"}"}),
+        );
+        events.insert(
+            3,
+            serde_json::json!({"type":"response.function_call_arguments.done",
+            "output_index":0, "item_id":"item-1", "arguments":"{}"}),
+        );
+        let named = |events: &[Value]| -> String {
+            events
+                .iter()
+                .map(|event| {
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect()
+        };
+        assert!(complete_responses_stream(&named(&events)).is_some());
+        assert!(complete_responses_stream(&named(&tool_free_response_events())).is_some());
+        let mut cases = Vec::new();
+        let mut mismatch = events.clone();
+        mismatch[1]["delta"] = "wrong".into();
+        cases.push(named(&mismatch));
+        let mut mismatch = events.clone();
+        mismatch[3]["arguments"] = "wrong".into();
+        cases.push(named(&mismatch));
+        let mut duplicate = events.clone();
+        duplicate.insert(4, events[3].clone());
+        cases.push(named(&duplicate));
+        let mut missing = events.clone();
+        missing.remove(3);
+        cases.push(named(&missing));
+        let mut wrong_item = events.clone();
+        wrong_item[1]["item_id"] = "another".into();
+        cases.push(named(&wrong_item));
+        cases.push(named(&events).replacen(
+            "event: response.output_item.added",
+            "event: response.completed",
+            1,
+        ));
+        cases.push(format!("{}event: response.created\n\n", named(&events)));
+        for body in cases {
+            assert!(complete_responses_stream(&body).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "manual retained-evidence check; cassette is read privately from stdin"]
+    fn retained_provider_cassette_keeps_verified_call_identities() {
+        use std::io::Read;
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text).unwrap();
+        let calls = from_cassette_text(&text).expect("cassette must parse");
+        let expected = std::env::var("ASB_EXPECTED_TOOL_CALLS")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert_eq!(calls.len(), expected);
+        assert_eq!(
+            calls.iter().filter(|call| call.id.is_some()).count(),
+            expected
+        );
     }
 
     #[test]
