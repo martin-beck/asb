@@ -13,9 +13,11 @@
 #include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef ASB_BOUNDARY_TEST
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
+#endif
 #endif
 
 #define MAGIC 0x41534c4cU
@@ -61,6 +63,7 @@ struct hook_spec { uint16_t id; const char *name; };
 struct hook_state { struct hook_spec spec; uint8_t status; uint8_t fallback; };
 struct reader { uint64_t truncations, expected_marker; bool marker_seen; };
 struct boundary_marker { uint64_t kind, sequence; };
+#ifndef ASB_BOUNDARY_TEST
 struct instance {
   struct bpf_object *object;
   struct bpf_link *links[MAX_LINKS];
@@ -86,6 +89,7 @@ static const struct hook_spec hooks[HOOK_COUNT] = {
 static const char *fallbacks[FALLBACK_COUNT] = {
   "security_capable", "security_capset", "security_mmap_addr", "security_vm_enough_memory_mm"
 };
+#endif
 
 static volatile sig_atomic_t stop;
 static uint64_t sequence;
@@ -116,6 +120,7 @@ static int receive(void *ctx, void *data, size_t size) {
   if (size != sizeof(struct event)) { reader->truncations++; return -1; }
   return emit(2, data, size);
 }
+#ifndef ASB_BOUNDARY_TEST
 static int read_start_ticks(const char *pid, uint64_t *value) {
   char path[64], line[4096], *cursor, *save = NULL;
   snprintf(path, sizeof(path), "/proc/%s/stat", pid);
@@ -460,6 +465,7 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
     if (admitted_left) total->reserved |= LIFECYCLE_RESIDUAL_ADMITTED;
   }
 }
+#endif
 
 /* Incomplete opt-in boundary channel. Observed means this reader consumed a
  * same-ring marker, not that in-flight hooks or descendants have settled. */
@@ -495,6 +501,24 @@ static int boundary_fd(const char *text) {
   if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) || fcntl(fd, F_SETFD, FD_CLOEXEC)) return -1;
   return fd;
 }
+#ifndef ASB_BOUNDARY_TEST
+static int boundary_request_marker(struct instance *instance, uint64_t seq) {
+  struct bpf_program *program = bpf_object__find_program_by_name(instance->object, "landlock_boundary_marker");
+  struct { uint64_t sequence; } request = { seq };
+  LIBBPF_OPTS(bpf_test_run_opts, opts, .ctx_in = &request, .ctx_size_in = sizeof(request));
+  return !program || bpf_program__fd(program) < 0 ||
+    bpf_prog_test_run_opts(bpf_program__fd(program), &opts) || opts.retval ? -1 : 0;
+}
+static int boundary_integrity_ok(struct instance *instance, struct reader *reader) {
+  uint32_t zero = ROOT_SLOT;
+  struct bpf_integrity integrity = {0};
+  struct bpf_map *map = bpf_object__find_map_by_name(instance->object, "integrity");
+  return !reader->truncations && map && !bpf_map_lookup_elem(bpf_map__fd(map), &zero, &integrity) &&
+    !integrity.ring_drops && !integrity.correlation_overflows && !integrity.unmatched_entries &&
+    !integrity.lifecycle_gaps && !integrity.reader_truncations;
+}
+#endif
+
 static int boundary_read(struct boundary_channel *channel, struct instance *instance, struct reader *reader) {
   for (;;) {
     unsigned char extra;
@@ -511,6 +535,7 @@ static int boundary_read(struct boundary_channel *channel, struct instance *inst
       if (errno == EINTR) continue;
       return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
     }
+    /* This detects buffered extra input, not all writes before an ACK. */
     if (channel->pending) return -1;
     channel->used += (size_t)n;
     if (channel->used != sizeof(channel->frame)) continue;
@@ -523,26 +548,27 @@ static int boundary_read(struct boundary_channel *channel, struct instance *inst
         f[6] != ((seq & 1) ? 1 : 2)) return -1;
     if (seq == 1) memcpy(channel->nonce, f + 8, 16);
     else if (memcmp(channel->nonce, f + 8, 16)) return -1;
-    struct bpf_program *program = bpf_object__find_program_by_name(instance->object, "landlock_boundary_marker");
-    struct { uint64_t sequence; } request = { seq };
-    LIBBPF_OPTS(bpf_test_run_opts, opts, .ctx_in = &request, .ctx_size_in = sizeof(request));
-    if (!program || bpf_program__fd(program) < 0 ||
-        bpf_prog_test_run_opts(bpf_program__fd(program), &opts) || opts.retval) return -1;
+    if (boundary_request_marker(instance, seq)) return -1;
     reader->expected_marker = seq;
     reader->marker_seen = false;
     channel->pending = true;
   }
 }
+static int boundary_peer_quiet(int fd) {
+  struct pollfd peer = { .fd = fd, .events = POLLIN };
+  return poll(&peer, 1, 0) == 0 ? 0 : -1;
+}
+#ifdef ASB_BOUNDARY_TEST
+static void boundary_test_after_peer_check(void);
+#endif
 static int boundary_ack(struct boundary_channel *channel, struct instance *instance, struct reader *reader) {
   if (!channel->pending || !reader->marker_seen) return 0;
-  uint32_t zero = ROOT_SLOT;
-  struct bpf_integrity integrity = {0};
-  struct bpf_map *map = bpf_object__find_map_by_name(instance->object, "integrity");
-  struct pollfd peer = { .fd = channel->fd, .events = POLLIN };
-  if (poll(&peer, 1, 0) != 0) return -1;
-  if (reader->truncations || !map || bpf_map_lookup_elem(bpf_map__fd(map), &zero, &integrity) ||
-      integrity.ring_drops || integrity.correlation_overflows || integrity.unmatched_entries ||
-      integrity.lifecycle_gaps || integrity.reader_truncations) return -1;
+  /* Best-effort rejection only; the peer can write after this poll. */
+  if (boundary_peer_quiet(channel->fd)) return -1;
+#ifdef ASB_BOUNDARY_TEST
+  boundary_test_after_peer_check();
+#endif
+  if (!boundary_integrity_ok(instance, reader)) return -1;
   channel->frame[5] = 2;
   ssize_t written = send(channel->fd, channel->frame, sizeof(channel->frame), MSG_NOSIGNAL);
   if (written != sizeof(channel->frame)) return -1;
@@ -552,17 +578,19 @@ static int boundary_ack(struct boundary_channel *channel, struct instance *insta
   reader->expected_marker = 0; reader->marker_seen = false;
   return 0;
 }
+static bool boundary_incomplete(const struct boundary_channel *channel, bool stopped) {
+  return !stopped || channel->pending || !(channel->next & 1) || channel->used || !channel->closed;
+}
+#ifndef ASB_BOUNDARY_TEST
 int main(int argc, char **argv) {
   if (argc != 3 && argc != 5) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID [--boundary-fd FD]\n"); return 2; }
   struct boundary_channel boundary = { .fd = -1, .next = 1, .turn = 1 };
   if (argc == 5 && (strcmp(argv[3], "--boundary-fd") || (boundary.fd = boundary_fd(argv[4])) < 0)) {
     fprintf(stderr, "landlock-core: boundary channel must be a connected Unix stream descriptor\n"); return 2;
   }
-  if (boundary.fd >= 0) {
-    /* A peer inherited across exec may already have queued bytes. The parent
-     * must wait for the capture-ready record before issuing boundaries. */
-    struct pollfd peer = { .fd = boundary.fd, .events = POLLIN };
-    if (poll(&peer, 1, 0) != 0) { fprintf(stderr, "landlock-core: premature boundary input\n"); return 2; }
+  /* This catches prequeued input but cannot prove when later bytes were sent. */
+  if (boundary.fd >= 0 && boundary_peer_quiet(boundary.fd)) {
+    fprintf(stderr, "landlock-core: premature boundary input\n"); return 2;
   }
   char *end = NULL; unsigned long parsed = strtoul(argv[2], &end, 10);
   struct task_lifetime root = { .tgid = parsed };
@@ -612,11 +640,7 @@ int main(int argc, char **argv) {
       reader.truncations++; break;
     }
   }
-  if (boundary.fd >= 0 && !stop) reader.truncations++;
-  if (boundary.pending) reader.truncations++;
-  if (boundary.fd >= 0 && !(boundary.next & 1)) reader.truncations++;
-  if (boundary.fd >= 0 && boundary.used) reader.truncations++;
-  if (boundary.fd >= 0 && !boundary.closed) reader.truncations++;
+  if (boundary.fd >= 0 && boundary_incomplete(&boundary, stop)) reader.truncations++;
   struct final total = {0};
   if (instance.object) drain_and_receipt(&instance, &total, &reader);
   total.reader_truncations += reader.truncations;
@@ -628,4 +652,5 @@ fail:
   close_instance(&instance);
   return 1;
 }
+#endif
 #endif
