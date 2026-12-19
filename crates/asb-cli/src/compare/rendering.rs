@@ -792,7 +792,8 @@ fn turn_metric_keys(
                         .into_iter()
                         .flat_map(move |collectors| {
                             collectors.iter().filter(move |(name, _)| {
-                                !legacy_landlock_turn_scope(document, name)
+                                landlock_turn_scope(document, name)
+                                    .is_none_or(|scope| scope == LandlockTurnScope::Raw)
                             })
                         })
                 })
@@ -819,11 +820,36 @@ fn turn_metric_keys(
         .collect()
 }
 
-fn legacy_landlock_turn_scope(document: &Value, collector: &str) -> bool {
-    matches!(collector, "landlock" | "landlock-filesystem-diagnostic")
-        && document["phase_enrichment_applies_to"]
-            .as_array()
-            .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(collector)))
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LandlockTurnScope {
+    Raw,
+    Legacy,
+    Unknown,
+}
+
+fn landlock_turn_scope(document: &Value, collector: &str) -> Option<LandlockTurnScope> {
+    if !matches!(collector, "landlock" | "landlock-filesystem-diagnostic") {
+        return None;
+    }
+    let Some(names) = document["phase_enrichment_applies_to"].as_array() else {
+        return Some(LandlockTurnScope::Unknown);
+    };
+    let mut scopes = BTreeSet::new();
+    for name in names {
+        let Some(name) = name.as_str().filter(|name| !name.is_empty()) else {
+            return Some(LandlockTurnScope::Unknown);
+        };
+        if !scopes.insert(name) {
+            return Some(LandlockTurnScope::Unknown);
+        }
+    }
+    let enriched = scopes.contains(collector);
+    Some(match document.get("landlock_turn_attribution") {
+        None if enriched => LandlockTurnScope::Legacy,
+        None => LandlockTurnScope::Raw,
+        Some(value) if value == "raw-logical-v1" && !enriched => LandlockTurnScope::Raw,
+        _ => LandlockTurnScope::Unknown,
+    })
 }
 
 fn agent_report_plans(prepared: &PreparedReport) -> Vec<AgentReportPlan> {
@@ -1231,12 +1257,10 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     "<p><strong>Raw capture verification:</strong> {}</p>",
                     escape(explanation)
                 ));
-                if turn_document.is_some_and(|turns| {
-                    turns["phase_enrichment_applies_to"]
-                        .as_array()
-                        .is_some_and(|items| items.iter().any(|item| item == "landlock"))
-                }) {
-                    html.push_str("<p><strong>Legacy phase-enriched evidence:</strong> recorded turn assignments can include startup or teardown outside raw logical turns. Shared temporal context does not establish causal ownership.</p>");
+                match turn_document.and_then(|turns| landlock_turn_scope(turns, "landlock")) {
+                    Some(LandlockTurnScope::Legacy) => html.push_str("<p><strong>Legacy phase-enriched evidence:</strong> recorded turn assignments can include startup or teardown outside raw logical turns. Shared temporal context does not establish causal ownership.</p>"),
+                    Some(LandlockTurnScope::Unknown) => html.push_str("<p><strong>Unknown Landlock turn scope:</strong> the recorded scope is missing, malformed, conflicting or unrecognized; recorded assignments are not raw-turn counts.</p>"),
+                    _ => {}
                 }
             }
             let turn_collector = landlock_turn_collector(document);
@@ -1428,12 +1452,10 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     .as_u64()
                     .or_else(|| typed_events.map(|turns| turns.len() as u64));
                 if let Some(count) = count {
-                    if turn_document
-                        .is_some_and(|turns| legacy_landlock_turn_scope(turns, turn_collector))
-                    {
-                        html.push_str(&format!("<p>Historical phase-enriched assignments: {count}. These may include events outside raw logical turns and are not raw-turn counts. See agent-turn-report.html for retained boundary evidence; temporal assignment does not establish causal ownership.</p>"));
-                    } else {
-                        html.push_str(&format!("<p>Events assigned to the recorded turn windows: {count}. See agent-turn-report.html for the window scope and retained boundary evidence; temporal assignment does not establish causal ownership.</p>"));
+                    match turn_document.and_then(|turns| landlock_turn_scope(turns, turn_collector)) {
+                        Some(LandlockTurnScope::Legacy) => html.push_str(&format!("<p>Historical phase-enriched assignments: {count}. These may include events outside raw logical turns and are not raw-turn counts. See agent-turn-report.html for retained boundary evidence; temporal assignment does not establish causal ownership.</p>")),
+                        Some(LandlockTurnScope::Raw) => html.push_str(&format!("<p>Events assigned to the recorded turn windows: {count}. See agent-turn-report.html for the window scope and retained boundary evidence; temporal assignment does not establish causal ownership.</p>")),
+                        _ => html.push_str(&format!("<p>Recorded assignments with unknown turn scope: {count}. These are not raw-turn counts. See agent-turn-report.html for retained evidence; temporal assignment does not establish causal ownership.</p>")),
                     }
                 }
             }
@@ -1510,13 +1532,11 @@ fn render_landlock_event_attribution(
     {
         return "<p>Landlock event-level turn evidence is unavailable: the event partition does not match the recorded count.</p>".into();
     }
-    let phase_enriched = document["phase_enrichment_applies_to"]
-        .as_array()
-        .is_some_and(|names| {
-            names
-                .iter()
-                .any(|name| name.as_str() == Some(collector_name))
-        });
+    let phase_enriched = match landlock_turn_scope(document, collector_name) {
+        Some(LandlockTurnScope::Raw) => false,
+        Some(LandlockTurnScope::Legacy) => true,
+        _ => return "<p>Landlock event-level turn scope is unknown; recorded event evidence is retained in the agent turn report and is not labeled as raw-turn attribution.</p>".into(),
+    };
     let Some(turns) = document[if phase_enriched {
         "phase_enriched_turns"
     } else {
@@ -2195,13 +2215,17 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                     html.push_str("<p>Unavailable: the collector failed or did not produce usable turn evidence; stale data is not displayed.</p>");
                     continue;
                 }
-                let legacy_landlock = legacy_landlock_turn_scope(document, collector);
+                let landlock_scope = landlock_turn_scope(document, collector);
                 let samples = data["observations"]
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or_default();
                 if data.get("event_pages").is_some() {
-                    html.push_str("<p>Complete validated event details are available as pages in the Landlock interface analysis report.</p>");
+                    if matches!(landlock_scope, Some(LandlockTurnScope::Unknown)) {
+                        html.push_str("<p>Recorded paged event evidence has unknown turn scope; validation and availability in the Landlock interface analysis report depend on the retained source evidence.</p>");
+                    } else {
+                        html.push_str("<p>Complete validated event details are available as pages in the Landlock interface analysis report.</p>");
+                    }
                 }
                 html.push_str(&format!(
                     "<p>Status: {}. Source and coverage: {}</p>",
@@ -2213,8 +2237,16 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                         .unwrap_or_default()
                     )
                 ));
-                if legacy_landlock {
-                    html.push_str(&format!("<p><strong>Historical phase-enriched Landlock evidence:</strong> recorded assignments and observations may include startup or teardown outside raw logical turns. Their values are not shown in raw-turn tables or charts; event evidence below retains the original historical assignments.</p><details><summary>Historical phase-enriched observations</summary><pre>{}</pre></details>", escape(&serde_json::to_string(samples).unwrap_or_default())));
+                if matches!(
+                    landlock_scope,
+                    Some(LandlockTurnScope::Legacy | LandlockTurnScope::Unknown)
+                ) {
+                    let label = if landlock_scope == Some(LandlockTurnScope::Legacy) {
+                        "Historical phase-enriched"
+                    } else {
+                        "Unknown-scope"
+                    };
+                    html.push_str(&format!("<p><strong>{label} Landlock evidence:</strong> recorded assignments and observations may include activity outside raw logical turns. Their values are not shown in raw-turn tables or charts; event evidence below retains the original recorded assignments.</p><details><summary>{label} observations</summary><pre>{}</pre></details>", escape(&serde_json::to_string(samples).unwrap_or_default())));
                 }
                 if data.get("event_pages").is_none()
                     && samples.is_empty()
@@ -2236,8 +2268,17 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                     .as_array()
                     .filter(|events| !events.is_empty())
                 {
-                    if legacy_landlock {
-                        html.push_str("<details><summary>Historical phase-enriched interface and collector events</summary><p>Recorded turn assignments can extend beyond raw logical turn windows.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Recorded phase-enriched turn</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
+                    if matches!(
+                        landlock_scope,
+                        Some(LandlockTurnScope::Legacy | LandlockTurnScope::Unknown)
+                    ) {
+                        let (label, heading) = if landlock_scope == Some(LandlockTurnScope::Legacy)
+                        {
+                            ("Historical phase-enriched", "Recorded phase-enriched turn")
+                        } else {
+                            ("Unknown-scope", "Recorded turn with unknown scope")
+                        };
+                        html.push_str(&format!("<details><summary>{label} interface and collector events</summary><p>Recorded turn assignments can extend beyond raw logical turn windows.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>{heading}</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>"));
                     } else {
                         html.push_str("<details><summary>Attributed interface and collector events</summary><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Turn</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
                     }
@@ -2269,7 +2310,10 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                     }
                     html.push_str("</tbody></table></div></details>");
                 }
-                if legacy_landlock {
+                if matches!(
+                    landlock_scope,
+                    Some(LandlockTurnScope::Legacy | LandlockTurnScope::Unknown)
+                ) {
                     continue;
                 }
                 let metrics = samples
@@ -2325,7 +2369,8 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                 continue;
             };
             let data = &document["collectors"][&collector];
-            if legacy_landlock_turn_scope(document, &collector)
+            if landlock_turn_scope(document, &collector)
+                .is_some_and(|scope| scope != LandlockTurnScope::Raw)
                 || !turn_collector_usable(&row.collector_documents, &collector, data)
             {
                 continue;
@@ -3231,7 +3276,7 @@ mod tests {
             {"id":9,"name":"socket_bind","start_ns":40,"end_ns":41,
              "reason":"outside-completed-turn","adjacent_turns":[],"fields":{}}
         ],"source_evidence":{"clock_domain":"test-clock","events_observed":3}});
-        let document = serde_json::json!({"clock_domain":"test-clock","total_turns":2,"turns":[
+        let document = serde_json::json!({"phase_enrichment_applies_to":[],"clock_domain":"test-clock","total_turns":2,"turns":[
             {"index":1,"start_ns":1,"end_ns":20},{"index":2,"start_ns":20,"end_ns":40}
         ]});
         let html =
@@ -3251,7 +3296,7 @@ mod tests {
 
     #[test]
     fn landlock_turn_details_reject_ambiguous_or_malformed_attribution() {
-        let document = serde_json::json!({"clock_domain":"test-clock","total_turns":1,"turns":[
+        let document = serde_json::json!({"phase_enrichment_applies_to":[],"clock_domain":"test-clock","total_turns":1,"turns":[
             {"index":1,"start_ns":1,"end_ns":20}
         ]});
         for mut collector in [
@@ -3297,6 +3342,43 @@ mod tests {
             assert!(html.contains("unavailable"));
             assert!(!html.contains("<table>"));
         }
+    }
+
+    #[test]
+    fn landlock_turn_scope_requires_unambiguous_metadata() {
+        for collector in ["landlock", "landlock-filesystem-diagnostic"] {
+            assert_eq!(
+                landlock_turn_scope(&json!({"phase_enrichment_applies_to":[]}), collector),
+                Some(LandlockTurnScope::Raw)
+            );
+            assert_eq!(
+                landlock_turn_scope(
+                    &json!({"phase_enrichment_applies_to":[],"landlock_turn_attribution":"raw-logical-v1"}),
+                    collector
+                ),
+                Some(LandlockTurnScope::Raw)
+            );
+            assert_eq!(
+                landlock_turn_scope(
+                    &json!({"phase_enrichment_applies_to":[collector]}),
+                    collector
+                ),
+                Some(LandlockTurnScope::Legacy)
+            );
+            for value in [
+                json!({}),
+                json!({"phase_enrichment_applies_to":null}),
+                json!({"phase_enrichment_applies_to":[collector,collector]}),
+                json!({"phase_enrichment_applies_to":[],"landlock_turn_attribution":false}),
+                json!({"phase_enrichment_applies_to":[collector],"landlock_turn_attribution":"raw-logical-v1"}),
+            ] {
+                assert_eq!(
+                    landlock_turn_scope(&value, collector),
+                    Some(LandlockTurnScope::Unknown)
+                );
+            }
+        }
+        assert_eq!(landlock_turn_scope(&json!({}), "apparmor"), None);
     }
 
     #[test]
@@ -3560,6 +3642,11 @@ mod tests {
         assert!(html.contains("<code>filesystem.read</code>"));
         assert!(html.contains("<code>landlock_access_fs_read_file</code> (2)"));
         assert!(!html.contains("landlock_access_fs_write_file"));
+        write_landlock_detail_pages(&root, 0, "turn", &root, &manifest, false).unwrap();
+        let detail = fs::read_to_string(root.join("landlock-turn-0-0.html")).unwrap();
+        assert!(detail.contains("historical phase-enriched windows"));
+        assert!(detail.contains("landlock_access_fs_write_file"));
+        assert!(detail.contains("Recorded turn"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
