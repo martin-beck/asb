@@ -44,8 +44,6 @@ static unsigned fallback_next(unsigned available, unsigned mask, unsigned *size)
 
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; } __attribute__((packed));
-struct epoch_event { struct event event; uint64_t entry_epoch, exit_epoch; } __attribute__((packed));
-struct epoch_marker { uint64_t kind, value; };
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; } __attribute__((packed));
 struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes; };
 #define LIFECYCLE_DIAGNOSTIC_V1 (1ULL << 63)
@@ -57,7 +55,7 @@ struct time_base { uint64_t ticks_per_second; };
 struct mmap_minimum { uint64_t value, known; };
 struct hook_spec { uint16_t id; const char *name; };
 struct hook_state { struct hook_spec spec; uint8_t status; uint8_t fallback; };
-struct reader { uint64_t truncations; bool epoch_mode; uint64_t observed_marker; };
+struct reader { uint64_t truncations; };
 struct instance {
   struct bpf_object *object;
   struct bpf_link *links[MAX_LINKS];
@@ -86,7 +84,6 @@ static const char *fallbacks[FALLBACK_COUNT] = {
 
 static volatile sig_atomic_t stop;
 static uint64_t sequence;
-static uint16_t wire_version = VERSION;
 
 static void halt(int ignored) { (void)ignored; stop = 1; }
 static uint64_t monotonic_ns(void) {
@@ -96,32 +93,14 @@ static uint64_t monotonic_ns(void) {
 static int emit(uint16_t kind, const void *body, uint32_t size) {
   uint64_t timestamp = monotonic_ns();
   if (!timestamp) return -1;
-  struct header h = { MAGIC, wire_version, kind, sizeof(h) + size, 0, ++sequence, timestamp };
+  struct header h = { MAGIC, VERSION, kind, sizeof(h) + size, 0, ++sequence, timestamp };
   if (fwrite(&h, sizeof(h), 1, stdout) != 1 || (size && fwrite(body, size, 1, stdout) != 1)) return -1;
   /* The parent consumes a ready frame before it resumes the admitted root. */
   return fflush(stdout) == 0 ? 0 : -1;
 }
 static int receive(void *ctx, void *data, size_t size) {
   struct reader *reader = ctx;
-  if (reader->epoch_mode && size == sizeof(struct epoch_marker)) {
-    const struct epoch_marker *marker = data;
-    if (marker->kind != 2 || reader->observed_marker == UINT64_MAX ||
-        marker->value != reader->observed_marker + 1) {
-      reader->truncations++;
-      return -1;
-    }
-    if (emit(5, marker, size)) {
-      reader->truncations++;
-      return -1;
-    }
-    reader->observed_marker = marker->value;
-    return 0;
-  }
-  if ((!reader->epoch_mode && size != sizeof(struct event)) ||
-      (reader->epoch_mode && size != sizeof(struct epoch_event))) {
-    reader->truncations++;
-    return -1;
-  }
+  if (size != sizeof(struct event)) { reader->truncations++; return -1; }
   return emit(2, data, size);
 }
 static int read_start_ticks(const char *pid, uint64_t *value) {
