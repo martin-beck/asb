@@ -16,11 +16,11 @@
 #endif
 
 #define MAGIC 0x41534c4cU
-#define VERSION 1U
+#define VERSION 2U
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
 #define FALLBACK_COUNT 4U
-#define MAX_LINKS (5U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
+#define MAX_LINKS (6U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
 
 /* Try every available subset in descending size. Four optional probes bound
  * this to sixteen loads, including the direct-only object. */
@@ -43,7 +43,8 @@ static unsigned fallback_next(unsigned available, unsigned mask, unsigned *size)
 #ifndef ASB_FALLBACK_SELECTION_TEST
 
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
-struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; } __attribute__((packed));
+struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; uint64_t start_boottime_ns; } __attribute__((packed));
+_Static_assert(sizeof(struct event) == 88, "Landlock v2 event ABI");
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; } __attribute__((packed));
 struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes; };
 #define LIFECYCLE_DIAGNOSTIC_V1 (1ULL << 63)
@@ -221,7 +222,7 @@ static bool lifecycle_name(const char *name) {
     !strcmp(name, "landlock_release_exit");
 }
 static bool auxiliary_name(const char *name) {
-  return !strcmp(name, "landlock_file_owner_register") || !strcmp(name, "landlock_file_owner_release");
+  return !strcmp(name, "landlock_file_owner_register") || !strcmp(name, "landlock_file_owner_registered") || !strcmp(name, "landlock_file_owner_release");
 }
 static bool hook_name(const char *name, const char *hook) {
   char enter[128], exit[128];
@@ -353,6 +354,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   if (owner_tracking) {
     size_t before = instance->links_count;
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_register")) ||
+        attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_registered")) ||
         attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_release"))) {
       while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
       /* Some kernels expose these symbols in BTF but cannot fentry-attach

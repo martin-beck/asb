@@ -58,7 +58,17 @@ exceptions. Pathname UNIX socket resolution is a filesystem right; abstract
 UNIX communication is an IPC scope. Connected datagram exceptions matter.
 
 Signal scope includes direct checks and asynchronous SIGIO ownership. Same
-thread-group exceptions must be distinguished. Ptrace restrictions are
+thread-group exceptions must be distinguished. The bundled source model is
+not proof that the running kernel implements identical SIGIO semantics: all
+SIGIO classification is unavailable until an implementation witness exists.
+Raw checks are retained, and historical SIGIO candidate counts or turn
+assignments are not presented as qualified measurements. New turn and operation
+receipts identify the classified candidate subset and whether classification of
+the retained hooks is complete; that field does not prove complete capture,
+turn attribution, or causal ownership. When classification is incomplete the
+ordinary candidate total is omitted, and historical files are left unchanged.
+Report graphs of Landlock turn counts are temporarily suppressed when raw
+classification is incomplete or cannot be verified. Ptrace restrictions are
 implicit and also affect kernel users of ptrace access checks, including
 sensitive procfs and process-memory operations. Namespace use includes
 creation, entry and new mount-namespace fd references; it is not every use of
@@ -189,6 +199,51 @@ Landlock element identifiers, and a tagged fixed-size object union. No frame
 may contain a pathname, command line, prompt, transcript, arbitrary user
 memory, or an unbounded string. The final frame contains every per-CPU drop,
 ring-reservation, correlation, nesting, lifecycle, and reader-drain counter.
+Version 2 usage frames additionally retain the kernel task `start_boottime`
+in nanoseconds. Version 1 frames remain readable without that field. For an
+asynchronous signal the timestamp identifies the task that set the file owner.
+The selected owner can be a different task or process group, and the delivery
+task can also differ; neither identity is established by this record. The
+same-thread-group flag compares the delivery target to the setter, not to the
+selected owner, and the target task object is reported as unknown. This
+timestamp strengthens the recorded task identity, but is neither a turn
+identifier nor proof of root admission or
+causal ownership. Task admission still uses the tick-granularity lifetime
+described below.
+Observed non-null owner-setting hooks invalidate an earlier admitted owner even
+when the new setter is outside the measured tree. Owner updates and signal
+delivery use an in-kernel sequence protected by a spin lock; a detected
+overlapping update or delivery invalidates the capture instead of guessing its
+provenance.
+Each tracked delivery also advances a timestamp high-water mark, so a setter
+that entered earlier but acquired the owner lock later invalidates the capture.
+For the inspected Linux 7.3.8 source, `fs/fcntl.c::__f_setown` holds the
+file-owner write lock across `security_file_set_fowner`, and `send_sigio`
+holds the corresponding read lock during `security_file_send_sigiotask`.
+The Landlock implementation also asserts that registration lock. This is a
+reviewed kernel-specific assumption, not a guarantee for other kernels.
+Clearing an owner with `F_SETOWN 0` (a null PID) skips the registration hook
+in that kernel, so the collector does not observe the clear and retains the
+prior entry until a later non-null registration or file release. No signal is
+emitted while the owner is null, but the retained entry is not proof of the
+current owner.
+The paired hook interval does not observe owner changes made without this
+Landlock hook or registrations before attachment: signals to those initial
+owners are absent until an observed registration. The admitted root is still
+identified only at tick granularity. Entry and exit also compare the delivery
+task generation; this is identity evidence, not proof of turn ownership.
+An invalidated owner remains in the bounded 8,192-entry map until file release
+to prevent deletion racing another registration. Many long-lived shared files
+can therefore exhaust this map; insertion failure invalidates the capture.
+Free racing an in-flight delivery removes the entry and invalidates that
+delivery. Signals for untracked owners remain outside this evidence.
+On an isolated supported guest, `sudo python3
+crates/asb-cli/tests/fixtures/landlock/owner_handoff.py --helper <helper>
+--object <object>` checks pre-attachment and observed SIGIO registrations,
+cross-process `F_SETOWN`, process-group `F_SETOWN_EX`, `F_SETOWN 0`, and a
+shared-file owner reset outside the admitted tree. It is not a proof of all
+race schedules or other kernel versions. Coverage remains incomplete even
+when this fixture observes no unexpected events.
 ASB rejects a stream without exactly one final frame, a duplicate or gap in a
 reader-stream sequence, an unknown frame/schema, an over-sized frame, or a nonzero
 integrity counter.

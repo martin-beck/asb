@@ -343,6 +343,7 @@ impl<const MEMORY: bool> CollectorAdapter for AgentProcesses<MEMORY> {
             clock_domain: domain,
             intervals_observed: count,
             events_observed: None,
+            classification: None,
             reason: (!reasons.is_empty()).then(|| reasons.join(" ")),
         }
     }

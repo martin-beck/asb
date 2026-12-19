@@ -210,6 +210,10 @@ unavailable; matching a turn window does not prove causal ownership. Older runs
 that did not retain the raw stream remain readable but are explicitly marked
 unverified. Their missing raw evidence cannot be reconstructed.
 
+New Landlock capture records may include the kernel task generation at
+nanosecond precision; old records need not have it. This is task identity
+evidence only and does not assign an event to a turn or establish causality.
+
 Ordinary comparison creates `agent-turn-report.html`, linked from
 `report.html`. It contains collector-specific turn tables and shared SVG plus
 interactive charts comparing every turn and execution with the same scope,
