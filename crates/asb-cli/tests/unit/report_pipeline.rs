@@ -143,6 +143,74 @@ fn turn_report_compares_all_phases_without_inventing_missing_measurements() {
 }
 
 #[test]
+fn turn_report_keeps_legacy_landlock_out_of_raw_turn_tables_and_charts() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 2);
+    for (index, legacy, value) in [(0, true, 987654), (1, false, 23)] {
+        fixture.write(
+            &format!("sweep-results/{index:03}-{index}/measurements/turn-measurements.json"),
+            json!({
+                "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+                "turns":[{"index":1,"start_ns":10,"end_ns":20}],
+                "landlock_turn_attribution":if legacy {serde_json::Value::Null} else {json!("raw-logical-v1")},
+                "phase_enrichment_applies_to":if legacy {json!(["landlock"])} else {json!([])},
+                "collectors":{"landlock":{"status":"partial","source_evidence":{"scope":"fixture"},
+                    "observations":[{"turn":1,"metric":"fixture_count","start_ns":10,"end_ns":20,"value":value,"unit":"count","semantics":"delta"}],
+                    "events":[{"id":1,"turn":1,"start_ns":if legacy {1} else {11},"end_ns":12,"name":"fixture_event","fields":{}}],
+                    "unattributed_events":[]}}
+            }).to_string(),
+        );
+    }
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let root = fixture.0.join("results/sweep-comparison");
+    let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+    assert!(html.contains("Historical phase-enriched Landlock evidence"));
+    assert!(html.contains("Historical phase-enriched interface and collector events"));
+    assert!(html.contains("Recorded phase-enriched turn"));
+    assert!(html.contains("Historical phase-enriched observations"));
+    assert!(html.contains("987654"));
+    assert!(!html.contains("<td>1</td><td>987654</td>"));
+    assert!(html.contains("<td>1</td><td>23</td>"));
+    let svg = fs::read_to_string(root.join("agent-turn-0.svg")).unwrap();
+    assert!(svg.contains("landlock.fixture_count"));
+    assert!(!svg.contains("987654"));
+    assert!(svg.contains("23"));
+}
+
+#[test]
+fn legacy_only_landlock_has_no_raw_turn_chart_and_keeps_historical_count() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.write(
+        "sweep-results/000-0/measurements/landlock-analysis.json",
+        json!({"collector":"landlock","status":"observed-incomplete"}).to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/turn-measurements.json",
+        json!({
+            "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20}],
+            "phase_enrichment_applies_to":["landlock"],
+            "collectors":{"landlock":{"status":"partial","source_evidence":{"scope":"fixture"},
+                "observations":[{"turn":1,"metric":"fixture_count","start_ns":10,"end_ns":20,"value":987654,"unit":"count","semantics":"delta"}],
+                "event_coverage":{"accepted_events":5},"events":[],"unattributed_events":[]}}
+        }).to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let root = fixture.0.join("results/sweep-comparison");
+    let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+    assert!(html.contains("Historical phase-enriched Landlock evidence"));
+    assert!(html.contains("Historical phase-enriched observations"));
+    assert!(html.contains("987654"));
+    assert!(!html.contains("<td>1</td><td>987654</td>"));
+    assert!(!root.join("agent-turn-0.svg").exists());
+    let interface = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
+    assert!(interface.contains("Historical phase-enriched assignments: 5"));
+    assert!(interface.contains("not raw-turn counts"));
+    assert!(!interface.contains("Events assigned to the recorded turn windows: 5"));
+}
+
+#[test]
 fn turn_report_renders_collector_owned_events_without_inventing_numeric_values() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);

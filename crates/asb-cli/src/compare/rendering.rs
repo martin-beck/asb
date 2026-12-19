@@ -151,7 +151,7 @@ fn write_landlock_detail_pages(
     crate::collectors::adapters::landlock::implementation::visit_pages(directory, manifest, |events| {
         let mut html = String::from(HTML_HEAD);
         let mut event_contexts = Vec::with_capacity(events.len());
-        html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Shutdown completeness is unproven; retained records do not establish absent activity. Temporal association and adjacent-turn overhead allocation do not establish causality. Inter-turn activity is allocated to the previous turn; startup and teardown are allocated only with a validated execution envelope. Without one, allocation is partial. Crossing and outside events remain unallocated.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Partition</th><th>Recorded turn</th><th>Shared temporal context</th><th>Event evidence</th></tr></thead><tbody>");
+        html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Shutdown completeness is unproven; retained records do not establish absent activity. Recorded turn assignments can use historical phase-enriched windows and are not necessarily raw logical turns. Shared temporal context uses raw windows where available. Temporal association and adjacent-turn overhead allocation do not establish causality. Inter-turn activity is allocated to the previous turn; startup and teardown are allocated only with a validated execution envelope. Without one, allocation is partial. Crossing and outside events remain unallocated.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Partition</th><th>Recorded turn</th><th>Shared temporal context</th><th>Event evidence</th></tr></thead><tbody>");
         for entry in events {
             let event = entry.get("event").unwrap_or(entry);
             let context = timeline.as_ref().and_then(|timeline| landlock_event_context(timeline, event));
@@ -785,9 +785,17 @@ fn turn_metric_keys(
         .flat_map(|row| {
             row.collector_documents
                 .get("turn-measurements")
-                .and_then(|document| document["collectors"].as_object())
                 .into_iter()
-                .flat_map(|collectors| collectors.iter())
+                .flat_map(|document| {
+                    document["collectors"]
+                        .as_object()
+                        .into_iter()
+                        .flat_map(move |collectors| {
+                            collectors.iter().filter(move |(name, _)| {
+                                !legacy_landlock_turn_scope(document, name)
+                            })
+                        })
+                })
                 .filter(|(name, data)| turn_collector_usable(&row.collector_documents, name, data))
         })
         .flat_map(|(name, data)| {
@@ -809,6 +817,13 @@ fn turn_metric_keys(
                 })
         })
         .collect()
+}
+
+fn legacy_landlock_turn_scope(document: &Value, collector: &str) -> bool {
+    matches!(collector, "landlock" | "landlock-filesystem-diagnostic")
+        && document["phase_enrichment_applies_to"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(collector)))
 }
 
 fn agent_report_plans(prepared: &PreparedReport) -> Vec<AgentReportPlan> {
@@ -1413,7 +1428,13 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     .as_u64()
                     .or_else(|| typed_events.map(|turns| turns.len() as u64));
                 if let Some(count) = count {
-                    html.push_str(&format!("<p>Events assigned to the recorded turn windows: {count}. See agent-turn-report.html for the window scope and retained boundary evidence; temporal assignment does not establish causal ownership.</p>"));
+                    if turn_document
+                        .is_some_and(|turns| legacy_landlock_turn_scope(turns, turn_collector))
+                    {
+                        html.push_str(&format!("<p>Historical phase-enriched assignments: {count}. These may include events outside raw logical turns and are not raw-turn counts. See agent-turn-report.html for retained boundary evidence; temporal assignment does not establish causal ownership.</p>"));
+                    } else {
+                        html.push_str(&format!("<p>Events assigned to the recorded turn windows: {count}. See agent-turn-report.html for the window scope and retained boundary evidence; temporal assignment does not establish causal ownership.</p>"));
+                    }
                 }
             }
         }
@@ -2174,6 +2195,7 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                     html.push_str("<p>Unavailable: the collector failed or did not produce usable turn evidence; stale data is not displayed.</p>");
                     continue;
                 }
+                let legacy_landlock = legacy_landlock_turn_scope(document, collector);
                 let samples = data["observations"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -2191,6 +2213,9 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                         .unwrap_or_default()
                     )
                 ));
+                if legacy_landlock {
+                    html.push_str(&format!("<p><strong>Historical phase-enriched Landlock evidence:</strong> recorded assignments and observations may include startup or teardown outside raw logical turns. Their values are not shown in raw-turn tables or charts; event evidence below retains the original historical assignments.</p><details><summary>Historical phase-enriched observations</summary><pre>{}</pre></details>", escape(&serde_json::to_string(samples).unwrap_or_default())));
+                }
                 if data.get("event_pages").is_none()
                     && samples.is_empty()
                     && data["events"].as_array().is_none_or(Vec::is_empty)
@@ -2211,7 +2236,11 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                     .as_array()
                     .filter(|events| !events.is_empty())
                 {
-                    html.push_str("<details><summary>Attributed interface and collector events</summary><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Turn</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
+                    if legacy_landlock {
+                        html.push_str("<details><summary>Historical phase-enriched interface and collector events</summary><p>Recorded turn assignments can extend beyond raw logical turn windows.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Recorded phase-enriched turn</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
+                    } else {
+                        html.push_str("<details><summary>Attributed interface and collector events</summary><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Turn</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
+                    }
                     for event in events {
                         html.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
                             event["id"].as_u64().map_or_else(|| "Unavailable".into(), |value|value.to_string()),
@@ -2239,6 +2268,9 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                             escape(&serde_json::to_string(&event["fields"]).unwrap_or_default())));
                     }
                     html.push_str("</tbody></table></div></details>");
+                }
+                if legacy_landlock {
+                    continue;
                 }
                 let metrics = samples
                     .iter()
@@ -2293,7 +2325,9 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                 continue;
             };
             let data = &document["collectors"][&collector];
-            if !turn_collector_usable(&row.collector_documents, &collector, data) {
+            if legacy_landlock_turn_scope(document, &collector)
+                || !turn_collector_usable(&row.collector_documents, &collector, data)
+            {
                 continue;
             }
             if data["source_evidence"]["scope"]
