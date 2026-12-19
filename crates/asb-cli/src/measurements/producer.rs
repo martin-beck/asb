@@ -342,6 +342,30 @@ impl Producer {
         result.map_err(|error| format!("collector channel write failed: {error}"))
     }
 
+    /// Once the last boundary is acknowledged, forbid further writes before
+    /// waiting for the helper's terminal receipt. EOF alone is not a receipt.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub(crate) fn channel_close_writes(&mut self) -> Result<(), String> {
+        self.channel_available()?;
+        let result = self
+            .channel
+            .as_mut()
+            .expect("checked channel")
+            .close_writes();
+        if self.channel_available().is_err() {
+            self.channel.take();
+            return Err("collector channel close outcome is ambiguous; channel closed and must not be retried".into());
+        }
+        if let Err(error) = result {
+            self.channel.take();
+            return Err(format!(
+                "collector channel close failed; channel closed: {error}"
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[allow(dead_code)]
     pub(crate) fn channel_read(&mut self, data: &mut [u8]) -> Result<usize, String> {

@@ -7,6 +7,7 @@
 #![allow(unsafe_code)] // Linux ancillary data and pidfd operations.
 use std::io::{self, Write};
 use std::mem;
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
@@ -17,6 +18,7 @@ pub(super) struct OwnedChannel {
     socket: UnixStream,
     sender: Option<Sender>,
     expected_executable: (u64, u64),
+    write_closed: bool,
 }
 
 struct Sender {
@@ -63,13 +65,31 @@ impl OwnedChannel {
                 socket: parent,
                 sender: None,
                 expected_executable: (metadata.dev(), metadata.ino()),
+                write_closed: false,
             },
             Stdio::from(OwnedFd::from(child)),
         ))
     }
 
     pub(super) fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.write_closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "collector channel write side is closed",
+            ));
+        }
         self.socket.write(data)
+    }
+
+    pub(super) fn close_writes(&mut self) -> io::Result<()> {
+        if self.write_closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "collector channel write side is already closed",
+            ));
+        }
+        self.write_closed = true;
+        self.socket.shutdown(Shutdown::Write)
     }
 
     pub(super) fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
@@ -309,6 +329,36 @@ mod tests {
                 .to_string()
                 .contains("expected helper")
         );
+        let _ = process.kill();
+        let _ = process.wait();
+    }
+
+    #[test]
+    fn write_half_close_preserves_read_side_and_rejects_later_writes() {
+        let helper = crate::tools::host_executable(Path::new("python3")).unwrap();
+        let (mut channel, child) = OwnedChannel::pair(&helper).unwrap();
+        let mut process = Command::new("python3")
+            .args([
+                "-I",
+                "-S",
+                "-c",
+                "import os,time; assert os.read(0,1)==b''; os.write(0,b'x'); time.sleep(2)",
+            ])
+            .stdin(child)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        channel.close_writes().unwrap();
+        assert_eq!(
+            channel.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            channel.close_writes().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(read_until(&mut channel).unwrap(), b'x');
         let _ = process.kill();
         let _ = process.wait();
     }
