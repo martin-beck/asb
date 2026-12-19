@@ -1846,6 +1846,9 @@ fn run_measured_agent_with_launch_progress(
         .as_deref()
         .and_then(measurements::Session::native_execution_sampler);
     let mut exit_observer = sampler.as_ref().map(|sampler| sampler.exit_observer());
+    if let Some(session) = session.as_deref() {
+        session.release_replay_observer();
+    }
     #[cfg(unix)]
     let resumed = if gated {
         #[cfg(target_os = "linux")]
