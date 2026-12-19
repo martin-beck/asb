@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod epoch_bridge;
 #[cfg(unix)]
+mod session;
+#[cfg(unix)]
 mod transport;
 
 const MAX_COLLECTORS: usize = 32;
