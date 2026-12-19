@@ -328,6 +328,20 @@ collectors, or establish that a normal agent turn owns all observed activity.
 The synthetic probe does not cover entry/exit hook pairs or asynchronous
 descendants. Its result is not production attribution evidence.
 
+The Landlock CO-RE helper also has an experimental, disabled-by-default
+`--boundary-fd FD` interface. `FD` must be a connected Unix stream inherited
+at spawn; the parent must wait for all startup hook receipts before sending
+40-byte ASBC requests and retain ownership until collector shutdown. This is
+not wired into normal ASB launches. The helper loads an optional marker BPF
+program only for this mode, validates ordered attempt/turn frames, and replies
+only after its own ring callback observes the matching marker and current
+integrity counters remain zero. EOF, malformed or duplicate input, incomplete
+turns, and delivery failure invalidate the final capture receipt. A reply is
+only a same-ring observation: it neither closes admission nor proves hook
+quiescence, final loss-free capture, attribution, or descendant completion.
+The `landlock_boundary_test.py` guest fixture runs this path against the actual
+helper and object; it requires BPF privileges and a disposable guest.
+
 #### Proposed acknowledged admission epochs
 
 The probe does not establish exact hook-start timing. A callback can be paused
