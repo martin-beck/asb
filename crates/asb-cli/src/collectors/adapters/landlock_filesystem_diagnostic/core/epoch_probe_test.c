@@ -121,6 +121,7 @@ int main(int argc, char **argv) {
     if (control(fd, 1, 0) || bpf_map_lookup_elem(map, &key, &state)) return 21;
     if (state != (CLOSED | (3ULL << 32))) return 22;
     int marker_result = control(fd, 3, 44);
+    int first_marker_result = marker_result;
     if (marker_result == 4) {
         /* Free capacity but do not infer a boundary from this drain. */
         if (ring_buffer__poll(ring, 100) < 0) return 23;
@@ -134,6 +135,7 @@ int main(int argc, char **argv) {
            (unsigned long long)failures.contention, (unsigned long long)failures.overflow,
            (unsigned long long)failures.marker);
     result = markers == 1 && !errors && !failures.overflow &&
+             failures.marker == (uint64_t)(first_marker_result == 4) &&
              events + failures.reservation + failures.contention == 800 ? 0 : 25;
     ring_buffer__free(ring);
     bpf_link__destroy(link);
