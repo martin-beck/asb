@@ -866,7 +866,17 @@ pub(crate) struct Source {
     /// classification. When present, every record must be published exactly
     /// once as either exclusive or retained non-exclusive evidence.
     pub events_observed: Option<usize>,
+    /// Optional collector-specific qualification for the counted event subset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classification: Option<SourceClassification>,
     pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SourceClassification {
+    /// Classification only; not a claim of capture, attribution, or causal completeness.
+    pub complete: Option<bool>,
+    pub count_scope: &'static str,
 }
 
 /// Explicit adapter semantic evidence. It deliberately contains no prompt,
@@ -1194,6 +1204,7 @@ pub(crate) fn publish(
     let mut collectors = std::collections::BTreeMap::new();
     let mut observed_operations = Vec::new();
     let mut collector_order = Vec::new();
+    let mut observed_source_classification = std::collections::BTreeMap::new();
     let mut operation_pages = None;
     let mut operation_sequence = 0usize;
     for adapter in session.adapters.clone() {
@@ -1219,6 +1230,9 @@ pub(crate) fn publish(
                 .ok_or("observed operation count overflow")?;
             operation_pages = Some(streamed.operation_pages);
             let source = adapter.turn_source(session);
+            if let Some(classification) = &source.classification {
+                observed_source_classification.insert(adapter.id(), classification.clone());
+            }
             if source.events_observed != streamed.assigned.checked_add(streamed.retained) {
                 return Err(format!(
                     "collector {}: streamed event partition differs from source",
@@ -1259,6 +1273,9 @@ pub(crate) fn publish(
             .validate_turn_artifacts(session)
             .map_err(|reason| format!("collector {}: {reason}", adapter.id()))?;
         let source = adapter.turn_source(session);
+        if let Some(classification) = &source.classification {
+            observed_source_classification.insert(adapter.id(), classification.clone());
+        }
         let total_event_bytes = events
             .iter()
             .try_fold(0usize, |total, event| {
@@ -1436,10 +1453,11 @@ pub(crate) fn publish(
             "observed_operations":observed_operations,
             "observed_operation_pages":operation_pages,
             "observed_collector_order":collector_order,
+            "observed_source_classification":observed_source_classification,
             "assigned_proxy_observations":assigned_proxy_observations,
             "unassigned_proxy_observations":proxy_observations,
             "proxy_join_diagnostics":proxy_join_diagnostics,
-            "limitations":"Semantic operations are emitted only by an adapter. A provider-cassette observation is linked to a current-turn tool result only by a unique matching keyed call-ID digest on both sides; ambiguous or absent identities remain unassigned. This establishes identity correspondence, not that replay-time provider delivery caused the tool result: native replay may supply it independently. Collector events are observed effects. This document does not establish intent, completeness, isolation, or task correctness.",
+            "limitations":"Semantic operations are emitted only by an adapter. A provider-cassette observation is linked to a current-turn tool result only by a unique matching keyed call-ID digest on both sides; ambiguous or absent identities remain unassigned. This establishes identity correspondence, not that replay-time provider delivery caused the tool result: native replay may supply it independently. Collector events are observed effects. Observed operation records do not identify their individual collector source; source classification applies only to the overall source subset. This document does not establish intent, completeness, isolation, or task correctness.",
         }),
     )
 }

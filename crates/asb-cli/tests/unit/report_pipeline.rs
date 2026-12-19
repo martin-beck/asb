@@ -492,6 +492,11 @@ fn historical_sigio_without_raw_capture_never_becomes_qualified_evidence() {
     assert!(!root.join("agent-turn-0.svg").exists());
     let main = fs::read_to_string(root.join("report.html")).unwrap();
     assert!(!main.contains("987654"));
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("comparison.json")).unwrap()).unwrap();
+    let qualification = &summary["benchmarks"][0]["landlock_effective_qualification"];
+    assert_eq!(qualification["classification_complete"], false);
+    assert_eq!(qualification["count_scope"], "unknown");
 }
 
 #[test]

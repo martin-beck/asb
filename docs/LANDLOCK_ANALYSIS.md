@@ -62,7 +62,13 @@ thread-group exceptions must be distinguished. The bundled source model is
 not proof that the running kernel implements identical SIGIO semantics: all
 SIGIO classification is unavailable until an implementation witness exists.
 Raw checks are retained, and historical SIGIO candidate counts or turn
-assignments are not presented as qualified measurements. Ptrace restrictions are
+assignments are not presented as qualified measurements. New turn and operation
+receipts identify the classified candidate subset and whether classification of
+the retained hooks is complete; that field does not prove complete capture,
+turn attribution, or causal ownership. When classification is incomplete the
+ordinary candidate total is omitted, and historical files are left unchanged.
+Report graphs of Landlock turn counts are temporarily suppressed when raw
+classification is incomplete or cannot be verified. Ptrace restrictions are
 implicit and also affect kernel users of ptrace access checks, including
 sensitive procfs and process-memory operations. Namespace use includes
 creation, entry and new mount-namespace fd references; it is not every use of

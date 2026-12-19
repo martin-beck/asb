@@ -1144,6 +1144,9 @@ fn landlock_verification_explanation(status: &str) -> &'static str {
         "raw-capture-unavailable" => {
             "Raw capture unavailable; retained event and turn details cannot be independently reconciled against the original stream."
         }
+        "sigio-classifier-unverifiable" => {
+            "The capture contains SIGIO events, but the classifier generation and its historical partition are not bound to the raw capture; candidate and turn interpretations cannot be verified."
+        }
         "turn-evidence-unavailable" => {
             "Raw capture and candidate events match, but turn-level reconciliation is unavailable because completed turn evidence or independent clock witnesses are unavailable."
         }
