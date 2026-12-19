@@ -18,6 +18,15 @@ Child-session steps are not merged into the flat root-session sequence.
 OpenCode's pinned event dispatch invokes the observer inline; the plugin does
 not depend on the returned promise being awaited. A missing, incomplete,
 overlapping or inconsistent stream cannot authorize attribution.
+When available, `agent-sessions.json` separately records a bounded OpenCode
+session tree and its observed child-session step intervals. Generated numeric
+IDs replace upstream session IDs. Sibling and parent/child intervals may
+overlap; intervals within one session must not. A child marked incomplete can
+be failed, busy, or have an unknown outcome. An invalid session tree is
+omitted without changing the root turn stream. Session ancestry does not
+identify a triggering tool call or
+establish that a collector event belongs to a session or turn. This evidence
+does not provide causal attribution or establish complete session coverage.
 On 64-bit little-endian glibc Linux, the Bun plugin reads the kernel monotonic
 clock directly because Bun's process-relative `hrtime` is not comparable to
 the collectors' clock. Other Bun runtime layouts are not yet qualified.

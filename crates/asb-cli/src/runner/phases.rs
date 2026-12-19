@@ -371,6 +371,15 @@ impl SettledAttempt {
                 .boundaries = turns;
         }
     }
+    pub fn retain_sessions(&mut self, sessions: Option<measurements::turns::SessionTimeline>) {
+        if let Some(session) = self.prepared.measurements.as_mut() {
+            session
+                .state::<measurements::turns::State>()
+                .borrow_mut()
+                .sessions = sessions;
+        }
+    }
+
     pub fn retain_operations(
         &mut self,
         operations: Vec<measurements::turns::SemanticOperation>,
