@@ -500,6 +500,8 @@ pub(crate) struct AgentArtifacts {
     /// Validated lifecycle-hook boundaries for this execution, never replayed
     /// recording timestamps. Unsupported adapters leave this unavailable.
     pub turns: Option<crate::measurements::turns::Boundaries>,
+    /// Session lifecycles; ancestry does not establish a causal operation.
+    pub sessions: Option<crate::measurements::turns::SessionTimeline>,
     /// Adapter-emitted, transcript-free semantic operation events.  These are
     /// distinct from collector/proxy observations and retain their causal
     /// parent link only when the adapter explicitly supplied it.

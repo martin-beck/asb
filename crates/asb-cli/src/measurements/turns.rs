@@ -249,6 +249,80 @@ pub(crate) struct Turn {
     pub tool_calls: Option<u64>,
 }
 
+/// Adapter-observed session lifecycles, not proof of kernel event ownership.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionTimeline {
+    schema_version: u32,
+    source: String,
+    clock: String,
+    clock_domain: String,
+    sessions: Vec<ObservedSession>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedSession {
+    id: u64,
+    parent: Option<u64>,
+    completed: bool,
+    turns: Vec<Turn>,
+}
+
+impl SessionTimeline {
+    pub(crate) fn validate(&self, boundaries: &Boundaries) -> Result<(), String> {
+        if self.schema_version != 1
+            || !matches!(
+                self.source.as_str(),
+                OPENCODE_OPERATION_SOURCE | PI_OPERATION_SOURCE
+            )
+            || self.clock != boundaries.clock
+            || self.clock_domain != boundaries.clock_domain
+            || self.sessions.is_empty()
+            || self.sessions.len() > 1024
+        {
+            return Err("invalid session timeline source, clock or size".into());
+        }
+        let mut total = 0usize;
+        for (index, session) in self.sessions.iter().enumerate() {
+            let id = index as u64 + 1;
+            if session.id != id
+                || (id == 1 && session.parent.is_some())
+                || (id > 1
+                    && !session
+                        .parent
+                        .is_some_and(|parent| parent > 0 && parent < id))
+            {
+                return Err("invalid session timeline ancestry".into());
+            }
+            total = total.saturating_add(session.turns.len());
+            if total > 4096 {
+                return Err("session timeline exceeds turn limit".into());
+            }
+            let mut last_end = 0;
+            for (position, turn) in session.turns.iter().enumerate() {
+                if turn.index != position as u64 + 1
+                    || turn.start_ns == 0
+                    || turn.end_ns <= turn.start_ns
+                    || turn.start_ns < last_end
+                    || turn
+                        .tool_calls
+                        .is_some_and(|count| count > MAX_TOOLS_PER_TURN)
+                {
+                    return Err("invalid session turn interval".into());
+                }
+                last_end = turn.end_ns;
+            }
+        }
+        if self.sessions[0].completed != boundaries.completed
+            || self.sessions[0].turns != boundaries.turns
+        {
+            return Err("root session does not match root turn evidence".into());
+        }
+        Ok(())
+    }
+}
+
 const PI_OPERATION_SOURCE: &str = "pi-extension-turn-end-v1";
 const OPENCODE_OPERATION_SOURCE: &str = "opencode-step-finish-v1";
 const MAX_TOOLS_PER_TURN: u64 = 64;
@@ -852,6 +926,7 @@ impl SemanticOperation {
 #[derive(Default)]
 pub(crate) struct State {
     pub boundaries: Option<Boundaries>,
+    pub sessions: Option<SessionTimeline>,
     pub operations: Vec<SemanticOperation>,
     pub semantic_markers: Option<SemanticMarkers>,
     pub proxy_call_key: Option<[u8; 32]>,
@@ -1058,6 +1133,7 @@ pub(crate) fn publish(
     let state_cell = session.state::<State>();
     let state = state_cell.borrow();
     let raw_boundaries = state.boundaries.clone();
+    let sessions = state.sessions.clone();
     let semantic_operations = state.operations.clone();
     let semantic_markers = state.semantic_markers.clone();
     let proxy_call_key = state.proxy_call_key;
@@ -1099,6 +1175,12 @@ pub(crate) fn publish(
         );
     };
     boundary_validation.expect("present boundaries were validated")?;
+    if let Some(sessions) = sessions
+        && (sessions.validate(&raw_boundaries).is_err()
+            || super::write_json(&session.dir.join("agent-sessions.json"), &sessions).is_err())
+    {
+        eprintln!("ASB: optional session timeline is invalid or could not be published");
+    }
     validate_semantic_operations(&semantic_operations, &raw_boundaries)?;
     let controller_execution_envelope = controller_execution_envelope(session, &raw_boundaries);
     let attribution_envelope = controller_execution_envelope
@@ -2179,6 +2261,60 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn session_timeline_accepts_overlapping_sessions_but_rejects_bad_graphs() {
+        let root = boundaries();
+        let mut graph = SessionTimeline {
+            schema_version: 1,
+            source: OPENCODE_OPERATION_SOURCE.into(),
+            clock: root.clock.clone(),
+            clock_domain: root.clock_domain.clone(),
+            sessions: vec![
+                ObservedSession {
+                    id: 1,
+                    parent: None,
+                    completed: true,
+                    turns: root.turns.clone(),
+                },
+                ObservedSession {
+                    id: 2,
+                    parent: Some(1),
+                    completed: false,
+                    turns: vec![Turn {
+                        index: 1,
+                        start_ns: 15,
+                        end_ns: 25,
+                        tool_calls: None,
+                    }],
+                },
+            ],
+        };
+        assert!(graph.validate(&root).is_ok());
+        graph.sessions[1].parent = Some(2);
+        assert!(graph.validate(&root).is_err());
+        graph.sessions[1].parent = Some(1);
+        graph.sessions[1].turns.push(Turn {
+            index: 2,
+            start_ns: 20,
+            end_ns: 30,
+            tool_calls: None,
+        });
+        assert!(graph.validate(&root).is_err());
+        graph.sessions[1].turns.pop();
+        graph.sessions[0].turns[0].end_ns = 19;
+        assert!(graph.validate(&root).is_err());
+        graph.sessions[0].turns = root.turns.clone();
+        graph.clock_domain = "b".repeat(64);
+        assert!(graph.validate(&root).is_err());
+        assert!(
+            serde_json::from_value::<SessionTimeline>(serde_json::json!({
+                "schema_version":1,"source":OPENCODE_OPERATION_SOURCE,
+                "clock":root.clock,"clock_domain":root.clock_domain,"sessions":[],"unknown":true
+            }))
+            .is_err()
+        );
     }
 
     #[test]
