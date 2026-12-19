@@ -3,6 +3,7 @@ import { runPiSdkTurnPrototype } from '../assets/scripts/pi-sdk-turn-prototype.m
 
 function fixture() {
   const observed = [];
+  const signal = new AbortController().signal;
   let listener;
   const session = {
     agent: { subscribe(callback) { listener = callback; return () => { observed.push('unsubscribed'); }; } },
@@ -21,13 +22,13 @@ function fixture() {
     createAgentSessionRuntime: async (factory, options) => ({ ...await factory(options) }),
     runPrintMode: async (_runtime, options) => {
       observed.push(options);
-      await listener({ type: 'turn_start' });
+      await listener({ type: 'turn_start' }, signal);
       observed.push('tool');
-      await listener({ type: 'turn_end' });
+      await listener({ type: 'turn_end' }, signal);
       return 0;
     },
   };
-  return { sdk, observed };
+  return { sdk, observed, signal };
 }
 
 const options = { cwd: '/project', agentDir: '/agent', model: 'fixture', prompt: 'task',
@@ -64,6 +65,13 @@ await assert.rejects(runPiSdkTurnPrototype(failedEnd.sdk, options, async boundar
 }), /end disconnected|boundary evidence is incomplete/);
 assert(failedEnd.observed.includes('tool'));
 assert(failedEnd.observed.includes('unsubscribed'));
+const cancelled = fixture();
+await assert.rejects(runPiSdkTurnPrototype(cancelled.sdk, options, async (_boundary, signal) => {
+  assert.equal(signal, cancelled.signal);
+  throw new Error('cancelled');
+}), /cancelled|boundary evidence is incomplete/);
+assert(!cancelled.observed.includes('tool'));
+assert(cancelled.observed.includes('unsubscribed'));
 await assert.rejects(runPiSdkTurnPrototype({ ...sdk, VERSION: 'future' }, options, async () => {}), /version/);
 await assert.rejects(runPiSdkTurnPrototype(sdk, { ...options, model: 'unknown' }, async () => {}), /model/);
 await assert.rejects(runPiSdkTurnPrototype(sdk, options), /acknowledgement/);

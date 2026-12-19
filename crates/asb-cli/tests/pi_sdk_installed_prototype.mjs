@@ -51,15 +51,22 @@ if (process.argv[2] === 'wrapper') {
   let stdout = '', stderr = '';
   child.stdout.on('data', chunk => { stdout += chunk; });
   child.stderr.on('data', chunk => { stderr += chunk; });
+  const childExit = once(child, 'exit');
   const timeout = setTimeout(() => child.kill('SIGKILL'), 30000);
   try {
-    while (!stderr.includes('BOUNDARY begin:1')) {
-      const event = await Promise.race([once(child.stderr, 'data'), once(child, 'exit').then(() => { throw new Error(stderr); })]);
-      if (!event) throw new Error('Pi exited before its boundary');
-    }
+    await new Promise((resolveBoundary, rejectBoundary) => {
+      const cleanup = () => { child.stderr.off('data', onData); child.off('exit', onExit); child.off('error', onError); };
+      const onData = () => { if (stderr.includes('BOUNDARY begin:1')) { cleanup(); resolveBoundary(); } };
+      const onExit = () => { cleanup(); rejectBoundary(new Error(`Pi exited before its boundary: ${stderr}`)); };
+      const onError = error => { cleanup(); rejectBoundary(error); };
+      child.stderr.on('data', onData);
+      child.once('exit', onExit);
+      child.once('error', onError);
+      onData();
+    });
     assert.deepEqual(requests, [], 'Pi contacted the provider before boundary acknowledgement');
     child.stdin.end('ack\n');
-    const [code] = await once(child, 'exit');
+    const [code] = await childExit;
     assert.equal(code, 0, stderr);
     assert.equal(requests.length, 1);
     assert.equal(`${requests[0].method} ${requests[0].url}`, 'POST /v1/chat/completions');

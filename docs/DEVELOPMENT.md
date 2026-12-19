@@ -14,6 +14,13 @@ turn's output, model messages and tool schemas with stock Pi. It does not
 qualify executed tools, arbitrary CLI options, recording or replay. It disables
 automatic compaction in both fixture runs to avoid unrelated provider calls.
 
+Pi turn-operation evidence includes bounded aggregate proxy-join diagnostics:
+key availability, input and duplicate counts, and assigned totals. It contains
+no key, provider ID, join digest, prompt, or tool input. These counters diagnose
+the available inputs, not causation or delivery during replay. Exercise the
+privacy and duplicate cases with `cargo test -p asb-cli --lib publisher_links_unique_proxy_ids` and
+`cargo test -p asb-cli --lib pi_join_diagnostics`.
+
 The Pi summary extension records an optional bounded semantic marker stream
 from Pi lifecycle callbacks. `agents::adapters::pi::tests::pi_semantic_markers`
 exercises concurrent calls, missing or duplicate events, overflow and privacy
