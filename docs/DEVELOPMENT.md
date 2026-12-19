@@ -16,6 +16,13 @@ automatic compaction in both fixture runs to avoid unrelated provider calls.
 Setting `ASB_TEST_PI_FAIL_BEFORE_ACK=1` exercises fixture cleanup after a
 deliberate pre-acknowledgement failure; that invocation exits unsuccessfully.
 
+The test-only `measurements::boundary_coordinator` model exercises ordered,
+per-attempt acknowledgements from a fixed collector set without a clock. It
+does not launch collectors or validate their receipts and is not connected to
+benchmark execution. A successful modeled handshake proves neither kernel
+callback quiescence nor causal turn ownership. Run its tests with
+`cargo test -p asb-cli --lib measurements::boundary_coordinator`.
+
 Pi turn-operation evidence includes bounded aggregate proxy-join diagnostics:
 key availability, input and duplicate counts, and assigned totals. It contains
 no key, provider ID, join digest, prompt, or tool input. These counters diagnose
