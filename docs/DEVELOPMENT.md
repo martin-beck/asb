@@ -7,6 +7,13 @@ benchmark execution. A successful modeled handshake proves neither kernel
 callback quiescence nor causal turn ownership. Run its tests with
 `cargo test -p asb-cli --lib measurements::boundary_coordinator`.
 
+On Unix, the same test-only module includes an experimental fixed-frame,
+collector-bound socket driver with explicit cancellation and closure handling.
+It neither launches collectors nor proves marker provenance. Its collector
+frames differ from the separate proposed ASEP epoch frames; production use
+requires a reviewed translation or a unified protocol, a real lifecycle gate,
+and independent qualification. It does not replace existing measurements.
+
 Pi turn-operation evidence includes bounded aggregate proxy-join diagnostics:
 key availability, input and duplicate counts, and assigned totals. It contains
 no key, provider ID, join digest, prompt, or tool input. These counters diagnose
