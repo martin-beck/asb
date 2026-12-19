@@ -233,7 +233,7 @@ fn usage_for(record: &CapturedEvent, inventory: &Inventory) -> Result<Option<Usa
     let interfaces = match operation.classify(inventory) {
         Classification::Candidate(interfaces) => interfaces,
         Classification::Exempt(_) => return Ok(None),
-        Classification::Unavailable(reason) => {
+        Classification::Unavailable(reason) | Classification::Unqualified(reason) => {
             return Err(format!("Landlock operation cannot be classified: {reason}"));
         }
     };

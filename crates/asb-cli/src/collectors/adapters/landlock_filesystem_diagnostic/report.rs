@@ -11,6 +11,40 @@ pub(crate) fn normalize_legacy_setter(value: &mut Value) {
     match value {
         Value::Array(values) => values.iter_mut().for_each(normalize_legacy_setter),
         Value::Object(object) => {
+            if object.get("dispatcher") == Some(&json!("file_send_sigiotask"))
+                && object.get("wire_operation") == Some(&json!(22))
+                && ((object.get("classification") == Some(&json!("exempt"))
+                    && matches!(
+                        object.get("classification_reason").and_then(Value::as_str),
+                        Some(
+                            "asynchronous signal targets owner's own thread group"
+                                | "asynchronous signal targets setter's own thread group"
+                        )
+                    ))
+                    || (object.get("classification") == Some(&json!("candidate"))
+                        && object.get("classification_reason") == Some(&Value::Null)
+                        && object.get("candidate_interfaces")
+                            == Some(&json!(["landlock_scope_signal"]))))
+                && object
+                    .get("operation_attributes")
+                    .is_some_and(|attributes| {
+                        attributes["kind"] == "async-signal"
+                            && if object["classification"] == "exempt" {
+                                attributes["owner_same_thread_group"] == true
+                                    || attributes["setter_same_thread_group"] == true
+                            } else {
+                                attributes["owner_same_thread_group"] == false
+                                    || attributes["setter_same_thread_group"] == false
+                            }
+                    })
+            {
+                object.insert("classification".into(), json!("unavailable"));
+                object.insert(
+                    "classification_reason".into(),
+                    json!("SIGIO classification is not qualified for this kernel"),
+                );
+                object.insert("candidate_interfaces".into(), json!([]));
+            }
             if object.get("kind") == Some(&json!("registered-file-owner")) {
                 object.insert("kind".into(), json!("file-owner-setter"));
                 if !object.contains_key("setter")
@@ -59,6 +93,29 @@ pub(crate) fn normalize_legacy_setter_display(value: &mut Value) {
     match value {
         Value::Array(values) => values.iter_mut().for_each(normalize_legacy_setter_display),
         Value::Object(object) => {
+            if object.get("dispatcher") == Some(&json!("file_send_sigiotask"))
+                || object.get("name") == Some(&json!("file_send_sigiotask"))
+            {
+                if object.remove("turn").is_some() {
+                    object.insert("turn_attribution".into(), json!("historical-unqualified"));
+                }
+                object.insert("classification".into(), json!("unavailable"));
+                object.insert(
+                    "classification_reason".into(),
+                    json!("SIGIO classification is not qualified for this kernel"),
+                );
+                if object.contains_key("interfaces") {
+                    object.insert("interfaces".into(), json!([]));
+                }
+                if let Some(fields) = object.get_mut("fields").and_then(Value::as_object_mut) {
+                    fields.insert("interfaces".into(), json!([]));
+                    fields.insert("classification".into(), json!("unavailable"));
+                    fields.insert(
+                        "classification_reason".into(),
+                        json!("SIGIO classification is not qualified for this kernel"),
+                    );
+                }
+            }
             if object.get("dispatcher") == Some(&json!("file_send_sigiotask")) {
                 normalize_legacy_display_task(object);
             }
@@ -144,11 +201,27 @@ fn compatible_turn_event(actual: Option<Value>, expected: Value) -> bool {
     false
 }
 
+#[derive(Debug)]
+pub(crate) struct ReportVerification {
+    pub status: &'static str,
+    pub classification_complete: bool,
+}
+
+#[cfg(test)]
 pub(crate) fn verify_report_details(
     directory: &Path,
     analysis: &Value,
     turn_document: Option<&Value>,
 ) -> Result<&'static str, String> {
+    verify_report_details_and_qualification(directory, analysis, turn_document)
+        .map(|result| result.status)
+}
+
+pub(crate) fn verify_report_details_and_qualification(
+    directory: &Path,
+    analysis: &Value,
+    turn_document: Option<&Value>,
+) -> Result<ReportVerification, String> {
     let turn_document = turn_document.filter(|document| {
         document["status"] == "observed"
             && !matches!(
@@ -167,7 +240,10 @@ pub(crate) fn verify_report_details(
                     .into(),
             );
         }
-        return Ok("raw-capture-unavailable");
+        return Ok(ReportVerification {
+            status: "raw-capture-unavailable",
+            classification_complete: false,
+        });
     };
     let inventory = inventory::Inventory::bundled()?;
     let mut pages = if let Some(manifest) = analysis.get("candidate_event_pages") {
@@ -194,13 +270,22 @@ pub(crate) fn verify_report_details(
         .map(|manifest| detail::PageCursor::new(directory, manifest, "landlock-hook-details"))
         .transpose()?;
     let mut derived_event_count = 0usize;
+    let mut classification_complete = true;
+    let historical_classification =
+        analysis["coverage"]["integrity"]["classification_complete"] == true;
     let stream = core_protocol::visit(BufReader::new(&mut raw), |event| {
+        classification_complete &= !event.classification_unqualified(&inventory);
         if let Some(cursor) = hooks.as_mut()
             && !compatible_evidence(cursor.next()?, event.captured_detail(&inventory)?)
         {
             return Err("Landlock captured hook details differ from raw capture".into());
         }
-        if let Some(usage) = event.usage(&inventory)? {
+        let usage = if historical_classification {
+            event.historical_usage(&inventory)?
+        } else {
+            event.usage(&inventory)?
+        };
+        if let Some(usage) = usage {
             usage.validate(&inventory)?;
             derived_event_count += 1;
             let actual = match pages.as_mut() {
@@ -371,12 +456,17 @@ pub(crate) fn verify_report_details(
     {
         return Err("Landlock coverage completeness or status differs from capture receipts and integrity evidence".into());
     }
+    // Recorded completeness is reconciled as historical metadata only. The
+    // report qualification remains incomplete when raw SIGIO is unqualified.
     // Historical documents can claim a drained reader, but the retained wire
     // protocol contains no independently verifiable shutdown barrier. Keep
     // reconciliation separate from completeness qualification.
     // Rendering must never promote this self-reported flag to proof.
     let Some(document) = turn_document.filter(|doc| doc["status"] == "observed") else {
-        return Ok("turn-evidence-unavailable");
+        return Ok(ReportVerification {
+            status: "turn-evidence-unavailable",
+            classification_complete,
+        });
     };
     let has_turn_pages = document["collectors"]["landlock"]
         .get("event_pages")
@@ -388,7 +478,10 @@ pub(crate) fn verify_report_details(
                     .to_owned(),
             )
         } else {
-            Ok("turn-evidence-unavailable")
+            Ok(ReportVerification {
+                status: "turn-evidence-unavailable",
+                classification_complete,
+            })
         }
     };
     let text = crate::compare::read_apparmor_evidence(directory, "agent-turns.json", 1024 * 1024)?;
@@ -497,7 +590,12 @@ pub(crate) fn verify_report_details(
         raw.seek(SeekFrom::Start(0))
             .map_err(|error| error.to_string())?;
         let verified = core_protocol::visit(BufReader::new(&mut raw), |event| {
-            let Some(usage) = event.usage(&inventory)? else {
+            let usage = if historical_classification {
+                event.historical_usage(&inventory)?
+            } else {
+                event.usage(&inventory)?
+            };
+            let Some(usage) = usage else {
                 return Ok(());
             };
             let expected = if partition == "assigned" {
@@ -589,7 +687,12 @@ pub(crate) fn verify_report_details(
                 raw.seek(SeekFrom::Start(0))
                     .map_err(|error| error.to_string())?;
                 let verified = core_protocol::visit(BufReader::new(&mut raw), |event| {
-                    if let Some(usage) = event.usage(&inventory)?
+                    let usage = if historical_classification {
+                        event.historical_usage(&inventory)?
+                    } else {
+                        event.usage(&inventory)?
+                    };
+                    if let Some(usage) = usage
                         && let Some(value) =
                             usage.turn_event(event.sequence, &inventory, &clock, attribution)?
                     {
@@ -604,10 +707,13 @@ pub(crate) fn verify_report_details(
             },
         )?;
     }
-    Ok(if analysis.get("raw_capture_sha256").is_some() {
-        "verified"
-    } else {
-        "legacy-unbound"
+    Ok(ReportVerification {
+        status: if analysis.get("raw_capture_sha256").is_some() {
+            "verified"
+        } else {
+            "legacy-unbound"
+        },
+        classification_complete,
     })
 }
 
@@ -816,6 +922,155 @@ mod tests {
         content["events"][0]["classification"] = json!("exempt");
         fs::write(&page, content.to_string()).unwrap();
         assert!(verify_report_details(&root, &analysis, None).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn historical_async_exemption_hook_page_reconciles_only_exact_reason() {
+        use sha2::{Digest, Sha256};
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-old-async-")
+            .unwrap();
+        let (mut bytes, mut analysis, _, _, _) = fixture();
+        let event_offset = 32 + 33 * 40 + 32;
+        bytes[event_offset..event_offset + 2].copy_from_slice(&22u16.to_le_bytes());
+        bytes[event_offset + 40..event_offset + 42].copy_from_slice(&22u16.to_le_bytes());
+        bytes[event_offset + 48..event_offset + 56].copy_from_slice(&1u64.to_le_bytes());
+        bytes[event_offset + 56..event_offset + 64].copy_from_slice(&19u64.to_le_bytes());
+        fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+        let event = core_protocol::decode(&bytes).unwrap().events.remove(0);
+        let mut legacy = event
+            .captured_detail(&inventory::Inventory::bundled().unwrap())
+            .unwrap();
+        assert_eq!(legacy["classification"], "unavailable");
+        assert_eq!(
+            legacy["classification_reason"],
+            "SIGIO classification is not qualified for this kernel"
+        );
+        legacy["classification"] = json!("exempt");
+        legacy["classification_reason"] =
+            json!("asynchronous signal targets owner's own thread group");
+        legacy["operation_attributes"] =
+            json!({"kind":"async-signal","owner_same_thread_group":true});
+        legacy["source_context"] = json!({"kind":"registered-file-owner","registered_kernel_ns":19,"actor_is_owner_not_delivery_task":true});
+        let mut pages = detail::PageWriter::hooks(&root).unwrap();
+        pages.push(legacy.clone()).unwrap();
+        analysis["captured_hook_event_pages"] = pages.finish().unwrap();
+        analysis["candidate_interface_events"] = json!([]);
+        analysis["status"] = json!("observed-incomplete");
+        analysis["coverage"]["status"] = json!("observed-incomplete");
+        analysis["coverage"]["complete_for_declared_surface"] = json!(false);
+        analysis["coverage"]["complete_for_available_surface"] = json!(false);
+        analysis["coverage"]["integrity"]["classification_complete"] = json!(false);
+        assert_eq!(
+            verify_report_details(&root, &analysis, None).unwrap(),
+            "turn-evidence-unavailable"
+        );
+
+        let page = root.join("landlock-hook-details/page-00001.json");
+        for (field, value) in [
+            (
+                "classification_reason",
+                json!("asynchronous signal targets owner's own thread group!"),
+            ),
+            ("dispatcher", json!("task_kill")),
+            ("wire_operation", json!(21)),
+            ("classification", json!("candidate")),
+        ] {
+            let mut changed = legacy.clone();
+            changed[field] = value;
+            let encoded =
+                crate::evidence::json_bytes(&json!({"schema_version":1,"events":[changed]}))
+                    .unwrap();
+            fs::write(&page, &encoded).unwrap();
+            analysis["captured_hook_event_pages"]["pages"][0]["sha256"] =
+                json!(format!("{:x}", Sha256::digest(&encoded)));
+            analysis["captured_hook_event_pages"]["pages"][0]["bytes"] = json!(encoded.len());
+            analysis["captured_hook_event_pages"]["detail_bytes"] = json!(encoded.len());
+            assert!(
+                verify_report_details(&root, &analysis, None).is_err(),
+                "accepted altered {field}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn historical_async_candidate_and_turn_pages_reconcile_as_unqualified() {
+        use sha2::{Digest, Sha256};
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-old-candidate-")
+                .unwrap();
+        let (mut bytes, mut analysis, boundaries, execution, mut document) = fixture();
+        let offset = 32 + 33 * 40 + 32;
+        bytes[offset..offset + 2].copy_from_slice(&22u16.to_le_bytes());
+        bytes[offset + 40..offset + 42].copy_from_slice(&22u16.to_le_bytes());
+        bytes[offset + 48..offset + 56].copy_from_slice(&0u64.to_le_bytes());
+        bytes[offset + 56..offset + 64].copy_from_slice(&19u64.to_le_bytes());
+        fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        let event = core_protocol::decode(&bytes).unwrap().events.remove(0);
+        let inventory = inventory::Inventory::bundled().unwrap();
+        let usage = event.historical_usage(&inventory).unwrap().unwrap();
+        assert!(event.usage(&inventory).unwrap().is_none());
+        let mut candidate = super::super::candidate_event(event.sequence, &usage);
+        candidate["usage"]["source_context"]["kind"] = json!("registered-file-owner");
+        let setter = candidate["usage"]["source_context"]
+            .as_object_mut()
+            .unwrap()
+            .remove("setter")
+            .unwrap();
+        candidate["usage"]["source_context"]["owner"] = setter;
+        candidate["usage"]["object"] =
+            json!({"kind":"task","pid":event.pid,"start_ticks":event.start_ticks,"signal":null});
+        analysis["candidate_interface_events"] = json!([candidate.clone()]);
+        let mut hook = event.captured_detail(&inventory).unwrap();
+        hook["classification"] = json!("candidate");
+        hook["classification_reason"] = Value::Null;
+        hook["candidate_interfaces"] = json!(["landlock_scope_signal"]);
+        hook["operation_attributes"] =
+            json!({"kind":"async-signal","owner_same_thread_group":false});
+        hook["source_context"] = json!({"kind":"registered-file-owner","registered_kernel_ns":19,"actor_is_owner_not_delivery_task":true});
+        let mut hooks = detail::PageWriter::hooks(&root).unwrap();
+        hooks.push(hook).unwrap();
+        analysis["captured_hook_event_pages"] = hooks.finish().unwrap();
+        let bounds: Boundaries = serde_json::from_value(boundaries).unwrap();
+        let clock =
+            KernelMonotonicClock::from_recorded_domain(bounds.clock_domain.clone(), 0, 0).unwrap();
+        let turn = serde_json::to_value(
+            usage
+                .turn_event(event.sequence, &inventory, &clock, &bounds)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        document["collectors"]["landlock"]["events"] = json!([turn.clone()]);
+        let verified =
+            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+        assert_eq!(verified.status, "legacy-unbound");
+        assert!(!verified.classification_complete);
+
+        analysis["schema_version"] = json!(2);
+        analysis["raw_capture_sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+        analysis["candidate_interface_events"] = json!([]);
+        analysis["candidate_event_pages"] =
+            detail::publish(&root, [candidate].into_iter()).unwrap();
+        document["collectors"]["landlock"]["events"] = json!([]);
+        document["collectors"]["landlock"]["event_pages"] = detail::publish_turns(
+            &root,
+            [json!({"partition":"assigned","event":turn})].into_iter(),
+        )
+        .unwrap();
+        let operations = detail::publish_operations(
+            &root,
+            [json!({"id":"observed-1","turn":1,"kind":"other","evidence":"observed"})].into_iter(),
+        )
+        .unwrap();
+        fs::write(root.join("operation-events.json"), json!({"observed_operation_pages":operations,"observed_collector_order":["landlock"],"observed_operations":[]}).to_string()).unwrap();
+        let verified =
+            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+        assert_eq!(verified.status, "verified");
+        assert!(!verified.classification_complete);
         fs::remove_dir_all(root).unwrap();
     }
 

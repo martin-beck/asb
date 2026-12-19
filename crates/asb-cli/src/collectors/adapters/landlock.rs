@@ -7,5 +7,5 @@
 pub(crate) mod implementation;
 
 pub(crate) use implementation::{
-    ADAPTER as DIAGNOSTIC_ADAPTER, CORE_ADAPTER, verify_report_details,
+    ADAPTER as DIAGNOSTIC_ADAPTER, CORE_ADAPTER, verify_report_details_and_qualification,
 };

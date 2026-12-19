@@ -113,6 +113,7 @@ pub(super) enum Classification {
     Candidate(Vec<String>),
     Exempt(&'static str),
     Unavailable(&'static str),
+    Unqualified(&'static str),
 }
 
 fn make(mode: u32, device: u64) -> &'static str {
@@ -216,7 +217,7 @@ impl Operation {
     }
 
     pub fn classify(&self, inventory: &Inventory) -> Classification {
-        use Classification::{Candidate, Exempt, Unavailable};
+        use Classification::{Candidate, Exempt, Unavailable, Unqualified};
         let fs = |right: &str| format!("landlock_access_fs_{right}");
         let net = |right: &str| format!("landlock_access_net_{right}");
         let mut rights = Vec::new();
@@ -423,10 +424,8 @@ impl Operation {
             Self::AsyncSignal {
                 setter_same_thread_group,
             } => {
-                if setter_same_thread_group {
-                    return Exempt("asynchronous signal targets setter's own thread group");
-                }
-                rights.push("landlock_scope_signal".into());
+                let _ = setter_same_thread_group;
+                return Unqualified("SIGIO classification is not qualified for this kernel");
             }
             Self::Ptrace { trace_me } => rights.push(
                 if trace_me {
@@ -546,9 +545,6 @@ mod tests {
             Operation::Signal {
                 same_thread_group: false,
                 explicit_credentials: false,
-            },
-            Operation::AsyncSignal {
-                setter_same_thread_group: false,
             },
             Operation::Ptrace { trace_me: false },
             Operation::Ptrace { trace_me: true },
@@ -860,9 +856,6 @@ mod tests {
                 same_thread_group: true,
                 explicit_credentials: false,
             },
-            Operation::AsyncSignal {
-                setter_same_thread_group: true,
-            },
             Operation::Capset {
                 inheritable: 3,
                 old_inheritable: 1,
@@ -876,6 +869,15 @@ mod tests {
             assert!(matches!(
                 operation.classify(&inventory),
                 Classification::Exempt(_)
+            ));
+        }
+        for setter_same_thread_group in [false, true] {
+            assert!(matches!(
+                Operation::AsyncSignal {
+                    setter_same_thread_group
+                }
+                .classify(&inventory),
+                Classification::Unqualified(_)
             ));
         }
         assert_eq!(

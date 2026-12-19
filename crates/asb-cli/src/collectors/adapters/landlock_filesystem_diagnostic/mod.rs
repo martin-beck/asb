@@ -27,7 +27,7 @@ pub(crate) mod replay_observer;
 mod report;
 
 pub(crate) use report::normalize_legacy_setter_display;
-pub(crate) use report::verify_report_details;
+pub(crate) use report::verify_report_details_and_qualification;
 
 pub(crate) fn publish_turn_pages(
     directory: &Path,
@@ -211,8 +211,10 @@ impl CollectorAdapter for LandlockCoreCollector {
         let capture = context.retain_stdout()?;
         let mut events = Vec::new();
         let mut count = 0usize;
+        let mut classification_complete = true;
         let mut network = network_observation::NetworkObservation::default();
         let stream = core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
+            classification_complete &= !event.classification_unqualified(&inventory);
             if let Some(usage) = event.usage(&inventory)? {
                 usage.validate(&inventory)?;
                 network.observe(&usage);
@@ -224,10 +226,9 @@ impl CollectorAdapter for LandlockCoreCollector {
             Ok(())
         })?;
         capture.verify_stopped()?;
-        let coverage = core_coverage(session, &inventory, &stream, true)?;
+        let coverage = core_coverage(session, &inventory, &stream, classification_complete)?;
         if !coverage.integrity.admission_precedes_execution
             || !coverage.integrity.root_clock_proven
-            || !coverage.integrity.classification_complete
             || coverage.hooks.iter().any(|hook| {
                 matches!(
                     hook.state,
@@ -241,7 +242,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                 .iter()
                 .any(|hook| hook.state == coverage::HookQualification::Attached)
         {
-            return Err("Landlock admission, clock, classification or hook attachment is incomplete; preserve the raw capture".into());
+            return Err("Landlock admission, clock or hook attachment is incomplete; preserve the raw capture".into());
         }
         data.metrics
             .insert("landlock.candidate_events".into(), count as f64);
@@ -251,10 +252,11 @@ impl CollectorAdapter for LandlockCoreCollector {
         let mut state = state.borrow_mut();
         state.events = events;
         state.candidate_count = count;
-        state.reason = Some(
+        state.reason = Some(if classification_complete {
             "observed events only: callback quiescence at collector shutdown has not been proven"
-                .into(),
-        );
+        } else {
+            "observed events only: SIGIO exemption semantics and shutdown quiescence are unproven"
+        }.into());
         let many_events = count > 1024;
         let mut document = core_analysis_document(
             &coverage,

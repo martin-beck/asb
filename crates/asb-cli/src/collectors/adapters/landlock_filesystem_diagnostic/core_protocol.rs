@@ -114,6 +114,7 @@ impl Event {
                 Classification::Candidate(interfaces) => ("candidate", None, interfaces),
                 Classification::Exempt(reason) => ("exempt", Some(reason), Vec::new()),
                 Classification::Unavailable(reason) => ("unavailable", Some(reason), Vec::new()),
+                Classification::Unqualified(reason) => ("unavailable", Some(reason), Vec::new()),
             },
             None => (
                 "unavailable",
@@ -269,12 +270,32 @@ impl Event {
     /// evidence contract used by the legacy diagnostic collector. The helper
     /// retains only numeric objects, never filesystem names or user payloads.
     pub(super) fn usage(&self, inventory: &Inventory) -> Result<Option<Usage>, String> {
+        self.usage_inner(inventory, false)
+    }
+
+    pub(super) fn historical_usage(&self, inventory: &Inventory) -> Result<Option<Usage>, String> {
+        self.usage_inner(inventory, true)
+    }
+
+    fn usage_inner(
+        &self,
+        inventory: &Inventory,
+        historical: bool,
+    ) -> Result<Option<Usage>, String> {
         let Some(operation) = self.operation() else {
             return Ok(None);
         };
         let interfaces = match operation.classify(inventory) {
             Classification::Candidate(interfaces) => interfaces,
             Classification::Exempt(_) => return Ok(None),
+            Classification::Unqualified(_)
+                if historical
+                    && self.operation == OPERATION_ASYNC_SIGNAL
+                    && self.values[0] == 0 =>
+            {
+                vec!["landlock_scope_signal".into()]
+            }
+            Classification::Unqualified(_) => return Ok(None),
             Classification::Unavailable(reason) => {
                 return Err(format!(
                     "Landlock CO-RE event cannot be classified: {reason}"
@@ -408,6 +429,14 @@ impl Event {
             interfaces,
             object,
         }))
+    }
+
+    pub(super) fn classification_unqualified(&self, inventory: &Inventory) -> bool {
+        matches!(
+            self.operation()
+                .map(|operation| operation.classify(inventory)),
+            Some(Classification::Unqualified(_))
+        )
     }
 }
 
@@ -1716,11 +1745,9 @@ mod tests {
                 setter_same_thread_group: false,
             })
         );
-        let usage = async_signal
-            .usage(&Inventory::bundled().unwrap())
-            .unwrap()
-            .unwrap();
-        assert!(matches!(usage.object, Object::UnknownTask));
+        let inventory = Inventory::bundled().unwrap();
+        assert!(async_signal.classification_unqualified(&inventory));
+        assert!(async_signal.usage(&inventory).unwrap().is_none());
     }
 
     #[test]

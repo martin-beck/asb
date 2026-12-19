@@ -1832,24 +1832,32 @@ pub(super) fn load_collectors(
         && !matches!(analysis["status"].as_str(), Some("failed" | "unavailable"))
         && landlock_failure.is_none()
     {
-        let status = crate::collectors::adapters::landlock::verify_report_details(
-            measurement_dir,
-            &analysis,
-            documents.get("turn-measurements"),
-        )
-        .map_err(|error| Error::Input(format!("Landlock report validation failed: {error}")))?;
+        let verification =
+            crate::collectors::adapters::landlock::verify_report_details_and_qualification(
+                measurement_dir,
+                &analysis,
+                documents.get("turn-measurements"),
+            )
+            .map_err(|error| Error::Input(format!("Landlock report validation failed: {error}")))?;
+        let status = verification.status;
+        if !verification.classification_complete {
+            metrics.retain(|name, _| {
+                !(name.contains("landlock") && name.contains("candidate_events"))
+            });
+        }
         documents.insert(
             "landlock-page-directory".into(),
             serde_json::json!(measurement_dir),
         );
         documents.insert(
             "landlock-raw-verification".into(),
-            serde_json::json!({"status":status}),
+            serde_json::json!({"status":status,"classification_complete":verification.classification_complete}),
         );
         documents.insert(
             "landlock-effective-qualification".into(),
             serde_json::json!({"status":if status == "raw-capture-unavailable" {"unavailable"} else {"observed-incomplete"},
-                "reason":if status == "raw-capture-unavailable" {"retained raw capture is unavailable for reconciliation"} else {"shutdown callback quiescence has no independently verifiable witness"},
+                "reason":if status == "raw-capture-unavailable" {"retained raw capture is unavailable for reconciliation"} else if !verification.classification_complete {"raw SIGIO classification is unqualified; shutdown callback quiescence is also unproven"} else {"shutdown callback quiescence has no independently verifiable witness"},
+                "classification_complete":verification.classification_complete,
                 "recorded_status":analysis["coverage"]["status"],
                 "retained_capture_reconciliation":status}),
         );
