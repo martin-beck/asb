@@ -206,6 +206,11 @@ The paired hook interval does not observe owner changes made without this
 Landlock hook or activity before attachment, and the admitted root is still
 identified only at tick granularity. Entry and exit also compare the delivery
 task generation; this is identity evidence, not proof of turn ownership.
+An invalidated owner remains in the bounded 8,192-entry map until file release
+to prevent deletion racing another registration. Many long-lived shared files
+can therefore exhaust this map; insertion failure invalidates the capture.
+Free racing an in-flight delivery removes the entry and invalidates that
+delivery. Signals for untracked owners remain outside this evidence.
 On an isolated supported guest, `sudo python3
 crates/asb-cli/tests/fixtures/landlock/owner_handoff.py --helper <helper>
 --object <object>` checks an admitted SIGIO owner followed by a shared-file
