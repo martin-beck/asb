@@ -93,7 +93,7 @@ impl Terminal {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Boundary {
+pub(crate) enum Boundary {
     Begin,
     End,
 }
@@ -115,7 +115,7 @@ pub(super) enum LogicalObservation {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Marker {
+pub(crate) struct Marker {
     pub sequence: u64,
     pub turn: u64,
     pub epoch: u64,
@@ -126,7 +126,7 @@ pub(super) struct Marker {
 /// frames but does not authenticate them. An acknowledgement bit and matching
 /// fields alone do not prove that a collector observed a same-ring marker.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Frame {
+pub(crate) struct Frame {
     pub nonce: [u8; 16],
     pub marker: Marker,
     pub acknowledged: bool,
