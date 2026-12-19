@@ -359,6 +359,13 @@ pub(crate) struct Collector {
     pub(crate) captures: [crate::evidence::Capture; 2],
 }
 impl Collector {
+    pub(crate) fn stop_optional_before(
+        &mut self,
+        deadline: Instant,
+        owner: std::sync::Arc<crate::output_lock::OutputLock>,
+    ) -> ProducerCompletion {
+        self.producer.stop_before_with_owner(deadline, Some(owner))
+    }
     pub(crate) fn spawn(
         name: &str,
         adapter: &'static dyn collectors::CollectorAdapter,
@@ -594,6 +601,8 @@ pub struct Session {
     component_timings: BTreeMap<String, ComponentTiming>,
     process_identity: Option<ProcessIdentity>,
     measurement_guardian: Option<ProcessIdentity>,
+    replay_observer:
+        Option<collectors::adapters::landlock::implementation::replay_observer::Observer>,
     #[cfg(test)]
     snapshot_execution_started: Arc<AtomicBool>,
     execution_window: Rc<RefCell<execution_window::Window>>,
@@ -631,6 +640,9 @@ impl Drop for Session {
                 .stop_before_with_owner(deadline, Some(self._directory_owner.clone()));
         }
         self.collectors.clear();
+        if let Some(mut observer) = self.replay_observer.take() {
+            observer.finish();
+        }
         if self.run_started && !self.run_finishing {
             let _ = write_json(&self.dir.join("lifecycle.json"), &self.lifecycle);
         }
@@ -894,6 +906,7 @@ impl Session {
             _directory_owner: std::sync::Arc::new(directory_owner),
             project_root: project_root.map(Path::to_path_buf),
             tool_dir: tool_dir.map(Path::to_path_buf),
+            replay_observer: None,
             cgroup_parent: cgroup_parent.map(Path::to_path_buf),
             started_unix_ms,
             collectors: Vec::new(),
@@ -956,6 +969,13 @@ impl Session {
 
     /// Dispatch every hook and stop scoped capture even when a hook fails.
     pub(crate) fn event(&mut self, event: collectors::LifecycleEvent) -> Result<(), String> {
+        if matches!(
+            event,
+            collectors::LifecycleEvent::AgentExecuteEnd | collectors::LifecycleEvent::RunFailed
+        ) && let Some(observer) = &self.replay_observer
+        {
+            observer.request_stop();
+        }
         let mut errors = Vec::new();
         #[cfg(test)]
         if self.test_event_failure == Some(event) {
@@ -1288,6 +1308,32 @@ impl Session {
         self.measurement_guardian
     }
 
+    pub(crate) fn enable_replay_observer(&mut self) {
+        self.replay_observer = Some(
+            collectors::adapters::landlock::implementation::replay_observer::Observer::new(
+                &self.dir,
+                self._directory_owner.clone(),
+            ),
+        );
+    }
+
+    pub(crate) fn collector_sudo_approved(&self, name: &str) -> bool {
+        self.sudo_collectors.contains(name)
+    }
+
+    fn attach_replay_observer(&mut self, root: ProcessIdentity) {
+        if let Some(mut observer) = self.replay_observer.take() {
+            observer.attach(self, root);
+            self.replay_observer = Some(observer);
+        }
+    }
+
+    pub(crate) fn release_replay_observer(&self) {
+        if let Some(observer) = &self.replay_observer {
+            observer.release();
+        }
+    }
+
     /// Attach collectors to the selected child after it has been spawned.
     pub fn attach_pid(&mut self, pid: u32) -> Result<(), String> {
         self.measurement_guardian = None;
@@ -1312,6 +1358,7 @@ impl Session {
         }
         self.process_identity = Some(root);
         self.measurement_guardian = Some(guardian);
+        self.attach_replay_observer(root);
         write_json(
             &self.dir.join("measurement-target.json"),
             &serde_json::json!({
@@ -1356,6 +1403,7 @@ impl Session {
         }
         self.measurement_guardian = None;
         self.process_identity = Some(root);
+        self.attach_replay_observer(root);
         for collector in self.adapters.clone() {
             if collector.requires_pid() {
                 if !root.matches() {
@@ -1402,6 +1450,9 @@ impl Session {
             }
         };
         observe(self.stop_collector_processes(false));
+        if let Some(mut observer) = self.replay_observer.take() {
+            observer.finish();
+        }
         observe(self.process_stopped_collectors());
         observe(write_json(
             &self.dir.join("tool-calls.json"),
@@ -1468,6 +1519,9 @@ impl Session {
         let mut errors = Vec::new();
         if let Err(error) = self.stop_collector_processes(false) {
             errors.push(error);
+        }
+        if let Some(mut observer) = self.replay_observer.take() {
+            observer.finish();
         }
         let cleanup_unconfirmed = self.stopped_collectors.iter().any(|stopped| {
             let completion = &stopped.completion;

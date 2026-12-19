@@ -23,6 +23,7 @@ mod events;
 mod inventory;
 mod network_observation;
 mod program;
+pub(crate) mod replay_observer;
 mod report;
 
 pub(crate) use report::verify_report_details;
