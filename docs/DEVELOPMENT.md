@@ -34,6 +34,10 @@ and monotonic epoch must match exactly, and unknown or failed outcomes cannot
 become ASEP acknowledgements. A matching frame remains a peer assertion, not
 proof of same-ring provenance, agent settlement, kernel quiescence, or causal
 ownership. Neither the bridge nor the socket driver is a production path.
+An additional test-only session negotiation fixture checks that the requested
+channel names match the session's negotiated adapter and producer records.
+Those records alone do not prove a producer is live, ready, or owns a channel;
+real lifecycle custody and same-ring provenance remain unimplemented.
 
 Pi turn-operation evidence includes bounded aggregate proxy-join diagnostics:
 key availability, input and duplicate counts, and assigned totals. It contains
