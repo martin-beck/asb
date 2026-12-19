@@ -6,6 +6,265 @@ use serde_json::{Value, json};
 
 struct Fixture(PathBuf);
 
+#[test]
+fn optional_replay_observer_missing_helper_does_not_gate_verified_target() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session();
+    session.enable_replay_observer();
+    let root = ProcessIdentity::read(std::process::id()).unwrap();
+    session
+        .attach_isolated_pid(root.pid, root.start_time_ticks)
+        .unwrap();
+    assert_eq!(session.measurement_target(), Some(root));
+    drop(session);
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(fixture.0.join("replay-agent-network-observation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["status"], "unavailable");
+    assert_eq!(receipt["reason"], "tool-directory-unavailable");
+    assert!(receipt["integrity"].is_null());
+    assert_eq!(receipt["offline_proof"], false);
+}
+
+#[test]
+fn optional_replay_observer_rejects_stale_root_and_preserves_no_false_counts() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session();
+    session.enable_replay_observer();
+    let root = ProcessIdentity::read(std::process::id()).unwrap();
+    session.attach_replay_observer(ProcessIdentity {
+        start_time_ticks: root.start_time_ticks + 1,
+        ..root
+    });
+    drop(session);
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(fixture.0.join("replay-agent-network-observation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["reason"], "target-identity-unavailable");
+    assert!(receipt["hooks"].is_null());
+    assert_eq!(receipt["proxy_roots"], "unobserved");
+}
+
+#[test]
+fn optional_replay_observer_rejects_unverified_helper_without_gating() {
+    let fixture = Fixture::new();
+    let tools = fixture.0.join("tools");
+    let helper = tools.join("landlock-core/bin/landlock-core");
+    fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    fs::write(&helper, "unverified helper").unwrap();
+    fs::write(
+        tools.join("landlock-core/landlock_core.bpf.o"),
+        "unverified object",
+    )
+    .unwrap();
+    let mut session =
+        Session::start_with_adapters(&fixture.0, &[], Some(&tools), None, vec![], true, None)
+            .unwrap();
+    session.enable_replay_observer();
+    let root = ProcessIdentity::read(std::process::id()).unwrap();
+    session
+        .attach_isolated_pid(root.pid, root.start_time_ticks)
+        .unwrap();
+    drop(session);
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(fixture.0.join("replay-agent-network-observation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["reason"], "helper-build-unverified");
+    assert!(receipt["hooks"].is_null());
+    assert_eq!(receipt["offline_proof"], false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn optional_replay_observer_never_uses_an_unvalidated_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let tools = fixture.0.join("tools");
+    fs::create_dir_all(tools.join("bin")).unwrap();
+    fs::create_dir_all(tools.join("landlock-core")).unwrap();
+    let sentinel = fixture.0.join("fallback-executed");
+    let fallback = tools.join("bin/landlock-core");
+    fs::write(
+        &fallback,
+        format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fallback, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(tools.join("landlock-core/landlock_core.bpf.o"), "object").unwrap();
+    let mut session =
+        Session::start_with_adapters(&fixture.0, &[], Some(&tools), None, vec![], true, None)
+            .unwrap();
+    session.enable_replay_observer();
+    let root = ProcessIdentity::read(std::process::id()).unwrap();
+    session
+        .attach_isolated_pid(root.pid, root.start_time_ticks)
+        .unwrap();
+    drop(session);
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(fixture.0.join("replay-agent-network-observation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["reason"], "helper-unavailable");
+    assert!(!sentinel.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replay_observer_stop_requested_at_execution_end_and_failure() {
+    for event in [LifecycleEvent::AgentExecuteEnd, LifecycleEvent::RunFailed] {
+        let fixture = Fixture::new();
+        let mut session = Session::start_with_collectors(&fixture.0, &[], None).unwrap();
+        session.enable_replay_observer();
+        session.event(event).unwrap();
+        assert!(
+            session
+                .replay_observer
+                .as_ref()
+                .unwrap()
+                .stop_requested_for_test()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires explicitly reserved privileged Linux/KVM fixture"]
+fn privileged_replay_observer_stopped_target_smoke() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tools = PathBuf::from(std::env::var_os("ASB_OBSERVER_TEST_TOOLS").unwrap());
+    let output = PathBuf::from(std::env::var_os("ASB_OBSERVER_TEST_OUTPUT").unwrap());
+    fs::create_dir(&output).unwrap();
+    let mut session =
+        Session::start_with_adapters(&output, &[], Some(&tools), None, vec![], true, None).unwrap();
+    session.sudo_collectors.insert("landlock-core".into());
+    session.enable_replay_observer();
+    struct OwnedChild(std::process::Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = OwnedChild(Command::new("/bin/sh")
+        .args(["-c", "kill -STOP $$; exec /usr/bin/python3 -c 'import socket; s=socket.socket(); s.connect_ex((\"127.0.0.1\",9)); s.close()'"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    let target = ProcessIdentity::read(child.0.id()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = fs::read_to_string(format!("/proc/{}/status", child.0.id())).unwrap();
+        if status
+            .lines()
+            .any(|line| line.starts_with("State:") && line.split_whitespace().nth(1) == Some("T"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "fixture did not stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session
+        .attach_isolated_pid(target.pid, target.start_time_ticks)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if session
+            .replay_observer
+            .as_ref()
+            .is_some_and(|observer| observer.ready_for_test())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !session
+        .replay_observer
+        .as_ref()
+        .is_some_and(|observer| observer.ready_for_test())
+    {
+        drop(session);
+        let receipt = fs::read_to_string(output.join("replay-agent-network-observation.json"))
+            .unwrap_or_else(|error| error.to_string());
+        panic!("observer never reported readiness: {receipt}");
+    }
+    session.release_replay_observer();
+    let status = Command::new("kill")
+        .args(["-CONT", &target.pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(child.0.wait().unwrap().success());
+    drop(session);
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(output.join("replay-agent-network-observation.json")).unwrap(),
+    )
+    .unwrap();
+    println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
+    assert_eq!(receipt["status"], "partial");
+    assert!(receipt["pre_release_attachment"].is_null());
+    assert_eq!(receipt["ready_before_asb_release_marker"], true);
+    assert!(
+        receipt["hooks"][1]["observed_events"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+    );
+    assert_eq!(receipt["offline_proof"], false);
+
+    let mut attached = 0;
+    for index in 0..5 {
+        let run = output.join(format!("immediate-{index}"));
+        fs::create_dir(&run).unwrap();
+        let mut session =
+            Session::start_with_adapters(&run, &[], Some(&tools), None, vec![], true, None)
+                .unwrap();
+        session.sudo_collectors.insert("landlock-core".into());
+        session.enable_replay_observer();
+        let mut child = OwnedChild(Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$; exec /usr/bin/python3 -c 'import socket; s=socket.socket(); s.connect_ex((\"127.0.0.1\",9)); s.close()'"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let target = ProcessIdentity::read(child.0.id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !fs::read_to_string(format!("/proc/{}/status", target.pid))
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("State:") && line.split_whitespace().nth(1) == Some("T"))
+        {
+            assert!(Instant::now() < deadline, "fixture did not stop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session
+            .attach_isolated_pid(target.pid, target.start_time_ticks)
+            .unwrap();
+        session.release_replay_observer();
+        let ready = session
+            .replay_observer
+            .as_ref()
+            .is_some_and(|observer| observer.ready_for_test());
+        attached += usize::from(ready);
+        assert!(
+            Command::new("kill")
+                .args(["-CONT", &target.pid.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(child.0.wait().unwrap().success());
+        drop(session);
+        let result: Value = serde_json::from_slice(
+            &fs::read(run.join("replay-agent-network-observation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["offline_proof"], false);
+        assert!(result["pre_release_attachment"].is_null());
+        assert_eq!(result["ready_before_asb_release_marker"] == true, ready);
+    }
+    println!("immediate-release-attached={attached}/5");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn native_principal_attachment_rejects_unowned_or_changed_guardian_bindings() {
