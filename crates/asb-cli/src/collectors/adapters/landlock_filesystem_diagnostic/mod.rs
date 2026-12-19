@@ -18,6 +18,7 @@ mod core_protocol;
 mod coverage;
 mod decoder;
 mod detail;
+mod epoch;
 mod events;
 mod inventory;
 mod network_observation;

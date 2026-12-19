@@ -38,6 +38,8 @@
 #define NETWORK_ADDRESS_PRESENT (1ULL << 0)
 #define ASB_AF_INET 2
 #define ASB_AF_INET6 10
+#define EPOCH_CLOSED (1ULL << 63)
+#define EPOCH_COUNT_MASK 0xffffffffULL
 
 struct task_lifetime {
     __u32 tgid;
@@ -82,6 +84,7 @@ struct pending {
     __u32 reserved;
     __u64 actor_start_ticks;
     __u64 values[4];
+    __u64 entry_epoch;
 };
 struct event {
     __u16 hook_id;
@@ -106,6 +109,17 @@ struct integrity {
     __u64 lifecycle_causes;
 };
 
+/* Optional logical-phase synchronization. This state is inert until the
+ * userspace controller explicitly loads the syscall program and opens it. */
+struct epoch_control { __u32 command; __u32 reserved; __u64 value; };
+struct epoch_marker { __u64 kind; __u64 value; };
+struct epoch_failures { __u64 contention; __u64 overflow; __u64 marker; };
+struct epoch_event {
+    struct event event;
+    __u64 entry_epoch;
+    __u64 exit_epoch;
+};
+
 #define LIFECYCLE_IDENTITY_MISMATCH (1ULL << 0)
 #define LIFECYCLE_FORK_MISSING_START (1ULL << 1)
 #define LIFECYCLE_FORK_MAP_UPDATE (1ULL << 2)
@@ -121,6 +135,92 @@ struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 32768); __type(key
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 65536); __type(key, struct pending_key); __type(value, struct pending); } inflight SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u64); __type(value, struct file_owner); } file_owners SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct integrity); } integrity SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } epoch_state SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct epoch_failures); } epoch_failures SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u32); } epoch_enabled SEC(".maps");
+
+/* A callback that cannot join the current generation is retained as epoch 0.
+ * CAS failures are counted separately from the legacy hook integrity receipt. */
+static __always_inline __u64 epoch_enter(void)
+{
+    __u32 key = ROOT_SLOT;
+    __u32 *enabled = bpf_map_lookup_elem(&epoch_enabled, &key);
+    __u64 *word;
+    __u64 generation = 0;
+    struct epoch_failures *lost;
+    if (!enabled || !*enabled) return 0;
+    word = bpf_map_lookup_elem(&epoch_state, &key);
+    lost = bpf_map_lookup_elem(&epoch_failures, &key);
+    if (!word || !lost) return 0;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        __u64 previous = __sync_fetch_and_add(word, 0);
+        if (previous & EPOCH_CLOSED) return 0;
+        /* Never let a failed CAS adopt a generation opened after the
+         * callback's first observed state. The callback remains unknown. */
+        if (generation && generation != (previous >> 32)) return 0;
+        generation = previous >> 32;
+        /* Generation zero is never admitted: it is reserved for unknown. */
+        if (!(previous >> 32)) {
+            __sync_fetch_and_add(&lost->overflow, 1);
+            return 0;
+        }
+        if ((previous & EPOCH_COUNT_MASK) == EPOCH_COUNT_MASK) {
+            __sync_fetch_and_add(&lost->overflow, 1);
+            return 0;
+        }
+        if (__sync_val_compare_and_swap(word, previous, previous + 1) == previous)
+            return (previous >> 32) & 0x7fffffff;
+    }
+    __sync_fetch_and_add(&lost->contention, 1);
+    return 0;
+}
+
+static __always_inline void epoch_leave(__u64 epoch)
+{
+    __u32 key = ROOT_SLOT;
+    __u64 *word;
+    if (!epoch) return;
+    word = bpf_map_lookup_elem(&epoch_state, &key);
+    if (word) __sync_fetch_and_add(word, -1);
+}
+
+/* Close/open transitions and marker reservations use kernel atomics and the
+ * same event ring. A marker orders reservations, not sleeping fentry/fexit
+ * pairs or callbacks that have not yet entered the admission protocol. */
+SEC("syscall")
+int landlock_epoch_control(struct epoch_control *ctx)
+{
+    __u32 key = ROOT_SLOT;
+    __u64 *word = bpf_map_lookup_elem(&epoch_state, &key);
+    struct epoch_marker *record;
+    if (!word || ctx->reserved) return 1;
+    if (ctx->command == 1) {
+        __sync_fetch_and_or(word, EPOCH_CLOSED);
+        return 0;
+    }
+    if (ctx->command == 2) {
+        __u64 previous = __sync_fetch_and_add(word, 0);
+        if (!(previous & EPOCH_CLOSED) || (previous & EPOCH_COUNT_MASK) ||
+            !ctx->value || ctx->value > 0x7fffffff ||
+            ctx->value <= ((previous >> 32) & 0x7fffffff)) return 2;
+        return __sync_val_compare_and_swap(word, previous, ctx->value << 32) == previous ? 0 : 2;
+    }
+    if (ctx->command != 3 || !ctx->value) return 3;
+    /* A marker is ordered only after closure and all admitted callbacks have
+     * left. A failed or full reservation remains explicit loss. */
+    __u64 previous = __sync_fetch_and_add(word, 0);
+    if (!(previous & EPOCH_CLOSED) || (previous & EPOCH_COUNT_MASK)) return 2;
+    record = bpf_ringbuf_reserve(&events, sizeof(*record), 0);
+    if (!record) {
+        struct epoch_failures *lost = bpf_map_lookup_elem(&epoch_failures, &key);
+        if (lost) __sync_fetch_and_add(&lost->marker, 1);
+        return 4;
+    }
+    record->kind = 2;
+    record->value = ctx->value;
+    bpf_ringbuf_submit(record, 0);
+    return 0;
+}
 
 static __always_inline struct integrity *receipt(void)
 {
@@ -178,6 +278,7 @@ static __always_inline int enter_hook(__u16 hook_id, __u16 operation, __u64 valu
     __u8 *depth;
     __u8 next;
     __u64 pid_tgid;
+    __u64 epoch;
 
     if (!admitted_current(&identity))
         return 0;
@@ -201,7 +302,9 @@ static __always_inline int enter_hook(__u16 hook_id, __u16 operation, __u64 valu
     key.start_ticks = identity.start_ticks;
     key.hook_id = hook_id;
     key.depth = next;
+    epoch = epoch_enter();
     pending.entry_ns = bpf_ktime_get_ns();
+    pending.entry_epoch = epoch;
     pending.pid = identity.tgid;
     pending.tid = key.tid;
     pending.operation = operation;
@@ -215,6 +318,7 @@ static __always_inline int enter_hook(__u16 hook_id, __u16 operation, __u64 valu
         if (stats) __sync_fetch_and_add(&stats->correlation_overflows, 1);
         bpf_map_delete_elem(&depths, &depth_key);
     }
+    epoch_leave(epoch);
     return 0;
 }
 
@@ -226,6 +330,7 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
     struct pending *pending;
     __u8 *depth;
     __u64 pid_tgid;
+    __u64 epoch;
 
     if (!admitted_current(&identity))
         return 0;
@@ -243,12 +348,21 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
     key.start_ticks = identity.start_ticks;
     key.hook_id = hook_id;
     key.depth = *depth;
+    epoch = epoch_enter();
     pending = bpf_map_lookup_elem(&inflight, &key);
     if (!pending) {
         struct integrity *stats = receipt();
         if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
     } else {
-        struct event *record = bpf_ringbuf_reserve(&events, sizeof(*record), 0);
+        __u32 index = ROOT_SLOT;
+        __u32 *enabled = bpf_map_lookup_elem(&epoch_enabled, &index);
+        bool extended_mode = enabled && *enabled;
+        struct event *record;
+        if (extended_mode) {
+            record = bpf_ringbuf_reserve(&events, sizeof(struct epoch_event), 0);
+        } else {
+            record = bpf_ringbuf_reserve(&events, sizeof(*record), 0);
+        }
         if (!record) {
             struct integrity *stats = receipt();
             if (stats) __sync_fetch_and_add(&stats->ring_drops, 1);
@@ -268,6 +382,11 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
             record->values[1] = pending->values[1];
             record->values[2] = pending->values[2];
             record->values[3] = pending->values[3];
+            if (extended_mode) {
+                struct epoch_event *extended = (struct epoch_event *)record;
+                extended->entry_epoch = pending->entry_epoch;
+                extended->exit_epoch = epoch;
+            }
             bpf_ringbuf_submit(record, 0);
         }
         bpf_map_delete_elem(&inflight, &key);
@@ -278,6 +397,7 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
         __u8 previous = *depth - 1;
         bpf_map_update_elem(&depths, &depth_key, &previous, BPF_ANY);
     }
+    epoch_leave(epoch);
     return 0;
 }
 
@@ -357,7 +477,14 @@ static __always_inline int exit_async_signal(__s16 outcome)
         struct integrity *stats = receipt();
         if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
     } else {
-        struct event *record = bpf_ringbuf_reserve(&events, sizeof(*record), 0);
+        __u32 index = ROOT_SLOT;
+        __u32 *enabled = bpf_map_lookup_elem(&epoch_enabled, &index);
+        bool extended_mode = enabled && *enabled;
+        struct event *record;
+        if (extended_mode)
+            record = bpf_ringbuf_reserve(&events, sizeof(struct epoch_event), 0);
+        else
+            record = bpf_ringbuf_reserve(&events, sizeof(*record), 0);
         if (!record) {
             struct integrity *stats = receipt();
             if (stats) __sync_fetch_and_add(&stats->ring_drops, 1);
@@ -377,6 +504,12 @@ static __always_inline int exit_async_signal(__s16 outcome)
             record->values[1] = pending->values[1];
             record->values[2] = pending->values[2];
             record->values[3] = pending->values[3];
+            if (extended_mode) {
+                struct epoch_event *extended = (struct epoch_event *)record;
+                /* Delivery context is not a causal owner of the file. */
+                extended->entry_epoch = 0;
+                extended->exit_epoch = 0;
+            }
             bpf_ringbuf_submit(record, 0);
         }
         bpf_map_delete_elem(&inflight, &key);
