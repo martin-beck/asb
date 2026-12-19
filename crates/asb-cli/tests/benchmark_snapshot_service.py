@@ -1932,7 +1932,42 @@ class SnapshotServiceTest(unittest.TestCase):
             (root/'file').write_text('data');os.link(root/'file',root/'nested'/'link')
             (root/'nested'/'symlink').symlink_to(root/'file')
             (root/'directory-link').symlink_to(root/'nested',target_is_directory=True)
+            (root/'dangling').symlink_to(root/'missing')
             self.assertEqual(tree_inventory(root),(regular_files(root),directories(root)))
+
+    def test_snapshot_inventory_propagates_scan_errors(self):
+        from asb_snapshot_topology import tree_inventory
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            with patch('asb_snapshot_topology.os.scandir',side_effect=PermissionError('injected')):
+                with self.assertRaises(PermissionError):tree_inventory(directory)
+
+    def test_snapshot_inventory_rejects_nested_device(self):
+        from asb_snapshot_topology import tree_inventory
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);(root/'nested').mkdir()
+            real_lstat=os.lstat
+            def lstat(path):
+                result=real_lstat(path)
+                if Path(path)==root/'nested':
+                    values=list(result);values[2]=root.stat().st_dev+1
+                    return os.stat_result(values)
+                return result
+            with patch('asb_snapshot_topology.os.lstat',side_effect=lstat):
+                with self.assertRaisesRegex(ValueError,'nested filesystem'):tree_inventory(root)
+
+    def test_snapshot_inventory_rejects_nested_device_file(self):
+        from asb_snapshot_topology import tree_inventory
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);(root/'file').write_text('data')
+            real_lstat=os.lstat
+            def lstat(path):
+                result=real_lstat(path)
+                if Path(path)==root/'file':
+                    values=list(result);values[2]=root.stat().st_dev+1
+                    return os.stat_result(values)
+                return result
+            with patch('asb_snapshot_topology.os.lstat',side_effect=lstat):
+                with self.assertRaisesRegex(ValueError,'nested filesystem'):tree_inventory(root)
 
     def test_snapshot_replay_reports_only_bounded_sync_failure_status(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
