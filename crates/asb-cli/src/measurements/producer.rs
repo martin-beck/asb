@@ -159,7 +159,7 @@ impl Producer {
             files,
             dependency,
             startup_timeout,
-            false,
+            None,
         )
     }
 
@@ -172,6 +172,7 @@ impl Producer {
         files: [File; 2],
         dependency: Option<Arc<dyn Send + Sync>>,
         startup_timeout: Option<Duration>,
+        expected_helper: &std::path::Path,
     ) -> Result<Self, String> {
         Self::spawn_inner(
             command,
@@ -180,7 +181,7 @@ impl Producer {
             files,
             dependency,
             startup_timeout,
-            true,
+            Some(expected_helper),
         )
     }
 
@@ -191,7 +192,7 @@ impl Producer {
         files: [File; 2],
         dependency: Option<Arc<dyn Send + Sync>>,
         startup_timeout: Option<Duration>,
-        request_channel: bool,
+        expected_helper: Option<&std::path::Path>,
     ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
@@ -206,8 +207,9 @@ impl Producer {
             {
                 return Err("invalid collector capture policy".into());
             }
-            let channel = if request_channel {
-                let (parent, child) = OwnedChannel::pair().map_err(|error| error.to_string())?;
+            let channel = if let Some(expected_helper) = expected_helper {
+                let (parent, child) =
+                    OwnedChannel::pair(expected_helper).map_err(|error| error.to_string())?;
                 command.stdin(child);
                 Some(parent)
             } else {
@@ -220,7 +222,7 @@ impl Producer {
             let validated = route
                 .validate_gate(command)
                 .map_err(|error| error.to_string())?;
-            let admission = if request_channel {
+            let admission = if expected_helper.is_some() {
                 crate::process_gate::Admission::with_measured_principal_control(validated)
             } else {
                 crate::process_gate::Admission::with_principal_control(validated)
@@ -235,6 +237,7 @@ impl Producer {
             let request = Arc::clone(&stopped);
             let principal_state = Arc::new(AtomicU32::new(0));
             let worker_principal_state = Arc::clone(&principal_state);
+            let measured_principal = expected_helper.is_some();
             // Allocate the worker before it can resume this stopped guardian.
             // Failed spawn drops only the unadmitted gate into existing custody.
             let id = gate.id();
@@ -249,7 +252,7 @@ impl Producer {
                         policy,
                         &request,
                         dependency,
-                        request_channel,
+                        measured_principal,
                         &worker_principal_state,
                         #[cfg(test)]
                         fault,
@@ -277,7 +280,7 @@ impl Producer {
                 files,
                 dependency,
                 startup_timeout,
-                request_channel,
+                expected_helper,
             );
             Err("owned collector process capture requires Linux native gate supervision".into())
         }
@@ -333,7 +336,10 @@ impl Producer {
     pub(crate) fn channel_write(&mut self, data: &[u8]) -> Result<usize, String> {
         self.channel_available()?;
         let result = self.channel.as_mut().expect("checked channel").write(data);
-        self.channel_available()?;
+        if self.channel_available().is_err() {
+            self.channel.take();
+            return Err("collector channel write outcome is ambiguous; channel closed and must not be retried".into());
+        }
         result.map_err(|error| format!("collector channel write failed: {error}"))
     }
 
@@ -342,8 +348,20 @@ impl Producer {
     pub(crate) fn channel_read(&mut self, data: &mut [u8]) -> Result<usize, String> {
         self.channel_available()?;
         let result = self.channel.as_mut().expect("checked channel").read(data);
-        self.channel_available()?;
-        result.map_err(|error| format!("collector channel read failed: {error}"))
+        if self.channel_available().is_err() {
+            self.channel.take();
+            return Err("collector channel read outcome is ambiguous; channel closed and must not be retried".into());
+        }
+        match result {
+            Ok(count) => Ok(count),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(format!("collector channel read pending: {error}"))
+            }
+            Err(error) => {
+                self.channel.take();
+                Err(format!("collector channel read failed: {error}"))
+            }
+        }
     }
     pub fn stop(&mut self) -> Completion {
         #[cfg(target_os = "linux")]
@@ -1037,6 +1055,7 @@ mod tests {
                 ],
                 None,
                 None,
+                &crate::tools::host_executable(Path::new("python3")).unwrap(),
             )
             .unwrap()
         }
