@@ -252,8 +252,7 @@ impl Producer {
                         policy,
                         &request,
                         dependency,
-                        measured_principal,
-                        &worker_principal_state,
+                        (measured_principal, &worker_principal_state),
                         #[cfg(test)]
                         fault,
                     )
@@ -553,10 +552,10 @@ fn capture(
     policy: Policy,
     stop: &AtomicBool,
     dependency: Option<Arc<dyn Send + Sync>>,
-    measured_principal: bool,
-    principal_state: &AtomicU32,
+    principal: (bool, &AtomicU32),
     #[cfg(test)] fault: Option<Fault>,
 ) -> Completion {
+    let (measured_principal, principal_state) = principal;
     // A principal exit proves the collector itself is no longer producing.
     // Its gate must still publish quiescence before any raw capture is trusted,
     // but a guardian that lingers after that exit can otherwise consume the
