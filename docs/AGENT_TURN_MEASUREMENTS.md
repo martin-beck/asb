@@ -15,6 +15,13 @@ adapter-owned plugin. Its synchronous observer marks `step-start` and
 are OpenCode-observed steps, not timestamps of the full provider request:
 upstream may execute work before `step-start`, which remains unattributed.
 Child-session steps are not merged into the flat root-session sequence.
+The optional OpenCode semantic marker stream records root step starts/finishes
+and actual observed tool `running`/terminal updates with attempt-local aliases.
+Pending is not a start; missing running updates, regressions, overflow, or
+delegated sessions leave this flat stream incomplete. Repeated identical state
+updates are idempotent. Tool names, raw IDs, arguments, and results are not
+published. These callbacks are observations, not executor or kernel witnesses;
+they do not establish causal attribution or exact tool-execution intervals.
 OpenCode's pinned event dispatch invokes the observer inline; the plugin does
 not depend on the returned promise being awaited. A missing, incomplete,
 overlapping or inconsistent stream cannot authorize attribution.

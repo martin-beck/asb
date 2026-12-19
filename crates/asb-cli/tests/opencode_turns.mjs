@@ -44,6 +44,49 @@ try {
   assert(!JSON.stringify(result.session_timeline).includes('child'));
   assert(!JSON.stringify(result.session_timeline).includes('root'));
   assert(!JSON.stringify(result).includes('root'));
+  assert.equal(result.semantic_markers.completed, false); // delegated session is not flattened
+
+  const lifecycle = create('lifecycle.json');
+  lifecycle.part({type:'step-start'});
+  const update = (id, status, extra = {}) => lifecycle.part({type:'tool', id, callID:`call-${id}`, tool:'bash', state:{status, input:'private-input', output:'private-output'}, ...extra});
+  update('private-a', 'pending');
+  update('private-a', 'running');
+  update('private-a', 'running'); // repeated update is not another start
+  update('private-b', 'running'); // pending is optional
+  update('private-b', 'error');
+  update('private-a', 'completed');
+  update('private-a', 'completed');
+  lifecycle.part({type:'step-finish', reason:'stop'});
+  lifecycle.emit('session.status', {sessionID:'root', status:{type:'idle'}});
+  const observed = lifecycle.read().semantic_markers;
+  assert.equal(observed.completed, true);
+  assert.deepEqual(observed.markers.map(m => m.kind), ['turn-start','tool-start','tool-start','tool-end','tool-end','turn-end']);
+  assert.deepEqual(observed.markers.filter(m => m.operation).map(m => m.operation), ['tool-1','tool-2','tool-2','tool-1']);
+  assert(!JSON.stringify(observed).includes('private'));
+  const markerOverflow = create('marker-overflow.json');
+  for (let index = 0; index < 2050; index++) {
+    markerOverflow.part({type:'step-start', messageID:`message-${index}`});
+    markerOverflow.part({type:'step-finish', messageID:`message-${index}`, reason:index === 2049 ? 'stop' : 'tool-calls'});
+  }
+  markerOverflow.emit('session.status', {sessionID:'root', status:{type:'idle'}});
+  assert.equal(markerOverflow.read().semantic_markers.overflow, true);
+  assert.equal(markerOverflow.read().semantic_markers.completed, false);
+  assert.equal(markerOverflow.read().semantic_markers.markers.length, 4096);
+  for (const [name, statuses] of [['orphan',['completed']], ['pending-only',['pending','completed']], ['regression',['running','pending','completed']]]) {
+    const invalid = create(`${name}-markers.json`);
+    invalid.part({type:'step-start'});
+    for (const status of statuses) invalid.part({type:'tool', id:'secret-id', tool:'read', state:{status}});
+    invalid.part({type:'step-finish', reason:'stop'});
+    invalid.emit('session.status', {sessionID:'root', status:{type:'idle'}});
+    assert.equal(invalid.read().semantic_markers.completed, false, name);
+    assert(invalid.read().semantic_markers.anomaly_count > 0, name);
+    assert(!JSON.stringify(invalid.read().semantic_markers).includes('secret-id'));
+  }
+  const unfinishedMarkers = create('unfinished-markers.json');
+  unfinishedMarkers.part({type:'step-start'});
+  unfinishedMarkers.part({type:'tool', id:'secret', tool:'read', state:{status:'running'}});
+  unfinishedMarkers.part({type:'step-finish', reason:'stop'});
+  assert.equal(unfinishedMarkers.read().semantic_markers.completed, false);
 
   const key = '2a'.repeat(32);
   const keyed = create('keyed.json', key);

@@ -58,6 +58,62 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
   const turns = [], operations = [];
   const sessions = new Map();
   let sessionValid = true, sessionTurns = 0;
+  let markerSessionAmbiguous = false;
+  // Marker evidence is optional and cannot change the turn stream.
+  const markers = [], markerTools = new Map(), markerCompleted = new Map();
+  let markerSequence = 0, markerTurn, markerAnomalies = 0, markerOverflow = false, markerNextTool = 0;
+  function marker(kind, turn, operation, reason) {
+    markerSequence++;
+    if (markers.length >= 4096) { markerOverflow = true; return; }
+    markers.push({sequence:markerSequence, kind, ...(turn === undefined ? {} : {turn}),
+      ...(operation === undefined ? {} : {operation}), ...(reason === undefined ? {} : {reason})});
+  }
+  function markerAnomaly(reason) { markerAnomalies++; marker('anomaly', markerTurn, undefined, reason); }
+  const validPrivateId = id => typeof id === 'string' && Buffer.byteLength(id, 'utf8') > 0 && Buffer.byteLength(id, 'utf8') <= 256;
+  function markerDocument() {
+    return {schema_version:1, source:'opencode-plugin-lifecycle-v1',
+      completed:ended && valid && sessionValid && !markerSessionAmbiguous && !markerTurn && !markerTools.size && !markerAnomalies && !markerOverflow && markers.at(-1)?.kind === 'turn-end',
+      observed_sequences:markerSequence, overflow:markerOverflow, anomaly_count:markerAnomalies,
+      active_tools:markerTools.size, markers};
+  }
+  function markerTool(part) {
+    const id = part?.id, status = part?.state?.status;
+    if (!markerTurn || !active || part.messageID !== active.message) { markerAnomaly('tool-start-outside-turn'); return; }
+    if (!validPrivateId(id) || !validPrivateId(part.messageID) || !validPrivateId(part.tool)
+        || (part.callID !== undefined && !validPrivateId(part.callID))) {
+      markerAnomaly('tool-start-missing-id'); return;
+    }
+    const previous = markerCompleted.get(id);
+    if (previous) {
+      if (previous.status !== status || previous.tool !== part.tool || previous.message !== part.messageID || previous.call !== part.callID)
+        markerAnomaly('tool-state-regression');
+      return;
+    }
+    let tool = markerTools.get(id);
+    if (tool && (tool.tool !== part.tool || tool.message !== part.messageID || tool.call !== part.callID)) {
+      markerAnomaly('tool-identity-changed'); return;
+    }
+    if (!tool && (markerTools.size >= maxTools || markerCompleted.size >= maxOperations)) { markerAnomaly('too-many-active-tools'); return; }
+    if (!tool) {
+      tool = {tool:part.tool, message:part.messageID, call:part.callID, status:undefined, operation:undefined};
+      markerTools.set(id, tool);
+    }
+    if (status === 'pending') {
+      if (tool.status && tool.status !== 'pending') markerAnomaly('tool-state-regression');
+      else tool.status = status;
+    } else if (status === 'running') {
+      if (tool.status !== 'running') {
+        tool.status = status;
+        tool.operation = `tool-${++markerNextTool}`;
+        marker('tool-start', markerTurn, tool.operation);
+      }
+    } else if (status === 'completed' || status === 'error') {
+      if (tool.status !== 'running') markerAnomaly('tool-end-without-running');
+      else marker('tool-end', markerTurn, tool.operation);
+      markerTools.delete(id);
+      markerCompleted.set(id, {...tool, status});
+    } else markerAnomaly('tool-state-regression');
+  }
   const key = /^[0-9a-f]{64}$/.test(keyText || '') ? Buffer.from(keyText, 'hex') : undefined;
   const completedTools = new Set();
   function callDigest(id) {
@@ -78,7 +134,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
     const timeline = sessionValid && sessions.size ? {schema_version:1, source, clock:'CLOCK_MONOTONIC', clock_domain:evidence.clock_domain,
       sessions:[...sessions.values()].map(s => ({id:s.id, parent:s.parent, completed:s.completed && !s.active,
         turns:s.id === 1 ? boundaries.turns : s.turns}))} : undefined;
-    writeFileSync(temporary, JSON.stringify({turn_boundaries:boundaries, semantic_operations:operations,
+    writeFileSync(temporary, JSON.stringify({turn_boundaries:boundaries, semantic_operations:operations, semantic_markers:markerDocument(),
       ...(timeline ? {session_timeline:timeline} : {})}), {mode:0o600});
     const fd = openSync(temporary, 'r');
     try { fsyncSync(fd); } finally { closeSync(fd); }
@@ -137,6 +193,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
     const p = event.properties;
     if (event.type === 'session.created') {
       const info = p?.info;
+      if (info?.parentID) markerSessionAmbiguous = true;
       if (info && (info.parentID === undefined || info.parentID === null)) {
         if (root || typeof info.id !== 'string' || !info.id) throw new Error('ambiguous root session');
         root = info.id;
@@ -162,8 +219,11 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       if (turns.length + sessionTurns >= maxTurns) sessionValid = false;
       if (active || turns.length >= maxTurns || typeof part.messageID !== 'string' || !part.messageID) throw new Error('invalid step start');
       active = {message:part.messageID, start:timestamp(), tools:new Map(), pending:new Set()};
+      markerTurn = turns.length + 1;
+      marker('turn-start', markerTurn);
       write();
     } else if (part.type === 'tool') {
+      markerTool(part);
       if (typeof part.id !== 'string' || !part.id || typeof part.tool !== 'string' || !part.tool) throw new Error('invalid tool identity');
       if (completedTools.has(part.id)) return;
       if (!active || part.messageID !== active.message) throw new Error('tool outside a step');
@@ -180,6 +240,9 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       if (!active || active.message !== part.messageID || active.pending.size || typeof part.reason !== 'string' || !part.reason || operations.length + 2 + active.tools.size > maxOperations) throw new Error('invalid step finish');
       const end = timestamp(), index = turns.length + 1;
       if (end <= active.start) throw new Error('invalid step interval');
+      if (markerTools.size) markerAnomaly('turn-end-with-active-tools');
+      marker('turn-end', markerTurn);
+      markerTurn = undefined;
       finishes++;
       turns.push({index, start_ns:active.start, end_ns:end, tool_calls:active.tools.size, finish_reason:part.reason});
       const id = `turn-${index}`;
@@ -192,13 +255,17 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
     }
   }
   return {event({event}) {
+    const markerWasAmbiguous = markerSessionAmbiguous;
+    if (event?.type === 'message.part.updated' && event.properties?.part?.sessionID
+        && root && event.properties.part.sessionID !== root
+        && ['step-start', 'step-finish', 'tool'].includes(event.properties.part.type)) markerSessionAmbiguous = true;
     if (ended && event?.type === 'session.status' && event.properties?.sessionID === root
         && event.properties?.status?.type !== 'idle') sessionValid = false;
     if (ended && event?.type === 'message.part.updated' && event.properties?.part?.sessionID === root
         && event.properties.part.type === 'step-start') sessionValid = false;
     if (event && typeof event === 'object') observeSession(event);
-    try { handle(event); if (ended) write(); }
-    catch { valid = false; try { write(); } catch {} }
+    try { handle(event); if (ended || (!markerWasAmbiguous && markerSessionAmbiguous)) write(); }
+    catch { valid = false; markerAnomaly('invalid-session-lifecycle'); try { write(); } catch {} }
     return Promise.resolve();
   }};
 }
