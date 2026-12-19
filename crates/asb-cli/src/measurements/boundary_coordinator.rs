@@ -8,6 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(unix)]
+mod transport;
+
 const MAX_COLLECTORS: usize = 32;
 const MAX_COLLECTOR_NAME: usize = 64;
 
