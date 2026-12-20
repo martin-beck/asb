@@ -58,6 +58,9 @@ from Pi lifecycle callbacks. `agents::adapters::pi::tests::pi_semantic_markers`
 exercises concurrent calls, missing or duplicate events, overflow and privacy
 without an online provider. The markers describe callback order only; they do
 not synchronize a collector or establish kernel-event causality.
+`agents::adapters::opencode::tests::turn_observer_validates_root_steps_and_incomplete_streams`
+also exercises OpenCode's pending/running/terminal updates, overlapping calls,
+missing starts, repeated updates, delegated sessions, and marker privacy.
 
 Snapshot replay writes bounded, best-effort boundary progress to its private
 supervisor stderr: an ordinal and freeze/apply/thaw phases with monotonic
