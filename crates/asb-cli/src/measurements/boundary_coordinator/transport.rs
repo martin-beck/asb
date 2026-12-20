@@ -210,6 +210,13 @@ impl Driver {
         if self.closing {
             return self.coordinator.fail(Unavailable::InvalidBoundary);
         }
+        if self
+            .peers
+            .values()
+            .any(|peer| peer.incoming_len != 0 || peer.outgoing.is_some())
+        {
+            return self.coordinator.fail(Unavailable::UnexpectedReceipt);
+        }
         if self.coordinator.finish() != Status::Finished {
             return self.coordinator.status();
         }
@@ -231,6 +238,13 @@ impl Driver {
     pub(super) fn await_producer_eof(&mut self) -> Status {
         if !self.closing || self.coordinator.status() != Status::Finished {
             return self.coordinator.fail(Unavailable::MissingReceipt);
+        }
+        if self
+            .peers
+            .values()
+            .any(|peer| peer.incoming_len != 0 || peer.outgoing.is_some())
+        {
+            return self.coordinator.fail(Unavailable::UnexpectedReceipt);
         }
         let mut pending = self
             .peers
@@ -656,6 +670,81 @@ mod tests {
         assert_eq!(completions.len(), 1);
         assert!(completions[0].1.capture_complete);
         assert_eq!(completions[0].1.guardian_cleanup_confirmed, Some(true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_producer_rejects_trailing_partial_receipt_before_close() {
+        use crate::measurements::producer::{Policy, command};
+        use std::{fs::File, path::Path, time::Duration};
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-owned-trailing-")
+            .unwrap();
+        let runtime = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let python = crate::tools::host_executable(Path::new("python3")).unwrap();
+        let script = "import os,sys,time\nf=int(sys.argv[-1]); print('READY',flush=True)\nfor i in range(2):\n b=b''\n while len(b)<40: b+=os.read(f,40-len(b))\n b=bytearray(b); b[5]=2\n os.write(f,b+(b'x' if i==1 else b''))\nwhile True: time.sleep(1)";
+        let mut launch = crate::launch::ProcessLaunch::new(&runtime);
+        launch
+            .arg("__asb-collector-channel")
+            .arg(&python)
+            .arg("-I")
+            .arg("-S")
+            .arg("-u")
+            .arg("-c")
+            .arg(script);
+        let (mut command, route) = command(&mut launch).unwrap();
+        let producer = crate::measurements::Producer::spawn_with_owned_channel(
+            &mut command,
+            route,
+            Policy {
+                stream_bytes: 1024 * 1024,
+                graceful: Some(Duration::from_secs(2)),
+            },
+            [
+                File::create(root.join("stdout")).unwrap(),
+                File::create(root.join("stderr")).unwrap(),
+            ],
+            None,
+            None,
+            &python,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !std::fs::read(root.join("stdout"))
+            .is_ok_and(|data| data.windows(5).any(|window| window == b"READY"))
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (cancel, _cancel_peer) = UnixStream::pair().unwrap();
+        let mut driver =
+            Driver::with_producers(NONCE, vec![("landlock", producer)], cancel).unwrap();
+        for boundary in [
+            boundary(1, 1, BoundaryKind::Begin),
+            boundary(2, 1, BoundaryKind::End),
+        ] {
+            assert!(matches!(driver.request(boundary), Status::Pending { .. }));
+            while matches!(driver.coordinator.status(), Status::Pending { .. }) {
+                assert!(!matches!(driver.drive(), Status::Unavailable(_)));
+            }
+        }
+        assert_eq!(driver.peers["landlock"].incoming_len, 1);
+        assert_eq!(
+            driver.close_producer_writes(),
+            Status::Unavailable(Unavailable::UnexpectedReceipt)
+        );
+        let completions = driver.stop_producers();
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].1.guardian_cleanup_confirmed, Some(true));
+        assert_eq!(
+            driver.coordinator.status(),
+            Status::Unavailable(Unavailable::UnexpectedReceipt)
+        );
     }
 
     #[cfg(target_os = "linux")]
