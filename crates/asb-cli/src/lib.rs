@@ -159,6 +159,13 @@ pub fn entry(args: Vec<OsString>) -> ExitCode {
     if args.first().is_some_and(|arg| arg == "__asb-gate") {
         return process_gate::run_gate(&args[1..]);
     }
+    #[cfg(target_os = "linux")]
+    if args
+        .first()
+        .is_some_and(|arg| arg == "__asb-collector-channel")
+    {
+        return measurements::collector_channel_launch(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "__asb-resume") {
         #[cfg(unix)]
         return process_gate::resume_namespace_target(&args[1..]);
