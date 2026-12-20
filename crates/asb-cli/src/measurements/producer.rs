@@ -643,9 +643,6 @@ fn capture(
             if drain.is_none() {
                 let observed = gate.try_wait();
                 exit = gate.principal_exit().map(|principal| principal.status());
-                if exit.is_some() {
-                    principal_state.store(1, Ordering::Release);
-                }
                 if observed.map_err(|error| error.to_string())?.is_some() {
                     cleanup_confirmed = true;
                     drain = Some(Instant::now());
@@ -656,6 +653,9 @@ fn capture(
                     .refresh_principal_exit()
                     .map_err(|error| error.to_string())?
                     .map(|principal| principal.status());
+            }
+            if exit.is_some() {
+                principal_state.store(1, Ordering::Release);
             }
             if exit.is_some() && principal_exit_observed.is_none() {
                 principal_exit_observed = Some(Instant::now());
@@ -681,6 +681,9 @@ fn capture(
                     .refresh_principal_exit()
                     .map_err(|error| error.to_string())?
                     .map(|principal| principal.status());
+                if exit.is_some() {
+                    principal_state.store(1, Ordering::Release);
+                }
             }
             if drain.is_none() && grace.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err("collector graceful flush deadline exceeded; forced cancellation cannot prove complete capture".into());
