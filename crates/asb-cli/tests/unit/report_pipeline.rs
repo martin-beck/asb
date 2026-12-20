@@ -458,7 +458,9 @@ fn completed_landlock_core_evidence_is_published_with_turn_attribution() {
     .unwrap();
     assert_eq!(attribution["events"], 1);
     assert_eq!(attribution["context_available"], false);
+    assert_eq!(attribution["source_qualified"], false);
     assert_eq!(attribution["phases"]["clock-or-context-unavailable"], 1);
+    assert!(html.contains("source unverified"));
     assert!(!html.contains("Events assigned to the recorded turn windows: 1"));
     assert!(!html.contains("This is a diagnostic collector"));
 }

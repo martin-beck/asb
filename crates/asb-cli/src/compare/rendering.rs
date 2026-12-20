@@ -145,13 +145,14 @@ fn write_landlock_detail_pages(
     kind: &str,
     directory: &Path,
     manifest: &Value,
-    verified_clock: bool,
+    verification: Option<&Value>,
 ) -> Result<(), Error> {
     let mut page_index = 0usize;
-    let timeline = verified_clock
+    let timeline = landlock_clock_qualified(verification)
         .then(|| AppArmorPhaseWindows::from_evidence(directory))
         .flatten();
     let mut contexts = ContextAccounting::for_windows(timeline.as_ref());
+    contexts.source_qualified = landlock_source_qualified(verification);
     crate::collectors::adapters::landlock::implementation::visit_pages(directory, manifest, |events| {
         let mut html = String::from(HTML_HEAD);
         let mut event_contexts = Vec::with_capacity(events.len());
@@ -253,6 +254,7 @@ struct ContextAccounting {
     schema_version: u32,
     events: u64,
     excluded_events: u64,
+    source_qualified: bool,
     context_available: bool,
     execution_envelope_available: Option<bool>,
     phases: BTreeMap<String, u64>,
@@ -267,6 +269,7 @@ impl Default for ContextAccounting {
             schema_version: 1,
             events: 0,
             excluded_events: 0,
+            source_qualified: true,
             context_available: false,
             execution_envelope_available: None,
             phases: BTreeMap::new(),
@@ -345,6 +348,12 @@ fn context_accounting_summary(label: &str, value: Option<&Value>) -> String {
         );
     };
     let excluded = value["excluded_events"].as_u64().unwrap_or(0);
+    if value["source_qualified"] == false {
+        return format!(
+            "<p>{}: source unverified; {events} retained candidate records and {excluded} excluded unqualified records are provisional, not verified eligible counts. Turn attribution is unavailable.</p>",
+            escape(label)
+        );
+    }
     if value["context_available"] != true {
         return format!(
             "<p>{}: retained eligible {events}; excluded unqualified {excluded}; turn attribution unavailable because qualified clock or context evidence is missing.</p>",
@@ -427,6 +436,7 @@ fn render_context_comparison(apparmor: Option<&Value>, landlock: Option<&Value>)
     fn counts(value: Option<&Value>) -> Option<ContextCounts<'_>> {
         let value = value?;
         if value["context_available"] != true
+            || value["source_qualified"] == false
             || ["clock-or-context-unavailable", "clock-unavailable"]
                 .iter()
                 .any(|key| value["phases"][*key].as_u64().unwrap_or(0) != 0)
@@ -637,6 +647,15 @@ fn landlock_inline_accounting(
         contexts.observe_landlock(event.get("event").unwrap_or(event), windows);
     }
     contexts
+}
+
+fn landlock_source_qualified(verification: Option<&Value>) -> bool {
+    verification.is_some_and(|value| value["raw_capture_bound"] == true)
+}
+
+fn landlock_clock_qualified(verification: Option<&Value>) -> bool {
+    landlock_source_qualified(verification)
+        && verification.is_some_and(|value| value["turn_clock_reconciled"] == true)
 }
 
 const APPARMOR_FILTER_CONTROLS: &str = "<label>Turn view <select id=\"window-filter\"><option value=\"raw\">Raw lifecycle windows</option><option value=\"phase\">Execution-phase windows</option><option value=\"allocated\">Temporal allocation</option></select></label> <label>Filter by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned in selected view only</label><p>Crossing intervals appear for every overlapping turn but remain unassigned. Execution-phase windows extend only the outer edges of validated lifecycle windows. Temporal allocation additionally places inter-turn overhead on the previous turn. Neither indicates causal ownership.</p>";
@@ -1406,9 +1425,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                             kind,
                             Path::new(directory),
                             manifest,
-                            row.collector_documents
-                                .get("landlock-raw-verification")
-                                .is_some_and(|value| value["status"] == "verified"),
+                            row.collector_documents.get("landlock-raw-verification"),
                         )?;
                         if manifest["pages"]
                             .as_array()
@@ -1711,13 +1728,17 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 let windows = row
                     .collector_documents
                     .get("landlock-raw-verification")
-                    .filter(|value| value["status"] == "verified")
+                    .filter(|value| landlock_clock_qualified(Some(value)))
                     .and_then(|_| row.collector_documents.get("landlock-page-directory"))
                     .and_then(Value::as_str)
                     .and_then(|directory| {
                         AppArmorPhaseWindows::from_evidence(Path::new(directory))
                     });
-                serde_json::to_value(landlock_inline_accounting(events, windows.as_ref())).ok()
+                let mut accounting = landlock_inline_accounting(events, windows.as_ref());
+                accounting.source_qualified = landlock_source_qualified(
+                    row.collector_documents.get("landlock-raw-verification"),
+                );
+                serde_json::to_value(accounting).ok()
             });
         if let Some(context) = landlock_context.as_ref().filter(|_| {
             landlock.is_some_and(|analysis| analysis["candidate_event_pages"].is_null())
@@ -3076,6 +3097,12 @@ mod tests {
         let html = render_context_comparison(Some(&unavailable), None);
         assert!(html.contains("turn attribution unavailable"));
         assert!(!html.contains("100.0%"));
+        let unverified = json!({"events":3,"excluded_events":1,"source_qualified":false,"context_available":true,"raw_turns":{"1":3},"allocated_turns":{"1":3},"phases":{"turn":3}});
+        let html = render_context_comparison(None, Some(&unverified));
+        assert!(html.contains("source unverified"));
+        assert!(html.contains("not verified eligible counts"));
+        assert!(!html.contains("100.0%"));
+        assert!(!html.contains("<td>3</td>"));
     }
 
     #[test]
@@ -3103,7 +3130,15 @@ mod tests {
         let encoded = serde_json::to_vec(&json!({"schema_version":1,"events":events})).unwrap();
         fs::write(details.join("page-00001.json"), &encoded).unwrap();
         let manifest = json!({"schema_version":1,"directory":"landlock-candidate-details","events":5,"detail_bytes":encoded.len(),"pages":[{"file":"page-00001.json","count":5,"sha256":format!("{:x}", Sha256::digest(&encoded))}]});
-        write_landlock_detail_pages(&root, 0, "candidate", &root, &manifest, true).unwrap();
+        write_landlock_detail_pages(
+            &root,
+            0,
+            "candidate",
+            &root,
+            &manifest,
+            Some(&json!({"raw_capture_bound":true,"turn_clock_reconciled":true})),
+        )
+        .unwrap();
         let paged: Value = serde_json::from_slice(
             &fs::read(root.join("landlock-candidate-0-attribution.json")).unwrap(),
         )
@@ -3117,6 +3152,112 @@ mod tests {
         assert_eq!(inline["phases"]["inter-turn"], 1);
         assert_eq!(inline["phases"]["boundary-crossing"], 1);
         assert_eq!(inline["allocated_turns"]["1"], 3);
+        let missing_clock = json!({"status":"sigio-classifier-unverifiable","raw_capture_bound":true,"turn_clock_reconciled":false});
+        assert!(landlock_source_qualified(Some(&missing_clock)));
+        assert!(!landlock_clock_qualified(Some(&missing_clock)));
+        let verified = json!({"status":"sigio-classifier-unverifiable","raw_capture_bound":true,"turn_clock_reconciled":true});
+        assert!(landlock_clock_qualified(Some(&verified)));
+        let legacy = json!({"status":"legacy-unbound","raw_capture_bound":false,"turn_clock_reconciled":true});
+        assert!(!landlock_clock_qualified(Some(&legacy)));
+        write_landlock_detail_pages(
+            &root,
+            1,
+            "candidate",
+            &root,
+            &manifest,
+            Some(&missing_clock),
+        )
+        .unwrap();
+        let unavailable: Value = serde_json::from_slice(
+            &fs::read(root.join("landlock-candidate-1-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unavailable["context_available"], false);
+        assert_eq!(unavailable["events"], 4);
+        assert_eq!(unavailable["excluded_events"], 1);
+        assert_eq!(unavailable["phases"]["clock-or-context-unavailable"], 4);
+        write_landlock_detail_pages(&root, 2, "candidate", &root, &manifest, Some(&legacy))
+            .unwrap();
+        let unbound: Value = serde_json::from_slice(
+            &fs::read(root.join("landlock-candidate-2-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unbound["source_qualified"], false);
+        assert!(
+            context_accounting_summary("Landlock", Some(&unbound)).contains("source unverified")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn report_renders_mixed_sigio_inline_and_paged_without_promoting_unknowns() {
+        use sha2::{Digest, Sha256};
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-mixed-report-")
+                .unwrap();
+        let boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,"completed":true,"turn_end_events":1,"total_turns":1,"turns":[{"index":1,"start_ns":100,"end_ns":200}]});
+        let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":0,"offset_nanos":0});
+        let execution = json!({"schema_version":1,"status":"observed","scope":"controller-observed-execution-phase","clock":"CLOCK_MONOTONIC","root":null,"live_observations":0,"release_bound_ns":50,"exit_bound_ns":250,"phase_clock_begin":witness,"phase_clock_end":witness});
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        let manifest = root.join("sweep.toml");
+        fs::write(&manifest, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='fixture'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        let measurement_dir = root.join("sweep-results/000-0/measurements");
+        fs::create_dir_all(&measurement_dir).unwrap();
+        fs::write(
+            measurement_dir.join("run.json"),
+            r#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        let loaded = source::load_at(manifest.to_str().unwrap(), None, None).unwrap();
+        let mut prepared =
+            PreparedReport::prepare(ValidatedReport::validate(loaded).unwrap()).unwrap();
+        let events = vec![
+            json!({"id":1,"dispatcher":"file_open","entry_kernel_ns":110,"exit_kernel_ns":120}),
+            json!({"id":2,"dispatcher":"file_send_sigiotask","entry_kernel_ns":130,"exit_kernel_ns":140}),
+        ];
+        let details = root.join("landlock-candidate-details");
+        fs::create_dir(&details).unwrap();
+        let bytes = serde_json::to_vec(&json!({"schema_version":1,"events":events})).unwrap();
+        fs::write(details.join("page-00001.json"), &bytes).unwrap();
+        let pages = json!({"schema_version":1,"directory":"landlock-candidate-details","events":2,"detail_bytes":bytes.len(),"pages":[{"file":"page-00001.json","count":2,"sha256":format!("{:x}", Sha256::digest(&bytes))}]});
+        for paged in [false, true] {
+            for (bound, clock) in [(true, true), (true, false), (false, true)] {
+                let docs = &mut prepared.data.rows[0].collector_documents;
+                let mut analysis = json!({"collector":"landlock","status":"observed-partial","candidate_interface_events":events});
+                if paged {
+                    analysis["candidate_interface_events"] = json!([]);
+                    analysis["candidate_event_pages"] = pages.clone();
+                }
+                docs.insert("landlock-analysis".into(), analysis);
+                docs.insert("landlock-page-directory".into(), json!(root));
+                docs.insert("landlock-raw-verification".into(), json!({"status":"sigio-classifier-unverifiable","raw_capture_bound":bound,"turn_clock_reconciled":clock,"classification_complete":false}));
+                let stage = root.join(format!("stage-{paged}-{bound}-{clock}"));
+                fs::create_dir(&stage).unwrap();
+                write_landlock_report(&stage, &prepared).unwrap();
+                let html = fs::read_to_string(stage.join("landlock-analysis-report.html")).unwrap();
+                let accounting: Value = serde_json::from_slice(
+                    &fs::read(stage.join("landlock-candidate-0-attribution.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(accounting["events"], 1);
+                assert_eq!(accounting["excluded_events"], 1);
+                assert_eq!(accounting["context_available"], bound && clock);
+                if bound && clock {
+                    assert!(html.contains("raw-turn 1 (100.0%"));
+                } else if bound {
+                    assert!(html.contains("turn attribution unavailable"));
+                } else {
+                    assert!(html.contains("source unverified"));
+                    assert!(!html.contains("raw-turn 1 (100.0%"));
+                }
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3130,7 +3271,15 @@ mod tests {
         let encoded = serde_json::to_vec(&json!({"schema_version":1,"events":[{"id":1,"classification":"exempt","entry_kernel_ns":10,"exit_kernel_ns":20}]})).unwrap();
         fs::write(details.join("page-00001.json"), &encoded).unwrap();
         let manifest = json!({"schema_version":1,"directory":"landlock-hook-details","events":1,"detail_bytes":encoded.len(),"pages":[{"file":"page-00001.json","count":1,"sha256":format!("{:x}", Sha256::digest(&encoded))}]});
-        write_landlock_detail_pages(&root, 0, "hook", &root, &manifest, false).unwrap();
+        write_landlock_detail_pages(
+            &root,
+            0,
+            "hook",
+            &root,
+            &manifest,
+            Some(&json!({"raw_capture_bound":true,"turn_clock_reconciled":false})),
+        )
+        .unwrap();
         let html = fs::read_to_string(root.join("landlock-hook-0-0.html")).unwrap();
         assert!(html.contains("exempt"));
         let data: Value = serde_json::from_slice(
@@ -3153,7 +3302,15 @@ mod tests {
         let encoded = serde_json::to_vec(&json!({"schema_version":1,"events":[{"id":1,"source_context":{"kind":"registered-file-owner","registered_kernel_ns":19,"actor_is_owner_not_delivery_task":true},"operation_attributes":{"kind":"async-signal","owner_same_thread_group":false}}]})).unwrap();
         fs::write(details.join("page-00001.json"), &encoded).unwrap();
         let manifest = json!({"schema_version":1,"directory":"landlock-hook-details","events":1,"detail_bytes":encoded.len(),"pages":[{"file":"page-00001.json","count":1,"sha256":format!("{:x}", Sha256::digest(&encoded))}]});
-        write_landlock_detail_pages(&root, 0, "hook", &root, &manifest, false).unwrap();
+        write_landlock_detail_pages(
+            &root,
+            0,
+            "hook",
+            &root,
+            &manifest,
+            Some(&json!({"raw_capture_bound":true,"turn_clock_reconciled":false})),
+        )
+        .unwrap();
         let html = fs::read_to_string(root.join("landlock-hook-0-0.html")).unwrap();
         assert!(html.contains("file-owner-setter"));
         assert!(html.contains("setter_same_thread_group"));
@@ -3173,7 +3330,15 @@ mod tests {
         let encoded = serde_json::to_vec(&json!({"schema_version":1,"events":[{"id":1}]})).unwrap();
         fs::write(details.join("page-00001.json"), &encoded).unwrap();
         let manifest = json!({"schema_version":1,"directory":"landlock-candidate-details","events":1,"detail_bytes":encoded.len(),"pages":[{"file":"page-00001.json","count":1,"sha256":format!("{:x}", Sha256::digest(&encoded))}]});
-        write_landlock_detail_pages(&root, 0, "candidate", &root, &manifest, false).unwrap();
+        write_landlock_detail_pages(
+            &root,
+            0,
+            "candidate",
+            &root,
+            &manifest,
+            Some(&json!({"raw_capture_bound":true,"turn_clock_reconciled":false})),
+        )
+        .unwrap();
         let html = fs::read_to_string(root.join("landlock-candidate-0-0.html")).unwrap();
         assert!(html.contains("href=\"landlock-candidate-0-0-attribution.json\""));
         let data: Value = serde_json::from_slice(
@@ -3201,13 +3366,29 @@ mod tests {
         let encoded = serde_json::to_vec(&json!({"schema_version":1,"events":[{"id":1,"entry_kernel_ns":100,"exit_kernel_ns":200}]})).unwrap();
         fs::write(details.join("page-00001.json"), &encoded).unwrap();
         let manifest = json!({"schema_version":1,"directory":"landlock-candidate-details","events":1,"detail_bytes":encoded.len(),"pages":[{"file":"page-00001.json","count":1,"sha256":format!("{:x}", Sha256::digest(&encoded))}]});
-        write_landlock_detail_pages(&root, 0, "candidate", &root, &manifest, true).unwrap();
+        write_landlock_detail_pages(
+            &root,
+            0,
+            "candidate",
+            &root,
+            &manifest,
+            Some(&json!({"raw_capture_bound":true,"turn_clock_reconciled":true})),
+        )
+        .unwrap();
         let data: Value = serde_json::from_slice(
             &fs::read(root.join("landlock-candidate-0-0-attribution.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(data["events"][0]["context"]["turn"], 1);
-        write_landlock_detail_pages(&root, 1, "candidate", &root, &manifest, false).unwrap();
+        write_landlock_detail_pages(
+            &root,
+            1,
+            "candidate",
+            &root,
+            &manifest,
+            Some(&json!({"raw_capture_bound":true,"turn_clock_reconciled":false})),
+        )
+        .unwrap();
         let data: Value = serde_json::from_slice(
             &fs::read(root.join("landlock-candidate-1-0-attribution.json")).unwrap(),
         )
@@ -3218,7 +3399,15 @@ mod tests {
         fs::write(hook_dir.join("page-00001.json"), &encoded).unwrap();
         let mut hook_manifest = manifest.clone();
         hook_manifest["directory"] = json!("landlock-hook-details");
-        write_landlock_detail_pages(&root, 2, "hook", &root, &hook_manifest, true).unwrap();
+        write_landlock_detail_pages(
+            &root,
+            2,
+            "hook",
+            &root,
+            &hook_manifest,
+            Some(&json!({"raw_capture_bound":true,"turn_clock_reconciled":true})),
+        )
+        .unwrap();
         let data: Value = serde_json::from_slice(
             &fs::read(root.join("landlock-hook-2-0-attribution.json")).unwrap(),
         )
@@ -4003,7 +4192,15 @@ mod tests {
         assert!(html.contains("<code>filesystem.read</code>"));
         assert!(html.contains("<code>landlock_access_fs_read_file</code> (2)"));
         assert!(!html.contains("landlock_access_fs_write_file"));
-        write_landlock_detail_pages(&root, 0, "turn", &root, &manifest, false).unwrap();
+        write_landlock_detail_pages(
+            &root,
+            0,
+            "turn",
+            &root,
+            &manifest,
+            Some(&json!({"raw_capture_bound":true,"turn_clock_reconciled":false})),
+        )
+        .unwrap();
         let detail = fs::read_to_string(root.join("landlock-turn-0-0.html")).unwrap();
         assert!(detail.contains("historical phase-enriched windows"));
         assert!(detail.contains("landlock_access_fs_write_file"));
