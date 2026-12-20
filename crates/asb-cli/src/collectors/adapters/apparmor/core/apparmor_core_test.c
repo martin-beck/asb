@@ -1,11 +1,115 @@
 /* Compile with the same libbpf headers/library as the helper. */
 #define main collector_main
+#define ASB_BOUNDARY_TEST
+#include <stdint.h>
+struct instance;
+static int boundary_request_marker(struct instance *, uint64_t);
+static int boundary_integrity_ok(struct instance *);
 #include "apparmor_core.c"
 #undef main
 #include <assert.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
 
+static bool marker_fails, integrity_fails;
+static uint64_t requested_marker;
+static int boundary_request_marker(struct instance *instance, uint64_t seq)
+{
+    (void)instance;
+    requested_marker = seq;
+    return marker_fails ? -1 : 0;
+}
+static int boundary_integrity_ok(struct instance *instance)
+{
+    (void)instance;
+    return !integrity_fails && !reader_errors;
+}
+static void boundary_frame(unsigned char *out, unsigned seq, unsigned kind, unsigned turn)
+{
+    memset(out, 0, 40);
+    memcpy(out, "ASBC", 4);
+    out[4] = out[5] = 1; out[6] = kind;
+    memset(out + 8, 7, 16);
+    out[31] = seq; out[39] = turn;
+}
+static void check_boundary(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+    char descriptor[32];
+    snprintf(descriptor, sizeof(descriptor), "%d", sockets[0]);
+    assert(boundary_fd(descriptor) == sockets[0]);
+    struct boundary_channel channel = { .fd = sockets[0], .next = 1, .turn = 1 };
+    struct reader reader = {};
+    struct instance instance = {};
+    unsigned char request[40], reply[40];
+    boundary_frame(request, 1, 1, 1);
+    assert(send(sockets[1], request, 17, 0) == 17);
+    /* A partial frame can be buffered but cannot be acknowledged. */
+    assert(boundary_read(&channel, &instance, &reader) == 0 && channel.used == 17);
+    assert(boundary_ack(&channel, &instance, &reader) == 0);
+    assert(recv(sockets[1], reply, sizeof(reply), 0) < 0 && errno == EAGAIN);
+    assert(shutdown(sockets[1], SHUT_WR) == 0);
+    assert(boundary_read(&channel, &instance, &reader) < 0);
+    assert(boundary_incomplete(&channel, true));
+    close(sockets[0]); close(sockets[1]);
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+    channel = (struct boundary_channel){ .fd = sockets[0], .next = 1, .turn = 1 };
+    reader = (struct reader){};
+    boundary_frame(request, 2, 2, 1);
+    assert(send(sockets[1], request, 40, 0) == 40);
+    assert(boundary_read(&channel, &instance, &reader) < 0);
+    close(sockets[0]); close(sockets[1]);
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+    channel = (struct boundary_channel){ .fd = sockets[0], .next = 1, .turn = 1 };
+    reader = (struct reader){};
+    boundary_frame(request, 1, 1, 1);
+    assert(send(sockets[1], request, 40, 0) == 40);
+    assert(boundary_read(&channel, &instance, &reader) == 0 && channel.pending && requested_marker == 1);
+    struct boundary_marker begin = { .kind = 0x4153424dULL, .sequence = 1 };
+    assert(receive(&reader, &begin, sizeof(begin)) == 0);
+    integrity_fails = true;
+    assert(boundary_ack(&channel, &instance, &reader) < 0);
+    assert(recv(sockets[1], reply, sizeof(reply), 0) < 0 && errno == EAGAIN);
+    integrity_fails = false;
+    assert(boundary_ack(&channel, &instance, &reader) == 0);
+    assert(recv(sockets[1], reply, sizeof(reply), 0) == 40 && reply[5] == 2);
+    boundary_frame(request, 2, 2, 1);
+    assert(send(sockets[1], request, 40, 0) == 40);
+    assert(boundary_read(&channel, &instance, &reader) == 0);
+    struct boundary_marker end = { .kind = 0x4153424dULL, .sequence = 2 };
+    assert(receive(&reader, &end, sizeof(end)) == 0);
+    assert(boundary_ack(&channel, &instance, &reader) == 0);
+    assert(recv(sockets[1], reply, sizeof(reply), 0) == 40 && reply[5] == 2);
+    assert(shutdown(sockets[1], SHUT_WR) == 0);
+    assert(boundary_read(&channel, &instance, &reader) == 0 && channel.closed);
+    assert(recv(sockets[1], reply, sizeof(reply), 0) == 0);
+    assert(!boundary_incomplete(&channel, true));
+    close(sockets[0]); close(sockets[1]);
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+    channel = (struct boundary_channel){ .fd = sockets[0], .next = 1, .turn = 1 };
+    reader = (struct reader){};
+    marker_fails = true;
+    boundary_frame(request, 1, 1, 1);
+    assert(send(sockets[1], request, 40, 0) == 40);
+    assert(boundary_read(&channel, &instance, &reader) < 0 && !channel.pending);
+    marker_fails = false;
+    close(sockets[0]); close(sockets[1]);
+
+    /* Marker observation is strictly ordered and never emitted as an event. */
+    reader_errors = 0;
+    reader = (struct reader){ .expected_marker = 1 };
+    struct boundary_marker marker = { .kind = 0x4153424dULL, .sequence = 1 };
+    assert(receive(&reader, &marker, sizeof(marker)) == 0 && reader.marker_seen);
+    assert(receive(&reader, &marker, sizeof(marker)) < 0 && reader_errors == 1);
+    reader_errors = 0;
+    reader = (struct reader){ .expected_marker = 2 };
+    assert(receive(&reader, &marker, sizeof(marker)) < 0 && reader_errors == 1);
+    reader_errors = 0;
+}
 static int poll_results[8];
 static size_t poll_count, poll_index;
 static int fake_poll(struct ring_buffer *ring, int timeout)
@@ -126,11 +230,54 @@ static void check_immediate_write_failure(void)
     assert(emit_to(stream, 1, NULL, 0) != 0);
     fclose(stream);
 }
+static void check_boundary_flush(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+    struct instance instance = {};
+    struct reader reader = { .expected_marker = 1, .marker_seen = true };
+    struct boundary_channel channel = { .fd = sockets[0], .next = 1, .turn = 1, .pending = true };
+    boundary_frame(channel.frame, 1, 1, 1);
+    FILE *capture = tmpfile();
+    assert(capture);
+    int saved = dup(STDOUT_FILENO);
+    assert(saved >= 0 && dup2(fileno(capture), STDOUT_FILENO) >= 0);
+    assert(emit(1, NULL, 0) == 0);
+    struct stat visible;
+    assert(fstat(fileno(capture), &visible) == 0 && visible.st_size == 0);
+    assert(boundary_ack(&channel, &instance, &reader) == 0);
+    unsigned char reply[40];
+    assert(recv(sockets[1], reply, sizeof(reply), 0) == sizeof(reply));
+    assert(fstat(fileno(capture), &visible) == 0 && visible.st_size == 32);
+    assert(reply[5] == 2 && !channel.pending && channel.next == 2);
+    assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+    assert(fclose(capture) == 0);
+    close(sockets[0]); close(sockets[1]);
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+    channel = (struct boundary_channel){ .fd = sockets[0], .next = 1, .turn = 1, .pending = true };
+    reader = (struct reader){ .expected_marker = 1, .marker_seen = true };
+    boundary_frame(channel.frame, 1, 1, 1);
+    FILE *full = fopen("/dev/full", "w");
+    assert(full);
+    saved = dup(STDOUT_FILENO);
+    assert(saved >= 0 && dup2(fileno(full), STDOUT_FILENO) >= 0);
+    clearerr(stdout);
+    assert(emit(1, NULL, 0) == 0);
+    assert(boundary_ack(&channel, &instance, &reader) < 0);
+    assert(recv(sockets[1], reply, sizeof(reply), 0) < 0 && errno == EAGAIN);
+    clearerr(stdout);
+    assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+    assert(fclose(full) == 0);
+    close(sockets[0]); close(sockets[1]);
+}
 int main(void)
 {
+    check_boundary();
     check_buffered_burst();
     check_flush_failure();
     check_immediate_write_failure();
+    check_boundary_flush();
     assert(supported_release_name("7.3.8"));
     assert(supported_release_name("7.3.8-custom"));
     assert(supported_release_name("7.3.8+local"));
