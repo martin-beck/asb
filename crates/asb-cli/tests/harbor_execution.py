@@ -320,6 +320,28 @@ class HarborTests(unittest.TestCase):
         shared = {"services": {"main": {"image": "shared:latest"}, "sidecar": {"image": "shared:latest"}}}
         self.assertFalse(subject.unavailable_prebuilt_image("up", "Error: No such image: shared:latest", shared))
 
+    def test_platform_manifest_errors_are_not_mistaken_for_image_names(self):
+        single = {"services": {"main": {"image": "myapp:latest"}}}
+        multi = {"services": {"main": {"image": "myapp:latest"}, "sidecar": {"image": "other:latest"}}}
+        diagnostic = "Error response from daemon: no matching manifest for linux/arm64/v8 in the manifest list entries"
+        self.assertTrue(subject.unavailable_prebuilt_image("up", diagnostic, single))
+        self.assertFalse(subject.unavailable_prebuilt_image("up", diagnostic, multi))
+        self.assertFalse(subject.unavailable_prebuilt_image("up", diagnostic + "; other:latest failed", multi))
+        self.assertTrue(subject.unavailable_prebuilt_image("up", "Error: attempt-main-1: " + diagnostic,
+                                                         multi, "attempt"))
+        self.assertFalse(subject.unavailable_prebuilt_image("up", "Error: attempt-sidecar-1: " + diagnostic,
+                                                          multi, "attempt"))
+
+    def test_pull_denied_tagless_default_only_matches_latest(self):
+        diagnostic = "Error response from daemon: pull access denied for myapp, repository does not exist"
+        classify = lambda services: subject.unavailable_prebuilt_image("up", diagnostic, {"services": services})
+        self.assertTrue(classify({"main": {"image": "myapp:latest"}}))
+        self.assertTrue(classify({"main": {"image": "myapp"}}))
+        self.assertFalse(classify({"main": {"image": "myapp:v2"}}))
+        self.assertFalse(classify({"main": {"image": "other:latest"}, "sidecar": {"image": "myapp:latest"}}))
+        self.assertFalse(classify({"main": {"image": "myapp:latest"}, "sidecar": {"image": "myapp"}}))
+        self.assertTrue(classify({"main": {"image": "myapp:latest"}, "sidecar": {"image": "other:latest"}}))
+
     def test_prebuilt_success_and_native_source_build_failure_are_distinct(self):
         with tempfile.TemporaryDirectory() as directory:
             public = Path(directory)

@@ -87,16 +87,23 @@ def unavailable_prebuilt_image(command, output, config=None, attempt=None):
     # Docker's final diagnostic names the failing image. Do not confuse an
     # earlier incidental mention of the main service with the failing image.
     for pattern in (r"no such image:\s*([^\s,;]+)", r"pull access denied for\s+([^\s,;]+)",
-                    r"no matching manifest for\s+([^\s,;]+)",
+                    r"no matching manifest for\s+(?!linux/|windows/|darwin/)([^\s,;]+)",
                     r"image with reference\s+([^\s,;]+)"):
         failures_named = re.findall(pattern, failures)
         if failures_named:
             identified = set()
             for value in failures_named:
                 value = value.strip("'\"`.,;")
+                def image_matches(image):
+                    if not isinstance(image, str):
+                        return False
+                    image = image.lower()
+                    # Docker omits :latest in pull-denied errors. Restrict the
+                    # normalization to that exact default, never another tag.
+                    return image == value or (image == value + ":latest" and
+                                               pattern.startswith("pull access denied"))
                 owners = {name for name, service in services.items()
-                          if isinstance(service, dict) and isinstance(service.get("image"), str)
-                          and service["image"].lower() == value}
+                          if isinstance(service, dict) and image_matches(service.get("image"))}
                 if owners != {"main"}:
                     return False
                 identified.update(owners)
