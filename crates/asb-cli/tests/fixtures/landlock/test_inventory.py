@@ -281,6 +281,13 @@ int main(void) {
                         str(harness), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 
+    def test_boundary_socket_protocol_without_bpf_privileges(self):
+        binary = self.source / "boundary"
+        fixture = ROOT / "crates/asb-cli/tests/fixtures/landlock/boundary_unprivileged.c"
+        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(CORE.parent),
+                        str(fixture), "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True, timeout=10)
+
     def test_core_fexit_matrix_has_target_accurate_return_slots(self):
         document = CORE.read_text()
         self.assertNotIn("BPF_PROG(landlock_##name##_exit, int result)", document)
