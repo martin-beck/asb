@@ -334,6 +334,12 @@ impl Producer {
         Ok(())
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn channel_poll_fd(&mut self) -> Result<std::os::fd::RawFd, String> {
+        self.channel_available()?;
+        Ok(self.channel.as_ref().expect("checked channel").raw_fd())
+    }
+
     /// Nonblocking transport only; receipt does not prove event ordering or turn ownership.
     #[cfg(target_os = "linux")]
     #[allow(dead_code)]
@@ -972,7 +978,7 @@ fn pump(
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
@@ -1352,7 +1358,7 @@ mod tests {
         exercise_managed_launcher(true);
     }
 
-    fn validate_landlock_fixture_capture(capture: &[u8]) -> Result<(), &'static str> {
+    pub(crate) fn validate_landlock_fixture_capture(capture: &[u8]) -> Result<(), &'static str> {
         let mut offset = 0usize;
         let mut sequence = 1u64;
         let mut hooks = 0u16;

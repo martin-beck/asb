@@ -41,7 +41,7 @@ callback quiescence nor causal turn ownership. Run its tests with
 
 On Unix, the same test-only module includes an experimental fixed-frame,
 collector-bound socket driver with explicit cancellation and closure handling.
-It neither launches collectors nor proves marker provenance. Its collector
+It does not itself launch collectors or prove marker provenance. Its collector
 frames differ from the separate proposed ASEP epoch frames; production use
 requires a reviewed translation or a unified protocol, a real lifecycle gate,
 and independent qualification. It does not replace existing measurements.
@@ -53,7 +53,14 @@ ownership. Neither the bridge nor the socket driver is a production path.
 An additional test-only session negotiation fixture checks that the requested
 channel names match the session's negotiated adapter and producer records.
 Those records alone do not prove a producer is live, ready, or owns a channel;
-real lifecycle custody and same-ring provenance remain unimplemented.
+session negotiation is not yet connected to the supervised producer path.
+The test-only driver can also own supervised producer channels and exercise
+ordered requests, partial replies, half-close, EOF and producer settlement.
+Run the ignored `managed_real_landlock_coordinator_handshake` test only in a
+disposable BPF-capable guest with the helper, object and fixture-root environment
+variables documented in `LANDLOCK_ANALYSIS.md`. Matching acknowledgements remain
+peer assertions, not a proof of causal attribution or kernel quiescence. This
+path is not connected to normal benchmark execution.
 
 Pi turn-operation evidence includes bounded aggregate proxy-join diagnostics:
 key availability, input and duplicate counts, and assigned totals. It contains
