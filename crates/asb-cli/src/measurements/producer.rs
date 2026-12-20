@@ -4,11 +4,19 @@ use super::snapshot::ProcessTreeSnapshot;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::{Command, ExitStatus};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU32;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+mod owned_channel;
+
+#[cfg(target_os = "linux")]
+use owned_channel::OwnedChannel;
 
 #[cfg(test)]
 #[derive(Clone)]
@@ -105,6 +113,8 @@ pub(crate) fn command(
 pub(crate) struct Producer {
     active: Option<Active>,
     completion: Option<Completion>,
+    #[cfg(target_os = "linux")]
+    channel: Option<OwnedChannel>,
 }
 enum Active {
     #[cfg(target_os = "linux")]
@@ -118,6 +128,8 @@ impl Producer {
         Self {
             active: Some(Active::Snapshot(snapshot)),
             completion: None,
+            #[cfg(target_os = "linux")]
+            channel: None,
         }
     }
     pub fn spawn_with_dependency(
@@ -140,6 +152,48 @@ impl Producer {
         dependency: Option<Arc<dyn Send + Sync>>,
         startup_timeout: Option<Duration>,
     ) -> Result<Self, String> {
+        Self::spawn_inner(
+            command,
+            route,
+            policy,
+            files,
+            dependency,
+            startup_timeout,
+            false,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)] // Explicit opt-in; no production caller until qualified.
+    pub(crate) fn spawn_with_owned_channel(
+        command: &mut Command,
+        route: crate::launch::CommandRoute,
+        policy: Policy,
+        files: [File; 2],
+        dependency: Option<Arc<dyn Send + Sync>>,
+        startup_timeout: Option<Duration>,
+        _helper: &std::path::Path,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(
+            command,
+            route,
+            policy,
+            files,
+            dependency,
+            startup_timeout,
+            true,
+        )
+    }
+
+    fn spawn_inner(
+        command: &mut Command,
+        route: crate::launch::CommandRoute,
+        policy: Policy,
+        files: [File; 2],
+        dependency: Option<Arc<dyn Send + Sync>>,
+        startup_timeout: Option<Duration>,
+        request_channel: bool,
+    ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
             // Privileged launchers may suppress forwarding a targeted SIGINT
@@ -153,22 +207,42 @@ impl Producer {
             {
                 return Err("invalid collector capture policy".into());
             }
+            let channel = if request_channel {
+                let (parent, child) = OwnedChannel::pair().map_err(|error| error.to_string())?;
+                command.stdin(child);
+                command.env(crate::process_gate::COLLECTOR_CHANNEL_STDIN, "1");
+                Some(parent)
+            } else {
+                command.stdin(std::process::Stdio::null());
+                command.env_remove(crate::process_gate::COLLECTOR_CHANNEL_STDIN);
+                None
+            };
             command
-                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            let gate = crate::process_gate::Admission::with_principal_control(
-                route
-                    .validate_gate(command)
-                    .map_err(|error| error.to_string())?,
-            )
-            .and_then(|admission| match startup_timeout {
-                Some(timeout) => admission.spawn_with_startup_timeout(timeout),
-                None => admission.spawn(),
-            })
-            .map_err(|error| error.to_string())?;
+            let gate = route.validate_gate(command).and_then(|validated| {
+                let admission = if request_channel {
+                    crate::process_gate::Admission::with_measured_principal_control(validated)
+                } else {
+                    crate::process_gate::Admission::with_principal_control(validated)
+                };
+                admission.and_then(|admission| match startup_timeout {
+                    Some(timeout) => admission.spawn_with_startup_timeout(timeout),
+                    None => admission.spawn(),
+                })
+            });
+            // Command retains configured Stdio after spawn, including on failure.
+            // Only the spawned guardian and its principal may keep the peer.
+            if request_channel {
+                command.stdin(std::process::Stdio::null());
+                command.env_remove(crate::process_gate::COLLECTOR_CHANNEL_STDIN);
+            }
+            let gate = gate.map_err(|error| error.to_string())?;
             let stopped = Arc::new(AtomicBool::new(false));
             let request = Arc::clone(&stopped);
+            let principal_state = Arc::new(AtomicU32::new(0));
+            let worker_principal_state = Arc::clone(&principal_state);
+            let measured_principal = request_channel;
             // Allocate the worker before it can resume this stopped guardian.
             // Failed spawn drops only the unadmitted gate into existing custody.
             let id = gate.id();
@@ -183,6 +257,7 @@ impl Producer {
                         policy,
                         &request,
                         dependency,
+                        (measured_principal, &worker_principal_state),
                         #[cfg(test)]
                         fault,
                     )
@@ -194,13 +269,23 @@ impl Producer {
                     stop: stopped,
                     handle: Some(handle),
                     policy,
+                    principal_state,
                 })),
                 completion: None,
+                channel,
             })
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (command, route, policy, files, dependency);
+            let _ = (
+                command,
+                route,
+                policy,
+                files,
+                dependency,
+                startup_timeout,
+                request_channel,
+            );
             Err("owned collector process capture requires Linux native gate supervision".into())
         }
     }
@@ -219,7 +304,107 @@ impl Producer {
         }
         Ok(None)
     }
+
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)] // Explicit opt-in; no production caller until qualified.
+    fn channel_available(&mut self) -> Result<(), String> {
+        if self.poll()?.is_some()
+            || matches!(self.active.as_ref(), Some(Active::Process(process)) if process.stop.load(Ordering::Acquire))
+        {
+            self.channel.take();
+            return Err("collector producer is stopped or stopping".into());
+        }
+        match self.active.as_ref() {
+            Some(Active::Process(process)) => match process.principal_state.load(Ordering::Acquire)
+            {
+                0 => return Err("collector principal admission is pending".into()),
+                1 => {
+                    self.channel.take();
+                    return Err("collector principal has exited".into());
+                }
+                _ => {}
+            },
+            #[cfg(test)]
+            Some(Active::Snapshot(_)) => return Err("collector channel is unavailable".into()),
+            None => return Err("collector channel is unavailable".into()),
+        }
+        self.channel
+            .as_ref()
+            .ok_or("collector channel is unavailable")?;
+        Ok(())
+    }
+
+    /// Nonblocking transport only; receipt does not prove event ordering or turn ownership.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub(crate) fn channel_write(&mut self, data: &[u8]) -> Result<usize, String> {
+        self.channel_available()?;
+        let result = self.channel.as_mut().expect("checked channel").write(data);
+        if self.channel_available().is_err() {
+            self.channel.take();
+            return Err("collector channel write outcome is ambiguous; channel closed and must not be retried".into());
+        }
+        match result {
+            Ok(count) => Ok(count),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(format!("collector channel write pending: {error}"))
+            }
+            Err(error) => {
+                self.channel.take();
+                Err(format!(
+                    "collector channel write failed; channel closed: {error}"
+                ))
+            }
+        }
+    }
+
+    /// Once the last boundary is acknowledged, forbid further writes before
+    /// waiting for the helper's terminal receipt. EOF alone is not a receipt.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub(crate) fn channel_close_writes(&mut self) -> Result<(), String> {
+        self.channel_available()?;
+        let result = self
+            .channel
+            .as_mut()
+            .expect("checked channel")
+            .close_writes();
+        if self.channel_available().is_err() {
+            self.channel.take();
+            return Err("collector channel close outcome is ambiguous; channel closed and must not be retried".into());
+        }
+        if let Err(error) = result {
+            self.channel.take();
+            return Err(format!(
+                "collector channel close failed; channel closed: {error}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub(crate) fn channel_read(&mut self, data: &mut [u8]) -> Result<usize, String> {
+        self.channel_available()?;
+        let result = self.channel.as_mut().expect("checked channel").read(data);
+        if self.channel_available().is_err() {
+            self.channel.take();
+            return Err("collector channel read outcome is ambiguous; channel closed and must not be retried".into());
+        }
+        match result {
+            Ok(count) => Ok(count),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(format!("collector channel read pending: {error}"))
+            }
+            Err(error) => {
+                self.channel.take();
+                Err(format!("collector channel read failed: {error}"))
+            }
+        }
+    }
     pub fn stop(&mut self) -> Completion {
+        #[cfg(target_os = "linux")]
+        self.channel.take();
         self.stop_before(Instant::now() + self.stop_budget())
     }
     pub fn request_stop(&self) {
@@ -259,6 +444,8 @@ impl Producer {
         deadline: Instant,
         owner: Option<Arc<crate::output_lock::OutputLock>>,
     ) -> Completion {
+        #[cfg(target_os = "linux")]
+        self.channel.take();
         if let Some(completion) = &self.completion {
             if let (Some(receipt), Some(owner)) = (&completion.custody_receipt, owner) {
                 super::retain_owner_until_custody(Arc::clone(receipt), Some(owner));
@@ -301,6 +488,8 @@ impl Producer {
         Self {
             active: None,
             completion: Some(completion),
+            #[cfg(target_os = "linux")]
+            channel: None,
         }
     }
     #[cfg(any(test, target_os = "linux"))]
@@ -324,6 +513,7 @@ struct Process {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<Completion>>,
     policy: Policy,
+    principal_state: Arc<AtomicU32>,
 }
 
 #[cfg(target_os = "linux")]
@@ -402,8 +592,10 @@ fn capture(
     policy: Policy,
     stop: &AtomicBool,
     dependency: Option<Arc<dyn Send + Sync>>,
+    principal: (bool, &AtomicU32),
     #[cfg(test)] fault: Option<Fault>,
 ) -> Completion {
+    let (measured_principal, principal_state) = principal;
     // A principal exit proves the collector itself is no longer producing.
     // Its gate must still publish quiescence before any raw capture is trusted,
     // but a guardian that lingers after that exit can otherwise consume the
@@ -429,7 +621,16 @@ fn capture(
         if stop.load(Ordering::Acquire) {
             return Err("collector cancelled before principal admission".into());
         }
-        gate.resume().map_err(|error| error.to_string())?;
+        if measured_principal {
+            let principal = gate.start_measured_principal().map_err(|error| error.to_string())?;
+            if stop.load(Ordering::Acquire) {
+                return Err("collector cancelled before principal admission".into());
+            }
+            gate.resume_measured_principal(principal).map_err(|error| error.to_string())?;
+            principal_state.store(principal, Ordering::Release);
+        } else {
+            gate.resume().map_err(|error| error.to_string())?;
+        }
         let mut lengths = [0, 0];
         let mut eof = [false; 2];
         let mut grace = None;
@@ -452,6 +653,9 @@ fn capture(
                     .refresh_principal_exit()
                     .map_err(|error| error.to_string())?
                     .map(|principal| principal.status());
+            }
+            if exit.is_some() {
+                principal_state.store(1, Ordering::Release);
             }
             if exit.is_some() && principal_exit_observed.is_none() {
                 principal_exit_observed = Some(Instant::now());
@@ -477,6 +681,9 @@ fn capture(
                     .refresh_principal_exit()
                     .map_err(|error| error.to_string())?
                     .map(|principal| principal.status());
+                if exit.is_some() {
+                    principal_state.store(1, Ordering::Release);
+                }
             }
             if drain.is_none() && grace.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err("collector graceful flush deadline exceeded; forced cancellation cannot prove complete capture".into());
@@ -549,6 +756,7 @@ fn capture(
             std::thread::sleep(Duration::from_millis(2));
         }
     })).unwrap_or_else(|_| Err("collector capture pump panicked; raw capture retained".into()));
+    principal_state.store(1, Ordering::Release);
     match outcome {
         Ok(()) => Completion {
             exit,
@@ -871,6 +1079,66 @@ mod tests {
             )
             .unwrap()
         }
+
+        fn spawn_channel(&self, script: &str) -> Producer {
+            let mut launch = crate::launch::ProcessLaunch::new("python3");
+            launch.arg("-I").arg("-S").arg("-u").arg("-c").arg(script);
+            let (mut command, route) = super::command(&mut launch).unwrap();
+            Producer::spawn_with_owned_channel(
+                &mut command,
+                route,
+                Policy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(Duration::from_secs(2)),
+                },
+                [
+                    File::create(self.path.join("stdout")).unwrap(),
+                    File::create(self.path.join("stderr")).unwrap(),
+                ],
+                None,
+                None,
+                &crate::tools::host_executable(Path::new("python3")).unwrap(),
+            )
+            .unwrap()
+        }
+
+        fn spawn_channel_launcher(&self, elevated: bool) -> Producer {
+            let runtime = super::super::snapshot::runtime().unwrap();
+            let python = crate::tools::host_executable(Path::new("python3")).unwrap();
+            let mut launch = if elevated {
+                let mut launch = crate::launch::ProcessLaunch::new("sudo");
+                launch.arg("-n").arg("--").arg(&runtime);
+                launch
+            } else {
+                crate::launch::ProcessLaunch::new(&runtime)
+            };
+            let script = "import os,sys,time\nf=int(sys.argv[-1]); assert sys.argv[-2]=='--boundary-fd' and f>=3\nassert os.read(0,1)==b''\nprint('READY',flush=True)\nassert os.read(f,1)==b'Q'\nos.write(f,b'R')\nassert os.read(f,1)==b''\nos.write(f,b'T')\nprint('TERMINAL',flush=True)\ntime.sleep(2)";
+            launch
+                .arg("__asb-collector-channel")
+                .arg(&python)
+                .arg("-I")
+                .arg("-S")
+                .arg("-u")
+                .arg("-c")
+                .arg(script);
+            let (mut command, route) = super::command(&mut launch).unwrap();
+            Producer::spawn_with_owned_channel(
+                &mut command,
+                route,
+                Policy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(Duration::from_secs(2)),
+                },
+                [
+                    File::create(self.path.join("stdout")).unwrap(),
+                    File::create(self.path.join("stderr")).unwrap(),
+                ],
+                None,
+                None,
+                &python,
+            )
+            .unwrap()
+        }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -895,6 +1163,188 @@ mod tests {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    #[test]
+    fn owned_channel_is_bound_to_admitted_collector_and_cancels() {
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn_channel(
+            "import os,signal,time\nprint('READY',flush=True)\nwhile True:\n b=os.read(0,1)\n if not b: break\n os.write(0,b.upper())\n",
+        );
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(5).any(|window| window == b"READY"))
+        });
+        assert_eq!(producer.channel_write(b"a").unwrap(), 1);
+        let mut reply = [0];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match producer.channel_read(&mut reply) {
+                Ok(1) => break,
+                Err(error) if error.contains("read pending") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => panic!("collector reply failed: {result:?}"),
+            }
+        }
+        assert_eq!(reply, *b"A");
+        producer.request_stop();
+        assert!(
+            producer
+                .channel_write(b"b")
+                .unwrap_err()
+                .contains("stopped or stopping")
+        );
+        producer.stop();
+        assert!(producer.channel_read(&mut reply).is_err());
+    }
+
+    #[test]
+    fn channel_is_not_available_for_unconfigured_or_exited_producers() {
+        let fixture = Fixture::new();
+        let mut plain = fixture.spawn("import time; time.sleep(30)", None, false);
+        assert!(plain.channel_write(b"x").is_err());
+        plain.stop();
+
+        let fixture = Fixture::new();
+        let mut exited = fixture.spawn_channel("print('EXITING',flush=True)");
+        until(|| exited.poll().is_ok_and(|result| result.is_some()));
+        assert!(exited.channel_write(b"x").is_err());
+    }
+
+    #[test]
+    fn terminal_write_error_invalidates_the_channel() {
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn_channel(
+            "import socket,time\ns=socket.socket(fileno=0)\ns.shutdown(socket.SHUT_RD)\nprint('READY',flush=True)\ntime.sleep(30)",
+        );
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(5).any(|window| window == b"READY"))
+        });
+        assert!(
+            producer
+                .channel_write(b"x")
+                .unwrap_err()
+                .contains("channel closed")
+        );
+        assert!(producer.channel.is_none());
+        assert!(producer.channel_write(b"x").is_err());
+        producer.stop();
+    }
+
+    #[test]
+    fn write_backpressure_keeps_the_channel_available() {
+        let fixture = Fixture::new();
+        let mut producer =
+            fixture.spawn_channel("import time\nprint('READY',flush=True)\ntime.sleep(30)");
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(5).any(|window| window == b"READY"))
+        });
+        let data = [0; 65536];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match producer.channel_write(&data) {
+                Ok(count) if count > 0 => {}
+                Err(error) if error.contains("write pending") => break,
+                result => panic!("unexpected channel write result: {result:?}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "channel did not apply backpressure"
+            );
+        }
+        assert!(producer.channel.is_some());
+        producer.stop();
+    }
+
+    #[test]
+    fn principal_closing_channel_releases_inherited_endpoints() {
+        let fixture = Fixture::new();
+        let mut launch = crate::launch::ProcessLaunch::new("python3");
+        launch
+            .arg("-I")
+            .arg("-S")
+            .arg("-u")
+            .arg("-c")
+            .arg("import os,time\nos.close(0)\nprint('CLOSED',flush=True)\ntime.sleep(30)");
+        let (mut command, route) = super::command(&mut launch).unwrap();
+        let mut producer = Producer::spawn_with_owned_channel(
+            &mut command,
+            route,
+            Policy {
+                stream_bytes: 1024 * 1024,
+                graceful: Some(Duration::from_secs(2)),
+            },
+            [
+                File::create(fixture.path.join("stdout")).unwrap(),
+                File::create(fixture.path.join("stderr")).unwrap(),
+            ],
+            None,
+            None,
+            &crate::tools::host_executable(Path::new("python3")).unwrap(),
+        )
+        .unwrap();
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(6).any(|window| window == b"CLOSED"))
+        });
+        // Keep the original Command alive to catch its retained Stdio copy.
+        let mut byte = [0];
+        assert_eq!(producer.channel_read(&mut byte).unwrap(), 0);
+        assert_eq!(
+            command.get_program(),
+            super::super::snapshot::runtime().unwrap()
+        );
+        producer.stop();
+    }
+
+    fn exercise_managed_launcher(elevated: bool) {
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn_channel_launcher(elevated);
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(5).any(|window| window == b"READY"))
+        });
+        assert_eq!(producer.channel_write(b"Q").unwrap(), 1);
+        let mut reply = [0];
+        read_managed_reply(&mut producer, &mut reply);
+        assert_eq!(reply, *b"R");
+        producer.channel_close_writes().unwrap();
+        read_managed_reply(&mut producer, &mut reply);
+        assert_eq!(reply, *b"T");
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(8).any(|window| window == b"TERMINAL"))
+        });
+        let completion = producer.stop();
+        assert!(completion.capture_complete, "{:?}", completion.error);
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+    }
+
+    fn read_managed_reply(producer: &mut Producer, reply: &mut [u8]) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match producer.channel_read(reply) {
+                Ok(1) => return,
+                Err(error) if error.contains("read pending") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => panic!("managed collector reply failed: {result:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn managed_guardian_launcher_uses_dedicated_channel() {
+        exercise_managed_launcher(false);
+    }
+
+    #[test]
+    #[ignore = "requires local passwordless sudo; run explicitly in a disposable environment"]
+    fn managed_guardian_sudo_launcher_uses_dedicated_channel() {
+        exercise_managed_launcher(true);
     }
 
     #[test]
@@ -929,10 +1379,12 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             handle: None,
             policy: long,
+            principal_state: Arc::new(AtomicU32::new(0)),
         };
         let producer = Producer {
             active: Some(Active::Process(process)),
             completion: None,
+            channel: None,
         };
         assert_eq!(producer.stop_budget(), Duration::from_secs(330));
     }

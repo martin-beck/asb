@@ -27,6 +27,8 @@ const TRACE_READY_FD: &str = "ASB_NATIVE_TRACE_READY_FD";
 #[cfg(target_os = "linux")]
 const MEASURE_PRINCIPAL: &str = "ASB_GATE_MEASURE_PRINCIPAL";
 #[cfg(target_os = "linux")]
+pub(crate) const COLLECTOR_CHANNEL_STDIN: &str = "ASB_GATE_COLLECTOR_CHANNEL_STDIN";
+#[cfg(target_os = "linux")]
 const WORKLOAD_CLEANUP: &str = "ASB_GATE_WORKLOAD_CLEANUP";
 
 #[cfg(target_os = "linux")]
@@ -341,6 +343,16 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         std::env::remove_var(MEASURE_PRINCIPAL)
     };
     #[cfg(target_os = "linux")]
+    let collector_channel_stdin = match std::env::var(COLLECTOR_CHANNEL_STDIN) {
+        Ok(value) if value == "1" && measured_principal => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => return std::process::ExitCode::from(2),
+    };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        std::env::remove_var(COLLECTOR_CHANNEL_STDIN)
+    };
+    #[cfg(target_os = "linux")]
     let workload_cleanup = match std::env::var(WORKLOAD_CLEANUP) {
         Ok(value) if value == "1" => true,
         Err(std::env::VarError::NotPresent) => false,
@@ -440,6 +452,11 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
             .then(|| prepare_trace_readiness(&mut command))
             .transpose()?;
         let mut child = command.spawn()?;
+        if collector_channel_stdin {
+            // The guardian must not keep the cooperative peer alive after the
+            // principal closes it; its stdin is not needed for supervision.
+            unsafe { libc::close(libc::STDIN_FILENO) };
+        }
         if measured_principal {
             wait_stopped(&mut child)?;
             control
