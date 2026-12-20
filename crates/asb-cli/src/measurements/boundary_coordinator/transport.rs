@@ -735,9 +735,7 @@ mod tests {
         assert_eq!(completions[0].1.guardian_cleanup_confirmed, Some(true));
         assert!(completions[0].1.exit.is_some_and(|status| status.success()));
         let capture = std::fs::read(root.join("stdout")).unwrap();
-        assert!(capture.len() >= 80);
-        let final_frame = &capture[capture.len() - 80..];
-        assert_eq!(u16::from_ne_bytes(final_frame[6..8].try_into().unwrap()), 3);
-        assert!(final_frame[32..72].iter().all(|byte| *byte == 0));
+        crate::measurements::producer::tests::validate_landlock_fixture_capture(&capture)
+            .expect("valid complete Landlock capture");
     }
 }
