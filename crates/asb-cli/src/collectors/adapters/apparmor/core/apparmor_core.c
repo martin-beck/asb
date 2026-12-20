@@ -664,7 +664,8 @@ int main(int argc, char **argv)
     if (emit(3, &total, sizeof(total)) || fflush(stdout)) goto io_failure;
     close_instance(&in);
     if (boundary.fd >= 0) close(boundary.fd);
-    return failed ? 1 : 0;
+    return failed || (boundary.fd >= 0 && (total.ring_drops || total.correlation_overflows ||
+        total.unmatched_entries || total.lifecycle_gaps || total.reader_truncations)) ? 1 : 0;
 io_failure:
     close_instance(&in);
     if (boundary.fd >= 0) close(boundary.fd);

@@ -93,7 +93,9 @@ def stop(sock, process):
         frames.append((kind, stdout[32:size]))
         stdout = stdout[size:]
     assert frames and frames[-1][0] == 3, stderr.decode(errors="replace")
-    return struct.unpack("=6Q", frames[-1][1])
+    receipt = struct.unpack("=6Q", frames[-1][1])
+    assert process.returncode == (1 if any(receipt[:5]) else 0), (process.returncode, receipt)
+    return receipt
 
 
 sock, process = start()
