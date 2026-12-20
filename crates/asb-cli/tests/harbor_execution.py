@@ -302,8 +302,8 @@ class HarborTests(unittest.TestCase):
         config = {"services": {"main": {"image": "official:latest", "container_name": "attempt"},
                                "sidecar": {"image": "sidecar:latest", "container_name": "attempt-sidecar"}}}
         classify = lambda output: subject.unavailable_prebuilt_image("up", output, config, "attempt")
-        self.assertTrue(classify("Error response from daemon: No such image: official:latest"))
-        self.assertTrue(classify("Error: container attempt-main-1: pull policy is never"))
+        self.assertFalse(classify("Error response from daemon: No such image: official:latest"))
+        self.assertFalse(classify("Error: container attempt-main-1: pull policy is never"))
         self.assertFalse(classify("Error response from daemon: No such image: sidecar:latest"))
         self.assertFalse(classify("Error: container attempt-sidecar-1: pull policy is never"))
         self.assertFalse(classify("Error response from daemon: No such image: unrelated:latest"))
@@ -312,10 +312,9 @@ class HarborTests(unittest.TestCase):
         self.assertFalse(classify("Error: No such image: sidecar:latest; official:latest unavailable"))
         self.assertFalse(classify("Error: container attempt: No such image: unrelated:latest"))
         self.assertFalse(classify("Error: container attempt: pull access denied for sidecar:latest"))
-        self.assertTrue(classify("Error response from daemon: No such image: official:latest"))
         self.assertFalse(classify("Error: no matching manifest for sidecar:latest (official:latest)"))
         self.assertFalse(classify("Error: no matching manifest for sidecar:latest"))
-        self.assertTrue(classify("Error: no matching manifest for official:latest"))
+        self.assertFalse(classify("Error: no matching manifest for official:latest"))
         self.assertFalse(classify("Error: no matching manifest for unrelated:latest; official:latest unavailable"))
         shared = {"services": {"main": {"image": "shared:latest"}, "sidecar": {"image": "shared:latest"}}}
         self.assertFalse(subject.unavailable_prebuilt_image("up", "Error: No such image: shared:latest", shared))
@@ -334,7 +333,7 @@ class HarborTests(unittest.TestCase):
             for output in (main_missing + "\n" + sidecar, sidecar + "\n" + main_missing):
                 with self.subTest(output=output):
                     self.assertFalse(subject.unavailable_prebuilt_image("up", output, config, "attempt"))
-        self.assertTrue(subject.unavailable_prebuilt_image(
+        self.assertFalse(subject.unavailable_prebuilt_image(
             "up", main_missing + "\nError: pull access denied for main:latest", config, "attempt"))
         self.assertFalse(subject.unavailable_prebuilt_image(
             "up", main_missing + "\nError: attempt-sidecar-1: pull policy is never", config, "attempt"))
@@ -343,8 +342,11 @@ class HarborTests(unittest.TestCase):
             config, "attempt"))
         self.assertFalse(subject.unavailable_prebuilt_image(
             "up", main_missing + "\nError: no matching manifest for linux/arm64/v8", config, "attempt"))
-        self.assertTrue(subject.unavailable_prebuilt_image(
+        self.assertFalse(subject.unavailable_prebuilt_image(
             "up", main_missing + "\nError: attempt-main-1: no matching manifest for linux/arm64/v8",
+            config, "attempt"))
+        self.assertFalse(subject.unavailable_prebuilt_image(
+            "up", main_missing + "\nError: failed to resolve reference other:latest, main:latest",
             config, "attempt"))
         for diagnostic in ("pull policy is never", "failed to authorize", "manifest unknown",
                            "failed to resolve reference", "toomanyrequests"):
@@ -355,7 +357,7 @@ class HarborTests(unittest.TestCase):
                     "up", main_missing + "; " + diagnostic, config, "attempt"))
                 self.assertFalse(subject.unavailable_prebuilt_image(
                     "up", main_missing + "\n" + diagnostic, config, "attempt"))
-                self.assertTrue(subject.unavailable_prebuilt_image(
+                self.assertFalse(subject.unavailable_prebuilt_image(
                     "up", main_missing + "\nError: attempt-main-1: " + diagnostic, config, "attempt"))
                 self.assertFalse(subject.unavailable_prebuilt_image(
                     "up", main_missing + "\nError: attempt-sidecar-1: " + diagnostic, config, "attempt"))
@@ -367,7 +369,7 @@ class HarborTests(unittest.TestCase):
         self.assertTrue(subject.unavailable_prebuilt_image("up", diagnostic, single))
         self.assertFalse(subject.unavailable_prebuilt_image("up", diagnostic, multi))
         self.assertFalse(subject.unavailable_prebuilt_image("up", diagnostic + "; other:latest failed", multi))
-        self.assertTrue(subject.unavailable_prebuilt_image("up", "Error: attempt-main-1: " + diagnostic,
+        self.assertFalse(subject.unavailable_prebuilt_image("up", "Error: attempt-main-1: " + diagnostic,
                                                          multi, "attempt"))
         self.assertFalse(subject.unavailable_prebuilt_image("up", "Error: attempt-sidecar-1: " + diagnostic,
                                                           multi, "attempt"))
@@ -380,7 +382,7 @@ class HarborTests(unittest.TestCase):
         self.assertFalse(classify({"main": {"image": "myapp:v2"}}))
         self.assertFalse(classify({"main": {"image": "other:latest"}, "sidecar": {"image": "myapp:latest"}}))
         self.assertFalse(classify({"main": {"image": "myapp:latest"}, "sidecar": {"image": "myapp"}}))
-        self.assertTrue(classify({"main": {"image": "myapp:latest"}, "sidecar": {"image": "other:latest"}}))
+        self.assertFalse(classify({"main": {"image": "myapp:latest"}, "sidecar": {"image": "other:latest"}}))
 
     def test_prebuilt_success_and_native_source_build_failure_are_distinct(self):
         with tempfile.TemporaryDirectory() as directory:

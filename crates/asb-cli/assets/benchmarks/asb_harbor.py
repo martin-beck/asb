@@ -68,6 +68,10 @@ def unavailable_prebuilt_image(command, output, config=None, attempt=None):
     services = config.get("services", {}) if isinstance(config, dict) else {}
     if not isinstance(services, dict) or "main" not in services:
         return False
+    # Compose diagnostics can mention multiple images without identifying
+    # which one caused the failure. Never rebuild main for a sidecar error.
+    if len(services) != 1:
+        return False
     main = services["main"]
     image = main.get("image") if isinstance(main, dict) else None
     if not isinstance(image, str) or not image:
@@ -79,33 +83,6 @@ def unavailable_prebuilt_image(command, output, config=None, attempt=None):
         "does not provide the specified platform", "pull policy is never",
     ])]
     failures = "\n".join(lines)
-    if len(services) > 1:
-        reasons = ("pull access denied", "manifest unknown", "failed to resolve reference",
-                   "failed to authorize", "no matching manifest", "toomanyrequests",
-                   "does not provide the specified platform", "pull policy is never",
-                   "no such image:")
-        for line in lines:
-            for segment in line.split(";"):
-                if not any(reason in segment for reason in reasons):
-                    continue
-                names = set()
-                for name, service in services.items():
-                    if not isinstance(service, dict):
-                        continue
-                    for value in (service.get("image"), service.get("container_name"),
-                                  attempt + "-" + name + "-1" if attempt else None):
-                        if not isinstance(value, str) or not value:
-                            continue
-                        value = value.lower()
-                        if re.search(r"(?<![a-z0-9._/-])" + re.escape(value) +
-                                     r"(?![a-z0-9._/-])", segment):
-                            names.add(name)
-                        elif value.endswith(":latest") and "pull access denied for " in segment:
-                            if re.search(r"pull access denied for\s+" + re.escape(value[:-7]) +
-                                         r"(?=[\s,;.]|$)", segment):
-                                names.add(name)
-                if names != {"main"}:
-                    return False
     def named(value):
         if not isinstance(value, str) or not value:
             return False
