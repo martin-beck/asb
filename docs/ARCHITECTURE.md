@@ -18,6 +18,10 @@ crash), malformed markers, or a mismatch is published as unavailable; partial
 but valid marker streams retain their explicit incomplete and loss fields.
 Marker publication is best-effort; a publication failure emits a warning and
 leaves this optional evidence unavailable without failing turn measurements.
+OpenCode emits the same bounded schema from root-session plugin callbacks;
+its running tool state, not pending, starts an observed tool marker. Missing
+running updates or delegated sessions leave that flat marker stream incomplete.
+OpenCode callback counts do not qualify Pi's provisional Landlock epoch stream.
 
 Landlock CO-RE observations retain the distinction between direct
 implementation hooks and optional generic security-dispatcher fallback probes.
@@ -1645,7 +1649,13 @@ to Harbor. Neither SDK chooses an agent/provider/model. Both consume the same
 generic guest execution contract as SWE-bench, with attempt-scoped teardown
 and original environment-definition baseline evidence. A missing prebuilt
 Harbor image can fall back to its original task Dockerfile within the same
-preparation time budget. Temporary SDK overlays stay in the attempt directory;
+preparation time budget. For local-tool replay the generated Compose services
+set the Compose pull policy to never, disable network access for Dockerfile
+`RUN` instructions, and disable forced base-image refreshes. Unsupported
+external build contexts and caches are rejected. Docker's daemon or builder can
+still fetch a missing base image or other build inputs, and these settings do
+not prove all workload phases offline; material compatibility is checked
+separately. Temporary SDK overlays stay in the attempt directory;
 no global image/build pruning or host service changes are performed.
 Selected-client bootstrap comes from the installer recipe and owning tool
 adapter's declared distribution assets. The host prefetches verified archives

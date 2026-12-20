@@ -116,6 +116,11 @@ struct integrity {
     __u64 lifecycle_causes;
 };
 
+/* Optional userspace-invoked marker. It shares the event ring but does not
+ * gate hooks or establish causal turn ownership. */
+struct boundary_control { __u64 sequence; };
+struct boundary_marker { __u64 kind; __u64 sequence; };
+
 #define LIFECYCLE_IDENTITY_MISMATCH (1ULL << 0)
 #define LIFECYCLE_FORK_MISSING_START (1ULL << 1)
 #define LIFECYCLE_FORK_MAP_UPDATE (1ULL << 2)
@@ -133,6 +138,18 @@ struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 32768); __type(key
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 65536); __type(key, struct pending_key); __type(value, struct pending); } inflight SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u64); __type(value, struct file_owner); } file_owners SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct integrity); } integrity SEC(".maps");
+
+SEC("syscall")
+int landlock_boundary_marker(struct boundary_control *ctx)
+{
+    if (!ctx->sequence) return 1;
+    struct boundary_marker *marker = bpf_ringbuf_reserve(&events, sizeof(*marker), 0);
+    if (!marker) return 2;
+    marker->kind = 0x4153424dULL;
+    marker->sequence = ctx->sequence;
+    bpf_ringbuf_submit(marker, 0);
+    return 0;
+}
 
 static __always_inline struct integrity *receipt(void)
 {

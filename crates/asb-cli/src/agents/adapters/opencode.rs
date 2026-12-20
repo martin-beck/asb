@@ -821,6 +821,7 @@ fn verify_native_snapshot(
 fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
     let mut artifacts = AgentArtifacts::default();
     if let Some(document) = context.frozen.document("opencode-turns.json") {
+        artifacts.semantic_markers = semantic_markers(document);
         match turn_summary(document) {
             Ok((boundaries, operations)) => {
                 artifacts.steps = Some(boundaries.total_turns);
@@ -868,6 +869,18 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
         }
     }
     artifacts
+}
+
+fn semantic_markers(
+    document: &serde_json::Value,
+) -> Option<crate::measurements::turns::SemanticMarkers> {
+    let value = document.get("semantic_markers")?;
+    if value.get("source")?.as_str()? != "opencode-plugin-lifecycle-v1" {
+        return None;
+    }
+    serde_json::from_value::<crate::measurements::turns::SemanticMarkers>(value.clone())
+        .ok()
+        .filter(|markers| markers.valid())
 }
 
 fn turn_summary(
@@ -960,6 +973,21 @@ fn config(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn marker_handoff_accepts_only_valid_opencode_evidence() {
+        let mut document = serde_json::json!({"semantic_markers":{
+            "schema_version":1,"source":"opencode-plugin-lifecycle-v1","completed":true,
+            "observed_sequences":2,"overflow":false,"anomaly_count":0,"active_tools":0,
+            "markers":[{"sequence":1,"kind":"turn-start","turn":1},
+                       {"sequence":2,"kind":"turn-end","turn":1}]}});
+        assert!(super::semantic_markers(&document).is_some());
+        document["semantic_markers"]["source"] = "pi-extension-lifecycle-v1".into();
+        assert!(super::semantic_markers(&document).is_none());
+        document["semantic_markers"]["source"] = "opencode-plugin-lifecycle-v1".into();
+        document["semantic_markers"]["markers"][1]["turn"] = 2.into();
+        assert!(super::semantic_markers(&document).is_none());
+    }
+
     #[test]
     fn turn_observer_validates_root_steps_and_incomplete_streams() {
         let script =

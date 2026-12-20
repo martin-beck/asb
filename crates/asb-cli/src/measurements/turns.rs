@@ -1185,6 +1185,11 @@ impl SemanticMarkers {
         if !self.valid() || !self.completed {
             return None;
         }
+        // The OpenCode observer has no synchronized kernel marker producer.
+        // Its callback count cannot qualify Pi's provisional epoch stream.
+        if self.source != "pi-extension-lifecycle-v1" {
+            return None;
+        }
         let count = self
             .markers
             .iter()
@@ -1206,21 +1211,37 @@ impl SemanticMarkers {
             "tool-end-missing-id",
             "tool-end-without-start",
             "tool-end-outside-origin-turn",
+            "tool-end-without-running",
+            "tool-state-regression",
+            "tool-identity-changed",
+            "invalid-session-lifecycle",
         ];
         if self.schema_version != 1
-            || self.source != "pi-extension-lifecycle-v1"
+            || !matches!(
+                self.source.as_str(),
+                "pi-extension-lifecycle-v1" | "opencode-plugin-lifecycle-v1"
+            )
             || self.markers.len() > 4096
             || self.active_tools > 64
             || self.observed_sequences < self.markers.len() as u64
             || self.overflow != (self.observed_sequences > self.markers.len() as u64)
-            || self.completed
-                != (self.anomaly_count == 0
+            || (self.completed
+                && !(self.anomaly_count == 0
                     && self.active_tools == 0
                     && !self.overflow
                     && self
                         .markers
                         .last()
-                        .is_some_and(|marker| marker.kind == "turn-end"))
+                        .is_some_and(|marker| marker.kind == "turn-end")))
+            || (self.source == "pi-extension-lifecycle-v1"
+                && !self.completed
+                && self.anomaly_count == 0
+                && self.active_tools == 0
+                && !self.overflow
+                && self
+                    .markers
+                    .last()
+                    .is_some_and(|marker| marker.kind == "turn-end"))
         {
             return false;
         }
@@ -2195,6 +2216,14 @@ mod tests {
         let valid = parse(&value);
         assert!(valid.valid());
         assert_eq!(valid.completed_turn_count(), Some(2));
+        let mut opencode = value.clone();
+        opencode["source"] = "opencode-plugin-lifecycle-v1".into();
+        assert!(parse(&opencode).valid());
+        assert_eq!(parse(&opencode).completed_turn_count(), None);
+        opencode["completed"] = false.into();
+        assert!(parse(&opencode).valid()); // terminal session observation may be missing
+        opencode["source"] = "unknown-source".into();
+        assert!(!parse(&opencode).valid());
         let mut turns = boundaries();
         turns.turns[0].tool_calls = Some(1);
         turns.turns[1].tool_calls = Some(0);

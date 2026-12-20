@@ -30,6 +30,22 @@ qualify executed tools, arbitrary CLI options, recording or replay. It disables
 automatic compaction in both fixture runs to avoid unrelated provider calls.
 Setting `ASB_TEST_PI_FAIL_BEFORE_ACK=1` exercises fixture cleanup after a
 deliberate pre-acknowledgement failure; that invocation exits unsuccessfully.
+The opt-in `pi-sdk-boundary-prototype.mjs` adds an attempt-correlated Unix
+socket handshake to the SDK prototype, with strict request ordering and
+cancellation. `node crates/asb-cli/tests/pi_sdk_boundary_prototype.mjs` tests
+its framing and failure paths. Set `ASB_TEST_PI_SOCKET=1` for the installed SDK
+fixture above to exercise the socket with the actual Pi loop and local mock.
+Also set `ASB_TEST_PI_CLOSE_BEFORE_ACK=1` to exercise peer disconnection before
+the first provider request against the installed SDK.
+Each boundary opens a new Pi-to-coordinator connection; this is not the
+persistent collector channel and needs a lifecycle-aware coordinator adapter.
+The client sends one request and half-closes its write side; the coordinator
+must send exactly one acknowledgement and then close its write side. EOF,
+not an elapsed timeout, marks the complete acknowledgement frame. A stalled
+peer still requires caller cancellation.
+The peer is only a fixture, not a collector; acknowledgement does not prove
+kernel quiescence, event attribution, or descendant completion. This remains
+unwired from production. Cancellation is required to interrupt a silent peer.
 
 The test-only `measurements::boundary_coordinator` model exercises ordered,
 per-attempt acknowledgements from a fixed collector set without a clock. It
@@ -40,7 +56,7 @@ callback quiescence nor causal turn ownership. Run its tests with
 
 On Unix, the same test-only module includes an experimental fixed-frame,
 collector-bound socket driver with explicit cancellation and closure handling.
-It neither launches collectors nor proves marker provenance. Its collector
+It does not itself launch collectors or prove marker provenance. Its collector
 frames differ from the separate proposed ASEP epoch frames; production use
 requires a reviewed translation or a unified protocol, a real lifecycle gate,
 and independent qualification. It does not replace existing measurements.
@@ -52,7 +68,14 @@ ownership. Neither the bridge nor the socket driver is a production path.
 An additional test-only session negotiation fixture checks that the requested
 channel names match the session's negotiated adapter and producer records.
 Those records alone do not prove a producer is live, ready, or owns a channel;
-real lifecycle custody and same-ring provenance remain unimplemented.
+session negotiation is not yet connected to the supervised producer path.
+The test-only driver can also own supervised producer channels and exercise
+ordered requests, partial replies, half-close, EOF and producer settlement.
+Run the ignored `managed_real_landlock_coordinator_handshake` test only in a
+disposable BPF-capable guest with the helper, object and fixture-root environment
+variables documented in `LANDLOCK_ANALYSIS.md`. Matching acknowledgements remain
+peer assertions, not a proof of causal attribution or kernel quiescence. This
+path is not connected to normal benchmark execution.
 
 Pi turn-operation evidence includes bounded aggregate proxy-join diagnostics:
 key availability, input and duplicate counts, and assigned totals. It contains
@@ -66,6 +89,9 @@ from Pi lifecycle callbacks. `agents::adapters::pi::tests::pi_semantic_markers`
 exercises concurrent calls, missing or duplicate events, overflow and privacy
 without an online provider. The markers describe callback order only; they do
 not synchronize a collector or establish kernel-event causality.
+`agents::adapters::opencode::tests::turn_observer_validates_root_steps_and_incomplete_streams`
+also exercises OpenCode's pending/running/terminal updates, overlapping calls,
+missing starts, repeated updates, delegated sessions, and marker privacy.
 
 Snapshot replay writes bounded, best-effort boundary progress to its private
 supervisor stderr: an ordinal and freeze/apply/thaw phases with monotonic
@@ -167,9 +193,15 @@ For a Terminal-Bench Harbor task, a prebuilt image that Docker reports as
 unavailable for the native platform falls back to the unchanged official task
 Dockerfile when one exists. The result retains `original-source-build-fallback`
 and the actual image identity; it is not the published prebuilt image. ASB
-does not enable CPU emulation, and source builds still need a working Docker
-build network. `harbor_execution.py` tests the real Compose error classification,
-fallback budget, and failure paths without a live daemon.
+does not enable CPU emulation. During local-tool replay the generated Compose
+configuration sets the Compose image pull policy to never, disables networking
+for Dockerfile `RUN` instructions, and disables forced base-image refreshes.
+The Docker daemon or builder can still fetch missing base images or other build
+inputs, so these controls do not establish offline preparation or prove the
+entire workload lifecycle is offline. Normal and recording builds keep their
+original network settings. The
+`harbor_execution.py` tests cover the Compose policy, fallback budget, and
+failure paths without a live daemon.
 
 [Agent turn measurements](AGENT_TURN_MEASUREMENTS.md) describes the lifecycle
 markers, collector attribution rules, namespace evidence, coverage and separate
