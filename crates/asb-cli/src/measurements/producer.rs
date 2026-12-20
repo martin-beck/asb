@@ -159,7 +159,7 @@ impl Producer {
             files,
             dependency,
             startup_timeout,
-            None,
+            false,
         )
     }
 
@@ -172,7 +172,7 @@ impl Producer {
         files: [File; 2],
         dependency: Option<Arc<dyn Send + Sync>>,
         startup_timeout: Option<Duration>,
-        expected_helper: &std::path::Path,
+        _helper: &std::path::Path,
     ) -> Result<Self, String> {
         Self::spawn_inner(
             command,
@@ -181,7 +181,7 @@ impl Producer {
             files,
             dependency,
             startup_timeout,
-            Some(expected_helper),
+            true,
         )
     }
 
@@ -192,7 +192,7 @@ impl Producer {
         files: [File; 2],
         dependency: Option<Arc<dyn Send + Sync>>,
         startup_timeout: Option<Duration>,
-        expected_helper: Option<&std::path::Path>,
+        request_channel: bool,
     ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
@@ -207,9 +207,8 @@ impl Producer {
             {
                 return Err("invalid collector capture policy".into());
             }
-            let channel = if let Some(expected_helper) = expected_helper {
-                let (parent, child) =
-                    OwnedChannel::pair(expected_helper).map_err(|error| error.to_string())?;
+            let channel = if request_channel {
+                let (parent, child) = OwnedChannel::pair().map_err(|error| error.to_string())?;
                 command.stdin(child);
                 Some(parent)
             } else {
@@ -222,7 +221,7 @@ impl Producer {
             let validated = route
                 .validate_gate(command)
                 .map_err(|error| error.to_string())?;
-            let admission = if expected_helper.is_some() {
+            let admission = if request_channel {
                 crate::process_gate::Admission::with_measured_principal_control(validated)
             } else {
                 crate::process_gate::Admission::with_principal_control(validated)
@@ -237,7 +236,7 @@ impl Producer {
             let request = Arc::clone(&stopped);
             let principal_state = Arc::new(AtomicU32::new(0));
             let worker_principal_state = Arc::clone(&principal_state);
-            let measured_principal = expected_helper.is_some();
+            let measured_principal = request_channel;
             // Allocate the worker before it can resume this stopped guardian.
             // Failed spawn drops only the unadmitted gate into existing custody.
             let id = gate.id();
@@ -279,7 +278,7 @@ impl Producer {
                 files,
                 dependency,
                 startup_timeout,
-                expected_helper,
+                request_channel,
             );
             Err("owned collector process capture requires Linux native gate supervision".into())
         }
@@ -1207,25 +1206,31 @@ mod tests {
         });
         assert_eq!(producer.channel_write(b"Q").unwrap(), 1);
         let mut reply = [0];
+        read_managed_reply(&mut producer, &mut reply);
+        assert_eq!(reply, *b"R");
+        producer.channel_close_writes().unwrap();
+        read_managed_reply(&mut producer, &mut reply);
+        assert_eq!(reply, *b"T");
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(8).any(|window| window == b"TERMINAL"))
+        });
+        let completion = producer.stop();
+        assert!(completion.capture_complete, "{:?}", completion.error);
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+    }
+
+    fn read_managed_reply(producer: &mut Producer, reply: &mut [u8]) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match producer.channel_read(&mut reply) {
-                Ok(1) => break,
+            match producer.channel_read(reply) {
+                Ok(1) => return,
                 Err(error) if error.contains("read pending") && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 result => panic!("managed collector reply failed: {result:?}"),
             }
         }
-        assert_eq!(reply, *b"R");
-        producer.channel_close_writes().unwrap();
-        until(|| matches!(producer.channel_read(&mut reply), Ok(1)));
-        assert_eq!(reply, *b"T");
-        until(|| {
-            std::fs::read(fixture.path.join("stdout"))
-                .is_ok_and(|data| data.windows(8).any(|window| window == b"TERMINAL"))
-        });
-        producer.stop();
     }
 
     #[test]
