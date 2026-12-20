@@ -346,6 +346,19 @@ class HarborTests(unittest.TestCase):
         self.assertTrue(subject.unavailable_prebuilt_image(
             "up", main_missing + "\nError: attempt-main-1: no matching manifest for linux/arm64/v8",
             config, "attempt"))
+        for diagnostic in ("pull policy is never", "failed to authorize", "manifest unknown",
+                           "failed to resolve reference", "toomanyrequests"):
+            with self.subTest(diagnostic=diagnostic):
+                self.assertFalse(subject.unavailable_prebuilt_image(
+                    "up", main_missing + "\nError: " + diagnostic, config, "attempt"))
+                self.assertFalse(subject.unavailable_prebuilt_image(
+                    "up", main_missing + "; " + diagnostic, config, "attempt"))
+                self.assertFalse(subject.unavailable_prebuilt_image(
+                    "up", main_missing + "\n" + diagnostic, config, "attempt"))
+                self.assertTrue(subject.unavailable_prebuilt_image(
+                    "up", main_missing + "\nError: attempt-main-1: " + diagnostic, config, "attempt"))
+                self.assertFalse(subject.unavailable_prebuilt_image(
+                    "up", main_missing + "\nError: attempt-sidecar-1: " + diagnostic, config, "attempt"))
 
     def test_platform_manifest_errors_are_not_mistaken_for_image_names(self):
         single = {"services": {"main": {"image": "myapp:latest"}}}

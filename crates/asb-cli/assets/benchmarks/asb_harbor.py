@@ -80,18 +80,31 @@ def unavailable_prebuilt_image(command, output, config=None, attempt=None):
     ])]
     failures = "\n".join(lines)
     if len(services) > 1:
+        reasons = ("pull access denied", "manifest unknown", "failed to resolve reference",
+                   "failed to authorize", "no matching manifest", "toomanyrequests",
+                   "does not provide the specified platform", "pull policy is never",
+                   "no such image:")
         for line in lines:
-            if "no matching manifest for " not in line:
-                continue
-            if re.search(r"no matching manifest for\s+(?:linux|windows|darwin)/", line):
-                service_names = [name for name, service in services.items()
-                    if isinstance(service, dict) and any(
-                        value and re.search(r"(?<![a-z0-9._/-])" + re.escape(value.lower()) +
-                                            r"(?![a-z0-9._/-])", line)
-                        for value in (service.get("image"), service.get("container_name"),
-                                      attempt + "-" + name + "-1" if attempt else None)
-                        if isinstance(value, str))]
-                if service_names != ["main"]:
+            for segment in line.split(";"):
+                if not any(reason in segment for reason in reasons):
+                    continue
+                names = set()
+                for name, service in services.items():
+                    if not isinstance(service, dict):
+                        continue
+                    for value in (service.get("image"), service.get("container_name"),
+                                  attempt + "-" + name + "-1" if attempt else None):
+                        if not isinstance(value, str) or not value:
+                            continue
+                        value = value.lower()
+                        if re.search(r"(?<![a-z0-9._/-])" + re.escape(value) +
+                                     r"(?![a-z0-9._/-])", segment):
+                            names.add(name)
+                        elif value.endswith(":latest") and "pull access denied for " in segment:
+                            if re.search(r"pull access denied for\s+" + re.escape(value[:-7]) +
+                                         r"(?=[\s,;.]|$)", segment):
+                                names.add(name)
+                if names != {"main"}:
                     return False
     def named(value):
         if not isinstance(value, str) or not value:
