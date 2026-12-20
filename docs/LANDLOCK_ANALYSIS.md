@@ -412,9 +412,12 @@ the proposed managed launcher and real helper in a disposable KVM guest. Set
 `ASB_TEST_COLLECTOR_FIXTURE_ROOT` to guest-local paths and run the test with
 `--ignored`. It uses passwordless sudo by default; `ASB_TEST_LANDLOCK_DIRECT`
 selects direct execution and requires equivalent BPF privileges. The current
-owner cannot inspect a root helper's `/proc/PID/exe` on the tested guest, so
-the sudo test currently fails closed before completing the handshake. This
-fixture is not production integration or attribution evidence.
+fixture requires ordered matching acknowledgements, a complete framed capture
+with all hook receipts and zero loss counters, successful producer exit, and
+guardian cleanup. Markers are consumed by the helper and are not retained in
+the capture: matching acknowledgements demonstrate the helper observed them,
+not an independently verifiable marker trace. This fixture is not production
+integration or attribution evidence.
 
 #### Proposed acknowledged admission epochs
 

@@ -1349,6 +1349,95 @@ mod tests {
         exercise_managed_launcher(true);
     }
 
+    fn validate_landlock_fixture_capture(capture: &[u8]) -> Result<(), &'static str> {
+        let mut offset = 0usize;
+        let mut sequence = 1u64;
+        let mut hooks = 0u16;
+        let mut finished = false;
+        while offset < capture.len() {
+            let header = capture.get(offset..offset + 32).ok_or("truncated header")?;
+            let u16_at = |at| u16::from_ne_bytes(header[at..at + 2].try_into().unwrap());
+            let u32_at = |at| u32::from_ne_bytes(header[at..at + 4].try_into().unwrap());
+            let u64_at = |at| u64::from_ne_bytes(header[at..at + 8].try_into().unwrap());
+            if u32_at(0) != 0x4153_4c4c
+                || u16_at(4) != 2
+                || u32_at(12) != 0
+                || u64_at(16) != sequence
+                || u64_at(24) == 0
+                || finished
+            {
+                return Err("invalid capture header or frame order");
+            }
+            let length = usize::try_from(u32_at(8)).map_err(|_| "invalid frame length")?;
+            let end = offset.checked_add(length).ok_or("frame length overflow")?;
+            if length < 32 || end > capture.len() {
+                return Err("truncated frame");
+            }
+            let body = &capture[offset + 32..end];
+            match u16_at(6) {
+                1 if sequence == 1 && body.is_empty() => {}
+                4 if sequence > 1 && hooks < 33 && body.len() == 8 => {
+                    hooks += 1;
+                    let id = u16::from_ne_bytes(body[..2].try_into().unwrap());
+                    if id != hooks || !matches!(body[2], 1 | 2) {
+                        return Err("invalid hook receipt");
+                    }
+                }
+                2 if hooks == 33 && body.len() == 88 => {}
+                3 if hooks == 33 && body.len() == 48 => {
+                    if body[..40]
+                        .chunks_exact(8)
+                        .any(|counter| u64::from_ne_bytes(counter.try_into().unwrap()) != 0)
+                    {
+                        return Err("nonzero final integrity counter");
+                    }
+                    finished = true;
+                }
+                _ => return Err("invalid capture frame"),
+            }
+            offset = end;
+            sequence += 1;
+        }
+        if !finished {
+            return Err("missing final receipt");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn landlock_fixture_rejects_lost_or_malformed_capture() {
+        let mut capture = Vec::new();
+        let mut append = |kind: u16, body: &[u8], sequence: u64| {
+            capture.extend_from_slice(&0x4153_4c4cu32.to_ne_bytes());
+            capture.extend_from_slice(&2u16.to_ne_bytes());
+            capture.extend_from_slice(&kind.to_ne_bytes());
+            capture.extend_from_slice(&(32u32 + body.len() as u32).to_ne_bytes());
+            capture.extend_from_slice(&0u32.to_ne_bytes());
+            capture.extend_from_slice(&sequence.to_ne_bytes());
+            capture.extend_from_slice(&1u64.to_ne_bytes());
+            capture.extend_from_slice(body);
+        };
+        append(1, &[], 1);
+        for id in 1u16..=33 {
+            let mut receipt = [0u8; 8];
+            receipt[..2].copy_from_slice(&id.to_ne_bytes());
+            receipt[2] = 1;
+            append(4, &receipt, u64::from(id) + 1);
+        }
+        append(3, &[0; 48], 35);
+        assert!(validate_landlock_fixture_capture(&capture).is_ok());
+        for index in 0..5 {
+            let mut lost = capture.clone();
+            let at = lost.len() - 48 + index * 8;
+            lost[at] = 1;
+            assert!(validate_landlock_fixture_capture(&lost).is_err());
+        }
+        assert!(validate_landlock_fixture_capture(&capture[..capture.len() - 1]).is_err());
+        let mut duplicate = capture.clone();
+        duplicate[32 + 16] = 1;
+        assert!(validate_landlock_fixture_capture(&duplicate).is_err());
+    }
+
     #[test]
     #[ignore = "requires a disposable Linux KVM guest, real Landlock helper/object, and passwordless sudo"]
     fn managed_real_landlock_boundary_channel() {
@@ -1434,14 +1523,15 @@ mod tests {
         }
         let completion = producer.stop();
         assert!(completion.capture_complete, "{:?}", completion.error);
-        let capture = std::fs::read(fixture.path.join("stdout")).unwrap();
-        assert!(capture.len() >= 80);
-        let final_frame = &capture[capture.len() - 80..];
-        assert_eq!(u16::from_ne_bytes(final_frame[6..8].try_into().unwrap()), 3);
-        assert_eq!(
-            u64::from_ne_bytes(final_frame[64..72].try_into().unwrap()),
-            0
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+        assert!(
+            completion.exit.is_some_and(|status| status.success()),
+            "{:?}",
+            completion.exit
         );
+        assert_eq!(completion.stop_preceded_terminal_observation, Some(true));
+        let capture = std::fs::read(fixture.path.join("stdout")).unwrap();
+        validate_landlock_fixture_capture(&capture).expect("valid complete Landlock capture");
     }
 
     #[test]
