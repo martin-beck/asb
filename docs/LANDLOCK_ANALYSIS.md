@@ -418,6 +418,19 @@ The unprivileged boundary fixture runs in normal CI against the helper's actual
 parser, callback and socket protocol with stubbed marker and integrity calls; it
 does not validate BPF attachment, kernel ring behavior, or agent integration.
 
+The ignored `managed_real_landlock_boundary_channel` producer test exercises
+the proposed managed launcher and real helper in a disposable KVM guest. Set
+`ASB_TEST_LANDLOCK_HELPER`, `ASB_TEST_LANDLOCK_OBJECT`, and
+`ASB_TEST_COLLECTOR_FIXTURE_ROOT` to guest-local paths and run the test with
+`--ignored`. It uses passwordless sudo by default; `ASB_TEST_LANDLOCK_DIRECT`
+selects direct execution and requires equivalent BPF privileges. The current
+fixture requires ordered matching acknowledgements, a complete framed capture
+with all hook receipts and zero loss counters, successful producer exit, and
+guardian cleanup. Markers are consumed by the helper and are not retained in
+the capture: matching acknowledgements demonstrate the helper observed them,
+not an independently verifiable marker trace. This fixture is not production
+integration or attribution evidence.
+
 #### Proposed acknowledged admission epochs
 
 The probe does not establish exact hook-start timing. A callback can be paused

@@ -1035,9 +1035,14 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/collector-producer-fixtures")
-                .join(crate::workloads::TaskIdentity::local("producer", None).attempt_id);
+            let root = std::env::var_os("ASB_TEST_COLLECTOR_FIXTURE_ROOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../target/collector-producer-fixtures")
+                });
+            let path =
+                root.join(crate::workloads::TaskIdentity::local("producer", None).attempt_id);
             std::fs::create_dir_all(&path).unwrap();
             Self {
                 path,
@@ -1345,6 +1350,211 @@ mod tests {
     #[ignore = "requires local passwordless sudo; run explicitly in a disposable environment"]
     fn managed_guardian_sudo_launcher_uses_dedicated_channel() {
         exercise_managed_launcher(true);
+    }
+
+    fn validate_landlock_fixture_capture(capture: &[u8]) -> Result<(), &'static str> {
+        let mut offset = 0usize;
+        let mut sequence = 1u64;
+        let mut hooks = 0u16;
+        let mut finished = false;
+        while offset < capture.len() {
+            let header = capture.get(offset..offset + 32).ok_or("truncated header")?;
+            let u16_at = |at| u16::from_ne_bytes(header[at..at + 2].try_into().unwrap());
+            let u32_at = |at| u32::from_ne_bytes(header[at..at + 4].try_into().unwrap());
+            let u64_at = |at| u64::from_ne_bytes(header[at..at + 8].try_into().unwrap());
+            if u32_at(0) != 0x4153_4c4c
+                || u16_at(4) != 2
+                || u32_at(12) != 0
+                || u64_at(16) != sequence
+                || u64_at(24) == 0
+                || finished
+            {
+                return Err("invalid capture header or frame order");
+            }
+            let length = usize::try_from(u32_at(8)).map_err(|_| "invalid frame length")?;
+            let end = offset.checked_add(length).ok_or("frame length overflow")?;
+            if length < 32 || end > capture.len() {
+                return Err("truncated frame");
+            }
+            let body = &capture[offset + 32..end];
+            match u16_at(6) {
+                1 if sequence == 1 && body.is_empty() => {}
+                4 if sequence > 1 && hooks < 33 && body.len() == 8 => {
+                    hooks += 1;
+                    let id = u16::from_ne_bytes(body[..2].try_into().unwrap());
+                    if id != hooks || !matches!(body[2], 1 | 2) {
+                        return Err("invalid hook receipt");
+                    }
+                }
+                2 if hooks == 33 && body.len() == 88 => {}
+                3 if hooks == 33 && body.len() == 48 => {
+                    if body[..40]
+                        .chunks_exact(8)
+                        .any(|counter| u64::from_ne_bytes(counter.try_into().unwrap()) != 0)
+                    {
+                        return Err("nonzero final integrity counter");
+                    }
+                    let diagnostics = u64::from_ne_bytes(body[40..48].try_into().unwrap());
+                    let version = 1u64 << 63;
+                    let causes = 511u64;
+                    if diagnostics != 0
+                        && (diagnostics & version == 0
+                            || diagnostics & !(version | causes) != 0
+                            || diagnostics & causes != 0)
+                    {
+                        return Err("invalid final lifecycle diagnostics");
+                    }
+                    finished = true;
+                }
+                _ => return Err("invalid capture frame"),
+            }
+            offset = end;
+            sequence += 1;
+        }
+        if !finished {
+            return Err("missing final receipt");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn landlock_fixture_rejects_lost_or_malformed_capture() {
+        let mut capture = Vec::new();
+        let mut append = |kind: u16, body: &[u8], sequence: u64| {
+            capture.extend_from_slice(&0x4153_4c4cu32.to_ne_bytes());
+            capture.extend_from_slice(&2u16.to_ne_bytes());
+            capture.extend_from_slice(&kind.to_ne_bytes());
+            capture.extend_from_slice(&(32u32 + body.len() as u32).to_ne_bytes());
+            capture.extend_from_slice(&0u32.to_ne_bytes());
+            capture.extend_from_slice(&sequence.to_ne_bytes());
+            capture.extend_from_slice(&1u64.to_ne_bytes());
+            capture.extend_from_slice(body);
+        };
+        append(1, &[], 1);
+        for id in 1u16..=33 {
+            let mut receipt = [0u8; 8];
+            receipt[..2].copy_from_slice(&id.to_ne_bytes());
+            receipt[2] = 1;
+            append(4, &receipt, u64::from(id) + 1);
+        }
+        append(3, &[0; 48], 35);
+        assert!(validate_landlock_fixture_capture(&capture).is_ok());
+        for index in 0..5 {
+            let mut lost = capture.clone();
+            let at = lost.len() - 48 + index * 8;
+            lost[at] = 1;
+            assert!(validate_landlock_fixture_capture(&lost).is_err());
+        }
+        assert!(validate_landlock_fixture_capture(&capture[..capture.len() - 1]).is_err());
+        for diagnostics in [1u64, 1 << 10, (1 << 63) | 1, (1 << 63) | (1 << 10)] {
+            let mut invalid = capture.clone();
+            let start = invalid.len() - 8;
+            invalid[start..].copy_from_slice(&diagnostics.to_ne_bytes());
+            assert!(validate_landlock_fixture_capture(&invalid).is_err());
+        }
+        let mut versioned = capture.clone();
+        let start = versioned.len() - 8;
+        versioned[start..].copy_from_slice(&(1u64 << 63).to_ne_bytes());
+        assert!(validate_landlock_fixture_capture(&versioned).is_ok());
+        let mut duplicate = capture.clone();
+        duplicate[32 + 16] = 1;
+        assert!(validate_landlock_fixture_capture(&duplicate).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Linux KVM guest, real Landlock helper/object, and passwordless sudo"]
+    fn managed_real_landlock_boundary_channel() {
+        use std::path::PathBuf;
+        let helper = PathBuf::from(
+            std::env::var_os("ASB_TEST_LANDLOCK_HELPER").expect("ASB_TEST_LANDLOCK_HELPER"),
+        );
+        let object = PathBuf::from(
+            std::env::var_os("ASB_TEST_LANDLOCK_OBJECT").expect("ASB_TEST_LANDLOCK_OBJECT"),
+        );
+        let runtime = super::super::snapshot::runtime().unwrap();
+        let fixture = Fixture::new();
+        let mut launch = if std::env::var_os("ASB_TEST_LANDLOCK_DIRECT").is_some() {
+            crate::launch::ProcessLaunch::new(&runtime)
+        } else {
+            let mut launch = crate::launch::ProcessLaunch::new("sudo");
+            launch.arg("-n").arg("--").arg(&runtime);
+            launch
+        };
+        launch
+            .arg("__asb-collector-channel")
+            .arg(&helper)
+            .arg(&object)
+            .arg(std::process::id().to_string());
+        let (mut command, route) = super::command(&mut launch).unwrap();
+        let mut producer = Producer::spawn_with_owned_channel(
+            &mut command,
+            route,
+            Policy {
+                stream_bytes: 1024 * 1024,
+                graceful: Some(Duration::from_secs(5)),
+            },
+            [
+                File::create(fixture.path.join("stdout")).unwrap(),
+                File::create(fixture.path.join("stderr")).unwrap(),
+            ],
+            None,
+            None,
+            &helper,
+        )
+        .unwrap();
+        // Header and all 33 hook receipts must be visible before the first request.
+        until(|| {
+            std::fs::metadata(fixture.path.join("stdout")).is_ok_and(|m| m.len() >= 32 + 33 * 40)
+        });
+        for sequence in 1u64..=2 {
+            let mut frame = [0u8; 40];
+            frame[..4].copy_from_slice(b"ASBC");
+            frame[4] = 1;
+            frame[5] = 1;
+            frame[6] = sequence as u8;
+            frame[8..24].fill(7);
+            frame[24..32].copy_from_slice(&sequence.to_be_bytes());
+            frame[32..40].copy_from_slice(&1u64.to_be_bytes());
+            assert_eq!(producer.channel_write(&frame).unwrap(), frame.len());
+            frame[5] = 2;
+            let mut reply = [0u8; 40];
+            let mut used = 0;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while used < reply.len() {
+                match producer.channel_read(&mut reply[used..]) {
+                    Ok(0) => panic!("premature boundary EOF"),
+                    Ok(count) => used += count,
+                    Err(error) if error.contains("read pending") && Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(error) => panic!("boundary read failed: {error}"),
+                }
+            }
+            assert_eq!(reply, frame);
+        }
+        producer.channel_close_writes().unwrap();
+        let mut reply = [0u8; 1];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match producer.channel_read(&mut reply) {
+                Ok(0) => break,
+                Err(error) if error.contains("read pending") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                result => panic!("boundary close failed: {result:?}"),
+            }
+        }
+        let completion = producer.stop();
+        assert!(completion.capture_complete, "{:?}", completion.error);
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+        assert!(
+            completion.exit.is_some_and(|status| status.success()),
+            "{:?}",
+            completion.exit
+        );
+        assert_eq!(completion.stop_preceded_terminal_observation, Some(true));
+        let capture = std::fs::read(fixture.path.join("stdout")).unwrap();
+        validate_landlock_fixture_capture(&capture).expect("valid complete Landlock capture");
     }
 
     #[test]
