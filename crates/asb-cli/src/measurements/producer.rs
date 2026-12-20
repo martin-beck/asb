@@ -210,28 +210,34 @@ impl Producer {
             let channel = if request_channel {
                 let (parent, child) = OwnedChannel::pair().map_err(|error| error.to_string())?;
                 command.stdin(child);
+                command.env(crate::process_gate::COLLECTOR_CHANNEL_STDIN, "1");
                 Some(parent)
             } else {
                 command.stdin(std::process::Stdio::null());
+                command.env_remove(crate::process_gate::COLLECTOR_CHANNEL_STDIN);
                 None
             };
             command
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            let validated = route
-                .validate_gate(command)
-                .map_err(|error| error.to_string())?;
-            let admission = if request_channel {
-                crate::process_gate::Admission::with_measured_principal_control(validated)
-            } else {
-                crate::process_gate::Admission::with_principal_control(validated)
-            };
-            let gate = admission
-                .and_then(|admission| match startup_timeout {
+            let gate = route.validate_gate(command).and_then(|validated| {
+                let admission = if request_channel {
+                    crate::process_gate::Admission::with_measured_principal_control(validated)
+                } else {
+                    crate::process_gate::Admission::with_principal_control(validated)
+                };
+                admission.and_then(|admission| match startup_timeout {
                     Some(timeout) => admission.spawn_with_startup_timeout(timeout),
                     None => admission.spawn(),
                 })
-                .map_err(|error| error.to_string())?;
+            });
+            // Command retains configured Stdio after spawn, including on failure.
+            // Only the spawned guardian and its principal may keep the peer.
+            if request_channel {
+                command.stdin(std::process::Stdio::null());
+                command.env_remove(crate::process_gate::COLLECTOR_CHANNEL_STDIN);
+            }
+            let gate = gate.map_err(|error| error.to_string())?;
             let stopped = Arc::new(AtomicBool::new(false));
             let request = Arc::clone(&stopped);
             let principal_state = Arc::new(AtomicU32::new(0));
@@ -338,7 +344,18 @@ impl Producer {
             self.channel.take();
             return Err("collector channel write outcome is ambiguous; channel closed and must not be retried".into());
         }
-        result.map_err(|error| format!("collector channel write failed: {error}"))
+        match result {
+            Ok(count) => Ok(count),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(format!("collector channel write pending: {error}"))
+            }
+            Err(error) => {
+                self.channel.take();
+                Err(format!(
+                    "collector channel write failed; channel closed: {error}"
+                ))
+            }
+        }
     }
 
     /// Once the last boundary is acknowledged, forbid further writes before
@@ -1195,6 +1212,94 @@ mod tests {
         let mut exited = fixture.spawn_channel("print('EXITING',flush=True)");
         until(|| exited.poll().is_ok_and(|result| result.is_some()));
         assert!(exited.channel_write(b"x").is_err());
+    }
+
+    #[test]
+    fn terminal_write_error_invalidates_the_channel() {
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn_channel(
+            "import socket,time\ns=socket.socket(fileno=0)\ns.shutdown(socket.SHUT_RD)\nprint('READY',flush=True)\ntime.sleep(30)",
+        );
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(5).any(|window| window == b"READY"))
+        });
+        assert!(
+            producer
+                .channel_write(b"x")
+                .unwrap_err()
+                .contains("channel closed")
+        );
+        assert!(producer.channel.is_none());
+        assert!(producer.channel_write(b"x").is_err());
+        producer.stop();
+    }
+
+    #[test]
+    fn write_backpressure_keeps_the_channel_available() {
+        let fixture = Fixture::new();
+        let mut producer =
+            fixture.spawn_channel("import time\nprint('READY',flush=True)\ntime.sleep(30)");
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(5).any(|window| window == b"READY"))
+        });
+        let data = [0; 65536];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match producer.channel_write(&data) {
+                Ok(count) if count > 0 => {}
+                Err(error) if error.contains("write pending") => break,
+                result => panic!("unexpected channel write result: {result:?}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "channel did not apply backpressure"
+            );
+        }
+        assert!(producer.channel.is_some());
+        producer.stop();
+    }
+
+    #[test]
+    fn principal_closing_channel_releases_inherited_endpoints() {
+        let fixture = Fixture::new();
+        let mut launch = crate::launch::ProcessLaunch::new("python3");
+        launch
+            .arg("-I")
+            .arg("-S")
+            .arg("-u")
+            .arg("-c")
+            .arg("import os,time\nos.close(0)\nprint('CLOSED',flush=True)\ntime.sleep(30)");
+        let (mut command, route) = super::command(&mut launch).unwrap();
+        let mut producer = Producer::spawn_with_owned_channel(
+            &mut command,
+            route,
+            Policy {
+                stream_bytes: 1024 * 1024,
+                graceful: Some(Duration::from_secs(2)),
+            },
+            [
+                File::create(fixture.path.join("stdout")).unwrap(),
+                File::create(fixture.path.join("stderr")).unwrap(),
+            ],
+            None,
+            None,
+            &crate::tools::host_executable(Path::new("python3")).unwrap(),
+        )
+        .unwrap();
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(6).any(|window| window == b"CLOSED"))
+        });
+        // Keep the original Command alive to catch its retained Stdio copy.
+        let mut byte = [0];
+        assert_eq!(producer.channel_read(&mut byte).unwrap(), 0);
+        assert_eq!(
+            command.get_program(),
+            super::super::snapshot::runtime().unwrap()
+        );
+        producer.stop();
     }
 
     fn exercise_managed_launcher(elevated: bool) {
