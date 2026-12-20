@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import stat
@@ -53,15 +54,81 @@ class ImageUnavailable(ExecutionError):
     pass
 
 
-def unavailable_prebuilt_image(command, output):
+def unavailable_prebuilt_image(command, output, config=None, attempt=None):
     if command not in ("up", "pull"):
         return False
     output = output.lower()
-    return any(reason in output for reason in [
+    if not any(reason in output for reason in [
         "pull access denied", "manifest unknown", "failed to resolve reference",
         "failed to authorize", "no matching manifest", "toomanyrequests",
-        "does not provide the specified platform",
-    ])
+        "does not provide the specified platform", "pull policy is never",
+        "error response from daemon: no such image:",
+    ]):
+        return False
+    services = config.get("services", {}) if isinstance(config, dict) else {}
+    if not isinstance(services, dict) or "main" not in services:
+        return False
+    # Compose diagnostics can mention multiple images without identifying
+    # which one caused the failure. Never rebuild main for a sidecar error.
+    if len(services) != 1:
+        return False
+    main = services["main"]
+    image = main.get("image") if isinstance(main, dict) else None
+    if not isinstance(image, str) or not image:
+        return False
+    # Attribute using error lines only: informational lines can mention other
+    # services successfully starting before an unrelated image failure.
+    lines = [line for line in output.splitlines() if any(reason in line for reason in [
+        "error", "failed", "denied", "manifest unknown", "toomanyrequests",
+        "does not provide the specified platform", "pull policy is never",
+    ])]
+    failures = "\n".join(lines)
+    def named(value):
+        if not isinstance(value, str) or not value:
+            return False
+        return re.search(r"(?<![a-z0-9._/-])" + re.escape(value.lower()) +
+                         r"(?![a-z0-9._/-])", failures) is not None
+    # Docker's final diagnostic names the failing image. Do not confuse an
+    # earlier incidental mention of the main service with the failing image.
+    identified = set()
+    for pattern in (r"no such image:\s*([^\s,;]+)", r"pull access denied for\s+([^\s,;]+)",
+                    r"no matching manifest for\s+(?!linux/|windows/|darwin/)([^\s,;]+)",
+                    r"image with reference\s+([^\s,;]+)"):
+        failures_named = re.findall(pattern, failures)
+        if failures_named:
+            for value in failures_named:
+                value = value.strip("'\"`.,;")
+                def image_matches(image):
+                    if not isinstance(image, str):
+                        return False
+                    image = image.lower()
+                    # Docker omits :latest in pull-denied errors. Restrict the
+                    # normalization to that exact default, never another tag.
+                    return image == value or (image == value + ":latest" and
+                                               pattern.startswith("pull access denied"))
+                owners = {name for name, service in services.items()
+                          if isinstance(service, dict) and image_matches(service.get("image"))}
+                if owners != {"main"}:
+                    return False
+                identified.update(owners)
+    matches = {name for name, service in services.items()
+               if isinstance(service, dict) and named(service.get("image"))}
+    if attempt:
+        containers = {name: service.get("container_name", "") for name, service in services.items()
+                      if isinstance(service, dict)}
+        # Compose-generated identifiers are longer than configured names;
+        # retain only the longest match so `attempt-sidecar-1` is not main.
+        candidates = [(len(value), name) for name, value in containers.items() if named(value)]
+        candidates += [(len(value), name) for name in services
+                       if named(value := attempt + "-" + name + "-1")]
+        if candidates:
+            longest = max(length for length, _ in candidates)
+            matches.update(name for length, name in candidates if length == longest)
+    if matches:
+        return matches == {"main"}
+    if identified:
+        return identified == {"main"}
+    return len(services) == 1
 
 
 def start_environment(environment, public, wait, budget):
@@ -129,7 +196,8 @@ def snapshot_storage_path(artifacts, attempt, tool_mode):
     return storage
 
 
-def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None, snapshot_storage=None):
+def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None, snapshot_storage=None,
+                         tool_mode="none"):
     """Keep official service semantics without exposing host directories/ports."""
     services = config.get("services", {})
     if "main" not in services or len(services) > 16:
@@ -157,6 +225,15 @@ def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None, 
                 raise ExecutionError("task build requires separately isolated host capabilities")
             if "context" in build and not Path(build["context"]).resolve().is_relative_to(environment.resolve()):
                 raise ExecutionError("Harbor build context would expose private task or host data")
+        if tool_mode == "replay":
+            service["pull_policy"] = "never"
+            if build is not None:
+                if not isinstance(build, dict):
+                    raise ExecutionError("offline Harbor replay requires an expanded build configuration")
+                if build.get("additional_contexts") or build.get("cache_from") or build.get("cache_to"):
+                    raise ExecutionError("offline Harbor replay cannot use external build contexts or caches")
+                build["network"] = "none"
+                build["pull"] = False
     if snapshot_storage is not None:
         storage = require_private_directory(snapshot_storage, "Harbor snapshot storage", verify_ancestry=False)
         main = services["main"]
@@ -183,7 +260,8 @@ def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None, 
     return config
 
 
-def environment_class(command, attempt, artifacts, journal=None, cpu_set=None, snapshot_storage=None):
+def environment_class(command, attempt, artifacts, journal=None, cpu_set=None, snapshot_storage=None,
+                      tool_mode="none"):
     from harbor.environments.base import ExecResult
     from harbor.environments.docker.docker import DockerEnvironment
     from harbor.environments.docker.runtime import ContainerRuntime
@@ -218,16 +296,19 @@ def environment_class(command, attempt, artifacts, journal=None, cpu_set=None, s
                         timeout=timeout_sec or self.task_env_config.build_timeout_sec or 600)
                 expanded = invoke(prefix + ["config", "--format", "json"])
                 if expanded.returncode:
-                    return expanded
+                    return expanded, None
                 if len(expanded.stdout) > 4 * 1024**2:
                     raise ExecutionError("expanded Harbor Compose definition exceeds 4 MiB")
                 config = scoped_configuration(json.loads(expanded.stdout), attempt, artifacts, self.environment_dir,
-                                              cpu_set, snapshot_storage)
+                                              cpu_set, snapshot_storage, tool_mode)
                 if journal is not None:
                     journal.compose(config)
                 private = artifacts / "harbor-compose.json"
                 write_json(private, config)
-                return invoke(command + ["compose", "-p", attempt, "-f", str(private), *arguments], stdin_data)
+                if tool_mode == "replay" and arguments[0] == "pull":
+                    raise ExecutionError("offline Harbor replay cannot pull task images")
+                result = invoke(command + ["compose", "-p", attempt, "-f", str(private), *arguments], stdin_data)
+                return result, config
             pending = asyncio.create_task(asyncio.to_thread(run))
             try:
                 result = await asyncio.shield(pending)
@@ -236,12 +317,13 @@ def environment_class(command, attempt, artifacts, journal=None, cpu_set=None, s
                 # build running in a detached worker during project teardown.
                 await pending
                 raise
+            result, config = result
             stdout, stderr = result.stdout.decode(errors="replace"), result.stderr.decode(errors="replace")
             if check and result.returncode:
                 log = artifacts / ("harbor-compose-" + arguments[0] + ".log")
                 log.write_text(stdout + stderr)
                 log.chmod(0o600)
-                if unavailable_prebuilt_image(arguments[0], stdout + stderr):
+                if unavailable_prebuilt_image(arguments[0], stdout + stderr, config, attempt):
                     raise ImageUnavailable("official prebuilt task image is unavailable; original source build is needed")
                 raise ExecutionError("official Harbor Compose " + arguments[0] + " failed; inspect private task artifacts")
             if on_output is not None:
@@ -602,7 +684,7 @@ class HarborTask:
                   for name, path in [("agent",self.paths.agent_dir), ("verifier",self.paths.verifier_dir),
                                      ("artifacts",self.paths.artifacts_dir)]]
         owned = environment_class(docker_command(), self.attempt, self.artifacts, self.journal, self.cpu_set,
-                                  self.snapshot_storage)
+                                  self.snapshot_storage, self.tool_mode)
         self.previous_tempdir = tempfile.tempdir
         sdk_temp = self.artifacts / "sdk-tmp"
         sdk_temp.mkdir(mode=0o700)
