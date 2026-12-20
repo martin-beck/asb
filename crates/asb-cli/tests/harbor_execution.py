@@ -285,6 +285,15 @@ class HarborTests(unittest.TestCase):
             self.assertFalse(subject.unavailable_prebuilt_image(command, output))
         self.assertFalse(subject.unavailable_prebuilt_image("up", "network unavailable"))
         self.assertFalse(subject.unavailable_prebuilt_image("up", "container crashed"))
+        self.assertTrue(subject.unavailable_prebuilt_image("up", "image is missing locally and pull policy is never"))
+        self.assertFalse(subject.unavailable_prebuilt_image("build", "image is missing locally and pull policy is never"))
+        compose_missing_image = (
+            "Container asb-offline-review-noimage-main-1 Creating\n"
+            "Error response from daemon: No such image: asb-offline-review-nonexistent:latest\n"
+        )
+        self.assertTrue(subject.unavailable_prebuilt_image("up", compose_missing_image))
+        self.assertFalse(subject.unavailable_prebuilt_image("build", compose_missing_image))
+        self.assertFalse(subject.unavailable_prebuilt_image("up", "no such container: image"))
 
     def test_prebuilt_success_and_native_source_build_failure_are_distinct(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -373,6 +382,74 @@ class HarborTests(unittest.TestCase):
             self.assertEqual(result["services"]["service"]["labels"]["asb.attempt"], "asb-fixture")
             self.assertEqual(result["networks"]["default"]["name"], "asb-fixture-default")
             self.assertEqual(result["volumes"]["data"]["name"], "asb-fixture-data")
+
+    def test_tool_replay_preparation_uses_cached_images_and_networkless_builds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {"services": {
+                "main": {"image": "official", "pull_policy": "always",
+                         "build": {"context": str(root), "network": "default", "pull": True}},
+                "sidecar": {"image": "sidecar", "pull_policy": "always"},
+            }}
+            result = subject.scoped_configuration(config, "asb-fixture", root, root, tool_mode="replay")
+            self.assertEqual([service["pull_policy"] for service in result["services"].values()],
+                             ["never", "never"])
+            self.assertEqual(result["services"]["main"]["build"]["network"], "none")
+            self.assertIs(result["services"]["main"]["build"]["pull"], False)
+            self.assertEqual(result["services"]["main"]["image"], "official")
+
+    def test_online_and_record_preparation_preserve_build_network_and_pull_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for mode in ["none", "record"]:
+                config = {"services": {"main": {"image": "official", "pull_policy": "always",
+                    "build": {"context": str(root), "network": "default", "pull": True}}}}
+                result = subject.scoped_configuration(config, "asb-fixture", root, root, tool_mode=mode)
+                service = result["services"]["main"]
+                self.assertEqual(service["pull_policy"], "always")
+                self.assertEqual(service["build"]["network"], "default")
+                self.assertIs(service["build"]["pull"], True)
+
+    def test_tool_replay_rejects_unscoped_or_remote_build_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for build in [".", {"context": str(root), "additional_contexts": {"remote": "https://example.test"}},
+                          {"context": str(root), "cache_from": ["type=registry,ref=example"]},
+                          {"context": str(root), "cache_to": ["type=registry,ref=example"]}]:
+                with self.subTest(build=build), self.assertRaisesRegex(ExecutionError, "offline Harbor replay"):
+                    subject.scoped_configuration({"services": {"main": {"build": build}}},
+                                                 "asb-fixture", root, root, tool_mode="replay")
+
+    def test_explicit_compose_pull_is_rejected_only_during_tool_replay(self):
+        modules = {name: ModuleType(name) for name in [
+            "harbor", "harbor.environments", "harbor.environments.base",
+            "harbor.environments.docker", "harbor.environments.docker.docker",
+            "harbor.environments.docker.runtime",
+        ]}
+        modules["harbor.environments.base"].ExecResult = lambda **kwargs: SimpleNamespace(**kwargs)
+        modules["harbor.environments.docker.docker"].DockerEnvironment = object
+        modules["harbor.environments.docker.runtime"].ContainerRuntime = object
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, modules):
+            root = Path(directory)
+            loop = asyncio.new_event_loop()
+            self.addCleanup(loop.close)
+            for mode in ["none", "record", "replay"]:
+                owned = subject.environment_class(["docker"], "attempt", root, tool_mode=mode)()
+                owned.environment_dir = root
+                owned._docker_compose_paths = []
+                owned._compose_env_vars = lambda **kwargs: {}
+                owned.task_env_config = SimpleNamespace(build_timeout_sec=60)
+                with patch.object(subject.subprocess, "run", side_effect=[
+                    SimpleNamespace(returncode=0, stdout=b'{"services":{"main":{"image":"official"}}}', stderr=b""),
+                    SimpleNamespace(returncode=0, stdout=b"", stderr=b""),
+                ]) as invoke:
+                    if mode == "replay":
+                        with self.assertRaisesRegex(ExecutionError, "cannot pull"):
+                            loop.run_until_complete(owned._run_docker_compose_command(["pull"]))
+                        self.assertEqual(invoke.call_count, 1)
+                    else:
+                        loop.run_until_complete(owned._run_docker_compose_command(["pull"]))
+                        self.assertEqual(invoke.call_count, 2)
 
     def test_scoped_compose_applies_cpu_pool_to_each_service(self):
         with tempfile.TemporaryDirectory() as directory:

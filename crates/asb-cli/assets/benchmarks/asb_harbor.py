@@ -60,7 +60,8 @@ def unavailable_prebuilt_image(command, output):
     return any(reason in output for reason in [
         "pull access denied", "manifest unknown", "failed to resolve reference",
         "failed to authorize", "no matching manifest", "toomanyrequests",
-        "does not provide the specified platform",
+        "does not provide the specified platform", "pull policy is never",
+        "error response from daemon: no such image:",
     ])
 
 
@@ -129,7 +130,8 @@ def snapshot_storage_path(artifacts, attempt, tool_mode):
     return storage
 
 
-def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None, snapshot_storage=None):
+def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None, snapshot_storage=None,
+                         tool_mode="none"):
     """Keep official service semantics without exposing host directories/ports."""
     services = config.get("services", {})
     if "main" not in services or len(services) > 16:
@@ -157,6 +159,15 @@ def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None, 
                 raise ExecutionError("task build requires separately isolated host capabilities")
             if "context" in build and not Path(build["context"]).resolve().is_relative_to(environment.resolve()):
                 raise ExecutionError("Harbor build context would expose private task or host data")
+        if tool_mode == "replay":
+            service["pull_policy"] = "never"
+            if build is not None:
+                if not isinstance(build, dict):
+                    raise ExecutionError("offline Harbor replay requires an expanded build configuration")
+                if build.get("additional_contexts") or build.get("cache_from") or build.get("cache_to"):
+                    raise ExecutionError("offline Harbor replay cannot use external build contexts or caches")
+                build["network"] = "none"
+                build["pull"] = False
     if snapshot_storage is not None:
         storage = require_private_directory(snapshot_storage, "Harbor snapshot storage", verify_ancestry=False)
         main = services["main"]
@@ -183,7 +194,8 @@ def scoped_configuration(config, attempt, artifacts, environment, cpu_set=None, 
     return config
 
 
-def environment_class(command, attempt, artifacts, journal=None, cpu_set=None, snapshot_storage=None):
+def environment_class(command, attempt, artifacts, journal=None, cpu_set=None, snapshot_storage=None,
+                      tool_mode="none"):
     from harbor.environments.base import ExecResult
     from harbor.environments.docker.docker import DockerEnvironment
     from harbor.environments.docker.runtime import ContainerRuntime
@@ -222,11 +234,13 @@ def environment_class(command, attempt, artifacts, journal=None, cpu_set=None, s
                 if len(expanded.stdout) > 4 * 1024**2:
                     raise ExecutionError("expanded Harbor Compose definition exceeds 4 MiB")
                 config = scoped_configuration(json.loads(expanded.stdout), attempt, artifacts, self.environment_dir,
-                                              cpu_set, snapshot_storage)
+                                              cpu_set, snapshot_storage, tool_mode)
                 if journal is not None:
                     journal.compose(config)
                 private = artifacts / "harbor-compose.json"
                 write_json(private, config)
+                if tool_mode == "replay" and arguments[0] == "pull":
+                    raise ExecutionError("offline Harbor replay cannot pull task images")
                 return invoke(command + ["compose", "-p", attempt, "-f", str(private), *arguments], stdin_data)
             pending = asyncio.create_task(asyncio.to_thread(run))
             try:
@@ -602,7 +616,7 @@ class HarborTask:
                   for name, path in [("agent",self.paths.agent_dir), ("verifier",self.paths.verifier_dir),
                                      ("artifacts",self.paths.artifacts_dir)]]
         owned = environment_class(docker_command(), self.attempt, self.artifacts, self.journal, self.cpu_set,
-                                  self.snapshot_storage)
+                                  self.snapshot_storage, self.tool_mode)
         self.previous_tempdir = tempfile.tempdir
         sdk_temp = self.artifacts / "sdk-tmp"
         sdk_temp.mkdir(mode=0o700)
