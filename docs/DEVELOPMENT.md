@@ -15,6 +15,22 @@ qualify executed tools, arbitrary CLI options, recording or replay. It disables
 automatic compaction in both fixture runs to avoid unrelated provider calls.
 Setting `ASB_TEST_PI_FAIL_BEFORE_ACK=1` exercises fixture cleanup after a
 deliberate pre-acknowledgement failure; that invocation exits unsuccessfully.
+The opt-in `pi-sdk-boundary-prototype.mjs` adds an attempt-correlated Unix
+socket handshake to the SDK prototype, with strict request ordering and
+cancellation. `node crates/asb-cli/tests/pi_sdk_boundary_prototype.mjs` tests
+its framing and failure paths. Set `ASB_TEST_PI_SOCKET=1` for the installed SDK
+fixture above to exercise the socket with the actual Pi loop and local mock.
+Also set `ASB_TEST_PI_CLOSE_BEFORE_ACK=1` to exercise peer disconnection before
+the first provider request against the installed SDK.
+Each boundary opens a new Pi-to-coordinator connection; this is not the
+persistent collector channel and needs a lifecycle-aware coordinator adapter.
+The client sends one request and half-closes its write side; the coordinator
+must send exactly one acknowledgement and then close its write side. EOF,
+not an elapsed timeout, marks the complete acknowledgement frame. A stalled
+peer still requires caller cancellation.
+The peer is only a fixture, not a collector; acknowledgement does not prove
+kernel quiescence, event attribution, or descendant completion. This remains
+unwired from production. Cancellation is required to interrupt a silent peer.
 
 The test-only `measurements::boundary_coordinator` model exercises ordered,
 per-attempt acknowledgements from a fixed collector set without a clock. It
@@ -155,9 +171,15 @@ For a Terminal-Bench Harbor task, a prebuilt image that Docker reports as
 unavailable for the native platform falls back to the unchanged official task
 Dockerfile when one exists. The result retains `original-source-build-fallback`
 and the actual image identity; it is not the published prebuilt image. ASB
-does not enable CPU emulation, and source builds still need a working Docker
-build network. `harbor_execution.py` tests the real Compose error classification,
-fallback budget, and failure paths without a live daemon.
+does not enable CPU emulation. During local-tool replay the generated Compose
+configuration sets the Compose image pull policy to never, disables networking
+for Dockerfile `RUN` instructions, and disables forced base-image refreshes.
+The Docker daemon or builder can still fetch missing base images or other build
+inputs, so these controls do not establish offline preparation or prove the
+entire workload lifecycle is offline. Normal and recording builds keep their
+original network settings. The
+`harbor_execution.py` tests cover the Compose policy, fallback budget, and
+failure paths without a live daemon.
 
 [Agent turn measurements](AGENT_TURN_MEASUREMENTS.md) describes the lifecycle
 markers, collector attribution rules, namespace evidence, coverage and separate
