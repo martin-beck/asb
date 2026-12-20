@@ -334,6 +334,12 @@ impl Producer {
         Ok(())
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn channel_poll_fd(&mut self) -> Result<std::os::fd::RawFd, String> {
+        self.channel_available()?;
+        Ok(self.channel.as_ref().expect("checked channel").raw_fd())
+    }
+
     /// Nonblocking transport only; receipt does not prove event ordering or turn ownership.
     #[cfg(target_os = "linux")]
     #[allow(dead_code)]
