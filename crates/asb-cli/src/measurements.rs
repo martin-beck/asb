@@ -11,9 +11,13 @@ mod arm_clock;
 #[cfg(test)]
 mod boundary_coordinator;
 mod cohort;
+#[cfg(target_os = "linux")]
+mod collector_channel_launcher;
 mod execution_window;
 pub(crate) mod phase_alignment;
 mod producer;
+#[cfg(target_os = "linux")]
+pub(crate) use collector_channel_launcher::entry as collector_channel_launch;
 mod snapshot;
 pub(crate) mod turns;
 pub(crate) use execution_window::monotonic_ns;
