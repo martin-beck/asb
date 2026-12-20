@@ -15,6 +15,22 @@ qualify executed tools, arbitrary CLI options, recording or replay. It disables
 automatic compaction in both fixture runs to avoid unrelated provider calls.
 Setting `ASB_TEST_PI_FAIL_BEFORE_ACK=1` exercises fixture cleanup after a
 deliberate pre-acknowledgement failure; that invocation exits unsuccessfully.
+The opt-in `pi-sdk-boundary-prototype.mjs` adds an attempt-correlated Unix
+socket handshake to the SDK prototype, with strict request ordering and
+cancellation. `node crates/asb-cli/tests/pi_sdk_boundary_prototype.mjs` tests
+its framing and failure paths. Set `ASB_TEST_PI_SOCKET=1` for the installed SDK
+fixture above to exercise the socket with the actual Pi loop and local mock.
+Also set `ASB_TEST_PI_CLOSE_BEFORE_ACK=1` to exercise peer disconnection before
+the first provider request against the installed SDK.
+Each boundary opens a new Pi-to-coordinator connection; this is not the
+persistent collector channel and needs a lifecycle-aware coordinator adapter.
+The client sends one request and half-closes its write side; the coordinator
+must send exactly one acknowledgement and then close its write side. EOF,
+not an elapsed timeout, marks the complete acknowledgement frame. A stalled
+peer still requires caller cancellation.
+The peer is only a fixture, not a collector; acknowledgement does not prove
+kernel quiescence, event attribution, or descendant completion. This remains
+unwired from production. Cancellation is required to interrupt a silent peer.
 
 The test-only `measurements::boundary_coordinator` model exercises ordered,
 per-attempt acknowledgements from a fixed collector set without a clock. It
