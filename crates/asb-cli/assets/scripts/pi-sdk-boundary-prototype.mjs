@@ -47,8 +47,10 @@ export function createBoundaryClient({ path, nonce, signal }) {
         signal?.addEventListener('abort', abort, { once: true });
         turnSignal?.addEventListener('abort', abort, { once: true });
         socket.on('error', () => finish(error('socket failed')));
-        socket.on('close', () => finish(error('socket closed before acknowledgement')));
-        socket.on('connect', () => socket.write(request));
+        socket.on('close', () => finish(error('socket closed before acknowledgement and EOF')));
+        // The coordinator terminates its response with EOF. This makes the
+        // complete frame observable without a timing-based quiet period.
+        socket.on('connect', () => socket.end(request));
         socket.on('data', chunk => {
           if (response.length + chunk.length > SIZE) return finish(error('oversized acknowledgement'));
           response = Buffer.concat([response, chunk]);
@@ -56,6 +58,9 @@ export function createBoundaryClient({ path, nonce, signal }) {
           const expected = Buffer.from(request);
           expected[5] = 2;
           if (!response.equals(expected)) return finish(error('invalid acknowledgement'));
+        });
+        socket.on('end', () => {
+          if (response.length !== SIZE) return finish(error('socket closed before complete acknowledgement'));
           finish();
         });
       });

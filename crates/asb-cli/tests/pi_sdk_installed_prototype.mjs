@@ -62,7 +62,7 @@ if (process.argv[2] === 'wrapper') {
   const boundaryRequests = [];
   const boundarySockets = new Set();
   let releaseBoundary, closeBoundary;
-  const boundaryServer = createSocketServer(socket => {
+  const boundaryServer = createSocketServer({ allowHalfOpen: true }, socket => {
     boundarySockets.add(socket);
     socket.on('close', () => boundarySockets.delete(socket));
     let request = Buffer.alloc(0);
