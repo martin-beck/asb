@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import stat
@@ -53,16 +54,69 @@ class ImageUnavailable(ExecutionError):
     pass
 
 
-def unavailable_prebuilt_image(command, output):
+def unavailable_prebuilt_image(command, output, config=None, attempt=None):
     if command not in ("up", "pull"):
         return False
     output = output.lower()
-    return any(reason in output for reason in [
+    if not any(reason in output for reason in [
         "pull access denied", "manifest unknown", "failed to resolve reference",
         "failed to authorize", "no matching manifest", "toomanyrequests",
         "does not provide the specified platform", "pull policy is never",
         "error response from daemon: no such image:",
-    ])
+    ]):
+        return False
+    services = config.get("services", {}) if isinstance(config, dict) else {}
+    if not isinstance(services, dict) or "main" not in services:
+        return False
+    main = services["main"]
+    image = main.get("image") if isinstance(main, dict) else None
+    if not isinstance(image, str) or not image:
+        return False
+    # Attribute using error lines only: informational lines can mention other
+    # services successfully starting before an unrelated image failure.
+    lines = [line for line in output.splitlines() if any(reason in line for reason in [
+        "error", "failed", "denied", "manifest unknown", "toomanyrequests",
+        "does not provide the specified platform", "pull policy is never",
+    ])]
+    failures = "\n".join(lines)
+    def named(value):
+        if not isinstance(value, str) or not value:
+            return False
+        return re.search(r"(?<![a-z0-9._/-])" + re.escape(value.lower()) +
+                         r"(?![a-z0-9._/-])", failures) is not None
+    # Docker's final diagnostic names the failing image. Do not confuse an
+    # earlier incidental mention of the main service with the failing image.
+    for pattern in (r"no such image:\s*([^\s,;]+)", r"pull access denied for\s+([^\s,;]+)",
+                    r"no matching manifest for\s+([^\s,;]+)",
+                    r"image with reference\s+([^\s,;]+)"):
+        failures_named = re.findall(pattern, failures)
+        if failures_named:
+            identified = set()
+            for value in failures_named:
+                value = value.strip("'\"`.,;")
+                owners = {name for name, service in services.items()
+                          if isinstance(service, dict) and isinstance(service.get("image"), str)
+                          and service["image"].lower() == value}
+                if owners != {"main"}:
+                    return False
+                identified.update(owners)
+            return identified == {"main"}
+    matches = {name for name, service in services.items()
+               if isinstance(service, dict) and named(service.get("image"))}
+    if attempt:
+        containers = {name: service.get("container_name", "") for name, service in services.items()
+                      if isinstance(service, dict)}
+        # Compose-generated identifiers are longer than configured names;
+        # retain only the longest match so `attempt-sidecar-1` is not main.
+        candidates = [(len(value), name) for name, value in containers.items() if named(value)]
+        candidates += [(len(value), name) for name in services
+                       if named(value := attempt + "-" + name + "-1")]
+        if candidates:
+            longest = max(length for length, _ in candidates)
+            matches.update(name for length, name in candidates if length == longest)
+    if matches:
+        return matches == {"main"}
+    return len(services) == 1
 
 
 def start_environment(environment, public, wait, budget):
@@ -230,7 +284,7 @@ def environment_class(command, attempt, artifacts, journal=None, cpu_set=None, s
                         timeout=timeout_sec or self.task_env_config.build_timeout_sec or 600)
                 expanded = invoke(prefix + ["config", "--format", "json"])
                 if expanded.returncode:
-                    return expanded
+                    return expanded, None
                 if len(expanded.stdout) > 4 * 1024**2:
                     raise ExecutionError("expanded Harbor Compose definition exceeds 4 MiB")
                 config = scoped_configuration(json.loads(expanded.stdout), attempt, artifacts, self.environment_dir,
@@ -241,7 +295,8 @@ def environment_class(command, attempt, artifacts, journal=None, cpu_set=None, s
                 write_json(private, config)
                 if tool_mode == "replay" and arguments[0] == "pull":
                     raise ExecutionError("offline Harbor replay cannot pull task images")
-                return invoke(command + ["compose", "-p", attempt, "-f", str(private), *arguments], stdin_data)
+                result = invoke(command + ["compose", "-p", attempt, "-f", str(private), *arguments], stdin_data)
+                return result, config
             pending = asyncio.create_task(asyncio.to_thread(run))
             try:
                 result = await asyncio.shield(pending)
@@ -250,12 +305,13 @@ def environment_class(command, attempt, artifacts, journal=None, cpu_set=None, s
                 # build running in a detached worker during project teardown.
                 await pending
                 raise
+            result, config = result
             stdout, stderr = result.stdout.decode(errors="replace"), result.stderr.decode(errors="replace")
             if check and result.returncode:
                 log = artifacts / ("harbor-compose-" + arguments[0] + ".log")
                 log.write_text(stdout + stderr)
                 log.chmod(0o600)
-                if unavailable_prebuilt_image(arguments[0], stdout + stderr):
+                if unavailable_prebuilt_image(arguments[0], stdout + stderr, config, attempt):
                     raise ImageUnavailable("official prebuilt task image is unavailable; original source build is needed")
                 raise ExecutionError("official Harbor Compose " + arguments[0] + " failed; inspect private task artifacts")
             if on_output is not None:

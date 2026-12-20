@@ -277,23 +277,48 @@ class HarborTests(unittest.TestCase):
                 subject.start_environment(Environment(),public,wait,600)
 
     def test_native_platform_unavailable_is_limited_to_image_start_or_pull(self):
+        config = {"services": {"main": {"image": "example:tag"}}}
         output = ("Error response from daemon: image with reference example:tag was found "
                   "but does not provide the specified platform (linux/arm64)")
         for command in ["up", "pull"]:
-            self.assertTrue(subject.unavailable_prebuilt_image(command, output))
+            self.assertTrue(subject.unavailable_prebuilt_image(command, output, config))
         for command in ["build", "down", "config"]:
             self.assertFalse(subject.unavailable_prebuilt_image(command, output))
         self.assertFalse(subject.unavailable_prebuilt_image("up", "network unavailable"))
         self.assertFalse(subject.unavailable_prebuilt_image("up", "container crashed"))
-        self.assertTrue(subject.unavailable_prebuilt_image("up", "image is missing locally and pull policy is never"))
+        self.assertTrue(subject.unavailable_prebuilt_image("up", "image is missing locally and pull policy is never", config))
         self.assertFalse(subject.unavailable_prebuilt_image("build", "image is missing locally and pull policy is never"))
         compose_missing_image = (
             "Container asb-offline-review-noimage-main-1 Creating\n"
             "Error response from daemon: No such image: asb-offline-review-nonexistent:latest\n"
         )
-        self.assertTrue(subject.unavailable_prebuilt_image("up", compose_missing_image))
+        config = {"services": {"main": {"image": "asb-offline-review-nonexistent:latest"}}}
+        self.assertTrue(subject.unavailable_prebuilt_image("up", compose_missing_image, config))
         self.assertFalse(subject.unavailable_prebuilt_image("build", compose_missing_image))
         self.assertFalse(subject.unavailable_prebuilt_image("up", "no such container: image"))
+        self.assertFalse(subject.unavailable_prebuilt_image("up", output, None))
+
+    def test_prebuilt_failure_identifies_main_without_misclassifying_sidecars(self):
+        config = {"services": {"main": {"image": "official:latest", "container_name": "attempt"},
+                               "sidecar": {"image": "sidecar:latest", "container_name": "attempt-sidecar"}}}
+        classify = lambda output: subject.unavailable_prebuilt_image("up", output, config, "attempt")
+        self.assertTrue(classify("Error response from daemon: No such image: official:latest"))
+        self.assertTrue(classify("Error: container attempt-main-1: pull policy is never"))
+        self.assertFalse(classify("Error response from daemon: No such image: sidecar:latest"))
+        self.assertFalse(classify("Error: container attempt-sidecar-1: pull policy is never"))
+        self.assertFalse(classify("Error response from daemon: No such image: unrelated:latest"))
+        self.assertFalse(classify("Error: image is missing locally and pull policy is never"))
+        self.assertFalse(classify("Error: attempt-sidecar-1 pull access denied for sidecar:latest"))
+        self.assertFalse(classify("Error: No such image: sidecar:latest; official:latest unavailable"))
+        self.assertFalse(classify("Error: container attempt: No such image: unrelated:latest"))
+        self.assertFalse(classify("Error: container attempt: pull access denied for sidecar:latest"))
+        self.assertTrue(classify("Error response from daemon: No such image: official:latest"))
+        self.assertFalse(classify("Error: no matching manifest for sidecar:latest (official:latest)"))
+        self.assertFalse(classify("Error: no matching manifest for sidecar:latest"))
+        self.assertTrue(classify("Error: no matching manifest for official:latest"))
+        self.assertFalse(classify("Error: no matching manifest for unrelated:latest; official:latest unavailable"))
+        shared = {"services": {"main": {"image": "shared:latest"}, "sidecar": {"image": "shared:latest"}}}
+        self.assertFalse(subject.unavailable_prebuilt_image("up", "Error: No such image: shared:latest", shared))
 
     def test_prebuilt_success_and_native_source_build_failure_are_distinct(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -340,7 +365,7 @@ class HarborTests(unittest.TestCase):
             (root / "Dockerfile").write_text("FROM official")
             with patch.object(subject, "scoped_configuration", side_effect=lambda config, *args: config):
                 with patch.object(subject.subprocess, "run", side_effect=[
-                    SimpleNamespace(returncode=0, stdout=b'{"services":{"main":{}}}', stderr=b""),
+                    SimpleNamespace(returncode=0, stdout=b'{"services":{"main":{"image":"example:tag"}}}', stderr=b""),
                     SimpleNamespace(returncode=1, stdout=b"", stderr=failure),
                 ]):
                     owned = subject.environment_class(["docker"], "attempt", root)()
@@ -364,6 +389,43 @@ class HarborTests(unittest.TestCase):
                     self.assertEqual(subject.start_environment(owned, root,
                         lambda operation, budget: loop.run_until_complete(operation), 600),
                         "original-source-build-fallback")
+
+    def test_compose_missing_sidecar_never_builds_main_fallback(self):
+        modules = {name: ModuleType(name) for name in [
+            "harbor", "harbor.environments", "harbor.environments.base",
+            "harbor.environments.docker", "harbor.environments.docker.docker",
+            "harbor.environments.docker.runtime",
+        ]}
+        modules["harbor.environments.base"].ExecResult = object
+        modules["harbor.environments.docker.docker"].DockerEnvironment = object
+        modules["harbor.environments.docker.runtime"].ContainerRuntime = object
+        config = b'{"services":{"main":{"image":"official:latest"},"sidecar":{"image":"sidecar:latest"}}}'
+        failure = b"Error response from daemon: No such image: sidecar:latest"
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, modules):
+            root = Path(directory)
+            (root / "Dockerfile").write_text("FROM official")
+            with patch.object(subject, "scoped_configuration", side_effect=lambda config, *args: config):
+                with patch.object(subject.subprocess, "run", side_effect=[
+                    SimpleNamespace(returncode=0, stdout=config, stderr=b""),
+                    SimpleNamespace(returncode=1, stdout=b"", stderr=failure),
+                ]):
+                    owned = subject.environment_class(["docker"], "attempt", root)()
+                    owned.environment_dir = root
+                    owned._docker_compose_paths = []
+                    owned._compose_env_vars = lambda **kwargs: {}
+                    owned.task_env_config = SimpleNamespace(build_timeout_sec=60)
+                    owned._use_prebuilt = True
+                    calls = []
+                    async def start(force_build):
+                        calls.append(force_build)
+                        await owned._run_docker_compose_command(["up"])
+                    owned.start = start
+                    loop = asyncio.new_event_loop()
+                    self.addCleanup(loop.close)
+                    with self.assertRaisesRegex(ExecutionError, "official Harbor Compose up failed"):
+                        subject.start_environment(owned, root,
+                            lambda operation, budget: loop.run_until_complete(operation), 600)
+                    self.assertEqual(calls, [False])
 
     def test_scoped_compose_preserves_task_resources_services_and_internal_ports(self):
         with tempfile.TemporaryDirectory() as directory:
