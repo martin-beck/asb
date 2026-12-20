@@ -63,6 +63,50 @@ try {
   assert.deepEqual(observed.markers.map(m => m.kind), ['turn-start','tool-start','tool-start','tool-end','tool-end','turn-end']);
   assert.deepEqual(observed.markers.filter(m => m.operation).map(m => m.operation), ['tool-1','tool-2','tool-2','tool-1']);
   assert(!JSON.stringify(observed).includes('private'));
+
+  const duplicate = create('late-duplicate.json');
+  const terminal = {type:'tool', id:'private-id', callID:'private-call', tool:'bash', state:{status:'completed'}};
+  duplicate.part({type:'step-start'});
+  duplicate.part({...terminal, state:{status:'running'}});
+  duplicate.part(terminal);
+  duplicate.part({type:'step-finish', reason:'tool-calls'});
+  duplicate.part(terminal); // Repeated terminal update between steps.
+  duplicate.part({type:'step-start', messageID:'m2'});
+  duplicate.part(terminal); // Repeated terminal update during a later step.
+  duplicate.part({type:'step-finish', messageID:'m2', reason:'stop'});
+  duplicate.emit('session.status', {sessionID:'root', status:{type:'idle'}});
+  duplicate.part(terminal); // Repeated terminal update after idle.
+  assert.equal(duplicate.read().semantic_markers.completed, true);
+  assert.equal(duplicate.read().semantic_markers.anomaly_count, 0);
+
+  for (const [name, change] of [
+    ['state', {state:{status:'error'}}], ['regression', {state:{status:'running'}}],
+    ['tool', {tool:'read'}], ['message', {messageID:'other'}], ['call', {callID:'other'}],
+    ['new-id', {id:'other'}],
+  ]) {
+    const changed = create(`late-${name}.json`);
+    changed.part({type:'step-start'});
+    changed.part({...terminal, state:{status:'running'}});
+    changed.part(terminal);
+    changed.part({type:'step-finish', reason:'stop'});
+    changed.emit('session.status', {sessionID:'root', status:{type:'idle'}});
+    changed.part({...terminal, ...change});
+    assert.equal(changed.read().turn_boundaries.completed, true, name);
+    assert.equal(changed.read().semantic_markers.completed, false, name);
+    assert(changed.read().semantic_markers.anomaly_count > 0, name);
+    assert(!JSON.stringify(changed.read().semantic_markers).includes('private'));
+  }
+  for (const name of ['root-error', 'child-created', 'step-finish']) {
+    const lateEvent = create(`late-event-${name}.json`);
+    lateEvent.part({type:'step-start'});
+    lateEvent.part({type:'step-finish', reason:'stop'});
+    lateEvent.emit('session.status', {sessionID:'root', status:{type:'idle'}});
+    if (name === 'root-error') lateEvent.emit('session.error', {sessionID:'root'});
+    if (name === 'child-created') lateEvent.emit('session.created', {info:{id:'child', parentID:'root'}});
+    if (name === 'step-finish') lateEvent.part({type:'step-finish', reason:'stop'});
+    assert.equal(lateEvent.read().turn_boundaries.completed, true, name);
+    assert.equal(lateEvent.read().semantic_markers.completed, false, name);
+  }
   const markerOverflow = create('marker-overflow.json');
   for (let index = 0; index < 2050; index++) {
     markerOverflow.part({type:'step-start', messageID:`message-${index}`});

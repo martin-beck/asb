@@ -78,7 +78,6 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
   }
   function markerTool(part) {
     const id = part?.id, status = part?.state?.status;
-    if (!markerTurn || !active || part.messageID !== active.message) { markerAnomaly('tool-start-outside-turn'); return; }
     if (!validPrivateId(id) || !validPrivateId(part.messageID) || !validPrivateId(part.tool)
         || (part.callID !== undefined && !validPrivateId(part.callID))) {
       markerAnomaly('tool-start-missing-id'); return;
@@ -89,6 +88,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
         markerAnomaly('tool-state-regression');
       return;
     }
+    if (!markerTurn || !active || part.messageID !== active.message) { markerAnomaly('tool-start-outside-turn'); return; }
     let tool = markerTools.get(id);
     if (tool && (tool.tool !== part.tool || tool.message !== part.messageID || tool.call !== part.callID)) {
       markerAnomaly('tool-identity-changed'); return;
@@ -256,6 +256,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
   }
   return {event({event}) {
     const markerWasAmbiguous = markerSessionAmbiguous;
+    if (event?.type === 'session.created' && event.properties?.info?.parentID) markerSessionAmbiguous = true;
     if (event?.type === 'message.part.updated' && event.properties?.part?.sessionID
         && root && event.properties.part.sessionID !== root
         && ['step-start', 'step-finish', 'tool'].includes(event.properties.part.type)) markerSessionAmbiguous = true;
@@ -263,6 +264,16 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
         && event.properties?.status?.type !== 'idle') sessionValid = false;
     if (ended && event?.type === 'message.part.updated' && event.properties?.part?.sessionID === root
         && event.properties.part.type === 'step-start') sessionValid = false;
+    if (ended && event?.type === 'session.error' && event.properties?.sessionID === root)
+      markerAnomaly('invalid-session-lifecycle');
+    if (ended && event?.type === 'message.part.updated' && event.properties?.part?.sessionID === root) {
+      const part = event.properties.part;
+      if (part.type === 'tool') {
+        if (event.properties.sessionID !== undefined && event.properties.sessionID !== root)
+          markerAnomaly('invalid-session-lifecycle');
+        else markerTool(part);
+      } else if (part.type === 'step-finish') markerAnomaly('invalid-session-lifecycle');
+    }
     if (event && typeof event === 'object') observeSession(event);
     try { handle(event); if (ended || (!markerWasAmbiguous && markerSessionAmbiguous)) write(); }
     catch { valid = false; markerAnomaly('invalid-session-lifecycle'); try { write(); } catch {} }
