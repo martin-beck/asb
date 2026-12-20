@@ -18,6 +18,10 @@ crash), malformed markers, or a mismatch is published as unavailable; partial
 but valid marker streams retain their explicit incomplete and loss fields.
 Marker publication is best-effort; a publication failure emits a warning and
 leaves this optional evidence unavailable without failing turn measurements.
+OpenCode emits the same bounded schema from root-session plugin callbacks;
+its running tool state, not pending, starts an observed tool marker. Missing
+running updates or delegated sessions leave that flat marker stream incomplete.
+OpenCode callback counts do not qualify Pi's provisional Landlock epoch stream.
 
 Landlock CO-RE observations retain the distinction between direct
 implementation hooks and optional generic security-dispatcher fallback probes.
