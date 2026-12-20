@@ -110,6 +110,9 @@ for an uninstrumented child, proxy or guest boundary. Adapters that can expose
 an explicit correlation may add it through this stream; adapters that cannot
 leave semantic operations unavailable while preserving their raw observations.
 The operation document has a 65,536-record and 8 MiB serialized limit. It
+publishes an explicit unavailable status when the combined record or encoded
+byte limit is exceeded; it does not truncate operations or discard other turn
+measurements. Paged collector evidence remains independently reconciled. It
 uses generated identifiers only: it does not copy collector event names,
 provider tool names, paths, arguments, prompts, responses or command output.
 

@@ -920,52 +920,12 @@ fn lineage_origins(
     Ok(known)
 }
 
-fn attributed(
-    session: &mut measurements::Session,
-    boundaries: &turns::Boundaries,
-) -> (Vec<turns::Event>, Vec<turns::UnattributedEvent>) {
-    let (events, forks, clock, root_pid) = {
-        let state = session.state::<State>();
-        let mut state = state.borrow_mut();
-        if !state.enabled {
-            return (Vec::new(), Vec::new());
-        }
-        state.turn_clock = turns::qualified_turn_clock(
-            state.root_clock.as_ref(),
-            boundaries.kernel_monotonic_clock(),
-        );
-        (
-            state.events.clone(),
-            state.forks.clone(),
-            state.turn_clock.clone(),
-            state.root_pid,
-        )
-    };
-    if events.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let result: Result<_, String> = (|| {
-        let clock = clock.ok_or("AppArmor turn clock proof unavailable")?;
-        let inventory = hooks()?;
-        let lineage = lineage_origins(&forks, root_pid, &clock, boundaries)?;
-        let mut accepted = Vec::new();
-        let mut retained = Vec::new();
-        for event in events {
-            let start = clock
-                .normalize(event.entry_ns)
-                .ok_or("AppArmor entry clock overflow")?;
-            let end = clock
-                .normalize(event.exit_ns)
-                .ok_or("AppArmor exit clock overflow")?;
-            if end <= start {
-                return Err("AppArmor event interval is empty after normalization".into());
-            }
-            let name = if event.id == 0 {
-                "common_lsm_audit:apparmor".to_owned()
-            } else {
-                inventory[event.id as usize - 1].clone()
-            };
-            let fields = BTreeMap::from([
+fn event_fields(
+    event: &protocol::Event,
+    name: &str,
+    lineage_spawn_turn: Option<u64>,
+) -> BTreeMap<String, serde_json::Value> {
+    BTreeMap::from([
                 ("hook".into(), serde_json::json!(name)),
                 (
                     "operation".into(),
@@ -1013,10 +973,7 @@ fn attributed(
                 (
                     "lineage_spawn_turn".into(),
                     serde_json::json!(
-                        lineage
-                            .get(&(event.tid, event.start_ticks, event.start_boottime_ns))
-                            .copied()
-                            .flatten()
+                        lineage_spawn_turn
                     ),
                 ),
                 (
@@ -1027,7 +984,7 @@ fn attributed(
                 ),
                 (
                     "actor".into(),
-                    actor_identity(&event),
+                    actor_identity(event),
                 ),
                 ("profile".into(), serde_json::json!(event.profile_name)),
                 (
@@ -1045,7 +1002,7 @@ fn attributed(
                 ),
                 (
                     "rule_candidate".into(),
-                    serde_json::json!(file_rule_candidate(&event)),
+                    serde_json::json!(file_rule_candidate(event)),
                 ),
                 (
                     "observed_result".into(),
@@ -1055,7 +1012,62 @@ fn attributed(
                         Some(event.result)
                     }),
                 ),
-            ]);
+    ])
+}
+
+fn attributed(
+    session: &mut measurements::Session,
+    boundaries: &turns::Boundaries,
+) -> (Vec<turns::Event>, Vec<turns::UnattributedEvent>) {
+    let (events, forks, clock, root_pid) = {
+        let state = session.state::<State>();
+        let mut state = state.borrow_mut();
+        if !state.enabled {
+            return (Vec::new(), Vec::new());
+        }
+        state.turn_clock = turns::qualified_turn_clock(
+            state.root_clock.as_ref(),
+            boundaries.kernel_monotonic_clock(),
+        );
+        (
+            state.events.clone(),
+            state.forks.clone(),
+            state.turn_clock.clone(),
+            state.root_pid,
+        )
+    };
+    if events.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let result: Result<_, String> = (|| {
+        let clock = clock.ok_or("AppArmor turn clock proof unavailable")?;
+        let inventory = hooks()?;
+        let lineage = lineage_origins(&forks, root_pid, &clock, boundaries)?;
+        let mut accepted = Vec::new();
+        let mut retained = Vec::new();
+        for event in events {
+            let start = clock
+                .normalize(event.entry_ns)
+                .ok_or("AppArmor entry clock overflow")?;
+            let end = clock
+                .normalize(event.exit_ns)
+                .ok_or("AppArmor exit clock overflow")?;
+            if end <= start {
+                return Err("AppArmor event interval is empty after normalization".into());
+            }
+            let name = if event.id == 0 {
+                "common_lsm_audit:apparmor".to_owned()
+            } else {
+                inventory[event.id as usize - 1].clone()
+            };
+            let fields = event_fields(
+                &event,
+                &name,
+                lineage
+                    .get(&(event.tid, event.start_ticks, event.start_boottime_ns))
+                    .copied()
+                    .flatten(),
+            );
             let turn = clock.interval_turn(boundaries, event.entry_ns, event.exit_ns);
             if let Some(turn) = turn {
                 accepted.push(turns::Event {

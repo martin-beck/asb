@@ -40,6 +40,11 @@ pub(crate) fn test_render_apparmor_details(
     rendering::write_apparmor_detail_pages(output, 0, document)?;
     Ok(true)
 }
+#[cfg(test)]
+pub(crate) fn test_validate_collector_sources(path: &std::path::Path) -> Result<(), Error> {
+    source::load_collectors(path, true, &mut BTreeMap::new()).map(|_| ())
+}
+
 use source::read_json;
 pub(crate) use source::{
     open_apparmor_capture, open_landlock_capture, read_apparmor_detail_page, read_apparmor_evidence,

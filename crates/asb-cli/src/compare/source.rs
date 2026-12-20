@@ -1593,6 +1593,63 @@ type CollectorRecords = (
     Option<Value>,
     BTreeMap<String, Value>,
 );
+
+fn independent_turn_witness_available(documents: &BTreeMap<String, Value>) -> bool {
+    let Some(turns) = documents.get("agent-turns") else {
+        return false;
+    };
+    let Some(execution) = documents.get("execution-window") else {
+        return false;
+    };
+    let expected = serde_json::json!({
+        "boot_domain": turns["kernel_monotonic_boot_domain"],
+        "offset_seconds": turns["kernel_monotonic_offset_seconds"],
+        "offset_nanos": turns["kernel_monotonic_offset_nanos"],
+    });
+    !expected["boot_domain"].is_null()
+        && !expected["offset_seconds"].is_null()
+        && !expected["offset_nanos"].is_null()
+        && execution["phase_clock_begin"] == expected
+        && execution["phase_clock_end"] == expected
+}
+
+fn provenance_source_requires_verification(
+    documents: &BTreeMap<String, Value>,
+    turns: &Value,
+    collector_name: &str,
+    witness_available: bool,
+    capture_exists: bool,
+) -> Result<bool, Error> {
+    let collector = &turns["collectors"][collector_name];
+    let failed = [
+        collector_name.to_owned(),
+        format!("{collector_name}-analysis"),
+    ]
+    .iter()
+    .filter_map(|name| documents.get(name))
+    .any(|document| matches!(document["status"].as_str(), Some("failed" | "unavailable")));
+    let assigned = collector["events"]
+        .as_array()
+        .is_some_and(|events| !events.is_empty())
+        || collector
+            .get("event_pages")
+            .is_some_and(|pages| !pages.is_null())
+        || collector["source_evidence"]["events_observed"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0;
+    let clock_available = collector["source_evidence"]["clock_domain"].is_string();
+    if failed || (collector.is_object() && (!clock_available || !witness_available)) {
+        if assigned {
+            return Err(Error::Input(format!(
+                "{collector_name} reports source events despite unavailable capture or turn clock"
+            )));
+        }
+        return Ok(false);
+    }
+    Ok(assigned || clock_available || capture_exists)
+}
+
 pub(super) fn load_collectors(
     measurement_dir: &Path,
     measured: bool,
@@ -1810,6 +1867,79 @@ pub(super) fn load_collectors(
             serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir}),
         );
     }
+    let witness_available = independent_turn_witness_available(&documents);
+    if let Some(operations) = documents.get("operation-events") {
+        let provenance = crate::measurements::turns::observed_provenance_version(operations)
+            .map_err(|error| {
+                Error::Input(format!("observed operation validation failed: {error}"))
+            })?;
+        if provenance {
+            let turns = documents.get("turn-measurements").ok_or_else(|| {
+                Error::Input("observed operation source requires turn evidence".into())
+            })?;
+            crate::measurements::turns::validate_observed_sources(
+                measurement_dir,
+                operations,
+                turns,
+            )
+            .map_err(|error| {
+                Error::Input(format!("observed operation validation failed: {error}"))
+            })?;
+            if provenance_source_requires_verification(
+                &documents,
+                turns,
+                "apparmor",
+                witness_available,
+                fs::symlink_metadata(measurement_dir.join("apparmor.stdout")).is_ok(),
+            )? && !documents.contains_key("apparmor-complete-event-details")
+            {
+                return Err(Error::Input(
+                    "AppArmor observed operation sources require retained raw verification".into(),
+                ));
+            }
+            if provenance_source_requires_verification(
+                &documents,
+                turns,
+                "landlock-filesystem-diagnostic",
+                witness_available,
+                fs::symlink_metadata(measurement_dir.join("landlock-filesystem-diagnostic.stdout"))
+                    .is_ok(),
+            )? {
+                crate::collectors::adapters::landlock::implementation::verify_diagnostic_sources(
+                    measurement_dir,
+                    turns,
+                )
+                .map_err(|error| {
+                    Error::Input(format!(
+                        "diagnostic observed source validation failed: {error}"
+                    ))
+                })?;
+            }
+        } else if let Some(manifest) = operations
+            .get("observed_operation_pages")
+            .filter(|value| !value.is_null())
+        {
+            if manifest["directory"] != "landlock-observed-operations" {
+                return Err(Error::Input(
+                    "invalid historical observed operation page directory".into(),
+                ));
+            }
+            crate::collectors::adapters::landlock::implementation::visit_pages(
+                measurement_dir,
+                manifest,
+                |page| {
+                    if page
+                        .iter()
+                        .any(|operation| operation.get("source").is_some())
+                    {
+                        return Err("observed operation source version is missing".into());
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(Error::Input)?;
+        }
+    }
     let landlock_failure = documents
         .get("landlock")
         .into_iter()
@@ -1820,6 +1950,22 @@ pub(super) fn load_collectors(
                 .filter(|status| matches!(*status, "failed" | "unavailable"))
         })
         .map(str::to_owned);
+    let provenance_requires_landlock = if let (Some(operations), Some(turns)) = (
+        documents.get("operation-events"),
+        documents.get("turn-measurements"),
+    ) {
+        crate::measurements::turns::observed_provenance_version(operations).map_err(Error::Input)?
+            && provenance_source_requires_verification(
+                &documents,
+                turns,
+                "landlock",
+                witness_available,
+                fs::symlink_metadata(measurement_dir.join("landlock.stdout")).is_ok(),
+            )?
+    } else {
+        false
+    };
+    let mut landlock_verified = false;
     if let Some(status) = &landlock_failure {
         documents.insert(
             "landlock-effective-qualification".into(),
@@ -1840,6 +1986,9 @@ pub(super) fn load_collectors(
             )
             .map_err(|error| Error::Input(format!("Landlock report validation failed: {error}")))?;
         let status = verification.status;
+        landlock_verified = verification.raw_bound
+            && verification.turns_reconciled
+            && verification.classification_reconciled;
         if !verification.classification_complete {
             metrics.retain(|name, _| {
                 !(name.contains("landlock") && name.contains("candidate_events"))
@@ -1851,7 +2000,9 @@ pub(super) fn load_collectors(
         );
         documents.insert(
             "landlock-raw-verification".into(),
-            serde_json::json!({"status":status,"classification_complete":verification.classification_complete}),
+            serde_json::json!({"status":status,"classification_complete":verification.classification_complete,
+                "classification_reconciled":verification.classification_reconciled,
+                "raw_bound":verification.raw_bound,"turns_reconciled":verification.turns_reconciled}),
         );
         documents.insert(
             "landlock-effective-qualification".into(),
@@ -1862,6 +2013,11 @@ pub(super) fn load_collectors(
                 "recorded_status":analysis["coverage"]["status"],
                 "retained_capture_reconciliation":status}),
         );
+    }
+    if provenance_requires_landlock && !landlock_verified {
+        return Err(Error::Input(
+            "Landlock observed operation sources require retained raw and independent turn verification".into(),
+        ));
     }
     Ok((series, host_metadata, components, documents))
 }

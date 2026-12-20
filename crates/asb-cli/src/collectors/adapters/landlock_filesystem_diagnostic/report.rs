@@ -205,6 +205,9 @@ fn compatible_turn_event(actual: Option<Value>, expected: Value) -> bool {
 pub(crate) struct ReportVerification {
     pub status: &'static str,
     pub classification_complete: bool,
+    pub classification_reconciled: bool,
+    pub raw_bound: bool,
+    pub turns_reconciled: bool,
 }
 
 #[cfg(test)]
@@ -243,6 +246,9 @@ pub(crate) fn verify_report_details_and_qualification(
         return Ok(ReportVerification {
             status: "raw-capture-unavailable",
             classification_complete: false,
+            classification_reconciled: false,
+            raw_bound: false,
+            turns_reconciled: false,
         });
     };
     let inventory = inventory::Inventory::bundled()?;
@@ -470,6 +476,9 @@ pub(crate) fn verify_report_details_and_qualification(
                 "sigio-classifier-unverifiable"
             },
             classification_complete,
+            classification_reconciled: classification_complete || !historical_classification,
+            raw_bound: analysis.get("raw_capture_sha256").is_some(),
+            turns_reconciled: false,
         });
     };
     let expected_classification =
@@ -501,7 +510,10 @@ pub(crate) fn verify_report_details_and_qualification(
                 {
                     return Err("Landlock operation source classification differs from raw capture or turn evidence".into());
                 }
-            } else if turn_classification.is_some() {
+            } else if turn_classification.is_some()
+                && !(operations["status"] == "unavailable"
+                    && operations.get("observed_source_version").is_none())
+            {
                 return Err("Landlock operation source classification is missing".into());
             }
         }
@@ -533,6 +545,9 @@ pub(crate) fn verify_report_details_and_qualification(
                     "sigio-classifier-unverifiable"
                 },
                 classification_complete,
+                classification_reconciled: classification_complete || !historical_classification,
+                raw_bound: analysis.get("raw_capture_sha256").is_some(),
+                turns_reconciled: false,
             })
         }
     };
@@ -709,17 +724,45 @@ pub(crate) fn verify_report_details_and_qualification(
             "Landlock accepted event coverage differs from verified assigned events".into(),
         );
     }
-    if collector.get("event_pages").is_some() {
+    let operation_path = directory.join("operation-events.json");
+    let operation_present = match std::fs::symlink_metadata(&operation_path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("cannot inspect operation evidence: {error}")),
+    };
+    if collector.get("event_pages").is_some() || operation_present {
         let text = crate::compare::read_apparmor_evidence(
             directory,
             "operation-events.json",
             8 * 1024 * 1024,
         )?;
         let operations: Value = serde_json::from_slice(&text).map_err(|error| error.to_string())?;
+        let provenance = turns::observed_provenance_version(&operations)?;
+        if !provenance
+            && (collector.get("event_pages").is_none() || operations["status"] == "unavailable")
+        {
+            return Ok(ReportVerification {
+                status: if !classification_complete {
+                    "sigio-classifier-unverifiable"
+                } else if analysis.get("raw_capture_sha256").is_some() {
+                    "verified"
+                } else {
+                    "legacy-unbound"
+                },
+                classification_complete,
+                classification_reconciled: classification_complete || !historical_classification,
+                raw_bound: analysis.get("raw_capture_sha256").is_some(),
+                turns_reconciled: true,
+            });
+        }
         let manifest = operations
             .get("observed_operation_pages")
-            .filter(|value| !value.is_null())
-            .ok_or("Landlock observed operation pages missing")?;
+            .filter(|value| !value.is_null());
+        if collector.get("event_pages").is_some() != manifest.is_some() {
+            return Err(
+                "Landlock observed operation page layout differs from turn evidence".into(),
+            );
+        }
         let inline = operations["observed_operations"]
             .as_array()
             .ok_or("inline observed operations missing")?;
@@ -735,6 +778,7 @@ pub(crate) fn verify_report_details_and_qualification(
             inline,
             collectors,
             order,
+            provenance,
             |visit| {
                 raw.seek(SeekFrom::Start(0))
                     .map_err(|error| error.to_string())?;
@@ -768,6 +812,9 @@ pub(crate) fn verify_report_details_and_qualification(
             "legacy-unbound"
         },
         classification_complete,
+        classification_reconciled: classification_complete || !historical_classification,
+        raw_bound: analysis.get("raw_capture_sha256").is_some(),
+        turns_reconciled: true,
     })
 }
 
@@ -995,7 +1042,7 @@ mod tests {
             operations["limitations"]
                 .as_str()
                 .unwrap()
-                .contains("do not identify their individual collector source")
+                .contains("identify their collector event within this capture")
         );
         let analysis: Value =
             serde_json::from_slice(&fs::read(root.join("landlock-analysis.json")).unwrap())
@@ -1237,6 +1284,22 @@ mod tests {
             verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
         assert_eq!(verified.status, "sigio-classifier-unverifiable");
         assert!(!verified.classification_complete);
+        assert!(!verified.classification_reconciled);
+        assert!(!verified.raw_bound);
+        assert!(verified.turns_reconciled);
+        let no_turn = verify_report_details_and_qualification(&root, &analysis, None).unwrap();
+        assert!(!no_turn.turns_reconciled);
+        analysis["schema_version"] = json!(2);
+        analysis["raw_capture_sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+        let mut no_witness = execution.clone();
+        no_witness["phase_clock_begin"] = Value::Null;
+        fs::write(root.join("execution-window.json"), no_witness.to_string()).unwrap();
+        let no_clock =
+            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+        assert!(
+            no_clock.raw_bound && !no_clock.turns_reconciled && !no_clock.classification_reconciled
+        );
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
 
         // The raw capture is identical under both generations. A rewritten
         // historical partition must never acquire verified status by flipping
@@ -1288,6 +1351,9 @@ mod tests {
             verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
         assert_eq!(verified.status, "sigio-classifier-unverifiable");
         assert!(!verified.classification_complete);
+        assert!(!verified.classification_reconciled);
+        assert!(verified.raw_bound);
+        assert!(verified.turns_reconciled);
         let qualification = json!({"complete":false,"count_scope":"classified-candidate-subset"});
         document["collectors"]["landlock"]["source_evidence"]["classification"] =
             qualification.clone();
@@ -1321,6 +1387,87 @@ mod tests {
             verify_report_details(&root, &analysis, Some(&document))
                 .unwrap_err()
                 .contains("operation source classification")
+        );
+        // Paged turn evidence remains independently reconciled when optional
+        // operation evidence could not be published within its byte bound.
+        fs::write(root.join("operation-events.json"),
+            json!({"schema_version":1,"status":"unavailable","reason":"operation evidence exceeds the document byte limit"}).to_string()).unwrap();
+        let fallback =
+            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+        assert!(fallback.raw_bound && fallback.turns_reconciled);
+        assert!(!fallback.classification_reconciled);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sourced_landlock_operations_require_complete_raw_reconciliation() {
+        use sha2::{Digest, Sha256};
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-landlock-source-pipeline-",
+        )
+        .unwrap();
+        let (bytes, mut analysis, boundaries, execution, mut document) = fixture();
+        analysis["schema_version"] = json!(2);
+        analysis["raw_capture_sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+        document["landlock_turn_attribution"] = json!("raw-logical-v1");
+        document["phase_enrichment_applies_to"] = json!([]);
+        document["collectors"]["landlock"]["status"] = json!("partial");
+        let event_id = document["collectors"]["landlock"]["events"][0]["id"].clone();
+        let operations = json!({"status":"partial","observed_source_version":1,
+        "observed_collector_order":["landlock"],"observed_operations":[{
+            "id":"observed-1","turn":1,"kind":"other","evidence":"observed",
+            "source":{"collector":"landlock","event_id":event_id}
+        }]});
+        fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        fs::write(root.join("turn-measurements.json"), document.to_string()).unwrap();
+        fs::write(root.join("operation-events.json"), operations.to_string()).unwrap();
+        fs::write(root.join("landlock-analysis.json"), analysis.to_string()).unwrap();
+        crate::compare::test_validate_collector_sources(&root).unwrap();
+
+        let mut legacy = analysis.clone();
+        legacy["schema_version"] = json!(1);
+        legacy.as_object_mut().unwrap().remove("raw_capture_sha256");
+        fs::write(root.join("landlock-analysis.json"), legacy.to_string()).unwrap();
+        assert!(crate::compare::test_validate_collector_sources(&root).is_err());
+        fs::write(root.join("landlock-analysis.json"), analysis.to_string()).unwrap();
+
+        let mut missing_clock = execution.clone();
+        missing_clock["phase_clock_begin"] = Value::Null;
+        fs::write(
+            root.join("execution-window.json"),
+            missing_clock.to_string(),
+        )
+        .unwrap();
+        assert!(crate::compare::test_validate_collector_sources(&root).is_err());
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+
+        fs::remove_file(root.join("landlock.stdout")).unwrap();
+        assert!(
+            crate::compare::test_validate_collector_sources(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("require retained raw and independent turn verification")
+        );
+        fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+
+        analysis["status"] = json!("unavailable");
+        fs::write(root.join("landlock-analysis.json"), analysis.to_string()).unwrap();
+        assert!(
+            crate::compare::test_validate_collector_sources(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("reports source events despite unavailable capture or turn clock")
+        );
+
+        fs::remove_file(root.join("landlock-analysis.json")).unwrap();
+        assert!(
+            crate::compare::test_validate_collector_sources(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("require retained raw and independent turn verification")
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -1366,6 +1513,16 @@ mod tests {
             verify_report_details(&root, &analysis, Some(&document)).unwrap(),
             "legacy-unbound"
         );
+        fs::write(
+            root.join("operation-events.json"),
+            br#"{"schema_version":1,"status":"unavailable"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "legacy-unbound"
+        );
+        fs::remove_file(root.join("operation-events.json")).unwrap();
         let mut logical_document = document.clone();
         logical_document["landlock_turn_attribution"] = json!("raw-logical-v1");
         logical_document["phase_enrichment_applies_to"] = json!([]);
@@ -1555,7 +1712,7 @@ mod tests {
         assert!(
             verify_report_details(&root, &analysis, Some(&document))
                 .unwrap_err()
-                .contains("differ from collector events")
+                .contains("differs from collector event")
         );
         document["collectors"]["test-other"]["events"][0]["turn"] = json!(1);
         for directory in [

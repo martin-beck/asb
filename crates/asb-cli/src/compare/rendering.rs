@@ -2343,7 +2343,13 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                         };
                         html.push_str(&format!("<details><summary>{label} interface and collector events</summary><p>Recorded turn assignments can extend beyond raw logical turn windows.</p><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>{heading}</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>"));
                     } else {
-                        html.push_str("<details><summary>Attributed interface and collector events</summary><div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Turn</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
+                        html.push_str(
+                            "<details><summary>Attributed interface and collector events</summary>",
+                        );
+                        if collector == "apparmor" {
+                            html.push_str("<p>The lineage_spawn_turn hint is not independently verified against the retained capture and does not establish causal ownership.</p>");
+                        }
+                        html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Turn</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
                     }
                     for event in events {
                         let mut display_fields = event["fields"].clone();

@@ -908,6 +908,138 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
     );
     let turns = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
     assert!(turns.contains("href=\"landlock-analysis-report.html\""));
+    assert!(turns.contains("lineage_spawn_turn hint is not independently verified"));
+}
+
+#[test]
+fn provenance_cannot_hide_a_selected_empty_apparmor_sample_by_removing_details() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    let directory = "sweep-results/000-0/measurements";
+    let mut turns = json!({
+        "status":"observed", "collectors":{"apparmor":{
+            "status":"partial", "source_evidence":{"events_observed":1,"clock_domain":"a".repeat(64)},
+            "events":[], "unattributed_events":[]
+        }}
+    });
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        turns.to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        json!({
+            "status":"observed", "observed_source_version":1,
+            "observed_collector_order":["apparmor"], "observed_operations":[]
+        })
+        .to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/apparmor-analysis.json"),
+        json!({
+            "status":"attached-symbol-observations", "captured_hook_events":1
+        })
+        .to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/agent-turns.json"),
+        json!({
+            "kernel_monotonic_boot_domain":"b".repeat(64),
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0
+        })
+        .to_string(),
+    );
+    let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":0,"offset_nanos":0});
+    fixture.write(
+        &format!("{directory}/execution-window.json"),
+        json!({"phase_clock_begin":witness,"phase_clock_end":witness}).to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/apparmor.stdout"),
+        b"raw audit capture",
+    );
+    let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("require retained raw verification")
+    );
+
+    // Removing only the source count must not hide a retained raw capture.
+    turns["collectors"]["apparmor"]["source_evidence"]["events_observed"] = json!(null);
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        turns.to_string(),
+    );
+    let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("require retained raw verification")
+    );
+
+    // A genuinely disabled collector with no retained capture remains usable.
+    fs::remove_file(fixture.0.join(format!("{directory}/apparmor.stdout"))).unwrap();
+    fs::remove_file(
+        fixture
+            .0
+            .join(format!("{directory}/apparmor-analysis.json")),
+    )
+    .unwrap();
+    turns["collectors"]["apparmor"]["status"] = json!("unavailable");
+    turns["collectors"]["apparmor"]["source_evidence"]["clock_domain"] = json!(null);
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        turns.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+}
+
+#[test]
+fn unavailable_collector_raw_captures_do_not_block_reports_or_claim_events() {
+    for (name, raw_name) in [
+        ("apparmor", "apparmor.stdout"),
+        ("landlock", "landlock.stdout"),
+        (
+            "landlock-filesystem-diagnostic",
+            "landlock-filesystem-diagnostic.stdout",
+        ),
+    ] {
+        for mode in ["failed", "no-clock", "no-witness"] {
+            let fixture = Fixture::new();
+            let manifest = fixture.seed("", 1);
+            let directory = "sweep-results/000-0/measurements";
+            let mut turns = json!({"status":"observed","collectors":{}});
+            turns["collectors"][name] = json!({"status":"unavailable",
+                "source_evidence":{"events_observed":0,"clock_domain":if mode == "no-clock" {Value::Null} else {json!("a".repeat(64))}},
+                "events":[],"unattributed_events":[]});
+            fixture.write(
+                &format!("{directory}/turn-measurements.json"),
+                turns.to_string(),
+            );
+            fixture.write(
+                &format!("{directory}/operation-events.json"),
+                json!({"status":"partial","observed_source_version":1,
+                    "observed_collector_order":[name],"observed_operations":[]})
+                .to_string(),
+            );
+            fixture.write(&format!("{directory}/{raw_name}"), b"incomplete capture");
+            if mode == "failed" {
+                fixture.write(
+                    &format!("{directory}/{name}-analysis.json"),
+                    json!({"status":"unavailable"}).to_string(),
+                );
+            }
+            run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+
+            turns["collectors"][name]["source_evidence"]["events_observed"] = json!(1);
+            fixture.write(
+                &format!("{directory}/turn-measurements.json"),
+                turns.to_string(),
+            );
+            assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+        }
+    }
 }
 
 #[test]

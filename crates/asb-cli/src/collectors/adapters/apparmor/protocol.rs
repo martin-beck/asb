@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 
 pub(super) const MAX_BYTES: usize = crate::measurements::MAX_PRODUCER_STREAM_BYTES as usize;
-const MAX_EVENT_DETAILS: usize = 4_096;
+pub(super) const MAX_EVENT_DETAILS: usize = 4_096;
 const MAX_FORKS: usize = 65_536;
 const HEADER: usize = 32;
 const HOOKS: u16 = 81;
