@@ -30,6 +30,8 @@ struct fork_event {
     __u64 parent_start_boottime_ns, child_start_boottime_ns;
 };
 struct integrity { __u64 ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; };
+struct boundary_control { __u64 sequence; };
+struct boundary_marker { __u64 kind, sequence; };
 /* A bounded burst reserve; loss remains fatal even when this fills. */
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 25); } events SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct lifetime); } root_task SEC(".maps");
@@ -41,6 +43,18 @@ struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 32768); __type(key
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 65536); __type(key, struct pending_key); __type(value, struct pending); } inflight SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct pending); } empty_pending SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct integrity); } integrity SEC(".maps");
+
+/* Loaded only for the experimental opt-in boundary channel; no hook is attached. */
+SEC("syscall") int apparmor_boundary_marker(struct boundary_control *ctx)
+{
+    if (!ctx->sequence) return 1;
+    struct boundary_marker *marker = bpf_ringbuf_reserve(&events, sizeof(*marker), 0);
+    if (!marker) return 2;
+    marker->kind = 0x4153424dULL;
+    marker->sequence = ctx->sequence;
+    bpf_ringbuf_submit(marker, 0);
+    return 0;
+}
 static __always_inline struct integrity *stats(void) { __u32 zero = 0; return bpf_map_lookup_elem(&integrity, &zero); }
 #define LOSS(field) do { struct integrity *s = stats(); if (s) __sync_fetch_and_add(&s->field, 1); } while (0)
 static __always_inline __u64 ticks(struct task_struct *task)

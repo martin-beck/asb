@@ -27,6 +27,8 @@
  * All events are monotonic entry/return pairs; no audit text timestamps.
  */
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -35,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -47,6 +50,8 @@ struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream;
 struct event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; char audit_op[32], audit_name[256]; uint32_t profile_status, profile_mode; char profile_name[128], profile_namespace[128]; uint64_t start_boottime_ns; };
 struct fork_event { uint32_t parent_tgid, parent_tid, child_tgid, child_tid; uint64_t parent_start_ticks, child_start_ticks, fork_ns, parent_start_boottime_ns, child_start_boottime_ns; };
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; };
+struct boundary_marker { uint64_t kind, sequence; };
+struct reader { uint64_t expected_marker; bool marker_seen; };
 struct receipt { uint16_t id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
 struct lifetime { uint32_t tgid, pad; uint64_t start_ticks; };
 struct instance { struct bpf_object *obj; struct bpf_link *links[MAX_LINKS]; size_t count; struct ring_buffer *ring; };
@@ -92,7 +97,17 @@ static int emit(uint16_t kind, const void *body, uint32_t size)
 }
 static int receive(void *context, void *data, size_t size)
 {
-    (void)context;
+    struct reader *reader = context;
+    if (size == sizeof(struct boundary_marker)) {
+        struct boundary_marker marker;
+        memcpy(&marker, data, sizeof(marker));
+        if (!reader || marker.kind != 0x4153424dULL || !reader->expected_marker ||
+            reader->marker_seen || marker.sequence != reader->expected_marker) {
+            reader_errors++; return -1;
+        }
+        reader->marker_seen = true;
+        return 0;
+    }
     if (size == sizeof(struct fork_event)) {
         if (emit(5, data, size)) { reader_errors++; return -1; }
         return 0;
@@ -288,7 +303,8 @@ static int map_update(struct instance *in, const char *name, const void *key, co
     return 0;
 }
 static int load(const char *path, const char *pid, const struct lifetime *root, uint64_t hz,
-                uint8_t status[APPARMOR_HOOK_COUNT + 1], struct instance *in)
+                uint8_t status[APPARMOR_HOOK_COUNT + 1], struct instance *in,
+                struct reader *reader, bool boundary_enabled)
 {
     if (!supported_release()) { fprintf(stderr, "apparmor-core: running kernel is not Linux 7.3.8\n"); return -1; }
     if (!apparmor_active()) { fprintf(stderr, "apparmor-core: AppArmor is not listed in active LSMs\n"); return -1; }
@@ -311,6 +327,11 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
     if (!in->obj || libbpf_get_error(in->obj)) {
         failure("open BPF object", in->obj ? libbpf_get_error(in->obj) : -errno);
         in->obj = NULL; mark(status, 1, 4); return -1;
+    }
+    struct bpf_program *boundary = bpf_object__find_program_by_name(in->obj, "apparmor_boundary_marker");
+    if ((boundary_enabled && !boundary) ||
+        (boundary && bpf_program__set_autoload(boundary, boundary_enabled))) {
+        mark(status, 1, 4); return -1;
     }
     int error = bpf_object__load(in->obj);
     if (error) { failure("load BPF object", error); mark(status, 1, 4); return -1; }
@@ -341,7 +362,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         mark(status, 1, 3);
     }
     struct bpf_map *events = bpf_object__find_map_by_name(in->obj, "events");
-    in->ring = events ? ring_buffer__new(bpf_map__fd(events), receive, NULL, NULL) : NULL;
+    in->ring = events ? ring_buffer__new(bpf_map__fd(events), receive, reader, NULL) : NULL;
     if (!in->ring) {
         if (!events) fprintf(stderr, "apparmor-core: missing events ring map\n");
         else failure("open events ring", -errno);
@@ -459,6 +480,119 @@ static struct final settle(struct instance *in)
     total.reader_truncations += reader_errors;
     return total;
 }
+
+/* A marker proves only that this reader consumed earlier ring reservations;
+ * it does not prove that in-flight hooks or descendants have settled. */
+struct boundary_channel {
+    int fd;
+    unsigned char frame[40], nonce[16];
+    size_t used;
+    uint64_t next, turn;
+    bool pending, closed;
+};
+static uint64_t boundary_be64(const unsigned char *p)
+{
+    uint64_t value = 0;
+    for (size_t i = 0; i < 8; i++) value = (value << 8) | p[i];
+    return value;
+}
+static int boundary_fd(const char *text)
+{
+    char *end = NULL;
+    errno = 0;
+    long value = strtol(text, &end, 10);
+    if (errno || !*text || *end || value < 3 || value > 1048576) return -1;
+    int fd = (int)value, type = 0;
+    socklen_t len = sizeof(type);
+    struct sockaddr_storage peer;
+    socklen_t peer_len = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_STREAM ||
+        getpeername(fd, (struct sockaddr *)&peer, &peer_len) || peer.ss_family != AF_UNIX) return -1;
+    struct stat channel_stat, stdio_stat;
+    if (fstat(fd, &channel_stat)) return -1;
+    for (int stdio = 0; stdio <= 2; stdio++)
+        if (!fstat(stdio, &stdio_stat) && channel_stat.st_dev == stdio_stat.st_dev &&
+            channel_stat.st_ino == stdio_stat.st_ino) return -1;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) || fcntl(fd, F_SETFD, FD_CLOEXEC)) return -1;
+    return fd;
+}
+#ifndef ASB_BOUNDARY_TEST
+static int boundary_request_marker(struct instance *instance, uint64_t seq)
+{
+    struct bpf_program *program = bpf_object__find_program_by_name(instance->obj, "apparmor_boundary_marker");
+    struct { uint64_t sequence; } request = { seq };
+    LIBBPF_OPTS(bpf_test_run_opts, opts, .ctx_in = &request, .ctx_size_in = sizeof(request));
+    return !program || bpf_program__fd(program) < 0 ||
+        bpf_prog_test_run_opts(bpf_program__fd(program), &opts) || opts.retval ? -1 : 0;
+}
+static int boundary_integrity_ok(struct instance *instance)
+{
+    uint32_t zero = 0;
+    struct final integrity = {};
+    struct bpf_map *map = bpf_object__find_map_by_name(instance->obj, "integrity");
+    return !reader_errors && map && !bpf_map_lookup_elem(bpf_map__fd(map), &zero, &integrity) &&
+        !integrity.ring_drops && !integrity.correlation_overflows && !integrity.unmatched_entries &&
+        !integrity.lifecycle_gaps && !integrity.reader_truncations;
+}
+#endif
+static int boundary_read(struct boundary_channel *channel, struct instance *instance, struct reader *reader)
+{
+    for (;;) {
+        unsigned char extra;
+        void *destination = channel->pending ? &extra : channel->frame + channel->used;
+        size_t available = channel->pending ? 1 : sizeof(channel->frame) - channel->used;
+        ssize_t n = recv(channel->fd, destination, available, 0);
+        if (!n) {
+            if (channel->pending || channel->used || !(channel->next & 1)) return -1;
+            channel->closed = true;
+            return shutdown(channel->fd, SHUT_WR) ? -1 : 0;
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+        }
+        if (channel->pending) return -1;
+        channel->used += (size_t)n;
+        if (channel->used != sizeof(channel->frame)) continue;
+        unsigned char *f = channel->frame;
+        uint64_t seq = boundary_be64(f + 24), turn = boundary_be64(f + 32);
+        unsigned nonzero = 0;
+        for (size_t i = 8; i < 24; i++) nonzero |= f[i];
+        if (memcmp(f, "ASBC", 4) || f[4] != 1 || f[5] != 1 || f[7] || !nonzero ||
+            seq != channel->next || turn != channel->turn || seq > 8192 ||
+            f[6] != ((seq & 1) ? 1 : 2)) return -1;
+        if (seq == 1) memcpy(channel->nonce, f + 8, 16);
+        else if (memcmp(channel->nonce, f + 8, 16)) return -1;
+        if (boundary_request_marker(instance, seq)) return -1;
+        reader->expected_marker = seq;
+        reader->marker_seen = false;
+        channel->pending = true;
+    }
+}
+static int boundary_peer_quiet(int fd)
+{
+    struct pollfd peer = { .fd = fd, .events = POLLIN };
+    return poll(&peer, 1, 0) == 0 ? 0 : -1;
+}
+static int boundary_ack(struct boundary_channel *channel, struct instance *instance, struct reader *reader)
+{
+    if (!channel->pending || !reader->marker_seen) return 0;
+    /* A peer can still write after this best-effort poll. */
+    if (boundary_peer_quiet(channel->fd) || !boundary_integrity_ok(instance) || fflush(stdout)) return -1;
+    channel->frame[5] = 2;
+    ssize_t written = send(channel->fd, channel->frame, sizeof(channel->frame), MSG_NOSIGNAL);
+    if (written != sizeof(channel->frame)) return -1;
+    channel->next++;
+    if (channel->frame[6] == 2) channel->turn++;
+    channel->used = 0; channel->pending = false;
+    reader->expected_marker = 0; reader->marker_seen = false;
+    return 0;
+}
+static bool boundary_incomplete(const struct boundary_channel *channel, bool stopped)
+{
+    return !stopped || channel->pending || !(channel->next & 1) || channel->used || !channel->closed;
+}
 int main(int argc, char **argv)
 {
     if (setvbuf(stdout, (char *)output_buffer, _IOFBF, sizeof(output_buffer))) {
@@ -471,7 +605,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "apparmor-core: profile asb-observe-complain is missing or not in complain mode\n");
         return 1;
     }
-    if (argc != 3) { fprintf(stderr, "usage: apparmor-core OBJECT ROOT_TGID\n"); return 2; }
+    if (argc != 3 && argc != 5) { fprintf(stderr, "usage: apparmor-core OBJECT ROOT_TGID [--boundary-fd FD]\n"); return 2; }
+    struct boundary_channel boundary = { .fd = -1, .next = 1, .turn = 1 };
+    if (argc == 5 && (strcmp(argv[3], "--boundary-fd") || (boundary.fd = boundary_fd(argv[4])) < 0)) {
+        fprintf(stderr, "apparmor-core: boundary channel must be a connected Unix stream descriptor\n"); return 2;
+    }
+    if (boundary.fd >= 0 && boundary_peer_quiet(boundary.fd)) {
+        fprintf(stderr, "apparmor-core: premature boundary input\n"); return 2;
+    }
     if (!complain_profile_loaded()) { fprintf(stderr, "apparmor-core: required complain profile missing\n"); return 1; }
     if (!initial_proc_context()) {
         fprintf(stderr, "apparmor-core: run the collector from the host PID namespace with zero reader time offsets; nested PID or nonzero time namespaces cannot establish root identity\n");
@@ -488,7 +629,12 @@ int main(int argc, char **argv)
     uint8_t status[APPARMOR_HOOK_COUNT + 1];
     memset(status, 4, sizeof(status));
     struct instance in = {};
-    int failed = load(argv[1], argv[2], &root, hz, status, &in);
+    struct reader reader = {};
+    int failed = load(argv[1], argv[2], &root, hz, status, &in, &reader, boundary.fd >= 0);
+    if (boundary.fd >= 0 && failed) {
+        fprintf(stderr, "apparmor-core: boundary-capable collector failed to load\n");
+        close_instance(&in); close(boundary.fd); return 1;
+    }
     signal(SIGINT, halt); signal(SIGTERM, halt);
     if (emit(1, NULL, 0)) goto io_failure;
     for (size_t i = 0; i <= APPARMOR_HOOK_COUNT; i++) {
@@ -498,16 +644,30 @@ int main(int argc, char **argv)
     /* The controller must see all receipts before allowing the agent to run. */
     if (fflush(stdout)) goto io_failure;
     while (!failed && !stopping) {
+        if (boundary.fd >= 0 && !boundary.closed && boundary_read(&boundary, &in, &reader)) {
+            fprintf(stderr, "apparmor-core: boundary channel failed; attribution unavailable\n");
+            reader_errors++; break;
+        }
         int polled = ring_buffer__poll(in.ring, 100);
         if (polled < 0 && polled != -EINTR) { reader_errors++; break; }
         if (fflush(stdout)) { reader_errors++; break; }
+        if (boundary.fd >= 0 && (reader_errors ||
+            (!boundary.closed && boundary_read(&boundary, &in, &reader)) ||
+            boundary_ack(&boundary, &in, &reader))) {
+            fprintf(stderr, "apparmor-core: boundary observation failed; attribution unavailable\n");
+            reader_errors++; break;
+        }
     }
+    if (boundary.fd >= 0 && boundary_incomplete(&boundary, stopping)) reader_errors++;
     struct final total = settle(&in);
     if (failed) total.reader_truncations++;
     if (emit(3, &total, sizeof(total)) || fflush(stdout)) goto io_failure;
     close_instance(&in);
-    return failed ? 1 : 0;
+    if (boundary.fd >= 0) close(boundary.fd);
+    return failed || (boundary.fd >= 0 && (total.ring_drops || total.correlation_overflows ||
+        total.unmatched_entries || total.lifecycle_gaps || total.reader_truncations)) ? 1 : 0;
 io_failure:
     close_instance(&in);
+    if (boundary.fd >= 0) close(boundary.fd);
     return 1;
 }
