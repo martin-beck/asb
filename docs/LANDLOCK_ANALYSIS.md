@@ -386,7 +386,12 @@ descendants. Its result is not production attribution evidence.
 The Landlock CO-RE helper also has an experimental, disabled-by-default
 `--boundary-fd FD` interface. `FD` must be a connected Unix stream inherited
 at spawn; the parent must wait for all startup hook receipts before sending
-40-byte ASBC requests and retain ownership until collector shutdown. This is
+40-byte ASBC requests, wait for each complete reply before sending the next
+request, and retain ownership until collector shutdown. This is a cooperative
+owner obligation: stream reads cannot prove when bytes were written relative to
+startup receipts or replies. Buffered early or pipelined input may be rejected,
+but can also be accepted depending on scheduling. The channel must not be used
+to certify that the owner respected those ordering requirements. This is
 not wired into normal ASB launches. The helper loads an optional marker BPF
 program only for this mode, validates ordered attempt/turn frames, and replies
 only after its own ring callback observes the matching marker and current
@@ -399,12 +404,19 @@ invalidate that receipt. The ASB owner does not yet implement this handshake,
 so this interface is not ready for integration. A reply is
 only a same-ring observation: it neither closes admission nor proves hook
 quiescence, final loss-free capture, attribution, or descendant completion.
+Markers are not retained in the capture; acknowledgements do not contain a
+capture offset and do not independently bind events to a boundary. The owner
+must drain the capture output concurrently while awaiting replies to prevent
+backpressure from stalling the helper.
 The `landlock_boundary_test.py` guest fixture runs this path against the actual
 helper and object; it requires BPF privileges and a disposable guest.
 The separate `landlock_boundary_callback_test.c` fixture compiles with the
 helper's libbpf dependencies and checks that a delayed ring callback cannot
 produce an acknowledgement and that duplicate markers are rejected. It does
 not exercise a kernel ring or establish hook quiescence.
+The unprivileged boundary fixture runs in normal CI against the helper's actual
+parser, callback and socket protocol with stubbed marker and integrity calls; it
+does not validate BPF attachment, kernel ring behavior, or agent integration.
 
 The ignored `managed_real_landlock_boundary_channel` producer test exercises
 the proposed managed launcher and real helper in a disposable KVM guest. Set
