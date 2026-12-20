@@ -22,9 +22,14 @@ delegated sessions leave this flat stream incomplete. Repeated identical state
 updates are idempotent. Tool names, raw IDs, arguments, and results are not
 published. These callbacks are observations, not executor or kernel witnesses;
 they do not establish causal attribution or exact tool-execution intervals.
-OpenCode's pinned event dispatch invokes the observer inline; the plugin does
-not depend on the returned promise being awaited. A missing, incomplete,
-overlapping or inconsistent stream cannot authorize attribution.
+The observer records only callbacks delivered to it and writes their evidence
+synchronously; OpenCode dispatch does not await the returned hook promise.
+Queued callbacks may not be delivered before the process exits or evidence is
+frozen. In `agent-semantic-markers.json`, `completed: true` means the observed
+callback prefix is internally consistent and meets the lifecycle checks; it
+does not prove that every callback was delivered or that the stream is complete.
+A missing, incomplete, overlapping or inconsistent stream cannot authorize
+attribution.
 When available, `agent-sessions.json` separately records a bounded OpenCode
 session tree and its observed child-session step intervals. Generated numeric
 IDs replace upstream session IDs. Sibling and parent/child intervals may
