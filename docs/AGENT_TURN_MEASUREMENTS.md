@@ -77,6 +77,15 @@ identity is scoped to the individual report and benchmark replica. AppArmor coun
 retained hook and audit records; Landlock candidate and turn partitions are
 distinct streams and must not be added together.
 
+The comparison reports retained eligible, excluded unqualified, raw-turn,
+allocated and unallocated counts, and percentages of eligible retained events.
+Those percentages are not capture completeness or causal attribution. Empty
+denominators have no percentage; missing clock evidence is unavailable, not
+zero. Inline and paged Landlock candidate records use the same accounting.
+AppArmor event pages offer a separate temporal-allocation filter; their raw
+lifecycle and execution-edge filters keep their original meanings. The
+diagnostic Landlock collector is not combined with the core collector.
+
 ## Semantic and observed operations
 
 `operation-events.json` is a separate, bounded operation stream. It keeps two

@@ -91,6 +91,16 @@ fn landlock_detail_files(prepared: &PreparedReport) -> Vec<String> {
         {
             continue;
         }
+        if row
+            .collector_documents
+            .get("landlock-analysis")
+            .is_some_and(|analysis| {
+                analysis["candidate_event_pages"].is_null()
+                    && analysis["candidate_interface_events"].is_array()
+            })
+        {
+            files.push(format!("landlock-candidate-{row_index}-attribution.json"));
+        }
         for (kind, manifest) in [
             (
                 "hook",
@@ -141,13 +151,7 @@ fn write_landlock_detail_pages(
     let timeline = verified_clock
         .then(|| AppArmorPhaseWindows::from_evidence(directory))
         .flatten();
-    let mut contexts = ContextAccounting {
-        context_available: timeline.is_some(),
-        execution_envelope_available: timeline
-            .as_ref()
-            .map(|windows| windows.phase.edge_attribution_envelope.is_some()),
-        ..ContextAccounting::default()
-    };
+    let mut contexts = ContextAccounting::for_windows(timeline.as_ref());
     crate::collectors::adapters::landlock::implementation::visit_pages(directory, manifest, |events| {
         let mut html = String::from(HTML_HEAD);
         let mut event_contexts = Vec::with_capacity(events.len());
@@ -157,8 +161,7 @@ fn write_landlock_detail_pages(
             let unqualified_sigio = landlock_unqualified_sigio(&display_event);
             crate::collectors::adapters::landlock::implementation::normalize_legacy_setter_display(&mut display_event);
             let event = &display_event;
-            let context = (!unqualified_sigio).then(|| timeline.as_ref().and_then(|timeline| landlock_event_context(timeline, event))).flatten();
-            if !unqualified_sigio { contexts.observe(context.as_ref()); }
+            let context = contexts.observe_landlock(event, timeline.as_ref());
             let partition = if unqualified_sigio { "historical-unqualified" } else { entry["partition"].as_str().unwrap_or(kind) };
             event_contexts.push(json!({"id":event["id"],"partition":partition,"context":context}));
             html.push_str(&format!("<tr><td>{}</td><td>{}</td><td><pre>{}</pre></td><td><pre>{}</pre></td></tr>", escape(partition), if unqualified_sigio { "Unavailable (historical)".into() } else { report_u64(&event["turn"]) }, escape(&context.map_or_else(|| "unavailable".into(), |value| serde_json::to_string(&value).unwrap_or_default())), escape(&serde_json::to_string(event).unwrap_or_default())));
@@ -249,6 +252,7 @@ fn apparmor_detail_files(prepared: &PreparedReport) -> Vec<String> {
 struct ContextAccounting {
     schema_version: u32,
     events: u64,
+    excluded_events: u64,
     context_available: bool,
     execution_envelope_available: Option<bool>,
     phases: BTreeMap<String, u64>,
@@ -262,6 +266,7 @@ impl Default for ContextAccounting {
         Self {
             schema_version: 1,
             events: 0,
+            excluded_events: 0,
             context_available: false,
             execution_envelope_available: None,
             phases: BTreeMap::new(),
@@ -273,6 +278,15 @@ impl Default for ContextAccounting {
 }
 
 impl ContextAccounting {
+    fn for_windows(windows: Option<&AppArmorPhaseWindows>) -> Self {
+        Self {
+            context_available: windows.is_some(),
+            execution_envelope_available: windows
+                .map(|value| value.phase.edge_attribution_envelope.is_some()),
+            ..Self::default()
+        }
+    }
+
     fn observe(&mut self, context: Option<&crate::measurements::turns::TurnContext>) {
         self.events += 1;
         *self
@@ -290,6 +304,20 @@ impl ContextAccounting {
             *self.allocated_turns.entry(turn).or_default() += 1;
         }
     }
+
+    fn observe_landlock(
+        &mut self,
+        event: &Value,
+        windows: Option<&AppArmorPhaseWindows>,
+    ) -> Option<crate::measurements::turns::TurnContext> {
+        if landlock_unqualified_sigio(event) {
+            self.excluded_events += 1;
+            return None;
+        }
+        let context = windows.and_then(|windows| landlock_event_context(windows, event));
+        self.observe(context.as_ref());
+        context
+    }
 }
 
 fn apparmor_event_turns(event: &Value) -> std::collections::BTreeSet<u64> {
@@ -306,7 +334,91 @@ fn apparmor_event_turns(event: &Value) -> std::collections::BTreeSet<u64> {
         .collect()
 }
 
+fn context_accounting_summary(label: &str, value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return format!("<p>{}: unavailable.</p>", escape(label));
+    };
+    let Some(events) = value["events"].as_u64() else {
+        return format!(
+            "<p>{}: unavailable (retained count missing).</p>",
+            escape(label)
+        );
+    };
+    let excluded = value["excluded_events"].as_u64().unwrap_or(0);
+    if value["context_available"] != true {
+        return format!(
+            "<p>{}: retained eligible {events}; excluded unqualified {excluded}; turn attribution unavailable because qualified clock or context evidence is missing.</p>",
+            escape(label)
+        );
+    }
+    let count = |key: &str| -> Option<u64> {
+        value[key]
+            .as_object()?
+            .values()
+            .try_fold(0u64, |sum, value| sum.checked_add(value.as_u64()?))
+    };
+    let (Some(raw), Some(allocated)) = (count("raw_turns"), count("allocated_turns")) else {
+        return format!(
+            "<p>{}: unavailable (accounting incomplete).</p>",
+            escape(label)
+        );
+    };
+    if raw > allocated || allocated > events {
+        return format!(
+            "<p>{}: unavailable (inconsistent accounting).</p>",
+            escape(label)
+        );
+    }
+    let unknown = ["clock-or-context-unavailable", "clock-unavailable"]
+        .iter()
+        .filter_map(|key| value["phases"][*key].as_u64())
+        .try_fold(0u64, u64::checked_add);
+    let Some(unknown) = unknown.filter(|unknown| *unknown <= events - allocated) else {
+        return format!(
+            "<p>{}: retained eligible {events}; excluded unqualified {excluded}; unavailable (inconsistent unknown-event accounting).</p>",
+            escape(label)
+        );
+    };
+    let proportion = |count: u64| {
+        if events == 0 {
+            format!("{count} (percentage unavailable: no eligible retained observations)")
+        } else {
+            format!(
+                "{count} ({:.1}% of eligible retained observations)",
+                count as f64 * 100.0 / events as f64
+            )
+        }
+    };
+    let mut html = format!(
+        "<p><strong>{}</strong>: retained eligible {events}; excluded unqualified {excluded}; raw-turn {}; temporally allocated {}; unallocated {}, including unknown clock or context {}.{} </p>",
+        escape(label),
+        proportion(raw),
+        proportion(allocated),
+        proportion(events - allocated),
+        proportion(unknown),
+        if unknown > 0 {
+            " Attribution is incomplete; percentages describe retained events, not complete activity."
+        } else {
+            ""
+        }
+    );
+    if let Some(phases) = value["phases"].as_object() {
+        let details = phases
+            .iter()
+            .map(|(phase, count)| format!("{}: {}", escape(phase), report_u64(count)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !details.is_empty() {
+            html.push_str(&format!("<p>Retained phase counts: {details}.</p>"));
+        }
+    }
+    html
+}
+
 fn render_context_comparison(apparmor: Option<&Value>, landlock: Option<&Value>) -> String {
+    if apparmor.is_none() && landlock.is_none() {
+        return String::new();
+    }
     type ContextCounts<'a> = (
         &'a serde_json::Map<String, Value>,
         &'a serde_json::Map<String, Value>,
@@ -338,17 +450,18 @@ fn render_context_comparison(apparmor: Option<&Value>, landlock: Option<&Value>)
         scope(apparmor),
         scope(landlock)
     );
-    let apparmor = counts(apparmor);
-    let landlock = counts(landlock);
-    let turns = [apparmor, landlock]
+    let apparmor_counts = counts(apparmor);
+    let landlock_counts = counts(landlock);
+    let summaries = [
+        context_accounting_summary("AppArmor hook and audit records", apparmor),
+        context_accounting_summary("Landlock candidate records", landlock),
+    ];
+    let turns = [apparmor_counts, landlock_counts]
         .into_iter()
         .flatten()
         .flat_map(|(raw, allocated)| raw.keys().chain(allocated.keys()))
         .filter_map(|turn| turn.parse::<u64>().ok())
         .collect::<std::collections::BTreeSet<_>>();
-    if turns.is_empty() {
-        return String::new();
-    }
     let count = |values: Option<ContextCounts<'_>>, turn: u64, allocated: bool| {
         values.map_or_else(
             || "Unavailable".into(),
@@ -365,14 +478,21 @@ fn render_context_comparison(apparmor: Option<&Value>, landlock: Option<&Value>)
         "<h3>Shared per-turn temporal accounting</h3><p>Counts describe retained observations only: shutdown completeness is unproven, and zero means zero retained records, not absence of activity. Raw counts are wholly inside the completed turn window. Allocated counts include inter-turn activity on the previous turn. Startup and teardown are included only when a validated execution envelope exists; otherwise allocation is partial and before-first/after-last events remain unallocated. Neither establishes causal ownership; crossing and outside events remain unallocated. AppArmor counts captured hook and audit records; Landlock counts candidate interface records. These are different observation surfaces, not equivalent security decisions.</p>",
     );
     html.push_str(&scope_html);
+    for summary in summaries {
+        html.push_str(&summary);
+    }
+    if turns.is_empty() {
+        html.push_str("<p>No per-turn counts are available for this retained evidence.</p>");
+        return html;
+    }
     html.push_str("<table><thead><tr><th>Turn</th><th>AppArmor raw</th><th>AppArmor allocated</th><th>Landlock raw</th><th>Landlock allocated</th></tr></thead><tbody>");
     for turn in turns {
         html.push_str(&format!(
             "<tr><td>{turn}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            count(apparmor, turn, false),
-            count(apparmor, turn, true),
-            count(landlock, turn, false),
-            count(landlock, turn, true)
+            count(apparmor_counts, turn, false),
+            count(apparmor_counts, turn, true),
+            count(landlock_counts, turn, false),
+            count(landlock_counts, turn, true)
         ));
     }
     html.push_str("</tbody></table>");
@@ -508,7 +628,18 @@ fn landlock_event_context(
     )
 }
 
-const APPARMOR_FILTER_CONTROLS: &str = "<label>Turn view <select id=\"window-filter\"><option value=\"raw\">Raw lifecycle windows</option><option value=\"phase\">Execution-phase windows</option></select></label> <label>Filter by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned in selected view only</label><p>Crossing intervals appear for every overlapping turn but remain unassigned. Execution-phase windows extend only the outer edges of validated lifecycle windows; they indicate temporal overlap, not causal ownership. If phase evidence is unavailable, no phase turn is assigned.</p>";
+fn landlock_inline_accounting(
+    events: &[Value],
+    windows: Option<&AppArmorPhaseWindows>,
+) -> ContextAccounting {
+    let mut contexts = ContextAccounting::for_windows(windows);
+    for event in events {
+        contexts.observe_landlock(event.get("event").unwrap_or(event), windows);
+    }
+    contexts
+}
+
+const APPARMOR_FILTER_CONTROLS: &str = "<label>Turn view <select id=\"window-filter\"><option value=\"raw\">Raw lifecycle windows</option><option value=\"phase\">Execution-phase windows</option><option value=\"allocated\">Temporal allocation</option></select></label> <label>Filter by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned in selected view only</label><p>Crossing intervals appear for every overlapping turn but remain unassigned. Execution-phase windows extend only the outer edges of validated lifecycle windows. Temporal allocation additionally places inter-turn overhead on the previous turn. Neither indicates causal ownership.</p>";
 const APPARMOR_FILTER_SCRIPT: &str = include_str!("apparmor_filters.js");
 
 pub(super) fn write_apparmor_detail_pages(
@@ -606,11 +737,17 @@ pub(super) fn write_apparmor_detail_pages(
         let mut phase_audit_turns = std::collections::BTreeSet::new();
         let mut phase_unassigned_turns = std::collections::BTreeSet::new();
         let mut phase_unassigned_audit_turns = std::collections::BTreeSet::new();
+        let mut allocated_turns = std::collections::BTreeSet::new();
+        let mut allocated_audit_turns = std::collections::BTreeSet::new();
+        let mut allocated_unassigned_turns = std::collections::BTreeSet::new();
+        let mut allocated_unassigned_audit_turns = std::collections::BTreeSet::new();
         let mut audit_count = 0usize;
         let mut unassigned_count = 0usize;
         let mut unassigned_audit_count = 0usize;
         let mut phase_unassigned_count = 0usize;
         let mut phase_unassigned_audit_count = 0usize;
+        let mut allocated_unassigned_count = 0usize;
+        let mut allocated_unassigned_audit_count = 0usize;
         let mut event_contexts = Vec::with_capacity(events.len());
         for event in events {
             let audit = event["hook_id"] == 0;
@@ -637,6 +774,23 @@ pub(super) fn write_apparmor_detail_pages(
             let event_turns = apparmor_event_turns(event);
             let event_phase_turns =
                 AppArmorPhaseWindows::overlapping_turns(&phase_turn_windows, event, phase_turn);
+            let allocated = context.as_ref().and_then(|value| value.allocated_turn);
+            let event_allocated_turns = allocated
+                .map(|turn| [turn].into_iter().collect())
+                .unwrap_or_else(|| event_phase_turns.clone());
+            allocated_turns.extend(&event_allocated_turns);
+            if audit {
+                allocated_audit_turns.extend(&event_allocated_turns);
+            }
+            let allocated_unassigned = allocated.is_none();
+            if allocated_unassigned {
+                allocated_unassigned_count += 1;
+                allocated_unassigned_turns.extend(&event_allocated_turns);
+                if audit {
+                    allocated_unassigned_audit_count += 1;
+                    allocated_unassigned_audit_turns.extend(&event_allocated_turns);
+                }
+            }
             phase_turns.extend(&event_phase_turns);
             if audit {
                 phase_audit_turns.extend(&event_phase_turns);
@@ -673,13 +827,20 @@ pub(super) fn write_apparmor_detail_pages(
                 .map(u64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
+            let event_allocated_turns = event_allocated_turns
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
             html.push_str(&format!(
-                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-unassigned=\"{}\" data-turns=\"{}\" data-phase-unassigned=\"{}\" data-phase-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{} ({})</td><td><pre>{}</pre></td><td>{}</td><td><pre>{}</pre></td></tr>",
+                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-unassigned=\"{}\" data-turns=\"{}\" data-phase-unassigned=\"{}\" data-phase-turns=\"{}\" data-allocated-unassigned=\"{}\" data-allocated-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{} ({})</td><td><pre>{}</pre></td><td>{}</td><td><pre>{}</pre></td></tr>",
                 audit,
                 unassigned,
                 event_turns,
                 phase_unassigned,
                 event_phase_turns,
+                allocated_unassigned,
+                event_allocated_turns,
                 report_u64(&event["id"]),
                 report_u64(&event["turn"]),
                 escape(&apparmor_value(event.get("attribution"))),
@@ -725,8 +886,8 @@ pub(super) fn write_apparmor_detail_pages(
                 .join(",")
         };
         write!(index_html,
-            "<li class=\"apparmor-page\" data-turns=\"{}\" data-audit-turns=\"{}\" data-unassigned-turns=\"{}\" data-unassigned-audit-turns=\"{}\" data-audit-count=\"{audit_count}\" data-unassigned-count=\"{unassigned_count}\" data-unassigned-audit-count=\"{unassigned_audit_count}\" data-phase-turns=\"{}\" data-phase-audit-turns=\"{}\" data-phase-unassigned-turns=\"{}\" data-phase-unassigned-audit-turns=\"{}\" data-phase-unassigned-count=\"{phase_unassigned_count}\" data-phase-unassigned-audit-count=\"{phase_unassigned_audit_count}\"><a href=\"apparmor-details-{row_index}-{page_index}.html\">Page {}</a> ({} events, {audit_count} audit)</li>",
-            turn_list(&turns), turn_list(&audit_turns), turn_list(&unassigned_turns), turn_list(&unassigned_audit_turns), turn_list(&phase_turns), turn_list(&phase_audit_turns), turn_list(&phase_unassigned_turns), turn_list(&phase_unassigned_audit_turns), page_index + 1, events.len()
+            "<li class=\"apparmor-page\" data-turns=\"{}\" data-audit-turns=\"{}\" data-unassigned-turns=\"{}\" data-unassigned-audit-turns=\"{}\" data-audit-count=\"{audit_count}\" data-unassigned-count=\"{unassigned_count}\" data-unassigned-audit-count=\"{unassigned_audit_count}\" data-phase-turns=\"{}\" data-phase-audit-turns=\"{}\" data-phase-unassigned-turns=\"{}\" data-phase-unassigned-audit-turns=\"{}\" data-phase-unassigned-count=\"{phase_unassigned_count}\" data-phase-unassigned-audit-count=\"{phase_unassigned_audit_count}\" data-allocated-turns=\"{}\" data-allocated-audit-turns=\"{}\" data-allocated-unassigned-turns=\"{}\" data-allocated-unassigned-audit-turns=\"{}\" data-allocated-unassigned-count=\"{allocated_unassigned_count}\" data-allocated-unassigned-audit-count=\"{allocated_unassigned_audit_count}\"><a href=\"apparmor-details-{row_index}-{page_index}.html\">Page {}</a> ({} events, {audit_count} audit)</li>",
+            turn_list(&turns), turn_list(&audit_turns), turn_list(&unassigned_turns), turn_list(&unassigned_audit_turns), turn_list(&phase_turns), turn_list(&phase_audit_turns), turn_list(&phase_unassigned_turns), turn_list(&phase_unassigned_audit_turns), turn_list(&allocated_turns), turn_list(&allocated_audit_turns), turn_list(&allocated_unassigned_turns), turn_list(&allocated_unassigned_audit_turns), page_index + 1, events.len()
         ).map_err(crate::io_error)?;
     }
     write!(index_html, "</ol><p>Execution-phase view (all captured / audit): raw-turn windows {} / {}; additional edge windows {} / {}; outside or crossing {} / {}; phase view unavailable {} / {}. The edge view extends only the first and last turn windows using the validated controller envelope; it does not prove causal ownership.</p>", phase_counts[0],phase_audit_counts[0],phase_counts[1],phase_audit_counts[1],phase_counts[2],phase_audit_counts[2],phase_counts[3],phase_audit_counts[3]).map_err(crate::io_error)?;
@@ -1538,7 +1699,42 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
         let apparmor_context =
             accounting(&format!("apparmor-details-{row_index}-attribution.json"));
         let landlock_context =
-            accounting(&format!("landlock-candidate-{row_index}-attribution.json"));
+            accounting(&format!("landlock-candidate-{row_index}-attribution.json")).or_else(|| {
+                let analysis = landlock?;
+                if analysis["collector"] != "landlock"
+                    || matches!(analysis["status"].as_str(), Some("failed" | "unavailable"))
+                    || !analysis["candidate_event_pages"].is_null()
+                {
+                    return None;
+                }
+                let events = analysis["candidate_interface_events"].as_array()?;
+                let windows = row
+                    .collector_documents
+                    .get("landlock-raw-verification")
+                    .filter(|value| value["status"] == "verified")
+                    .and_then(|_| row.collector_documents.get("landlock-page-directory"))
+                    .and_then(Value::as_str)
+                    .and_then(|directory| {
+                        AppArmorPhaseWindows::from_evidence(Path::new(directory))
+                    });
+                serde_json::to_value(landlock_inline_accounting(events, windows.as_ref())).ok()
+            });
+        if let Some(context) = landlock_context.as_ref().filter(|_| {
+            landlock.is_some_and(|analysis| analysis["candidate_event_pages"].is_null())
+                && row
+                    .collector_documents
+                    .contains_key("landlock-page-directory")
+        }) {
+            let filename = format!("landlock-candidate-{row_index}-attribution.json");
+            fs::write(
+                stage.join(&filename),
+                serde_json::to_vec(context).map_err(|error| Error::Input(error.to_string()))?,
+            )
+            .map_err(crate::io_error)?;
+            html.push_str(&format!(
+                "<p><a href=\"{filename}\">Download Landlock candidate attribution JSON</a></p>"
+            ));
+        }
         html.push_str(&render_context_comparison(
             apparmor_context.as_ref(),
             landlock_context.as_ref(),
@@ -2836,7 +3032,7 @@ mod tests {
                 "<td>1</td><td>4</td><td>10</td><td>Unavailable</td><td>Unavailable</td>"
             )
         );
-        assert!(render_context_comparison(None, Some(&unavailable)).is_empty());
+        assert!(render_context_comparison(None, Some(&unavailable)).contains("unavailable"));
         let wrong_clock =
             json!({"phases":{"clock-unavailable":1},"raw_turns":{"1":4},"allocated_turns":{"1":4}});
         assert!(
@@ -2857,6 +3053,71 @@ mod tests {
             )
         );
         assert!(html.contains("different observation surfaces"));
+    }
+
+    #[test]
+    fn temporal_summary_reports_denominators_exclusions_and_unknowns() {
+        let value = json!({"events":10,"excluded_events":2,"context_available":true,
+            "execution_envelope_available":true,"phases":{"turn":3,"inter-turn":4,"outside-execution":2,"clock-unavailable":1},
+            "raw_turns":{"1":3},"allocated_turns":{"1":7}});
+        let html = context_accounting_summary("Landlock", Some(&value));
+        assert!(html.contains("retained eligible 10; excluded unqualified 2"));
+        assert!(html.contains("raw-turn 3 (30.0%"));
+        assert!(html.contains("temporally allocated 7 (70.0%"));
+        assert!(html.contains("unallocated 3 (30.0%"));
+        assert!(html.contains("including unknown clock or context 1 (10.0%"));
+        assert!(html.contains("Attribution is incomplete"));
+        assert!(html.contains("clock-unavailable: 1"));
+        let empty = json!({"events":0,"context_available":true,"raw_turns":{},"allocated_turns":{},"phases":{}});
+        let html = render_context_comparison(Some(&empty), None);
+        assert!(html.contains("percentage unavailable: no eligible retained observations"));
+        assert!(html.contains("No per-turn counts are available"));
+        let unavailable = json!({"events":3,"context_available":false,"raw_turns":{},"allocated_turns":{},"phases":{}});
+        let html = render_context_comparison(Some(&unavailable), None);
+        assert!(html.contains("turn attribution unavailable"));
+        assert!(!html.contains("100.0%"));
+    }
+
+    #[test]
+    fn inline_and_paged_landlock_use_identical_context_accounting() {
+        use sha2::{Digest, Sha256};
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "landlock-inline-accounting-",
+        )
+        .unwrap();
+        let details = root.join("landlock-candidate-details");
+        fs::create_dir(&details).unwrap();
+        let boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,"completed":true,"turn_end_events":2,"total_turns":2,"turns":[{"index":1,"start_ns":100,"end_ns":200},{"index":2,"start_ns":300,"end_ns":400}]});
+        let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":0,"offset_nanos":0});
+        let execution = json!({"schema_version":1,"status":"observed","scope":"controller-observed-execution-phase","clock":"CLOCK_MONOTONIC","root":null,"live_observations":0,"release_bound_ns":50,"exit_bound_ns":450,"phase_clock_begin":witness,"phase_clock_end":witness});
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        let events = vec![
+            json!({"id":1,"entry_kernel_ns":60,"exit_kernel_ns":70}),
+            json!({"id":2,"entry_kernel_ns":120,"exit_kernel_ns":130}),
+            json!({"id":3,"entry_kernel_ns":220,"exit_kernel_ns":230}),
+            json!({"id":4,"entry_kernel_ns":190,"exit_kernel_ns":210}),
+            json!({"id":5,"dispatcher":"file_send_sigiotask","classification":"unavailable","entry_kernel_ns":220,"exit_kernel_ns":230}),
+        ];
+        let encoded = serde_json::to_vec(&json!({"schema_version":1,"events":events})).unwrap();
+        fs::write(details.join("page-00001.json"), &encoded).unwrap();
+        let manifest = json!({"schema_version":1,"directory":"landlock-candidate-details","events":5,"detail_bytes":encoded.len(),"pages":[{"file":"page-00001.json","count":5,"sha256":format!("{:x}", Sha256::digest(&encoded))}]});
+        write_landlock_detail_pages(&root, 0, "candidate", &root, &manifest, true).unwrap();
+        let paged: Value = serde_json::from_slice(
+            &fs::read(root.join("landlock-candidate-0-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        let windows = AppArmorPhaseWindows::from_evidence(&root).unwrap();
+        let inline =
+            serde_json::to_value(landlock_inline_accounting(&events, Some(&windows))).unwrap();
+        assert_eq!(inline, paged);
+        assert_eq!(inline["events"], 4);
+        assert_eq!(inline["excluded_events"], 1);
+        assert_eq!(inline["phases"]["inter-turn"], 1);
+        assert_eq!(inline["phases"]["boundary-crossing"], 1);
+        assert_eq!(inline["allocated_turns"]["1"], 3);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
