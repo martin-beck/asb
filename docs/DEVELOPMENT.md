@@ -22,6 +22,8 @@ its framing and failure paths. Set `ASB_TEST_PI_SOCKET=1` for the installed SDK
 fixture above to exercise the socket with the actual Pi loop and local mock.
 Also set `ASB_TEST_PI_CLOSE_BEFORE_ACK=1` to exercise peer disconnection before
 the first provider request against the installed SDK.
+Each boundary opens a new Pi-to-coordinator connection; this is not the
+persistent collector channel and needs a lifecycle-aware coordinator adapter.
 The peer is only a fixture, not a collector; acknowledgement does not prove
 kernel quiescence, event attribution, or descendant completion. This remains
 unwired from production. Cancellation is required to interrupt a silent peer.

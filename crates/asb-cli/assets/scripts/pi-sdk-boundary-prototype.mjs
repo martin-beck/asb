@@ -1,5 +1,6 @@
 // Experimental Pi SDK transport. ASB does not launch this in production.
-// An acknowledgement is a peer assertion, not collector or causality proof.
+// Each boundary uses a separate Pi-to-coordinator connection; this is not the
+// persistent collector channel. An ACK is not collector or causality proof.
 import { createConnection } from 'node:net';
 import { runPiSdkTurnPrototype } from './pi-sdk-turn-prototype.mjs';
 
