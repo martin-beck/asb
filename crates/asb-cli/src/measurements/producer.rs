@@ -1391,6 +1391,16 @@ mod tests {
                     {
                         return Err("nonzero final integrity counter");
                     }
+                    let diagnostics = u64::from_ne_bytes(body[40..48].try_into().unwrap());
+                    let version = 1u64 << 63;
+                    let causes = 511u64;
+                    if diagnostics != 0
+                        && (diagnostics & version == 0
+                            || diagnostics & !(version | causes) != 0
+                            || diagnostics & causes != 0)
+                    {
+                        return Err("invalid final lifecycle diagnostics");
+                    }
                     finished = true;
                 }
                 _ => return Err("invalid capture frame"),
@@ -1433,6 +1443,16 @@ mod tests {
             assert!(validate_landlock_fixture_capture(&lost).is_err());
         }
         assert!(validate_landlock_fixture_capture(&capture[..capture.len() - 1]).is_err());
+        for diagnostics in [1u64, 1 << 10, (1 << 63) | 1, (1 << 63) | (1 << 10)] {
+            let mut invalid = capture.clone();
+            let start = invalid.len() - 8;
+            invalid[start..].copy_from_slice(&diagnostics.to_ne_bytes());
+            assert!(validate_landlock_fixture_capture(&invalid).is_err());
+        }
+        let mut versioned = capture.clone();
+        let start = versioned.len() - 8;
+        versioned[start..].copy_from_slice(&(1u64 << 63).to_ne_bytes());
+        assert!(validate_landlock_fixture_capture(&versioned).is_ok());
         let mut duplicate = capture.clone();
         duplicate[32 + 16] = 1;
         assert!(validate_landlock_fixture_capture(&duplicate).is_err());
