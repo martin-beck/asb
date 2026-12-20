@@ -3,27 +3,36 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { createServer as createSocketServer } from 'node:net';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runPiSdkTurnPrototype } from '../assets/scripts/pi-sdk-turn-prototype.mjs';
+import { runPiSdkBoundaryPrototype } from '../assets/scripts/pi-sdk-boundary-prototype.mjs';
 
 if (process.argv[2] === 'wrapper') {
   const sdk = await import(pathToFileURL(process.env.ASB_TEST_PI_INDEX));
-  const result = await runPiSdkTurnPrototype(sdk, {
+  const options = {
     cwd: process.cwd(), agentDir: process.env.PI_CODING_AGENT_DIR,
     model: 'fixture', prompt: 'fixture task', noExtensions: true,
-  }, async boundary => {
+  };
+  const result = process.env.ASB_TEST_PI_BOUNDARY_SOCKET
+    ? await runPiSdkBoundaryPrototype(sdk, options, { path: process.env.ASB_TEST_PI_BOUNDARY_SOCKET,
+      nonce: Buffer.alloc(16, 7) })
+    : await runPiSdkTurnPrototype(sdk, options, async boundary => {
     process.stderr.write(`BOUNDARY ${boundary.kind}:${boundary.turn}\n`);
     process.stdin.resume();
     setImmediate(() => process.stderr.write(`WAITING ${boundary.kind}:${boundary.turn}\n`));
     await once(process.stdin, 'data');
-  });
+    });
   process.exitCode = result.exitCode;
 } else {
   const index = process.env.ASB_TEST_PI_INDEX;
   if (!index) throw new Error('ASB_TEST_PI_INDEX must name an installed Pi SDK index.js');
+  if (process.env.ASB_TEST_PI_CLOSE_BEFORE_ACK === '1' && process.env.ASB_TEST_PI_SOCKET !== '1') {
+    throw new Error('ASB_TEST_PI_CLOSE_BEFORE_ACK requires ASB_TEST_PI_SOCKET=1');
+  }
   const root = mkdtempSync(join(tmpdir(), 'asb-pi-sdk-'));
   const requests = [];
   const server = createServer((request, response) => {
@@ -49,6 +58,28 @@ if (process.argv[2] === 'wrapper') {
   } } }));
   const env = { PATH: process.env.PATH, HOME: root, PI_CODING_AGENT_DIR: config,
     PI_SKIP_VERSION_CHECK: '1', ASB_TEST_PI_INDEX: resolve(index) };
+  const boundaryPath = join(root, 'boundary.sock');
+  const boundaryRequests = [];
+  const boundarySockets = new Set();
+  let releaseBoundary, closeBoundary;
+  const boundaryServer = createSocketServer({ allowHalfOpen: true }, socket => {
+    boundarySockets.add(socket);
+    socket.on('close', () => boundarySockets.delete(socket));
+    let request = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      request = Buffer.concat([request, chunk]);
+      if (request.length !== 40) return;
+      boundaryRequests.push(request);
+      releaseBoundary = () => { const ack = Buffer.from(request); ack[5] = 2; socket.end(ack); };
+      closeBoundary = () => socket.destroy();
+      child.stderr.emit('data', Buffer.from(`WAITING ${request[6] === 1 ? 'begin' : 'end'}:${Number(request.readBigUInt64BE(32))}\n`));
+    });
+  });
+  if (process.env.ASB_TEST_PI_SOCKET === '1') {
+    boundaryServer.listen(boundaryPath);
+    await once(boundaryServer, 'listening');
+    env.ASB_TEST_PI_BOUNDARY_SOCKET = boundaryPath;
+  }
   const child = spawn(process.execPath, [process.argv[1], 'wrapper'], { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] });
   let stdout = '', stderr = '';
   child.stdout.on('data', chunk => { stdout += chunk; });
@@ -68,7 +99,16 @@ if (process.argv[2] === 'wrapper') {
     });
     assert.deepEqual(requests, [], 'Pi contacted the provider before boundary acknowledgement');
     if (process.env.ASB_TEST_PI_FAIL_BEFORE_ACK === '1') throw new Error('forced pre-ack failure');
-    child.stdin.write('ack-begin\n');
+    if (env.ASB_TEST_PI_BOUNDARY_SOCKET && process.env.ASB_TEST_PI_CLOSE_BEFORE_ACK === '1') {
+      closeBoundary();
+      const [code] = await childExit;
+      assert.notEqual(code, 0, 'Pi accepted a disconnected boundary peer');
+      assert.deepEqual(requests, [], 'Pi contacted the provider after boundary failure');
+      console.log('installed Pi SDK rejects boundary disconnect');
+      process.exitCode = 0;
+    } else {
+    if (env.ASB_TEST_PI_BOUNDARY_SOCKET) releaseBoundary();
+    else child.stdin.write('ack-begin\n');
     await new Promise((resolveBoundary, rejectBoundary) => {
       const cleanup = () => { child.stderr.off('data', onData); child.off('exit', onExit); child.off('error', onError); };
       const onData = () => { if (stderr.includes('WAITING end:1')) { cleanup(); resolveBoundary(); } };
@@ -81,13 +121,16 @@ if (process.argv[2] === 'wrapper') {
     });
     assert.equal(requests.length, 1);
     assert.equal(child.exitCode, null, 'Pi completed before turn-end acknowledgement');
-    child.stdin.end('ack-end\n');
+    if (env.ASB_TEST_PI_BOUNDARY_SOCKET) releaseBoundary();
+    else child.stdin.end('ack-end\n');
     const [code] = await childExit;
     assert.equal(code, 0, stderr);
     assert.equal(requests.length, 1);
     assert.equal(`${requests[0].method} ${requests[0].url}`, 'POST /v1/chat/completions');
     assert.match(stdout, /fixture answer/);
-    assert.match(stderr, /BOUNDARY end:1/);
+    if (env.ASB_TEST_PI_BOUNDARY_SOCKET) {
+      assert.deepEqual(boundaryRequests.map(frame => [frame[6], Number(frame.readBigUInt64BE(24))]), [[1, 1], [2, 2]]);
+    } else assert.match(stderr, /BOUNDARY end:1/);
     const stockEnv = { ...env, PI_CODING_AGENT_DIR: join(root, 'stock-config') };
     mkdirSync(stockEnv.PI_CODING_AGENT_DIR);
     writeFileSync(join(stockEnv.PI_CODING_AGENT_DIR, 'models.json'),
@@ -113,10 +156,13 @@ if (process.argv[2] === 'wrapper') {
     assert.deepEqual(requests[0].body.tools, requests[1].body.tools);
     assert.deepEqual(requests[0].body.messages, requests[1].body.messages);
     console.log('installed Pi SDK direct turn subscriber passed');
+    }
   } finally {
     clearTimeout(timeout);
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     await childExit.catch(() => {});
+    for (const socket of boundarySockets) socket.destroy();
+    if (boundaryServer.listening) await new Promise(resolveClose => boundaryServer.close(resolveClose));
     await new Promise(resolveClose => server.close(resolveClose));
     if (!process.env.ASB_TEST_KEEP_PI_FIXTURE) rmSync(root, { recursive: true, force: true });
     else console.error(`retained fixture: ${root}`);
