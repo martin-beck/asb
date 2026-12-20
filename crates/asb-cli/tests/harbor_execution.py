@@ -320,6 +320,33 @@ class HarborTests(unittest.TestCase):
         shared = {"services": {"main": {"image": "shared:latest"}, "sidecar": {"image": "shared:latest"}}}
         self.assertFalse(subject.unavailable_prebuilt_image("up", "Error: No such image: shared:latest", shared))
 
+    def test_mixed_image_failure_types_do_not_hide_sidecar_or_unknown_failure(self):
+        config = {"services": {"main": {"image": "main:latest"},
+                               "sidecar": {"image": "sidecar:latest"}}}
+        main_missing = "Error: No such image: main:latest"
+        sidecar_errors = [
+            "Error: pull access denied for sidecar:latest, repository does not exist",
+            "Error: image with reference sidecar:latest was found but does not provide the specified platform (linux/arm64)",
+            "Error: no matching manifest for sidecar:latest",
+            "Error: No such image: unrelated:latest",
+        ]
+        for sidecar in sidecar_errors:
+            for output in (main_missing + "\n" + sidecar, sidecar + "\n" + main_missing):
+                with self.subTest(output=output):
+                    self.assertFalse(subject.unavailable_prebuilt_image("up", output, config, "attempt"))
+        self.assertTrue(subject.unavailable_prebuilt_image(
+            "up", main_missing + "\nError: pull access denied for main:latest", config, "attempt"))
+        self.assertFalse(subject.unavailable_prebuilt_image(
+            "up", main_missing + "\nError: attempt-sidecar-1: pull policy is never", config, "attempt"))
+        self.assertFalse(subject.unavailable_prebuilt_image(
+            "up", main_missing + "\nError: attempt-sidecar-1: no matching manifest for linux/arm64/v8",
+            config, "attempt"))
+        self.assertFalse(subject.unavailable_prebuilt_image(
+            "up", main_missing + "\nError: no matching manifest for linux/arm64/v8", config, "attempt"))
+        self.assertTrue(subject.unavailable_prebuilt_image(
+            "up", main_missing + "\nError: attempt-main-1: no matching manifest for linux/arm64/v8",
+            config, "attempt"))
+
     def test_platform_manifest_errors_are_not_mistaken_for_image_names(self):
         single = {"services": {"main": {"image": "myapp:latest"}}}
         multi = {"services": {"main": {"image": "myapp:latest"}, "sidecar": {"image": "other:latest"}}}

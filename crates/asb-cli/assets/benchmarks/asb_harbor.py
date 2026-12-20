@@ -79,6 +79,20 @@ def unavailable_prebuilt_image(command, output, config=None, attempt=None):
         "does not provide the specified platform", "pull policy is never",
     ])]
     failures = "\n".join(lines)
+    if len(services) > 1:
+        for line in lines:
+            if "no matching manifest for " not in line:
+                continue
+            if re.search(r"no matching manifest for\s+(?:linux|windows|darwin)/", line):
+                service_names = [name for name, service in services.items()
+                    if isinstance(service, dict) and any(
+                        value and re.search(r"(?<![a-z0-9._/-])" + re.escape(value.lower()) +
+                                            r"(?![a-z0-9._/-])", line)
+                        for value in (service.get("image"), service.get("container_name"),
+                                      attempt + "-" + name + "-1" if attempt else None)
+                        if isinstance(value, str))]
+                if service_names != ["main"]:
+                    return False
     def named(value):
         if not isinstance(value, str) or not value:
             return False
@@ -86,12 +100,12 @@ def unavailable_prebuilt_image(command, output, config=None, attempt=None):
                          r"(?![a-z0-9._/-])", failures) is not None
     # Docker's final diagnostic names the failing image. Do not confuse an
     # earlier incidental mention of the main service with the failing image.
+    identified = set()
     for pattern in (r"no such image:\s*([^\s,;]+)", r"pull access denied for\s+([^\s,;]+)",
                     r"no matching manifest for\s+(?!linux/|windows/|darwin/)([^\s,;]+)",
                     r"image with reference\s+([^\s,;]+)"):
         failures_named = re.findall(pattern, failures)
         if failures_named:
-            identified = set()
             for value in failures_named:
                 value = value.strip("'\"`.,;")
                 def image_matches(image):
@@ -107,7 +121,6 @@ def unavailable_prebuilt_image(command, output, config=None, attempt=None):
                 if owners != {"main"}:
                     return False
                 identified.update(owners)
-            return identified == {"main"}
     matches = {name for name, service in services.items()
                if isinstance(service, dict) and named(service.get("image"))}
     if attempt:
@@ -123,6 +136,8 @@ def unavailable_prebuilt_image(command, output, config=None, attempt=None):
             matches.update(name for length, name in candidates if length == longest)
     if matches:
         return matches == {"main"}
+    if identified:
+        return identified == {"main"}
     return len(services) == 1
 
 
