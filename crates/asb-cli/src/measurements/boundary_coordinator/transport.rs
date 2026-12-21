@@ -13,18 +13,18 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 
-const FRAME_BYTES: usize = 40;
+pub(super) const FRAME_BYTES: usize = 40;
 const MAGIC: [u8; 4] = *b"ASBC";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Message {
+pub(super) enum Message {
     Request,
     Observed,
     Unknown,
     Failed,
 }
 
-fn encode(boundary: Boundary, message: Message) -> [u8; FRAME_BYTES] {
+pub(super) fn encode(boundary: Boundary, message: Message) -> [u8; FRAME_BYTES] {
     let mut bytes = [0; FRAME_BYTES];
     bytes[..4].copy_from_slice(&MAGIC);
     bytes[4] = 1;
@@ -48,7 +48,7 @@ pub(super) fn fixture_reply(boundary: Boundary) -> [u8; FRAME_BYTES] {
     encode(boundary, Message::Observed)
 }
 
-fn decode(bytes: &[u8; FRAME_BYTES]) -> Result<(Boundary, Message), ()> {
+pub(super) fn decode(bytes: &[u8; FRAME_BYTES]) -> Result<(Boundary, Message), ()> {
     if bytes[..4] != MAGIC || bytes[4] != 1 || bytes[7] != 0 {
         return Err(());
     }
@@ -141,6 +141,11 @@ pub(super) struct Driver {
 }
 
 impl Driver {
+    #[cfg(test)]
+    pub(super) fn finish_fixture(&mut self) -> Status {
+        self.coordinator.finish()
+    }
+
     pub(super) fn new(
         nonce: [u8; 16],
         peers: Vec<(&str, UnixStream)>,
