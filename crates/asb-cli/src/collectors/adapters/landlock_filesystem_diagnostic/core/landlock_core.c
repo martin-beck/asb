@@ -24,11 +24,10 @@
 #define VERSION 2U
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
-#define FALLBACK_COUNT 4U
+#define FALLBACK_COUNT 5U
 #define MAX_LINKS (6U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
 
-/* Try every available subset in descending size. Four optional probes bound
- * this to sixteen loads, including the direct-only object. */
+/* Try every available subset in descending size, at most 32 object loads. */
 static unsigned fallback_candidates(unsigned available, unsigned size, unsigned previous) {
   for (unsigned mask = previous; mask-- > 0;) {
     if ((mask & ~available) != 0) continue;
@@ -87,7 +86,8 @@ static const struct hook_spec hooks[HOOK_COUNT] = {
   {31, "vm_enough_memory"}, {32, "namespace_init"}, {33, "namespace_install"},
 };
 static const char *fallbacks[FALLBACK_COUNT] = {
-  "security_capable", "security_capset", "security_mmap_addr", "security_vm_enough_memory_mm"
+  "security_capable", "security_capset", "security_mmap_addr", "security_vm_enough_memory_mm",
+  "copy_namespaces"
 };
 #endif
 

@@ -35,6 +35,8 @@
 #define OPERATION_ABSTRACT_UNIX_STREAM 20
 #define OPERATION_ABSTRACT_UNIX_DGRAM 21
 #define OPERATION_ASYNC_SIGNAL 22
+#define OPERATION_NAMESPACE_COPY 23
+#define ASB_COPY_NAMESPACE_FLAGS 0x7c020080ULL
 #define NETWORK_ADDRESS_PRESENT (1ULL << 0)
 #define ASB_AF_INET 2
 #define ASB_AF_INET6 10
@@ -694,6 +696,21 @@ int BPF_PROG(landlock_security_vm_enough_memory_mm_enter, struct mm_struct *mm, 
 SEC("fexit/security_vm_enough_memory_mm")
 int BPF_PROG(landlock_security_vm_enough_memory_mm_exit, struct mm_struct *mm, long pages, int result)
 { return exit_hook(37, result); }
+
+/* A copy_namespaces request is not a Landlock hook or a namespace verdict.
+ * It excludes separate user-namespace creation and unshare/setns paths. */
+SEC("fentry/copy_namespaces")
+int BPF_PROG(landlock_copy_namespaces_enter, __u64 flags, struct task_struct *task)
+{
+    if (!(flags & ASB_COPY_NAMESPACE_FLAGS)) return 0;
+    return enter_hook(38, OPERATION_NAMESPACE_COPY, flags & ASB_COPY_NAMESPACE_FLAGS, 0, 0, 0);
+}
+SEC("fexit/copy_namespaces")
+int BPF_PROG(landlock_copy_namespaces_exit, __u64 flags, struct task_struct *task, int result)
+{
+    if (!(flags & ASB_COPY_NAMESPACE_FLAGS)) return 0;
+    return exit_hook(38, result);
+}
 
 SEC("fentry/hook_ptrace_access_check")
 int BPF_PROG(landlock_hook_ptrace_access_check_enter, struct task_struct *child, unsigned int mode)

@@ -252,8 +252,8 @@ static unsigned bits(unsigned value) {
   return count;
 }
 int main(void) {
-  for (unsigned available = 0; available < 16; available++) {
-    unsigned seen = 0, mask = available, size = bits(available), previous = 4;
+  for (unsigned available = 0; available < 32; available++) {
+    unsigned seen = 0, mask = available, size = bits(available), previous = 5;
     do {
       assert(!(mask & ~available));
       assert(!(seen & (1U << mask)));
@@ -261,18 +261,18 @@ int main(void) {
       previous = bits(mask);
       seen |= 1U << mask;
       mask = fallback_next(available, mask, &size);
-    } while (mask != 16);
-    for (unsigned candidate = 0; candidate < 16; candidate++)
+    } while (mask != 32);
+    for (unsigned candidate = 0; candidate < 32; candidate++)
       assert(!!(seen & (1U << candidate)) == !(candidate & ~available));
   }
-  /* If only the last probe fails, retain all three earlier probes. */
-  unsigned mask = 15, size = 4;
-  while (mask != 16 && (mask & 8)) mask = fallback_next(15, mask, &size);
-  assert(mask == 7);
+  /* If only the last probe fails, retain all four earlier probes. */
+  unsigned mask = 31, size = 5;
+  while (mask != 32 && (mask & 16)) mask = fallback_next(31, mask, &size);
+  assert(mask == 15);
   /* Incompatible pairs retain a maximum-sized compatible set. */
-  mask = 15; size = 4;
-  while (mask != 16 && (mask & 3) == 3) mask = fallback_next(15, mask, &size);
-  assert(mask != 16 && bits(mask) == 3);
+  mask = 31; size = 5;
+  while (mask != 32 && (mask & 3) == 3) mask = fallback_next(31, mask, &size);
+  assert(mask != 32 && bits(mask) == 4);
   return 0;
 }
 ''')
@@ -280,6 +280,16 @@ int main(void) {
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(CORE.parent),
                         str(harness), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
+
+    def test_namespace_copy_probe_is_paired_filtered_and_source_distinct(self):
+        document = CORE.read_text()
+        self.assertIn("#define ASB_COPY_NAMESPACE_FLAGS 0x7c020080ULL", document)
+        entry = document.split('SEC("fentry/copy_namespaces")', 1)[1].split('SEC("fexit/copy_namespaces")', 1)[0]
+        exit = document.split('SEC("fexit/copy_namespaces")', 1)[1].split('SEC("fentry/hook_ptrace_access_check")', 1)[0]
+        self.assertIn("if (!(flags & ASB_COPY_NAMESPACE_FLAGS)) return 0;", entry)
+        self.assertIn("if (!(flags & ASB_COPY_NAMESPACE_FLAGS)) return 0;", exit)
+        self.assertIn("enter_hook(38, OPERATION_NAMESPACE_COPY, flags & ASB_COPY_NAMESPACE_FLAGS", entry)
+        self.assertIn("exit_hook(38, result)", exit)
 
     def test_boundary_socket_protocol_without_bpf_privileges(self):
         binary = self.source / "boundary"

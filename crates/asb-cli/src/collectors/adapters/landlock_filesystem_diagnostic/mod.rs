@@ -1127,6 +1127,7 @@ fn core_coverage(
                         29 => "security_capset",
                         30 => "security_mmap_addr",
                         31 => "security_vm_enough_memory_mm",
+                        32 => "copy_namespaces",
                         _ => unreachable!("validated fallback receipt"),
                     }
                     .to_owned()
