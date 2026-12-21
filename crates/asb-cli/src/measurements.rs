@@ -3456,7 +3456,9 @@ mod tests {
         assert_eq!(failed["process_success"], true);
         #[cfg(target_os = "linux")]
         {
-            for ignore_failures in [false, true] {
+            for (ignore_failures, grade) in
+                [(false, true), (true, true), (false, false), (true, false)]
+            {
                 let boundary_dir = crate::fixture_namespace::allocate(
                     &std::env::temp_dir(),
                     "asb-measure-boundary-",
@@ -3464,8 +3466,8 @@ mod tests {
                 .unwrap();
                 let mut boundary_session =
                     Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
-                // Preserve an earlier result and demonstrate that the failed
-                // attempt is appended without being counted as resolved.
+                // Preserve an earlier result and the independent workload
+                // grade while the run disposition reports collector failure.
                 crate::workloads::summary::update_summary(
                     &boundary_dir,
                     serde_json::to_value(&run).unwrap(),
@@ -3473,12 +3475,14 @@ mod tests {
                 .unwrap();
                 boundary_session.boundary_channels_requested = true;
                 boundary_session.boundary_handshake_incomplete = true;
+                let mut graded_run = run.clone();
+                graded_run.workload_success = Some(grade);
                 let error = if ignore_failures {
                     boundary_session
-                        .finish_ignoring_collector_failures(run.clone())
+                        .finish_ignoring_collector_failures(graded_run)
                         .unwrap_err()
                 } else {
-                    boundary_session.finish(run.clone()).unwrap_err()
+                    boundary_session.finish(graded_run).unwrap_err()
                 };
                 assert!(error.contains("boundary handshake is incomplete"));
                 let failed: serde_json::Value =
@@ -3487,15 +3491,16 @@ mod tests {
                 assert_eq!(failed["status"], "failed");
                 assert_eq!(failed["failure_kind"], "collector_error");
                 assert_eq!(failed["success"], false);
-                assert_eq!(failed["workload_success"], true);
+                assert_eq!(failed["workload_success"], grade);
                 let summary: serde_json::Value =
                     serde_json::from_slice(&fs::read(boundary_dir.join("summary.json")).unwrap())
                         .unwrap();
                 assert_eq!(summary["runs"].as_array().unwrap().len(), 2);
                 assert_eq!(summary["runs"][1]["status"], "failed");
-                assert_eq!(summary["success_count"], 1);
-                assert_eq!(summary["failure_count"], 1);
-                assert_eq!(summary["success_rate"], 0.5);
+                assert_eq!(summary["runs"][1]["failure_kind"], "collector_error");
+                assert_eq!(summary["success_count"], if grade { 2 } else { 1 });
+                assert_eq!(summary["failure_count"], if grade { 0 } else { 1 });
+                assert_eq!(summary["success_rate"], if grade { 1.0 } else { 0.5 });
                 let _ = fs::remove_dir_all(boundary_dir);
             }
         }
