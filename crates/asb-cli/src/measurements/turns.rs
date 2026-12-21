@@ -489,6 +489,8 @@ impl Boundaries {
 
     /// Rates/deltas cover the entire observed interval; a crossing interval
     /// cannot be assigned by just its end timestamp or split proportionally.
+    /// Callers must validate the boundaries before lookup; binary search
+    /// requires ordered, nonoverlapping turns and a validated edge envelope.
     pub(crate) fn interval_turn(&self, domain: &str, start: u64, end: u64) -> Option<u64> {
         if domain != self.clock_domain || end <= start {
             return None;
@@ -3428,6 +3430,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn indexed_interval_lookup_handles_adjacent_turns_at_u64_max() {
+        let mut b = boundaries();
+        b.turns[0].start_ns = u64::MAX - 4;
+        b.turns[0].end_ns = u64::MAX - 2;
+        b.turns[1].start_ns = u64::MAX - 2;
+        b.turns[1].end_ns = u64::MAX;
+        b.validate(Some(2)).unwrap();
+        let domain = &b.clock_domain;
+        assert_eq!(b.interval_turn(domain, u64::MAX - 4, u64::MAX - 2), Some(1));
+        assert_eq!(b.interval_turn(domain, u64::MAX - 2, u64::MAX), Some(2));
+        assert_eq!(b.interval_turn(domain, u64::MAX - 3, u64::MAX - 1), None);
+        assert_eq!(b.interval_turn(domain, u64::MAX, u64::MAX), None);
     }
 
     #[test]
