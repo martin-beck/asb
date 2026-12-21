@@ -699,6 +699,18 @@ int BPF_PROG(landlock_security_vm_enough_memory_mm_exit, struct mm_struct *mm, l
 
 /* A copy_namespaces request is not a Landlock hook or a namespace verdict.
  * It excludes separate user-namespace creation and unshare/setns paths. */
+/* Linux reserves the highest 4095 pointer values for ERR_PTR(-errno).
+ * Emit only a bounded status, never a kernel address. NULL is mapped to
+ * -EFAULT since it cannot represent a successful namespace pointer. */
+static inline short namespace_pointer_outcome(unsigned long value)
+{
+    if (!value)
+        return -14;
+    if (value >= (unsigned long)-4095)
+        return (short)(long)value;
+    return 0;
+}
+
 SEC("fentry/copy_namespaces")
 int BPF_PROG(landlock_copy_namespaces_enter, __u64 flags, struct task_struct *task)
 {
@@ -706,10 +718,11 @@ int BPF_PROG(landlock_copy_namespaces_enter, __u64 flags, struct task_struct *ta
     return enter_hook(38, OPERATION_NAMESPACE_COPY, flags & ASB_COPY_NAMESPACE_FLAGS, 0, 0, 0);
 }
 SEC("fexit/copy_namespaces")
-int BPF_PROG(landlock_copy_namespaces_exit, __u64 flags, struct task_struct *task, int result)
+int BPF_PROG(landlock_copy_namespaces_exit, __u64 flags, struct task_struct *task,
+             struct nsproxy *result)
 {
     if (!(flags & ASB_COPY_NAMESPACE_FLAGS)) return 0;
-    return exit_hook(38, result);
+    return exit_hook(38, namespace_pointer_outcome((unsigned long)result));
 }
 
 SEC("fentry/hook_ptrace_access_check")

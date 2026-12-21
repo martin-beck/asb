@@ -289,7 +289,31 @@ int main(void) {
         self.assertIn("if (!(flags & ASB_COPY_NAMESPACE_FLAGS)) return 0;", entry)
         self.assertIn("if (!(flags & ASB_COPY_NAMESPACE_FLAGS)) return 0;", exit)
         self.assertIn("enter_hook(38, OPERATION_NAMESPACE_COPY, flags & ASB_COPY_NAMESPACE_FLAGS", entry)
-        self.assertIn("exit_hook(38, result)", exit)
+        self.assertIn("struct nsproxy *result", exit)
+        self.assertIn("exit_hook(38, namespace_pointer_outcome((unsigned long)result))", exit)
+
+    def test_namespace_copy_pointer_outcome_does_not_expose_addresses(self):
+        harness = self.source / "namespace_outcome.c"
+        document = CORE.read_text()
+        function = document.split("static inline short namespace_pointer_outcome", 1)[1].split(
+            'SEC("fentry/copy_namespaces")', 1)[0]
+        harness.write_text('static inline short namespace_pointer_outcome' + function + r'''
+#include <assert.h>
+int main(void) {
+  assert(namespace_pointer_outcome(0) == -14);
+  assert(namespace_pointer_outcome(1) == 0);
+  assert(namespace_pointer_outcome(0xffff000012345678UL) == 0);
+  assert(namespace_pointer_outcome((unsigned long)-4096) == 0);
+  assert(namespace_pointer_outcome((unsigned long)-4095) == -4095);
+  assert(namespace_pointer_outcome((unsigned long)-13) == -13);
+  assert(namespace_pointer_outcome((unsigned long)-1) == -1);
+  return 0;
+}
+''')
+        binary = self.source / "namespace_outcome"
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(CORE.parent),
+                        str(harness), "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
 
     def test_boundary_socket_protocol_without_bpf_privileges(self):
         binary = self.source / "boundary"
