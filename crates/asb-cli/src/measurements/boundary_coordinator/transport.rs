@@ -455,14 +455,17 @@ pub(super) mod tests {
     const NONCE: [u8; 16] = [9; 16];
 
     #[cfg(target_os = "linux")]
-    struct FixtureWatchdog {
+    pub(in crate::measurements::boundary_coordinator) struct FixtureWatchdog {
         stop: mpsc::Sender<()>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
     #[cfg(target_os = "linux")]
     impl FixtureWatchdog {
-        fn start(mut cancel: UnixStream, timeout: Duration) -> Self {
+        pub(in crate::measurements::boundary_coordinator) fn start(
+            mut cancel: UnixStream,
+            timeout: Duration,
+        ) -> Self {
             let (stop, receiver) = mpsc::channel();
             let thread = std::thread::spawn(move || {
                 if matches!(
@@ -566,7 +569,10 @@ pub(super) mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn fixture_wait(root: &mut Child, timeout: Duration) -> io::Result<std::process::ExitStatus> {
+    pub(in crate::measurements::boundary_coordinator) fn fixture_wait(
+        root: &mut Child,
+        timeout: Duration,
+    ) -> io::Result<std::process::ExitStatus> {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = root.try_wait()? {

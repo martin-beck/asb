@@ -36,6 +36,70 @@ impl FixtureChild {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct CombinedFixtureChild {
+    child: Option<Child>,
+    reaper: crate::process_cleanup::OwnedReaper,
+    unconfirmed: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl CombinedFixtureChild {
+    fn new(command: &mut Command, unconfirmed: PathBuf) -> io::Result<Self> {
+        let reaper = crate::process_cleanup::OwnedReaper::new("pi-dual-fixture")
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            child: Some(command.spawn()?),
+            reaper,
+            unconfirmed,
+        })
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.child.as_mut().unwrap()
+    }
+
+    fn cleanup(&mut self, timeout: Duration) -> io::Result<()> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return Ok(());
+        }
+        let _ = child.kill();
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                result => {
+                    let reason = match result {
+                        Err(error) => format!("cleanup observation failed: {error}"),
+                        _ => "cleanup deadline exceeded".to_string(),
+                    };
+                    self.reaper.adopt(child);
+                    let _ = std::fs::write(&self.unconfirmed, &reason);
+                    return Err(io::Error::other(format!(
+                        "Pi cleanup unconfirmed: {reason}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CombinedFixtureChild {
+    fn drop(&mut self) {
+        if let Err(error) = self.cleanup(Duration::from_secs(2)) {
+            eprintln!(
+                "{error}; custody retained, marker: {}",
+                self.unconfirmed.display()
+            );
+        }
+    }
+}
+
 impl Drop for FixtureChild {
     fn drop(&mut self) {
         let mut child = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -141,6 +205,45 @@ fn accept_child(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)] // Poll is a bounded fail-safe, never a boundary receipt.
+fn accept_combined(listener: &UnixListener, child: &mut Child) -> io::Result<UnixStream> {
+    listener.set_nonblocking(true)?;
+    let deadline = Instant::now() + FIXTURE_TIMEOUT;
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => return Ok(socket),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "Pi fixture exited before connecting: {status}"
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut fd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: fd is initialized and its listener remains alive during poll.
+        let result = unsafe {
+            libc::poll(
+                &mut fd,
+                1,
+                remaining.min(Duration::from_millis(100)).as_millis().max(1) as i32,
+            )
+        };
+        if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err(io::Error::last_os_error());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires installed Pi, both real helpers and BPF objects in a disposable KVM guest"]
 #[allow(unsafe_code)] // A nonblocking poll checks the fixture control pipe.
@@ -163,7 +266,8 @@ fn installed_pi_and_real_dual_collector_handshake() {
         PathBuf::from,
     );
     let node = std::env::var_os("ASB_TEST_NODE").unwrap_or_else(|| "node".into());
-    let mut process = Command::new(node)
+    let mut pi_command = Command::new(node);
+    pi_command
         .arg(fixture)
         .arg(&evidence)
         .arg(socket_root.0.join("socket"))
@@ -172,25 +276,25 @@ fn installed_pi_and_real_dual_collector_handshake() {
         .env("PI_SKIP_VERSION_CHECK", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(File::create(evidence.join("pi.stderr")).unwrap())
-        .spawn()
-        .unwrap();
-    let mut input = process.stdin.take().unwrap();
-    let mut output = BufReader::new(process.stdout.take().unwrap());
-    let root_pid = process.id();
-    let child = FixtureChild(Arc::new(Mutex::new(process)));
+        .stderr(File::create(evidence.join("pi.stderr")).unwrap());
+    let mut child =
+        CombinedFixtureChild::new(&mut pi_command, evidence.join("cleanup-unconfirmed")).unwrap();
+    let mut input = child.child().stdin.take().unwrap();
+    let mut output = BufReader::new(child.child().stdout.take().unwrap());
+    let root_pid = child.child().id();
     let root_identity = (
         root_pid,
         super::transport::tests::fixture_start_ticks(root_pid).unwrap(),
     );
     let (cancel, cancel_peer) = UnixStream::pair().unwrap();
-    let _watchdog = Watchdog::new(Arc::clone(&child.0), cancel_peer, Duration::from_secs(120));
-    let line = |output: &mut BufReader<std::process::ChildStdout>| {
-        super::transport::tests::fixture_line(&mut child.0.lock().unwrap(), output, FIXTURE_TIMEOUT)
-            .unwrap()
+    let _watchdog =
+        super::transport::tests::FixtureWatchdog::start(cancel_peer, Duration::from_secs(120));
+    let line = |child: &mut CombinedFixtureChild,
+                output: &mut BufReader<std::process::ChildStdout>| {
+        super::transport::tests::fixture_line(child.child(), output, FIXTURE_TIMEOUT).unwrap()
     };
     eprintln!("Pi dual collector evidence: {}", evidence.display());
-    assert_eq!(line(&mut output).trim(), "READY");
+    assert_eq!(line(&mut child, &mut output).trim(), "READY");
     let runtime = std::env::current_exe()
         .unwrap()
         .parent()
@@ -267,7 +371,7 @@ fn installed_pi_and_real_dual_collector_handshake() {
     input.flush().unwrap();
     let mut controlled_child = None;
     for sequence in 1..=2 {
-        let mut client = accept_child(&listener, &child, FIXTURE_TIMEOUT).unwrap();
+        let mut client = accept_combined(&listener, child.child()).unwrap();
         client.set_read_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
         client.set_write_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
         let mut frame = [0; FRAME_BYTES];
@@ -314,8 +418,8 @@ fn installed_pi_and_real_dual_collector_handshake() {
             .unwrap();
         drop(client);
         if sequence == 1 {
-            assert_eq!(line(&mut output).trim(), "REQUEST");
-            let pid = line(&mut output)
+            assert_eq!(line(&mut child, &mut output).trim(), "REQUEST");
+            let pid = line(&mut child, &mut output)
                 .trim()
                 .strip_prefix("CHILD ")
                 .unwrap()
@@ -329,7 +433,7 @@ fn installed_pi_and_real_dual_collector_handshake() {
             input.flush().unwrap();
         }
     }
-    assert_eq!(line(&mut output).trim(), "RESULT 1 1");
+    assert_eq!(line(&mut child, &mut output).trim(), "RESULT 1 1");
     assert_eq!(driver.close_producer_writes(), Status::Finished);
     assert_eq!(driver.await_producer_eof(), Status::Finished);
     for (name, completion) in driver.stop_producers() {
@@ -343,7 +447,12 @@ fn installed_pi_and_real_dual_collector_handshake() {
     }
     writeln!(input, "EXIT").unwrap();
     input.flush().unwrap();
-    assert!(child.wait().unwrap().success());
+    assert!(
+        super::transport::tests::fixture_wait(child.child(), FIXTURE_TIMEOUT)
+            .unwrap()
+            .success()
+    );
+    child.cleanup(Duration::from_secs(2)).unwrap();
     let children = [controlled_child.unwrap()];
     let landlock = std::fs::read(evidence.join("landlock.stdout")).unwrap();
     crate::measurements::producer::tests::validate_landlock_fixture_capture(&landlock).unwrap();
@@ -599,6 +708,39 @@ fn watchdog_stops_stalled_child_and_signals_driver() {
     assert_eq!(driver.read(&mut byte).unwrap(), 0);
     assert!(!child.wait().unwrap().success());
     drop(watchdog);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn combined_fixture_child_failure_and_stall_cleanup() {
+    let root =
+        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-dual-cleanup-").unwrap();
+    let marker = root.join("cleanup-unconfirmed");
+    let mut invalid = Command::new("node");
+    invalid
+        .arg("-e")
+        .arg("process.exit(0)")
+        .env("NODE_OPTIONS", "--not-a-real-flag")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut failed = CombinedFixtureChild::new(&mut invalid, marker.clone()).unwrap();
+    assert!(
+        !super::transport::tests::fixture_wait(failed.child(), Duration::from_secs(5))
+            .unwrap()
+            .success()
+    );
+    failed.cleanup(Duration::from_secs(2)).unwrap();
+    let mut stalled = Command::new("node");
+    stalled
+        .args(["-e", "setInterval(() => {}, 1000)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut stuck = CombinedFixtureChild::new(&mut stalled, marker.clone()).unwrap();
+    stuck.cleanup(Duration::from_secs(2)).unwrap();
+    assert!(!marker.exists());
+    std::fs::remove_dir(root).unwrap();
 }
 
 #[test]
