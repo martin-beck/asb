@@ -1,6 +1,6 @@
 //! Standalone model of a multi-collector logical boundary handshake.
 //!
-//! This test-only state machine does not start collectors or verify their
+//! This unwired state machine does not start collectors or verify their
 //! evidence. An acknowledged boundary is not proof of kernel quiescence,
 //! event causality, or complete capture. A driver must serialize calls and
 //! independently establish that the producer has settled before finishing;
@@ -8,10 +8,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
 mod epoch_bridge;
 #[cfg(all(test, unix))]
 mod pi_integration;
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 mod session;
 #[cfg(unix)]
 mod transport;
