@@ -4,9 +4,7 @@
 //! and producer settlement. EOF and channel possession prove none of those.
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::OwnedFd;
-#[cfg(test)]
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
 
@@ -16,7 +14,7 @@ pub(super) struct OwnedChannel {
 }
 
 impl OwnedChannel {
-    #[cfg(test)]
+    #[allow(dead_code)] // Infrastructure only; no production caller has been qualified.
     pub(super) fn raw_fd(&self) -> RawFd {
         self.socket.as_raw_fd()
     }
