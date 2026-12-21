@@ -120,3 +120,205 @@ mod tests {
         assert!(prepare(value).is_err());
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod process_tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::io::{self, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::process::{Child, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    const SDK: &str = r#"
+export const VERSION = '0.73.1';
+export const SettingsManager = { create: () => ({ getSessionDir: () => '/session' }) };
+export const SessionManager = { create: () => ({}) };
+let listener;
+export async function createAgentSessionServices() {
+  return { diagnostics: [], resourceLoader: { getExtensions: () => ({ errors: [] }) },
+    modelRegistry: { find: (provider, id) => provider === 'asb' && id === 'fixture' ? { id } : undefined } };
+}
+export async function createAgentSessionFromServices() {
+  return { session: { agent: { subscribe(callback) { listener = callback; return () => {}; } } } };
+}
+export async function createAgentSessionRuntime(factory, options) { return await factory(options); }
+export async function runPrintMode(_runtime, options) {
+  if (options.initialMessage !== 'fixture task') throw new Error('unexpected stdin');
+  await listener({ type: 'turn_start' });
+  await listener({ type: 'turn_end' });
+  return 0;
+}
+"#;
+
+    struct Fixture {
+        root: PathBuf,
+        _directory: File,
+        listener: UnixListener,
+        socket: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-launch-")
+                .expect("allocate exclusive fixture root");
+            let directory = File::open(&root).expect("open fixture root");
+            // Proc-fd avoids UNIX socket length limits even under a long CI TMPDIR.
+            let socket = PathBuf::from(format!(
+                "/proc/{}/fd/{}/socket",
+                std::process::id(),
+                directory.as_raw_fd()
+            ));
+            let listener = UnixListener::bind(&socket).expect("bind coordinator socket");
+            listener.set_nonblocking(true).unwrap();
+            fs::write(root.join("sdk.mjs"), SDK).unwrap();
+            Self {
+                root,
+                _directory: directory,
+                listener,
+                socket,
+            }
+        }
+
+        fn spawn(&self, prompt: &[u8]) -> OwnedChild {
+            let node = crate::tools::host_executable(Path::new("node"))
+                .expect("node is required for Pi SDK fixture");
+            let entry = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets/scripts/pi-sdk-boundary-entry.mjs");
+            let prepared = prepare(Settings {
+                node: &node,
+                entry: &entry,
+                sdk_index: &self.root.join("sdk.mjs"),
+                workspace: &self.root,
+                agent_dir: &self.root,
+                model: "fixture",
+                socket: &self.socket,
+                attempt: [7; 16],
+            })
+            .unwrap();
+            let mut command = prepared.launch.direct();
+            command
+                .current_dir(&prepared.workspace)
+                .env("HOME", &self.root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut child = OwnedChild(command.spawn().expect("start prepared Pi entry"));
+            let mut stdin = child.0.stdin.take().expect("piped prompt");
+            stdin.write_all(prompt).expect("write prompt");
+            drop(stdin);
+            child
+        }
+
+        fn receive(&self, child: &mut OwnedChild, expected_kind: u8, sequence: u64) -> UnixStream {
+            let deadline = Instant::now() + TIMEOUT;
+            let mut stream = loop {
+                match self.listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(
+                            child.0.try_wait().unwrap().is_none(),
+                            "Pi exited before boundary"
+                        );
+                        assert!(Instant::now() < deadline, "Pi boundary timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept boundary: {error}"),
+                }
+            };
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+            let mut frame = [0; 40];
+            stream
+                .read_exact(&mut frame)
+                .expect("complete boundary frame");
+            let mut expected = [0; 40];
+            expected[..4].copy_from_slice(b"ASBC");
+            expected[4..7].copy_from_slice(&[1, 1, expected_kind]);
+            expected[8..24].fill(7);
+            expected[24..32].copy_from_slice(&sequence.to_be_bytes());
+            expected[32..40].copy_from_slice(&1_u64.to_be_bytes());
+            assert_eq!(frame, expected);
+            let mut trailing = [0];
+            assert_eq!(
+                stream.read(&mut trailing).unwrap(),
+                0,
+                "request must end with EOF"
+            );
+            stream
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    struct OwnedChild(Child);
+
+    impl OwnedChild {
+        fn wait(&mut self) -> ExitStatus {
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    return status;
+                }
+                assert!(Instant::now() < deadline, "Pi entry did not exit");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn acknowledge(mut stream: UnixStream, kind: u8, sequence: u64) {
+        let mut frame = [0; 40];
+        frame[..4].copy_from_slice(b"ASBC");
+        frame[4..7].copy_from_slice(&[1, 2, kind]);
+        frame[8..24].fill(7);
+        frame[24..32].copy_from_slice(&sequence.to_be_bytes());
+        frame[32..40].copy_from_slice(&1_u64.to_be_bytes());
+        stream.write_all(&frame).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+
+    #[test]
+    fn prepared_entry_consumes_prompt_eof_and_exchanges_both_boundaries() {
+        let fixture = Fixture::new();
+        let mut child = fixture.spawn(b"fixture task");
+        acknowledge(fixture.receive(&mut child, 1, 1), 1, 1);
+        acknowledge(fixture.receive(&mut child, 2, 2), 2, 2);
+        assert!(child.wait().success());
+    }
+
+    #[test]
+    fn prepared_entry_fails_when_coordinator_cancels_pending_boundary() {
+        let fixture = Fixture::new();
+        let mut child = fixture.spawn(b"fixture task");
+        drop(fixture.receive(&mut child, 1, 1));
+        assert!(!child.wait().success());
+        assert!(
+            matches!(fixture.listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn prepared_entry_rejects_empty_prompt_after_stdin_eof() {
+        let fixture = Fixture::new();
+        let mut child = fixture.spawn(b"");
+        assert!(!child.wait().success());
+        assert!(
+            matches!(fixture.listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+}
