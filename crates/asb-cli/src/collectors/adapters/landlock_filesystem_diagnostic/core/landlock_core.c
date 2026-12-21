@@ -229,6 +229,24 @@ static uint64_t admitted_remainder(struct bpf_map *map, uint64_t *live) {
 static bool has_function(const struct btf *btf, const char *name) {
   return btf__find_by_name_kind(btf, name, BTF_KIND_FUNC) >= 0;
 }
+static bool copy_namespaces_signature(const struct btf *btf) {
+  int id = btf__find_by_name_kind(btf, "copy_namespaces", BTF_KIND_FUNC);
+  const struct btf_type *fn = id < 0 ? NULL : btf__type_by_id(btf, (uint32_t)id);
+  const struct btf_type *proto = fn ? btf__type_by_id(btf, fn->type) : NULL;
+  if (!proto || !btf_is_func_proto(proto) || btf_vlen(proto) != 2) return false;
+  const struct btf_type *ret = btf__type_by_id(btf, proto->type);
+  const struct btf_param *args = btf_params(proto);
+  const struct btf_type *flags = btf__type_by_id(btf, args[0].type);
+  while (flags && (btf_is_typedef(flags) || btf_is_const(flags) || btf_is_volatile(flags) || btf_is_restrict(flags)))
+    flags = btf__type_by_id(btf, flags->type);
+  const struct btf_type *task = btf__type_by_id(btf, args[1].type);
+  if (!ret || !btf_is_int(ret) || ret->size != 4 || !(btf_int_encoding(ret) & BTF_INT_SIGNED) ||
+      !flags || !btf_is_int(flags) || flags->size != 8 || (btf_int_encoding(flags) & BTF_INT_SIGNED) ||
+      !task || !btf_is_ptr(task)) return false;
+  task = btf__type_by_id(btf, task->type);
+  const char *name = task ? btf__name_by_offset(btf, task->name_off) : NULL;
+  return task && btf_is_struct(task) && name && !strcmp(name, "task_struct");
+}
 static bool has_hook(const struct btf *btf, const char *name) {
   char target[128];
   snprintf(target, sizeof(target), "hook_%s", name);
@@ -332,6 +350,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   }
   for (size_t index = 0; index < FALLBACK_COUNT; index++)
     states[27 + index].fallback = states[27 + index].status == HOOK_UNSUPPORTED && has_function(btf, fallbacks[index]);
+  if (states[31].fallback && !copy_namespaces_signature(btf)) states[31].fallback = FALLBACK_NONE;
   bool owner_tracking = has_hook(btf, "file_set_fowner") && has_hook(btf, "file_free_security");
   /* SIGIO provenance is part of hook_file_send_sigiotask evidence. Without
    * both owner lifecycle hooks we must not certify a zero-use result. */

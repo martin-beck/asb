@@ -289,30 +289,67 @@ int main(void) {
         self.assertIn("if (!(flags & ASB_COPY_NAMESPACE_FLAGS)) return 0;", entry)
         self.assertIn("if (!(flags & ASB_COPY_NAMESPACE_FLAGS)) return 0;", exit)
         self.assertIn("enter_hook(38, OPERATION_NAMESPACE_COPY, flags & ASB_COPY_NAMESPACE_FLAGS", entry)
-        self.assertIn("struct nsproxy *result", exit)
-        self.assertIn("exit_hook(38, namespace_pointer_outcome((unsigned long)result))", exit)
+        self.assertIn("struct task_struct *task, int result", exit)
+        self.assertIn("exit_hook(38, result)", exit)
 
-    def test_namespace_copy_pointer_outcome_does_not_expose_addresses(self):
-        harness = self.source / "namespace_outcome.c"
-        document = CORE.read_text()
-        function = document.split("static inline short namespace_pointer_outcome", 1)[1].split(
-            'SEC("fentry/copy_namespaces")', 1)[0]
-        harness.write_text('static inline short namespace_pointer_outcome' + function + r'''
+    def test_namespace_copy_btf_signature_fails_closed(self):
+        harness = self.source / "namespace_btf.c"
+        helper = (CORE.parent / "landlock_core.c").read_text()
+        function = helper.split("static bool copy_namespaces_signature", 1)[1].split(
+            "static bool has_hook", 1)[0]
+        harness.write_text(r'''
 #include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+struct btf_type { uint32_t name_off, info, type, size, encoding; };
+struct btf_param { uint32_t name_off, type; };
+struct btf { struct btf_type types[8]; struct btf_param args[2]; int present; };
+enum { INT = 1, STRUCT = 4, PTR = 2, PROTO = 13, FUNC = 12 };
+#define BTF_KIND_FUNC FUNC
+#define BTF_INT_SIGNED 1
+static int btf__find_by_name_kind(const struct btf *b, const char *name, int kind)
+{ return b->present && !strcmp(name, "copy_namespaces") && kind == FUNC ? 1 : -1; }
+static const struct btf_type *btf__type_by_id(const struct btf *b, uint32_t id)
+{ return id > 0 && id < 8 ? &b->types[id] : NULL; }
+#define btf_is_func_proto(t) ((t)->info == PROTO)
+#define btf_vlen(t) ((t)->size)
+#define btf_params(t) ((const struct btf_param *)((t) + 1))
+#define btf_is_int(t) ((t)->info == INT)
+#define btf_is_typedef(t) (false)
+#define btf_is_const(t) (false)
+#define btf_is_volatile(t) (false)
+#define btf_is_restrict(t) (false)
+#define btf_int_encoding(t) ((t)->encoding)
+#define btf_is_ptr(t) ((t)->info == PTR)
+#define btf_is_struct(t) ((t)->info == STRUCT)
+static const char *btf__name_by_offset(const struct btf *b, uint32_t off)
+{ (void)b; return off == 1 ? "task_struct" : "other"; }
+static bool copy_namespaces_signature''' + function + r'''
 int main(void) {
-  assert(namespace_pointer_outcome(0) == -14);
-  assert(namespace_pointer_outcome(1) == 0);
-  assert(namespace_pointer_outcome(0xffff000012345678UL) == 0);
-  assert(namespace_pointer_outcome((unsigned long)-4096) == 0);
-  assert(namespace_pointer_outcome((unsigned long)-4095) == -4095);
-  assert(namespace_pointer_outcome((unsigned long)-13) == -13);
-  assert(namespace_pointer_outcome((unsigned long)-1) == -1);
+  struct btf b = {0};
+  b.present = 1;
+  b.types[1] = (struct btf_type){.info=FUNC, .type=2};
+  b.types[2] = (struct btf_type){.info=PROTO, .type=5, .size=2};
+  /* The mock places function parameters directly after the prototype. */
+  struct btf_param *args = (struct btf_param *)&b.types[3];
+  args[0].type = 6; args[1].type = 7;
+  b.types[5] = (struct btf_type){.info=INT, .size=4, .encoding=1};
+  b.types[6] = (struct btf_type){.info=INT, .size=8};
+  b.types[7] = (struct btf_type){.info=PTR, .type=4};
+  b.types[4] = (struct btf_type){.info=STRUCT, .name_off=1};
+  assert(copy_namespaces_signature(&b));
+  b.types[2].type = 7; assert(!copy_namespaces_signature(&b)); b.types[2].type = 5;
+  b.types[2].size = 1; assert(!copy_namespaces_signature(&b)); b.types[2].size = 2;
+  b.types[6].size = 4; assert(!copy_namespaces_signature(&b)); b.types[6].size = 8;
+  b.types[4].name_off = 2; assert(!copy_namespaces_signature(&b)); b.types[4].name_off = 1;
+  b.present = 0; assert(!copy_namespaces_signature(&b));
   return 0;
 }
 ''')
-        binary = self.source / "namespace_outcome"
-        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(CORE.parent),
-                        str(harness), "-o", str(binary)], check=True)
+        binary = self.source / "namespace_btf"
+        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", str(harness),
+                        "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 
     def test_boundary_socket_protocol_without_bpf_privileges(self):
