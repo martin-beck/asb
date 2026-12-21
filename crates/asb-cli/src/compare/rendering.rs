@@ -526,9 +526,11 @@ pub(super) fn write_apparmor_detail_pages(
     let pages = manifest["pages"]
         .as_array()
         .ok_or_else(|| Error::Input("AppArmor detail pages are invalid".into()))?;
-    let phase_windows = (manifest["attribution"]["clock_unavailable"].as_u64() == Some(0))
-        .then(|| AppArmorPhaseWindows::from_evidence(Path::new(directory)))
-        .flatten();
+    let clock_verified = document["clock_verified"] != false;
+    let phase_windows = (clock_verified
+        && manifest["attribution"]["clock_unavailable"].as_u64() == Some(0))
+    .then(|| AppArmorPhaseWindows::from_evidence(Path::new(directory)))
+    .flatten();
     if pages.is_empty() {
         let contexts = ContextAccounting {
             context_available: phase_windows.is_some(),
@@ -634,7 +636,11 @@ pub(super) fn write_apparmor_detail_pages(
             if audit {
                 audit_count += 1;
             }
-            let event_turns = apparmor_event_turns(event);
+            let event_turns = if clock_verified {
+                apparmor_event_turns(event)
+            } else {
+                Default::default()
+            };
             let event_phase_turns =
                 AppArmorPhaseWindows::overlapping_turns(&phase_turn_windows, event, phase_turn);
             phase_turns.extend(&event_phase_turns);
@@ -654,7 +660,7 @@ pub(super) fn write_apparmor_detail_pages(
             if audit {
                 audit_turns.extend(&event_turns);
             }
-            let unassigned = event["turn"].is_null();
+            let unassigned = !clock_verified || event["turn"].is_null();
             if unassigned {
                 unassigned_count += 1;
                 unassigned_turns.extend(&event_turns);
@@ -673,6 +679,12 @@ pub(super) fn write_apparmor_detail_pages(
                 .map(u64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
+            let mut display_event = event.clone();
+            if !clock_verified {
+                display_event["turn"] = Value::Null;
+                display_event["adjacent_turns"] = json!([]);
+                display_event["attribution"] = json!("independent-clock-unavailable");
+            }
             html.push_str(&format!(
                 "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-unassigned=\"{}\" data-turns=\"{}\" data-phase-unassigned=\"{}\" data-phase-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{} ({})</td><td><pre>{}</pre></td><td>{}</td><td><pre>{}</pre></td></tr>",
                 audit,
@@ -681,13 +693,13 @@ pub(super) fn write_apparmor_detail_pages(
                 phase_unassigned,
                 event_phase_turns,
                 report_u64(&event["id"]),
-                report_u64(&event["turn"]),
-                escape(&apparmor_value(event.get("attribution"))),
+                report_u64(&display_event["turn"]),
+                escape(&apparmor_value(display_event.get("attribution"))),
                 phase_turn.map_or_else(|| "Unassigned".into(), |turn| turn.to_string()),
                 phase_reason,
                 escape(&context.map_or_else(|| "unavailable".into(), |value| serde_json::to_string(&value).unwrap_or_default())),
                 escape(&apparmor_value(event.get("hook"))),
-                escape(&serde_json::to_string(event).unwrap_or_default())
+                escape(&serde_json::to_string(&display_event).unwrap_or_default())
             ));
         }
         html.push_str("</tbody></table><nav>");
@@ -1095,6 +1107,15 @@ fn turn_collector_usable(
     collector: &str,
     data: &serde_json::Value,
 ) -> bool {
+    if matches!(
+        collector,
+        "apparmor" | "landlock" | "landlock-filesystem-diagnostic"
+    ) && documents
+        .get("security-turn-attribution")
+        .is_some_and(|value| value["status"] == "unavailable")
+    {
+        return false;
+    }
     let analysis = match collector {
         "apparmor" => documents.get("apparmor-analysis"),
         "landlock" => documents.get("landlock-analysis"),
@@ -1521,7 +1542,9 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 .as_array()
                 .expect("validated detail pages");
             html.push_str(&format!("<details><summary>All {} captured AppArmor events</summary><p>Pages include captured audit attributes and are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Temporal membership does not establish causal ownership; unavailable or truncated source fields cannot be reconstructed.</p>", report_u64(&manifest["events"])));
-            if let Some(audit) = manifest["audit_events"].as_u64() {
+            if document["clock_verified"] == false {
+                html.push_str(&format!("<p>Independent execution clock witnesses are unavailable. All {} retained records remain unassigned in this report.</p>", report_u64(&manifest["events"])));
+            } else if let Some(audit) = manifest["audit_events"].as_u64() {
                 html.push_str(&format!("<p>Captured audit records: {audit}; inside completed turn windows: {}; outside: {}; crossing: {}; clock unavailable: {}.</p>", report_u64(&manifest["audit_attribution"]["inside"]), report_u64(&manifest["audit_attribution"]["outside"]), report_u64(&manifest["audit_attribution"]["crossing"]), report_u64(&manifest["audit_attribution"]["clock_unavailable"])));
             }
             if !pages.is_empty() {
@@ -2274,6 +2297,17 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         if let Some(collectors) = document["collectors"].as_object() {
             for (collector, data) in collectors {
                 html.push_str(&format!("<h3>{}</h3>", escape(collector)));
+                if matches!(
+                    collector.as_str(),
+                    "apparmor" | "landlock" | "landlock-filesystem-diagnostic"
+                ) && row
+                    .collector_documents
+                    .get("security-turn-attribution")
+                    .is_some_and(|value| value["status"] == "unavailable")
+                {
+                    html.push_str(&format!("<p>Turn attribution unavailable: independent execution clock witnesses are missing. Retained source observations: {}; none are attributed to a turn.</p>", report_u64(&data["source_evidence"]["events_observed"])));
+                    continue;
+                }
                 if !turn_collector_usable(&row.collector_documents, collector, data) {
                     html.push_str("<p>Unavailable: the collector failed or did not produce usable turn evidence; stale data is not displayed.</p>");
                     continue;

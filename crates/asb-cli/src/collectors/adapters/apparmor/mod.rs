@@ -21,7 +21,7 @@ pub(crate) const DETAIL_MAX_BYTES: usize = DETAIL_MAX_PAGES * DETAIL_MAX_PAGE_BY
 pub(crate) fn verify_report_details(
     directory: &Path,
     manifest: &serde_json::Value,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     detail::verify_report(directory, manifest, &hooks()?)
 }
 

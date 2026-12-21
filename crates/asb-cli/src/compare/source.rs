@@ -1639,12 +1639,29 @@ fn provenance_source_requires_verification(
             .unwrap_or(0)
             > 0;
     let clock_available = collector["source_evidence"]["clock_domain"].is_string();
-    if failed || (collector.is_object() && (!clock_available || !witness_available)) {
+    let partitioned = collector["events"].as_array().map(Vec::len).unwrap_or(0)
+        + collector["unattributed_events"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0);
+    if collector.get("event_pages").is_none()
+        && collector["source_evidence"]["events_observed"]
+            .as_u64()
+            .is_some_and(|count| count != partitioned as u64)
+    {
+        return Err(Error::Input(format!(
+            "{collector_name} retained source count differs from its event partition"
+        )));
+    }
+    if failed || (collector.is_object() && !clock_available) {
         if assigned {
             return Err(Error::Input(format!(
                 "{collector_name} reports source events despite unavailable capture or turn clock"
             )));
         }
+        return Ok(false);
+    }
+    if !witness_available {
         return Ok(false);
     }
     Ok(assigned || clock_available || capture_exists)
@@ -1858,16 +1875,44 @@ pub(super) fn load_collectors(
                 "AppArmor detail page partition is incomplete".into(),
             ));
         }
-        crate::collectors::adapters::apparmor::verify_report_details(measurement_dir, manifest)
-            .map_err(|reason| {
-                Error::Input(format!("AppArmor report validation failed: {reason}"))
-            })?;
+        let clock_verified =
+            crate::collectors::adapters::apparmor::verify_report_details(measurement_dir, manifest)
+                .map_err(|reason| {
+                    Error::Input(format!("AppArmor report validation failed: {reason}"))
+                })?;
         documents.insert(
             "apparmor-complete-event-details".into(),
-            serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir}),
+            serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir,
+                "clock_verified":clock_verified}),
         );
     }
     let witness_available = independent_turn_witness_available(&documents);
+    if !witness_available && documents.contains_key("agent-turns") {
+        let mut has_missing_witness = true;
+        if let (Some(turns), Some(execution)) = (
+            documents.get("agent-turns"),
+            documents.get("execution-window"),
+        ) {
+            let expected = serde_json::json!({"boot_domain":turns["kernel_monotonic_boot_domain"],
+                "offset_seconds":turns["kernel_monotonic_offset_seconds"],
+                "offset_nanos":turns["kernel_monotonic_offset_nanos"]});
+            if !expected["boot_domain"].is_null()
+                && !execution["phase_clock_begin"].is_null()
+                && !execution["phase_clock_end"].is_null()
+            {
+                return Err(Error::Input(
+                    "independent execution clock witnesses do not match agent turns".into(),
+                ));
+            }
+            has_missing_witness = !execution["phase_clock_begin"].is_object()
+                || !execution["phase_clock_end"].is_object();
+        }
+        if has_missing_witness {
+            documents.insert("security-turn-attribution".into(), serde_json::json!({
+                "status":"unavailable", "reason":"independent execution clock witnesses are unavailable"
+            }));
+        }
+    }
     if let Some(operations) = documents.get("operation-events") {
         let provenance = crate::measurements::turns::observed_provenance_version(operations)
             .map_err(|error| {

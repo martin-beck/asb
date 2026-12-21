@@ -959,11 +959,7 @@ fn provenance_cannot_hide_a_selected_empty_apparmor_sample_by_removing_details()
         b"raw audit capture",
     );
     let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("require retained raw verification")
-    );
+    assert!(error.to_string().contains("retained source count differs"));
 
     // Removing only the source count must not hide a retained raw capture.
     turns["collectors"]["apparmor"]["source_evidence"]["events_observed"] = json!(null);

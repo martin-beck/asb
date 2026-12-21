@@ -51,7 +51,7 @@ pub(super) fn verify_report(
     directory: &Path,
     manifest: &Value,
     inventory: &[String],
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let pages = manifest["pages"]
         .as_array()
         .ok_or("AppArmor page manifest missing")?;
@@ -106,24 +106,41 @@ pub(super) fn verify_report(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(format!("cannot inspect operation evidence: {error}")),
     };
+    let mut independent_clock = boundaries.is_none();
     if let Some(boundaries) = &boundaries {
-        let text = crate::compare::read_apparmor_evidence(
-            directory,
-            "execution-window.json",
-            1024 * 1024,
-        )?;
-        let execution: Value = serde_json::from_slice(&text)
-            .map_err(|error| format!("invalid AppArmor independent clock witness: {error}"))?;
         let expected = json!({
             "boot_domain": boundaries.kernel_monotonic_boot_domain,
             "offset_seconds": boundaries.kernel_monotonic_offset_seconds,
             "offset_nanos": boundaries.kernel_monotonic_offset_nanos,
         });
-        if expected["boot_domain"].is_null()
-            || execution["phase_clock_begin"] != expected
-            || execution["phase_clock_end"] != expected
-        {
-            return Err("AppArmor recorded turn clock offset does not match the independent execution clock witnesses".into());
+        match std::fs::symlink_metadata(directory.join("execution-window.json")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect AppArmor execution clock witness: {error}"
+                ));
+            }
+            Ok(_) => {
+                let text = crate::compare::read_apparmor_evidence(
+                    directory,
+                    "execution-window.json",
+                    1024 * 1024,
+                )?;
+                let execution: Value = serde_json::from_slice(&text).map_err(|error| {
+                    format!("invalid AppArmor independent clock witness: {error}")
+                })?;
+                if !execution["phase_clock_begin"].is_null()
+                    && !execution["phase_clock_end"].is_null()
+                {
+                    if expected["boot_domain"].is_null()
+                        || execution["phase_clock_begin"] != expected
+                        || execution["phase_clock_end"] != expected
+                    {
+                        return Err("AppArmor recorded turn clock offset does not match the independent execution clock witnesses".into());
+                    }
+                    independent_clock = true;
+                }
+            }
         }
         let text = crate::compare::read_apparmor_evidence(
             directory,
@@ -308,7 +325,7 @@ pub(super) fn verify_report(
     {
         return Err("AppArmor audit page partition differs from raw capture".into());
     }
-    Ok(())
+    Ok(independent_clock)
 }
 
 impl<'a> AttributionIndex<'a> {
@@ -1258,6 +1275,56 @@ mod tests {
         )
         .unwrap();
         crate::compare::test_validate_collector_sources(&root).unwrap();
+        std::fs::write(
+            root.join("0.toml"),
+            "agent=\"fixture\"\nprovider=\"fixture\"\nmodel=\"fixture\"\nworkload=\"bug-fix\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("sweep.toml"), "configs=[\"0.toml\"]\n").unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        std::fs::create_dir_all(&measurements).unwrap();
+        std::fs::write(
+            measurements.join("run.json"),
+            br#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        for name in [
+            "apparmor.stdout",
+            "agent-turns.json",
+            "turn-measurements.json",
+            "operation-events.json",
+            "apparmor-analysis.json",
+        ] {
+            std::fs::copy(root.join(name), measurements.join(name)).unwrap();
+        }
+        std::fs::create_dir(measurements.join("apparmor-attributed-event-details")).unwrap();
+        std::fs::copy(
+            root.join("apparmor-attributed-event-details/page-00001.json"),
+            measurements.join("apparmor-attributed-event-details/page-00001.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            measurements.join("execution-window.json"),
+            br#"{"phase_clock_begin":null,"phase_clock_end":null}"#,
+        )
+        .unwrap();
+        crate::compare::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        let report = root.join("results/sweep-comparison");
+        let html = std::fs::read_to_string(report.join("landlock-analysis-report.html")).unwrap();
+        assert!(html.contains("All 2 retained records remain unassigned"));
+        let page = std::fs::read_to_string(report.join("apparmor-details-0-0.html")).unwrap();
+        assert!(page.contains("data-unassigned=\"true\""));
+        assert!(page.contains("data-phase-unassigned=\"true\""));
+        assert!(!page.contains("data-turns=\"1\""));
+        assert!(!page.contains("data-phase-turns=\"1\""));
+        let context: Value = serde_json::from_slice(
+            &std::fs::read(report.join("apparmor-details-0-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(context["context_available"], false);
+        assert_eq!(context["events"], 2);
+        assert_eq!(context["raw_turns"], json!({}));
+        assert_eq!(context["allocated_turns"], json!({}));
         let original = document["collectors"]["apparmor"]["events"][0].clone();
         document["collectors"]["apparmor"]["events"] = json!([]);
         std::fs::write(
@@ -1290,7 +1357,7 @@ mod tests {
             crate::compare::test_validate_collector_sources(&root)
                 .unwrap_err()
                 .to_string()
-                .contains("require retained raw verification")
+                .contains("retained source count differs")
         );
         std::fs::write(
             root.join("operation-events.json"),
