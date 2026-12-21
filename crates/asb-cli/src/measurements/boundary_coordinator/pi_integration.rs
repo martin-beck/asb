@@ -303,10 +303,8 @@ fn installed_pi_and_real_dual_collector_handshake() {
     let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: the C string is terminated and the owned fixture path is new.
     assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
-    let socket_root = FixtureRoot(
-        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-dual-").unwrap(),
-    );
-    let listener = UnixListener::bind(socket_root.0.join("socket")).unwrap();
+    let socket_root = FixtureRoot::new(&std::env::temp_dir()).unwrap();
+    let listener = UnixListener::bind(socket_root.socket()).unwrap();
     let fixture = std::env::var_os("ASB_TEST_PI_DUAL_FIXTURE").map_or_else(
         || {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -319,7 +317,7 @@ fn installed_pi_and_real_dual_collector_handshake() {
     pi_command
         .arg(fixture)
         .arg(&evidence)
-        .arg(socket_root.0.join("socket"))
+        .arg(socket_root.socket())
         .arg(std::env::var_os("ASB_TEST_PI_INDEX").unwrap())
         .env("HOME", &evidence)
         .env("PI_SKIP_VERSION_CHECK", "1")
