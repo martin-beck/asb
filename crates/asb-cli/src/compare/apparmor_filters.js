@@ -53,7 +53,9 @@
       updateLink(row.querySelector('a'));
     });
     document.querySelectorAll('#event-rows tr').forEach(row => {
-      const turns = allocated ? row.dataset.allocatedTurns : phase ? row.dataset.phaseTurns : row.dataset.turns;
+      const turns = allocated
+        ? (unassigned.checked ? row.dataset.allocatedUnassignedTurns : row.dataset.allocatedTurns)
+        : phase ? row.dataset.phaseTurns : row.dataset.turns;
       const isUnassigned = allocated ? row.dataset.allocatedUnassigned : phase ? row.dataset.phaseUnassigned : row.dataset.unassigned;
       row.hidden = (turn.value !== '' && !turns.split(',').includes(turn.value)) ||
         (audit.checked && row.dataset.audit !== 'true') ||
