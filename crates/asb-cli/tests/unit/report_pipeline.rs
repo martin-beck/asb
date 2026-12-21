@@ -446,6 +446,21 @@ fn completed_landlock_core_evidence_is_published_with_turn_attribution() {
     assert!(html.contains("Landlock-restrictable interface usage"));
     assert!(html.contains("landlock_access_fs_read_file"));
     assert!(html.contains("&quot;filesystem&quot;"));
+    assert!(html.contains("landlock-candidate-0-attribution.json"));
+    let attribution: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .0
+                .join("results/sweep-comparison/landlock-candidate-0-attribution.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(attribution["events"], 1);
+    assert_eq!(attribution["context_available"], false);
+    assert_eq!(attribution["source_qualified"], false);
+    assert_eq!(attribution["phases"]["clock-or-context-unavailable"], 1);
+    assert!(html.contains("source unverified"));
     assert!(!html.contains("Events assigned to the recorded turn windows: 1"));
     assert!(!html.contains("This is a diagnostic collector"));
 }
@@ -1003,7 +1018,7 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
     assert!(details.contains("['turn', turn.value]"));
     assert!(details.contains("['audit', audit.checked ? '1' : '']"));
     assert!(details.contains("['unassigned', unassigned.checked ? '1' : '']"));
-    assert!(details.contains("['window', view.value === 'phase' ? 'phase' : '']"));
+    assert!(details.contains("['window', view.value === 'raw' ? '' : view.value]"));
     assert!(details.contains("data-unassigned=\"true\""));
     let index = fs::read_to_string(
         fixture
