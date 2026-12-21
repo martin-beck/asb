@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 mod epoch_bridge;
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "dormant managed boundary startup infrastructure")]
+mod managed_startup;
 #[cfg(all(test, unix))]
 mod pi_integration;
 #[cfg(all(test, unix))]
