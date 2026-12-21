@@ -135,6 +135,22 @@ class ReplayNetworkEvidenceTests(unittest.TestCase):
                 result = evidence_module._query([sys.executable, "-c", script], 1, 2)
             self.assertEqual(result, ("timeout", expected))
 
+    def test_completed_query_rejects_unterminated_tail_and_preserves_prefix(self):
+        event = {"Action": "connect", "Actor": {"Attributes": {"container": "private-container-id-93"}}}
+        encoded = json.dumps(event)
+        cases = (
+            (encoded, "invalid-event", [], "unknown"),
+            (encoded + "\n" + encoded, "invalid-event", [event], "observed"),
+            (encoded + "\n", "completed", [event], "observed"),
+        )
+        for output, expected_query, expected_events, expected_state in cases:
+            with self.subTest(output=output):
+                script = "import sys; sys.stdout.write(" + repr(output) + ")"
+                query, events = evidence_module._query([sys.executable, "-c", script], 1, 2)
+                self.assertEqual((query, events), (expected_query, expected_events))
+                record = self.run_observer((query, events))
+                self.assertEqual(record["docker_network_attachment_observation"]["state"], expected_state)
+
 
 if __name__ == "__main__":
     unittest.main()

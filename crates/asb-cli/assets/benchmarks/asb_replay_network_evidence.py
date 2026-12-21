@@ -80,8 +80,10 @@ def _query(command, start_ns, end_ns):
     lines = chunks.split(b"\n")
     if lines[-1] == b"":
         lines.pop()
-    elif status != "completed":
+    else:
         lines.pop()
+        if status == "completed":
+            status = "invalid-event"
     if len(lines) > MAX_EVENTS:
         status = "limit-exceeded"
         lines = lines[:MAX_EVENTS]
