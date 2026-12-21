@@ -28,6 +28,11 @@ implementation hooks and optional generic security-dispatcher fallback probes.
 Fallback events carry their actual source and do not qualify an unavailable
 direct hook or establish a Landlock policy verdict. Memory-accounting results
 are explicitly distinct from aggregate security-dispatcher results.
+When a direct namespace-init hook is unavailable, an optional generic
+`copy_namespaces` observation retains requested namespace flags and function return
+as captured hook details only. It does not cover separate user-namespace
+creation or unshare/setns, imply an individual namespace was created, establish
+a Landlock verdict, or qualify the missing direct hook.
 
 Adapters can publish completed turn boundaries through
 `measurements::turns`. Collectors own same-clock interval attribution and
