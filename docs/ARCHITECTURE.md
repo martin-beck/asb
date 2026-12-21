@@ -1,5 +1,14 @@
 # Architecture
 
+Snapshot replay's best-effort Docker network receipt classifies matching
+container network-attachment events as observed, none in the returned history,
+or unknown. A bounded valid prefix can retain a positive observation even if
+the query fails or encounters malformed data; absent observations from an
+incomplete query remain unknown. Docker history can itself be incomplete, and
+an attachment event is neither a socket connection nor evidence of external
+traffic. This diagnostic does not establish offline execution or impose a
+network restriction.
+
 Pi's existing summary extension records a bounded, optional semantic marker
 sequence for observed turn and tool-execution starts and ends. Tool instances
 receive attempt-local opaque operation IDs, so concurrent calls remain distinct;
