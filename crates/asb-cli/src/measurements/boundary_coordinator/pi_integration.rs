@@ -537,6 +537,7 @@ fn installed_pi_and_real_dual_collector_handshake_inner(
     }
     writeln!(input, "EXIT").unwrap();
     input.flush().unwrap();
+    drop(input);
     let deadline = Instant::now() + FIXTURE_TIMEOUT;
     loop {
         if let Some(status) = child.gate.try_wait().unwrap() {
