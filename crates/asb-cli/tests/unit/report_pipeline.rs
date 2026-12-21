@@ -1183,6 +1183,31 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
     assert!(index.contains("data-audit-turns=\"\""));
     assert!(index.contains("Filter by turn"));
     assert!(index.contains("new URLSearchParams(location.search)"));
+    fixture.write(
+        "sweep-results/000-0/measurements/agent-turns.json",
+        json!({"kernel_monotonic_boot_domain":"b".repeat(64),
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0})
+        .to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let report = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/landlock-analysis-report.html"),
+    )
+    .unwrap();
+    assert!(report.contains("turn attribution is unavailable"));
+    assert!(
+        !report.contains("checked against the retained capture and raw lifecycle turn windows")
+    );
+    let index = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/apparmor-details-0-index.html"),
+    )
+    .unwrap();
+    assert!(index.contains("turn attribution is unavailable"));
+    assert!(!index.contains("checked against the retained capture and raw lifecycle turn windows"));
     fs::remove_file(raw).unwrap();
     let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
     assert!(

@@ -112,7 +112,7 @@ pub(super) fn verify_report(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(format!("cannot inspect operation evidence: {error}")),
     };
-    let mut independent_clock = boundaries.is_none() && !boundaries_missing;
+    let mut independent_clock = false;
     if let Some(boundaries) = &boundaries {
         let expected = json!({
             "boot_domain": boundaries.kernel_monotonic_boot_domain,
