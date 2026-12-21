@@ -436,7 +436,12 @@ cc -O2 -Wall -Wextra -Werror -DNATURAL_LIFECYCLE_SELF_TEST epoch_natural_test.c 
 ./epoch_natural_lifecycle_test --self-test-child-failure
 ./epoch_natural_lifecycle_test --self-test-child-stall
 ./epoch_natural_lifecycle_test --self-test-child-wait
+./epoch_natural_lifecycle_test --self-test-unconfirmed-reap
 ```
+
+The final regression injects a wait operation that never reports reaping;
+cleanup must time out and report the child as unconfirmed, not block forever
+or claim that it was reaped.
 
 The Landlock CO-RE helper also has an experimental, disabled-by-default
 `--boundary-fd FD` interface. `FD` must be a connected Unix stream inherited

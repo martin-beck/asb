@@ -46,13 +46,15 @@ static int wait_ready(int fd, uint32_t *tid, int timeout_ms)
     }
 }
 
-static int wait_child(pid_t child, int *status, int timeout_ms)
+typedef pid_t (*wait_child_fn)(pid_t, int *, int);
+
+static int wait_child_with(pid_t child, int *status, int timeout_ms, wait_child_fn wait_fn)
 {
     int64_t begin = monotonic_ms();
     if (begin < 0) return -1;
     int64_t end = begin + timeout_ms;
     for (;;) {
-        pid_t rc = waitpid(child, status, WNOHANG);
+        pid_t rc = wait_fn(child, status, WNOHANG);
         if (rc == child) return 0;
         if (rc < 0 && errno != EINTR) return -1;
         int64_t now = monotonic_ms();
@@ -62,13 +64,34 @@ static int wait_child(pid_t child, int *status, int timeout_ms)
     }
 }
 
-static void stop_child(pid_t child)
+static int wait_child(pid_t child, int *status, int timeout_ms)
 {
-    if (child <= 0) return;
+    return wait_child_with(child, status, timeout_ms, waitpid);
+}
+
+static int reap_stopped_child(pid_t child, int timeout_ms, wait_child_fn wait_fn)
+{
     int status;
-    if (waitpid(child, &status, WNOHANG) == child) return;
-    (void)kill(child, SIGKILL);
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (!wait_child_with(child, &status, timeout_ms, wait_fn)) return 0;
+    fprintf(stderr, "fixture cleanup: child %ld termination/reaping unconfirmed\n", (long)child);
+    return -1;
+}
+
+static int stop_child(pid_t child)
+{
+    if (child <= 0) return 0;
+    int status;
+    pid_t observed = waitpid(child, &status, WNOHANG);
+    if (observed == child) return 0;
+    if (observed < 0 && errno != EINTR) {
+        fprintf(stderr, "fixture cleanup: cannot observe child %ld: %s\n", (long)child, strerror(errno));
+        return -1;
+    }
+    if (kill(child, SIGKILL) && errno != ESRCH) {
+        fprintf(stderr, "fixture cleanup: cannot stop child %ld: %s\n", (long)child, strerror(errno));
+        return -1;
+    }
+    return reap_stopped_child(child, FAILSAFE_MS, waitpid);
 }
 
 /* Unprivileged regression for an early exit and a child that never signals. */
@@ -87,7 +110,7 @@ static int self_test(bool stall)
     uint32_t tid;
     int rc = wait_ready(ready[0], &tid, 100);
     close(ready[0]);
-    stop_child(child);
+    if (stop_child(child)) return 1;
     errno = 0;
     return rc == -1 && waitpid(child, NULL, WNOHANG) == -1 && errno == ECHILD ? 0 : 1;
 }
@@ -99,9 +122,24 @@ static int self_test_child_wait(void)
     if (!child) for (;;) pause();
     int status;
     int rc = wait_child(child, &status, 100);
-    stop_child(child);
+    if (stop_child(child)) return 1;
     errno = 0;
     return rc == -1 && waitpid(child, NULL, WNOHANG) == -1 && errno == ECHILD ? 0 : 1;
+}
+
+static pid_t unreaped_wait(pid_t child, int *status, int options)
+{
+    (void)child; (void)status; (void)options;
+    return 0;
+}
+
+static int self_test_unconfirmed_reap(void)
+{
+    int64_t begin = monotonic_ms();
+    if (begin < 0) return 1;
+    int result = reap_stopped_child(42, 100, unreaped_wait);
+    int64_t end = monotonic_ms();
+    return result == -1 && end >= begin && end - begin < 2000 ? 0 : 1;
 }
 
 #ifndef NATURAL_LIFECYCLE_SELF_TEST
@@ -119,6 +157,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--self-test-child-failure")) return self_test(false);
     if (argc == 2 && !strcmp(argv[1], "--self-test-child-stall")) return self_test(true);
     if (argc == 2 && !strcmp(argv[1], "--self-test-child-wait")) return self_test_child_wait();
+    if (argc == 2 && !strcmp(argv[1], "--self-test-unconfirmed-reap")) return self_test_unconfirmed_reap();
 #ifdef NATURAL_LIFECYCLE_SELF_TEST
     return 2;
 #else
@@ -185,7 +224,7 @@ cleanup:
     released = 1;
     (void)bpf_map_update_elem(bpf_map__fd(release), &zero, &released, BPF_ANY);
     close(start[1]); close(ready[0]);
-    stop_child(child);
+    if (stop_child(child)) result = 15;
     ring_buffer__free(ring);
     bpf_link__destroy(a); bpf_link__destroy(b); bpf_link__destroy(c); bpf_object__close(obj);
     return result;
