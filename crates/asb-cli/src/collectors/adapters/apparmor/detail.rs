@@ -178,7 +178,7 @@ pub(super) fn verify_report(
         let events = turns["collectors"]["apparmor"]["events"]
             .as_array()
             .ok_or("AppArmor inline turn events missing")?;
-        if attribution.is_none() && !boundaries_missing && !events.is_empty() {
+        if attribution.is_none() && !events.is_empty() {
             return Err(
                 "AppArmor source clock unavailable; assigned source events cannot be reconciled"
                     .into(),
@@ -1399,6 +1399,25 @@ mod tests {
         assert_eq!(context["raw_turns"], json!({}));
         assert_eq!(context["allocated_turns"], json!({}));
         std::fs::remove_file(measurements.join("agent-turns.json")).unwrap();
+        let error = crate::compare::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new())
+            .unwrap_err();
+        assert!(error.to_string().contains("source clock unavailable"));
+        let mut no_source_document = document.clone();
+        no_source_document["collectors"]["apparmor"]["events"] = json!([]);
+        no_source_document["collectors"]["apparmor"]["source_evidence"]["events_observed"] =
+            json!(0);
+        std::fs::write(
+            measurements.join("turn-measurements.json"),
+            serde_json::to_vec(&no_source_document).unwrap(),
+        )
+        .unwrap();
+        let mut no_source_operations = operations.clone();
+        no_source_operations["observed_operations"] = json!([]);
+        std::fs::write(
+            measurements.join("operation-events.json"),
+            serde_json::to_vec(&no_source_operations).unwrap(),
+        )
+        .unwrap();
         crate::compare::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
         let absent_page =
             std::fs::read_to_string(report.join("apparmor-details-0-0.html")).unwrap();
