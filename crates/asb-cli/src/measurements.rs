@@ -357,8 +357,8 @@ struct CollectorResult {
 #[derive(Debug, Serialize)]
 struct CollectorFinalLifecycle {
     schema_version: u32,
-    interruption_requested: bool,
-    interruption_acknowledged: bool,
+    interruption_requested: Option<bool>,
+    interruption_acknowledged: Option<bool>,
     stop_preceded_terminal_observation: Option<bool>,
     collector_guardian_cleanup_confirmed: Option<bool>,
     producer_capture_complete: bool,
@@ -373,8 +373,8 @@ impl CollectorFinalLifecycle {
     fn from_completion(completion: &ProducerCompletion) -> Self {
         Self {
             schema_version: 1,
-            interruption_requested: completion.interruption_requested,
-            interruption_acknowledged: completion.interruption_acknowledged,
+            interruption_requested: completion.interruption_requested_evidence,
+            interruption_acknowledged: completion.interruption_acknowledged_evidence,
             stop_preceded_terminal_observation: completion.stop_preceded_terminal_observation,
             collector_guardian_cleanup_confirmed: completion.guardian_cleanup_confirmed,
             producer_capture_complete: completion.capture_complete,
@@ -2310,6 +2310,8 @@ mod tests {
         let completion = ProducerCompletion::test_failed("pump failed");
         let evidence =
             serde_json::to_value(CollectorFinalLifecycle::from_completion(&completion)).unwrap();
+        assert!(evidence["interruption_requested"].is_null());
+        assert!(evidence["interruption_acknowledged"].is_null());
         assert_eq!(evidence["producer_capture_complete"], false);
         assert_eq!(
             evidence["collector_guardian_cleanup_confirmed"],
