@@ -75,15 +75,48 @@ def _query(command, start_ns, end_ns):
                 status = "unavailable"
             if process.stdout is not None:
                 process.stdout.close()
-    if status != "completed":
-        return status, []
-    lines = chunks.splitlines()
+    # Docker's JSON-lines protocol is LF-delimited. A bare CR in an
+    # unfinished record is not proof that the record was fully delivered.
+    lines = chunks.split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    else:
+        lines.pop()
+        if status == "completed":
+            status = "invalid-event"
     if len(lines) > MAX_EVENTS:
-        return "limit-exceeded", []
-    try:
-        return status, [json.loads(line) for line in lines]
-    except (ValueError, UnicodeDecodeError):
-        return "invalid-event", []
+        status = "limit-exceeded"
+        lines = lines[:MAX_EVENTS]
+    events = []
+    for line in lines:
+        try:
+            events.append(json.loads(line))
+        except (ValueError, UnicodeDecodeError):
+            return "invalid-event", events
+    return status, events
+
+
+def _attachment_observation(query, events, container_id):
+    """Classify only owned-container attachment events in returned history."""
+    attached = detached = 0
+    valid = query == "completed"
+    for event in events:
+        if not isinstance(event, dict) or not isinstance(event.get("Actor"), dict):
+            valid = False
+            continue
+        attrs = event["Actor"].get("Attributes")
+        action = event.get("Action")
+        if not isinstance(attrs, dict) or not isinstance(attrs.get("container"), str):
+            valid = False
+            continue
+        if action not in ("connect", "disconnect"):
+            valid = False
+            continue
+        if attrs["container"] == container_id:
+            attached += action == "connect"
+            detached += action == "disconnect"
+    state = "observed" if attached else "none-in-returned-history" if valid else "unknown"
+    return state, valid, attached, detached
 
 
 class ReplayNetworkEvidence:
@@ -102,18 +135,9 @@ class ReplayNetworkEvidence:
         query, events = "unavailable", []
         if isinstance(self.container_id, str) and self.container_id and not clock_discontinuity:
             query, events = _query(self.command, self.start_ns, end_ns)
-        attached = detached = 0
-        for event in events:
-            if not isinstance(event, dict) or not isinstance(event.get("Actor"), dict):
-                query = "invalid-event"
-                break
-            attrs = event["Actor"].get("Attributes")
-            if not isinstance(attrs, dict):
-                query = "invalid-event"
-                break
-            if attrs.get("container") == self.container_id:
-                attached += event.get("Action") == "connect"
-                detached += event.get("Action") == "disconnect"
+        state, valid, attached, detached = _attachment_observation(query, events, self.container_id)
+        if query == "completed" and not valid:
+            query = "invalid-event"
         record = {
             "schema_version": 1,
             "scope": "snapshot-replay-docker-network-diagnostic-v1",
@@ -127,6 +151,12 @@ class ReplayNetworkEvidence:
             "docker_events_examined": len(events) if query == "completed" else None,
             "container_network_connect_events": attached if query == "completed" else None,
             "container_network_disconnect_events": detached if query == "completed" else None,
+            "docker_network_attachment_observation": {
+                "state": state,
+                "scope": "owned-container-connect-events-in-returned-docker-history",
+                "positive_event_count_lower_bound": attached if attached else None,
+                "limitations": "Docker network attachments are not socket activity or evidence of external traffic; history may be incomplete even after a successful query",
+            },
             "coverage": {
                 "docker_history": "best-effort; daemon retention, restarts and event loss are not detectable",
                 "continuous_monitoring": "unavailable",

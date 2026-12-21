@@ -489,13 +489,31 @@ impl Boundaries {
 
     /// Rates/deltas cover the entire observed interval; a crossing interval
     /// cannot be assigned by just its end timestamp or split proportionally.
+    /// Callers must validate the boundaries before lookup; binary search
+    /// requires ordered, nonoverlapping turns and a validated edge envelope.
     pub(crate) fn interval_turn(&self, domain: &str, start: u64, end: u64) -> Option<u64> {
         if domain != self.clock_domain || end <= start {
             return None;
         }
-        self.attribution_turns()
-            .iter()
-            .find_map(|turn| (start >= turn.start_ns && end <= turn.end_ns).then_some(turn.index))
+        let first = self.turns.first()?;
+        let next = self.turns.partition_point(|turn| turn.start_ns <= start);
+        let index = next.saturating_sub(1);
+        let turn = &self.turns[index];
+        let effective_start = if index == 0 {
+            self.edge_attribution_envelope
+                .as_ref()
+                .map_or(first.start_ns, |envelope| envelope.start_ns)
+        } else {
+            turn.start_ns
+        };
+        let effective_end = if index + 1 == self.turns.len() {
+            self.edge_attribution_envelope
+                .as_ref()
+                .map_or(turn.end_ns, |envelope| envelope.end_ns)
+        } else {
+            turn.end_ns
+        };
+        (start >= effective_start && end <= effective_end).then_some(turn.index)
     }
 }
 
@@ -3373,6 +3391,60 @@ mod tests {
         assert_eq!(b.interval_turn(domain, 31, 34), Some(2));
         assert_eq!(b.interval_turn(domain, 21, 24), None);
         assert_eq!(b.interval_turn(domain, 19, 26), None);
+    }
+
+    #[test]
+    fn indexed_interval_lookup_matches_linear_reference() {
+        for count in [1, 2, 8, 64] {
+            let mut b = boundaries();
+            b.turns = (0..count)
+                .map(|index| Turn {
+                    index: index + 1,
+                    start_ns: 10 + index * 10,
+                    end_ns: 16 + index * 10,
+                    tool_calls: None,
+                })
+                .collect();
+            b.total_turns = count;
+            b.turn_end_events = count;
+            for enveloped in [false, true] {
+                b.edge_attribution_envelope = enveloped.then(|| EdgeAttributionEnvelope {
+                    source: "pi-extension-active-phase-v1".into(),
+                    start_ns: 5,
+                    end_ns: 20 + (count - 1) * 10,
+                });
+                b.validate(Some(count)).unwrap();
+                let turns = b.attribution_turns();
+                for start in 0..(24 + (count - 1) * 10) {
+                    for width in [0, 1, 5, 10, 25] {
+                        let end = start + width;
+                        let expected = if end > start {
+                            turns.iter().find_map(|turn| {
+                                (start >= turn.start_ns && end <= turn.end_ns).then_some(turn.index)
+                            })
+                        } else {
+                            None
+                        };
+                        assert_eq!(b.interval_turn(&b.clock_domain, start, end), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_interval_lookup_handles_adjacent_turns_at_u64_max() {
+        let mut b = boundaries();
+        b.turns[0].start_ns = u64::MAX - 4;
+        b.turns[0].end_ns = u64::MAX - 2;
+        b.turns[1].start_ns = u64::MAX - 2;
+        b.turns[1].end_ns = u64::MAX;
+        b.validate(Some(2)).unwrap();
+        let domain = &b.clock_domain;
+        assert_eq!(b.interval_turn(domain, u64::MAX - 4, u64::MAX - 2), Some(1));
+        assert_eq!(b.interval_turn(domain, u64::MAX - 2, u64::MAX), Some(2));
+        assert_eq!(b.interval_turn(domain, u64::MAX - 3, u64::MAX - 1), None);
+        assert_eq!(b.interval_turn(domain, u64::MAX, u64::MAX), None);
     }
 
     #[test]
