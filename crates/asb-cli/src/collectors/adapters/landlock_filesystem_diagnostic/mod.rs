@@ -29,6 +29,47 @@ mod program;
 pub(crate) mod replay_observer;
 mod report;
 
+#[cfg(test)]
+pub(crate) fn boundary_fixture_ready(capture: &[u8]) -> Result<bool, String> {
+    core_protocol::startup_ready(capture)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_boundary_fixture(
+    capture: &[u8],
+    children: &[(u32, u64)],
+) -> Result<usize, String> {
+    let stream = core_protocol::decode(capture)?;
+    let observed = stream
+        .events
+        .iter()
+        .map(|event| (event.pid, event.start_ticks))
+        .collect();
+    validate_boundary_identities(&observed, children)?;
+    Ok(stream.events.len())
+}
+
+#[cfg(test)]
+fn validate_boundary_identities(
+    observed: &std::collections::BTreeSet<(u32, u64)>,
+    children: &[(u32, u64)],
+) -> Result<(), String> {
+    for child in children {
+        if !observed.contains(child) {
+            return Err(format!("missing Landlock events for child {child:?}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn boundary_fixture_rejects_reused_process_ids() {
+    let observed = [(20, 200)].into_iter().collect();
+    assert!(validate_boundary_identities(&observed, &[(20, 200)]).is_ok());
+    assert!(validate_boundary_identities(&observed, &[(20, 201)]).is_err());
+}
+
 pub(crate) use report::normalize_legacy_setter_display;
 pub(crate) use report::verify_report_details_and_qualification;
 
