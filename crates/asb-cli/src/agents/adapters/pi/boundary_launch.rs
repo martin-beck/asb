@@ -129,6 +129,10 @@ mod process_tests {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::process::{Child, ExitStatus, Stdio};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use std::time::{Duration, Instant};
 
     const TIMEOUT: Duration = Duration::from_secs(30);
@@ -158,6 +162,7 @@ export async function runPrintMode(_runtime, options) {
         _directory: File,
         listener: UnixListener,
         socket: PathBuf,
+        unconfirmed: Arc<AtomicBool>,
     }
 
     impl Fixture {
@@ -179,6 +184,7 @@ export async function runPrintMode(_runtime, options) {
                 _directory: directory,
                 listener,
                 socket,
+                unconfirmed: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -205,8 +211,8 @@ export async function runPrintMode(_runtime, options) {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let mut child = OwnedChild(command.spawn().expect("start prepared Pi entry"));
-            let mut stdin = child.0.stdin.take().expect("piped prompt");
+            let mut child = OwnedChild::spawn(&mut command, Arc::clone(&self.unconfirmed));
+            let mut stdin = child.child().stdin.take().expect("piped prompt");
             stdin.write_all(prompt).expect("write prompt");
             drop(stdin);
             child
@@ -219,7 +225,7 @@ export async function runPrintMode(_runtime, options) {
                     Ok((stream, _)) => break stream,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         assert!(
-                            child.0.try_wait().unwrap().is_none(),
+                            child.child().try_wait().unwrap().is_none(),
                             "Pi exited before boundary"
                         );
                         assert!(Instant::now() < deadline, "Pi boundary timed out");
@@ -253,31 +259,86 @@ export async function runPrintMode(_runtime, options) {
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
+            if !self.unconfirmed.load(Ordering::Acquire) {
+                let _ = fs::remove_dir_all(&self.root);
+            }
         }
     }
 
-    struct OwnedChild(Child);
+    struct OwnedChild {
+        child: Option<Child>,
+        keeper: crate::process_cleanup::OwnedReaper,
+        unconfirmed: Arc<AtomicBool>,
+    }
 
     impl OwnedChild {
+        fn spawn(command: &mut std::process::Command, unconfirmed: Arc<AtomicBool>) -> Self {
+            let keeper = crate::process_cleanup::OwnedReaper::new("pi-entry-fixture")
+                .expect("establish fixture child custody");
+            Self {
+                child: Some(command.spawn().expect("start prepared Pi entry")),
+                keeper,
+                unconfirmed,
+            }
+        }
+
+        fn child(&mut self) -> &mut Child {
+            self.child.as_mut().expect("fixture child in custody")
+        }
+
         fn wait(&mut self) -> ExitStatus {
             let deadline = Instant::now() + TIMEOUT;
             loop {
-                if let Some(status) = self.0.try_wait().unwrap() {
+                if let Some(status) = self.child().try_wait().unwrap() {
                     return status;
                 }
                 assert!(Instant::now() < deadline, "Pi entry did not exit");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+
+        fn stop_with(
+            &mut self,
+            timeout: Duration,
+            mut observe: impl FnMut(&mut Child) -> io::Result<Option<ExitStatus>>,
+        ) -> io::Result<()> {
+            let Some(mut child) = self.child.take() else {
+                return Ok(());
+            };
+            match observe(&mut child) {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => {}
+                Err(error) => {
+                    self.unconfirmed.store(true, Ordering::Release);
+                    self.keeper.adopt_wait_only(child);
+                    return Err(io::Error::other(format!(
+                        "fixture cleanup unconfirmed; exact child retained: {error}"
+                    )));
+                }
+            }
+            let signal = child.kill();
+            let deadline = Instant::now() + timeout;
+            loop {
+                match observe(&mut child) {
+                    Ok(Some(_)) => return Ok(()),
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    result => {
+                        self.unconfirmed.store(true, Ordering::Release);
+                        self.keeper.adopt_wait_only(child);
+                        return Err(io::Error::other(format!(
+                            "fixture cleanup unconfirmed; exact child retained: observation={result:?}; signal={signal:?}"
+                        )));
+                    }
+                }
+            }
+        }
     }
 
     impl Drop for OwnedChild {
         fn drop(&mut self) {
-            if matches!(self.0.try_wait(), Ok(None)) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
+            let _ = self.stop_with(Duration::from_secs(5), Child::try_wait);
         }
     }
 
@@ -320,5 +381,57 @@ export async function runPrintMode(_runtime, options) {
         assert!(
             matches!(fixture.listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
+    }
+
+    #[test]
+    fn fixture_cleanup_observation_error_retains_child_and_directory() {
+        let fixture = Fixture::new();
+        let root = fixture.root.clone();
+        let mut child = fixture.spawn(b"fixture task");
+        let pid = child.child().id();
+        let error = child
+            .stop_with(Duration::from_millis(10), |_| {
+                Err(io::Error::other("injected observation failure"))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("cleanup unconfirmed"));
+        assert!(fixture.unconfirmed.load(Ordering::Acquire));
+        drop(child);
+        drop(fixture);
+        assert!(root.exists());
+        // The socket peer was never acknowledged; dropping the listener
+        // causes the retained child to exit without an external signal.
+        let deadline = Instant::now() + TIMEOUT;
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "retained fixture child did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fixture_cleanup_timeout_retains_directory_and_wait_only_custody() {
+        let fixture = Fixture::new();
+        let root = fixture.root.clone();
+        let mut child = fixture.spawn(b"fixture task");
+        let pid = child.child().id();
+        let error = child.stop_with(Duration::ZERO, |_| Ok(None)).unwrap_err();
+        assert!(error.to_string().contains("cleanup unconfirmed"));
+        assert!(fixture.unconfirmed.load(Ordering::Acquire));
+        drop(child);
+        drop(fixture);
+        assert!(root.exists());
+        let deadline = Instant::now() + TIMEOUT;
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "retained fixture child did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }
