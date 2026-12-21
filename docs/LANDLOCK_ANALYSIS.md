@@ -383,6 +383,24 @@ collectors, or establish that a normal agent turn owns all observed activity.
 The synthetic probe does not cover entry/exit hook pairs or asynchronous
 descendants. Its result is not production attribution evidence.
 
+The separate opt-in `epoch_pair_probe.bpf.c` and `epoch_pair_test.c` fixture
+attaches one real Landlock `hook_file_open` entry/exit pair in a disposable
+guest. It observes same-generation and unknown-generation real calls, uses a
+deliberately injected in-flight entry to exercise crossing classification and
+map-loss accounting, and fills the ring to check loss accounting. The crossing
+is synthetic, not a naturally delayed kernel callback. It tracks only the test
+thread, does not implement fork or async custody, and is not included in ASB
+execution or reports. Equal generations do not establish causal ownership,
+callback quiescence, or complete capture. Build its `vmlinux.h` from the exact
+guest BTF, not the host BTF:
+
+```sh
+bpftool btf dump file /sys/kernel/btf/vmlinux format c > vmlinux.h
+clang -O2 -g -target bpf -I. -I/usr/include/aarch64-linux-gnu -c epoch_pair_probe.bpf.c -o epoch_pair_probe.bpf.o
+cc -O2 -Wall -Wextra -Werror epoch_pair_test.c -lbpf -lelf -lz -o epoch_pair_test
+sudo ./epoch_pair_test epoch_pair_probe.bpf.o
+```
+
 The Landlock CO-RE helper also has an experimental, disabled-by-default
 `--boundary-fd FD` interface. `FD` must be a connected Unix stream inherited
 at spawn; the parent must wait for all startup hook receipts before sending
