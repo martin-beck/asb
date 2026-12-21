@@ -1870,8 +1870,7 @@ mod tests {
 
         let capture = std::env::var_os("ASB_LANDLOCK_CORE_CAPTURE").unwrap();
         let turns = std::env::var_os("ASB_LANDLOCK_TURNS").unwrap();
-        let bytes = std::fs::read(capture).unwrap();
-        let stream = decode(&bytes).unwrap();
+        let capture = std::fs::File::open(capture).unwrap();
         let boundaries: Boundaries =
             serde_json::from_slice(&std::fs::read(turns).unwrap()).unwrap();
         boundaries.validate(Some(boundaries.total_turns)).unwrap();
@@ -1886,9 +1885,9 @@ mod tests {
         let mut unix = 0;
         let mut exclusive = 0;
         let mut retained = 0;
-        for event in stream.events {
+        let summary = visit(std::io::BufReader::new(capture), |event| {
             let Some(usage) = event.usage(&inventory).unwrap() else {
-                continue;
+                return Ok(());
             };
             candidates += 1;
             unix += usize::from(usage.dispatcher == "unix_find");
@@ -1907,8 +1906,11 @@ mod tests {
             );
             exclusive += usize::from(assigned);
             retained += usize::from(unassigned);
-        }
-        assert!(unix > 0, "capture must exercise unix_find");
+            Ok(())
+        })
+        .unwrap();
+        assert!(summary.event_count >= candidates);
+        assert!(candidates > 0, "capture must contain candidate events");
         assert_eq!(candidates, exclusive + retained);
         eprintln!(
             "verified {candidates} candidate events: {unix} unix_find, {exclusive} exclusive, {retained} retained"

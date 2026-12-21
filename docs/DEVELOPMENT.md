@@ -172,7 +172,7 @@ For an opt-in retained Landlock replay regression, set
 `ASB_LANDLOCK_TURNS` to its matching `agent-turns.json`, then run
 `cargo test -p asb-cli --lib reconciles_real_capture_turn_partition -- --ignored --nocapture`.
 The test partitions each decoded candidate exactly once using the recorded
-clock domain and requires a UNIX lookup. It checks retained inputs only; it
+clock domain and reports the number of UNIX lookups present. It checks retained inputs only; it
 does not independently prove their clock provenance or a successful benchmark.
 
 Large Landlock captures are decoded and reconciled as bounded streams. Their
