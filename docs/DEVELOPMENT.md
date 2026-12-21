@@ -65,6 +65,14 @@ benchmark execution. A successful modeled handshake proves neither kernel
 callback quiescence nor causal turn ownership. Run its tests with
 `cargo test -p asb-cli --lib measurements::boundary_coordinator`.
 
+The dormant Linux `managed_startup` bridge joins two managed collector
+producers to that coordinator and retains the measurement-directory owner
+through bounded failure and cancellation settlement. It does not select this
+path for a benchmark, verify real-helper readiness, connect the agent, or
+establish kernel quiescence. Its local synthetic-helper tests are part of the
+boundary coordinator test command; real collector and guest qualification are
+separate prerequisites to any production activation.
+
 On Linux, the same module includes an experimental fixed-frame,
 collector-bound socket driver with explicit cancellation and closure handling.
 It does not itself launch collectors or prove marker provenance. Its collector
