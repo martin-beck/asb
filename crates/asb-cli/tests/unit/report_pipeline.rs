@@ -1161,7 +1161,10 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
             .join("results/sweep-comparison/apparmor-details-0-0.html"),
     )
     .unwrap();
-    assert!(details.contains("Time-window membership does not establish causal ownership"));
+    assert!(details.contains("turn attribution is unavailable"));
+    assert!(
+        !details.contains("checked against the retained capture and raw lifecycle turn windows")
+    );
     assert!(details.contains("independent-clock-unavailable"));
     assert!(details.contains("data-audit=\"false\""));
     assert!(details.contains("data-turns=\"\""));
@@ -1208,6 +1211,16 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
     .unwrap();
     assert!(index.contains("turn attribution is unavailable"));
     assert!(!index.contains("checked against the retained capture and raw lifecycle turn windows"));
+    let details = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/apparmor-details-0-0.html"),
+    )
+    .unwrap();
+    assert!(details.contains("turn attribution is unavailable"));
+    assert!(
+        !details.contains("checked against the retained capture and raw lifecycle turn windows")
+    );
     fs::remove_file(raw).unwrap();
     let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
     assert!(
