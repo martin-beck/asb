@@ -81,18 +81,28 @@ pub(super) fn decode(bytes: &[u8; FRAME_BYTES]) -> Result<(Boundary, Message), (
     ))
 }
 
-enum Endpoint {
+enum Endpoint<'a> {
     Socket(UnixStream),
     #[cfg(target_os = "linux")]
     Producer(crate::measurements::Producer),
+    #[cfg(target_os = "linux")]
+    BorrowedProducer(&'a mut crate::measurements::Producer),
+    #[cfg(not(target_os = "linux"))]
+    Borrowed(std::marker::PhantomData<&'a mut ()>),
 }
 
-impl Endpoint {
+impl Endpoint<'_> {
     fn fd(&mut self) -> io::Result<RawFd> {
         match self {
             Self::Socket(socket) => Ok(socket.as_raw_fd()),
             #[cfg(target_os = "linux")]
             Self::Producer(producer) => producer.channel_poll_fd().map_err(io::Error::other),
+            #[cfg(target_os = "linux")]
+            Self::BorrowedProducer(producer) => {
+                producer.channel_poll_fd().map_err(io::Error::other)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Self::Borrowed(_) => unreachable!(),
         }
     }
 
@@ -107,6 +117,12 @@ impl Endpoint {
                     io::Error::other(error)
                 }
             }),
+            #[cfg(target_os = "linux")]
+            Self::BorrowedProducer(producer) => {
+                producer.channel_read(data).map_err(channel_read_error)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Self::Borrowed(_) => unreachable!(),
         }
     }
 
@@ -121,26 +137,50 @@ impl Endpoint {
                     io::Error::other(error)
                 }
             }),
+            #[cfg(target_os = "linux")]
+            Self::BorrowedProducer(producer) => {
+                producer.channel_write(data).map_err(channel_write_error)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Self::Borrowed(_) => unreachable!(),
         }
     }
 }
 
-struct Peer {
-    endpoint: Endpoint,
+#[cfg(target_os = "linux")]
+fn channel_read_error(error: String) -> io::Error {
+    if error.starts_with("collector channel read pending:") {
+        io::ErrorKind::WouldBlock.into()
+    } else {
+        io::Error::other(error)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn channel_write_error(error: String) -> io::Error {
+    if error.starts_with("collector channel write pending:") {
+        io::ErrorKind::WouldBlock.into()
+    } else {
+        io::Error::other(error)
+    }
+}
+
+struct Peer<'a> {
+    endpoint: Endpoint<'a>,
     incoming: [u8; FRAME_BYTES],
     incoming_len: usize,
     outgoing: Option<([u8; FRAME_BYTES], usize)>,
 }
 
-pub(super) struct Driver {
+pub(super) struct Driver<'a> {
     coordinator: Coordinator,
-    peers: BTreeMap<String, Peer>,
+    peers: BTreeMap<String, Peer<'a>>,
     cancel: UnixStream,
     closing: bool,
     eof_observed: bool,
 }
 
-impl Driver {
+impl<'a> Driver<'a> {
     #[cfg(test)]
     pub(super) fn finish_fixture(&mut self) -> Status {
         self.coordinator.finish()
@@ -243,6 +283,42 @@ impl Driver {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn with_borrowed_producers(
+        nonce: [u8; 16],
+        mut producers: Vec<(&str, &'a mut crate::measurements::Producer)>,
+        cancel: UnixStream,
+    ) -> io::Result<Self> {
+        let names = producers.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        let coordinator = Coordinator::new(nonce, &names)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        cancel.set_nonblocking(true)?;
+        for (_, producer) in &mut producers {
+            producer.channel_poll_fd().map_err(io::Error::other)?;
+        }
+        let peers = producers
+            .into_iter()
+            .map(|(name, producer)| {
+                (
+                    name.to_owned(),
+                    Peer {
+                        endpoint: Endpoint::BorrowedProducer(producer),
+                        incoming: [0; FRAME_BYTES],
+                        incoming_len: 0,
+                        outgoing: None,
+                    },
+                )
+            })
+            .collect();
+        Ok(Self {
+            coordinator,
+            peers,
+            cancel,
+            closing: false,
+            eof_observed: false,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn close_producer_writes(&mut self) -> Status {
         if self.closing {
             return self.coordinator.fail(Unavailable::InvalidBoundary);
@@ -260,6 +336,11 @@ impl Driver {
         for peer in self.peers.values_mut() {
             match &mut peer.endpoint {
                 Endpoint::Producer(producer) => {
+                    if producer.channel_close_writes().is_err() {
+                        return self.coordinator.fail(Unavailable::CollectorFailed);
+                    }
+                }
+                Endpoint::BorrowedProducer(producer) => {
                     if producer.channel_close_writes().is_err() {
                         return self.coordinator.fail(Unavailable::CollectorFailed);
                     }
@@ -359,6 +440,7 @@ impl Driver {
                 .values()
                 .filter_map(|peer| match &peer.endpoint {
                     Endpoint::Producer(producer) => Some(producer.stop_budget()),
+                    Endpoint::BorrowedProducer(_) => None,
                     Endpoint::Socket(_) => None,
                 })
                 .max()
@@ -372,6 +454,13 @@ impl Driver {
         owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
         deadline: std::time::Instant,
     ) -> Vec<(String, crate::measurements::ProducerCompletion)> {
+        assert!(
+            !self
+                .peers
+                .values()
+                .any(|peer| matches!(peer.endpoint, Endpoint::BorrowedProducer(_))),
+            "borrowed producers must be stopped by their owning Session"
+        );
         if !self.eof_observed {
             self.coordinator.fail(Unavailable::MissingReceipt);
         }
@@ -387,6 +476,7 @@ impl Driver {
                     name.clone(),
                     producer.stop_before_with_owner(deadline, owner.clone()),
                 )),
+                Endpoint::BorrowedProducer(_) => None,
                 Endpoint::Socket(_) => None,
             })
             .collect()
@@ -761,7 +851,7 @@ pub(super) mod tests {
         }
     }
 
-    fn setup() -> (Driver, UnixStream, UnixStream, UnixStream) {
+    fn setup() -> (Driver<'static>, UnixStream, UnixStream, UnixStream) {
         let (landlock, landlock_peer) = UnixStream::pair().unwrap();
         let (apparmor, apparmor_peer) = UnixStream::pair().unwrap();
         let (cancel, cancel_peer) = UnixStream::pair().unwrap();
@@ -774,7 +864,12 @@ pub(super) mod tests {
         (driver, landlock_peer, apparmor_peer, cancel_peer)
     }
 
-    fn request(driver: &mut Driver, a: &mut UnixStream, b: &mut UnixStream, boundary: Boundary) {
+    fn request(
+        driver: &mut Driver<'_>,
+        a: &mut UnixStream,
+        b: &mut UnixStream,
+        boundary: Boundary,
+    ) {
         assert!(matches!(driver.request(boundary), Status::Pending { .. }));
         while driver.peers.values().any(|peer| peer.outgoing.is_some()) {
             assert!(matches!(driver.drive(), Status::Pending { .. }));

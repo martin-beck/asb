@@ -15,7 +15,11 @@ mod epoch_bridge;
 mod managed_startup;
 #[cfg(all(test, unix))]
 mod pi_integration;
-#[cfg(all(test, unix))]
+#[cfg(unix)]
+#[allow(
+    dead_code,
+    reason = "session-owned channel integration is not yet activated"
+)]
 mod session;
 #[cfg(unix)]
 mod transport;

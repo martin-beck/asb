@@ -1,12 +1,84 @@
-//! Test-only negotiation against an actual measurement session's adapter and
-//! producer sets. This does not establish collector readiness, marker
-//! provenance, quiescence, or attribution and is not called by production.
+//! Dormant negotiation against a session's existing adapter and producer sets.
+//! This does not establish readiness, marker provenance, quiescence, or
+//! attribution and is not called by normal production runs.
 
 use super::transport::Driver;
 use crate::measurements::Session;
 use std::collections::BTreeSet;
 use std::os::unix::net::UnixStream;
 
+#[cfg(target_os = "linux")]
+impl Session {
+    /// Select the real adapters' channel launch route before either attaches.
+    /// This does not start synchronization or alter the normal run path.
+    fn prepare_boundary_channels(&mut self) -> Result<(), &'static str> {
+        if self.boundary_channels_requested
+            || self.run_failed
+            || self.run_finishing
+            || self.process_identity.is_some()
+            || !self.collectors.is_empty()
+        {
+            return Err("boundary channels must be selected before collector attachment");
+        }
+        for name in ["landlock", "apparmor"] {
+            if self
+                .adapters
+                .iter()
+                .filter(|adapter| adapter.id() == name)
+                .count()
+                != 1
+            {
+                return Err("both distinct supported collector adapters are required");
+            }
+        }
+        self.boundary_channels_requested = true;
+        Ok(())
+    }
+
+    /// Borrow the already-registered producers; Session retains sole process,
+    /// capture and output-lock ownership and cannot be stopped while borrowed.
+    fn boundary_driver<'a>(
+        &'a mut self,
+        nonce: [u8; 16],
+        requested: &[&str],
+        cancel: UnixStream,
+    ) -> Result<Driver<'a>, &'static str> {
+        if self.run_failed || self.run_finishing {
+            return Err("session is not available for boundary negotiation");
+        }
+        let names: BTreeSet<_> = requested.iter().copied().collect();
+        if names != BTreeSet::from(["apparmor", "landlock"]) || names.len() != requested.len() {
+            return Err("both distinct supported collectors are required");
+        }
+        for name in &names {
+            if self
+                .adapters
+                .iter()
+                .filter(|adapter| adapter.id() == *name)
+                .count()
+                != 1
+                || self
+                    .collectors
+                    .iter()
+                    .filter(|collector| collector.name == *name && collector.adapter.id() == *name)
+                    .count()
+                    != 1
+            {
+                return Err("collector adapter and producer record must each appear exactly once");
+            }
+        }
+        let producers = self
+            .collectors
+            .iter_mut()
+            .filter(|collector| names.contains(collector.name.as_str()))
+            .map(|collector| (collector.name.as_str(), &mut collector.producer))
+            .collect();
+        Driver::with_borrowed_producers(nonce, producers, cancel)
+            .map_err(|_| "invalid boundary transport")
+    }
+}
+
+#[cfg(test)]
 impl Session {
     fn test_boundary_driver(
         &self,
@@ -14,7 +86,7 @@ impl Session {
         requested: &[&str],
         channels: Vec<(&str, UnixStream)>,
         cancel: UnixStream,
-    ) -> Result<Driver, &'static str> {
+    ) -> Result<Driver<'static>, &'static str> {
         if self.run_failed || self.run_finishing {
             return Err("session is not available for boundary negotiation");
         }
@@ -67,6 +139,240 @@ mod tests {
         }
     }
     static ADAPTER: Adapter = Adapter;
+
+    #[cfg(target_os = "linux")]
+    struct AppArmor;
+    #[cfg(target_os = "linux")]
+    impl CollectorAdapter for AppArmor {
+        fn id(&self) -> &'static str {
+            "apparmor"
+        }
+    }
+    #[cfg(target_os = "linux")]
+    static APPARMOR: AppArmor = AppArmor;
+
+    #[cfg(target_os = "linux")]
+    fn channel_collector(
+        root: &std::path::Path,
+        adapter: &'static dyn CollectorAdapter,
+    ) -> Collector {
+        let name = adapter.id();
+        let runtime = crate::measurements::snapshot::runtime().unwrap();
+        let python = crate::tools::host_executable(std::path::Path::new("python3")).unwrap();
+        let script = "import os,sys,signal\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(0))\nf=int(sys.argv[-1]);print('READY',flush=True)\nwhile True:\n b=b''\n while len(b)<40:\n  p=os.read(f,40-len(b))\n  if not p: os.close(f); signal.pause()\n  b+=p\n b=bytearray(b); b[5]=2; os.write(f,b)";
+        let mut launch = crate::launch::ProcessLaunch::new(runtime);
+        launch
+            .arg("__asb-collector-channel")
+            .arg(&python)
+            .arg("-I")
+            .arg("-S")
+            .arg("-u")
+            .arg("-c")
+            .arg(script);
+        let (command, route) = crate::measurements::producer::command(&mut launch).unwrap();
+        let mut collector = Collector::spawn_with_boundary_channel(
+            name,
+            adapter,
+            command,
+            route,
+            [
+                crate::evidence::Capture::create(&root.join(format!("{name}.stdout"))).unwrap(),
+                crate::evidence::Capture::create(&root.join(format!("{name}.stderr"))).unwrap(),
+            ],
+            std::time::Duration::from_secs(10),
+            crate::measurements::ProducerPolicy {
+                stream_bytes: 1024 * 1024,
+                graceful: Some(std::time::Duration::from_secs(2)),
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            assert!(
+                collector.producer.poll().unwrap().is_none(),
+                "helper exited before readiness"
+            );
+            if collector.captures[0]
+                .startup_bytes(4096)
+                .unwrap()
+                .starts_with(b"READY\n")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "helper readiness timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        collector
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_borrows_existing_live_channels_and_keeps_custody() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-session-channel-")
+                .unwrap();
+        let mut session = session(&root);
+        session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+        session.collectors.push(channel_collector(&root, &ADAPTER));
+        session.collectors.push(channel_collector(&root, &APPARMOR));
+        let ids = session
+            .collectors
+            .iter()
+            .map(|collector| collector.producer.id().unwrap())
+            .collect::<Vec<_>>();
+        let (cancel, peer) = UnixStream::pair().unwrap();
+        let _watchdog = super::super::transport::tests::FixtureWatchdog::start(
+            peer,
+            std::time::Duration::from_secs(10),
+        );
+        {
+            let mut driver = session
+                .boundary_driver(NONCE, &["landlock", "apparmor"], cancel)
+                .unwrap();
+            for (sequence, kind) in [(1, BoundaryKind::Begin), (2, BoundaryKind::End)] {
+                assert!(matches!(
+                    driver.request(Boundary {
+                        nonce: NONCE,
+                        sequence,
+                        turn: 1,
+                        kind
+                    }),
+                    Status::Pending { .. }
+                ));
+                loop {
+                    match driver.drive() {
+                        Status::Pending { .. } => {}
+                        Status::Ready => break,
+                        status => panic!("unexpected boundary status: {status:?}"),
+                    }
+                }
+            }
+            assert_eq!(driver.close_producer_writes(), Status::Finished);
+            assert_eq!(driver.await_producer_eof(), Status::Finished);
+        }
+        assert_eq!(
+            session
+                .collectors
+                .iter()
+                .map(|collector| collector.producer.id().unwrap())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        for collector in &mut session.collectors {
+            assert!(collector.producer.poll().unwrap().is_none());
+        }
+        session.stop_collector_processes(false).unwrap();
+        assert_eq!(session.stopped_collectors.len(), 2);
+        assert!(
+            session
+                .stopped_collectors
+                .iter()
+                .all(|stopped| stopped.completion.guardian_cleanup_confirmed == Some(true))
+        );
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_rejects_missing_channels_without_replacing_collectors() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-session-nochannel-")
+                .unwrap();
+        let mut session = session(&root);
+        session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+        session.collectors.push(collector(&root));
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        assert!(
+            session
+                .boundary_driver(NONCE, &["landlock", "apparmor"], cancel)
+                .is_err()
+        );
+        assert_eq!(session.collectors.len(), 1);
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boundary_opt_in_requires_adapters_and_precedes_attachment() {
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-session-opt-in-")
+            .unwrap();
+        let mut session = session(&root);
+        assert!(session.prepare_boundary_channels().is_err());
+        assert!(!session.boundary_channels_requested);
+        session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+        assert!(session.prepare_boundary_channels().is_ok());
+        assert!(session.prepare_boundary_channels().is_err());
+        assert!(session.boundary_collector_command("landlock-core").is_err());
+        let tool_dir = root.join("tools");
+        for name in ["landlock-core", "apparmor-core"] {
+            let bin = tool_dir.join(name).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join(name), "fixture").unwrap();
+        }
+        session.tool_dir = Some(tool_dir.clone());
+        let (command, _) = session.boundary_collector_command("landlock-core").unwrap();
+        let arguments = command.get_args().collect::<Vec<_>>();
+        assert_eq!(arguments[arguments.len() - 2], "__asb-collector-channel");
+        assert_eq!(
+            arguments[arguments.len() - 1],
+            tool_dir.join("landlock-core/bin/landlock-core")
+        );
+        session.sudo_collectors.insert("apparmor-core".into());
+        let (command, _) = session.boundary_collector_command("apparmor-core").unwrap();
+        let arguments = command.get_args().collect::<Vec<_>>();
+        assert_eq!(&arguments[3..6], &["sudo", "-n", "--"]);
+        assert_eq!(arguments[arguments.len() - 2], "__asb-collector-channel");
+        assert_eq!(
+            arguments[arguments.len() - 1],
+            tool_dir.join("apparmor-core/bin/apparmor-core")
+        );
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-session-late-").unwrap();
+        let mut late_session = self::session(&root);
+        late_session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+        late_session.collectors.push(collector(&root));
+        assert!(late_session.prepare_boundary_channels().is_err());
+        assert!(!late_session.boundary_channels_requested);
+        drop(late_session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_rejects_non_channel_and_duplicate_producer_records() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-session-invalid-")
+                .unwrap();
+        let mut session = session(&root);
+        session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+        session.collectors.push(collector(&root));
+        let second_root = root.join("second");
+        std::fs::create_dir(&second_root).unwrap();
+        let mut second = collector(&second_root);
+        second.name = "apparmor".into();
+        second.adapter = &APPARMOR;
+        session.collectors.push(second);
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        assert!(
+            session
+                .boundary_driver(NONCE, &["landlock", "apparmor"], cancel)
+                .is_err()
+        );
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        assert!(
+            session
+                .boundary_driver(NONCE, &["landlock", "landlock"], cancel)
+                .is_err()
+        );
+        assert_eq!(session.collectors.len(), 2);
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn session(root: &std::path::Path) -> Session {
         let mut session = Session::start_with_collectors(root, &[], None).unwrap();

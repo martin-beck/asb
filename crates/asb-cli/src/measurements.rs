@@ -408,6 +408,37 @@ pub(crate) struct Collector {
     pub(crate) captures: [crate::evidence::Capture; 2],
 }
 impl Collector {
+    /// Opt-in infrastructure only. The caller must complete its adapter's
+    /// ordinary readiness checks before registering this collector in Session.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub(crate) fn spawn_with_boundary_channel(
+        name: &str,
+        adapter: &'static dyn collectors::CollectorAdapter,
+        mut command: Command,
+        route: crate::launch::CommandRoute,
+        captures: [crate::evidence::Capture; 2],
+        startup_timeout: Duration,
+        policy: ProducerPolicy,
+    ) -> Result<Self, String> {
+        let files = [captures[0].writer()?, captures[1].writer()?];
+        let producer = Producer::spawn_with_owned_channel(
+            &mut command,
+            route,
+            policy,
+            files,
+            None,
+            Some(startup_timeout),
+            Path::new(""),
+        )?;
+        Ok(Self {
+            name: name.into(),
+            adapter,
+            producer,
+            started: Instant::now(),
+            captures,
+        })
+    }
     pub(crate) fn stop_optional_before(
         &mut self,
         deadline: Instant,
@@ -630,6 +661,8 @@ pub struct Session {
     pub(crate) cgroup_parent: Option<PathBuf>,
     started_unix_ms: u128,
     pub(crate) collectors: Vec<Collector>,
+    #[cfg(target_os = "linux")]
+    pub(crate) boundary_channels_requested: bool,
     stopped_collectors: Vec<StoppedCollector>,
     states: collectors::CollectorStates,
     shared_artifacts: BTreeMap<collectors::SharedArtifact, PathBuf>,
@@ -959,6 +992,8 @@ impl Session {
             cgroup_parent: cgroup_parent.map(Path::to_path_buf),
             started_unix_ms,
             collectors: Vec::new(),
+            #[cfg(target_os = "linux")]
+            boundary_channels_requested: false,
             stopped_collectors: Vec::new(),
             states,
             shared_artifacts: BTreeMap::new(),
@@ -1947,6 +1982,31 @@ impl Session {
         } else {
             crate::launch::ProcessLaunch::new(executable)
         };
+        producer::command(&mut launch)
+    }
+
+    /// Prepare an owned control channel without changing ordinary collector
+    /// launches. This route is dormant until a boundary-aware caller opts in.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn boundary_collector_command(
+        &self,
+        name: &str,
+    ) -> Result<(Command, crate::launch::CommandRoute), String> {
+        let runtime = snapshot::runtime().map_err(|error| error.to_string())?;
+        let executable = self.executable(name);
+        if !executable.is_absolute() {
+            return Err(format!(
+                "boundary collector {name} requires an absolute project-local helper path"
+            ));
+        }
+        let mut launch = if self.sudo_collectors.contains(name) {
+            let mut launch = crate::launch::ProcessLaunch::new("sudo");
+            launch.arg("-n").arg("--").arg(runtime);
+            launch
+        } else {
+            crate::launch::ProcessLaunch::new(runtime)
+        };
+        launch.arg("__asb-collector-channel").arg(executable);
         producer::command(&mut launch)
     }
 

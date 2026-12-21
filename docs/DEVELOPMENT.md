@@ -84,10 +84,15 @@ and monotonic epoch must match exactly, and unknown or failed outcomes cannot
 become ASEP acknowledgements. A matching frame remains a peer assertion, not
 proof of same-ring provenance, agent settlement, kernel quiescence, or causal
 ownership. Neither the bridge nor the socket driver is a production path.
-An additional test-only session negotiation fixture checks that the requested
-channel names match the session's negotiated adapter and producer records.
-Those records alone do not prove a producer is live, ready, or owns a channel;
-session negotiation is not yet connected to the supervised producer path.
+The dormant session-owned route can opt in before attachment to launch the
+normal Landlock and AppArmor helpers with control channels, retain their usual
+readiness checks and borrow those existing supervised producers for negotiation.
+The session retains their process, capture and output-lock ownership; the driver
+does not stop them. Synthetic tests cover readiness, custody and invalid
+selection. This route is not selected by benchmark execution and does not yet
+join agent boundaries, guarantee a complete final handshake, establish kernel
+quiescence, or provide turn attribution. Real-helper session integration and
+independent guest qualification remain required before activation.
 The test-only driver can also own supervised producer channels and exercise
 ordered requests, partial replies, half-close, EOF and producer settlement.
 Run the ignored `managed_real_landlock_coordinator_handshake` test only in a
