@@ -1,18 +1,110 @@
 /* Disposable guest only. No agent, provider, policy, or wall-clock barrier. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#ifndef NATURAL_LIFECYCLE_SELF_TEST
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
+#endif
+#include <errno.h>
+#include <poll.h>
 #include <sched.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 struct natural_probe_state { uint64_t entry, exit; uint32_t tid, entered, completed, exhausted, active; };
+#define FAILSAFE_MS 5000
+
+static int64_t monotonic_ms(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* Time is only a fail-safe; readiness and child exit determine progress. */
+static int wait_ready(int fd, uint32_t *tid, int timeout_ms)
+{
+    int64_t begin = monotonic_ms();
+    if (begin < 0) return -1;
+    int64_t end = begin + timeout_ms;
+    for (;;) {
+        int64_t now = monotonic_ms();
+        if (now < 0 || now >= end) return -1;
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        int rc = poll(&p, 1, (int)(end - now));
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0 || !(p.revents & POLLIN)) return -1;
+        return read(fd, tid, sizeof(*tid)) == sizeof(*tid) ? 0 : -1;
+    }
+}
+
+static int wait_child(pid_t child, int *status, int timeout_ms)
+{
+    int64_t begin = monotonic_ms();
+    if (begin < 0) return -1;
+    int64_t end = begin + timeout_ms;
+    for (;;) {
+        pid_t rc = waitpid(child, status, WNOHANG);
+        if (rc == child) return 0;
+        if (rc < 0 && errno != EINTR) return -1;
+        int64_t now = monotonic_ms();
+        if (now < 0 || now >= end) return -1;
+        struct timespec pause = { .tv_nsec = 10000000 };
+        while (nanosleep(&pause, &pause) && errno == EINTR) {}
+    }
+}
+
+static void stop_child(pid_t child)
+{
+    if (child <= 0) return;
+    int status;
+    if (waitpid(child, &status, WNOHANG) == child) return;
+    (void)kill(child, SIGKILL);
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+}
+
+/* Unprivileged regression for an early exit and a child that never signals. */
+static int self_test(bool stall)
+{
+    int ready[2];
+    if (pipe(ready)) return 1;
+    pid_t child = fork();
+    if (child < 0) { close(ready[0]); close(ready[1]); return 1; }
+    if (!child) {
+        close(ready[0]);
+        if (stall) for (;;) pause();
+        _exit(20);
+    }
+    close(ready[1]);
+    uint32_t tid;
+    int rc = wait_ready(ready[0], &tid, 100);
+    close(ready[0]);
+    stop_child(child);
+    errno = 0;
+    return rc == -1 && waitpid(child, NULL, WNOHANG) == -1 && errno == ECHILD ? 0 : 1;
+}
+
+static int self_test_child_wait(void)
+{
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (!child) for (;;) pause();
+    int status;
+    int rc = wait_child(child, &status, 100);
+    stop_child(child);
+    errno = 0;
+    return rc == -1 && waitpid(child, NULL, WNOHANG) == -1 && errno == ECHILD ? 0 : 1;
+}
+
+#ifndef NATURAL_LIFECYCLE_SELF_TEST
 static unsigned notices;
 static int notice(void *ctx, void *data, size_t size)
 {
@@ -21,9 +113,17 @@ static int notice(void *ctx, void *data, size_t size)
     notices++;
     return 0;
 }
+#endif
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--self-test-child-failure")) return self_test(false);
+    if (argc == 2 && !strcmp(argv[1], "--self-test-child-stall")) return self_test(true);
+    if (argc == 2 && !strcmp(argv[1], "--self-test-child-wait")) return self_test_child_wait();
+#ifdef NATURAL_LIFECYCLE_SELF_TEST
+    return 2;
+#else
     if (argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "--exhaust"))) return 2;
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return 2;
     int exhaust = argc == 3;
     struct bpf_object *obj = bpf_object__open_file(argv[1], NULL);
     if (libbpf_get_error(obj) || bpf_object__load(obj)) return 3;
@@ -60,25 +160,34 @@ int main(int argc, char **argv)
     uint32_t zero = 0, tid = 0, released = 0;
     uint64_t generation = 1;
     struct natural_probe_state s = {};
-    if (read(ready[0], &tid, sizeof(tid)) != sizeof(tid)) return 9;
+    int result = 0;
+    if (wait_ready(ready[0], &tid, FAILSAFE_MS)) { result = 9; goto cleanup; }
     s.tid = tid;
     if (bpf_map_update_elem(bpf_map__fd(gate), &zero, &s, BPF_ANY) ||
         bpf_map_update_elem(bpf_map__fd(epoch), &zero, &generation, BPF_ANY) ||
-        write(start[1], "x", 1) != 1 || ring_buffer__poll(ring, 5000) < 0 || notices != 1) return 10;
+        write(start[1], "x", 1) != 1 || ring_buffer__poll(ring, FAILSAFE_MS) < 0 || notices != 1) { result = 10; goto cleanup; }
     if (!exhaust) {
-        if (bpf_map_lookup_elem(bpf_map__fd(gate), &zero, &s) || !s.entered || !s.active || s.exhausted || s.entry != 1) return 11;
+        if (bpf_map_lookup_elem(bpf_map__fd(gate), &zero, &s) || !s.entered || !s.active || s.exhausted || s.entry != 1) { result = 11; goto cleanup; }
         generation = 2;
         released = 1;
         if (bpf_map_update_elem(bpf_map__fd(epoch), &zero, &generation, BPF_ANY) ||
-            bpf_map_update_elem(bpf_map__fd(release), &zero, &released, BPF_ANY)) return 12;
+            bpf_map_update_elem(bpf_map__fd(release), &zero, &released, BPF_ANY)) { result = 12; goto cleanup; }
     }
     int status;
-    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) return 13;
+    if (wait_child(child, &status, FAILSAFE_MS)) { result = 13; goto cleanup; }
+    child = -1;
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) { result = 13; goto cleanup; }
     if (bpf_map_lookup_elem(bpf_map__fd(gate), &zero, &s) || !s.entered || !s.completed || s.active ||
-        s.exhausted != (unsigned)exhaust || s.entry != 1 || s.exit != (exhaust ? 1U : 2U)) return 14;
+        s.exhausted != (unsigned)exhaust || s.entry != 1 || s.exit != (exhaust ? 1U : 2U)) { result = 14; goto cleanup; }
     printf("real_nested_hook crossing entry=%llu exit=%llu entered=%u completed=%u exhausted=%u\n",
            (unsigned long long)s.entry, (unsigned long long)s.exit, s.entered, s.completed, s.exhausted);
+cleanup:
+    released = 1;
+    (void)bpf_map_update_elem(bpf_map__fd(release), &zero, &released, BPF_ANY);
+    close(start[1]); close(ready[0]);
+    stop_child(child);
     ring_buffer__free(ring);
     bpf_link__destroy(a); bpf_link__destroy(b); bpf_link__destroy(c); bpf_object__close(obj);
-    return 0;
+    return result;
+#endif
 }

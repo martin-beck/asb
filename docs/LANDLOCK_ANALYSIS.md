@@ -427,6 +427,17 @@ sudo ./epoch_natural_test epoch_natural_probe.bpf.o
 sudo ./epoch_natural_test epoch_natural_probe.bpf.o --exhaust
 ```
 
+The harness also has unprivileged lifecycle regressions. They deliberately
+terminate or stall only a child owned by the test and require it to be reaped.
+Readiness and exit drive progress; elapsed time is solely a failure bound.
+
+```sh
+cc -O2 -Wall -Wextra -Werror -DNATURAL_LIFECYCLE_SELF_TEST epoch_natural_test.c -o epoch_natural_lifecycle_test
+./epoch_natural_lifecycle_test --self-test-child-failure
+./epoch_natural_lifecycle_test --self-test-child-stall
+./epoch_natural_lifecycle_test --self-test-child-wait
+```
+
 The Landlock CO-RE helper also has an experimental, disabled-by-default
 `--boundary-fd FD` interface. `FD` must be a connected Unix stream inherited
 at spawn; the parent must wait for all startup hook receipts before sending
