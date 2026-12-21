@@ -77,6 +77,14 @@ variables documented in `LANDLOCK_ANALYSIS.md`. Matching acknowledgements remain
 peer assertions, not a proof of causal attribution or kernel quiescence. This
 path is not connected to normal benchmark execution.
 
+The test-only Pi-to-coordinator fixture joins the Pi socket prototype to the
+Rust driver and two fake persistent collector channels. It exercises two
+turns, fragmented receipts, missing participants, cancellation and distinct
+unknown and failed outcomes without using time for coordination. Run
+`cargo test -p asb-cli --lib pi_sdk_two_collector_handshake_and_failure_paths`.
+It uses a fake SDK and fake collectors, not installed Pi or real helpers; it
+does not establish callback quiescence, causal ownership or complete capture.
+
 Pi turn-operation evidence includes bounded aggregate proxy-join diagnostics:
 key availability, input and duplicate counts, and assigned totals. It contains
 no key, provider ID, join digest, prompt, or tool input. These counters diagnose

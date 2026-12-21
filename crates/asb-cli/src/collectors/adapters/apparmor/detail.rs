@@ -66,10 +66,16 @@ pub(super) fn verify_report(
         Some(version) if version == 1 => true,
         Some(_) => return Err("unsupported AppArmor audit field detail version".into()),
     };
-    let boundaries = if clock_unavailable
-        == manifest["events"]
-            .as_u64()
-            .ok_or("AppArmor event count missing")?
+    let boundaries_missing = match std::fs::symlink_metadata(directory.join("agent-turns.json")) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => return Err(format!("cannot inspect AppArmor turn boundaries: {error}")),
+    };
+    let boundaries = if boundaries_missing
+        || clock_unavailable
+            == manifest["events"]
+                .as_u64()
+                .ok_or("AppArmor event count missing")?
     {
         None
     } else {
@@ -106,7 +112,7 @@ pub(super) fn verify_report(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(format!("cannot inspect operation evidence: {error}")),
     };
-    let mut independent_clock = boundaries.is_none();
+    let mut independent_clock = boundaries.is_none() && !boundaries_missing;
     if let Some(boundaries) = &boundaries {
         let expected = json!({
             "boot_domain": boundaries.kernel_monotonic_boot_domain,
@@ -188,7 +194,11 @@ pub(super) fn verify_report(
             retained_audits += 1;
         }
         let recorded = source_events.remove(&event.sequence);
-        if source_version && event.id == 0 && retained_audits <= protocol::MAX_EVENT_DETAILS {
+        if source_version
+            && !boundaries_missing
+            && event.id == 0
+            && retained_audits <= protocol::MAX_EVENT_DETAILS
+        {
             let (turn, _, _, _) =
                 classify_interval(event.entry_ns, event.exit_ns, attribution.as_ref())?;
             if turn.is_some() && recorded.is_none() {
@@ -269,6 +279,16 @@ pub(super) fn verify_report(
             position = 0;
         }
         let mut expected = detail_event(event, inventory, attribution.as_ref())?;
+        if boundaries_missing {
+            for name in [
+                "normalized_interval_ns",
+                "turn",
+                "attribution",
+                "adjacent_turns",
+            ] {
+                expected[name] = entries[position][name].clone();
+            }
+        }
         if !field_version {
             let expected = expected.as_object_mut().unwrap();
             expected.remove("audit_operation_detail");
@@ -1315,8 +1335,10 @@ mod tests {
         let page = std::fs::read_to_string(report.join("apparmor-details-0-0.html")).unwrap();
         assert!(page.contains("data-unassigned=\"true\""));
         assert!(page.contains("data-phase-unassigned=\"true\""));
+        assert!(page.contains("data-allocated-unassigned=\"true\""));
         assert!(!page.contains("data-turns=\"1\""));
         assert!(!page.contains("data-phase-turns=\"1\""));
+        assert!(!page.contains("data-allocated-turns=\"1\""));
         let context: Value = serde_json::from_slice(
             &std::fs::read(report.join("apparmor-details-0-attribution.json")).unwrap(),
         )
@@ -1325,6 +1347,12 @@ mod tests {
         assert_eq!(context["events"], 2);
         assert_eq!(context["raw_turns"], json!({}));
         assert_eq!(context["allocated_turns"], json!({}));
+        std::fs::remove_file(measurements.join("agent-turns.json")).unwrap();
+        crate::compare::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        let absent_page =
+            std::fs::read_to_string(report.join("apparmor-details-0-0.html")).unwrap();
+        assert!(absent_page.contains("data-unassigned=\"true\""));
+        assert!(!absent_page.contains("data-turns=\"1\""));
         let original = document["collectors"]["apparmor"]["events"][0].clone();
         document["collectors"]["apparmor"]["events"] = json!([]);
         std::fs::write(

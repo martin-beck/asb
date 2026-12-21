@@ -1887,8 +1887,7 @@ pub(super) fn load_collectors(
         );
     }
     let witness_available = independent_turn_witness_available(&documents);
-    if !witness_available && documents.contains_key("agent-turns") {
-        let mut has_missing_witness = true;
+    if !witness_available {
         if let (Some(turns), Some(execution)) = (
             documents.get("agent-turns"),
             documents.get("execution-window"),
@@ -1904,14 +1903,10 @@ pub(super) fn load_collectors(
                     "independent execution clock witnesses do not match agent turns".into(),
                 ));
             }
-            has_missing_witness = !execution["phase_clock_begin"].is_object()
-                || !execution["phase_clock_end"].is_object();
         }
-        if has_missing_witness {
-            documents.insert("security-turn-attribution".into(), serde_json::json!({
-                "status":"unavailable", "reason":"independent execution clock witnesses are unavailable"
-            }));
-        }
+        documents.insert("security-turn-attribution".into(), serde_json::json!({
+            "status":"unavailable", "reason":"independent execution clock witnesses are unavailable"
+        }));
     }
     if let Some(operations) = documents.get("operation-events") {
         let provenance = crate::measurements::turns::observed_provenance_version(operations)
@@ -2031,8 +2026,8 @@ pub(super) fn load_collectors(
             )
             .map_err(|error| Error::Input(format!("Landlock report validation failed: {error}")))?;
         let status = verification.status;
-        landlock_verified = verification.raw_bound
-            && verification.turns_reconciled
+        landlock_verified = verification.raw_capture_bound
+            && verification.turn_clock_reconciled
             && verification.classification_reconciled;
         if !verification.classification_complete {
             metrics.retain(|name, _| {
@@ -2047,7 +2042,7 @@ pub(super) fn load_collectors(
             "landlock-raw-verification".into(),
             serde_json::json!({"status":status,"classification_complete":verification.classification_complete,
                 "classification_reconciled":verification.classification_reconciled,
-                "raw_bound":verification.raw_bound,"turns_reconciled":verification.turns_reconciled}),
+                "raw_capture_bound":verification.raw_capture_bound,"turn_clock_reconciled":verification.turn_clock_reconciled}),
         );
         documents.insert(
             "landlock-effective-qualification".into(),

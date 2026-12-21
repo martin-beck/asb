@@ -29,6 +29,23 @@ impl Fixture {
         fs::write(&path, bytes).unwrap();
         path
     }
+    fn security_clock_witness(&self, index: usize) {
+        let directory = format!("sweep-results/{index:03}-{index}/measurements");
+        let boot = "b".repeat(64);
+        let witness = json!({"boot_domain":boot,"offset_seconds":0,"offset_nanos":0});
+        self.write(
+            &format!("{directory}/agent-turns.json"),
+            json!({
+                "kernel_monotonic_boot_domain":boot,"kernel_monotonic_offset_seconds":0,
+                "kernel_monotonic_offset_nanos":0
+            })
+            .to_string(),
+        );
+        self.write(
+            &format!("{directory}/execution-window.json"),
+            json!({"phase_clock_begin":witness,"phase_clock_end":witness}).to_string(),
+        );
+    }
     fn seed(&self, base: &str, rows: usize) -> PathBuf {
         let prefix = if base.is_empty() {
             String::new()
@@ -147,6 +164,7 @@ fn turn_report_keeps_legacy_landlock_out_of_raw_turn_tables_and_charts() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 2);
     for (index, legacy, value) in [(0, true, 987654), (1, false, 23)] {
+        fixture.security_clock_witness(index);
         fixture.write(
             &format!("sweep-results/{index:03}-{index}/measurements/turn-measurements.json"),
             json!({
@@ -180,6 +198,7 @@ fn turn_report_keeps_legacy_landlock_out_of_raw_turn_tables_and_charts() {
 fn legacy_only_landlock_has_no_raw_turn_chart_and_keeps_historical_count() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);
+    fixture.security_clock_witness(0);
     fixture.write(
         "sweep-results/000-0/measurements/landlock-analysis.json",
         json!({"collector":"landlock","status":"observed-incomplete"}).to_string(),
@@ -223,6 +242,7 @@ fn unknown_landlock_scopes_are_preserved_but_never_rendered_as_raw() {
             ] {
                 let fixture = Fixture::new();
                 let manifest = fixture.seed("", 1);
+                fixture.security_clock_witness(0);
                 let mut document = json!({
                     "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
                     "turns":[{"index":1,"start_ns":10,"end_ns":20}],
@@ -446,6 +466,21 @@ fn completed_landlock_core_evidence_is_published_with_turn_attribution() {
     assert!(html.contains("Landlock-restrictable interface usage"));
     assert!(html.contains("landlock_access_fs_read_file"));
     assert!(html.contains("&quot;filesystem&quot;"));
+    assert!(html.contains("landlock-candidate-0-attribution.json"));
+    let attribution: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .0
+                .join("results/sweep-comparison/landlock-candidate-0-attribution.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(attribution["events"], 1);
+    assert_eq!(attribution["context_available"], false);
+    assert_eq!(attribution["source_qualified"], false);
+    assert_eq!(attribution["phases"]["clock-or-context-unavailable"], 1);
+    assert!(html.contains("source unverified"));
     assert!(!html.contains("Events assigned to the recorded turn windows: 1"));
     assert!(!html.contains("This is a diagnostic collector"));
 }
@@ -538,6 +573,7 @@ fn failed_collector_takes_precedence_over_stale_analysis_in_summary() {
     for status in ["failed", "unavailable"] {
         let fixture = Fixture::new();
         let manifest = fixture.seed("", 1);
+        fixture.security_clock_witness(0);
         fixture.write(
             "sweep-results/000-0/measurements/landlock.json",
             json!({"collector":"landlock","status":status}).to_string(),
@@ -714,6 +750,7 @@ fn turn_graph_excludes_failed_collector_attempts() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 2);
     for (index, status, value) in [(0, "failed", 12345), (1, "completed", 7)] {
+        fixture.security_clock_witness(index);
         fixture.write(
             &format!("sweep-results/{index:03}-{index}/measurements/apparmor.json"),
             json!({"collector":"apparmor","status":status}).to_string(),
@@ -776,6 +813,7 @@ fn legacy_landlock_report_unions_unavailable_hooks_with_coverage_receipt() {
 fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_only() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);
+    fixture.security_clock_witness(0);
     fixture.write(
         "sweep-results/000-0/measurements/landlock.json",
         json!({
@@ -842,6 +880,7 @@ fn landlock_report_uses_current_typed_turn_events_when_raw_receipt_is_summary_on
 fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);
+    fixture.security_clock_witness(0);
     fixture.write(
         "sweep-results/000-0/measurements/apparmor.json",
         json!({"collector":"apparmor","status":"completed","metrics":{"apparmor.hook_events":4}})
@@ -1115,7 +1154,7 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
     )
     .unwrap();
     assert!(html.contains("All 1 captured AppArmor events"));
-    assert!(html.contains("raw lifecycle turn windows"));
+    assert!(html.contains("turn attribution is unavailable"));
     let details = fs::read_to_string(
         fixture
             .0
@@ -1123,7 +1162,7 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
     )
     .unwrap();
     assert!(details.contains("Time-window membership does not establish causal ownership"));
-    assert!(details.contains("turn-clock-unavailable"));
+    assert!(details.contains("independent-clock-unavailable"));
     assert!(details.contains("data-audit=\"false\""));
     assert!(details.contains("data-turns=\"\""));
     assert!(details.contains("id=\"audit-filter\""));
@@ -1131,7 +1170,7 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
     assert!(details.contains("['turn', turn.value]"));
     assert!(details.contains("['audit', audit.checked ? '1' : '']"));
     assert!(details.contains("['unassigned', unassigned.checked ? '1' : '']"));
-    assert!(details.contains("['window', view.value === 'phase' ? 'phase' : '']"));
+    assert!(details.contains("['window', view.value === 'raw' ? '' : view.value]"));
     assert!(details.contains("data-unassigned=\"true\""));
     let index = fs::read_to_string(
         fixture
@@ -1169,6 +1208,7 @@ fn apparmor_complete_pages_are_rendered_and_missing_pages_are_rejected() {
 fn typed_apparmor_without_standalone_keeps_missing_counts_unavailable() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);
+    fixture.security_clock_witness(0);
     fixture.write(
         "sweep-results/000-0/measurements/turn-measurements.json",
         json!({
