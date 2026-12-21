@@ -487,6 +487,11 @@ impl<'a> Driver<'a> {
         self.coordinator.status()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn completed_with_eof(&self) -> bool {
+        self.closing && self.eof_observed && self.coordinator.status() == Status::Finished
+    }
+
     pub(super) fn request(&mut self, boundary: Boundary) -> Status {
         let status = self.coordinator.request(boundary);
         if matches!(status, Status::Pending { .. }) {

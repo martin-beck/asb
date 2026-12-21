@@ -663,6 +663,10 @@ pub struct Session {
     pub(crate) collectors: Vec<Collector>,
     #[cfg(target_os = "linux")]
     pub(crate) boundary_channels_requested: bool,
+    #[cfg(target_os = "linux")]
+    boundary_handshake_incomplete: bool,
+    #[cfg(target_os = "linux")]
+    boundary_handshake_attempted: bool,
     stopped_collectors: Vec<StoppedCollector>,
     states: collectors::CollectorStates,
     shared_artifacts: BTreeMap<collectors::SharedArtifact, PathBuf>,
@@ -994,6 +998,10 @@ impl Session {
             collectors: Vec::new(),
             #[cfg(target_os = "linux")]
             boundary_channels_requested: false,
+            #[cfg(target_os = "linux")]
+            boundary_handshake_incomplete: false,
+            #[cfg(target_os = "linux")]
+            boundary_handshake_attempted: false,
             stopped_collectors: Vec::new(),
             states,
             shared_artifacts: BTreeMap::new(),
@@ -1644,7 +1652,12 @@ impl Session {
             observe(adapter.after_analysis(&mut self, analysis.as_ref().ok()));
         }
         self.run_finishing = true;
-        if cleanup_unconfirmed || self.unconfirmed_collector_invalidation {
+        #[cfg(target_os = "linux")]
+        let boundary_incomplete =
+            self.boundary_channels_requested && self.boundary_handshake_incomplete;
+        #[cfg(not(target_os = "linux"))]
+        let boundary_incomplete = false;
+        if cleanup_unconfirmed || self.unconfirmed_collector_invalidation || boundary_incomplete {
             // Cleanup uncertainty remains a fatal custody failure, but it must
             // still publish a terminal record. Without one, comparison cannot
             // distinguish this failed attempt from an absent measurement and
@@ -1655,8 +1668,10 @@ impl Session {
                 Some(crate::runner::disposition::FailureKind::CollectorError);
             let reason = if cleanup_unconfirmed {
                 "collector cleanup is unconfirmed"
-            } else {
+            } else if self.unconfirmed_collector_invalidation {
                 "collector evidence invalidation is unconfirmed"
+            } else {
+                "collector boundary handshake is incomplete or failed"
             };
             measurement.failure_reason = Some(reason);
             measurement.success_rate = None;
@@ -1701,6 +1716,15 @@ impl Session {
     fn stop_collector_processes(&mut self, execution_only: bool) -> Result<(), String> {
         let finished_at = Instant::now();
         let mut errors = Vec::new();
+        #[cfg(target_os = "linux")]
+        if self.boundary_channels_requested && self.boundary_handshake_incomplete {
+            let reason = "collector boundary handshake is incomplete or failed".to_owned();
+            for name in ["landlock", "apparmor"] {
+                self.incomplete_collectors
+                    .insert(name.to_owned(), reason.clone());
+            }
+            errors.push(reason);
+        }
         let (collectors, remaining) = std::mem::take(&mut self.collectors)
             .into_iter()
             .partition::<Vec<_>, _>(|collector| {
@@ -3406,7 +3430,7 @@ mod tests {
             Session::start_with_collectors(&failed_dir, &[], None).expect("failed session");
         failed_session.test_collector_cleanup_unconfirmed = true;
         let error = failed_session
-            .finish_ignoring_collector_failures(run)
+            .finish_ignoring_collector_failures(run.clone())
             .expect_err("unconfirmed cleanup is fatal");
         assert!(error.contains("collector cleanup is unconfirmed"));
         let failed: serde_json::Value =
@@ -3417,6 +3441,25 @@ mod tests {
         assert_eq!(failed["failure_reason"], "collector cleanup is unconfirmed");
         assert_eq!(failed["success"], false);
         assert_eq!(failed["process_success"], true);
+        #[cfg(target_os = "linux")]
+        {
+            let boundary_dir =
+                std::env::temp_dir().join(format!("asb-measure-boundary-{}", unix_ms()));
+            let mut boundary_session =
+                Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
+            boundary_session.boundary_channels_requested = true;
+            boundary_session.boundary_handshake_incomplete = true;
+            let error = boundary_session
+                .finish_ignoring_collector_failures(run.clone())
+                .unwrap_err();
+            assert!(error.contains("boundary handshake is incomplete"));
+            let failed: serde_json::Value =
+                serde_json::from_slice(&fs::read(boundary_dir.join("run.json")).unwrap()).unwrap();
+            assert_eq!(failed["status"], "failed");
+            assert_eq!(failed["failure_kind"], "collector_error");
+            assert_eq!(failed["success"], false);
+            let _ = fs::remove_dir_all(boundary_dir);
+        }
         let _ = fs::remove_dir_all(failed_dir);
         let _ = fs::remove_dir_all(dir);
     }

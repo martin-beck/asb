@@ -88,11 +88,14 @@ The dormant session-owned route can opt in before attachment to launch the
 normal Landlock and AppArmor helpers with control channels, retain their usual
 readiness checks and borrow those existing supervised producers for negotiation.
 The session retains their process, capture and output-lock ownership; the driver
-does not stop them. Synthetic tests cover readiness, custody and invalid
-selection. This route is not selected by benchmark execution and does not yet
-join agent boundaries, guarantee a complete final handshake, establish kernel
-quiescence, or provide turn attribution. Real-helper session integration and
-independent guest qualification remain required before activation.
+does not stop them. A session-owned guard marks both collector results incomplete
+unless the handshake completes and both channel EOFs are observed; ignored
+collector failures cannot convert that condition into a successful run.
+Synthetic tests cover readiness, custody, invalid selection and abandoned or
+failed handshakes. This route is not selected by benchmark execution and does
+not yet join agent boundaries, establish kernel quiescence, or provide turn
+attribution. Real-helper session integration and independent guest qualification
+remain required before activation.
 The test-only driver can also own supervised producer channels and exercise
 ordered requests, partial replies, half-close, EOF and producer settlement.
 Run the ignored `managed_real_landlock_coordinator_handshake` test only in a

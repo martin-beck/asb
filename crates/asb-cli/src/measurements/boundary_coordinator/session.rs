@@ -8,6 +8,36 @@ use std::collections::BTreeSet;
 use std::os::unix::net::UnixStream;
 
 #[cfg(target_os = "linux")]
+struct SessionBoundary<'a> {
+    driver: Driver<'a>,
+    incomplete: &'a mut bool,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> std::ops::Deref for SessionBoundary<'a> {
+    type Target = Driver<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.driver
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::ops::DerefMut for SessionBoundary<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.driver
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SessionBoundary<'_> {
+    fn drop(&mut self) {
+        if self.driver.completed_with_eof() {
+            *self.incomplete = false;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl Session {
     /// Select the real adapters' channel launch route before either attaches.
     /// This does not start synchronization or alter the normal run path.
@@ -32,6 +62,7 @@ impl Session {
             }
         }
         self.boundary_channels_requested = true;
+        self.boundary_handshake_incomplete = true;
         Ok(())
     }
 
@@ -42,10 +73,19 @@ impl Session {
         nonce: [u8; 16],
         requested: &[&str],
         cancel: UnixStream,
-    ) -> Result<Driver<'a>, &'static str> {
+    ) -> Result<SessionBoundary<'a>, &'static str> {
         if self.run_failed || self.run_finishing {
             return Err("session is not available for boundary negotiation");
         }
+        if !self.boundary_channels_requested || !self.boundary_handshake_incomplete {
+            return Err("session boundary handshake was not prepared or is already complete");
+        }
+        // A caller may not recover an earlier failed or abandoned attempt by
+        // starting a fresh coordinator against the same collector channels.
+        if self.boundary_handshake_attempted {
+            return Err("session boundary handshake was already attempted");
+        }
+        self.boundary_handshake_attempted = true;
         let names: BTreeSet<_> = requested.iter().copied().collect();
         if names != BTreeSet::from(["apparmor", "landlock"]) || names.len() != requested.len() {
             return Err("both distinct supported collectors are required");
@@ -73,8 +113,12 @@ impl Session {
             .filter(|collector| names.contains(collector.name.as_str()))
             .map(|collector| (collector.name.as_str(), &mut collector.producer))
             .collect();
-        Driver::with_borrowed_producers(nonce, producers, cancel)
-            .map_err(|_| "invalid boundary transport")
+        let driver = Driver::with_borrowed_producers(nonce, producers, cancel)
+            .map_err(|_| "invalid boundary transport")?;
+        Ok(SessionBoundary {
+            driver,
+            incomplete: &mut self.boundary_handshake_incomplete,
+        })
     }
 }
 
@@ -213,6 +257,7 @@ mod tests {
                 .unwrap();
         let mut session = session(&root);
         session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+        session.prepare_boundary_channels().unwrap();
         session.collectors.push(channel_collector(&root, &ADAPTER));
         session.collectors.push(channel_collector(&root, &APPARMOR));
         let ids = session
@@ -250,6 +295,7 @@ mod tests {
             assert_eq!(driver.close_producer_writes(), Status::Finished);
             assert_eq!(driver.await_producer_eof(), Status::Finished);
         }
+        assert!(!session.boundary_handshake_incomplete);
         assert_eq!(
             session
                 .collectors
@@ -281,14 +327,98 @@ mod tests {
                 .unwrap();
         let mut session = session(&root);
         session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+        session.prepare_boundary_channels().unwrap();
         session.collectors.push(collector(&root));
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        assert_eq!(
+            session
+                .boundary_driver(NONCE, &["landlock", "apparmor"], cancel)
+                .err(),
+            Some("collector adapter and producer record must each appear exactly once")
+        );
+        assert_eq!(session.collectors.len(), 1);
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn abandoned_boundary_handshake_invalidates_both_collector_results() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-session-abandoned-")
+                .unwrap();
+        let mut session = session(&root);
+        session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+        session.prepare_boundary_channels().unwrap();
+        session.collectors.push(channel_collector(&root, &ADAPTER));
+        session.collectors.push(channel_collector(&root, &APPARMOR));
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        drop(
+            session
+                .boundary_driver(NONCE, &["landlock", "apparmor"], cancel)
+                .unwrap(),
+        );
+        assert!(session.boundary_handshake_incomplete);
         let (cancel, _peer) = UnixStream::pair().unwrap();
         assert!(
             session
                 .boundary_driver(NONCE, &["landlock", "apparmor"], cancel)
                 .is_err()
         );
-        assert_eq!(session.collectors.len(), 1);
+        let error = session.stop_collector_processes(false).unwrap_err();
+        assert!(error.contains("boundary handshake is incomplete"));
+        assert!(session.incomplete_collectors.contains_key("landlock"));
+        assert!(session.incomplete_collectors.contains_key("apparmor"));
+        assert_eq!(session.stopped_collectors.len(), 2);
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_boundary_construction_and_unwind_cannot_clear_failure() {
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-session-unwind-")
+            .unwrap();
+        let mut session = session(&root);
+        session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+        session.prepare_boundary_channels().unwrap();
+        session.collectors.push(channel_collector(&root, &ADAPTER));
+        session.collectors.push(channel_collector(&root, &APPARMOR));
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        assert!(
+            session
+                .boundary_driver([0; 16], &["landlock", "apparmor"], cancel)
+                .is_err()
+        );
+        assert!(session.boundary_handshake_incomplete);
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        assert!(
+            session
+                .boundary_driver(NONCE, &["landlock", "apparmor"], cancel)
+                .is_err()
+        );
+        assert!(session.stop_collector_processes(false).is_err());
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-session-unwind-live-")
+                .unwrap();
+        let mut session = self::session(&root);
+        session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+        session.prepare_boundary_channels().unwrap();
+        session.collectors.push(channel_collector(&root, &ADAPTER));
+        session.collectors.push(channel_collector(&root, &APPARMOR));
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _driver = session
+                .boundary_driver(NONCE, &["landlock", "apparmor"], cancel)
+                .unwrap();
+            panic!("fixture unwind");
+        }));
+        assert!(unwind.is_err());
+        assert!(session.boundary_handshake_incomplete);
+        assert!(session.stop_collector_processes(false).is_err());
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -350,6 +480,7 @@ mod tests {
                 .unwrap();
         let mut session = session(&root);
         session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+        session.prepare_boundary_channels().unwrap();
         session.collectors.push(collector(&root));
         let second_root = root.join("second");
         std::fs::create_dir(&second_root).unwrap();
@@ -358,10 +489,11 @@ mod tests {
         second.adapter = &APPARMOR;
         session.collectors.push(second);
         let (cancel, _peer) = UnixStream::pair().unwrap();
-        assert!(
+        assert_eq!(
             session
                 .boundary_driver(NONCE, &["landlock", "apparmor"], cancel)
-                .is_err()
+                .err(),
+            Some("invalid boundary transport")
         );
         let (cancel, _peer) = UnixStream::pair().unwrap();
         assert!(
