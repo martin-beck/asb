@@ -183,15 +183,47 @@ impl Driver {
         producers: Vec<(&str, crate::measurements::Producer)>,
         cancel: UnixStream,
     ) -> io::Result<Self> {
-        let names = producers.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        Self::with_named_producers(
+            nonce,
+            producers
+                .into_iter()
+                .map(|(name, producer)| (name.to_owned(), producer))
+                .collect(),
+            cancel,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_named_producers(
+        nonce: [u8; 16],
+        producers: Vec<(String, crate::measurements::Producer)>,
+        cancel: UnixStream,
+    ) -> io::Result<Self> {
+        let names = producers
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
         let coordinator = Coordinator::new(nonce, &names)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         cancel.set_nonblocking(true)?;
+        Ok(Self::with_prevalidated_producers(
+            coordinator,
+            producers,
+            cancel,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_prevalidated_producers(
+        coordinator: Coordinator,
+        producers: Vec<(String, crate::measurements::Producer)>,
+        cancel: UnixStream,
+    ) -> Self {
         let peers = producers
             .into_iter()
             .map(|(name, producer)| {
                 (
-                    name.to_owned(),
+                    name,
                     Peer {
                         endpoint: Endpoint::Producer(producer),
                         incoming: [0; FRAME_BYTES],
@@ -201,13 +233,13 @@ impl Driver {
                 )
             })
             .collect();
-        Ok(Self {
+        Self {
             coordinator,
             peers,
             cancel,
             closing: false,
             eof_observed: false,
-        })
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -313,16 +345,56 @@ impl Driver {
     pub(super) fn stop_producers(
         &mut self,
     ) -> Vec<(String, crate::measurements::ProducerCompletion)> {
+        self.stop_producers_with_owner(None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn stop_producers_with_owner(
+        &mut self,
+        owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
+    ) -> Vec<(String, crate::measurements::ProducerCompletion)> {
+        let deadline = std::time::Instant::now()
+            + self
+                .peers
+                .values()
+                .filter_map(|peer| match &peer.endpoint {
+                    Endpoint::Producer(producer) => Some(producer.stop_budget()),
+                    Endpoint::Socket(_) => None,
+                })
+                .max()
+                .unwrap_or_default();
+        self.stop_producers_before(owner, deadline)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn stop_producers_before(
+        &mut self,
+        owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
+        deadline: std::time::Instant,
+    ) -> Vec<(String, crate::measurements::ProducerCompletion)> {
         if !self.eof_observed {
             self.coordinator.fail(Unavailable::MissingReceipt);
+        }
+        for peer in self.peers.values() {
+            if let Endpoint::Producer(producer) = &peer.endpoint {
+                producer.request_stop();
+            }
         }
         self.peers
             .iter_mut()
             .filter_map(|(name, peer)| match &mut peer.endpoint {
-                Endpoint::Producer(producer) => Some((name.clone(), producer.stop())),
+                Endpoint::Producer(producer) => Some((
+                    name.clone(),
+                    producer.stop_before_with_owner(deadline, owner.clone()),
+                )),
                 Endpoint::Socket(_) => None,
             })
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn status(&self) -> Status {
+        self.coordinator.status()
     }
 
     pub(super) fn request(&mut self, boundary: Boundary) -> Status {
@@ -916,11 +988,38 @@ pub(super) mod tests {
         let (mut driver, mut a, mut b, _cancel) = setup();
         request(&mut driver, &mut a, &mut b, begin);
         a.write_all(&encode(begin, Message::Observed)[..7]).unwrap();
-        drop(a);
+        // Forked fixture processes can temporarily inherit this socket.
+        // Half-close guarantees EOF even if an inherited copy remains open.
+        a.shutdown(std::net::Shutdown::Write).unwrap();
+        #[cfg(target_os = "linux")]
+        let _watchdog = FixtureWatchdog::start(_cancel, Duration::from_secs(5));
+        let mut status = driver.drive();
+        while matches!(status, Status::Pending { .. }) {
+            status = driver.drive();
+        }
+        assert_eq!(status, Status::Unavailable(Unavailable::MissingReceipt));
         assert_eq!(
             driver.drive(),
             Status::Unavailable(Unavailable::MissingReceipt)
         );
+    }
+
+    #[test]
+    fn partial_frame_on_open_socket_remains_pending_until_completed() {
+        let begin = boundary(1, 1, BoundaryKind::Begin);
+        let (mut driver, mut a, mut b, _cancel) = setup();
+        request(&mut driver, &mut a, &mut b, begin);
+        let ack = encode(begin, Message::Observed);
+        #[cfg(target_os = "linux")]
+        let _watchdog = FixtureWatchdog::start(_cancel, Duration::from_secs(5));
+        a.write_all(&ack[..7]).unwrap();
+        assert!(matches!(driver.drive(), Status::Pending { .. }));
+        a.write_all(&ack[7..]).unwrap();
+        b.write_all(&ack).unwrap();
+        while matches!(driver.coordinator.status(), Status::Pending { .. }) {
+            driver.drive();
+        }
+        assert_eq!(driver.coordinator.status(), Status::Ready);
     }
 
     #[test]
