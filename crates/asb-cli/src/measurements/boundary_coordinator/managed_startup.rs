@@ -112,6 +112,13 @@ struct ManagedAttempt {
     settled: bool,
 }
 
+struct Settlement {
+    // Protocol closure and producer custody are independent evidence. A caller
+    // must inspect both before claiming a complete collector result.
+    protocol: Status,
+    producers: Vec<(String, ProducerCompletion)>,
+}
+
 impl ManagedAttempt {
     fn request(&mut self, boundary: Boundary) -> Status {
         self.driver.request(boundary)
@@ -119,18 +126,27 @@ impl ManagedAttempt {
     fn drive(&mut self) -> Status {
         self.driver.drive()
     }
-    fn close_writes(&mut self) -> Status {
-        self.driver.close_producer_writes()
+    fn close_writes(&mut self) -> Result<(), Status> {
+        match self.driver.close_producer_writes() {
+            Status::Finished => Ok(()),
+            status => Err(status),
+        }
     }
-    fn await_eof(&mut self) -> Status {
-        self.driver.await_producer_eof()
+    fn await_eof(&mut self) -> Result<(), Status> {
+        match self.driver.await_producer_eof() {
+            Status::Finished => Ok(()),
+            status => Err(status),
+        }
     }
-    fn stop(&mut self) -> Vec<(String, ProducerCompletion)> {
-        let completions = self
+    fn stop(&mut self) -> Settlement {
+        let producers = self
             .driver
             .stop_producers_with_owner(Some(Arc::clone(&self.owner)));
         self.settled = true;
-        completions
+        Settlement {
+            protocol: self.driver.status(),
+            producers,
+        }
     }
 }
 
@@ -231,10 +247,15 @@ mod tests {
             attempt.drive(),
             Status::Unavailable(super::super::Unavailable::Cancelled)
         );
-        let completions = attempt.stop();
-        assert_eq!(completions.len(), 2);
+        let outcome = attempt.stop();
+        assert_eq!(
+            outcome.protocol,
+            Status::Unavailable(super::super::Unavailable::Cancelled)
+        );
+        assert_eq!(outcome.producers.len(), 2);
         assert!(
-            completions
+            outcome
+                .producers
                 .iter()
                 .all(|(_, c)| c.guardian_cleanup_confirmed == Some(true))
         );
@@ -269,15 +290,92 @@ mod tests {
             }
             assert_eq!(state, Status::Ready);
         }
-        assert_eq!(attempt.close_writes(), Status::Finished);
-        assert_eq!(attempt.await_eof(), Status::Finished);
-        let completions = attempt.stop();
-        assert_eq!(completions.len(), 2);
+        assert_eq!(attempt.close_writes(), Ok(()));
+        assert_eq!(attempt.await_eof(), Ok(()));
+        let outcome = attempt.stop();
+        assert_eq!(outcome.protocol, Status::Finished);
+        assert_eq!(outcome.producers.len(), 2);
         assert!(
-            completions
+            outcome
+                .producers
                 .iter()
                 .all(|(_, c)| c.capture_complete && c.guardian_cleanup_confirmed == Some(true))
         );
+    }
+
+    fn ready_to_close(script: &str) -> (ManagedAttempt, UnixStream) {
+        use super::super::BoundaryKind;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-managed-terminal-status-",
+        )
+        .unwrap();
+        let mut startup = Startup::new(owner(&root));
+        add_helper(&mut startup, &root, "landlock", script);
+        add_helper(&mut startup, &root, "apparmor", script);
+        let (cancel, peer) = UnixStream::pair().unwrap();
+        let mut attempt = startup.into_driver([1; 16], cancel).unwrap();
+        for (sequence, kind) in [(1, BoundaryKind::Begin), (2, BoundaryKind::End)] {
+            let mut state = attempt.request(Boundary {
+                nonce: [1; 16],
+                sequence,
+                turn: 1,
+                kind,
+            });
+            while matches!(state, Status::Pending { .. }) {
+                state = attempt.drive();
+            }
+            assert_eq!(state, Status::Ready);
+        }
+        assert_eq!(attempt.close_writes(), Ok(()));
+        (attempt, peer)
+    }
+
+    const EOF_HELPER: &str = "import os,sys,time\nf=int(sys.argv[-1]);print('READY',flush=True)\nfor _ in range(2):\n b=b''\n while len(b)<40:\n  p=os.read(f,40-len(b))\n  if not p: sys.exit(2)\n  b+=p\n b=bytearray(b);b[5]=2;os.write(f,b)\nassert os.read(f,1)==b''\nwhile True: time.sleep(1)";
+
+    #[test]
+    fn settlement_without_eof_reports_missing_receipt() {
+        let (mut attempt, _peer) = ready_to_close(EOF_HELPER);
+        let outcome = attempt.stop();
+        assert_eq!(
+            outcome.protocol,
+            Status::Unavailable(super::super::Unavailable::MissingReceipt)
+        );
+        assert_eq!(outcome.producers.len(), 2);
+    }
+
+    #[test]
+    fn cancellation_during_eof_is_preserved_in_settlement() {
+        let (mut attempt, mut peer) = ready_to_close(EOF_HELPER);
+        peer.write_all(&[1]).unwrap();
+        assert_eq!(
+            attempt.await_eof(),
+            Err(Status::Unavailable(super::super::Unavailable::Cancelled))
+        );
+        let outcome = attempt.stop();
+        assert_eq!(
+            outcome.protocol,
+            Status::Unavailable(super::super::Unavailable::Cancelled)
+        );
+        assert_eq!(outcome.producers.len(), 2);
+    }
+
+    #[test]
+    fn extra_data_before_eof_is_preserved_in_settlement() {
+        let script = "import os,sys,time\nf=int(sys.argv[-1]);print('READY',flush=True)\nfor _ in range(2):\n b=b''\n while len(b)<40:\n  p=os.read(f,40-len(b))\n  if not p: sys.exit(2)\n  b+=p\n b=bytearray(b);b[5]=2;os.write(f,b)\nassert os.read(f,1)==b''\nos.write(f,b'X')\nos.close(f)\nwhile True: time.sleep(1)";
+        let (mut attempt, _peer) = ready_to_close(script);
+        assert_eq!(
+            attempt.await_eof(),
+            Err(Status::Unavailable(
+                super::super::Unavailable::UnexpectedReceipt
+            ))
+        );
+        let outcome = attempt.stop();
+        assert_eq!(
+            outcome.protocol,
+            Status::Unavailable(super::super::Unavailable::UnexpectedReceipt)
+        );
+        assert_eq!(outcome.producers.len(), 2);
     }
 
     #[test]

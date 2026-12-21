@@ -383,6 +383,11 @@ impl Driver {
             .collect()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn status(&self) -> Status {
+        self.coordinator.status()
+    }
+
     pub(super) fn request(&mut self, boundary: Boundary) -> Status {
         let status = self.coordinator.request(boundary);
         if matches!(status, Status::Pending { .. }) {
