@@ -74,6 +74,55 @@ impl FixtureChild {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct CombinedFixtureChild {
+    gate: crate::process_gate::ManagedGate,
+    principal: u32,
+    unconfirmed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl CombinedFixtureChild {
+    fn new(
+        launch: &crate::launch::ProcessLaunch,
+        configure: impl FnOnce(&mut Command),
+        unconfirmed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> io::Result<Self> {
+        let runtime = crate::measurements::snapshot::runtime()?;
+        let (mut command, route) = launch.native(Some(&runtime));
+        configure(&mut command);
+        let mut gate = crate::process_gate::Admission::with_measured_principal_control(
+            route.validate_gate(&mut command)?,
+        )?
+        .spawn()?;
+        let principal = gate.start_measured_principal()?;
+        gate.resume_measured_principal(principal)?;
+        Ok(Self {
+            gate,
+            principal,
+            unconfirmed,
+        })
+    }
+
+    fn cleanup(&mut self, timeout: Duration) -> io::Result<()> {
+        match self.gate.stop_until(Instant::now() + timeout) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.unconfirmed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CombinedFixtureChild {
+    fn drop(&mut self) {
+        let _ = self.cleanup(Duration::from_secs(2));
+    }
+}
+
 impl Drop for FixtureChild {
     fn drop(&mut self) {
         let mut child = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -176,6 +225,350 @@ fn accept_child(
             return Err(io::Error::last_os_error());
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)] // Poll is a bounded fail-safe, never a boundary receipt.
+fn accept_combined(
+    listener: &UnixListener,
+    child: &mut CombinedFixtureChild,
+) -> io::Result<UnixStream> {
+    listener.set_nonblocking(true)?;
+    let deadline = Instant::now() + FIXTURE_TIMEOUT;
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => return Ok(socket),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+        if let Some(status) = child.gate.try_wait()? {
+            return Err(io::Error::other(format!(
+                "Pi fixture exited before connecting: {status}"
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut fd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: fd is initialized and its listener remains alive during poll.
+        let result = unsafe {
+            libc::poll(
+                &mut fd,
+                1,
+                remaining.min(Duration::from_millis(100)).as_millis().max(1) as i32,
+            )
+        };
+        if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err(io::Error::last_os_error());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires installed Pi, both real helpers and BPF objects in a disposable KVM guest"]
+#[allow(unsafe_code)] // A nonblocking poll checks the fixture control pipe.
+fn installed_pi_and_real_dual_collector_handshake() {
+    let unconfirmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        installed_pi_and_real_dual_collector_handshake_inner(Arc::clone(&unconfirmed));
+    }));
+    assert!(
+        !unconfirmed.load(std::sync::atomic::Ordering::Acquire),
+        "Pi fixture tree cleanup is unconfirmed; guardian custody retained"
+    );
+    if let Err(failure) = result {
+        std::panic::resume_unwind(failure);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn installed_pi_and_real_dual_collector_handshake_inner(
+    unconfirmed: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use crate::measurements::producer::{Policy, command};
+    use std::fs::File;
+
+    let evidence = PathBuf::from(std::env::var_os("ASB_TEST_COLLECTOR_FIXTURE_ROOT").unwrap())
+        .join(format!("pi-dual-{}", std::process::id()));
+    std::fs::create_dir(&evidence).unwrap();
+    let fifo = evidence.join("tool-fifo");
+    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the C string is terminated and the owned fixture path is new.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let socket_root = FixtureRoot::new(&std::env::temp_dir()).unwrap();
+    let listener = UnixListener::bind(socket_root.socket()).unwrap();
+    let fixture = std::env::var_os("ASB_TEST_PI_DUAL_FIXTURE").map_or_else(
+        || {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/pi_sdk_dual_collector_fixture.mjs")
+        },
+        PathBuf::from,
+    );
+    let node = std::env::var_os("ASB_TEST_NODE").unwrap_or_else(|| "node".into());
+    let mut pi_launch = crate::launch::ProcessLaunch::new(node);
+    pi_launch
+        .arg(fixture)
+        .arg(&evidence)
+        .arg(socket_root.socket())
+        .arg(std::env::var_os("ASB_TEST_PI_INDEX").unwrap());
+    let mut child = CombinedFixtureChild::new(
+        &pi_launch,
+        |command| {
+            command
+                .env("HOME", &evidence)
+                .env("PI_SKIP_VERSION_CHECK", "1")
+                .env("ASB_FIXTURE_IDENTITY", evidence.join("tool-identity"))
+                .env("ASB_FIXTURE_FIFO", &fifo)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(File::create(evidence.join("pi.stderr")).unwrap());
+        },
+        unconfirmed,
+    )
+    .unwrap();
+    let mut input = child.gate.take_stdin().unwrap();
+    let mut output = BufReader::new(child.gate.take_stdout().unwrap());
+    let root_pid = child.principal;
+    let root_identity = (
+        root_pid,
+        super::transport::tests::fixture_start_ticks(root_pid).unwrap(),
+    );
+    let (cancel, cancel_peer) = UnixStream::pair().unwrap();
+    let _watchdog =
+        super::transport::tests::FixtureWatchdog::start(cancel_peer, Duration::from_secs(120));
+    let line = |child: &mut CombinedFixtureChild,
+                output: &mut BufReader<std::process::ChildStdout>| {
+        super::transport::tests::fixture_line_with(
+            || child.gate.try_wait(),
+            output,
+            FIXTURE_TIMEOUT,
+        )
+        .unwrap()
+    };
+    eprintln!("Pi dual collector evidence: {}", evidence.display());
+    assert_eq!(line(&mut child, &mut output).trim(), "READY");
+    let runtime = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let mut producers = Vec::new();
+    for (name, helper_var, object_var) in [
+        (
+            "landlock",
+            "ASB_TEST_LANDLOCK_HELPER",
+            "ASB_TEST_LANDLOCK_OBJECT",
+        ),
+        (
+            "apparmor",
+            "ASB_TEST_APPARMOR_HELPER",
+            "ASB_TEST_APPARMOR_OBJECT",
+        ),
+    ] {
+        let helper = PathBuf::from(std::env::var_os(helper_var).unwrap());
+        let object = PathBuf::from(std::env::var_os(object_var).unwrap());
+        let mut launch = if std::env::var_os("ASB_TEST_LANDLOCK_DIRECT").is_some() {
+            crate::launch::ProcessLaunch::new(&runtime)
+        } else {
+            let mut launch = crate::launch::ProcessLaunch::new("sudo");
+            launch.arg("-n").arg("--").arg(&runtime);
+            launch
+        };
+        launch
+            .arg("__asb-collector-channel")
+            .arg(&helper)
+            .arg(&object)
+            .arg(root_pid.to_string());
+        let (mut cmd, route) = command(&mut launch).unwrap();
+        let producer = crate::measurements::Producer::spawn_with_owned_channel(
+            &mut cmd,
+            route,
+            Policy {
+                stream_bytes: 8 * 1024 * 1024,
+                graceful: Some(Duration::from_secs(5)),
+            },
+            [
+                File::create(evidence.join(format!("{name}.stdout"))).unwrap(),
+                File::create(evidence.join(format!("{name}.stderr"))).unwrap(),
+            ],
+            None,
+            Some(Duration::from_secs(20)),
+            &helper,
+        )
+        .unwrap();
+        assert_eq!(
+            super::transport::tests::fixture_start_ticks(root_pid).unwrap(),
+            root_identity.1,
+            "Pi principal identity changed during collector attachment"
+        );
+        producers.push((name, producer));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for (name, count) in [("landlock", 33), ("apparmor", 82)] {
+        let path = evidence.join(format!("{name}.stdout"));
+        while !std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= 32 + count * 40) {
+            assert!(
+                Instant::now() < deadline,
+                "{name} startup receipts unavailable"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let prefix = std::fs::read(path).unwrap();
+        let ready = if name == "landlock" {
+            crate::collectors::adapters::landlock::implementation::boundary_fixture_ready(&prefix)
+        } else {
+            crate::collectors::adapters::apparmor::boundary_fixture_ready(&prefix)
+        };
+        assert!(ready.unwrap(), "{name} startup receipts incomplete");
+    }
+    let mut driver = Driver::with_producers([7; 16], producers, cancel).unwrap();
+    writeln!(input, "START").unwrap();
+    input.flush().unwrap();
+    let mut controlled_child = None;
+    for sequence in 1u64..=4 {
+        let mut client = accept_combined(&listener, &mut child)
+            .unwrap_or_else(|error| panic!("boundary {sequence} connection failed: {error}"));
+        client.set_read_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
+        client.set_write_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
+        let mut frame = [0; FRAME_BYTES];
+        client.read_exact(&mut frame).unwrap();
+        let mut end = [0];
+        assert_eq!(client.read(&mut end).unwrap(), 0);
+        let (boundary, message) = decode(&frame).unwrap();
+        assert_eq!(message, Message::Request);
+        assert_eq!(boundary.sequence, sequence);
+        assert_eq!(boundary.turn, sequence.div_ceil(2));
+        assert_eq!(
+            boundary.kind,
+            if sequence % 2 == 1 {
+                BoundaryKind::Begin
+            } else {
+                BoundaryKind::End
+            }
+        );
+        assert!(matches!(driver.request(boundary), Status::Pending { .. }));
+        loop {
+            match driver.drive() {
+                Status::Pending { .. } => continue,
+                status => {
+                    assert_eq!(status, Status::Ready);
+                    break;
+                }
+            }
+        }
+        client
+            .write_all(&encode(boundary, Message::Observed))
+            .unwrap();
+        drop(client);
+        if sequence == 1 || sequence == 3 {
+            assert_eq!(
+                line(&mut child, &mut output).trim(),
+                format!("REQUEST {}", sequence.div_ceil(2))
+            );
+        }
+        if sequence == 1 {
+            let deadline = Instant::now() + FIXTURE_TIMEOUT;
+            let identity_path = evidence.join("tool-identity");
+            while !identity_path.exists() {
+                assert!(
+                    child.gate.try_wait().unwrap().is_none(),
+                    "Pi exited before its tool launched"
+                );
+                assert!(Instant::now() < deadline, "Pi tool identity unavailable");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let identity = std::fs::read_to_string(identity_path).unwrap();
+            let mut identity = identity.split_whitespace();
+            let pid: u32 = identity.next().unwrap().parse().unwrap();
+            let parent: u32 = identity.next().unwrap().parse().unwrap();
+            assert!(
+                identity.next().is_none(),
+                "unexpected Pi tool identity fields"
+            );
+            assert_eq!(parent, root_pid, "Pi tool was not a direct child");
+            controlled_child = Some((
+                pid,
+                super::transport::tests::fixture_start_ticks(pid).unwrap(),
+            ));
+            // FIFO admission waits for the shell's reader; the deadline only fails stalls.
+            use std::os::unix::fs::OpenOptionsExt;
+            let deadline = Instant::now() + FIXTURE_TIMEOUT;
+            let mut writer = loop {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                {
+                    Ok(writer) => break writer,
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                        assert!(
+                            child.gate.try_wait().unwrap().is_none(),
+                            "Pi exited before its FIFO read"
+                        );
+                        assert!(Instant::now() < deadline, "Pi tool FIFO reader unavailable");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("cannot open Pi tool FIFO: {error}"),
+                }
+            };
+            writeln!(writer, "continue").unwrap();
+        }
+    }
+    assert_eq!(line(&mut child, &mut output).trim(), "RESULT 2 2");
+    assert_eq!(driver.close_producer_writes(), Status::Finished);
+    assert_eq!(driver.await_producer_eof(), Status::Finished);
+    for (name, completion) in driver.stop_producers() {
+        assert!(
+            completion.capture_complete,
+            "{name}: {:?}",
+            completion.error
+        );
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+        assert!(completion.exit.is_some_and(|status| status.success()));
+    }
+    writeln!(input, "EXIT").unwrap();
+    input.flush().unwrap();
+    drop(input);
+    let deadline = Instant::now() + FIXTURE_TIMEOUT;
+    loop {
+        if let Some(status) = child.gate.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Pi fixture exit deadline exceeded"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    child.cleanup(Duration::from_secs(2)).unwrap();
+    let children = [controlled_child.unwrap()];
+    let landlock = std::fs::read(evidence.join("landlock.stdout")).unwrap();
+    crate::measurements::producer::tests::validate_landlock_fixture_capture(&landlock).unwrap();
+    let landlock_events =
+        crate::collectors::adapters::landlock::implementation::validate_boundary_fixture(
+            &landlock, &children,
+        )
+        .unwrap();
+    let apparmor = std::fs::read(evidence.join("apparmor.stdout")).unwrap();
+    let apparmor_events = crate::collectors::adapters::apparmor::validate_boundary_fixture(
+        &apparmor,
+        root_identity,
+        &children,
+    )
+    .unwrap();
+    eprintln!(
+        "root={root_identity:?} children={children:?} landlock_events={landlock_events} apparmor_events={apparmor_events}"
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -429,6 +822,70 @@ fn watchdog_stops_stalled_child_and_signals_driver() {
     assert_eq!(driver.read(&mut byte).unwrap(), 0);
     assert!(!child.wait().unwrap().success());
     drop(watchdog);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(unsafe_code)] // Create a private FIFO for the blocked-descendant fixture.
+fn combined_fixture_child_failure_and_stall_cleanup() {
+    let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-child-").unwrap();
+    let pid_path = root.join("child-pid");
+    let fifo = root.join("blocked-fifo");
+    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the C string is terminated and the owned fixture path is new.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let mut launch = crate::launch::ProcessLaunch::new("python3");
+    launch.arg("-I").arg("-S").arg("-c").arg(
+        "import os,subprocess,sys,time\np=subprocess.Popen(['sh','-c','exec cat < \"$1\"','sh',sys.argv[2]])\ntmp=sys.argv[1]+'.tmp'\nwith open(tmp,'w') as f: f.write(str(p.pid))\nos.replace(tmp,sys.argv[1])\nwhile True: time.sleep(1)",
+    ).arg(&pid_path).arg(&fifo);
+    let unconfirmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let child = CombinedFixtureChild::new(
+        &launch,
+        |command| {
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+        },
+        Arc::clone(&unconfirmed),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pid_path.exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let pid: u32 = std::fs::read_to_string(&pid_path).unwrap().parse().unwrap();
+    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+    use std::os::unix::fs::OpenOptionsExt;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let _writer = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+        {
+            Ok(writer) => break writer,
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "blocked descendant did not open FIFO"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("cannot open fixture FIFO: {error}"),
+        }
+    };
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _owned = child;
+        panic!("forced fixture failure");
+    }));
+    assert!(unwind.is_err());
+    assert!(!unconfirmed.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    std::fs::remove_file(pid_path).unwrap();
+    std::fs::remove_file(fifo).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 
 #[test]

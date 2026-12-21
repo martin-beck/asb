@@ -370,6 +370,7 @@ pub(crate) fn verify_report_details_and_qualification(
             29 => "security_capset",
             30 => "security_mmap_addr",
             31 => "security_vm_enough_memory_mm",
+            32 => "copy_namespaces",
             _ => "",
         };
         if receipt.generic_dispatcher != 0 {
@@ -432,6 +433,7 @@ pub(crate) fn verify_report_details_and_qualification(
                         29 => "security_capset",
                         30 => "security_mmap_addr",
                         31 => "security_vm_enough_memory_mm",
+                        32 => "copy_namespaces",
                         _ => unreachable!("validated fallback receipt"),
                     }
                     .to_owned()

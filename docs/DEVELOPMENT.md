@@ -91,6 +91,15 @@ unknown and failed outcomes without using time for coordination. Run
 It uses a fake SDK and fake collectors, not installed Pi or real helpers; it
 does not establish callback quiescence, causal ownership or complete capture.
 
+The ignored `installed_pi_and_real_dual_collector_handshake` joins an installed
+Pi SDK and loopback mock to the coordinator and both real collector helpers in
+a disposable BPF-capable guest. Set `ASB_TEST_PI_INDEX`, `ASB_TEST_NODE`, the
+helper and object variables, and `ASB_TEST_COLLECTOR_FIXTURE_ROOT`; the latter
+retains raw captures and the Pi stderr. It checks matching begin/end receipts,
+capture completion and the process identity of Pi's built-in bash tool observed
+by both helpers. Neither a receipt nor this test proves kernel quiescence or
+complete causal attribution; the tool executes between two model turns.
+
 Pi turn-operation evidence includes bounded aggregate proxy-join diagnostics:
 key availability, input and duplicate counts, and assigned totals. It contains
 no key, provider ID, join digest, prompt, or tool input. These counters diagnose
