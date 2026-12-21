@@ -254,6 +254,10 @@ fn installed_pi_and_real_dual_collector_handshake() {
     let evidence = PathBuf::from(std::env::var_os("ASB_TEST_COLLECTOR_FIXTURE_ROOT").unwrap())
         .join(format!("pi-dual-{}", std::process::id()));
     std::fs::create_dir(&evidence).unwrap();
+    let fifo = evidence.join("tool-fifo");
+    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the C string is terminated and the owned fixture path is new.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
     let socket_root = FixtureRoot(
         crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-dual-").unwrap(),
     );
@@ -274,6 +278,9 @@ fn installed_pi_and_real_dual_collector_handshake() {
         .arg(std::env::var_os("ASB_TEST_PI_INDEX").unwrap())
         .env("HOME", &evidence)
         .env("PI_SKIP_VERSION_CHECK", "1")
+        .env("ASB_FIXTURE_PID", evidence.join("tool-pid"))
+        .env("ASB_FIXTURE_PARENT", evidence.join("tool-parent"))
+        .env("ASB_FIXTURE_FIFO", &fifo)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(File::create(evidence.join("pi.stderr")).unwrap());
@@ -370,7 +377,7 @@ fn installed_pi_and_real_dual_collector_handshake() {
     writeln!(input, "START").unwrap();
     input.flush().unwrap();
     let mut controlled_child = None;
-    for sequence in 1..=2 {
+    for sequence in 1u64..=4 {
         let mut client = accept_combined(&listener, child.child()).unwrap();
         client.set_read_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
         client.set_write_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
@@ -381,10 +388,10 @@ fn installed_pi_and_real_dual_collector_handshake() {
         let (boundary, message) = decode(&frame).unwrap();
         assert_eq!(message, Message::Request);
         assert_eq!(boundary.sequence, sequence);
-        assert_eq!(boundary.turn, 1);
+        assert_eq!(boundary.turn, sequence.div_ceil(2));
         assert_eq!(
             boundary.kind,
-            if sequence == 1 {
+            if sequence % 2 == 1 {
                 BoundaryKind::Begin
             } else {
                 BoundaryKind::End
@@ -417,23 +424,64 @@ fn installed_pi_and_real_dual_collector_handshake() {
             .write_all(&encode(boundary, Message::Observed))
             .unwrap();
         drop(client);
-        if sequence == 1 {
-            assert_eq!(line(&mut child, &mut output).trim(), "REQUEST");
-            let pid = line(&mut child, &mut output)
-                .trim()
-                .strip_prefix("CHILD ")
+        if sequence == 1 || sequence == 3 {
+            assert_eq!(
+                line(&mut child, &mut output).trim(),
+                format!("REQUEST {}", sequence.div_ceil(2))
+            );
+        }
+        if sequence == 2 {
+            let deadline = Instant::now() + FIXTURE_TIMEOUT;
+            let pid_path = evidence.join("tool-pid");
+            let parent_path = evidence.join("tool-parent");
+            while !pid_path.exists() || !parent_path.exists() {
+                assert!(
+                    child.child().try_wait().unwrap().is_none(),
+                    "Pi exited before its tool launched"
+                );
+                assert!(Instant::now() < deadline, "Pi tool identity unavailable");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let pid: u32 = std::fs::read_to_string(pid_path)
                 .unwrap()
+                .trim()
                 .parse()
                 .unwrap();
+            let parent: u32 = std::fs::read_to_string(parent_path)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(parent, root_pid, "Pi tool was not a direct child");
             controlled_child = Some((
                 pid,
                 super::transport::tests::fixture_start_ticks(pid).unwrap(),
             ));
-            writeln!(input, "CONTINUE").unwrap();
-            input.flush().unwrap();
+            // FIFO admission waits for the shell's reader; the deadline only fails stalls.
+            use std::os::unix::fs::OpenOptionsExt;
+            let deadline = Instant::now() + FIXTURE_TIMEOUT;
+            let mut writer = loop {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                {
+                    Ok(writer) => break writer,
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                        assert!(
+                            child.child().try_wait().unwrap().is_none(),
+                            "Pi exited before its FIFO read"
+                        );
+                        assert!(Instant::now() < deadline, "Pi tool FIFO reader unavailable");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("cannot open Pi tool FIFO: {error}"),
+                }
+            };
+            writeln!(writer, "continue").unwrap();
         }
     }
-    assert_eq!(line(&mut child, &mut output).trim(), "RESULT 1 1");
+    assert_eq!(line(&mut child, &mut output).trim(), "RESULT 2 2");
     assert_eq!(driver.close_producer_writes(), Status::Finished);
     assert_eq!(driver.await_producer_eof(), Status::Finished);
     for (name, completion) in driver.stop_producers() {
