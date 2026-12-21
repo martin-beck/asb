@@ -205,6 +205,8 @@ fn compatible_turn_event(actual: Option<Value>, expected: Value) -> bool {
 pub(crate) struct ReportVerification {
     pub status: &'static str,
     pub classification_complete: bool,
+    pub raw_capture_bound: bool,
+    pub turn_clock_reconciled: bool,
 }
 
 #[cfg(test)]
@@ -243,6 +245,8 @@ pub(crate) fn verify_report_details_and_qualification(
         return Ok(ReportVerification {
             status: "raw-capture-unavailable",
             classification_complete: false,
+            raw_capture_bound: false,
+            turn_clock_reconciled: false,
         });
     };
     let inventory = inventory::Inventory::bundled()?;
@@ -470,6 +474,8 @@ pub(crate) fn verify_report_details_and_qualification(
                 "sigio-classifier-unverifiable"
             },
             classification_complete,
+            raw_capture_bound: analysis.get("raw_capture_sha256").is_some(),
+            turn_clock_reconciled: false,
         });
     };
     let expected_classification =
@@ -533,6 +539,8 @@ pub(crate) fn verify_report_details_and_qualification(
                     "sigio-classifier-unverifiable"
                 },
                 classification_complete,
+                raw_capture_bound: analysis.get("raw_capture_sha256").is_some(),
+                turn_clock_reconciled: false,
             })
         }
     };
@@ -768,6 +776,8 @@ pub(crate) fn verify_report_details_and_qualification(
             "legacy-unbound"
         },
         classification_complete,
+        raw_capture_bound: analysis.get("raw_capture_sha256").is_some(),
+        turn_clock_reconciled: true,
     })
 }
 
@@ -1237,6 +1247,8 @@ mod tests {
             verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
         assert_eq!(verified.status, "sigio-classifier-unverifiable");
         assert!(!verified.classification_complete);
+        assert!(!verified.raw_capture_bound);
+        assert!(verified.turn_clock_reconciled);
 
         // The raw capture is identical under both generations. A rewritten
         // historical partition must never acquire verified status by flipping
@@ -1288,6 +1300,8 @@ mod tests {
             verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
         assert_eq!(verified.status, "sigio-classifier-unverifiable");
         assert!(!verified.classification_complete);
+        assert!(verified.raw_capture_bound);
+        assert!(verified.turn_clock_reconciled);
         let qualification = json!({"complete":false,"count_scope":"classified-candidate-subset"});
         document["collectors"]["landlock"]["source_evidence"]["classification"] =
             qualification.clone();

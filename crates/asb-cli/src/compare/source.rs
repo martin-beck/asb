@@ -1851,7 +1851,8 @@ pub(super) fn load_collectors(
         );
         documents.insert(
             "landlock-raw-verification".into(),
-            serde_json::json!({"status":status,"classification_complete":verification.classification_complete}),
+            serde_json::json!({"status":status,"classification_complete":verification.classification_complete,
+                "raw_capture_bound":verification.raw_capture_bound,"turn_clock_reconciled":verification.turn_clock_reconciled}),
         );
         documents.insert(
             "landlock-effective-qualification".into(),

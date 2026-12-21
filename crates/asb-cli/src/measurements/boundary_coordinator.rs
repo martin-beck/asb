@@ -9,6 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 mod epoch_bridge;
+#[cfg(all(test, unix))]
+mod pi_integration;
 #[cfg(unix)]
 mod session;
 #[cfg(unix)]
