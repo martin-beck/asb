@@ -10,10 +10,10 @@ function render(search, page) {
   const rawCrossing = {dataset: {turns: '1,2', phaseTurns: '1,2', unassigned: 'true', phaseUnassigned: 'true', audit: 'true'}};
   const edge = {dataset: {turns: '', phaseTurns: '1', unassigned: 'true', phaseUnassigned: 'false', audit: 'true'}};
   const unavailable = {dataset: {turns: '', phaseTurns: '', unassigned: 'true', phaseUnassigned: 'true', audit: 'false'}};
-  rawCrossing.dataset.allocatedTurns = '1,2'; rawCrossing.dataset.allocatedUnassigned = 'true';
-  edge.dataset.allocatedTurns = '1'; edge.dataset.allocatedUnassigned = 'false';
-  unavailable.dataset.allocatedTurns = ''; unavailable.dataset.allocatedUnassigned = 'true';
-  const gap = {dataset: {turns: '', phaseTurns: '', allocatedTurns: '1', unassigned: 'true', phaseUnassigned: 'true', allocatedUnassigned: 'false', audit: 'false'}};
+  rawCrossing.dataset.allocatedTurns = ''; rawCrossing.dataset.allocatedUnassignedTurns = '1,2'; rawCrossing.dataset.allocatedUnassigned = 'true';
+  edge.dataset.allocatedTurns = '1'; edge.dataset.allocatedUnassignedTurns = ''; edge.dataset.allocatedUnassigned = 'false';
+  unavailable.dataset.allocatedTurns = ''; unavailable.dataset.allocatedUnassignedTurns = ''; unavailable.dataset.allocatedUnassigned = 'true';
+  const gap = {dataset: {turns: '', phaseTurns: '', allocatedTurns: '1', allocatedUnassignedTurns: '', unassigned: 'true', phaseUnassigned: 'true', allocatedUnassigned: 'false', audit: 'false'}};
   const rows = [rawCrossing, edge, unavailable, gap];
   const pageRow = {
     dataset: {turns: '1,2', auditTurns: '1,2', unassignedTurns: '1,2', unassignedAuditTurns: '1,2',
@@ -64,8 +64,16 @@ assert.equal(state.pageRow.hidden, true);
 state = render('?window=invalid', false);
 assert.equal(state.controls['window-filter'].value, 'raw');
 state = render('?window=allocated&turn=1', false);
-assert.deepEqual(state.rows.map(row => row.hidden), [false, false, true, false]);
+assert.deepEqual(state.rows.map(row => row.hidden), [true, false, true, false]);
 assert.match(state.link.href, /window=allocated/);
 state.controls['unassigned-filter'].checked = true;
 state.controls['unassigned-filter'].change();
 assert.deepEqual(state.rows.map(row => row.hidden), [false, true, true, true]);
+state = render('?window=allocated&turn=2', true);
+state.pageRow.dataset.allocatedTurns = '1';
+state.pageRow.dataset.allocatedUnassignedTurns = '1,2';
+state.controls['turn-filter'].input();
+assert.equal(state.pageRow.hidden, true);
+state.controls['unassigned-filter'].checked = true;
+state.controls['unassigned-filter'].change();
+assert.equal(state.pageRow.hidden, false);

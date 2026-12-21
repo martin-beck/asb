@@ -11,6 +11,84 @@ use std::{
 mod detail;
 mod protocol;
 
+#[cfg(test)]
+pub(crate) fn boundary_fixture_ready(capture: &[u8]) -> Result<bool, String> {
+    protocol::ready(capture)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_boundary_fixture(
+    capture: &[u8],
+    root: (u32, u64),
+    children: &[(u32, u64)],
+) -> Result<u64, String> {
+    let mut observed = std::collections::BTreeSet::new();
+    let stream = protocol::decode_reader_events(capture, |event| {
+        observed.insert((event.pid, event.start_ticks));
+        Ok(())
+    })?;
+    validate_boundary_identities(&observed, &stream.forks, root, children)?;
+    Ok(stream.total_events)
+}
+
+#[cfg(test)]
+fn validate_boundary_identities(
+    observed: &std::collections::BTreeSet<(u32, u64)>,
+    forks: &[protocol::Fork],
+    root: (u32, u64),
+    children: &[(u32, u64)],
+) -> Result<(), String> {
+    for child in children {
+        if !observed.contains(child)
+            || !forks.iter().any(|fork| {
+                (fork.parent_tgid, fork.parent_start_ticks) == root
+                    && (fork.child_tgid, fork.child_start_ticks) == *child
+            })
+        {
+            return Err(format!(
+                "missing AppArmor event or root fork for child {child:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn boundary_fixture_rejects_reused_process_ids() {
+    let observed = [(20, 200)].into_iter().collect();
+    let fork = protocol::Fork {
+        parent_tgid: 10,
+        parent_tid: 10,
+        child_tgid: 20,
+        child_tid: 20,
+        parent_start_ticks: 100,
+        child_start_ticks: 200,
+        parent_start_boottime_ns: None,
+        child_start_boottime_ns: None,
+        fork_ns: 1,
+    };
+    assert!(
+        validate_boundary_identities(
+            &observed,
+            std::slice::from_ref(&fork),
+            (10, 100),
+            &[(20, 200)]
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_boundary_identities(
+            &observed,
+            std::slice::from_ref(&fork),
+            (10, 101),
+            &[(20, 200)]
+        )
+        .is_err()
+    );
+    assert!(validate_boundary_identities(&observed, &[fork], (10, 100), &[(20, 201)]).is_err());
+}
+
 // Every hook event consumes at least 112 bytes in the bounded wire stream.
 // JSON pages can be considerably larger than the binary capture they describe.
 pub(crate) const DETAIL_PAGE_EVENTS: usize = 512;

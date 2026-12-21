@@ -658,7 +658,7 @@ fn landlock_clock_qualified(verification: Option<&Value>) -> bool {
         && verification.is_some_and(|value| value["turn_clock_reconciled"] == true)
 }
 
-const APPARMOR_FILTER_CONTROLS: &str = "<label>Turn view <select id=\"window-filter\"><option value=\"raw\">Raw lifecycle windows</option><option value=\"phase\">Execution-phase windows</option><option value=\"allocated\">Temporal allocation</option></select></label> <label>Filter by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned in selected view only</label><p>Crossing intervals appear for every overlapping turn but remain unassigned. Execution-phase windows extend only the outer edges of validated lifecycle windows. Temporal allocation additionally places inter-turn overhead on the previous turn. Neither indicates causal ownership.</p>";
+const APPARMOR_FILTER_CONTROLS: &str = "<label>Turn view <select id=\"window-filter\"><option value=\"raw\">Raw lifecycle windows</option><option value=\"phase\">Execution-phase windows</option><option value=\"allocated\">Temporal allocation</option></select></label> <label>Filter by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned in selected view only</label><p>Crossing intervals remain unassigned. In the temporal allocation view, turn filters show allocated events; select unassigned to inspect crossing events adjacent to a turn. Execution-phase windows extend only the outer edges of validated lifecycle windows. Temporal allocation additionally places inter-turn overhead on the previous turn. Neither indicates causal ownership.</p>";
 const APPARMOR_FILTER_SCRIPT: &str = include_str!("apparmor_filters.js");
 
 pub(super) fn write_apparmor_detail_pages(
@@ -805,9 +805,14 @@ pub(super) fn write_apparmor_detail_pages(
             let event_phase_turns =
                 AppArmorPhaseWindows::overlapping_turns(&phase_turn_windows, event, phase_turn);
             let allocated = context.as_ref().and_then(|value| value.allocated_turn);
-            let event_allocated_turns = allocated
+            let event_allocated_turns: std::collections::BTreeSet<u64> = allocated
                 .map(|turn| [turn].into_iter().collect())
-                .unwrap_or_else(|| event_phase_turns.clone());
+                .unwrap_or_default();
+            let event_allocated_unassigned_turns = if allocated.is_none() {
+                event_phase_turns.clone()
+            } else {
+                std::collections::BTreeSet::new()
+            };
             allocated_turns.extend(&event_allocated_turns);
             if audit {
                 allocated_audit_turns.extend(&event_allocated_turns);
@@ -815,10 +820,10 @@ pub(super) fn write_apparmor_detail_pages(
             let allocated_unassigned = allocated.is_none();
             if allocated_unassigned {
                 allocated_unassigned_count += 1;
-                allocated_unassigned_turns.extend(&event_allocated_turns);
+                allocated_unassigned_turns.extend(&event_allocated_unassigned_turns);
                 if audit {
                     allocated_unassigned_audit_count += 1;
-                    allocated_unassigned_audit_turns.extend(&event_allocated_turns);
+                    allocated_unassigned_audit_turns.extend(&event_allocated_unassigned_turns);
                 }
             }
             phase_turns.extend(&event_phase_turns);
@@ -868,8 +873,13 @@ pub(super) fn write_apparmor_detail_pages(
                 .map(u64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
+            let event_allocated_unassigned_turns = event_allocated_unassigned_turns
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
             html.push_str(&format!(
-                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-unassigned=\"{}\" data-turns=\"{}\" data-phase-unassigned=\"{}\" data-phase-turns=\"{}\" data-allocated-unassigned=\"{}\" data-allocated-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{} ({})</td><td><pre>{}</pre></td><td>{}</td><td><pre>{}</pre></td></tr>",
+                "<tr class=\"apparmor-event-row\" data-audit=\"{}\" data-unassigned=\"{}\" data-turns=\"{}\" data-phase-unassigned=\"{}\" data-phase-turns=\"{}\" data-allocated-unassigned=\"{}\" data-allocated-turns=\"{}\" data-allocated-unassigned-turns=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{} ({})</td><td><pre>{}</pre></td><td>{}</td><td><pre>{}</pre></td></tr>",
                 audit,
                 unassigned,
                 event_turns,
@@ -877,6 +887,7 @@ pub(super) fn write_apparmor_detail_pages(
                 event_phase_turns,
                 allocated_unassigned,
                 event_allocated_turns,
+                event_allocated_unassigned_turns,
                 report_u64(&event["id"]),
                 report_u64(&display_event["turn"]),
                 escape(&apparmor_value(display_event.get("attribution"))),
@@ -3789,11 +3800,17 @@ mod tests {
             "data-phase-turns=\"1\" data-phase-audit-turns=\"1\" data-phase-unassigned-turns=\"\""
         ));
         assert!(index.contains("data-phase-turns=\"1,2\" data-phase-audit-turns=\"1,2\" data-phase-unassigned-turns=\"1,2\""));
+        let crossing_index = index
+            .lines()
+            .find(|line| line.contains("Page 2</a>"))
+            .unwrap();
+        assert!(crossing_index.contains("data-allocated-turns=\"\" data-allocated-audit-turns=\"\" data-allocated-unassigned-turns=\"1,2\" data-allocated-unassigned-audit-turns=\"1,2\""));
         let edge = fs::read_to_string(root.join("apparmor-details-0-0.html")).unwrap();
         assert!(edge.contains("data-unassigned=\"true\" data-turns=\"\" data-phase-unassigned=\"false\" data-phase-turns=\"1\""));
         assert!(edge.contains("1 (execution-edge-window)"));
         let crossing = fs::read_to_string(root.join("apparmor-details-0-1.html")).unwrap();
         assert!(crossing.contains("data-unassigned=\"true\" data-turns=\"1,2\" data-phase-unassigned=\"true\" data-phase-turns=\"1,2\""));
+        assert!(crossing.contains("data-allocated-unassigned=\"true\" data-allocated-turns=\"\" data-allocated-unassigned-turns=\"1,2\""));
         assert!(crossing.contains("Unassigned (outside-or-crossing)"));
         fs::remove_dir_all(root).unwrap();
     }

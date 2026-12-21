@@ -7,3 +7,5 @@ pub(crate) use implementation::verify_report_details;
 pub(crate) use implementation::{
     DETAIL_MAX_BYTES, DETAIL_MAX_PAGE_BYTES, DETAIL_MAX_PAGES, DETAIL_PAGE_EVENTS,
 };
+#[cfg(test)]
+pub(crate) use implementation::{boundary_fixture_ready, validate_boundary_fixture};
