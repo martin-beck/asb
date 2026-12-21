@@ -1,4 +1,4 @@
-//! Experimental socket driver for the test-only boundary model.
+//! Experimental socket driver for the unwired boundary model.
 //!
 //! The transport correlates replies to a collector-bound socket. It cannot
 //! verify that a peer actually saw a same-ring marker or that hooks settled.
@@ -493,13 +493,63 @@ pub(super) mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    struct FixtureRoot(Child);
+    struct FixtureRoot {
+        child: Option<Child>,
+        keeper: crate::process_cleanup::OwnedReaper,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl FixtureRoot {
+        fn spawn(command: &mut std::process::Command) -> io::Result<Self> {
+            let keeper = crate::process_cleanup::OwnedReaper::new("dual-fixture-root")
+                .map_err(io::Error::other)?;
+            Ok(Self {
+                child: Some(command.spawn()?),
+                keeper,
+            })
+        }
+
+        fn child(&mut self) -> &mut Child {
+            self.child
+                .as_mut()
+                .expect("fixture root in cleanup custody")
+        }
+
+        fn stop_with(
+            &mut self,
+            timeout: Duration,
+            mut observe: impl FnMut(&mut Child) -> io::Result<Option<std::process::ExitStatus>>,
+        ) -> io::Result<()> {
+            let Some(mut child) = self.child.take() else {
+                return Ok(());
+            };
+            let signal = child.kill();
+            let deadline = Instant::now() + timeout;
+            loop {
+                match observe(&mut child) {
+                    Ok(Some(_)) => return Ok(()),
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    result => {
+                        self.keeper.adopt(child);
+                        return Err(io::Error::other(format!(
+                            "fixture root cleanup unconfirmed; exact child retained in cleanup custody; observation={result:?}; signal={signal:?}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        fn stop(&mut self) -> io::Result<()> {
+            self.stop_with(Duration::from_secs(5), Child::try_wait)
+        }
+    }
 
     #[cfg(target_os = "linux")]
     impl Drop for FixtureRoot {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.stop();
         }
     }
 
@@ -681,23 +731,44 @@ pub(super) mod tests {
     #[test]
     fn fixture_silent_root_times_out_and_is_reaped() {
         use std::process::{Command, Stdio};
-        let mut root = FixtureRoot(
+        let mut root = FixtureRoot::spawn(
             Command::new("python3")
                 .args(["-I", "-S", "-c", "import time; time.sleep(60)"])
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let pid = root.0.id();
-        let mut output = BufReader::new(root.0.stdout.take().unwrap());
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
+        let pid = root.child().id();
+        let mut output = BufReader::new(root.child().stdout.take().unwrap());
         assert_eq!(
-            fixture_line(&mut root.0, &mut output, Duration::from_millis(100))
+            fixture_line(root.child(), &mut output, Duration::from_millis(100))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::TimedOut
         );
         drop(root);
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fixture_unconfirmed_root_cleanup_retains_custody() {
+        use std::process::Command;
+        let workers = crate::process_cleanup::test_support::Scope::new();
+        let mut root = FixtureRoot::spawn(Command::new("python3").args([
+            "-I",
+            "-S",
+            "-c",
+            "import time; time.sleep(60)",
+        ]))
+        .unwrap();
+        let error = root
+            .stop_with(Duration::from_millis(20), |_| Ok(None))
+            .unwrap_err();
+        assert!(error.to_string().contains("cleanup unconfirmed"));
+        assert!(root.child.is_none());
+        assert_eq!(workers.count(), 1);
+        drop(root);
+        workers.wait_finished();
     }
 
     #[test]
@@ -1046,20 +1117,22 @@ pub(super) mod tests {
                 .join(format!("dual-{}", std::process::id()));
         std::fs::create_dir(&fixture_root).unwrap();
         let script = "import subprocess,sys\nprint('READY',flush=True)\nfor _ in range(2):\n assert sys.stdin.readline().strip()=='run'\n p=subprocess.Popen([sys.executable,'-I','-S','-c',\"open('/dev/null','rb').read()\"])\n print('CHILD',p.pid,flush=True)\n assert sys.stdin.readline().strip()=='continue'\n assert p.wait()==0\n print('DONE',flush=True)\nassert sys.stdin.readline().strip()=='exit'\n";
-        let mut root = FixtureRoot(
+        let mut root = FixtureRoot::spawn(
             Command::new("python3")
                 .args(["-I", "-S", "-u", "-c", script])
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let mut input = root.0.stdin.take().unwrap();
-        let mut output = BufReader::new(root.0.stdout.take().unwrap());
-        let line = fixture_line(&mut root.0, &mut output, Duration::from_secs(10)).unwrap();
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
+        let mut input = root.child().stdin.take().unwrap();
+        let mut output = BufReader::new(root.child().stdout.take().unwrap());
+        let line = fixture_line(root.child(), &mut output, Duration::from_secs(10)).unwrap();
         assert_eq!(line.trim(), "READY");
-        let root_pid = root.0.id().to_string();
-        let root_identity = (root.0.id(), fixture_start_ticks(root.0.id()).unwrap());
+        let root_pid = root.child().id().to_string();
+        let root_identity = (
+            root.child().id(),
+            fixture_start_ticks(root.child().id()).unwrap(),
+        );
         let runtime = std::env::current_exe()
             .unwrap()
             .parent()
@@ -1156,12 +1229,14 @@ pub(super) mod tests {
             if kind == BoundaryKind::Begin {
                 writeln!(input, "run").unwrap();
                 input.flush().unwrap();
-                let line = fixture_line(&mut root.0, &mut output, Duration::from_secs(10)).unwrap();
+                let line =
+                    fixture_line(root.child(), &mut output, Duration::from_secs(10)).unwrap();
                 let pid = line.trim().strip_prefix("CHILD ").unwrap().parse().unwrap();
                 children.push((pid, fixture_start_ticks(pid).unwrap()));
                 writeln!(input, "continue").unwrap();
                 input.flush().unwrap();
-                let line = fixture_line(&mut root.0, &mut output, Duration::from_secs(10)).unwrap();
+                let line =
+                    fixture_line(root.child(), &mut output, Duration::from_secs(10)).unwrap();
                 assert_eq!(line.trim(), "DONE");
             }
         }
@@ -1179,10 +1254,11 @@ pub(super) mod tests {
         writeln!(input, "exit").unwrap();
         input.flush().unwrap();
         assert!(
-            fixture_wait(&mut root.0, Duration::from_secs(10))
+            fixture_wait(root.child(), Duration::from_secs(10))
                 .unwrap()
                 .success()
         );
+        root.stop().expect("fixture root cleanup must be confirmed");
         let landlock = std::fs::read(fixture_root.join("landlock.stdout")).unwrap();
         crate::measurements::producer::tests::validate_landlock_fixture_capture(&landlock).unwrap();
         let landlock_events =

@@ -14,12 +14,50 @@ use std::time::{Duration, Instant};
 
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct FixtureRoot(PathBuf);
+struct FixtureRoot {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    directory: std::fs::File,
+}
+
+impl FixtureRoot {
+    fn new(parent: &std::path::Path) -> io::Result<Self> {
+        let path = crate::fixture_namespace::allocate(parent, "asb-pi-coordinator-")?;
+        #[cfg(target_os = "linux")]
+        let directory = match std::fs::File::open(&path) {
+            Ok(directory) => directory,
+            Err(error) => {
+                let _ = std::fs::remove_dir(&path);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            path,
+            #[cfg(target_os = "linux")]
+            directory,
+        })
+    }
+
+    fn socket(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            PathBuf::from(format!(
+                "/proc/{}/fd/{}/socket",
+                std::process::id(),
+                self.directory.as_raw_fd()
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.path.join("socket")
+        }
+    }
+}
 
 impl Drop for FixtureRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0.join("socket"));
-        let _ = std::fs::remove_dir(&self.0);
+        let _ = std::fs::remove_file(self.path.join("socket"));
+        let _ = std::fs::remove_dir(&self.path);
     }
 }
 
@@ -584,10 +622,8 @@ fn collector(
 }
 
 fn exercise(scenario: Scenario) {
-    let root = FixtureRoot(
-        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-coordinator-").unwrap(),
-    );
-    let path = root.0.join("socket");
+    let root = FixtureRoot::new(&std::env::temp_dir()).unwrap();
+    let path = root.socket();
     let listener = UnixListener::bind(&path).unwrap();
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/pi_sdk_coordinator_fixture.mjs");
@@ -697,19 +733,37 @@ fn exercise(scenario: Scenario) {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn fixture_socket_works_with_long_temporary_parent() {
+    let parent = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-long-").unwrap();
+    let long_parent = parent.join("a".repeat(100));
+    std::fs::create_dir(&long_parent).unwrap();
+    let root = FixtureRoot::new(&long_parent).unwrap();
+    let path = root.path.clone();
+    assert!(path.join("socket").as_os_str().len() > 108);
+    let listener = UnixListener::bind(root.socket()).unwrap();
+    let _client = UnixStream::connect(root.socket()).unwrap();
+    let (_server, _) = listener.accept().unwrap();
+    assert!(path.join("socket").exists());
+    drop(listener);
+    drop(root);
+    assert!(!path.exists());
+    std::fs::remove_dir(&long_parent).unwrap();
+    std::fs::remove_dir(&parent).unwrap();
+}
+
+#[test]
 fn dead_pi_child_is_detected_and_fixture_is_removed() {
-    let root = FixtureRoot(
-        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-coordinator-dead-")
-            .unwrap(),
-    );
-    let path = root.0.clone();
-    let listener = UnixListener::bind(path.join("socket")).unwrap();
+    let root = FixtureRoot::new(&std::env::temp_dir()).unwrap();
+    let path = root.path.clone();
+    let socket = root.socket();
+    let listener = UnixListener::bind(&socket).unwrap();
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/pi_sdk_coordinator_fixture.mjs");
     let child = FixtureChild(Arc::new(Mutex::new(
         Command::new("node")
             .arg(fixture)
-            .arg(path.join("socket"))
+            .arg(socket)
             .env("NODE_OPTIONS", "--not-a-real-flag")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -799,12 +853,9 @@ fn combined_fixture_child_failure_and_stall_cleanup() {
 
 #[test]
 fn unwinding_joins_collector_and_removes_fixture() {
-    let root = FixtureRoot(
-        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-coordinator-unwind-")
-            .unwrap(),
-    );
-    let path = root.0.clone();
-    let listener = UnixListener::bind(path.join("socket")).unwrap();
+    let root = FixtureRoot::new(&std::env::temp_dir()).unwrap();
+    let path = root.path.clone();
+    let listener = UnixListener::bind(root.socket()).unwrap();
     let (a, a_peer) = UnixStream::pair().unwrap();
     let (b, b_peer) = UnixStream::pair().unwrap();
     let (cancel, _cancel_peer) = UnixStream::pair().unwrap();
