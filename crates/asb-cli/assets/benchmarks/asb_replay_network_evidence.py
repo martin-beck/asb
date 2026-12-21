@@ -75,14 +75,16 @@ def _query(command, start_ns, end_ns):
                 status = "unavailable"
             if process.stdout is not None:
                 process.stdout.close()
-    lines = chunks.splitlines()
+    # Docker's JSON-lines protocol is LF-delimited. A bare CR in an
+    # unfinished record is not proof that the record was fully delivered.
+    lines = chunks.split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    elif status != "completed":
+        lines.pop()
     if len(lines) > MAX_EVENTS:
         status = "limit-exceeded"
         lines = lines[:MAX_EVENTS]
-    # A failed query can still have emitted complete events. Only newline-
-    # terminated records from its prefix are usable; the tail may be partial.
-    elif status != "completed" and chunks and not chunks.endswith(b"\n"):
-        lines.pop()
     events = []
     for line in lines:
         try:

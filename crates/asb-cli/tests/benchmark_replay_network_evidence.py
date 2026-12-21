@@ -124,6 +124,17 @@ class ReplayNetworkEvidenceTests(unittest.TestCase):
             result = evidence_module._query([sys.executable, "-c", script], 1, 2)
         self.assertEqual(result, ("limit-exceeded", ["first"]))
 
+    def test_partial_query_requires_lf_even_when_carriage_return_appears(self):
+        scripts = [
+            ("import sys,time; sys.stdout.write('\\\"first\\\"\\rX'); sys.stdout.flush(); time.sleep(20)", []),
+            ("import sys,time; sys.stdout.write('\\\"first\\\"\\r\\n\\\"tail'); sys.stdout.flush(); time.sleep(20)", ["first"]),
+            ("import sys,time; sys.stdout.write('\\\"first\\\"\\n\\\"tail\\r'); sys.stdout.flush(); time.sleep(20)", ["first"]),
+        ]
+        for script, expected in scripts:
+            with self.subTest(script=script), patch.object(evidence_module, "QUERY_SECONDS", .2):
+                result = evidence_module._query([sys.executable, "-c", script], 1, 2)
+            self.assertEqual(result, ("timeout", expected))
+
 
 if __name__ == "__main__":
     unittest.main()
