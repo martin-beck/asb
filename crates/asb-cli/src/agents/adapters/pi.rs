@@ -924,6 +924,12 @@ fn output_usage(_: &str, _: &str, _: bool) -> crate::measurements::TokenUsage {
     Default::default()
 }
 
+// The lifecycle owner is not yet connected to this specification. In
+// particular, constructing it does not start a coordinator or qualify any
+// collector attribution.
+#[allow(dead_code, reason = "unwired SDK boundary launch specification")]
+mod boundary_launch;
+
 fn command(context: &CommandContext<'_>) -> CommandSpec {
     let mut args = vec![
         "--provider".into(),

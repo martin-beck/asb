@@ -50,6 +50,18 @@ class ComponentTargetTests(unittest.TestCase):
     def test_documentation_needs_no_rust_test_target(self):
         self.assertEqual(component_targets(["docs/DEVELOPMENT.md"]), ())
 
+    def test_pi_boundary_scripts_and_fixtures_select_node_runner(self):
+        for path in (
+            "crates/asb-cli/tests/pi_sdk_boundary_entry.mjs",
+            "crates/asb-cli/tests/pi_sdk_boundary_prototype.mjs",
+            "crates/asb-cli/tests/pi_sdk_turn_prototype.mjs",
+            "crates/asb-cli/assets/scripts/pi-sdk-boundary-entry.mjs",
+            "crates/asb-cli/assets/scripts/pi-sdk-boundary-prototype.mjs",
+            "crates/asb-cli/assets/scripts/pi-sdk-turn-prototype.mjs",
+        ):
+            with self.subTest(path=path):
+                self.assertIn("test:continue_native_dispatch", component_targets([path]))
+
 
 if __name__ == "__main__":
     unittest.main()
