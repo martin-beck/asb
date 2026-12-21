@@ -337,6 +337,8 @@ struct CollectorResult {
     stdout: String,
     stderr: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    final_lifecycle: Option<CollectorFinalLifecycle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     artifact: Option<String>,
     /// Parsed, stable metrics. Raw stdout/stderr remain available for detail,
     /// but comparison must consume this bounded machine-readable map instead.
@@ -349,6 +351,46 @@ struct CollectorResult {
     /// Timestamp in the declared unit for each observed series sample.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     series_timestamps: BTreeMap<String, Vec<f64>>,
+}
+
+/// Recorded producer facts, not a proof of kernel event completeness.
+#[derive(Debug, Serialize)]
+struct CollectorFinalLifecycle {
+    schema_version: u32,
+    interruption_requested: Option<bool>,
+    interruption_acknowledged: Option<bool>,
+    stop_preceded_terminal_observation: Option<bool>,
+    collector_guardian_cleanup_confirmed: Option<bool>,
+    producer_capture_complete: bool,
+    producer_pipe_buffer_drain: &'static str,
+    probe_detach: &'static str,
+    kernel_ring_drain: &'static str,
+    kernel_callback_quiescence: &'static str,
+    measured_process_tree_settlement: &'static str,
+}
+
+impl CollectorFinalLifecycle {
+    fn from_completion(completion: &ProducerCompletion) -> Self {
+        Self {
+            schema_version: 1,
+            interruption_requested: completion.interruption_requested_evidence,
+            interruption_acknowledged: completion.interruption_acknowledged_evidence,
+            stop_preceded_terminal_observation: completion.stop_preceded_terminal_observation,
+            collector_guardian_cleanup_confirmed: completion.guardian_cleanup_confirmed,
+            producer_capture_complete: completion.capture_complete,
+            producer_pipe_buffer_drain: if completion.capture_complete
+                && completion.guardian_cleanup_confirmed == Some(true)
+            {
+                "observed"
+            } else {
+                "unconfirmed"
+            },
+            probe_detach: "unverified",
+            kernel_ring_drain: "unverified",
+            kernel_callback_quiescence: "unknown",
+            measured_process_tree_settlement: "unknown",
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1818,6 +1860,8 @@ impl Session {
                 elapsed_ms,
                 stdout,
                 stderr,
+                final_lifecycle: matches!(collector.name.as_str(), "landlock" | "apparmor")
+                    .then(|| CollectorFinalLifecycle::from_completion(&completion)),
                 artifact: data.artifact,
                 metrics: data.metrics,
                 series: data.series,
@@ -1994,6 +2038,7 @@ pub(crate) fn write_unavailable(path: &Path, collector: &str, error: String) -> 
             elapsed_ms: 0,
             stdout: String::new(),
             stderr: error,
+            final_lifecycle: None,
             artifact: None,
             metrics: BTreeMap::new(),
             series: BTreeMap::new(),
@@ -2224,6 +2269,127 @@ fn clock_ticks_per_second() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn final_lifecycle_distinguishes_producer_facts_from_kernel_completeness() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut completion =
+            ProducerCompletion::test_completed(std::process::ExitStatus::from_raw(0))
+                .with_interruption(true, true)
+                .with_stop_observation(Some(true));
+        completion.guardian_cleanup_confirmed = Some(true);
+        let evidence =
+            serde_json::to_value(CollectorFinalLifecycle::from_completion(&completion)).unwrap();
+        assert_eq!(evidence["interruption_requested"], true);
+        assert_eq!(evidence["interruption_acknowledged"], true);
+        assert_eq!(evidence["stop_preceded_terminal_observation"], true);
+        assert_eq!(evidence["collector_guardian_cleanup_confirmed"], true);
+        assert_eq!(evidence["producer_pipe_buffer_drain"], "observed");
+        assert_eq!(evidence["probe_detach"], "unverified");
+        assert_eq!(evidence["kernel_ring_drain"], "unverified");
+        assert_eq!(evidence["kernel_callback_quiescence"], "unknown");
+        assert_eq!(evidence["measured_process_tree_settlement"], "unknown");
+        completion.capture_complete = false;
+        let evidence =
+            serde_json::to_value(CollectorFinalLifecycle::from_completion(&completion)).unwrap();
+        assert_eq!(evidence["producer_pipe_buffer_drain"], "unconfirmed");
+        completion.capture_complete = true;
+        completion.guardian_cleanup_confirmed = None;
+        let evidence =
+            serde_json::to_value(CollectorFinalLifecycle::from_completion(&completion)).unwrap();
+        assert_eq!(
+            evidence["collector_guardian_cleanup_confirmed"],
+            serde_json::Value::Null
+        );
+        assert_eq!(evidence["producer_pipe_buffer_drain"], "unconfirmed");
+    }
+
+    #[test]
+    fn failed_final_lifecycle_keeps_unconfirmed_states() {
+        let completion = ProducerCompletion::test_failed("pump failed");
+        let evidence =
+            serde_json::to_value(CollectorFinalLifecycle::from_completion(&completion)).unwrap();
+        assert!(evidence["interruption_requested"].is_null());
+        assert!(evidence["interruption_acknowledged"].is_null());
+        assert_eq!(evidence["producer_capture_complete"], false);
+        assert_eq!(
+            evidence["collector_guardian_cleanup_confirmed"],
+            serde_json::Value::Null
+        );
+        assert_eq!(evidence["producer_pipe_buffer_drain"], "unconfirmed");
+        assert_eq!(evidence["kernel_callback_quiescence"], "unknown");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn final_lifecycle_session_receipt_reaches_comparison_report() {
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "landlock"
+            }
+            fn producer_policy(&self, _: &str) -> ProducerPolicy {
+                ProducerPolicy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(Duration::from_secs(1)),
+                }
+            }
+            fn process(
+                &self,
+                _: &mut Session,
+                context: &collectors::ProcessContext<'_>,
+            ) -> Result<collectors::ProcessData, String> {
+                Ok(collectors::ProcessData::from_output(context))
+            }
+        }
+        static ADAPTER: Fixture = Fixture;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-lifecycle-report-")
+                .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        let mut session = Session::start_with_collectors(&measurements, &[], None).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&measurements.join("landlock.stdout")).unwrap(),
+            crate::evidence::Capture::create(&measurements.join("landlock.stderr")).unwrap(),
+        ];
+        session
+            .collectors
+            .push(Collector::fixture("landlock", &ADAPTER, captures));
+        session.stop_collector_processes(false).unwrap();
+        session.process_stopped_collectors().unwrap();
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(measurements.join("landlock.json")).unwrap()).unwrap();
+        assert_eq!(receipt["final_lifecycle"]["interruption_requested"], true);
+        assert_eq!(
+            receipt["final_lifecycle"]["interruption_acknowledged"],
+            true
+        );
+        drop(session);
+        fs::write(
+            measurements.join("run.json"),
+            r#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        let manifest = root.join("sweep.toml");
+        fs::write(&manifest, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='fixture'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        crate::compare::run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+        let html =
+            fs::read_to_string(root.join("results/sweep-comparison/landlock-analysis-report.html"))
+                .unwrap();
+        assert!(html.contains("interruption requested: yes; acknowledged: yes"));
+        assert!(html.contains(
+            "Buffered producer pipe drain: observed after collector guardian settlement"
+        ));
+        assert!(html.contains("Kernel callback quiescence: unknown"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn aliased_measurement_directories_cannot_have_simultaneous_sessions() {
