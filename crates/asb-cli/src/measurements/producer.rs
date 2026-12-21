@@ -334,7 +334,8 @@ impl Producer {
         Ok(())
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)] // Infrastructure only; no production caller has been qualified.
     pub(crate) fn channel_poll_fd(&mut self) -> Result<std::os::fd::RawFd, String> {
         self.channel_available()?;
         Ok(self.channel.as_ref().expect("checked channel").raw_fd())
@@ -1211,9 +1212,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn polling_requires_a_live_owned_channel() {
+        let fixture = Fixture::new();
+        let mut producer =
+            fixture.spawn_channel("import os\nprint('READY',flush=True)\nwhile os.read(0,1): pass");
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.windows(5).any(|window| window == b"READY"))
+        });
+        assert!(producer.channel_poll_fd().is_ok());
+        producer.request_stop();
+        assert!(producer.channel_poll_fd().is_err());
+        producer.stop();
+        assert!(producer.channel_poll_fd().is_err());
+    }
+
+    #[test]
     fn channel_is_not_available_for_unconfigured_or_exited_producers() {
         let fixture = Fixture::new();
         let mut plain = fixture.spawn("import time; time.sleep(30)", None, false);
+        assert!(plain.channel_poll_fd().is_err());
         assert!(plain.channel_write(b"x").is_err());
         plain.stop();
 
