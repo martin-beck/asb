@@ -183,15 +183,47 @@ impl Driver {
         producers: Vec<(&str, crate::measurements::Producer)>,
         cancel: UnixStream,
     ) -> io::Result<Self> {
-        let names = producers.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        Self::with_named_producers(
+            nonce,
+            producers
+                .into_iter()
+                .map(|(name, producer)| (name.to_owned(), producer))
+                .collect(),
+            cancel,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_named_producers(
+        nonce: [u8; 16],
+        producers: Vec<(String, crate::measurements::Producer)>,
+        cancel: UnixStream,
+    ) -> io::Result<Self> {
+        let names = producers
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
         let coordinator = Coordinator::new(nonce, &names)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         cancel.set_nonblocking(true)?;
+        Ok(Self::with_prevalidated_producers(
+            coordinator,
+            producers,
+            cancel,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_prevalidated_producers(
+        coordinator: Coordinator,
+        producers: Vec<(String, crate::measurements::Producer)>,
+        cancel: UnixStream,
+    ) -> Self {
         let peers = producers
             .into_iter()
             .map(|(name, producer)| {
                 (
-                    name.to_owned(),
+                    name,
                     Peer {
                         endpoint: Endpoint::Producer(producer),
                         incoming: [0; FRAME_BYTES],
@@ -201,13 +233,13 @@ impl Driver {
                 )
             })
             .collect();
-        Ok(Self {
+        Self {
             coordinator,
             peers,
             cancel,
             closing: false,
             eof_observed: false,
-        })
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -313,13 +345,39 @@ impl Driver {
     pub(super) fn stop_producers(
         &mut self,
     ) -> Vec<(String, crate::measurements::ProducerCompletion)> {
+        self.stop_producers_with_owner(None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn stop_producers_with_owner(
+        &mut self,
+        owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
+    ) -> Vec<(String, crate::measurements::ProducerCompletion)> {
         if !self.eof_observed {
             self.coordinator.fail(Unavailable::MissingReceipt);
+        }
+        let deadline = std::time::Instant::now()
+            + self
+                .peers
+                .values()
+                .filter_map(|peer| match &peer.endpoint {
+                    Endpoint::Producer(producer) => Some(producer.stop_budget()),
+                    Endpoint::Socket(_) => None,
+                })
+                .max()
+                .unwrap_or_default();
+        for peer in self.peers.values() {
+            if let Endpoint::Producer(producer) = &peer.endpoint {
+                producer.request_stop();
+            }
         }
         self.peers
             .iter_mut()
             .filter_map(|(name, peer)| match &mut peer.endpoint {
-                Endpoint::Producer(producer) => Some((name.clone(), producer.stop())),
+                Endpoint::Producer(producer) => Some((
+                    name.clone(),
+                    producer.stop_before_with_owner(deadline, owner.clone()),
+                )),
                 Endpoint::Socket(_) => None,
             })
             .collect()

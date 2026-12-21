@@ -1,0 +1,340 @@
+//! Dormant ownership bridge for explicitly selected managed producers.
+//!
+//! This does not start an agent, verify helper readiness, or establish that a
+//! boundary receipt represents kernel quiescence. It is not wired into runs.
+
+use super::transport::Driver;
+use super::{Boundary, Status};
+use crate::measurements::{Producer, ProducerCompletion, ProducerPolicy};
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct Startup {
+    producers: Vec<(String, Producer)>,
+    owner: Arc<crate::output_lock::OutputLock>,
+}
+
+struct SpawnSpec<'a> {
+    name: &'a str,
+    command: &'a mut Command,
+    route: crate::launch::CommandRoute,
+    policy: ProducerPolicy,
+    files: [File; 2],
+    dependency: Option<Arc<dyn Send + Sync>>,
+    timeout: Option<Duration>,
+    helper: &'a Path,
+}
+
+impl Startup {
+    fn new(owner: Arc<crate::output_lock::OutputLock>) -> Self {
+        Self {
+            producers: Vec::new(),
+            owner,
+        }
+    }
+
+    fn spawn(&mut self, spec: SpawnSpec<'_>) -> Result<(), String> {
+        let SpawnSpec {
+            name,
+            command,
+            route,
+            policy,
+            files,
+            dependency,
+            timeout,
+            helper,
+        } = spec;
+        if !matches!(name, "landlock" | "apparmor")
+            || self.producers.iter().any(|(existing, _)| existing == name)
+        {
+            return Err("invalid or duplicate managed collector".into());
+        }
+        let producer = Producer::spawn_with_owned_channel(
+            command, route, policy, files, dependency, timeout, helper,
+        )?;
+        self.producers.push((name.to_owned(), producer));
+        Ok(())
+    }
+
+    fn into_driver(
+        mut self,
+        nonce: [u8; 16],
+        cancel: UnixStream,
+    ) -> Result<ManagedAttempt, &'static str> {
+        let names = self
+            .producers
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        validate_selection(nonce, &names)?;
+        let coordinator = super::Coordinator::new(nonce, &names)?;
+        cancel
+            .set_nonblocking(true)
+            .map_err(|_| "invalid cancellation channel")?;
+        let producers = std::mem::take(&mut self.producers);
+        // All fallible construction checks have already passed while Startup
+        // retained the output owner and each producer.
+        let driver = Driver::with_prevalidated_producers(coordinator, producers, cancel);
+        Ok(ManagedAttempt {
+            driver,
+            owner: Arc::clone(&self.owner),
+            settled: false,
+        })
+    }
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        let deadline = Instant::now()
+            + self
+                .producers
+                .iter()
+                .map(|(_, p)| p.stop_budget())
+                .max()
+                .unwrap_or_default();
+        for (_, producer) in &self.producers {
+            producer.request_stop();
+        }
+        for (_, producer) in &mut self.producers {
+            let _ = producer.stop_before_with_owner(deadline, Some(Arc::clone(&self.owner)));
+        }
+    }
+}
+
+struct ManagedAttempt {
+    driver: Driver,
+    owner: Arc<crate::output_lock::OutputLock>,
+    settled: bool,
+}
+
+impl ManagedAttempt {
+    fn request(&mut self, boundary: Boundary) -> Status {
+        self.driver.request(boundary)
+    }
+    fn drive(&mut self) -> Status {
+        self.driver.drive()
+    }
+    fn close_writes(&mut self) -> Status {
+        self.driver.close_producer_writes()
+    }
+    fn await_eof(&mut self) -> Status {
+        self.driver.await_producer_eof()
+    }
+    fn stop(&mut self) -> Vec<(String, ProducerCompletion)> {
+        let completions = self
+            .driver
+            .stop_producers_with_owner(Some(Arc::clone(&self.owner)));
+        self.settled = true;
+        completions
+    }
+}
+
+impl Drop for ManagedAttempt {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = self.stop();
+        }
+    }
+}
+
+// Kept separate from Session until startup, readiness and channel ownership
+// can be qualified together. Callers must validate before starting helpers;
+// driver construction validates again before transferring ownership.
+fn validate_selection(nonce: [u8; 16], selected: &[&str]) -> Result<(), &'static str> {
+    super::Coordinator::new(nonce, selected)?;
+    let names = selected.iter().copied().collect::<BTreeSet<_>>();
+    if names != BTreeSet::from(["apparmor", "landlock"]) {
+        return Err("both supported collector channels are required");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::measurements::producer::{Policy, command};
+    use std::io::Write;
+
+    fn owner(root: &Path) -> Arc<crate::output_lock::OutputLock> {
+        Arc::new(crate::output_lock::OutputLock::acquire(&root.join("lock"), "busy").unwrap())
+    }
+
+    fn add_helper(startup: &mut Startup, root: &Path, name: &str, script: &str) {
+        let runtime = crate::measurements::snapshot::runtime().unwrap();
+        let python = crate::tools::host_executable(Path::new("python3")).unwrap();
+        let mut launch = crate::launch::ProcessLaunch::new(runtime);
+        launch
+            .arg("__asb-collector-channel")
+            .arg(&python)
+            .arg("-I")
+            .arg("-S")
+            .arg("-u")
+            .arg("-c")
+            .arg(script);
+        let (mut command, route) = command(&mut launch).unwrap();
+        startup
+            .spawn(SpawnSpec {
+                name,
+                command: &mut command,
+                route,
+                policy: Policy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(Duration::from_secs(2)),
+                },
+                files: [
+                    File::create(root.join(format!("{name}.stdout"))).unwrap(),
+                    File::create(root.join(format!("{name}.stderr"))).unwrap(),
+                ],
+                dependency: None,
+                timeout: Some(Duration::from_secs(10)),
+                helper: &python,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read(root.join(format!("{name}.stdout")))
+            .is_ok_and(|data| data.starts_with(b"READY\n"))
+        {
+            assert!(Instant::now() < deadline, "helper startup did not complete");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn selection_is_exact_and_attempt_bound() {
+        assert!(validate_selection([1; 16], &["landlock", "apparmor"]).is_ok());
+        assert!(validate_selection([0; 16], &["landlock", "apparmor"]).is_err());
+        assert!(validate_selection([1; 16], &["landlock"]).is_err());
+        assert!(validate_selection([1; 16], &["landlock", "landlock"]).is_err());
+        assert!(validate_selection([1; 16], &["landlock", "apparmor", "other"]).is_err());
+    }
+
+    #[test]
+    fn managed_startup_transfers_both_producers_and_cancel_stops_them() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-managed-startup-")
+                .unwrap();
+        let lock = root.join("lock");
+        let owner = owner(&root);
+        let mut startup = Startup::new(Arc::clone(&owner));
+        let script = "import signal\nprint('READY',flush=True)\nsignal.pause()\n";
+        add_helper(&mut startup, &root, "landlock", script);
+        add_helper(&mut startup, &root, "apparmor", script);
+        let (cancel, mut cancel_peer) = UnixStream::pair().unwrap();
+        let mut attempt = startup.into_driver([1; 16], cancel).unwrap();
+        cancel_peer.write_all(&[1]).unwrap();
+        assert_eq!(
+            attempt.drive(),
+            Status::Unavailable(super::super::Unavailable::Cancelled)
+        );
+        let completions = attempt.stop();
+        assert_eq!(completions.len(), 2);
+        assert!(
+            completions
+                .iter()
+                .all(|(_, c)| c.guardian_cleanup_confirmed == Some(true))
+        );
+        drop(attempt);
+        drop(owner);
+        assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_ok());
+    }
+
+    #[test]
+    fn managed_startup_drives_boundaries_and_settles_both_producers() {
+        use super::super::BoundaryKind;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-managed-startup-success-",
+        )
+        .unwrap();
+        let mut startup = Startup::new(owner(&root));
+        let script = "import os,sys,time\nf=int(sys.argv[-1]);print('READY',flush=True)\nfor _ in range(2):\n b=b''\n while len(b)<40:\n  p=os.read(f,40-len(b))\n  if not p: sys.exit(2)\n  b+=p\n b=bytearray(b);b[5]=2;os.write(f,b)\nassert os.read(f,1)==b''\nos.close(f)\nwhile True: time.sleep(1)";
+        add_helper(&mut startup, &root, "landlock", script);
+        add_helper(&mut startup, &root, "apparmor", script);
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        let mut attempt = startup.into_driver([1; 16], cancel).unwrap();
+        for (sequence, kind) in [(1, BoundaryKind::Begin), (2, BoundaryKind::End)] {
+            let mut state = attempt.request(Boundary {
+                nonce: [1; 16],
+                sequence,
+                turn: 1,
+                kind,
+            });
+            while matches!(state, Status::Pending { .. }) {
+                state = attempt.drive();
+            }
+            assert_eq!(state, Status::Ready);
+        }
+        assert_eq!(attempt.close_writes(), Status::Finished);
+        assert_eq!(attempt.await_eof(), Status::Finished);
+        let completions = attempt.stop();
+        assert_eq!(completions.len(), 2);
+        assert!(
+            completions
+                .iter()
+                .all(|(_, c)| c.capture_complete && c.guardian_cleanup_confirmed == Some(true))
+        );
+    }
+
+    #[test]
+    fn failed_second_spawn_stops_first_owned_producer() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-managed-spawn-fail-")
+                .unwrap();
+        let lock = root.join("lock");
+        let owner = owner(&root);
+        let mut startup = Startup::new(Arc::clone(&owner));
+        add_helper(
+            &mut startup,
+            &root,
+            "landlock",
+            "import signal\nprint('READY',flush=True)\nsignal.pause()\n",
+        );
+        let launch = crate::launch::ProcessLaunch::new("/definitely-missing-asb-helper");
+        let (mut command, route) = launch.native(None);
+        let result = startup.spawn(SpawnSpec {
+            name: "apparmor",
+            command: &mut command,
+            route,
+            policy: Policy {
+                stream_bytes: 1024,
+                graceful: Some(Duration::from_secs(2)),
+            },
+            files: [
+                File::create(root.join("failed.stdout")).unwrap(),
+                File::create(root.join("failed.stderr")).unwrap(),
+            ],
+            dependency: None,
+            timeout: None,
+            helper: Path::new("/definitely-missing-asb-helper"),
+        });
+        assert!(result.is_err());
+        drop(startup);
+        drop(owner);
+        assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_ok());
+    }
+
+    #[test]
+    fn incomplete_startup_retains_lock_through_cleanup() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-managed-startup-fail-")
+                .unwrap();
+        let lock = root.join("lock");
+        let owner = owner(&root);
+        let mut startup = Startup::new(Arc::clone(&owner));
+        add_helper(
+            &mut startup,
+            &root,
+            "landlock",
+            "import signal\nprint('READY',flush=True)\nsignal.pause()\n",
+        );
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        assert!(startup.into_driver([1; 16], cancel).is_err());
+        drop(owner);
+        assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_ok());
+    }
+}
