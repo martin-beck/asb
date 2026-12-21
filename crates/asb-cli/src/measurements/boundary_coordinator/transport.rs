@@ -509,6 +509,15 @@ pub(super) mod tests {
         output: &mut BufReader<ChildStdout>,
         timeout: Duration,
     ) -> io::Result<String> {
+        fixture_line_with(|| root.try_wait(), output, timeout)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::measurements::boundary_coordinator) fn fixture_line_with(
+        mut observe: impl FnMut() -> io::Result<Option<std::process::ExitStatus>>,
+        output: &mut BufReader<ChildStdout>,
+        timeout: Duration,
+    ) -> io::Result<String> {
         let deadline = Instant::now() + timeout;
         let mut bytes = Vec::new();
         loop {
@@ -533,7 +542,7 @@ pub(super) mod tests {
                     return Err(io::Error::last_os_error());
                 }
                 if result <= 0 {
-                    if root.try_wait()?.is_some() {
+                    if observe()?.is_some() {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "fixture root exited before output",
