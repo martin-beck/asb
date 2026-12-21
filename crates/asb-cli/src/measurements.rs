@@ -2321,6 +2321,75 @@ mod tests {
         assert_eq!(evidence["kernel_callback_quiescence"], "unknown");
     }
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn final_lifecycle_session_receipt_reaches_comparison_report() {
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "landlock"
+            }
+            fn producer_policy(&self, _: &str) -> ProducerPolicy {
+                ProducerPolicy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(Duration::from_secs(1)),
+                }
+            }
+            fn process(
+                &self,
+                _: &mut Session,
+                context: &collectors::ProcessContext<'_>,
+            ) -> Result<collectors::ProcessData, String> {
+                Ok(collectors::ProcessData::from_output(context))
+            }
+        }
+        static ADAPTER: Fixture = Fixture;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-lifecycle-report-")
+                .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        let mut session = Session::start_with_collectors(&measurements, &[], None).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&measurements.join("landlock.stdout")).unwrap(),
+            crate::evidence::Capture::create(&measurements.join("landlock.stderr")).unwrap(),
+        ];
+        session
+            .collectors
+            .push(Collector::fixture("landlock", &ADAPTER, captures));
+        session.stop_collector_processes(false).unwrap();
+        session.process_stopped_collectors().unwrap();
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(measurements.join("landlock.json")).unwrap()).unwrap();
+        assert_eq!(receipt["final_lifecycle"]["interruption_requested"], true);
+        assert_eq!(
+            receipt["final_lifecycle"]["interruption_acknowledged"],
+            true
+        );
+        drop(session);
+        fs::write(
+            measurements.join("run.json"),
+            r#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        let manifest = root.join("sweep.toml");
+        fs::write(&manifest, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='fixture'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        crate::compare::run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+        let html =
+            fs::read_to_string(root.join("results/sweep-comparison/landlock-analysis-report.html"))
+                .unwrap();
+        assert!(html.contains("interruption requested: yes; acknowledged: yes"));
+        assert!(html.contains(
+            "Buffered producer pipe drain: observed after collector guardian settlement"
+        ));
+        assert!(html.contains("Kernel callback quiescence: unknown"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn aliased_measurement_directories_cannot_have_simultaneous_sessions() {
