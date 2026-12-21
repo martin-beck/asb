@@ -223,15 +223,14 @@ missing witnesses leave this report validation unavailable.
 Missing or inconsistent evidence stops report generation; neither matching
 records nor a time-window assignment proves causality or capture completeness.
 
-The AppArmor event-page report also shows a separate execution-phase view when
-the independent controller clock and bounds validate. It extends only the
-outer windows in the same way as the Landlock phase view, while preserving the
-original raw-turn assignment and all unassigned/crossing events. Counts for
-all events and audit events reconcile into raw windows, additional edge
-windows, outside/crossing, and unavailable-view categories. These are time
-windows, not claims that startup, shutdown, or a particular tool caused an
-event. Page filters continue to use raw turn assignment. Provider-proxy
-observations remain unassigned without explicit causal correlation.
+The AppArmor event-page report also shows a separate execution-phase context
+when the independent controller clock and bounds validate. Startup and
+teardown observations remain unassigned to logical turns in this view; the
+separate temporal-allocation view is explicitly an accounting convention, not
+causal evidence. Counts for all events and audit events reconcile into raw
+windows, additional execution-edge context, outside/crossing, and unavailable
+categories. Provider-proxy observations remain unassigned without explicit
+causal correlation.
 
 Successful Landlock CO-RE runs retain their bounded `landlock.stdout` stream.
 Comparison re-decodes it, checks hook receipts and every normalized candidate
