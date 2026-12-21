@@ -29,6 +29,22 @@ mod program;
 pub(crate) mod replay_observer;
 mod report;
 
+#[cfg(test)]
+pub(crate) fn boundary_fixture_ready(capture: &[u8]) -> Result<bool, String> {
+    core_protocol::startup_ready(capture)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_boundary_fixture(capture: &[u8], children: &[u32]) -> Result<usize, String> {
+    let stream = core_protocol::decode(capture)?;
+    for child in children {
+        if !stream.events.iter().any(|event| event.pid == *child) {
+            return Err(format!("missing Landlock events for child {child}"));
+        }
+    }
+    Ok(stream.events.len())
+}
+
 pub(crate) use report::normalize_legacy_setter_display;
 pub(crate) use report::verify_report_details_and_qualification;
 

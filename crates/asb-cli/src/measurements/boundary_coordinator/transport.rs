@@ -827,4 +827,175 @@ mod tests {
         crate::measurements::producer::tests::validate_landlock_fixture_capture(&capture)
             .expect("valid complete Landlock capture");
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires both real helpers and BPF objects in a disposable KVM guest"]
+    fn managed_real_dual_collector_handshake() {
+        use crate::measurements::producer::{Policy, command};
+        use std::fs::File;
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        struct Root(std::process::Child);
+        impl Drop for Root {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let fixture_root =
+            std::path::PathBuf::from(std::env::var_os("ASB_TEST_COLLECTOR_FIXTURE_ROOT").unwrap())
+                .join(format!("dual-{}", std::process::id()));
+        std::fs::create_dir(&fixture_root).unwrap();
+        let script = "import subprocess,sys\nprint('READY',flush=True)\nfor _ in range(2):\n assert sys.stdin.readline().strip()=='run'\n p=subprocess.Popen([sys.executable,'-I','-S','-c',\"open('/dev/null','rb').read()\"])\n assert p.wait()==0\n print('DONE',p.pid,flush=True)\nassert sys.stdin.readline().strip()=='exit'\n";
+        let mut root = Root(
+            Command::new("python3")
+                .args(["-I", "-S", "-u", "-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut input = root.0.stdin.take().unwrap();
+        let mut output = BufReader::new(root.0.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "READY");
+        let root_pid = root.0.id().to_string();
+        let runtime = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let direct = std::env::var_os("ASB_TEST_LANDLOCK_DIRECT").is_some();
+        let mut producers = Vec::new();
+        for (name, helper_var, object_var) in [
+            (
+                "landlock",
+                "ASB_TEST_LANDLOCK_HELPER",
+                "ASB_TEST_LANDLOCK_OBJECT",
+            ),
+            (
+                "apparmor",
+                "ASB_TEST_APPARMOR_HELPER",
+                "ASB_TEST_APPARMOR_OBJECT",
+            ),
+        ] {
+            let helper = std::path::PathBuf::from(std::env::var_os(helper_var).unwrap());
+            let object = std::path::PathBuf::from(std::env::var_os(object_var).unwrap());
+            let mut launch = if direct {
+                crate::launch::ProcessLaunch::new(&runtime)
+            } else {
+                let mut launch = crate::launch::ProcessLaunch::new("sudo");
+                launch.arg("-n").arg("--").arg(&runtime);
+                launch
+            };
+            launch
+                .arg("__asb-collector-channel")
+                .arg(&helper)
+                .arg(&object)
+                .arg(&root_pid);
+            let (mut cmd, route) = command(&mut launch).unwrap();
+            let producer = crate::measurements::Producer::spawn_with_owned_channel(
+                &mut cmd,
+                route,
+                Policy {
+                    stream_bytes: 8 * 1024 * 1024,
+                    graceful: Some(Duration::from_secs(5)),
+                },
+                [
+                    File::create(fixture_root.join(format!("{name}.stdout"))).unwrap(),
+                    File::create(fixture_root.join(format!("{name}.stderr"))).unwrap(),
+                ],
+                None,
+                None,
+                &helper,
+            )
+            .unwrap();
+            producers.push((name, producer));
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for (name, count) in [("landlock", 33), ("apparmor", 82)] {
+            let path = fixture_root.join(format!("{name}.stdout"));
+            while !std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= 32 + count * 40)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "{name} startup receipts unavailable"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let prefix = std::fs::read(path).unwrap();
+            let ready = if name == "landlock" {
+                crate::collectors::adapters::landlock::implementation::boundary_fixture_ready(
+                    &prefix,
+                )
+            } else {
+                crate::collectors::adapters::apparmor::boundary_fixture_ready(&prefix)
+            };
+            assert!(ready.unwrap(), "{name} startup receipts incomplete");
+        }
+        let (cancel, _cancel_peer) = UnixStream::pair().unwrap();
+        let mut driver = Driver::with_producers(NONCE, producers, cancel).unwrap();
+        let mut children = Vec::new();
+        for sequence in 1..=4 {
+            let kind = if sequence % 2 == 1 {
+                BoundaryKind::Begin
+            } else {
+                BoundaryKind::End
+            };
+            assert!(matches!(
+                driver.request(boundary(sequence, sequence.div_ceil(2), kind)),
+                Status::Pending { .. }
+            ));
+            while matches!(driver.coordinator.status(), Status::Pending { .. }) {
+                assert!(!matches!(driver.drive(), Status::Unavailable(_)));
+            }
+            assert_eq!(driver.coordinator.status(), Status::Ready);
+            if kind == BoundaryKind::Begin {
+                writeln!(input, "run").unwrap();
+                input.flush().unwrap();
+                line.clear();
+                output.read_line(&mut line).unwrap();
+                children.push(line.trim().strip_prefix("DONE ").unwrap().parse().unwrap());
+            }
+        }
+        assert_eq!(driver.close_producer_writes(), Status::Finished);
+        assert_eq!(driver.await_producer_eof(), Status::Finished);
+        for (name, completion) in driver.stop_producers() {
+            assert!(
+                completion.capture_complete,
+                "{name}: {:?}",
+                completion.error
+            );
+            assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+            assert!(completion.exit.is_some_and(|status| status.success()));
+        }
+        writeln!(input, "exit").unwrap();
+        input.flush().unwrap();
+        assert!(root.0.wait().unwrap().success());
+        let landlock = std::fs::read(fixture_root.join("landlock.stdout")).unwrap();
+        crate::measurements::producer::tests::validate_landlock_fixture_capture(&landlock).unwrap();
+        let landlock_events =
+            crate::collectors::adapters::landlock::implementation::validate_boundary_fixture(
+                &landlock, &children,
+            )
+            .unwrap();
+        let apparmor = std::fs::read(fixture_root.join("apparmor.stdout")).unwrap();
+        let apparmor_events = crate::collectors::adapters::apparmor::validate_boundary_fixture(
+            &apparmor,
+            root_pid.parse().unwrap(),
+            &children,
+        )
+        .unwrap();
+        eprintln!(
+            "root={root_pid} children={children:?} landlock_events={landlock_events} apparmor_events={apparmor_events}"
+        );
+        eprintln!("dual collector evidence: {}", fixture_root.display());
+    }
 }

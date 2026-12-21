@@ -11,6 +11,37 @@ use std::{
 mod detail;
 mod protocol;
 
+#[cfg(test)]
+pub(crate) fn boundary_fixture_ready(capture: &[u8]) -> Result<bool, String> {
+    protocol::ready(capture)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_boundary_fixture(
+    capture: &[u8],
+    root_pid: u32,
+    children: &[u32],
+) -> Result<u64, String> {
+    let mut observed = std::collections::BTreeSet::new();
+    let stream = protocol::decode_reader_events(capture, |event| {
+        observed.insert(event.pid);
+        Ok(())
+    })?;
+    for child in children {
+        if !observed.contains(child)
+            || !stream
+                .forks
+                .iter()
+                .any(|fork| fork.parent_tgid == root_pid && fork.child_tgid == *child)
+        {
+            return Err(format!(
+                "missing AppArmor events or root fork for child {child}"
+            ));
+        }
+    }
+    Ok(stream.total_events)
+}
+
 // Every hook event consumes at least 112 bytes in the bounded wire stream.
 // JSON pages can be considerably larger than the binary capture they describe.
 pub(crate) const DETAIL_PAGE_EVENTS: usize = 512;
