@@ -988,11 +988,38 @@ pub(super) mod tests {
         let (mut driver, mut a, mut b, _cancel) = setup();
         request(&mut driver, &mut a, &mut b, begin);
         a.write_all(&encode(begin, Message::Observed)[..7]).unwrap();
-        drop(a);
+        // Forked fixture processes can temporarily inherit this socket.
+        // Half-close guarantees EOF even if an inherited copy remains open.
+        a.shutdown(std::net::Shutdown::Write).unwrap();
+        #[cfg(target_os = "linux")]
+        let _watchdog = FixtureWatchdog::start(_cancel, Duration::from_secs(5));
+        let mut status = driver.drive();
+        while matches!(status, Status::Pending { .. }) {
+            status = driver.drive();
+        }
+        assert_eq!(status, Status::Unavailable(Unavailable::MissingReceipt));
         assert_eq!(
             driver.drive(),
             Status::Unavailable(Unavailable::MissingReceipt)
         );
+    }
+
+    #[test]
+    fn partial_frame_on_open_socket_remains_pending_until_completed() {
+        let begin = boundary(1, 1, BoundaryKind::Begin);
+        let (mut driver, mut a, mut b, _cancel) = setup();
+        request(&mut driver, &mut a, &mut b, begin);
+        let ack = encode(begin, Message::Observed);
+        #[cfg(target_os = "linux")]
+        let _watchdog = FixtureWatchdog::start(_cancel, Duration::from_secs(5));
+        a.write_all(&ack[..7]).unwrap();
+        assert!(matches!(driver.drive(), Status::Pending { .. }));
+        a.write_all(&ack[7..]).unwrap();
+        b.write_all(&ack).unwrap();
+        while matches!(driver.coordinator.status(), Status::Pending { .. }) {
+            driver.drive();
+        }
+        assert_eq!(driver.coordinator.status(), Status::Ready);
     }
 
     #[test]
