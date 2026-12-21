@@ -45,9 +45,15 @@ pub(crate) fn update_summary(dir: &Path, run: serde_json::Value) -> Result<(), S
             let kind = super::scored_kind(kind, &super::BaselineEvidence::from_record(run));
             resolution.observe(
                 kind,
-                run.get("workload_success")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true),
+                // Preserve the evaluator's result in the run record, but a
+                // collector-invalid attempt cannot count as a resolved run.
+                !(run.get("status").and_then(serde_json::Value::as_str) == Some("failed")
+                    && run.get("failure_kind").and_then(serde_json::Value::as_str)
+                        == Some("collector_error"))
+                    && run
+                        .get("workload_success")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true),
             );
         }
         let fields = serde_json::json!({
@@ -58,7 +64,7 @@ pub(crate) fn update_summary(dir: &Path, run: serde_json::Value) -> Result<(), S
             "task_count": resolution.task_count,
             "unscored_count": resolution.unscored_count,
             "success_rate": resolution.success_rate,
-            "success_rate_definition": "resolved task attempts / all selected task attempts; smoke exercises excluded; not pass@k"
+            "success_rate_definition": "resolved task attempts / all selected task attempts; smoke exercises excluded; collector-invalid attempts unresolved; not pass@k"
         });
         document.extend(fields.as_object().expect("summary object").clone());
         Ok(document)

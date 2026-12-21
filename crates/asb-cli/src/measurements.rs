@@ -1534,7 +1534,8 @@ impl Session {
     }
 
     /// Finish collectors and write the run record and aggregate summary.
-    pub fn finish<'a>(mut self, measurement: RunMeasurement<'a>) -> Result<(), String> {
+    #[allow(unused_mut)] // Linux may invalidate an unfinished boundary handshake.
+    pub fn finish<'a>(mut self, mut measurement: RunMeasurement<'a>) -> Result<(), String> {
         let mut errors = Vec::new();
         let mut observe = |result: Result<(), String>| {
             if let Err(error) = result {
@@ -1546,6 +1547,16 @@ impl Session {
             observer.finish();
         }
         observe(self.process_stopped_collectors());
+        #[cfg(target_os = "linux")]
+        if self.boundary_channels_requested && self.boundary_handshake_incomplete {
+            measurement.status = crate::runner::disposition::RunStatus::Failed;
+            measurement.success = false;
+            measurement.failure_kind =
+                Some(crate::runner::disposition::FailureKind::CollectorError);
+            measurement.failure_reason =
+                Some("collector boundary handshake is incomplete or failed");
+            measurement.success_rate = None;
+        }
         observe(write_json(
             &self.dir.join("tool-calls.json"),
             &ToolCallMeasurements {
@@ -1676,7 +1687,9 @@ impl Session {
             measurement.failure_reason = Some(reason);
             measurement.success_rate = None;
             let custody_error = format!("{reason}; {}", errors.join("; "));
-            write_json(&self.dir.join("run.json"), &measurement)?;
+            let record = serde_json::to_value(&measurement).map_err(|error| error.to_string())?;
+            write_json(&self.dir.join("run.json"), &record)?;
+            crate::workloads::summary::update_summary(&self.dir, record)?;
             return Err(custody_error);
         }
         write_json(
@@ -3443,22 +3456,48 @@ mod tests {
         assert_eq!(failed["process_success"], true);
         #[cfg(target_os = "linux")]
         {
-            let boundary_dir =
-                std::env::temp_dir().join(format!("asb-measure-boundary-{}", unix_ms()));
-            let mut boundary_session =
-                Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
-            boundary_session.boundary_channels_requested = true;
-            boundary_session.boundary_handshake_incomplete = true;
-            let error = boundary_session
-                .finish_ignoring_collector_failures(run.clone())
-                .unwrap_err();
-            assert!(error.contains("boundary handshake is incomplete"));
-            let failed: serde_json::Value =
-                serde_json::from_slice(&fs::read(boundary_dir.join("run.json")).unwrap()).unwrap();
-            assert_eq!(failed["status"], "failed");
-            assert_eq!(failed["failure_kind"], "collector_error");
-            assert_eq!(failed["success"], false);
-            let _ = fs::remove_dir_all(boundary_dir);
+            for ignore_failures in [false, true] {
+                let boundary_dir = crate::fixture_namespace::allocate(
+                    &std::env::temp_dir(),
+                    "asb-measure-boundary-",
+                )
+                .unwrap();
+                let mut boundary_session =
+                    Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
+                // Preserve an earlier result and demonstrate that the failed
+                // attempt is appended without being counted as resolved.
+                crate::workloads::summary::update_summary(
+                    &boundary_dir,
+                    serde_json::to_value(&run).unwrap(),
+                )
+                .unwrap();
+                boundary_session.boundary_channels_requested = true;
+                boundary_session.boundary_handshake_incomplete = true;
+                let error = if ignore_failures {
+                    boundary_session
+                        .finish_ignoring_collector_failures(run.clone())
+                        .unwrap_err()
+                } else {
+                    boundary_session.finish(run.clone()).unwrap_err()
+                };
+                assert!(error.contains("boundary handshake is incomplete"));
+                let failed: serde_json::Value =
+                    serde_json::from_slice(&fs::read(boundary_dir.join("run.json")).unwrap())
+                        .unwrap();
+                assert_eq!(failed["status"], "failed");
+                assert_eq!(failed["failure_kind"], "collector_error");
+                assert_eq!(failed["success"], false);
+                assert_eq!(failed["workload_success"], true);
+                let summary: serde_json::Value =
+                    serde_json::from_slice(&fs::read(boundary_dir.join("summary.json")).unwrap())
+                        .unwrap();
+                assert_eq!(summary["runs"].as_array().unwrap().len(), 2);
+                assert_eq!(summary["runs"][1]["status"], "failed");
+                assert_eq!(summary["success_count"], 1);
+                assert_eq!(summary["failure_count"], 1);
+                assert_eq!(summary["success_rate"], 0.5);
+                let _ = fs::remove_dir_all(boundary_dir);
+            }
         }
         let _ = fs::remove_dir_all(failed_dir);
         let _ = fs::remove_dir_all(dir);
