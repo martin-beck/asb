@@ -234,12 +234,8 @@ export async function runPrintMode(_runtime, options) {
                     Err(error) => panic!("accept boundary: {error}"),
                 }
             };
-            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
             stream.set_write_timeout(Some(TIMEOUT)).unwrap();
-            let mut frame = [0; 40];
-            stream
-                .read_exact(&mut frame)
-                .expect("complete boundary frame");
+            let frame = read_request(&mut stream, deadline).expect("complete boundary request");
             let mut expected = [0; 40];
             expected[..4].copy_from_slice(b"ASBC");
             expected[4..7].copy_from_slice(&[1, 1, expected_kind]);
@@ -247,13 +243,57 @@ export async function runPrintMode(_runtime, options) {
             expected[24..32].copy_from_slice(&sequence.to_be_bytes());
             expected[32..40].copy_from_slice(&1_u64.to_be_bytes());
             assert_eq!(frame, expected);
-            let mut trailing = [0];
-            assert_eq!(
-                stream.read(&mut trailing).unwrap(),
-                0,
-                "request must end with EOF"
-            );
             stream
+        }
+    }
+
+    fn read_request(stream: &mut UnixStream, deadline: Instant) -> io::Result<[u8; 40]> {
+        let mut frame = [0; 40];
+        let mut used = 0;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "boundary request deadline exceeded",
+                ));
+            }
+            stream.set_read_timeout(Some(remaining))?;
+            let mut trailing = [0];
+            let target = if used < frame.len() {
+                &mut frame[used..]
+            } else {
+                &mut trailing
+            };
+            match stream.read(target) {
+                Ok(0) if used == frame.len() => return Ok(frame),
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "incomplete boundary frame",
+                    ));
+                }
+                Ok(_) if used == frame.len() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "trailing boundary data",
+                    ));
+                }
+                Ok(count) => used += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "boundary request deadline exceeded",
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
 
@@ -351,6 +391,46 @@ export async function runPrintMode(_runtime, options) {
         frame[32..40].copy_from_slice(&1_u64.to_be_bytes());
         stream.write_all(&frame).unwrap();
         stream.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+
+    #[test]
+    fn request_deadline_covers_slow_fragments_and_eof() {
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if writer.write_all(&[1]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = Instant::now();
+        let error = read_request(&mut reader, start + Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(reader);
+        sender.join().unwrap();
+
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(&[1; 40]).unwrap();
+        let error =
+            read_request(&mut reader, Instant::now() + Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn request_rejects_short_or_trailing_frames() {
+        for bytes in [&[1; 39][..], &[1; 41][..]] {
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(bytes).unwrap();
+            writer.shutdown(std::net::Shutdown::Write).unwrap();
+            let error =
+                read_request(&mut reader, Instant::now() + Duration::from_secs(1)).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+            ));
+        }
     }
 
     #[test]
