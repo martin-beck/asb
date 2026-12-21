@@ -37,6 +37,8 @@ pub(crate) struct Completion {
     pub capture_complete: bool,
     pub interruption_requested: bool,
     pub interruption_acknowledged: bool,
+    pub interruption_requested_evidence: Option<bool>,
+    pub interruption_acknowledged_evidence: Option<bool>,
     pub error: Option<String>,
     pub(crate) stop_preceded_terminal_observation: Option<bool>,
     custody_receipt: Option<Arc<AtomicBool>>,
@@ -49,6 +51,8 @@ impl Completion {
             capture_complete: false,
             interruption_requested: false,
             interruption_acknowledged: false,
+            interruption_requested_evidence: None,
+            interruption_acknowledged_evidence: None,
             error: Some(reason.into()),
             stop_preceded_terminal_observation: None,
             custody_receipt: None,
@@ -66,6 +70,8 @@ impl Completion {
             capture_complete: true,
             interruption_requested: false,
             interruption_acknowledged: false,
+            interruption_requested_evidence: Some(false),
+            interruption_acknowledged_evidence: Some(false),
             error: None,
             stop_preceded_terminal_observation: None,
             custody_receipt: None,
@@ -80,6 +86,8 @@ impl Completion {
     pub(crate) fn with_interruption(mut self, requested: bool, acknowledged: bool) -> Self {
         self.interruption_requested = requested;
         self.interruption_acknowledged = acknowledged;
+        self.interruption_requested_evidence = Some(requested);
+        self.interruption_acknowledged_evidence = Some(acknowledged);
         self
     }
 }
@@ -471,6 +479,8 @@ impl Producer {
                         capture_complete: true,
                         interruption_requested: false,
                         interruption_acknowledged: false,
+                        interruption_requested_evidence: None,
+                        interruption_acknowledged_evidence: None,
                         error: None,
                         stop_preceded_terminal_observation: None,
                         custody_receipt: None,
@@ -613,6 +623,8 @@ fn capture(
     let mut err = gate.take_stderr();
     let mut pipes_nonblocking = false;
     let mut interruption_requested = false;
+    let mut interruption_requested_evidence = Some(false);
+    let mut interruption_in_progress = false;
     let mut stop_preceded_terminal_observation = None;
     #[cfg(test)]
     let mut injected = false;
@@ -673,10 +685,19 @@ fn capture(
                 if let Some(duration) = policy.graceful {
                     let deadline = Instant::now() + duration;
                     if exit.is_none() {
+                        // A failed write may have sent a partial control frame.
+                        interruption_requested_evidence = None;
+                        interruption_in_progress = true;
+                        #[cfg(test)]
+                        if fault.as_ref().is_some_and(|fault| fault.kind == "interrupt-write") {
+                            return Err("injected partial interruption write".into());
+                        }
                         gate.interrupt_principal(deadline).map_err(|error| {
                             format!("collector principal interruption failed: {error}")
                         })?;
+                        interruption_in_progress = false;
                         interruption_requested = true;
+                        interruption_requested_evidence = Some(true);
                     }
                     grace = Some(deadline);
                 } else {
@@ -762,7 +783,15 @@ fn capture(
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-    })).unwrap_or_else(|_| Err("collector capture pump panicked; raw capture retained".into()));
+    })).unwrap_or_else(|_| {
+        // A panic can occur before a partially completed control operation is
+        // reflected in local state. Preserve any positive observation only.
+        if !interruption_requested {
+            interruption_requested_evidence = None;
+        }
+        interruption_in_progress = true;
+        Err("collector capture pump panicked; raw capture retained".into())
+    });
     principal_state.store(1, Ordering::Release);
     match outcome {
         Ok(()) => Completion {
@@ -771,6 +800,8 @@ fn capture(
             capture_complete: true,
             interruption_requested,
             interruption_acknowledged: gate.interruption_acknowledged(),
+            interruption_requested_evidence,
+            interruption_acknowledged_evidence: Some(gate.interruption_acknowledged()),
             error: None,
             stop_preceded_terminal_observation,
             custody_receipt: None,
@@ -844,6 +875,14 @@ fn capture(
             completion.guardian_cleanup_confirmed = Some(cleanup_confirmed);
             completion.interruption_requested = interruption_requested;
             completion.interruption_acknowledged = gate.interruption_acknowledged();
+            completion.interruption_requested_evidence = interruption_requested_evidence;
+            completion.interruption_acknowledged_evidence = if gate.interruption_acknowledged() {
+                Some(true)
+            } else if interruption_requested_evidence == Some(false) && !interruption_in_progress {
+                Some(false)
+            } else {
+                None
+            };
             if !cleanup_confirmed {
                 let cleanup_error = cleanup_error.unwrap_or_else(|| {
                     "collector guardian cleanup did not settle within the bounded capture custody budget"
@@ -1706,10 +1745,47 @@ pub(super) mod tests {
             Some(owner.clone()),
         );
         assert!(!completion.capture_complete);
+        assert_eq!(completion.interruption_requested_evidence, None);
+        assert_eq!(completion.interruption_acknowledged_evidence, None);
         drop(owner);
         assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
         fixture.release.store(true, Ordering::Release);
         until(|| crate::output_lock::OutputLock::acquire(&lock, "busy").is_ok());
+    }
+
+    #[test]
+    fn interrupted_control_write_keeps_interruption_evidence_unknown() {
+        let fixture = Fixture::new();
+        let reached = Arc::new(AtomicBool::new(false));
+        FAULT.with(|slot| {
+            *slot.borrow_mut() = Some(Fault {
+                kind: "interrupt-write",
+                reached: Arc::clone(&reached),
+                release: Arc::clone(&fixture.release),
+            });
+        });
+        let mut producer = fixture.spawn(
+            "import signal\nprint('READY',flush=True)\nsignal.pause()\n",
+            None,
+            false,
+        );
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|data| data.starts_with(b"READY\n"))
+        });
+        producer.request_stop();
+        until(|| reached.load(Ordering::Acquire));
+        fixture.release.store(true, Ordering::Release);
+        let completion = producer.stop();
+        assert!(
+            completion
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("partial interruption")
+        );
+        assert_eq!(completion.interruption_requested_evidence, None);
+        assert_eq!(completion.interruption_acknowledged_evidence, None);
     }
 
     #[test]
@@ -1725,6 +1801,8 @@ pub(super) mod tests {
         assert_eq!(completion.exit.and_then(|status| status.code()), Some(7));
         assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
         assert!(completion.capture_complete, "{:?}", completion.error);
+        assert_eq!(completion.interruption_requested_evidence, Some(true));
+        assert_eq!(completion.interruption_acknowledged_evidence, Some(true));
         assert_eq!(
             std::fs::read(fixture.path.join("stdout")).unwrap().len(),
             196614
