@@ -50,6 +50,8 @@ const OPERATION_SIGNAL: u16 = 19;
 const OPERATION_ABSTRACT_UNIX_STREAM: u16 = 20;
 const OPERATION_ABSTRACT_UNIX_DGRAM: u16 = 21;
 const OPERATION_ASYNC_SIGNAL: u16 = 22;
+const OPERATION_NAMESPACE_COPY: u16 = 23;
+const COPY_NAMESPACE_FLAGS: u64 = 0x6e02_0080;
 const NETWORK_ADDRESS_PRESENT: u64 = 1;
 const MSG_FASTOPEN: u64 = 0x2000_0000;
 
@@ -134,7 +136,10 @@ impl Event {
             "observed_dispatcher_result":self.outcome,"wire_operation":self.operation,
             "classification":classification,
             "classification_reason":reason,"candidate_interfaces":interfaces,
-            "operation_attributes":operation.as_ref().map(Operation::safe_attributes),
+            "operation_attributes":if self.hook_id == 38 && self.operation == OPERATION_NAMESPACE_COPY {
+                Some(serde_json::json!({"kind":"namespace-copy-request", "namespace_flags":self.values[0],
+                    "source":"copy_namespaces", "limitations":"Not a Landlock verdict; excludes separate user-namespace creation and unshare/setns paths."}))
+            } else { operation.as_ref().map(Operation::safe_attributes) },
             "source_context":if self.operation == OPERATION_ASYNC_SIGNAL
                 && self.hook_id == 22 && self.pid != 0 && self.tid != 0 && self.start_ticks != 0
                 && self.values[1] != 0 && self.values[1] <= self.entry_ns {
@@ -143,7 +148,7 @@ impl Event {
                 || self.pid == 0 || self.tid == 0 || self.start_ticks == 0 {
                 serde_json::json!({"kind":"unavailable"})
             } else { serde_json::json!({"kind":"admitted-agent-tree"}) },
-            "result_semantics":if matches!(self.hook_id, 31 | 37) {"memory-allocation-accounting"} else {"generic-security-dispatcher"},
+            "result_semantics":if self.hook_id == 38 {"namespace-copy-function-return"} else if matches!(self.hook_id, 31 | 37) {"memory-allocation-accounting"} else {"generic-security-dispatcher"},
             "causal_ownership":"unknown"
         }))
     }
@@ -485,6 +490,7 @@ fn dispatcher(hook_id: u16) -> Result<&'static str, String> {
         35 => Ok("capset"),
         36 => Ok("mmap_addr"),
         37 => Ok("vm_enough_memory"),
+        38 => Ok("namespace_init"),
         _ => Err("unknown Landlock CO-RE hook identifier".into()),
     }
 }
@@ -724,7 +730,17 @@ pub(super) fn visit<R: Read>(
                     return Err("Landlock CO-RE event has an invalid interval".into());
                 }
                 let hook_id = u16_at(body, 0)?;
-                let (direct, fallback) = if (34..=37).contains(&hook_id) {
+                if (hook_id == 38) != (u16_at(body, 40)? == OPERATION_NAMESPACE_COPY) {
+                    return Err(
+                        "Landlock namespace-copy probe payload does not match source".into(),
+                    );
+                }
+                if hook_id == 38
+                    && (u64_at(body, 48)? == 0 || u64_at(body, 48)? & !COPY_NAMESPACE_FLAGS != 0)
+                {
+                    return Err("invalid generic namespace-copy flags".into());
+                }
+                let (direct, fallback) = if (34..=38).contains(&hook_id) {
                     (hook_id - 6, true)
                 } else {
                     (hook_id, false)
@@ -927,7 +943,15 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
         .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".to_string())?;
     integrity.validate()?;
     for event in &events {
-        let (direct, fallback) = if (34..=37).contains(&event.hook_id) {
+        if (event.hook_id == 38) != (event.operation == OPERATION_NAMESPACE_COPY) {
+            return Err("Landlock namespace-copy probe payload does not match source".into());
+        }
+        if event.hook_id == 38
+            && (event.values[0] == 0 || event.values[0] & !COPY_NAMESPACE_FLAGS != 0)
+        {
+            return Err("invalid generic namespace-copy flags".into());
+        }
+        let (direct, fallback) = if (34..=38).contains(&event.hook_id) {
             (event.hook_id - 6, true)
         } else {
             (event.hook_id, false)
@@ -971,7 +995,7 @@ fn valid_fallback_receipt(hook_id: u16, status: HookStatus, reserved: &[u8]) -> 
         && reserved[1..].iter().all(|byte| *byte == 0)
         && match reserved[0] {
             0 => true,
-            1..=3 => (28..=31).contains(&hook_id) && status == HookStatus::Unsupported,
+            1..=3 => (28..=32).contains(&hook_id) && status == HookStatus::Unsupported,
             _ => false,
         }
 }
@@ -1394,6 +1418,10 @@ mod tests {
             }
             let mut payload = event();
             payload[0..2].copy_from_slice(&event_hook.to_le_bytes());
+            if event_hook == 38 {
+                payload[40..42].copy_from_slice(&OPERATION_NAMESPACE_COPY.to_le_bytes());
+                payload[48..56].copy_from_slice(&0x4000_0000u64.to_le_bytes());
+            }
             sequence += 1;
             bytes.extend(frame(2, 0, sequence, 30, &payload));
             sequence += 1;
@@ -1424,6 +1452,54 @@ mod tests {
             assert_eq!(stream.hooks[27].generic_dispatcher, fallback);
             assert_eq!(stream.events[0].hook_id, 7);
         }
+        let bytes = make_stream(32, 2, 1, 38);
+        let stream = decode(&bytes).unwrap();
+        assert_eq!(stream.hooks[31].status, HookStatus::Unsupported);
+        assert_eq!(stream.hooks[31].generic_dispatcher, 1);
+        assert!(visit(bytes.as_slice(), |_| Ok(())).is_ok());
+        assert!(decode(&make_stream(32, 2, 0, 38)).is_err());
+        assert!(decode(&make_stream(32, 1, 1, 38)).is_err());
+        assert!(decode(&make_stream(32, 2, 2, 38)).is_err());
+        assert!(decode(&make_stream(33, 2, 1, 38)).is_err());
+        let mut bad_payload = bytes.clone();
+        let event_start =
+            HEADER_BYTES + EXPECTED_HOOK_RECEIPTS * (HEADER_BYTES + HOOK_RECEIPT_BYTES);
+        bad_payload[event_start + HEADER_BYTES + 40..event_start + HEADER_BYTES + 42]
+            .copy_from_slice(&OPERATION_NAMESPACE.to_le_bytes());
+        assert!(decode(&bad_payload).is_err());
+        assert!(visit(bad_payload.as_slice(), |_| Ok(())).is_err());
+        let mut bad_flags = bytes.clone();
+        bad_flags[event_start + HEADER_BYTES + 48..event_start + HEADER_BYTES + 56]
+            .copy_from_slice(&0x8000_0000u64.to_le_bytes());
+        assert!(decode(&bad_flags).is_err());
+        assert!(visit(bad_flags.as_slice(), |_| Ok(())).is_err());
+        bad_flags[event_start + HEADER_BYTES + 48..event_start + HEADER_BYTES + 56]
+            .copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert!(decode(&bad_flags).is_err());
+        assert!(visit(bad_flags.as_slice(), |_| Ok(())).is_err());
+        bad_flags[event_start + HEADER_BYTES + 48..event_start + HEADER_BYTES + 56]
+            .copy_from_slice(&0x0200_0000u64.to_le_bytes());
+        assert!(decode(&bad_flags).is_ok());
+        assert!(visit(bad_flags.as_slice(), |_| Ok(())).is_ok());
+        let mut event = stream.events[0].clone();
+        event.operation = OPERATION_NAMESPACE_COPY;
+        event.values[0] = 0x4000_0000;
+        let detail = event
+            .captured_detail(&Inventory::bundled().unwrap())
+            .unwrap();
+        assert_eq!(detail["operation_attributes"]["source"], "copy_namespaces");
+        assert_eq!(
+            detail["operation_attributes"]["namespace_flags"],
+            0x4000_0000u64
+        );
+        assert_eq!(detail["result_semantics"], "namespace-copy-function-return");
+        assert_eq!(detail["classification"], "unavailable");
+        assert!(
+            event
+                .usage(&Inventory::bundled().unwrap())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
