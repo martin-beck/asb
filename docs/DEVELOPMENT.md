@@ -1,5 +1,20 @@
 # Development
 
+New observed operation records include `observed_source_version: 1` and a
+collector ID plus capture-local event ID. The same link is present in inline
+and paged records; reports reconcile links against turn events and, where
+available, the independently retained collector capture. Historical records
+without source fields retain unknown provenance. AppArmor turn operations use
+only its bounded retained audit sample, not the full hook-detail stream.
+Matching a source establishes evidence correspondence only: it does not prove
+causal ownership, complete capture, or task success. Existing per-collector
+classification and shutdown qualifications still apply.
+For AppArmor, reconciliation checks the complete assigned retained audit
+sample, including its raw-derived event fields, against the retained capture.
+The separate `lineage_spawn_turn` hint is not independently verified by this
+check and must not be interpreted as causal ownership. Refer to the raw-verified
+detail pages for captured fields.
+
 The opt-in Pi SDK turn prototype in `assets/scripts/pi-sdk-turn-prototype.mjs`
 is not called by ASB. Its offline fixture exercises an awaited direct core-agent
 subscriber with injected acknowledgements and a fake SDK. It does not test the

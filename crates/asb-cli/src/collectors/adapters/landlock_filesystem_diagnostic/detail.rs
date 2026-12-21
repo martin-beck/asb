@@ -147,13 +147,16 @@ pub(crate) fn verify_operations(
 
 pub(super) fn verify_operations_streamed(
     directory: &Path,
-    manifest: &Value,
+    manifest: Option<&Value>,
     inline: &[Value],
     collectors: &serde_json::Map<String, Value>,
     order: &[Value],
+    provenance: bool,
     visit_assigned: impl FnOnce(&mut dyn FnMut(Value) -> Result<(), String>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut cursor = PageCursor::new(directory, manifest, OPERATION_DIRECTORY)?;
+    let mut cursor = manifest
+        .map(|value| PageCursor::new(directory, value, OPERATION_DIRECTORY))
+        .transpose()?;
     let mut inline_operations = inline.iter();
     let mut names = std::collections::BTreeSet::new();
     let mut inline_ids = std::collections::BTreeSet::new();
@@ -168,7 +171,7 @@ pub(super) fn verify_operations_streamed(
         let collector = collectors
             .get(name)
             .ok_or("observed collector order references unknown collector")?;
-        if name == "landlock" {
+        if name == "landlock" && cursor.is_some() {
             let count = collector["event_coverage"]["accepted_events"]
                 .as_u64()
                 .ok_or("Landlock accepted count missing")?;
@@ -201,13 +204,9 @@ pub(super) fn verify_operations_streamed(
                         "duplicate observed operation id across inline and paged evidence".into(),
                     );
                 }
-                if operation["turn"] != event["turn"]
-                    || operation["id"] != format!("observed-{expected}")
-                    || operation["kind"] != "other"
-                    || operation["evidence"] != "observed"
-                {
-                    return Err("inline observed operations differ from collector events".into());
-                }
+                crate::measurements::turns::validate_observed_operation(
+                    operation, expected, name, event, provenance,
+                )?;
                 expected = expected
                     .checked_add(1)
                     .ok_or("observed operation count overflow")?;
@@ -217,10 +216,14 @@ pub(super) fn verify_operations_streamed(
     if names.len() != collectors.len() || inline_operations.next().is_some() {
         return Err("inline observed operations differ from collector events".into());
     }
-    let first = first_landlock.ok_or("Landlock observed collector order missing")?;
+    let Some(first) = first_landlock else {
+        return Ok(());
+    };
     let mut count = 0u64;
     visit_assigned(&mut |event| {
         let operation = cursor
+            .as_mut()
+            .expect("paged Landlock cursor")
             .next()?
             .ok_or("Landlock observed operations incomplete")?;
         if operation["id"]
@@ -232,17 +235,19 @@ pub(super) fn verify_operations_streamed(
         let id = first
             .checked_add(count)
             .ok_or("observed operation count overflow")?;
-        if operation["id"] != format!("observed-{id}")
-            || operation["turn"] != event["turn"]
-            || operation["kind"] != "other"
-            || operation["evidence"] != "observed"
-        {
-            return Err("Landlock operation pages do not match verified turn events".into());
-        }
+        crate::measurements::turns::validate_observed_operation(
+            &operation, id, "landlock", &event, provenance,
+        )?;
         count += 1;
         Ok(())
     })?;
-    if count != landlock_count || cursor.next()?.is_some() {
+    if count != landlock_count
+        || cursor
+            .as_mut()
+            .expect("paged Landlock cursor")
+            .next()?
+            .is_some()
+    {
         return Err("Landlock observed operations incomplete".into());
     }
     Ok(())
@@ -573,6 +578,40 @@ mod tests {
         std::fs::write(&path, original).unwrap();
         std::fs::remove_file(path).unwrap();
         assert!(read_pages(&root, DIRECTORY, &manifest).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn observed_sources_reconcile_paged_links_and_detect_downgrade() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-landlock-provenance-")
+                .unwrap();
+        let events = (1..=65)
+            .map(|id| json!({"partition":"assigned","event":{"id":id,"turn":1}}))
+            .collect::<Vec<_>>();
+        let event_pages = publish_turns(&root, events.into_iter()).unwrap();
+        let operations = (1..=65).map(|id| json!({"id":format!("observed-{id}"),"turn":1,"kind":"other","evidence":"observed","source":{"collector":"landlock","event_id":id}})).collect::<Vec<_>>();
+        let manifest = publish_operations(&root, operations.into_iter()).unwrap();
+        let turns = json!({"collectors":{"landlock":{"events":[],"event_pages":event_pages,"event_coverage":{"accepted_events":65}}}});
+        let mut document = json!({"observed_source_version":1,"observed_collector_order":["landlock"],"observed_operations":[],"observed_operation_pages":manifest});
+        assert!(
+            crate::measurements::turns::validate_observed_sources(&root, &document, &turns)
+                .unwrap()
+        );
+        document
+            .as_object_mut()
+            .unwrap()
+            .remove("observed_source_version");
+        assert!(
+            crate::measurements::turns::validate_observed_sources(&root, &document, &turns)
+                .is_err()
+        );
+        document["observed_source_version"] = json!(1);
+        document["observed_operation_pages"]["pages"][0]["sha256"] = json!("0".repeat(64));
+        assert!(
+            crate::measurements::turns::validate_observed_sources(&root, &document, &turns)
+                .is_err()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
