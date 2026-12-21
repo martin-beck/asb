@@ -350,13 +350,13 @@ fn context_accounting_summary(label: &str, value: Option<&Value>) -> String {
     let excluded = value["excluded_events"].as_u64().unwrap_or(0);
     if value["source_qualified"] == false {
         return format!(
-            "<p>{}: source unverified; {events} retained candidate records and {excluded} excluded unqualified records are provisional, not verified eligible counts. Turn attribution is unavailable.</p>",
+            "<p>{}: source unverified; {events} retained records and {excluded} unqualified records excluded from the retained input stream are provisional, not verified eligible counts. Turn attribution is unavailable.</p>",
             escape(label)
         );
     }
     if value["context_available"] != true {
         return format!(
-            "<p>{}: retained eligible {events}; excluded unqualified {excluded}; turn attribution unavailable because qualified clock or context evidence is missing.</p>",
+            "<p>{}: retained eligible {events}; unqualified records excluded from the retained input stream {excluded}; turn attribution unavailable because qualified clock or context evidence is missing.</p>",
             escape(label)
         );
     }
@@ -384,7 +384,7 @@ fn context_accounting_summary(label: &str, value: Option<&Value>) -> String {
         .try_fold(0u64, u64::checked_add);
     let Some(unknown) = unknown.filter(|unknown| *unknown <= events - allocated) else {
         return format!(
-            "<p>{}: retained eligible {events}; excluded unqualified {excluded}; unavailable (inconsistent unknown-event accounting).</p>",
+            "<p>{}: retained eligible {events}; unqualified records excluded from the retained input stream {excluded}; unavailable (inconsistent unknown-event accounting).</p>",
             escape(label)
         );
     };
@@ -399,7 +399,7 @@ fn context_accounting_summary(label: &str, value: Option<&Value>) -> String {
         }
     };
     let mut html = format!(
-        "<p><strong>{}</strong>: retained eligible {events}; excluded unqualified {excluded}; raw-turn {}; temporally allocated {}; unallocated {}, including unknown clock or context {}.{} </p>",
+        "<p><strong>{}</strong>: retained eligible {events}; unqualified records excluded from the retained input stream {excluded}; raw-turn {}; temporally allocated {}; unallocated {}, including unknown clock or context {}.{} </p>",
         escape(label),
         proportion(raw),
         proportion(allocated),
@@ -485,7 +485,7 @@ fn render_context_comparison(apparmor: Option<&Value>, landlock: Option<&Value>)
         )
     };
     let mut html = String::from(
-        "<h3>Shared per-turn temporal accounting</h3><p>Counts describe retained observations only: shutdown completeness is unproven, and zero means zero retained records, not absence of activity. Raw counts are wholly inside the completed turn window. Allocated counts include inter-turn activity on the previous turn. Startup and teardown are included only when a validated execution envelope exists; otherwise allocation is partial and before-first/after-last events remain unallocated. Neither establishes causal ownership; crossing and outside events remain unallocated. AppArmor counts captured hook and audit records; Landlock counts candidate interface records. These are different observation surfaces, not equivalent security decisions.</p>",
+        "<h3>Shared per-turn temporal accounting</h3><p>Counts describe retained observations only: shutdown completeness is unproven, and zero means zero retained records, not absence of activity. Raw counts are wholly inside the completed turn window. Allocated counts include inter-turn activity on the previous turn. Startup and teardown are included only when a validated execution envelope exists; otherwise allocation is partial and before-first/after-last events remain unallocated. Neither establishes causal ownership; crossing and outside events remain unallocated. AppArmor counts captured hook and audit records; Landlock counts candidate interface records. Landlock exclusions count only unqualified records in the retained candidate stream, not all unqualified raw observations: current classifiers omit unqualified SIGIO before publishing candidates. These are different observation surfaces, not equivalent security decisions.</p>",
     );
     html.push_str(&scope_html);
     for summary in summaries {
@@ -3082,7 +3082,9 @@ mod tests {
             "execution_envelope_available":true,"phases":{"turn":3,"inter-turn":4,"outside-execution":2,"clock-unavailable":1},
             "raw_turns":{"1":3},"allocated_turns":{"1":7}});
         let html = context_accounting_summary("Landlock", Some(&value));
-        assert!(html.contains("retained eligible 10; excluded unqualified 2"));
+        assert!(html.contains(
+            "retained eligible 10; unqualified records excluded from the retained input stream 2"
+        ));
         assert!(html.contains("raw-turn 3 (30.0%"));
         assert!(html.contains("temporally allocated 7 (70.0%"));
         assert!(html.contains("unallocated 3 (30.0%"));
@@ -3096,11 +3098,14 @@ mod tests {
         let unavailable = json!({"events":3,"context_available":false,"raw_turns":{},"allocated_turns":{},"phases":{}});
         let html = render_context_comparison(Some(&unavailable), None);
         assert!(html.contains("turn attribution unavailable"));
+        assert!(html.contains("unqualified records excluded from the retained input stream 0"));
         assert!(!html.contains("100.0%"));
         let unverified = json!({"events":3,"excluded_events":1,"source_qualified":false,"context_available":true,"raw_turns":{"1":3},"allocated_turns":{"1":3},"phases":{"turn":3}});
         let html = render_context_comparison(None, Some(&unverified));
         assert!(html.contains("source unverified"));
         assert!(html.contains("not verified eligible counts"));
+        assert!(html.contains("1 unqualified records excluded from the retained input stream"));
+        assert!(html.contains("not all unqualified raw observations"));
         assert!(!html.contains("100.0%"));
         assert!(!html.contains("<td>3</td>"));
     }
@@ -3248,6 +3253,7 @@ mod tests {
                 assert_eq!(accounting["events"], 1);
                 assert_eq!(accounting["excluded_events"], 1);
                 assert_eq!(accounting["context_available"], bound && clock);
+                assert!(html.contains("not all unqualified raw observations"));
                 if bound && clock {
                     assert!(html.contains("raw-turn 1 (100.0%"));
                 } else if bound {
@@ -3257,6 +3263,32 @@ mod tests {
                     assert!(!html.contains("raw-turn 1 (100.0%"));
                 }
             }
+        }
+        // Current classifiers omit SIGIO before publishing the candidate
+        // stream. Zero exclusions here must not claim zero raw SIGIO events.
+        for paged in [false, true] {
+            let docs = &mut prepared.data.rows[0].collector_documents;
+            let mut analysis = json!({"collector":"landlock","status":"observed-partial","candidate_interface_events":[events[0]]});
+            if paged {
+                let bytes =
+                    serde_json::to_vec(&json!({"schema_version":1,"events":[events[0]]})).unwrap();
+                fs::write(details.join("page-00001.json"), &bytes).unwrap();
+                analysis["candidate_interface_events"] = json!([]);
+                analysis["candidate_event_pages"] = json!({"schema_version":1,"directory":"landlock-candidate-details","events":1,"detail_bytes":bytes.len(),"pages":[{"file":"page-00001.json","count":1,"sha256":format!("{:x}", Sha256::digest(&bytes))}]});
+            }
+            docs.insert("landlock-analysis".into(), analysis);
+            docs.insert("landlock-raw-verification".into(), json!({"status":"sigio-classifier-unverifiable","raw_capture_bound":true,"turn_clock_reconciled":true,"classification_complete":false}));
+            let stage = root.join(format!("stage-current-{paged}"));
+            fs::create_dir(&stage).unwrap();
+            write_landlock_report(&stage, &prepared).unwrap();
+            let html = fs::read_to_string(stage.join("landlock-analysis-report.html")).unwrap();
+            let accounting: Value = serde_json::from_slice(
+                &fs::read(stage.join("landlock-candidate-0-attribution.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(accounting["excluded_events"], 0);
+            assert!(html.contains("unqualified records excluded from the retained input stream 0"));
+            assert!(html.contains("not all unqualified raw observations"));
         }
         fs::remove_dir_all(root).unwrap();
     }

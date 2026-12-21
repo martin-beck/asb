@@ -77,8 +77,11 @@ identity is scoped to the individual report and benchmark replica. AppArmor coun
 retained hook and audit records; Landlock candidate and turn partitions are
 distinct streams and must not be added together.
 
-The comparison reports retained eligible, excluded unqualified, raw-turn,
-allocated and unallocated counts, and percentages of eligible retained events.
+The comparison reports retained eligible, raw-turn, allocated and unallocated
+counts, plus percentages of eligible retained events. The excluded-unqualified
+count covers only records excluded from the retained candidate stream; it is
+not a count of all unqualified raw SIGIO observations. Current classifiers
+omit unqualified SIGIO before publishing the candidate stream.
 Those percentages are not capture completeness or causal attribution. Empty
 denominators have no percentage; missing clock evidence is unavailable, not
 zero. Landlock capture binding, independent clock reconciliation, and SIGIO
