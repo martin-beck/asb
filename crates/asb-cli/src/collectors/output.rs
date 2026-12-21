@@ -3,7 +3,7 @@
 use super::ProcessData;
 use std::io::{Read, Write};
 
-const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 // Leave 4 MiB beneath comparison's 16 MiB record bound: two 256 KiB raw
 // diagnostic prefixes can each expand SIX-fold during JSON escaping, plus
 // ample space for outer fields. Count without another serialized buffer.

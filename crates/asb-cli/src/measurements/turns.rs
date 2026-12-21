@@ -681,6 +681,215 @@ pub(crate) struct Event {
     pub fields: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+/// A reference to an event in one collector capture, not a causal operation ID.
+pub(crate) fn observed_operation(
+    number: usize,
+    collector: &str,
+    event: &Event,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id":format!("observed-{number}"), "turn":event.turn,
+        "kind":"other", "evidence":"observed",
+        "source":{"collector":collector,"event_id":event.id},
+    })
+}
+
+pub(crate) fn validate_observed_operation(
+    operation: &serde_json::Value,
+    number: u64,
+    collector: &str,
+    event: &serde_json::Value,
+    provenance: bool,
+) -> Result<(), String> {
+    if operation["id"] != format!("observed-{number}")
+        || operation["turn"] != event["turn"]
+        || operation["kind"] != "other"
+        || operation["evidence"] != "observed"
+    {
+        return Err("observed operation differs from collector event".into());
+    }
+    match (provenance, operation.get("source")) {
+        (false, None) => Ok(()),
+        (true, Some(source))
+            if event["id"].as_u64().is_some_and(|id| id > 0)
+                && *source == serde_json::json!({"collector":collector,"event_id":event["id"]}) =>
+        {
+            Ok(())
+        }
+        _ => Err("observed operation source differs from collector event".into()),
+    }
+}
+
+pub(crate) fn observed_provenance_version(document: &serde_json::Value) -> Result<bool, String> {
+    match document.get("observed_source_version") {
+        None => {
+            if document["observed_operations"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item.get("source").is_some()))
+            {
+                Err("observed operation source version is missing".into())
+            } else {
+                Ok(false)
+            }
+        }
+        Some(value) if value == 1 => Ok(true),
+        _ => Err("unsupported observed operation source version".into()),
+    }
+}
+
+/// Validate links against turn events without assigning any causal meaning.
+pub(crate) fn validate_observed_sources(
+    directory: &std::path::Path,
+    operations: &serde_json::Value,
+    turns: &serde_json::Value,
+) -> Result<bool, String> {
+    let provenance = observed_provenance_version(operations)?;
+    if operations["status"] == "unavailable" && !provenance {
+        return Ok(false);
+    }
+    let collectors = turns["collectors"]
+        .as_object()
+        .ok_or("turn collectors missing")?;
+    let order = operations["observed_collector_order"]
+        .as_array()
+        .ok_or("observed collector order missing")?;
+    let inline = operations["observed_operations"]
+        .as_array()
+        .ok_or("inline observed operations missing")?;
+    let manifest = operations
+        .get("observed_operation_pages")
+        .filter(|value| !value.is_null());
+    let mut inline_operations = inline.iter();
+    let mut names = std::collections::BTreeSet::new();
+    let mut source_ids = std::collections::BTreeSet::new();
+    let mut expected = 1u64;
+    let mut paged_first = None;
+    let mut paged_events = None;
+    for name in order {
+        let name = name.as_str().ok_or("invalid observed collector order")?;
+        if !names.insert(name) {
+            return Err("duplicate observed collector order entry".into());
+        }
+        let collector = collectors.get(name).ok_or("unknown observed collector")?;
+        let event_pages = collector
+            .get("event_pages")
+            .filter(|value| !value.is_null());
+        if let Some(event_pages) = event_pages {
+            if name != "landlock" || manifest.is_none() || paged_first.is_some() {
+                return Err("unsupported observed operation page layout".into());
+            }
+            let count = collector["event_coverage"]["accepted_events"]
+                .as_u64()
+                .ok_or("paged event count missing")?;
+            if count > 1_000_000 {
+                return Err("paged source count exceeds its bound".into());
+            }
+            paged_first = Some(expected);
+            paged_events = Some((event_pages, count));
+            expected = expected
+                .checked_add(count)
+                .ok_or("observed operation count overflow")?;
+        } else {
+            for event in collector["events"]
+                .as_array()
+                .ok_or("inline collector events missing")?
+            {
+                let operation = inline_operations
+                    .next()
+                    .ok_or("inline observed operations incomplete")?;
+                validate_observed_operation(operation, expected, name, event, provenance)?;
+                if provenance && !source_ids.insert((name, event["id"].as_u64().unwrap())) {
+                    return Err("duplicate observed operation source".into());
+                }
+                expected = expected
+                    .checked_add(1)
+                    .ok_or("observed operation count overflow")?;
+            }
+        }
+    }
+    if names.len() != collectors.len() || inline_operations.next().is_some() {
+        return Err("inline observed operations differ from collector events".into());
+    }
+    match (manifest, paged_events, paged_first) {
+        (None, None, None) => {}
+        (Some(manifest), Some((events, count)), Some(first)) => {
+            if manifest["directory"] != "landlock-observed-operations"
+                || events["directory"] != "landlock-turn-details"
+            {
+                return Err("invalid observed operation page directories".into());
+            }
+            let mut ids = std::collections::BTreeMap::new();
+            crate::collectors::adapters::landlock::implementation::visit_pages(
+                directory,
+                events,
+                |page| {
+                    for entry in page {
+                        if entry["partition"] == "assigned" {
+                            let event = &entry["event"];
+                            let id = event["id"]
+                                .as_u64()
+                                .filter(|id| *id > 0)
+                                .ok_or("invalid paged source id")?;
+                            if ids.insert(id, event["turn"].clone()).is_some() {
+                                return Err("duplicate paged source id".into());
+                            }
+                            if ids.len() > count as usize {
+                                return Err("paged source count exceeds recorded bound".into());
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            if ids.len() as u64 != count {
+                return Err("paged source count mismatch".into());
+            }
+            let mut n = 0u64;
+            crate::collectors::adapters::landlock::implementation::visit_pages(
+                directory,
+                manifest,
+                |page| {
+                    for operation in page {
+                        let id = if provenance {
+                            operation["source"]["event_id"]
+                                .as_u64()
+                                .ok_or("invalid paged operation source")?
+                        } else {
+                            0
+                        };
+                        let event = if provenance {
+                            let turn = ids
+                                .remove(&id)
+                                .ok_or("paged operation source missing or duplicated")?;
+                            serde_json::json!({"id":id,"turn":turn})
+                        } else {
+                            serde_json::json!({"turn":operation["turn"]})
+                        };
+                        validate_observed_operation(
+                            operation,
+                            first
+                                .checked_add(n)
+                                .ok_or("observed operation count overflow")?,
+                            "landlock",
+                            &event,
+                            provenance,
+                        )?;
+                        n = n
+                            .checked_add(1)
+                            .ok_or("observed operation count overflow")?;
+                    }
+                    Ok(())
+                },
+            )?;
+            if n != count || (provenance && !ids.is_empty()) {
+                return Err("paged observed operations incomplete".into());
+            }
+        }
+        _ => return Err("observed operation page layout mismatch".into()),
+    }
+    Ok(provenance)
+}
+
 /// An admitted collector event retained outside the exclusive per-turn view.
 /// It is evidence, not a dropped measurement: `reason` explains why it could
 /// not truthfully be assigned to exactly one completed turn.
@@ -1346,12 +1555,7 @@ pub(crate) fn publish(
             .checked_add(events.len())
             .ok_or("observed operation count overflow")?;
         let operations = events.iter().enumerate().map(|(index, event)| {
-            serde_json::json!({
-                "id":format!("observed-{}", first_operation + index + 1),
-                "turn":event.turn,
-                "kind":"other",
-                "evidence":"observed",
-            })
+            observed_operation(first_operation + index + 1, adapter.id(), event)
         });
         if paged {
             operation_pages = Some(
@@ -1458,27 +1662,30 @@ pub(crate) fn publish(
     for operation in &mut public_semantic_operations {
         operation.proxy_call_id_sha256 = None;
     }
-    validate_operation_document_record_count(
+    let within_record_limit = validate_operation_document_record_count(
         semantic_operations.len(),
         observed_operations.len(),
         proxy_observations
             .len()
             .saturating_add(assigned_proxy_observations.len()),
-    )?;
-    write_operation_document(
+    )
+    .is_ok();
+    publish_operation_document(
         &session.dir.join("operation-events.json"),
+        within_record_limit,
         &serde_json::json!({
             "schema_version":1,
             "status":"partial",
             "semantic_operations":public_semantic_operations,
             "observed_operations":observed_operations,
             "observed_operation_pages":operation_pages,
+            "observed_source_version":1,
             "observed_collector_order":collector_order,
             "observed_source_classification":observed_source_classification,
             "assigned_proxy_observations":assigned_proxy_observations,
             "unassigned_proxy_observations":proxy_observations,
             "proxy_join_diagnostics":proxy_join_diagnostics,
-            "limitations":"Semantic operations are emitted only by an adapter. A provider-cassette observation is linked to a current-turn tool result only by a unique matching keyed call-ID digest on both sides; ambiguous or absent identities remain unassigned. This establishes identity correspondence, not that replay-time provider delivery caused the tool result: native replay may supply it independently. Collector events are observed effects. Observed operation records do not identify their individual collector source; source classification applies only to the overall source subset. This document does not establish intent, completeness, isolation, or task correctness.",
+            "limitations":"Semantic operations are emitted only by an adapter. A provider-cassette observation is linked to a current-turn tool result only by a unique matching keyed call-ID digest on both sides; ambiguous or absent identities remain unassigned. This establishes identity correspondence, not that replay-time provider delivery caused the tool result: native replay may supply it independently. Observed operation records identify their collector event within this capture; the link does not establish causal ownership, capture completeness, or correctness of every source field. Source classification applies to the overall source subset. This document does not establish intent, completeness, isolation, or task correctness.",
         }),
     )
 }
@@ -1612,11 +1819,39 @@ fn write_operation_document(
     path: &std::path::Path,
     document: &serde_json::Value,
 ) -> Result<(), String> {
-    let bytes = serde_json::to_vec(document).map_err(|error| error.to_string())?;
+    let bytes = crate::evidence::json_bytes(document)?;
     if bytes.len() > MAX_OPERATION_DOCUMENT_BYTES {
         return Err("operation evidence exceeds the document byte limit".into());
     }
-    super::write_json(path, document)
+    crate::evidence::write_prepared_json(path, &bytes)
+}
+
+fn publish_operation_document(
+    path: &std::path::Path,
+    within_record_limit: bool,
+    document: &serde_json::Value,
+) -> Result<(), String> {
+    let reason = if within_record_limit {
+        match crate::evidence::json_bytes(document) {
+            Ok(bytes) if bytes.len() <= MAX_OPERATION_DOCUMENT_BYTES => {
+                return crate::evidence::write_prepared_json(path, &bytes);
+            }
+            Ok(_) => "operation evidence exceeds the document byte limit",
+            Err(error) if error.starts_with("encoded evidence JSON exceeds ") => {
+                "operation evidence exceeds the document byte limit"
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        "operation evidence exceeds the document record limit"
+    };
+    write_operation_document(
+        path,
+        &serde_json::json!({
+            "schema_version":1, "status":"unavailable", "reason":reason,
+            "limitations":"Operation provenance is unavailable; collector measurements remain available."
+        }),
+    )
 }
 
 fn validate_operation_document_record_count(
@@ -2083,6 +2318,85 @@ mod tests {
     static Z_ORDERED_EVENT: OrderedEventAdapter = OrderedEventAdapter("z-fixture", 1);
     static A_ORDERED_EVENT: OrderedEventAdapter = OrderedEventAdapter("a-fixture", 1);
 
+    struct ManyEventsAdapter;
+    impl crate::collectors::CollectorAdapter for ManyEventsAdapter {
+        fn id(&self) -> &'static str {
+            "many-events-fixture"
+        }
+        fn turn_source(&self, _: &mut super::super::Session) -> Source {
+            Source {
+                scope: "fixture".into(),
+                source: self.id().into(),
+                clock_domain: Some("a".repeat(64)),
+                events_observed: Some(45_000),
+                ..Default::default()
+            }
+        }
+        fn turn_events(&self, _: &mut super::super::Session, _: &Boundaries) -> Vec<Event> {
+            (1..=45_000)
+                .map(|id| Event {
+                    id,
+                    turn: 1,
+                    start_ns: 11,
+                    end_ns: 12,
+                    name: "fixture".into(),
+                    fields: Default::default(),
+                })
+                .collect()
+        }
+    }
+    static MANY_EVENTS_ADAPTER: ManyEventsAdapter = ManyEventsAdapter;
+
+    #[test]
+    fn oversized_optional_operations_preserve_turn_measurements_and_complete_report() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-oversized-operations-")
+                .unwrap();
+        let dir = root.join("sweep-results/000-0/measurements");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join("sweep.toml"), "configs=['0.toml']\n").unwrap();
+        std::fs::write(
+            root.join("0.toml"),
+            "agent='fixture'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("run.json"),
+            br#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.adapters = vec![&MANY_EVENTS_ADAPTER];
+        session.state::<State>().borrow_mut().boundaries = Some(boundaries());
+        publish(&mut session, Some(2), &[]).unwrap();
+        let operations: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("operation-events.json")).unwrap())
+                .unwrap();
+        assert_eq!(operations["status"], "unavailable");
+        assert!(
+            operations["reason"]
+                .as_str()
+                .unwrap()
+                .contains("byte limit")
+        );
+        let turns: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("turn-measurements.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            turns["collectors"]["many-events-fixture"]["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            45_000
+        );
+        crate::compare::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        assert!(
+            root.join("results/sweep-comparison/agent-turn-report.html")
+                .exists()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn publisher_preserves_reverse_alphabetical_nonempty_collector_order() {
         let dir =
@@ -2117,6 +2431,73 @@ mod tests {
         );
         assert_eq!(operations["observed_operations"][0]["id"], "observed-1");
         assert_eq!(operations["observed_operations"][1]["id"], "observed-2");
+        assert_eq!(
+            operations["observed_operations"][0]["source"],
+            serde_json::json!({"collector":"z-fixture","event_id":1})
+        );
+        assert_eq!(
+            operations["observed_operations"][1]["source"],
+            serde_json::json!({"collector":"a-fixture","event_id":1})
+        );
+        assert!(validate_observed_sources(&dir, &operations, &document).unwrap());
+        for field in ["collector", "event_id"] {
+            let mut bad = operations.clone();
+            bad["observed_operations"][0]["source"][field] = serde_json::json!(0);
+            assert!(validate_observed_sources(&dir, &bad, &document).is_err());
+        }
+        let mut missing = operations.clone();
+        missing["observed_operations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("source");
+        assert!(validate_observed_sources(&dir, &missing, &document).is_err());
+        let mut bad_version = operations.clone();
+        bad_version["observed_source_version"] = serde_json::json!(2);
+        assert!(validate_observed_sources(&dir, &bad_version, &document).is_err());
+        let mut duplicate = document.clone();
+        let extra = duplicate["collectors"]["a-fixture"]["events"][0].clone();
+        duplicate["collectors"]["a-fixture"]["events"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra);
+        let mut duplicate_ops = operations.clone();
+        let mut extra = duplicate_ops["observed_operations"][1].clone();
+        extra["id"] = serde_json::json!("observed-3");
+        duplicate_ops["observed_operations"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra);
+        assert!(validate_observed_sources(&dir, &duplicate_ops, &duplicate).is_err());
+        let mut legacy = operations.clone();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("observed_source_version");
+        for operation in legacy["observed_operations"].as_array_mut().unwrap() {
+            operation.as_object_mut().unwrap().remove("source");
+        }
+        assert!(!validate_observed_sources(&dir, &legacy, &document).unwrap());
+        assert!(
+            validate_observed_sources(&dir, &operations, &serde_json::json!({"collectors":{}}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn observed_sources_accept_empty_collectors_without_inventing_events() {
+        let operations = serde_json::json!({"observed_source_version":1,"observed_collector_order":["empty"],"observed_operations":[],"observed_operation_pages":null});
+        let turns =
+            serde_json::json!({"collectors":{"empty":{"status":"unavailable","events":[]}}});
+        assert!(validate_observed_sources(std::path::Path::new("."), &operations, &turns).unwrap());
+        let empty = serde_json::json!({"observed_source_version":1,"observed_collector_order":[],"observed_operations":[],"observed_operation_pages":null});
+        assert!(
+            validate_observed_sources(
+                std::path::Path::new("."),
+                &empty,
+                &serde_json::json!({"collectors":{}})
+            )
+            .unwrap()
+        );
     }
 
     #[test]
@@ -3200,5 +3581,23 @@ mod tests {
         let oversized = serde_json::json!({"payload":"x".repeat(MAX_OPERATION_DOCUMENT_BYTES)});
         assert!(write_operation_document(&path, &oversized).is_err());
         assert!(!path.exists());
+
+        let records = (0..45_000)
+            .map(|id| {
+                serde_json::json!({
+                    "id": format!("observed-{id}"), "turn": 1, "kind": "other",
+                    "evidence": "observed", "source": {"collector":"apparmor", "event_id":id}
+                })
+            })
+            .collect::<Vec<_>>();
+        let document = serde_json::json!({"operations":records});
+        assert!(serde_json::to_vec(&document).unwrap().len() <= MAX_OPERATION_DOCUMENT_BYTES);
+        assert!(
+            crate::evidence::json_bytes(&document).unwrap().len() > MAX_OPERATION_DOCUMENT_BYTES
+        );
+        std::fs::write(&path, b"existing evidence").unwrap();
+        assert!(write_operation_document(&path, &document).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing evidence");
+        std::fs::remove_file(path).unwrap();
     }
 }
