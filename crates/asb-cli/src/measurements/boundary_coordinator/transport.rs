@@ -493,6 +493,7 @@ mod tests {
     struct FixtureRoot {
         child: Option<Child>,
         keeper: crate::process_cleanup::OwnedReaper,
+        unconfirmed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[cfg(target_os = "linux")]
@@ -503,6 +504,7 @@ mod tests {
             Ok(Self {
                 child: Some(command.spawn()?),
                 keeper,
+                unconfirmed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             })
         }
 
@@ -524,6 +526,8 @@ mod tests {
                 Ok(Some(_)) => return Ok(()),
                 Ok(None) => {}
                 Err(error) => {
+                    self.unconfirmed
+                        .store(true, std::sync::atomic::Ordering::Release);
                     self.keeper.adopt_wait_only(child);
                     return Err(io::Error::other(format!(
                         "fixture root cleanup unconfirmed; exact child retained in wait-only custody; observation={error}"
@@ -539,6 +543,8 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(5))
                     }
                     result => {
+                        self.unconfirmed
+                            .store(true, std::sync::atomic::Ordering::Release);
                         self.keeper.adopt_wait_only(child);
                         return Err(io::Error::other(format!(
                             "fixture root cleanup unconfirmed; exact child retained in wait-only custody; observation={result:?}; signal={signal:?}"
@@ -556,9 +562,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     impl Drop for FixtureRoot {
         fn drop(&mut self) {
-            if let Err(error) = self.stop() {
-                eprintln!("{error}");
-            }
+            let _ = self.stop();
         }
     }
 
@@ -742,6 +746,7 @@ mod tests {
         )
         .unwrap();
         let pid = root.child().id();
+        let unconfirmed = std::sync::Arc::clone(&root.unconfirmed);
         let mut output = BufReader::new(root.child().stdout.take().unwrap());
         assert_eq!(
             fixture_line(root.child(), &mut output, Duration::from_millis(100))
@@ -750,6 +755,7 @@ mod tests {
             io::ErrorKind::TimedOut
         );
         drop(root);
+        assert!(!unconfirmed.load(std::sync::atomic::Ordering::Acquire));
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 
@@ -770,8 +776,10 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("cleanup unconfirmed"));
         assert!(root.child.is_none());
+        let unconfirmed = std::sync::Arc::clone(&root.unconfirmed);
         assert_eq!(workers.count(), 1);
         drop(root);
+        assert!(unconfirmed.load(std::sync::atomic::Ordering::Acquire));
         workers.wait_finished();
     }
 
@@ -787,6 +795,7 @@ mod tests {
         )
         .unwrap();
         let pid = root.child().id();
+        let unconfirmed = std::sync::Arc::clone(&root.unconfirmed);
         let mut input = root.child().stdin.take().unwrap();
         let error = root
             .stop_with(Duration::from_millis(20), |_| {
@@ -796,12 +805,38 @@ mod tests {
         assert!(error.to_string().contains("wait-only custody"));
         assert!(root.child.is_none());
         drop(root);
+        assert!(unconfirmed.load(std::sync::atomic::Ordering::Acquire));
         assert!(!workers.finished());
         assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
         input.write_all(b"x").unwrap();
         drop(input);
         workers.wait_finished();
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fixture_cleanup_outcome_survives_unwind_without_output() {
+        use std::process::{Command, Stdio};
+        let workers = crate::process_cleanup::test_support::Scope::new();
+        let mut root = FixtureRoot::spawn(
+            Command::new("python3")
+                .args(["-I", "-S", "-c", "import sys; sys.stdin.read(1)"])
+                .stdin(Stdio::piped()),
+        )
+        .unwrap();
+        let mut input = root.child().stdin.take().unwrap();
+        let unconfirmed = std::sync::Arc::clone(&root.unconfirmed);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _ = root.stop_with(Duration::ZERO, |_| Err(io::Error::other("injected")));
+            panic!("fixture failed");
+        }));
+        assert!(unwind.is_err());
+        assert!(unconfirmed.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!workers.finished());
+        input.write_all(b"x").unwrap();
+        drop(input);
+        workers.wait_finished();
     }
 
     #[test]
@@ -1141,6 +1176,23 @@ mod tests {
     #[test]
     #[ignore = "requires both real helpers and BPF objects in a disposable KVM guest"]
     fn managed_real_dual_collector_handshake() {
+        let unconfirmed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            managed_real_dual_collector_handshake_inner(std::sync::Arc::clone(&unconfirmed));
+        }));
+        assert!(
+            !unconfirmed.load(std::sync::atomic::Ordering::Acquire),
+            "fixture root cleanup unconfirmed; exact child retained in wait-only custody"
+        );
+        if let Err(failure) = result {
+            std::panic::resume_unwind(failure);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn managed_real_dual_collector_handshake_inner(
+        unconfirmed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
         use crate::measurements::producer::{Policy, command};
         use std::fs::File;
         use std::process::{Command, Stdio};
@@ -1157,6 +1209,7 @@ mod tests {
                 .stdout(Stdio::piped()),
         )
         .unwrap();
+        root.unconfirmed = unconfirmed;
         let mut input = root.child().stdin.take().unwrap();
         let mut output = BufReader::new(root.child().stdout.take().unwrap());
         let line = fixture_line(root.child(), &mut output, Duration::from_secs(10)).unwrap();
