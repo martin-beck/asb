@@ -283,7 +283,11 @@ int main(void) {
 
     def test_namespace_copy_probe_is_paired_filtered_and_source_distinct(self):
         document = CORE.read_text()
-        self.assertIn("#define ASB_COPY_NAMESPACE_FLAGS 0x7c020080ULL", document)
+        self.assertIn("#define ASB_COPY_NAMESPACE_FLAGS 0x6e020080ULL", document)
+        flags = 0x6e020080
+        for selected in (0x80, 0x20000, 0x2000000, 0x4000000, 0x8000000, 0x20000000, 0x40000000):
+            self.assertTrue(flags & selected)
+        self.assertEqual(flags & 0x10000000, 0)  # user namespaces are tracked separately
         entry = document.split('SEC("fentry/copy_namespaces")', 1)[1].split('SEC("fexit/copy_namespaces")', 1)[0]
         exit = document.split('SEC("fexit/copy_namespaces")', 1)[1].split('SEC("fentry/hook_ptrace_access_check")', 1)[0]
         self.assertIn("if (!(flags & ASB_COPY_NAMESPACE_FLAGS)) return 0;", entry)

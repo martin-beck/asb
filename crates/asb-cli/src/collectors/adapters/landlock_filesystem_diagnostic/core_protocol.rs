@@ -51,7 +51,7 @@ const OPERATION_ABSTRACT_UNIX_STREAM: u16 = 20;
 const OPERATION_ABSTRACT_UNIX_DGRAM: u16 = 21;
 const OPERATION_ASYNC_SIGNAL: u16 = 22;
 const OPERATION_NAMESPACE_COPY: u16 = 23;
-const COPY_NAMESPACE_FLAGS: u64 = 0x7c02_0080;
+const COPY_NAMESPACE_FLAGS: u64 = 0x6e02_0080;
 const NETWORK_ADDRESS_PRESENT: u64 = 1;
 const MSG_FASTOPEN: u64 = 0x2000_0000;
 
@@ -1473,6 +1473,14 @@ mod tests {
             .copy_from_slice(&0x8000_0000u64.to_le_bytes());
         assert!(decode(&bad_flags).is_err());
         assert!(visit(bad_flags.as_slice(), |_| Ok(())).is_err());
+        bad_flags[event_start + HEADER_BYTES + 48..event_start + HEADER_BYTES + 56]
+            .copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert!(decode(&bad_flags).is_err());
+        assert!(visit(bad_flags.as_slice(), |_| Ok(())).is_err());
+        bad_flags[event_start + HEADER_BYTES + 48..event_start + HEADER_BYTES + 56]
+            .copy_from_slice(&0x0200_0000u64.to_le_bytes());
+        assert!(decode(&bad_flags).is_ok());
+        assert!(visit(bad_flags.as_slice(), |_| Ok(())).is_ok());
         let mut event = stream.events[0].clone();
         event.operation = OPERATION_NAMESPACE_COPY;
         event.values[0] = 0x4000_0000;
