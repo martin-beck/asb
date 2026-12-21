@@ -8,7 +8,7 @@ mod output;
 pub(crate) mod time_unit;
 #[cfg(test)]
 pub(crate) use output::process_output_fixture;
-pub(crate) use output::{read_complete_output, validate_processed_output};
+pub(crate) use output::{MAX_INPUT_BYTES, read_complete_output, validate_processed_output};
 pub(crate) use time_unit::TimeUnit;
 
 use std::collections::{BTreeMap, BTreeSet};
