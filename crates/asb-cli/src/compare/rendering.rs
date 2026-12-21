@@ -576,7 +576,7 @@ impl AppArmorPhaseWindows {
     ) -> (Option<u64>, &'static str) {
         match context.phase {
             "turn" => (context.turn, "raw-turn-window"),
-            "startup" | "teardown" => (context.allocated_turn, "execution-edge-window"),
+            "startup" | "teardown" => (None, "execution-edge-window"),
             "clock-unavailable" => (None, "clock-unavailable"),
             _ => (None, "outside-or-crossing"),
         }
@@ -658,7 +658,7 @@ fn landlock_clock_qualified(verification: Option<&Value>) -> bool {
         && verification.is_some_and(|value| value["turn_clock_reconciled"] == true)
 }
 
-const APPARMOR_FILTER_CONTROLS: &str = "<label>Turn view <select id=\"window-filter\"><option value=\"raw\">Raw lifecycle windows</option><option value=\"phase\">Execution-phase windows</option><option value=\"allocated\">Temporal allocation</option></select></label> <label>Filter by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned in selected view only</label><p>Crossing intervals remain unassigned. In the temporal allocation view, turn filters show allocated events; select unassigned to inspect crossing events adjacent to a turn. Execution-phase windows extend only the outer edges of validated lifecycle windows. Temporal allocation additionally places inter-turn overhead on the previous turn. Neither indicates causal ownership.</p>";
+const APPARMOR_FILTER_CONTROLS: &str = "<label>Turn view <select id=\"window-filter\"><option value=\"raw\">Raw lifecycle windows</option><option value=\"phase\">Execution-phase context</option><option value=\"allocated\">Temporal allocation</option></select></label> <label>Filter by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned in selected view only</label><p>Crossing intervals remain unassigned. Execution-phase context identifies startup and teardown but does not assign them to a turn. The separate temporal allocation view conventionally assigns startup to the first turn, inter-turn activity to the previous turn, and teardown to the last turn. These allocations do not establish causal ownership.</p>";
 const APPARMOR_FILTER_SCRIPT: &str = include_str!("apparmor_filters.js");
 
 pub(super) fn write_apparmor_detail_pages(
@@ -698,7 +698,7 @@ pub(super) fn write_apparmor_detail_pages(
     }
     let phase_turn_windows = phase_windows
         .as_ref()
-        .map(|windows| windows.phase.attribution_turns())
+        .map(|windows| windows.raw.turns.clone())
         .unwrap_or_default();
     let mut phase_counts = [0u64; 4];
     let mut contexts = ContextAccounting {
@@ -751,10 +751,10 @@ pub(super) fn write_apparmor_detail_pages(
             ));
         }
         let mut html = String::from(HTML_HEAD);
-        html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Shutdown completeness is unproven; retained records do not establish absent activity. {attribution_description} The execution-edge window is an additional temporal view, not a raw turn. Captured fields may be unavailable or truncated at source.</p><p><a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style>"));
+        html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Shutdown completeness is unproven; retained records do not establish absent activity. {attribution_description} Execution-edge events remain unassigned to raw turns. Captured fields may be unavailable or truncated at source.</p><p><a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style>"));
         html.push_str(&format!("<p><a href=\"apparmor-details-{row_index}-{page_index}-attribution.json\">Download page attribution JSON</a></p>"));
         html.push_str(APPARMOR_FILTER_CONTROLS);
-        html.push_str("<table><thead><tr><th>ID</th><th>Raw turn window</th><th>Raw attribution</th><th>Execution-phase window</th><th>Shared temporal context</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">");
+        html.push_str("<table><thead><tr><th>ID</th><th>Raw turn window</th><th>Raw attribution</th><th>Execution-phase context</th><th>Shared temporal context</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">");
         let mut turns = std::collections::BTreeSet::new();
         let mut audit_turns = std::collections::BTreeSet::new();
         let mut unassigned_turns = std::collections::BTreeSet::new();
@@ -937,7 +937,7 @@ pub(super) fn write_apparmor_detail_pages(
             turn_list(&turns), turn_list(&audit_turns), turn_list(&unassigned_turns), turn_list(&unassigned_audit_turns), turn_list(&phase_turns), turn_list(&phase_audit_turns), turn_list(&phase_unassigned_turns), turn_list(&phase_unassigned_audit_turns), turn_list(&allocated_turns), turn_list(&allocated_audit_turns), turn_list(&allocated_unassigned_turns), turn_list(&allocated_unassigned_audit_turns), page_index + 1, events.len()
         ).map_err(crate::io_error)?;
     }
-    write!(index_html, "</ol><p>Execution-phase view (all captured / audit): raw-turn windows {} / {}; additional edge windows {} / {}; outside or crossing {} / {}; phase view unavailable {} / {}. The edge view extends only the first and last turn windows using the validated controller envelope; it does not prove causal ownership.</p>", phase_counts[0],phase_audit_counts[0],phase_counts[1],phase_audit_counts[1],phase_counts[2],phase_audit_counts[2],phase_counts[3],phase_audit_counts[3]).map_err(crate::io_error)?;
+    write!(index_html, "</ol><p>Execution-phase view (all captured / audit): raw-turn windows {} / {}; unassigned execution edges {} / {}; outside or crossing {} / {}; phase view unavailable {} / {}. The validated controller envelope identifies startup and teardown context; it does not assign those observations to a turn or prove causal ownership.</p>", phase_counts[0],phase_audit_counts[0],phase_counts[1],phase_audit_counts[1],phase_counts[2],phase_audit_counts[2],phase_counts[3],phase_audit_counts[3]).map_err(crate::io_error)?;
     write!(index_html, "<h2>Shared temporal accounting</h2><p>Allocated overhead is a reporting policy, not causal ownership. <a href=\"apparmor-details-{row_index}-attribution.json\">Machine-readable accounting</a></p><pre>{}</pre>", escape(&serde_json::to_string_pretty(&contexts).map_err(|error| Error::Input(error.to_string()))?)).map_err(crate::io_error)?;
     fs::write(
         stage.join(format!("apparmor-details-{row_index}-attribution.json")),
@@ -3738,11 +3738,11 @@ mod tests {
         );
         assert_eq!(
             windows.classify(&event(90, 100)),
-            (Some(1), "execution-edge-window")
+            (None, "execution-edge-window")
         );
         assert_eq!(
             windows.classify(&event(300, 310)),
-            (Some(2), "execution-edge-window")
+            (None, "execution-edge-window")
         );
         assert_eq!(
             windows.classify(&event(200, 210)),
@@ -3870,6 +3870,7 @@ mod tests {
             serde_json::json!({"id":1,"hook_id":0,"turn":null,"adjacent_turns":[],"normalized_interval_ns":[91,95]}),
             serde_json::json!({"id":2,"hook_id":0,"turn":null,"adjacent_turns":[1,2],"normalized_interval_ns":[199,211]}),
             serde_json::json!({"id":3,"hook_id":1,"turn":1,"adjacent_turns":[],"normalized_interval_ns":[110,120]}),
+            serde_json::json!({"id":4,"hook_id":0,"turn":null,"adjacent_turns":[],"normalized_interval_ns":[301,305]}),
         ];
         let mut pages = Vec::new();
         for (index, event) in events.iter().enumerate() {
@@ -3878,12 +3879,17 @@ mod tests {
             fs::write(details.join(&name), &text).unwrap();
             pages.push(serde_json::json!({"file":name,"count":1,"sha256":format!("{:x}", Sha256::digest(text.as_bytes()))}));
         }
-        write_apparmor_detail_pages(&root, 0, &serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":pages,"events":3,"attribution":{"clock_unavailable":0}}})).unwrap();
+        write_apparmor_detail_pages(&root, 0, &serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
         let index = fs::read_to_string(root.join("apparmor-details-0-index.html")).unwrap();
         assert!(index.contains("data-turns=\"\" data-audit-turns=\"\" data-unassigned-turns=\"\""));
-        assert!(index.contains(
-            "data-phase-turns=\"1\" data-phase-audit-turns=\"1\" data-phase-unassigned-turns=\"\""
+        let edge_index = index
+            .lines()
+            .find(|line| line.contains("Page 1</a>"))
+            .unwrap();
+        assert!(edge_index.contains(
+            "data-phase-turns=\"\" data-phase-audit-turns=\"\" data-phase-unassigned-turns=\"\""
         ));
+        assert!(edge_index.contains("data-phase-unassigned-count=\"1\""));
         assert!(index.contains("data-phase-turns=\"1,2\" data-phase-audit-turns=\"1,2\" data-phase-unassigned-turns=\"1,2\""));
         let crossing_index = index
             .lines()
@@ -3895,8 +3901,16 @@ mod tests {
             edge.contains("checked against the retained capture and raw lifecycle turn windows")
         );
         assert!(!edge.contains("turn attribution is unavailable"));
-        assert!(edge.contains("data-unassigned=\"true\" data-turns=\"\" data-phase-unassigned=\"false\" data-phase-turns=\"1\""));
-        assert!(edge.contains("1 (execution-edge-window)"));
+        assert!(edge.contains("data-unassigned=\"true\" data-turns=\"\" data-phase-unassigned=\"true\" data-phase-turns=\"\""));
+        assert!(edge.contains("Unassigned (execution-edge-window)"));
+        assert!(edge.contains("does not assign them to a turn"));
+        assert!(edge.contains("data-allocated-unassigned=\"false\" data-allocated-turns=\"1\""));
+        let teardown = fs::read_to_string(root.join("apparmor-details-0-3.html")).unwrap();
+        assert!(teardown.contains("data-phase-unassigned=\"true\" data-phase-turns=\"\""));
+        assert!(teardown.contains("Unassigned (execution-edge-window)"));
+        assert!(
+            teardown.contains("data-allocated-unassigned=\"false\" data-allocated-turns=\"2\"")
+        );
         let crossing = fs::read_to_string(root.join("apparmor-details-0-1.html")).unwrap();
         assert!(crossing.contains("data-unassigned=\"true\" data-turns=\"1,2\" data-phase-unassigned=\"true\" data-phase-turns=\"1,2\""));
         assert!(crossing.contains("data-allocated-unassigned=\"true\" data-allocated-turns=\"\" data-allocated-unassigned-turns=\"1,2\""));
