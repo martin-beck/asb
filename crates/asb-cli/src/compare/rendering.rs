@@ -1350,6 +1350,41 @@ fn usable_collector_document<'a>(
     documents.get(analysis).or(receipt)
 }
 
+fn render_final_lifecycle(collector: &str, receipt: Option<&Value>) -> String {
+    let evidence = receipt
+        .and_then(|value| value.get("final_lifecycle"))
+        .filter(|value| value["schema_version"].as_u64() == Some(1));
+    let Some(evidence) = evidence else {
+        return format!(
+            "<p><strong>{} final lifecycle:</strong> unavailable (legacy, missing or unsupported evidence). Shutdown completeness remains unproven.</p>",
+            escape(collector)
+        );
+    };
+    let boolean = |name: &str| match evidence[name].as_bool() {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let pipe = if evidence["producer_pipe_buffer_drain"] == "observed"
+        && evidence["collector_guardian_cleanup_confirmed"] == true
+        && evidence["producer_capture_complete"] == true
+    {
+        "observed after collector guardian settlement"
+    } else {
+        "unconfirmed"
+    };
+    format!(
+        "<details><summary>{} recorded final lifecycle</summary><p>These are recorded producer facts, not independent verification or proof of complete kernel observation.</p><ul><li>Collector interruption requested: {}; acknowledged: {}; stop preceded terminal observation: {}.</li><li>Collector guardian cleanup confirmed: {}. Producer capture complete: {}. Buffered producer pipe drain: {} (not EOF or kernel ring drain).</li><li>Probe detach: unverified. Kernel ring drain: unverified. Kernel callback quiescence: unknown. Measured process-tree settlement: unknown.</li></ul></details>",
+        escape(collector),
+        boolean("interruption_requested"),
+        boolean("interruption_acknowledged"),
+        boolean("stop_preceded_terminal_observation"),
+        boolean("collector_guardian_cleanup_confirmed"),
+        boolean("producer_capture_complete"),
+        pipe,
+    )
+}
+
 fn landlock_verification_explanation(status: &str) -> &'static str {
     match status {
         "verified" => {
@@ -1430,6 +1465,18 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             escape(trial_label(row)),
             row.replica_index.unwrap_or(1)
         ));
+        for collector in ["landlock", "apparmor"] {
+            if row.collector_documents.contains_key(collector)
+                || row
+                    .collector_documents
+                    .contains_key(&format!("{collector}-analysis"))
+            {
+                html.push_str(&render_final_lifecycle(
+                    collector,
+                    row.collector_documents.get(collector),
+                ));
+            }
+        }
         for document in [landlock, diagnostic].into_iter().flatten() {
             html.push_str(&format!(
                 "<h3>{}</h3>",
@@ -3110,6 +3157,44 @@ fn write_histogram_svg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_lifecycle_report_preserves_unknowns_and_legacy_evidence() {
+        let receipt = serde_json::json!({"final_lifecycle": {
+            "schema_version": 1,
+            "interruption_requested": true,
+            "interruption_acknowledged": false,
+            "stop_preceded_terminal_observation": null,
+            "collector_guardian_cleanup_confirmed": true,
+            "producer_capture_complete": true,
+            "producer_pipe_buffer_drain": "observed",
+            "probe_detach": "confirmed",
+            "kernel_callback_quiescence": "confirmed"
+        }});
+        let html = render_final_lifecycle("landlock", Some(&receipt));
+        assert!(html.contains("interruption requested: yes; acknowledged: no; stop preceded terminal observation: unknown"));
+        assert!(html.contains(
+            "Buffered producer pipe drain: observed after collector guardian settlement"
+        ));
+        assert!(html.contains("Probe detach: unverified"));
+        assert!(html.contains("Kernel callback quiescence: unknown"));
+        assert!(
+            render_final_lifecycle("apparmor", Some(&serde_json::json!({})))
+                .contains("legacy, missing or unsupported")
+        );
+        let mut malformed = receipt;
+        malformed["final_lifecycle"]["collector_guardian_cleanup_confirmed"] =
+            serde_json::json!("true");
+        assert!(
+            render_final_lifecycle("apparmor", Some(&malformed))
+                .contains("Buffered producer pipe drain: unconfirmed")
+        );
+        malformed["final_lifecycle"]["schema_version"] = serde_json::json!(2);
+        assert!(
+            render_final_lifecycle("apparmor", Some(&malformed))
+                .contains("legacy, missing or unsupported")
+        );
+    }
 
     #[test]
     fn shared_context_comparison_labels_allocation_and_missing_evidence() {
