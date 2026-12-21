@@ -47,14 +47,14 @@ The peer is only a fixture, not a collector; acknowledgement does not prove
 kernel quiescence, event attribution, or descendant completion. This remains
 unwired from production. Cancellation is required to interrupt a silent peer.
 
-The test-only `measurements::boundary_coordinator` model exercises ordered,
+The compiled but unwired `measurements::boundary_coordinator` model exercises ordered,
 per-attempt acknowledgements from a fixed collector set without a clock. It
 does not launch collectors or validate their receipts and is not connected to
 benchmark execution. A successful modeled handshake proves neither kernel
 callback quiescence nor causal turn ownership. Run its tests with
 `cargo test -p asb-cli --lib measurements::boundary_coordinator`.
 
-On Unix, the same test-only module includes an experimental fixed-frame,
+On Linux, the same module includes an experimental fixed-frame,
 collector-bound socket driver with explicit cancellation and closure handling.
 It does not itself launch collectors or prove marker provenance. Its collector
 frames differ from the separate proposed ASEP epoch frames; production use
