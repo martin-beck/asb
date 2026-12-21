@@ -33,6 +33,9 @@ if (process.argv[2] === 'wrapper') {
   if (process.env.ASB_TEST_PI_CLOSE_BEFORE_ACK === '1' && process.env.ASB_TEST_PI_SOCKET !== '1') {
     throw new Error('ASB_TEST_PI_CLOSE_BEFORE_ACK requires ASB_TEST_PI_SOCKET=1');
   }
+  if (process.env.ASB_TEST_PI_ENTRY === '1' && process.env.ASB_TEST_PI_SOCKET !== '1') {
+    throw new Error('ASB_TEST_PI_ENTRY requires ASB_TEST_PI_SOCKET=1');
+  }
   const root = mkdtempSync(join(tmpdir(), 'asb-pi-sdk-'));
   const requests = [];
   const server = createServer((request, response) => {
@@ -80,7 +83,12 @@ if (process.argv[2] === 'wrapper') {
     await once(boundaryServer, 'listening');
     env.ASB_TEST_PI_BOUNDARY_SOCKET = boundaryPath;
   }
-  const child = spawn(process.execPath, [process.argv[1], 'wrapper'], { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const entry = resolve(dirname(process.argv[1]), '../assets/scripts/pi-sdk-boundary-entry.mjs');
+  const childArgs = process.env.ASB_TEST_PI_ENTRY === '1'
+    ? [entry, resolve(index), root, config, 'fixture', boundaryPath, '07'.repeat(16)]
+    : [process.argv[1], 'wrapper'];
+  const child = spawn(process.execPath, childArgs, { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  if (process.env.ASB_TEST_PI_ENTRY === '1') child.stdin.end('fixture task');
   let stdout = '', stderr = '';
   child.stdout.on('data', chunk => { stdout += chunk; });
   child.stderr.on('data', chunk => { stderr += chunk; });
@@ -155,7 +163,8 @@ if (process.argv[2] === 'wrapper') {
     assert.equal(requests.length, 2);
     assert.deepEqual(requests[0].body.tools, requests[1].body.tools);
     assert.deepEqual(requests[0].body.messages, requests[1].body.messages);
-    console.log('installed Pi SDK direct turn subscriber passed');
+    console.log(process.env.ASB_TEST_PI_ENTRY === '1'
+      ? 'installed Pi SDK boundary entry passed' : 'installed Pi SDK direct turn subscriber passed');
     }
   } finally {
     clearTimeout(timeout);

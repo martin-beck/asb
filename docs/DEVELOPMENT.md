@@ -52,6 +52,11 @@ explicit paths and attempt identity without selecting this path for normal
 benchmark runs. Run `node crates/asb-cli/tests/pi_sdk_boundary_entry.mjs` and
 `cargo test -p asb-cli --lib boundary_launch`. These mock tests do not establish
 collector readiness, cancellation custody, or production compatibility.
+With an installed pinned SDK, set `ASB_TEST_PI_INDEX`, `ASB_TEST_PI_SOCKET=1`
+and `ASB_TEST_PI_ENTRY=1` when running the installed SDK fixture to launch the
+actual entry with a local mock provider and explicit boundary acknowledgements.
+`ASB_TEST_PI_CLOSE_BEFORE_ACK=1` exercises peer loss. This does not launch real
+collectors or exercise the Rust launch builder.
 
 The compiled but unwired `measurements::boundary_coordinator` model exercises ordered,
 per-attempt acknowledgements from a fixed collector set without a clock. It

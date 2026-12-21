@@ -18,6 +18,14 @@ import sys
 SOURCE_ROOT = PurePosixPath("crates/asb-cli/src")
 TEST_ROOT = PurePosixPath("crates/asb-cli/tests")
 COMMON_TARGETS = ("config::", "parser::", "project::")
+PI_BOUNDARY_FIXTURES = frozenset({
+    "crates/asb-cli/tests/pi_sdk_boundary_entry.mjs",
+    "crates/asb-cli/tests/pi_sdk_boundary_prototype.mjs",
+    "crates/asb-cli/tests/pi_sdk_turn_prototype.mjs",
+    "crates/asb-cli/assets/scripts/pi-sdk-boundary-entry.mjs",
+    "crates/asb-cli/assets/scripts/pi-sdk-boundary-prototype.mjs",
+    "crates/asb-cli/assets/scripts/pi-sdk-turn-prototype.mjs",
+})
 
 
 def component_targets(paths: list[str]) -> tuple[str, ...]:
@@ -32,6 +40,8 @@ def component_targets(paths: list[str]) -> tuple[str, ...]:
     shared = False
     for value in paths:
         path = PurePosixPath(value)
+        if value in PI_BOUNDARY_FIXTURES:
+            targets.add("test:continue_native_dispatch")
         if path.is_relative_to(TEST_ROOT):
             relative = path.relative_to(TEST_ROOT)
             if len(relative.parts) == 1 and relative.suffix == ".rs":
