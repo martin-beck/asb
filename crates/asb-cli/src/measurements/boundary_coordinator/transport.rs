@@ -441,7 +441,7 @@ impl Driver {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
@@ -455,14 +455,17 @@ mod tests {
     const NONCE: [u8; 16] = [9; 16];
 
     #[cfg(target_os = "linux")]
-    struct FixtureWatchdog {
+    pub(in crate::measurements::boundary_coordinator) struct FixtureWatchdog {
         stop: mpsc::Sender<()>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
     #[cfg(target_os = "linux")]
     impl FixtureWatchdog {
-        fn start(mut cancel: UnixStream, timeout: Duration) -> Self {
+        pub(in crate::measurements::boundary_coordinator) fn start(
+            mut cancel: UnixStream,
+            timeout: Duration,
+        ) -> Self {
             let (stop, receiver) = mpsc::channel();
             let thread = std::thread::spawn(move || {
                 if matches!(
@@ -567,8 +570,17 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn fixture_line(
+    pub(in crate::measurements::boundary_coordinator) fn fixture_line(
         root: &mut Child,
+        output: &mut BufReader<ChildStdout>,
+        timeout: Duration,
+    ) -> io::Result<String> {
+        fixture_line_with(|| root.try_wait(), output, timeout)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::measurements::boundary_coordinator) fn fixture_line_with(
+        mut observe: impl FnMut() -> io::Result<Option<std::process::ExitStatus>>,
         output: &mut BufReader<ChildStdout>,
         timeout: Duration,
     ) -> io::Result<String> {
@@ -596,7 +608,7 @@ mod tests {
                     return Err(io::Error::last_os_error());
                 }
                 if result <= 0 {
-                    if root.try_wait()?.is_some() {
+                    if observe()?.is_some() {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "fixture root exited before output",
@@ -632,7 +644,10 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn fixture_wait(root: &mut Child, timeout: Duration) -> io::Result<std::process::ExitStatus> {
+    pub(in crate::measurements::boundary_coordinator) fn fixture_wait(
+        root: &mut Child,
+        timeout: Duration,
+    ) -> io::Result<std::process::ExitStatus> {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = root.try_wait()? {
@@ -649,7 +664,9 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn fixture_start_ticks(pid: u32) -> io::Result<u64> {
+    pub(in crate::measurements::boundary_coordinator) fn fixture_start_ticks(
+        pid: u32,
+    ) -> io::Result<u64> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
         stat.rsplit_once(')')
             .and_then(|(_, fields)| fields.split_whitespace().nth(19))
