@@ -401,6 +401,32 @@ cc -O2 -Wall -Wextra -Werror epoch_pair_test.c -lbpf -lelf -lz -o epoch_pair_tes
 sudo ./epoch_pair_test epoch_pair_probe.bpf.o
 ```
 
+The separate guest-only `epoch_natural_probe.bpf.c` and
+`epoch_natural_test.c` exercise an actual invocation of the network
+`hook_socket_connect`, without a Landlock policy on the test process or any
+agent. An isolated child connects a UDP socket to loopback; a nested
+`current_check_access_socket` fentry program notifies the controller and
+spins for at most eight million BPF-loop iterations. The controller advances
+the epoch only after that notification and releases the gate. The fixture
+requires an entry of 1, exit of 2, and no gate exhaustion. This is a real
+hook call crossing an epoch, but the overlap is intentionally induced by the
+test probe, not evidence that an uninstrumented call naturally crossed a
+boundary. Its `--exhaust` mode withholds release and requires the bounded
+gate to return, report exhaustion and preserve epoch 1. Do not run this
+deliberate kernel spin on production systems. It tracks only its child and is
+not connected to the collectors, benchmark execution or Pi. Neither result
+establishes turn ownership, hook completeness or quiescence. It requires a
+disposable multicore guest with matching BTF, traceable Landlock network
+functions and BPF tracing privileges. With the guest-specific `vmlinux.h` as
+above, run:
+
+```sh
+clang -O2 -g -target bpf -I. -I/usr/include/aarch64-linux-gnu -c epoch_natural_probe.bpf.c -o epoch_natural_probe.bpf.o
+cc -O2 -Wall -Wextra -Werror epoch_natural_test.c -lbpf -lelf -lz -o epoch_natural_test
+sudo ./epoch_natural_test epoch_natural_probe.bpf.o
+sudo ./epoch_natural_test epoch_natural_probe.bpf.o --exhaust
+```
+
 The Landlock CO-RE helper also has an experimental, disabled-by-default
 `--boundary-fd FD` interface. `FD` must be a connected Unix stream inherited
 at spawn; the parent must wait for all startup hook receipts before sending
