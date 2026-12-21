@@ -1,4 +1,4 @@
-//! Experimental socket driver for the test-only boundary model.
+//! Experimental socket driver for the unwired boundary model.
 //!
 //! The transport correlates replies to a collector-bound socket. It cannot
 //! verify that a peer actually saw a same-ring marker or that hooks settled.

@@ -8,7 +8,8 @@
 use crate::collectors;
 pub(crate) mod analysis;
 mod arm_clock;
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
+#[allow(dead_code)] // Infrastructure only; no production caller has been qualified.
 mod boundary_coordinator;
 mod cohort;
 #[cfg(target_os = "linux")]
