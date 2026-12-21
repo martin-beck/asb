@@ -751,7 +751,7 @@ pub(super) fn write_apparmor_detail_pages(
             ));
         }
         let mut html = String::from(HTML_HEAD);
-        html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Shutdown completeness is unproven; retained records do not establish absent activity. Events are checked against the retained capture and raw lifecycle turn windows using the recorded clock offset. Time-window membership does not establish causal ownership. The execution-edge window is an additional temporal view, not a raw turn. Captured fields may be unavailable or truncated at source.</p><p><a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style>"));
+        html.push_str(&format!("<main class=\"shell\"><h1>Captured AppArmor event details</h1><p>Shutdown completeness is unproven; retained records do not establish absent activity. {attribution_description} The execution-edge window is an additional temporal view, not a raw turn. Captured fields may be unavailable or truncated at source.</p><p><a class=\"apparmor-navigation\" href=\"apparmor-details-{row_index}-index.html\">Back to event pages</a></p><style>tr.apparmor-event-row[hidden]{{display:none}}</style>"));
         html.push_str(&format!("<p><a href=\"apparmor-details-{row_index}-{page_index}-attribution.json\">Download page attribution JSON</a></p>"));
         html.push_str(APPARMOR_FILTER_CONTROLS);
         html.push_str("<table><thead><tr><th>ID</th><th>Raw turn window</th><th>Raw attribution</th><th>Execution-phase window</th><th>Shared temporal context</th><th>Hook</th><th>Captured attributes</th></tr></thead><tbody id=\"event-rows\">");
@@ -3806,6 +3806,10 @@ mod tests {
             .unwrap();
         assert!(crossing_index.contains("data-allocated-turns=\"\" data-allocated-audit-turns=\"\" data-allocated-unassigned-turns=\"1,2\" data-allocated-unassigned-audit-turns=\"1,2\""));
         let edge = fs::read_to_string(root.join("apparmor-details-0-0.html")).unwrap();
+        assert!(
+            edge.contains("checked against the retained capture and raw lifecycle turn windows")
+        );
+        assert!(!edge.contains("turn attribution is unavailable"));
         assert!(edge.contains("data-unassigned=\"true\" data-turns=\"\" data-phase-unassigned=\"false\" data-phase-turns=\"1\""));
         assert!(edge.contains("1 (execution-edge-window)"));
         let crossing = fs::read_to_string(root.join("apparmor-details-0-1.html")).unwrap();
