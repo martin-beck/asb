@@ -30,6 +30,17 @@ thread_local! {
     static FAULT: std::cell::RefCell<Option<Fault>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+pub(super) fn inject_delayed_capture_cleanup(reached: Arc<AtomicBool>, release: Arc<AtomicBool>) {
+    FAULT.with(|slot| {
+        *slot.borrow_mut() = Some(Fault {
+            kind: "read",
+            reached,
+            release,
+        });
+    });
+}
+
 #[derive(Clone)]
 pub(crate) struct Completion {
     pub exit: Option<ExitStatus>,

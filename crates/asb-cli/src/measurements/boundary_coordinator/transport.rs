@@ -353,9 +353,6 @@ impl Driver {
         &mut self,
         owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
     ) -> Vec<(String, crate::measurements::ProducerCompletion)> {
-        if !self.eof_observed {
-            self.coordinator.fail(Unavailable::MissingReceipt);
-        }
         let deadline = std::time::Instant::now()
             + self
                 .peers
@@ -366,6 +363,18 @@ impl Driver {
                 })
                 .max()
                 .unwrap_or_default();
+        self.stop_producers_before(owner, deadline)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn stop_producers_before(
+        &mut self,
+        owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
+        deadline: std::time::Instant,
+    ) -> Vec<(String, crate::measurements::ProducerCompletion)> {
+        if !self.eof_observed {
+            self.coordinator.fail(Unavailable::MissingReceipt);
+        }
         for peer in self.peers.values() {
             if let Endpoint::Producer(producer) = &peer.endpoint {
                 producer.request_stop();

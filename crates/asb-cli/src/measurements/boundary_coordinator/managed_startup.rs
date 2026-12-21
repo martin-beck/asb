@@ -124,7 +124,10 @@ impl ManagedAttempt {
         self.driver.request(boundary)
     }
     fn drive(&mut self) -> Status {
-        self.driver.drive()
+        match self.driver.drive() {
+            Status::Finished => Status::Unavailable(super::Unavailable::InvalidBoundary),
+            status => status,
+        }
     }
     fn close_writes(&mut self) -> Result<(), Status> {
         match self.driver.close_producer_writes() {
@@ -142,6 +145,18 @@ impl ManagedAttempt {
         let producers = self
             .driver
             .stop_producers_with_owner(Some(Arc::clone(&self.owner)));
+        self.settled = true;
+        Settlement {
+            protocol: self.driver.status(),
+            producers,
+        }
+    }
+
+    #[cfg(test)]
+    fn stop_before(&mut self, deadline: Instant) -> Settlement {
+        let producers = self
+            .driver
+            .stop_producers_before(Some(Arc::clone(&self.owner)), deadline);
         self.settled = true;
         Settlement {
             protocol: self.driver.status(),
@@ -175,6 +190,7 @@ mod tests {
     use super::*;
     use crate::measurements::producer::{Policy, command};
     use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn owner(root: &Path) -> Arc<crate::output_lock::OutputLock> {
         Arc::new(crate::output_lock::OutputLock::acquire(&root.join("lock"), "busy").unwrap())
@@ -347,6 +363,10 @@ mod tests {
     #[test]
     fn cancellation_during_eof_is_preserved_in_settlement() {
         let (mut attempt, mut peer) = ready_to_close(EOF_HELPER);
+        assert_eq!(
+            attempt.drive(),
+            Status::Unavailable(super::super::Unavailable::InvalidBoundary)
+        );
         peer.write_all(&[1]).unwrap();
         assert_eq!(
             attempt.await_eof(),
@@ -434,5 +454,112 @@ mod tests {
         assert!(startup.into_driver([1; 16], cancel).is_err());
         drop(owner);
         assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_ok());
+    }
+
+    #[test]
+    fn delayed_settlement_retains_output_owner_and_stops_sibling() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-managed-delayed-custody-",
+        )
+        .unwrap();
+        let lock = root.join("lock");
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _release_on_drop = ReleaseOnDrop(Arc::clone(&release));
+        let owner = owner(&root);
+        let mut startup = Startup::new(Arc::clone(&owner));
+        let script = "import signal\nprint('READY',flush=True)\nsignal.pause()\n";
+        crate::measurements::producer::inject_delayed_capture_cleanup(
+            Arc::clone(&reached),
+            Arc::clone(&release),
+        );
+        // The injected producer's capture fails before READY is written to the
+        // file, so use the producer's explicit fault signal as readiness.
+        let runtime = crate::measurements::snapshot::runtime().unwrap();
+        let python = crate::tools::host_executable(Path::new("python3")).unwrap();
+        let mut launch = crate::launch::ProcessLaunch::new(runtime);
+        launch
+            .arg("__asb-collector-channel")
+            .arg(&python)
+            .arg("-I")
+            .arg("-S")
+            .arg("-u")
+            .arg("-c")
+            .arg(script);
+        let (mut command, route) = command(&mut launch).unwrap();
+        startup
+            .spawn(SpawnSpec {
+                name: "landlock",
+                command: &mut command,
+                route,
+                policy: Policy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(Duration::from_secs(2)),
+                },
+                files: [
+                    File::create(root.join("landlock.stdout")).unwrap(),
+                    File::create(root.join("landlock.stderr")).unwrap(),
+                ],
+                dependency: None,
+                timeout: Some(Duration::from_secs(10)),
+                helper: &python,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !reached.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "capture fault was not reached");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        add_helper(&mut startup, &root, "apparmor", script);
+        let sibling_stop = startup
+            .producers
+            .iter()
+            .find(|(name, _)| name == "apparmor")
+            .unwrap()
+            .1
+            .stop_request_handle()
+            .unwrap();
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        let mut attempt = startup.into_driver([1; 16], cancel).unwrap();
+        let outcome = attempt.stop_before(Instant::now());
+        assert_eq!(
+            outcome.protocol,
+            Status::Unavailable(super::super::Unavailable::MissingReceipt)
+        );
+        let delayed = &outcome
+            .producers
+            .iter()
+            .find(|(name, _)| name == "landlock")
+            .unwrap()
+            .1;
+        assert!(!delayed.capture_complete);
+        assert_eq!(delayed.guardian_cleanup_confirmed, Some(false));
+        assert!(
+            sibling_stop.load(Ordering::Acquire),
+            "sibling stop must be requested before settlement"
+        );
+        drop(attempt);
+        drop(owner);
+        assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
+        release.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            if crate::output_lock::OutputLock::acquire(&lock, "busy").is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "collector custody did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
