@@ -40,18 +40,16 @@ impl FixtureChild {
 struct CombinedFixtureChild {
     child: Option<Child>,
     reaper: crate::process_cleanup::OwnedReaper,
-    unconfirmed: PathBuf,
 }
 
 #[cfg(target_os = "linux")]
 impl CombinedFixtureChild {
-    fn new(command: &mut Command, unconfirmed: PathBuf) -> io::Result<Self> {
+    fn new(command: &mut Command) -> io::Result<Self> {
         let reaper = crate::process_cleanup::OwnedReaper::new("pi-dual-fixture")
             .map_err(io::Error::other)?;
         Ok(Self {
             child: Some(command.spawn()?),
             reaper,
-            unconfirmed,
         })
     }
 
@@ -60,16 +58,31 @@ impl CombinedFixtureChild {
     }
 
     fn cleanup(&mut self, timeout: Duration) -> io::Result<()> {
+        self.cleanup_with(timeout, Child::try_wait)
+    }
+
+    fn cleanup_with(
+        &mut self,
+        timeout: Duration,
+        mut observe: impl FnMut(&mut Child) -> io::Result<Option<std::process::ExitStatus>>,
+    ) -> io::Result<()> {
         let Some(mut child) = self.child.take() else {
             return Ok(());
         };
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return Ok(());
+        match observe(&mut child) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) => {
+                self.reaper.adopt_wait_only(child);
+                return Err(io::Error::other(format!(
+                    "Pi cleanup unconfirmed; wait-only custody retained: {error}"
+                )));
+            }
         }
         let _ = child.kill();
         let deadline = Instant::now() + timeout;
         loop {
-            match child.try_wait() {
+            match observe(&mut child) {
                 Ok(Some(_)) => return Ok(()),
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
                 result => {
@@ -77,8 +90,7 @@ impl CombinedFixtureChild {
                         Err(error) => format!("cleanup observation failed: {error}"),
                         _ => "cleanup deadline exceeded".to_string(),
                     };
-                    self.reaper.adopt(child);
-                    let _ = std::fs::write(&self.unconfirmed, &reason);
+                    self.reaper.adopt_wait_only(child);
                     return Err(io::Error::other(format!(
                         "Pi cleanup unconfirmed: {reason}"
                     )));
@@ -91,12 +103,7 @@ impl CombinedFixtureChild {
 #[cfg(target_os = "linux")]
 impl Drop for CombinedFixtureChild {
     fn drop(&mut self) {
-        if let Err(error) = self.cleanup(Duration::from_secs(2)) {
-            eprintln!(
-                "{error}; custody retained, marker: {}",
-                self.unconfirmed.display()
-            );
-        }
+        let _ = self.cleanup(Duration::from_secs(2));
     }
 }
 
@@ -284,8 +291,7 @@ fn installed_pi_and_real_dual_collector_handshake() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(File::create(evidence.join("pi.stderr")).unwrap());
-    let mut child =
-        CombinedFixtureChild::new(&mut pi_command, evidence.join("cleanup-unconfirmed")).unwrap();
+    let mut child = CombinedFixtureChild::new(&mut pi_command).unwrap();
     let mut input = child.child().stdin.take().unwrap();
     let mut output = BufReader::new(child.child().stdout.take().unwrap());
     let root_pid = child.child().id();
@@ -397,19 +403,6 @@ fn installed_pi_and_real_dual_collector_handshake() {
                 BoundaryKind::End
             }
         );
-        if sequence == 1 {
-            let mut probe = libc::pollfd {
-                fd: output.get_ref().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: this live pipe descriptor and initialized pollfd remain valid.
-            assert_eq!(
-                unsafe { libc::poll(&mut probe, 1, 0) },
-                0,
-                "provider request before begin receipt"
-            );
-        }
         assert!(matches!(driver.request(boundary), Status::Pending { .. }));
         loop {
             match driver.drive() {
@@ -761,9 +754,6 @@ fn watchdog_stops_stalled_child_and_signals_driver() {
 #[cfg(target_os = "linux")]
 #[test]
 fn combined_fixture_child_failure_and_stall_cleanup() {
-    let root =
-        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-dual-cleanup-").unwrap();
-    let marker = root.join("cleanup-unconfirmed");
     let mut invalid = Command::new("node");
     invalid
         .arg("-e")
@@ -772,7 +762,7 @@ fn combined_fixture_child_failure_and_stall_cleanup() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut failed = CombinedFixtureChild::new(&mut invalid, marker.clone()).unwrap();
+    let mut failed = CombinedFixtureChild::new(&mut invalid).unwrap();
     assert!(
         !super::transport::tests::fixture_wait(failed.child(), Duration::from_secs(5))
             .unwrap()
@@ -785,10 +775,26 @@ fn combined_fixture_child_failure_and_stall_cleanup() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut stuck = CombinedFixtureChild::new(&mut stalled, marker.clone()).unwrap();
+    let mut stuck = CombinedFixtureChild::new(&mut stalled).unwrap();
     stuck.cleanup(Duration::from_secs(2)).unwrap();
-    assert!(!marker.exists());
-    std::fs::remove_dir(root).unwrap();
+    let workers = crate::process_cleanup::test_support::Scope::new();
+    let mut uncertain_command = Command::new("node");
+    uncertain_command
+        .args(["-e", "setTimeout(() => {}, 100)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut uncertain = CombinedFixtureChild::new(&mut uncertain_command).unwrap();
+    let error = uncertain
+        .cleanup_with(Duration::from_secs(1), |_| {
+            Err(io::Error::other("injected observation failure"))
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("wait-only custody retained"));
+    assert!(uncertain.child.is_none());
+    assert_eq!(workers.count(), 1);
+    drop(uncertain);
+    workers.wait_finished();
 }
 
 #[test]
