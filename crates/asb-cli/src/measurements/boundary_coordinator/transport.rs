@@ -520,6 +520,16 @@ mod tests {
             let Some(mut child) = self.child.take() else {
                 return Ok(());
             };
+            match observe(&mut child) {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => {}
+                Err(error) => {
+                    self.keeper.adopt_wait_only(child);
+                    return Err(io::Error::other(format!(
+                        "fixture root cleanup unconfirmed; exact child retained in wait-only custody; observation={error}"
+                    )));
+                }
+            }
             let signal = child.kill();
             let deadline = Instant::now() + timeout;
             loop {
@@ -529,9 +539,9 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(5))
                     }
                     result => {
-                        self.keeper.adopt(child);
+                        self.keeper.adopt_wait_only(child);
                         return Err(io::Error::other(format!(
-                            "fixture root cleanup unconfirmed; exact child retained in cleanup custody; observation={result:?}; signal={signal:?}"
+                            "fixture root cleanup unconfirmed; exact child retained in wait-only custody; observation={result:?}; signal={signal:?}"
                         )));
                     }
                 }
@@ -546,7 +556,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     impl Drop for FixtureRoot {
         fn drop(&mut self) {
-            let _ = self.stop();
+            if let Err(error) = self.stop() {
+                eprintln!("{error}");
+            }
         }
     }
 
@@ -761,6 +773,35 @@ mod tests {
         assert_eq!(workers.count(), 1);
         drop(root);
         workers.wait_finished();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fixture_observation_failure_preserves_live_child_without_signalling() {
+        use std::process::{Command, Stdio};
+        let workers = crate::process_cleanup::test_support::Scope::new();
+        let mut root = FixtureRoot::spawn(
+            Command::new("python3")
+                .args(["-I", "-S", "-c", "import sys; sys.stdin.read(1)"])
+                .stdin(Stdio::piped()),
+        )
+        .unwrap();
+        let pid = root.child().id();
+        let mut input = root.child().stdin.take().unwrap();
+        let error = root
+            .stop_with(Duration::from_millis(20), |_| {
+                Err(io::Error::other("injected observation failure"))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("wait-only custody"));
+        assert!(root.child.is_none());
+        drop(root);
+        assert!(!workers.finished());
+        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+        input.write_all(b"x").unwrap();
+        drop(input);
+        workers.wait_finished();
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 
     #[test]
