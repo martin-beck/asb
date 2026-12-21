@@ -26,6 +26,8 @@ fn native_dispatch_prototype_handles_loader_ordering_and_child_transport() {
         "pi_native_integration.mjs",
         "pi_native_identity.mjs",
         "pi_sdk_turn_prototype.mjs",
+        "pi_sdk_boundary_prototype.mjs",
+        "pi_sdk_boundary_entry.mjs",
     ] {
         let output = std::process::Command::new("node")
             .arg(root.join("tests").join(fixture))
