@@ -441,7 +441,7 @@ impl Driver {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
@@ -501,7 +501,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn fixture_line(
+    pub(in crate::measurements::boundary_coordinator) fn fixture_line(
         root: &mut Child,
         output: &mut BufReader<ChildStdout>,
         timeout: Duration,
@@ -583,7 +583,9 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn fixture_start_ticks(pid: u32) -> io::Result<u64> {
+    pub(in crate::measurements::boundary_coordinator) fn fixture_start_ticks(
+        pid: u32,
+    ) -> io::Result<u64> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
         stat.rsplit_once(')')
             .and_then(|(_, fields)| fields.split_whitespace().nth(19))

@@ -140,6 +140,230 @@ fn accept_child(
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires installed Pi, both real helpers and BPF objects in a disposable KVM guest"]
+#[allow(unsafe_code)] // A nonblocking poll checks the fixture control pipe.
+fn installed_pi_and_real_dual_collector_handshake() {
+    use crate::measurements::producer::{Policy, command};
+    use std::fs::File;
+
+    let evidence = PathBuf::from(std::env::var_os("ASB_TEST_COLLECTOR_FIXTURE_ROOT").unwrap())
+        .join(format!("pi-dual-{}", std::process::id()));
+    std::fs::create_dir(&evidence).unwrap();
+    let socket_root = FixtureRoot(
+        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-dual-").unwrap(),
+    );
+    let listener = UnixListener::bind(socket_root.0.join("socket")).unwrap();
+    let fixture = std::env::var_os("ASB_TEST_PI_DUAL_FIXTURE").map_or_else(
+        || {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/pi_sdk_dual_collector_fixture.mjs")
+        },
+        PathBuf::from,
+    );
+    let node = std::env::var_os("ASB_TEST_NODE").unwrap_or_else(|| "node".into());
+    let mut process = Command::new(node)
+        .arg(fixture)
+        .arg(&evidence)
+        .arg(socket_root.0.join("socket"))
+        .arg(std::env::var_os("ASB_TEST_PI_INDEX").unwrap())
+        .env("HOME", &evidence)
+        .env("PI_SKIP_VERSION_CHECK", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(File::create(evidence.join("pi.stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    let mut input = process.stdin.take().unwrap();
+    let mut output = BufReader::new(process.stdout.take().unwrap());
+    let root_pid = process.id();
+    let child = FixtureChild(Arc::new(Mutex::new(process)));
+    let root_identity = (
+        root_pid,
+        super::transport::tests::fixture_start_ticks(root_pid).unwrap(),
+    );
+    let (cancel, cancel_peer) = UnixStream::pair().unwrap();
+    let _watchdog = Watchdog::new(Arc::clone(&child.0), cancel_peer, Duration::from_secs(120));
+    let line = |output: &mut BufReader<std::process::ChildStdout>| {
+        super::transport::tests::fixture_line(&mut child.0.lock().unwrap(), output, FIXTURE_TIMEOUT)
+            .unwrap()
+    };
+    eprintln!("Pi dual collector evidence: {}", evidence.display());
+    assert_eq!(line(&mut output).trim(), "READY");
+    let runtime = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let mut producers = Vec::new();
+    for (name, helper_var, object_var) in [
+        (
+            "landlock",
+            "ASB_TEST_LANDLOCK_HELPER",
+            "ASB_TEST_LANDLOCK_OBJECT",
+        ),
+        (
+            "apparmor",
+            "ASB_TEST_APPARMOR_HELPER",
+            "ASB_TEST_APPARMOR_OBJECT",
+        ),
+    ] {
+        let helper = PathBuf::from(std::env::var_os(helper_var).unwrap());
+        let object = PathBuf::from(std::env::var_os(object_var).unwrap());
+        let mut launch = if std::env::var_os("ASB_TEST_LANDLOCK_DIRECT").is_some() {
+            crate::launch::ProcessLaunch::new(&runtime)
+        } else {
+            let mut launch = crate::launch::ProcessLaunch::new("sudo");
+            launch.arg("-n").arg("--").arg(&runtime);
+            launch
+        };
+        launch
+            .arg("__asb-collector-channel")
+            .arg(&helper)
+            .arg(&object)
+            .arg(root_pid.to_string());
+        let (mut cmd, route) = command(&mut launch).unwrap();
+        let producer = crate::measurements::Producer::spawn_with_owned_channel(
+            &mut cmd,
+            route,
+            Policy {
+                stream_bytes: 8 * 1024 * 1024,
+                graceful: Some(Duration::from_secs(5)),
+            },
+            [
+                File::create(evidence.join(format!("{name}.stdout"))).unwrap(),
+                File::create(evidence.join(format!("{name}.stderr"))).unwrap(),
+            ],
+            None,
+            Some(Duration::from_secs(20)),
+            &helper,
+        )
+        .unwrap();
+        producers.push((name, producer));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for (name, count) in [("landlock", 33), ("apparmor", 82)] {
+        let path = evidence.join(format!("{name}.stdout"));
+        while !std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= 32 + count * 40) {
+            assert!(
+                Instant::now() < deadline,
+                "{name} startup receipts unavailable"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let prefix = std::fs::read(path).unwrap();
+        let ready = if name == "landlock" {
+            crate::collectors::adapters::landlock::implementation::boundary_fixture_ready(&prefix)
+        } else {
+            crate::collectors::adapters::apparmor::boundary_fixture_ready(&prefix)
+        };
+        assert!(ready.unwrap(), "{name} startup receipts incomplete");
+    }
+    let mut driver = Driver::with_producers([7; 16], producers, cancel).unwrap();
+    writeln!(input, "START").unwrap();
+    input.flush().unwrap();
+    let mut controlled_child = None;
+    for sequence in 1..=2 {
+        let mut client = accept_child(&listener, &child, FIXTURE_TIMEOUT).unwrap();
+        client.set_read_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
+        client.set_write_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
+        let mut frame = [0; FRAME_BYTES];
+        client.read_exact(&mut frame).unwrap();
+        let mut end = [0];
+        assert_eq!(client.read(&mut end).unwrap(), 0);
+        let (boundary, message) = decode(&frame).unwrap();
+        assert_eq!(message, Message::Request);
+        assert_eq!(boundary.sequence, sequence);
+        assert_eq!(boundary.turn, 1);
+        assert_eq!(
+            boundary.kind,
+            if sequence == 1 {
+                BoundaryKind::Begin
+            } else {
+                BoundaryKind::End
+            }
+        );
+        if sequence == 1 {
+            let mut probe = libc::pollfd {
+                fd: output.get_ref().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: this live pipe descriptor and initialized pollfd remain valid.
+            assert_eq!(
+                unsafe { libc::poll(&mut probe, 1, 0) },
+                0,
+                "provider request before begin receipt"
+            );
+        }
+        assert!(matches!(driver.request(boundary), Status::Pending { .. }));
+        loop {
+            match driver.drive() {
+                Status::Pending { .. } => continue,
+                status => {
+                    assert_eq!(status, Status::Ready);
+                    break;
+                }
+            }
+        }
+        client
+            .write_all(&encode(boundary, Message::Observed))
+            .unwrap();
+        drop(client);
+        if sequence == 1 {
+            assert_eq!(line(&mut output).trim(), "REQUEST");
+            let pid = line(&mut output)
+                .trim()
+                .strip_prefix("CHILD ")
+                .unwrap()
+                .parse()
+                .unwrap();
+            controlled_child = Some((
+                pid,
+                super::transport::tests::fixture_start_ticks(pid).unwrap(),
+            ));
+            writeln!(input, "CONTINUE").unwrap();
+            input.flush().unwrap();
+        }
+    }
+    assert_eq!(line(&mut output).trim(), "RESULT 1 1");
+    assert_eq!(driver.close_producer_writes(), Status::Finished);
+    assert_eq!(driver.await_producer_eof(), Status::Finished);
+    for (name, completion) in driver.stop_producers() {
+        assert!(
+            completion.capture_complete,
+            "{name}: {:?}",
+            completion.error
+        );
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+        assert!(completion.exit.is_some_and(|status| status.success()));
+    }
+    writeln!(input, "EXIT").unwrap();
+    input.flush().unwrap();
+    assert!(child.wait().unwrap().success());
+    let children = [controlled_child.unwrap()];
+    let landlock = std::fs::read(evidence.join("landlock.stdout")).unwrap();
+    crate::measurements::producer::tests::validate_landlock_fixture_capture(&landlock).unwrap();
+    let landlock_events =
+        crate::collectors::adapters::landlock::implementation::validate_boundary_fixture(
+            &landlock, &children,
+        )
+        .unwrap();
+    let apparmor = std::fs::read(evidence.join("apparmor.stdout")).unwrap();
+    let apparmor_events = crate::collectors::adapters::apparmor::validate_boundary_fixture(
+        &apparmor,
+        root_identity,
+        &children,
+    )
+    .unwrap();
+    eprintln!(
+        "root={root_identity:?} children={children:?} landlock_events={landlock_events} apparmor_events={apparmor_events}"
+    );
+}
+
 #[derive(Clone, Copy)]
 enum Scenario {
     Success,
