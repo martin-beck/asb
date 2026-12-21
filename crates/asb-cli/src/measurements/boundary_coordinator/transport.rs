@@ -444,7 +444,158 @@ impl Driver {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, ChildStdout},
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
     const NONCE: [u8; 16] = [9; 16];
+
+    #[cfg(target_os = "linux")]
+    struct FixtureWatchdog {
+        stop: mpsc::Sender<()>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl FixtureWatchdog {
+        fn start(mut cancel: UnixStream, timeout: Duration) -> Self {
+            let (stop, receiver) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                if matches!(
+                    receiver.recv_timeout(timeout),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    let _ = cancel.write_all(&[1]);
+                }
+            });
+            Self {
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for FixtureWatchdog {
+        fn drop(&mut self) {
+            let _ = self.stop.send(());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct FixtureRoot(Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for FixtureRoot {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fixture_line(
+        root: &mut Child,
+        output: &mut BufReader<ChildStdout>,
+        timeout: Duration,
+    ) -> io::Result<String> {
+        let deadline = Instant::now() + timeout;
+        let mut bytes = Vec::new();
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "fixture root output deadline exceeded",
+                ));
+            }
+            let mut fd = libc::pollfd {
+                fd: output.get_ref().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // Buffered bytes must be consumed before polling the underlying pipe.
+            if output.buffer().is_empty() {
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(100));
+                let result = unsafe { libc::poll(&mut fd, 1, wait.as_millis().max(1) as i32) };
+                if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return Err(io::Error::last_os_error());
+                }
+                if result <= 0 {
+                    if root.try_wait()?.is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "fixture root exited before output",
+                        ));
+                    }
+                    continue;
+                }
+            }
+            let available = output.fill_buf()?;
+            if available.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "fixture root closed output",
+                ));
+            }
+            let used = available
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(available.len(), |index| index + 1);
+            if bytes.len() + used > 256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "fixture root output exceeds limit",
+                ));
+            }
+            bytes.extend_from_slice(&available[..used]);
+            output.consume(used);
+            if bytes.last() == Some(&b'\n') {
+                return String::from_utf8(bytes)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fixture_wait(root: &mut Child, timeout: Duration) -> io::Result<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = root.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "fixture root exit deadline exceeded",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fixture_start_ticks(pid: u32) -> io::Result<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        stat.rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value != 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid fixture process start identity",
+                )
+            })
+    }
 
     fn boundary(sequence: u64, turn: u64, kind: BoundaryKind) -> Boundary {
         Boundary {
@@ -498,6 +649,47 @@ mod tests {
         b.write_all(&encode(end, Message::Observed)).unwrap();
         assert_eq!(driver.drive(), Status::Ready);
         assert_eq!(driver.coordinator.finish(), Status::Finished);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fixture_watchdog_cancels_silent_peer() {
+        let (mut driver, _a, _b, cancel) = setup();
+        let _watchdog = FixtureWatchdog::start(cancel, Duration::from_millis(100));
+        assert!(matches!(
+            driver.request(boundary(1, 1, BoundaryKind::Begin)),
+            Status::Pending { .. }
+        ));
+        while matches!(driver.coordinator.status(), Status::Pending { .. }) {
+            driver.drive();
+        }
+        assert_eq!(
+            driver.coordinator.status(),
+            Status::Unavailable(Unavailable::Cancelled)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fixture_silent_root_times_out_and_is_reaped() {
+        use std::process::{Command, Stdio};
+        let mut root = FixtureRoot(
+            Command::new("python3")
+                .args(["-I", "-S", "-c", "import time; time.sleep(60)"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = root.0.id();
+        let mut output = BufReader::new(root.0.stdout.take().unwrap());
+        assert_eq!(
+            fixture_line(&mut root.0, &mut output, Duration::from_millis(100))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(root);
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 
     #[test]
@@ -831,5 +1023,175 @@ mod tests {
         let capture = std::fs::read(root.join("stdout")).unwrap();
         crate::measurements::producer::tests::validate_landlock_fixture_capture(&capture)
             .expect("valid complete Landlock capture");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires both real helpers and BPF objects in a disposable KVM guest"]
+    fn managed_real_dual_collector_handshake() {
+        use crate::measurements::producer::{Policy, command};
+        use std::fs::File;
+        use std::process::{Command, Stdio};
+
+        let fixture_root =
+            std::path::PathBuf::from(std::env::var_os("ASB_TEST_COLLECTOR_FIXTURE_ROOT").unwrap())
+                .join(format!("dual-{}", std::process::id()));
+        std::fs::create_dir(&fixture_root).unwrap();
+        let script = "import subprocess,sys\nprint('READY',flush=True)\nfor _ in range(2):\n assert sys.stdin.readline().strip()=='run'\n p=subprocess.Popen([sys.executable,'-I','-S','-c',\"open('/dev/null','rb').read()\"])\n print('CHILD',p.pid,flush=True)\n assert sys.stdin.readline().strip()=='continue'\n assert p.wait()==0\n print('DONE',flush=True)\nassert sys.stdin.readline().strip()=='exit'\n";
+        let mut root = FixtureRoot(
+            Command::new("python3")
+                .args(["-I", "-S", "-u", "-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut input = root.0.stdin.take().unwrap();
+        let mut output = BufReader::new(root.0.stdout.take().unwrap());
+        let line = fixture_line(&mut root.0, &mut output, Duration::from_secs(10)).unwrap();
+        assert_eq!(line.trim(), "READY");
+        let root_pid = root.0.id().to_string();
+        let root_identity = (root.0.id(), fixture_start_ticks(root.0.id()).unwrap());
+        let runtime = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let direct = std::env::var_os("ASB_TEST_LANDLOCK_DIRECT").is_some();
+        let mut producers = Vec::new();
+        for (name, helper_var, object_var) in [
+            (
+                "landlock",
+                "ASB_TEST_LANDLOCK_HELPER",
+                "ASB_TEST_LANDLOCK_OBJECT",
+            ),
+            (
+                "apparmor",
+                "ASB_TEST_APPARMOR_HELPER",
+                "ASB_TEST_APPARMOR_OBJECT",
+            ),
+        ] {
+            let helper = std::path::PathBuf::from(std::env::var_os(helper_var).unwrap());
+            let object = std::path::PathBuf::from(std::env::var_os(object_var).unwrap());
+            let mut launch = if direct {
+                crate::launch::ProcessLaunch::new(&runtime)
+            } else {
+                let mut launch = crate::launch::ProcessLaunch::new("sudo");
+                launch.arg("-n").arg("--").arg(&runtime);
+                launch
+            };
+            launch
+                .arg("__asb-collector-channel")
+                .arg(&helper)
+                .arg(&object)
+                .arg(&root_pid);
+            let (mut cmd, route) = command(&mut launch).unwrap();
+            let producer = crate::measurements::Producer::spawn_with_owned_channel(
+                &mut cmd,
+                route,
+                Policy {
+                    stream_bytes: 8 * 1024 * 1024,
+                    graceful: Some(Duration::from_secs(5)),
+                },
+                [
+                    File::create(fixture_root.join(format!("{name}.stdout"))).unwrap(),
+                    File::create(fixture_root.join(format!("{name}.stderr"))).unwrap(),
+                ],
+                None,
+                Some(Duration::from_secs(20)),
+                &helper,
+            )
+            .unwrap();
+            producers.push((name, producer));
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for (name, count) in [("landlock", 33), ("apparmor", 82)] {
+            let path = fixture_root.join(format!("{name}.stdout"));
+            while !std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= 32 + count * 40)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "{name} startup receipts unavailable"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let prefix = std::fs::read(path).unwrap();
+            let ready = if name == "landlock" {
+                crate::collectors::adapters::landlock::implementation::boundary_fixture_ready(
+                    &prefix,
+                )
+            } else {
+                crate::collectors::adapters::apparmor::boundary_fixture_ready(&prefix)
+            };
+            assert!(ready.unwrap(), "{name} startup receipts incomplete");
+        }
+        let (cancel, cancel_peer) = UnixStream::pair().unwrap();
+        let _watchdog = FixtureWatchdog::start(cancel_peer, Duration::from_secs(90));
+        let mut driver = Driver::with_producers(NONCE, producers, cancel).unwrap();
+        let mut children = Vec::new();
+        for sequence in 1..=4 {
+            let kind = if sequence % 2 == 1 {
+                BoundaryKind::Begin
+            } else {
+                BoundaryKind::End
+            };
+            assert!(matches!(
+                driver.request(boundary(sequence, sequence.div_ceil(2), kind)),
+                Status::Pending { .. }
+            ));
+            while matches!(driver.coordinator.status(), Status::Pending { .. }) {
+                assert!(!matches!(driver.drive(), Status::Unavailable(_)));
+            }
+            assert_eq!(driver.coordinator.status(), Status::Ready);
+            if kind == BoundaryKind::Begin {
+                writeln!(input, "run").unwrap();
+                input.flush().unwrap();
+                let line = fixture_line(&mut root.0, &mut output, Duration::from_secs(10)).unwrap();
+                let pid = line.trim().strip_prefix("CHILD ").unwrap().parse().unwrap();
+                children.push((pid, fixture_start_ticks(pid).unwrap()));
+                writeln!(input, "continue").unwrap();
+                input.flush().unwrap();
+                let line = fixture_line(&mut root.0, &mut output, Duration::from_secs(10)).unwrap();
+                assert_eq!(line.trim(), "DONE");
+            }
+        }
+        assert_eq!(driver.close_producer_writes(), Status::Finished);
+        assert_eq!(driver.await_producer_eof(), Status::Finished);
+        for (name, completion) in driver.stop_producers() {
+            assert!(
+                completion.capture_complete,
+                "{name}: {:?}",
+                completion.error
+            );
+            assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+            assert!(completion.exit.is_some_and(|status| status.success()));
+        }
+        writeln!(input, "exit").unwrap();
+        input.flush().unwrap();
+        assert!(
+            fixture_wait(&mut root.0, Duration::from_secs(10))
+                .unwrap()
+                .success()
+        );
+        let landlock = std::fs::read(fixture_root.join("landlock.stdout")).unwrap();
+        crate::measurements::producer::tests::validate_landlock_fixture_capture(&landlock).unwrap();
+        let landlock_events =
+            crate::collectors::adapters::landlock::implementation::validate_boundary_fixture(
+                &landlock, &children,
+            )
+            .unwrap();
+        let apparmor = std::fs::read(fixture_root.join("apparmor.stdout")).unwrap();
+        let apparmor_events = crate::collectors::adapters::apparmor::validate_boundary_fixture(
+            &apparmor,
+            root_identity,
+            &children,
+        )
+        .unwrap();
+        eprintln!(
+            "root={root_pid} children={children:?} landlock_events={landlock_events} apparmor_events={apparmor_events}"
+        );
+        eprintln!("dual collector evidence: {}", fixture_root.display());
     }
 }
