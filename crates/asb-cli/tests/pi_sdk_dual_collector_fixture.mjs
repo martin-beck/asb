@@ -25,7 +25,7 @@ const server = createServer((request, response) => {
         throw new Error('unexpected provider request');
       }
       controlWrite(`REQUEST ${requests}\n`);
-      const toolCommand = 'printf "%s\\n" "$$" > "$ASB_FIXTURE_PID"; printf "%s\\n" "$PPID" > "$ASB_FIXTURE_PARENT"; read -r line < "$ASB_FIXTURE_FIFO"; test "$line" = continue; read -r _ < /dev/null || true';
+      const toolCommand = 'printf "%s %s\\n" "$$" "$PPID" > "$ASB_FIXTURE_IDENTITY.tmp"; mv "$ASB_FIXTURE_IDENTITY.tmp" "$ASB_FIXTURE_IDENTITY"; read -r line < "$ASB_FIXTURE_FIFO"; test "$line" = continue; read -r _ < /dev/null || true';
       const delta = requests === 1
         ? { role: 'assistant', tool_calls: [{ index: 0, id: 'fixture-call', type: 'function',
           function: { name: 'bash', arguments: JSON.stringify({ command: toolCommand }) } }] }

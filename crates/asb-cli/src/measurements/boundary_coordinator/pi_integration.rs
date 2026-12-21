@@ -324,8 +324,7 @@ fn installed_pi_and_real_dual_collector_handshake_inner(
             command
                 .env("HOME", &evidence)
                 .env("PI_SKIP_VERSION_CHECK", "1")
-                .env("ASB_FIXTURE_PID", evidence.join("tool-pid"))
-                .env("ASB_FIXTURE_PARENT", evidence.join("tool-parent"))
+                .env("ASB_FIXTURE_IDENTITY", evidence.join("tool-identity"))
                 .env("ASB_FIXTURE_FIFO", &fifo)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -436,7 +435,8 @@ fn installed_pi_and_real_dual_collector_handshake_inner(
     input.flush().unwrap();
     let mut controlled_child = None;
     for sequence in 1u64..=4 {
-        let mut client = accept_combined(&listener, &mut child).unwrap();
+        let mut client = accept_combined(&listener, &mut child)
+            .unwrap_or_else(|error| panic!("boundary {sequence} connection failed: {error}"));
         client.set_read_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
         client.set_write_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
         let mut frame = [0; FRAME_BYTES];
@@ -475,11 +475,10 @@ fn installed_pi_and_real_dual_collector_handshake_inner(
                 format!("REQUEST {}", sequence.div_ceil(2))
             );
         }
-        if sequence == 2 {
+        if sequence == 1 {
             let deadline = Instant::now() + FIXTURE_TIMEOUT;
-            let pid_path = evidence.join("tool-pid");
-            let parent_path = evidence.join("tool-parent");
-            while !pid_path.exists() || !parent_path.exists() {
+            let identity_path = evidence.join("tool-identity");
+            while !identity_path.exists() {
                 assert!(
                     child.gate.try_wait().unwrap().is_none(),
                     "Pi exited before its tool launched"
@@ -487,16 +486,14 @@ fn installed_pi_and_real_dual_collector_handshake_inner(
                 assert!(Instant::now() < deadline, "Pi tool identity unavailable");
                 thread::sleep(Duration::from_millis(5));
             }
-            let pid: u32 = std::fs::read_to_string(pid_path)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            let parent: u32 = std::fs::read_to_string(parent_path)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
+            let identity = std::fs::read_to_string(identity_path).unwrap();
+            let mut identity = identity.split_whitespace();
+            let pid: u32 = identity.next().unwrap().parse().unwrap();
+            let parent: u32 = identity.next().unwrap().parse().unwrap();
+            assert!(
+                identity.next().is_none(),
+                "unexpected Pi tool identity fields"
+            );
             assert_eq!(parent, root_pid, "Pi tool was not a direct child");
             controlled_child = Some((
                 pid,
@@ -838,7 +835,7 @@ fn combined_fixture_child_failure_and_stall_cleanup() {
     assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
     let mut launch = crate::launch::ProcessLaunch::new("python3");
     launch.arg("-I").arg("-S").arg("-c").arg(
-        "import subprocess,sys,time\np=subprocess.Popen(['sh','-c','exec cat < \"$1\"','sh',sys.argv[2]])\nopen(sys.argv[1],'w').write(str(p.pid))\nwhile True: time.sleep(1)",
+        "import os,subprocess,sys,time\np=subprocess.Popen(['sh','-c','exec cat < \"$1\"','sh',sys.argv[2]])\ntmp=sys.argv[1]+'.tmp'\nwith open(tmp,'w') as f: f.write(str(p.pid))\nos.replace(tmp,sys.argv[1])\nwhile True: time.sleep(1)",
     ).arg(&pid_path).arg(&fifo);
     let unconfirmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let child = CombinedFixtureChild::new(
@@ -859,6 +856,25 @@ fn combined_fixture_child_failure_and_stall_cleanup() {
     }
     let pid: u32 = std::fs::read_to_string(&pid_path).unwrap().parse().unwrap();
     assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+    use std::os::unix::fs::OpenOptionsExt;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let _writer = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+        {
+            Ok(writer) => break writer,
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "blocked descendant did not open FIFO"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("cannot open fixture FIFO: {error}"),
+        }
+    };
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _owned = child;
         panic!("forced fixture failure");
