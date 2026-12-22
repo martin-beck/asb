@@ -397,6 +397,19 @@ impl Boundaries {
     }
 
     pub(crate) fn validate(&self, reported_turns: Option<u64>) -> Result<(), String> {
+        self.validate_with_tool_limit(reported_turns, true)
+    }
+
+    /// Old semantic reports were published before the per-turn tool cap.
+    pub(crate) fn validate_historical(&self, reported_turns: Option<u64>) -> Result<(), String> {
+        self.validate_with_tool_limit(reported_turns, false)
+    }
+
+    fn validate_with_tool_limit(
+        &self,
+        reported_turns: Option<u64>,
+        enforce_tool_limit: bool,
+    ) -> Result<(), String> {
         if self.schema_version != 1 || self.clock != "CLOCK_MONOTONIC" {
             return Err("unsupported agent turn clock or schema".into());
         }
@@ -426,9 +439,10 @@ impl Boundaries {
                 || turn.start_ns == 0
                 || turn.end_ns <= turn.start_ns
                 || turn.start_ns < previous_end
-                || turn
-                    .tool_calls
-                    .is_some_and(|count| count > MAX_TOOLS_PER_TURN)
+                || (enforce_tool_limit
+                    && turn
+                        .tool_calls
+                        .is_some_and(|count| count > MAX_TOOLS_PER_TURN))
             {
                 return Err(
                     "agent turns must be ordered, nonoverlapping completed intervals".into(),

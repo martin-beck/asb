@@ -1734,8 +1734,12 @@ pub(super) fn validate_recorded_semantic_operations(
     let boundaries: Boundaries = serde_json::from_value(value.clone()).map_err(|error| {
         Error::Input(format!("invalid recorded agent turn boundaries: {error}"))
     })?;
-    boundaries
-        .validate(Some(boundaries.total_turns))
+    let validation = if strict {
+        boundaries.validate(Some(boundaries.total_turns))
+    } else {
+        boundaries.validate_historical(Some(boundaries.total_turns))
+    };
+    validation
         .and_then(|()| {
             if strict {
                 validate_semantic_operations(&operations, &boundaries)
@@ -2519,15 +2523,35 @@ mod semantic_operation_tests {
                 "parent":"turn-1","kind":"tool.call","source":"legacy"}));
         }
         let mut old_boundaries = boundaries();
-        old_boundaries["turns"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("tool_calls");
+        old_boundaries["turns"][0]["tool_calls"] = json!(70);
         let mut documents = BTreeMap::from([
             ("operation-events".to_owned(), old),
             ("agent-turns".to_owned(), old_boundaries),
         ]);
         assert!(validate_recorded_semantic_operations(&mut documents).is_ok());
+        documents.get_mut("operation-events").unwrap()["semantic_validation_version"] = json!(1);
+        assert!(validate_recorded_semantic_operations(&mut documents).is_err());
+        documents
+            .get_mut("operation-events")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("semantic_validation_version");
+        for (field, invalid) in [
+            ("index", json!(2)),
+            ("start_ns", json!(0)),
+            ("end_ns", json!(100)),
+        ] {
+            let mut altered = documents.clone();
+            altered.get_mut("agent-turns").unwrap()["turns"][0][field] = invalid;
+            assert!(validate_recorded_semantic_operations(&mut altered).is_err());
+        }
+        let mut missing_counts = documents;
+        missing_counts.get_mut("agent-turns").unwrap()["turns"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("tool_calls");
+        assert!(validate_recorded_semantic_operations(&mut missing_counts).is_ok());
     }
 
     #[test]
