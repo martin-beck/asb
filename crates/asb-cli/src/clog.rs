@@ -292,8 +292,7 @@ fn run(mut options: Options) -> Result<u8, String> {
     };
     let termination = gate
         .refresh_principal_exit()
-        .map_err(|error| error.to_string())?
-        .ok_or("principal termination was not observed")?;
+        .map_err(|error| error.to_string());
     let mut errors = Vec::new();
     for event in [
         LifecycleEvent::AgentExecuteEnd,
@@ -316,6 +315,18 @@ fn run(mut options: Options) -> Result<u8, String> {
     if let Some(error) = execution_error {
         errors.push(error);
     }
+    let termination = match termination {
+        Ok(Some(termination)) => Some(termination),
+        Ok(None) if interrupted => None,
+        Ok(None) => {
+            errors.push("principal termination was not observed".into());
+            None
+        }
+        Err(error) => {
+            errors.push(error);
+            None
+        }
+    };
     if !errors.is_empty() {
         return Err(format!(
             "{}; evidence retained in {}",
@@ -326,6 +337,10 @@ fn run(mut options: Options) -> Result<u8, String> {
     if interrupted {
         return Ok(130);
     }
+    if gate.guardian_failed() {
+        return Err("process gate failed after the principal exited; reports retained".into());
+    }
+    let termination = termination.expect("missing termination recorded as an error");
     let expected_gate_code = match termination {
         crate::process_termination::ProcessTermination::Code(code) => code.clamp(0, 255),
         crate::process_termination::ProcessTermination::Signal(_) => 1,
@@ -428,7 +443,7 @@ fn render_report(measurements: &Path, output: &Path, collector: &str) -> Result<
         .create_new(true)
         .open(&sorted)
         .map_err(|error| error.to_string())?;
-    let status = std::process::Command::new("sort")
+    let status = std::process::Command::new("/usr/bin/sort")
         .env("LC_ALL", "C")
         .arg("--temporary-directory")
         .arg(output)

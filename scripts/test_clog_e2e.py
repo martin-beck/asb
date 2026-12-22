@@ -5,8 +5,10 @@ import argparse
 import html.parser
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import time
 
 
 class Report(html.parser.HTMLParser):
@@ -42,7 +44,7 @@ class Report(html.parser.HTMLParser):
             self.tag = None
 
 
-def run(clog, project, root, name, command, minimum_processes):
+def run(clog, project, root, name, command, expected_processes):
     output = root / name
     result = subprocess.run(
         [clog, "run", "--project-dir", str(project), "--output", str(output), "--", *command],
@@ -63,10 +65,19 @@ def run(clog, project, root, name, command, minimum_processes):
             raise RuntimeError(f"{collector} analysis unavailable")
         report = Report()
         report.feed((output / f"{collector}.html").read_text())
-        if len(report.groups) < minimum_processes:
-            raise RuntimeError(f"{name}: expected at least {minimum_processes} {collector} processes")
+        if len(report.groups) != expected_processes:
+            raise RuntimeError(f"{name}: expected {expected_processes} {collector} processes, got {len(report.groups)}")
         if any(times != sorted(times) for times in report.times):
             raise RuntimeError(f"{name}: {collector} events are not chronological")
+        if name == "threads":
+            manifest_name = "complete_event_details" if collector == "apparmor" else "captured_hook_event_pages"
+            manifest = analysis[manifest_name]
+            tids = set()
+            for page in manifest["pages"]:
+                document = json.loads((measurement / manifest["directory"] / page["file"]).read_text())
+                tids.update(event["actor"]["tid"] for event in document["events"])
+            if len(tids) < 2:
+                raise RuntimeError(f"{name}: {collector} did not retain both thread identities")
         print(f"{name}: {collector}: {len(report.groups)} process groups")
 
 
@@ -86,8 +97,18 @@ def main():
         ("background", ["/bin/sh", "-c", "sleep 1 & exit 0"], 2),
         ("threads", [sys.executable, "-c", "import threading; t=threading.Thread(target=lambda: open('/etc/hostname').read()); t.start(); t.join(); open('/etc/passwd').read()"], 1),
     ]
-    for name, command, minimum in tests:
-        run(args.clog, args.project_dir, args.output, name, command, minimum)
+    for name, command, expected in tests:
+        run(args.clog, args.project_dir, args.output, name, command, expected)
+    interrupted = args.output / "interrupted"
+    process = subprocess.Popen([args.clog, "run", "--project-dir", str(args.project_dir),
+                                "--output", str(interrupted), "--", "/bin/sleep", "30"])
+    time.sleep(3)
+    process.send_signal(signal.SIGINT)
+    if process.wait(timeout=30) != 130:
+        raise RuntimeError("interrupted run did not return 130")
+    for collector in ("apparmor", "landlock"):
+        if not (interrupted / f"{collector}.html").is_file():
+            raise RuntimeError(f"interrupted run did not finish {collector} report")
     print(f"Evidence retained in {args.output}")
 
 

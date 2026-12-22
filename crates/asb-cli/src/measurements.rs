@@ -2185,6 +2185,16 @@ pub(crate) fn passwordless_sudo_available() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+pub(crate) fn sudo_allows_command(executable: &Path) -> bool {
+    Command::new("sudo")
+        .args(["-n", "-l", "--"])
+        .arg(executable)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 pub(crate) fn resolve_executable(tool_dir: Option<&Path>, name: &str) -> PathBuf {
     if let Some(tool_dir) = tool_dir {
         let binary = tool_binary_name(name);

@@ -541,6 +541,8 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
+    #[cfg(target_os = "linux")]
+    let guardian_failed = status.is_err();
     let code = match status {
         Ok(status) => status.code().unwrap_or(1).clamp(0, 255) as u8,
         Err(error) => {
@@ -550,7 +552,11 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
     };
     #[cfg(target_os = "linux")]
     if let Some(receipt) = receipt.as_mut()
-        && let Err(error) = receipt.quiescent(code)
+        && let Err(error) = if natural_descendants {
+            receipt.quiescent_with_failure(code, guardian_failed)
+        } else {
+            receipt.quiescent(code)
+        }
     {
         eprintln!("asb process gate completion receipt failed: {error}");
         return std::process::ExitCode::from(2);

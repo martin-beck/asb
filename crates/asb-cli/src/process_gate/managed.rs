@@ -471,6 +471,10 @@ impl ManagedGate {
         Ok(())
     }
 
+    pub(crate) fn guardian_failed(&self) -> bool {
+        self.receiver.guardian_failed
+    }
+
     /// A request acknowledgement is not completion. Callers still need the
     /// existing guardian exit plus quiescence proof before parsing captures.
     pub(crate) fn interrupt_principal(&mut self, deadline: Instant) -> io::Result<()> {

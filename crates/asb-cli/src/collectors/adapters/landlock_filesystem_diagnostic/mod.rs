@@ -219,14 +219,6 @@ struct CoreState {
 }
 
 fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String> {
-    let active = std::fs::read_to_string("/sys/kernel/security/lsm")
-        .map_err(|_| "make active LSMs readable by mounting securityfs".to_owned())?;
-    if !active.trim().split(',').any(|lsm| lsm == "landlock") {
-        return Err("enable the Landlock LSM in the kernel boot configuration".into());
-    }
-    if !Path::new("/sys/kernel/btf/vmlinux").is_file() {
-        return Err("enable kernel BTF and mount sysfs".into());
-    }
     let tools = tools.ok_or("initialize an ASB project with `asb init`")?;
     let executable = measurements::resolve_executable(Some(tools), "landlock-core");
     let object = tools.join("landlock-core/landlock_core.bpf.o");
@@ -234,7 +226,7 @@ fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String
         return Err("Landlock collection requires the project-local helper and object. Run `asb tool install landlock-core` and retry.".into());
     }
     crate::tools::landlock_core::require_current_sources(&tools.join("landlock-core"))?;
-    if !measurements::passwordless_sudo_available() {
+    if !measurements::sudo_allows_command(&executable) {
         return Err(measurements::passwordless_sudo_error(
             "landlock-core",
             &executable,
@@ -274,6 +266,14 @@ impl CollectorAdapter for LandlockCoreCollector {
         Some((|| {
             if !cfg!(target_os = "linux") {
                 return Err("use a supported Linux host".into());
+            }
+            let active = std::fs::read_to_string("/sys/kernel/security/lsm")
+                .map_err(|_| "make active LSMs readable by mounting securityfs".to_owned())?;
+            if !active.trim().split(',').any(|lsm| lsm == "landlock") {
+                return Err("enable the Landlock LSM in the kernel boot configuration".into());
+            }
+            if !Path::new("/sys/kernel/btf/vmlinux").is_file() {
+                return Err("enable kernel BTF and mount sysfs".into());
             }
             core_prerequisites(tools)?;
             Ok(())
