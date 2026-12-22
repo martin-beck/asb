@@ -203,7 +203,7 @@ def serve(task, source, destination, idle_timeout=None):
                             # cohort may deliberately defer capture/grading
                             # until every selected peer has settled execution.
                             # Retain this task only for the explicitly bounded
-                            # bounded settlement window it supplied.
+                            # settlement window it supplied.
                             idle_timeout = idle_timeout_seconds(request, idle_timeout)
                             from asb_guest import execute_agent, PreparationBudget
                             seconds = request.get("preparation_seconds")
