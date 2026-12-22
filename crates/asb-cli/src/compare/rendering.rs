@@ -2754,6 +2754,9 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                     .as_array()
                     .filter(|events| !events.is_empty())
                 {
+                    if collector == "apparmor" {
+                        html.push_str("<p>The lineage_spawn_turn hint is not independently verified against the retained capture and does not establish causal ownership.</p>");
+                    }
                     if matches!(
                         landlock_scope,
                         Some(LandlockTurnScope::Legacy | LandlockTurnScope::Unknown)
@@ -2769,9 +2772,6 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                         html.push_str(
                             "<details><summary>Attributed interface and collector events</summary>",
                         );
-                        if collector == "apparmor" {
-                            html.push_str("<p>The lineage_spawn_turn hint is not independently verified against the retained capture and does not establish causal ownership.</p>");
-                        }
                         html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Turn</th><th>Event</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead><tbody>");
                     }
                     for event in events {

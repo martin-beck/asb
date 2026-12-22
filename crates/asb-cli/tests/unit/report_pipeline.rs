@@ -182,8 +182,32 @@ fn turn_report_keeps_legacy_apparmor_out_of_raw_turn_tables_and_charts() {
     let root = fixture.0.join("results/sweep-comparison");
     let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
     assert!(html.contains("Historical phase-enriched AppArmor evidence"));
+    assert!(html.contains("lineage_spawn_turn hint is not independently verified"));
     assert!(html.contains("987654"));
     assert!(!html.contains("<td>1</td><td>987654</td>"));
+    assert!(!root.join("agent-turn-0.svg").exists());
+}
+
+#[test]
+fn unknown_apparmor_scope_retains_warning_without_a_raw_chart() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.security_clock_witness(0);
+    fixture.write(
+        "sweep-results/000-0/measurements/turn-measurements.json",
+        json!({
+            "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20}],
+            "collectors":{"apparmor":{"status":"partial","source_evidence":{"scope":"fixture"},
+                "observations":[{"turn":1,"metric":"fixture_count","value":987654,"unit":"count","semantics":"delta"}],
+                "events":[{"id":1,"turn":1,"start_ns":1,"end_ns":12,"name":"fixture_event","fields":{"lineage_spawn_turn":1}}],"unattributed_events":[]}}
+        }).to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let root = fixture.0.join("results/sweep-comparison");
+    let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+    assert!(html.contains("Unknown-scope AppArmor evidence"));
+    assert!(html.contains("lineage_spawn_turn hint is not independently verified"));
     assert!(!root.join("agent-turn-0.svg").exists());
 }
 
@@ -786,6 +810,7 @@ fn turn_graph_excludes_failed_collector_attempts() {
         fixture.write(&format!("sweep-results/{index:03}-{index}/measurements/turn-measurements.json"), json!({
             "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
             "turns":[{"index":1,"start_ns":1,"end_ns":20}],
+            "phase_enrichment_applies_to":[],
             "collectors":{"apparmor":{"status":"observed","source_evidence":{"scope":"agent"},"observations":[
                 {"turn":1,"metric":"test_events","value":value,"unit":"count","semantics":"delta"}]}}
         }).to_string());
@@ -946,6 +971,7 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
         json!({
             "schema_version":1,"status":"observed","turn_end_events":2,"total_turns":2,
             "turns":[{"index":1,"start_ns":1,"end_ns":20},{"index":2,"start_ns":20,"end_ns":40}],
+            "phase_enrichment_applies_to":[],
             "collectors":{"apparmor":{"status":"partial","events":[
                 {"turn":1,"fields":{"hook":"file_open<script>","operation":"open","class":"file",
                     "requested_mask":"r","object":{"path":"/tmp/<private>"},"actor":{"pid":11},
