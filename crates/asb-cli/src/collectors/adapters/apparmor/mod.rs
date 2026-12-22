@@ -174,7 +174,7 @@ struct State {
     object: Option<PathBuf>,
     capture_quota: Option<u64>,
     attached: bool,
-    root_pid: Option<u32>,
+    root_identity: Option<measurements::ProcessIdentity>,
     profile_verified: bool,
     root_clock: Option<turns::KernelMonotonicClock>,
     turn_clock: Option<turns::KernelMonotonicClock>,
@@ -933,7 +933,7 @@ impl measurements::Session {
         let (object, quota) = {
             let state = self.state::<State>();
             let mut state = state.borrow_mut();
-            state.root_pid = Some(pid);
+            state.root_identity = Some(target);
             state.root_clock = turns::KernelMonotonicClock::for_pid(pid);
             (
                 state
@@ -1067,16 +1067,37 @@ fn actor_identity(event: &protocol::Event) -> serde_json::Value {
 }
 
 type LineageOrigins = BTreeMap<(u32, u64, Option<u64>), Option<u64>>;
+const LINEAGE_NOTE: &str = "spawn-time lineage hint uses an observed root generation matched by PID and start ticks; same-tick reuse is not excluded and causal ownership is unknown";
+const LEGACY_LINEAGE_NOTE: &str =
+    "spawn turn is evidence of process ancestry, not proof of causal ownership";
 
 fn lineage_origins(
     forks: &[protocol::Fork],
-    root_pid: Option<u32>,
+    root: Option<measurements::ProcessIdentity>,
     clock: &turns::KernelMonotonicClock,
     boundaries: &turns::Boundaries,
-) -> Result<LineageOrigins, String> {
-    let root_pid = root_pid.ok_or("AppArmor root process identity unavailable")?;
+) -> Option<LineageOrigins> {
+    let root = root?;
+    let mut generations = forks
+        .iter()
+        .filter(|fork| {
+            fork.parent_tgid == root.pid
+                && fork.parent_tid == root.pid
+                && fork.parent_start_ticks == root.start_time_ticks
+        })
+        .map(|fork| fork.parent_start_boottime_ns);
+    let generation = generations.next()??;
+    if generations.any(|other| other != Some(generation)) {
+        return None;
+    }
     let mut ordered = forks.to_vec();
     ordered.sort_by_key(|fork| fork.fork_ns);
+    if ordered
+        .windows(2)
+        .any(|pair| pair[0].fork_ns == pair[1].fork_ns)
+    {
+        return None;
+    }
     let mut known = BTreeMap::new();
     for fork in ordered {
         let parent_key = (
@@ -1089,20 +1110,27 @@ fn lineage_origins(
             fork.child_start_ticks,
             fork.child_start_boottime_ns,
         );
-        let origin = if fork.child_tgid == root_pid {
+        let origin = if fork.child_tgid == root.pid {
             None
-        } else if fork.parent_tgid == root_pid {
-            fork.fork_ns
-                .checked_add(1)
-                .and_then(|end| clock.interval_turn(boundaries, fork.fork_ns, end))
+        } else if fork.parent_tgid == root.pid {
+            if fork.parent_tid != root.pid
+                || fork.parent_start_ticks != root.start_time_ticks
+                || fork.parent_start_boottime_ns != Some(generation)
+            {
+                None
+            } else {
+                fork.fork_ns
+                    .checked_add(1)
+                    .and_then(|end| clock.interval_turn(boundaries, fork.fork_ns, end))
+            }
         } else {
             known.get(&parent_key).copied().flatten()
         };
         if known.insert(child_key, origin).is_some() {
-            return Err("duplicate AppArmor process lifetime".into());
+            return None;
         }
     }
-    Ok(known)
+    Some(known)
 }
 
 fn event_fields(
@@ -1163,9 +1191,7 @@ fn event_fields(
                 ),
                 (
                     "lineage_note".into(),
-                    serde_json::json!(
-                        "spawn turn is evidence of process ancestry, not proof of causal ownership"
-                    ),
+                    serde_json::json!(LINEAGE_NOTE),
                 ),
                 (
                     "actor".into(),
@@ -1204,7 +1230,7 @@ fn attributed(
     session: &mut measurements::Session,
     boundaries: &turns::Boundaries,
 ) -> (Vec<turns::Event>, Vec<turns::UnattributedEvent>) {
-    let (events, forks, clock, root_pid) = {
+    let (events, forks, clock, root_identity) = {
         let state = session.state::<State>();
         let mut state = state.borrow_mut();
         if !state.enabled {
@@ -1218,7 +1244,7 @@ fn attributed(
             state.events.clone(),
             state.forks.clone(),
             state.turn_clock.clone(),
-            state.root_pid,
+            state.root_identity,
         )
     };
     if events.is_empty() {
@@ -1227,7 +1253,8 @@ fn attributed(
     let result: Result<_, String> = (|| {
         let clock = clock.ok_or("AppArmor turn clock proof unavailable")?;
         let inventory = hooks()?;
-        let lineage = lineage_origins(&forks, root_pid, &clock, boundaries)?;
+        let lineage =
+            lineage_origins(&forks, root_identity, &clock, boundaries).unwrap_or_default();
         let mut accepted = Vec::new();
         let mut retained = Vec::new();
         for event in events {
@@ -1400,7 +1427,6 @@ mod tests {
         let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
         assert!(session.measurement_target().is_none());
         assert!(session.attach_apparmor(u32::MAX).is_ok());
-        assert!(session.state::<State>().borrow().root_pid.is_none());
         session.state::<State>().borrow_mut().enabled = true;
         assert!(
             session
@@ -1545,91 +1571,185 @@ mod tests {
     }
 
     #[test]
-    fn lineage_preserves_spawn_turn_and_reused_task_identity_without_claiming_causation() {
+    fn lineage_hint_is_explicitly_unverified() {
+        let fields = event_fields(&file_audit(), "common_lsm_audit:apparmor", None);
+        assert!(fields["lineage_spawn_turn"].is_null());
+        assert_eq!(fields["causal_ownership"], "unknown");
+        assert!(
+            fields["lineage_note"]
+                .as_str()
+                .unwrap()
+                .contains("same-tick")
+        );
+    }
+
+    #[test]
+    fn lineage_rejects_ambiguous_root_and_tied_or_duplicate_forks() {
         let clock =
             turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
-        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
-            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
-            "completed":true,"turn_end_events":2,"total_turns":2,
-            "turns":[{"index":1,"start_ns":100,"end_ns":200},{"index":2,"start_ns":210,"end_ns":300}]
-        })).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,"completed":true,"turn_end_events":1,"total_turns":1,"turns":[{"index":1,"start_ns":100,"end_ns":200}]})).unwrap();
+        let root = Some(measurements::ProcessIdentity {
+            pid: 10,
+            start_time_ticks: 1,
+        });
         let first = protocol::Fork {
             parent_tgid: 10,
             parent_tid: 10,
             parent_start_ticks: 1,
-            parent_start_boottime_ns: None,
+            parent_start_boottime_ns: Some(100),
             child_tgid: 20,
             child_tid: 20,
             child_start_ticks: 2,
-            child_start_boottime_ns: None,
+            child_start_boottime_ns: Some(200),
             fork_ns: 150,
         };
-        let nested = protocol::Fork {
+        let child = protocol::Fork {
             parent_tgid: 20,
             parent_tid: 20,
             parent_start_ticks: 2,
-            parent_start_boottime_ns: None,
+            parent_start_boottime_ns: Some(200),
             child_tgid: 30,
             child_tid: 30,
             child_start_ticks: 3,
-            child_start_boottime_ns: None,
-            fork_ns: 220,
+            child_start_boottime_ns: Some(300),
+            fork_ns: 160,
         };
-        let reused = protocol::Fork {
-            parent_tgid: 10,
-            parent_tid: 10,
-            parent_start_ticks: 1,
-            parent_start_boottime_ns: None,
-            child_tgid: 20,
-            child_tid: 20,
-            child_start_ticks: 4,
-            child_start_boottime_ns: None,
-            fork_ns: 230,
-        };
-        let gap = protocol::Fork {
-            parent_tgid: 10,
-            parent_tid: 10,
-            parent_start_ticks: 1,
-            parent_start_boottime_ns: None,
-            child_tgid: 40,
-            child_tid: 40,
-            child_start_ticks: 5,
-            child_start_boottime_ns: None,
-            fork_ns: 205,
-        };
-        let lineage = lineage_origins(
-            &[nested.clone(), reused, gap, first.clone()],
-            Some(10),
-            &clock,
-            &boundaries,
-        )
-        .unwrap();
-        assert_eq!(lineage[&(20, 2, None)], Some(1));
-        assert_eq!(lineage[&(30, 3, None)], Some(1));
-        assert_eq!(lineage[&(20, 4, None)], Some(2));
-        assert_eq!(lineage[&(40, 5, None)], None);
-        let precise_first = protocol::Fork {
-            parent_start_boottime_ns: Some(100),
-            child_start_boottime_ns: Some(200),
+        let valid =
+            lineage_origins(&[child.clone(), first.clone()], root, &clock, &boundaries).unwrap();
+        assert_eq!(valid[&(20, 2, Some(200))], Some(1));
+        assert_eq!(valid[&(30, 3, Some(300))], Some(1));
+        assert!(lineage_origins(std::slice::from_ref(&first), None, &clock, &boundaries).is_none());
+        assert!(
+            lineage_origins(
+                &[protocol::Fork {
+                    parent_start_boottime_ns: None,
+                    ..first.clone()
+                }],
+                root,
+                &clock,
+                &boundaries
+            )
+            .is_none()
+        );
+        assert!(
+            lineage_origins(
+                &[
+                    first.clone(),
+                    protocol::Fork {
+                        parent_start_boottime_ns: Some(101),
+                        child_tid: 21,
+                        child_tgid: 21,
+                        fork_ns: 170,
+                        ..first.clone()
+                    }
+                ],
+                root,
+                &clock,
+                &boundaries
+            )
+            .is_none()
+        );
+        assert!(
+            lineage_origins(
+                &[
+                    first.clone(),
+                    protocol::Fork {
+                        fork_ns: 150,
+                        ..child.clone()
+                    }
+                ],
+                root,
+                &clock,
+                &boundaries
+            )
+            .is_none()
+        );
+        assert!(
+            lineage_origins(
+                &[
+                    first.clone(),
+                    protocol::Fork {
+                        fork_ns: 160,
+                        ..first.clone()
+                    }
+                ],
+                root,
+                &clock,
+                &boundaries
+            )
+            .is_none()
+        );
+        let wrong_tick = protocol::Fork {
+            parent_start_ticks: 2,
+            child_tid: 22,
+            child_tgid: 22,
+            child_start_boottime_ns: Some(220),
+            fork_ns: 170,
             ..first.clone()
         };
-        let precise_reused = protocol::Fork {
-            child_start_boottime_ns: Some(201),
-            fork_ns: 230,
-            ..precise_first.clone()
+        let root_thread = protocol::Fork {
+            parent_tid: 11,
+            child_tid: 23,
+            child_tgid: 23,
+            child_start_boottime_ns: Some(230),
+            fork_ns: 180,
+            ..first.clone()
         };
-        let precise = lineage_origins(
-            &[precise_first, precise_reused],
-            Some(10),
-            &clock,
-            &boundaries,
+        let guarded =
+            lineage_origins(&[first, wrong_tick, root_thread], root, &clock, &boundaries).unwrap();
+        assert_eq!(guarded[&(22, 2, Some(220))], None);
+        assert_eq!(guarded[&(23, 2, Some(230))], None);
+    }
+
+    #[test]
+    fn ambiguous_lineage_keeps_assigned_and_retained_temporal_events() {
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        let _boot = turns::TestBoundaryBoot::new(boot);
+        let clock = turns::KernelMonotonicClock::new(boot, 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,"kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,"completed":true,"turn_end_events":1,"total_turns":1,"turns":[{"index":1,"start_ns":100,"end_ns":200}]})).unwrap();
+        let dir = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-apparmor-lineage-ambiguity-",
         )
         .unwrap();
-        assert_eq!(precise[&(20, 2, Some(200))], Some(1));
-        assert_eq!(precise[&(20, 2, Some(201))], Some(2));
-        assert!(!precise.contains_key(&(20, 2, None)));
-        assert!(lineage_origins(&[first.clone(), first], Some(10), &clock, &boundaries).is_err());
-        assert!(lineage_origins(&[nested], None, &clock, &boundaries).is_err());
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        let mut assigned = file_audit();
+        assigned.entry_ns = 110;
+        assigned.exit_ns = 120;
+        let mut outside = file_audit();
+        outside.sequence = 2;
+        outside.entry_ns = 200;
+        outside.exit_ns = 210;
+        let fork = protocol::Fork {
+            parent_tgid: 10,
+            parent_tid: 10,
+            parent_start_ticks: 1,
+            parent_start_boottime_ns: Some(100),
+            child_tgid: 20,
+            child_tid: 20,
+            child_start_ticks: 2,
+            child_start_boottime_ns: Some(200),
+            fork_ns: 150,
+        };
+        {
+            let state = session.state::<State>();
+            let mut state = state.borrow_mut();
+            state.enabled = true;
+            state.root_clock = Some(clock);
+            state.root_identity = Some(measurements::ProcessIdentity {
+                pid: 10,
+                start_time_ticks: 1,
+            });
+            state.events = vec![assigned, outside];
+            state.forks = vec![fork.clone(), fork];
+        }
+        let (accepted, retained) = attributed(&mut session, &boundaries);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(retained.len(), 1);
+        assert!(accepted[0].fields["lineage_spawn_turn"].is_null());
+        assert!(retained[0].fields["lineage_spawn_turn"].is_null());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

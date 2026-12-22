@@ -320,6 +320,7 @@ pub(super) fn verify_report_with_analysis(
             }
             let mut expected = super::event_fields(event, name, None);
             expected.remove("lineage_spawn_turn");
+            reconcile_lineage_note(&fields, &mut expected);
             let expected = serde_json::to_value(expected).map_err(|error| error.to_string())?;
             if Value::Object(fields) != expected {
                 return Err("AppArmor source fields differ from retained raw event".into());
@@ -436,6 +437,15 @@ pub(super) fn verify_report_with_analysis(
         return Err("AppArmor audit page partition differs from raw capture".into());
     }
     Ok(independent_clock)
+}
+
+fn reconcile_lineage_note(
+    recorded: &serde_json::Map<String, Value>,
+    expected: &mut std::collections::BTreeMap<String, Value>,
+) {
+    if recorded.get("lineage_note") == Some(&json!(super::LEGACY_LINEAGE_NOTE)) {
+        expected.insert("lineage_note".into(), json!(super::LEGACY_LINEAGE_NOTE));
+    }
 }
 
 impl<'a> AttributionIndex<'a> {
@@ -1406,6 +1416,30 @@ mod tests {
                 .contains("source clock unavailable")
         );
         verify_report(&root, &attributed, &inventory).unwrap();
+        document["collectors"]["apparmor"]["events"][0]["fields"]["lineage_note"] =
+            json!(super::super::LEGACY_LINEAGE_NOTE);
+        document["collectors"]["apparmor"]["events"][0]["fields"]["lineage_spawn_turn"] = json!(1);
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        verify_report(&root, &attributed, &inventory).unwrap();
+        document["collectors"]["apparmor"]["events"][0]["fields"]["operation"] = json!("tampered");
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_report(&root, &attributed, &inventory).is_err());
+        document["collectors"]["apparmor"]["events"][0]["fields"] = json!(
+            super::super::event_fields(&stream.events[0], "common_lsm_audit:apparmor", None)
+        );
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
         let operation = json!({"id":"observed-1","turn":1,"kind":"other","evidence":"observed","source":{"collector":"apparmor","event_id":85}});
         let mut operations = json!({"observed_source_version":1,"observed_collector_order":["apparmor"],"observed_operations":[operation]});
         std::fs::write(
