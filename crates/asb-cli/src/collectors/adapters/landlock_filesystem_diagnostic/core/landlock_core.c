@@ -604,6 +604,24 @@ static bool boundary_incomplete(const struct boundary_channel *channel, bool sto
   return !stopped || channel->pending || !(channel->next & 1) || channel->used || !channel->closed;
 }
 #ifndef ASB_BOUNDARY_TEST
+static void collect_events(struct instance *instance, struct reader *reader, struct boundary_channel *boundary) {
+  while (!stop && instance->ring) {
+    if (boundary->fd >= 0 && !boundary->closed && boundary_read(boundary, instance, reader)) {
+      fprintf(stderr, "landlock-core: boundary channel failed; attribution unavailable\n");
+      reader->truncations++; break;
+    }
+    int result = ring_buffer__poll(instance->ring, 100);
+    if (result < 0 && result != -EINTR) {
+      fprintf(stderr, "landlock-core: ring poll failed: %s\n", strerror(-result));
+      reader->truncations++; break;
+    }
+    if (boundary->fd >= 0 && (reader->truncations || (!boundary->closed && boundary_read(boundary, instance, reader)) ||
+        boundary_ack(boundary, instance, reader))) {
+      fprintf(stderr, "landlock-core: boundary observation failed; attribution unavailable\n");
+      reader->truncations++; break;
+    }
+  }
+}
 int main(int argc, char **argv) {
   if (argc != 3 && argc != 5) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID [--boundary-fd FD]\n"); return 2; }
   struct boundary_channel boundary = { .fd = -1, .next = 1, .turn = 1 };
@@ -649,19 +667,7 @@ int main(int argc, char **argv) {
     if (emit(4, &receipt, sizeof(receipt))) goto fail;
   }
   signal(SIGINT, halt); signal(SIGTERM, halt);
-  while (!stop && instance.ring) {
-    if (boundary.fd >= 0 && !boundary.closed && boundary_read(&boundary, &instance, &reader)) {
-      fprintf(stderr, "landlock-core: boundary channel failed; attribution unavailable\n");
-      reader.truncations++; break;
-    }
-    int poll = ring_buffer__poll(instance.ring, 100);
-    if (poll < 0 && poll != -EINTR) reader.truncations++;
-    if (boundary.fd >= 0 && (reader.truncations || (!boundary.closed && boundary_read(&boundary, &instance, &reader)) ||
-        boundary_ack(&boundary, &instance, &reader))) {
-      fprintf(stderr, "landlock-core: boundary observation failed; attribution unavailable\n");
-      reader.truncations++; break;
-    }
-  }
+  collect_events(&instance, &reader, &boundary);
   if (boundary.fd >= 0 && boundary_incomplete(&boundary, stop)) reader.truncations++;
   struct final total = {.drain_outcome = 2};
   if (instance.object) drain_and_receipt(&instance, &total, &reader);
