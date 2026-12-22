@@ -280,6 +280,14 @@ SEC("tp_btf/sched_process_fork") int BPF_PROG(apparmor_fork, struct task_struct 
     bpf_ringbuf_submit(event, 0);
     return 0;
 }
+SEC("tp_btf/sched_prepare_exec") int BPF_PROG(apparmor_prepare_exec, struct task_struct *task, struct linux_binprm *bprm)
+{
+    (void)bprm;
+    __u32 tid = BPF_CORE_READ(task, pid), tgid = BPF_CORE_READ(task, tgid);
+    /* Observe before de_thread changes identity; leave admission untouched. */
+    if (tid != tgid && bpf_map_lookup_elem(&admitted_tasks, &tid)) LOSS(lifecycle_gaps);
+    return 0;
+}
 SEC("tp_btf/sched_process_exit") int BPF_PROG(apparmor_task_exit, struct task_struct *task)
 {
     __u32 tid = BPF_CORE_READ(task, pid);
