@@ -68,7 +68,7 @@ accounting allocation assigns startup to the first turn, inter-turn activity
 to the preceding turn, and teardown to the last turn. This policy allows
 overhead-inclusive comparisons while preserving the original raw-turn counts.
 Startup and teardown are allocated only with an independently witnessed
-controller execution envelope; otherwise allocation is partial and
+execution envelope; otherwise allocation is partial and
 before-first/after-last events remain unallocated. This is not evidence that
 an agent turn or tool call caused an event. In
 particular, startup and concurrent background work are not necessarily part
@@ -81,11 +81,20 @@ separately from the sampled native principal lifetime. This is an accounting
 interval around ASB's execution lifecycle, not proof that all descendants have
 exited or that an event was caused by the adjacent turn. Historical native
 receipts without the separate interval retain partial edge allocation.
+
 New isolated-execution receipts label their controller observation as
 `controller-post-resume-observation-v1`. Its start follows remote resume
 acknowledgement and can omit startup; it is not an execution-release bound and
 does not qualify full-execution turn edges or cohort timing. Historical receipts
 retain their original interpretation for evidence verification.
+
+Historical controller-only execution receipts can begin after an isolated
+agent was resumed, so regenerated shared context does not use them to qualify
+execution edges. The Pi adapter's active-phase interval is narrower than the
+execution lifecycle and likewise does not establish those edges.
+Previously recorded phase-enriched assignments and their original bounds are
+preserved for historical verification and identified as recorded evidence;
+they do not establish complete startup or process-tree coverage.
 
 The detailed collector reports link versioned JSON accounting files containing
 the event denominator, phase counts, raw turn counts, allocated turn counts,
