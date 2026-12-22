@@ -25,6 +25,7 @@ pub(crate) struct Window {
     phase_end: Option<u64>,
     phase_clock_begin: Option<super::turns::MonotonicClockEvidence>,
     phase_clock_end: Option<super::turns::MonotonicClockEvidence>,
+    isolated_post_resume: bool,
 }
 
 #[derive(Serialize)]
@@ -71,7 +72,9 @@ impl Window {
     #[cfg(test)]
     pub(super) fn restore_test_phase(&mut self, document: &serde_json::Value) {
         self.phase_domain = document["clock_domain"].as_str().map(str::to_owned);
-        self.phase_begin = document["release_bound_ns"].as_u64();
+        self.phase_begin = document["start_bound_ns"]
+            .as_u64()
+            .or_else(|| document["release_bound_ns"].as_u64());
         self.phase_end = document["exit_bound_ns"].as_u64();
         self.phase_clock_begin = serde_json::from_value(document["phase_clock_begin"].clone()).ok();
         self.phase_clock_end = serde_json::from_value(document["phase_clock_end"].clone()).ok();
@@ -121,6 +124,10 @@ impl Window {
 
     pub(super) fn invalidate(&mut self) {
         self.invalid = true;
+    }
+
+    pub(super) fn mark_isolated_post_resume(&mut self) {
+        self.isolated_post_resume = true;
     }
 
     /// A terminal outcome after an execution interval completed does not erase
@@ -192,7 +199,11 @@ impl Window {
         Receipt {
             schema_version: 1,
             status: if observed { "observed" } else { "unavailable" },
-            scope: if native_observed || !phase_observed {
+            scope: if native_observed {
+                "verified-native-agent-principal-lifetime"
+            } else if self.isolated_post_resume {
+                "controller-post-resume-observation-v1"
+            } else if !phase_observed {
                 "verified-native-agent-principal-lifetime"
             } else {
                 "controller-observed-execution-phase"
@@ -214,14 +225,14 @@ impl Window {
                 }
             },
             root: if native_observed { &self.root } else { &None },
-            release_bound_ns: if native_observed { self.release_before } else if phase_observed { self.phase_begin } else { None },
+            release_bound_ns: if native_observed { self.release_before } else if phase_observed && !self.isolated_post_resume { self.phase_begin } else { None },
             exit_bound_ns: if native_observed { self.exit_after } else if phase_observed { self.phase_end } else { None },
             start_bound_ns: if native_observed { self.first_after } else if phase_observed { self.phase_begin } else { None },
             end_bound_ns: if native_observed { self.last_before } else if phase_observed { self.phase_end } else { None },
             live_observations: if native_observed { self.samples } else { 0 },
             sampling_interval_ms: if native_observed { 100 } else { 0 },
-            unavailable_reason: (!observed).then_some("requires two ordered live observations of the verified actual native agent principal, a stable clock domain and completed execution"),
-            limitations: if native_observed || !phase_observed { "Conservative interior of a generation-verified live native principal lifetime, not CPU execution/residency or the full process-tree duration. Includes sleeping and stopped time between observations. Unsampled launch/exit tails and descendants after principal exit are excluded. Only identical boot/time-namespace clock domains are comparable. Missing, short, failed or unsupported observations remain unavailable." } else { "Controller-observed host execution lifecycle for a verified owned-container measurement scope. It is not a generation-verified agent principal, CPU residency, process-tree lifetime, or proof of container-internal PID identity. Only identical boot/time-namespace clock domains are comparable." },
+            unavailable_reason: (!observed).then_some(if self.isolated_post_resume { "requires a completed, ordered post-resume observation with a stable clock domain" } else { "requires two ordered live observations of the verified actual native agent principal, a stable clock domain and completed execution" }),
+            limitations: if self.isolated_post_resume && !native_observed { "Controller observation after isolated resume acknowledgement; the start can exclude agent startup and is not an execution-release bound. It is not a generation-verified agent principal, CPU residency, process-tree lifetime, or proof of container-internal PID identity. Only identical boot/time-namespace clock domains are comparable." } else if native_observed || !phase_observed { "Conservative interior of a generation-verified live native principal lifetime, not CPU execution/residency or the full process-tree duration. Includes sleeping and stopped time between observations. Unsampled launch/exit tails and descendants after principal exit are excluded. Only identical boot/time-namespace clock domains are comparable. Missing, short, failed or unsupported observations remain unavailable." } else { "Controller-observed host execution lifecycle. It is not a generation-verified agent principal, CPU residency, process-tree lifetime, or proof of container-internal PID identity. Only identical boot/time-namespace clock domains are comparable." },
             phase_clock_begin: &self.phase_clock_begin,
             phase_clock_end: &self.phase_clock_end,
             controller_phase,
@@ -423,17 +434,58 @@ mod tests {
             phase_end: Some(20),
             phase_clock_begin: Some(evidence.clone()),
             phase_clock_end: Some(evidence),
+            isolated_post_resume: true,
             completed: true,
             ..Window::default()
         };
         let receipt = w.receipt();
         assert_eq!(receipt.status, "observed");
-        assert_eq!(receipt.scope, "controller-observed-execution-phase");
+        assert_eq!(receipt.scope, "controller-post-resume-observation-v1");
         assert!(receipt.root.is_none());
         assert_eq!(receipt.live_observations, 0);
+        assert_eq!(receipt.release_bound_ns, None);
         assert_eq!(receipt.start_bound_ns, Some(10));
         assert_eq!(receipt.end_bound_ns, Some(20));
         assert!(w.document().get("controller_phase").is_none());
+
+        let mut direct = w;
+        direct.isolated_post_resume = false;
+        assert_eq!(
+            direct.receipt().scope,
+            "controller-observed-execution-phase"
+        );
+        assert_eq!(direct.receipt().release_bound_ns, Some(10));
+    }
+
+    #[test]
+    fn unavailable_isolated_phase_preserves_post_resume_scope() {
+        for mut window in [
+            Window::default(),
+            Window {
+                completed: true,
+                phase_domain: Some("domain".into()),
+                phase_begin: Some(10),
+                phase_end: None,
+                ..Window::default()
+            },
+            Window {
+                completed: true,
+                invalid: true,
+                phase_domain: Some("domain".into()),
+                phase_begin: Some(10),
+                phase_end: Some(20),
+                ..Window::default()
+            },
+        ] {
+            window.mark_isolated_post_resume();
+            let receipt = window.receipt();
+            assert_eq!(receipt.status, "unavailable");
+            assert_eq!(receipt.scope, "controller-post-resume-observation-v1");
+            assert_eq!(receipt.release_bound_ns, None);
+            assert_eq!(receipt.start_bound_ns, None);
+            assert_eq!(receipt.end_bound_ns, None);
+            assert!(receipt.unavailable_reason.unwrap().contains("post-resume"));
+        }
     }
 
     #[test]

@@ -82,6 +82,12 @@ interval around ASB's execution lifecycle, not proof that all descendants have
 exited or that an event was caused by the adjacent turn. Historical native
 receipts without the separate interval retain partial edge allocation.
 
+New isolated-execution receipts label their controller observation as
+`controller-post-resume-observation-v1`. Its start follows remote resume
+acknowledgement and can omit startup; it is not an execution-release bound and
+does not qualify full-execution turn edges or cohort timing. Historical receipts
+retain their original interpretation for evidence verification.
+
 Historical controller-only execution receipts can begin after an isolated
 agent was resumed, so regenerated shared context does not use them to qualify
 execution edges. The Pi adapter's active-phase interval is narrower than the

@@ -339,6 +339,43 @@ fn execution_output_before_effective_resume_acknowledgement_is_rejected() {
 }
 
 #[test]
+fn isolated_route_records_provenance_before_preparation_failure() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(&[], "stopped-preserved");
+    let config = configuration();
+    let project = crate::project::ProjectConfig::default();
+    let measurements_dir = fixture.0.join("measurements");
+    let mut measurements =
+        crate::measurements::Session::start_with_collectors(&measurements_dir, &[], None).unwrap();
+    let mut context = ExecutionContext {
+        observation_key: None,
+        ignore_tool_mismatch: false,
+        ignore_mcp_mismatch: false,
+        launch: None,
+        config: &config,
+        connection: None,
+        project_root: &fixture.0,
+        project_config: &project,
+        replay: true,
+        max_steps: None,
+        tape_cassette: None,
+        tool_replay: false,
+        tool_tape_cassette: None,
+        mcp_mode: None,
+        mcp_tape_cassette: None,
+        measurements: Some(&mut measurements),
+        show_output: false,
+        progress: None,
+        collector_ready: None,
+    };
+    assert!(session.run(&mut context, &mut Vec::new()).is_err());
+    let receipt = measurements.execution_window_document();
+    assert_eq!(receipt["status"], "unavailable");
+    assert_eq!(receipt["scope"], "controller-post-resume-observation-v1");
+    assert!(receipt["release_bound_ns"].is_null());
+}
+
+#[test]
 fn failed_effective_resume_proof_is_cancellable_before_its_deadline() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[], "stopped-preserved");
@@ -506,6 +543,15 @@ fn effective_resume_starts_execution_measurements_only_after_host_proof() {
         assert_eq!(proof_calls.get(), 1);
     }
     assert!(session.measurement_active);
+    measurements
+        .event(crate::collectors::LifecycleEvent::AgentExecuteEnd)
+        .unwrap();
+    let receipt = measurements.execution_window_document();
+    assert_eq!(receipt["scope"], "controller-post-resume-observation-v1");
+    assert_eq!(receipt["status"], "observed");
+    assert!(receipt["release_bound_ns"].is_null());
+    assert!(receipt["start_bound_ns"].as_u64().is_some());
+    assert!(receipt["end_bound_ns"].as_u64().is_some());
     drop(measurements);
     let lifecycle: Value =
         serde_json::from_slice(&fs::read(measurements_dir.join("lifecycle.json")).unwrap())

@@ -1322,6 +1322,11 @@ impl Session {
         context: &mut ExecutionContext<'_>,
         output: &mut dyn std::io::Write,
     ) -> Result<ExecutionResult, String> {
+        // Record isolated provenance before any preparation or acknowledgement
+        // can fail; an absent phase must not become a native execution bound.
+        if let Some(session) = context.measurements.as_deref() {
+            session.mark_isolated_post_resume();
+        }
         let connection = context
             .connection
             .ok_or("isolated execution needs a negotiated API connection")?;
@@ -1878,6 +1883,7 @@ impl Session {
         // inner application gate after host collectors were armed.
         if let Some(session) = context.measurements.as_deref_mut() {
             use crate::collectors::LifecycleEvent as Event;
+            session.mark_isolated_post_resume();
             session.event(Event::AgentExecuteBegin)?;
             self.measurement_active = true;
             session.event(Event::AgentStarted)?;

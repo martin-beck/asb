@@ -1336,6 +1336,13 @@ impl Session {
         self.execution_window.borrow().document()
     }
 
+    /// The isolated lifecycle starts after the guest acknowledged resume.
+    pub(crate) fn mark_isolated_post_resume(&self) {
+        self.execution_window
+            .borrow_mut()
+            .mark_isolated_post_resume();
+    }
+
     #[cfg(test)]
     pub(crate) fn execution_window_clock_available() -> bool {
         execution_window::clock_domain().is_some()

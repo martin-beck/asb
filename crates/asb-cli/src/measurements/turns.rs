@@ -1553,10 +1553,14 @@ pub(crate) fn publish(
         eprintln!("ASB: optional session timeline is invalid or could not be published");
     }
     validate_semantic_operations(&semantic_operations, &raw_boundaries)?;
-    let controller_execution_envelope = controller_execution_envelope(session, &raw_boundaries);
-    let attribution_envelope = controller_execution_envelope
-        .clone()
-        .or_else(|| raw_boundaries.edge_attribution_envelope.clone());
+    let execution = session.execution_window_document();
+    let controller_execution_envelope =
+        controller_execution_envelope_from_document(&execution, &raw_boundaries);
+    let attribution_envelope = recorded_attribution_envelope(
+        &execution,
+        &raw_boundaries,
+        controller_execution_envelope.clone(),
+    );
     let phase_boundaries =
         raw_boundaries.with_edge_attribution_envelope(attribution_envelope.clone());
     phase_boundaries.validate(reported)?;
@@ -2262,16 +2266,18 @@ fn validate_event_partition(
     Ok(())
 }
 
-/// The controller records this exact owned-agent phase before spawning the
-/// command and immediately after capture completes, before collector teardown.
-/// Its clock is the host kernel monotonic clock, so normalize it into the
-/// adapter's proven time namespace before using it for attribution.
-fn controller_execution_envelope(
-    session: &super::Session,
+/// Preserve historical adapter fallback while excluding narrower Pi activity
+/// from new isolated receipts that do not establish full execution edges.
+pub(crate) fn recorded_attribution_envelope(
+    execution: &serde_json::Value,
     boundaries: &Boundaries,
+    controller: Option<EdgeAttributionEnvelope>,
 ) -> Option<EdgeAttributionEnvelope> {
-    let document = session.execution_window_document();
-    controller_execution_envelope_from_document(&document, boundaries)
+    if execution["scope"] == "controller-post-resume-observation-v1" {
+        controller
+    } else {
+        controller.or_else(|| boundaries.edge_attribution_envelope.clone())
+    }
 }
 
 pub(crate) fn controller_execution_envelope_from_document(
@@ -2942,6 +2948,49 @@ mod tests {
             validate_observed_sources(&dir, &operations, &serde_json::json!({"collectors":{}}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn publisher_does_not_promote_pi_envelope_for_unavailable_isolated_phase() {
+        use crate::collectors::LifecycleEvent;
+        for failed in [false, true] {
+            let dir = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-isolated-pi-publication-",
+            )
+            .unwrap();
+            let mut session =
+                super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+            session.mark_isolated_post_resume();
+            if failed {
+                session.event(LifecycleEvent::AgentExecuteBegin).unwrap();
+                session.event(LifecycleEvent::AgentWaitFailed).unwrap();
+            }
+            let mut turns = boundaries();
+            turns.edge_attribution_envelope = Some(EdgeAttributionEnvelope {
+                source: "pi-extension-active-phase-v1".into(),
+                start_ns: 5,
+                end_ns: 35,
+            });
+            session.state::<State>().borrow_mut().boundaries = Some(turns);
+            let execution = session.execution_window_document();
+            assert_eq!(execution["status"], "unavailable");
+            assert_eq!(execution["scope"], "controller-post-resume-observation-v1");
+            publish(&mut session, Some(2), &[]).unwrap();
+            let published: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("turn-measurements.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                published["adapter_edge_attribution_envelope"]["source"],
+                "pi-extension-active-phase-v1"
+            );
+            assert!(published["controller_execution_envelope"].is_null());
+            assert!(published["attribution_edge_envelope"].is_null());
+            assert_eq!(published["phase_enriched_turns"][0]["start_ns"], 10);
+            assert_eq!(published["phase_enriched_turns"][1]["end_ns"], 30);
+            drop(session);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -3695,6 +3744,29 @@ mod tests {
         value.kernel_monotonic_offset_nanos = Some(0);
         let receipt = controller_receipt(5, 35, &controller);
         assert!(controller_execution_envelope_from_document(&receipt, &value).is_some());
+
+        // A post-resume observation is not a release-to-exit envelope, even
+        // if its times happen to enclose all recorded logical turns.
+        let mut partial = receipt.clone();
+        partial["scope"] = serde_json::json!("controller-post-resume-observation-v1");
+        partial["start_bound_ns"] = serde_json::json!(5);
+        partial["end_bound_ns"] = serde_json::json!(35);
+        partial["release_bound_ns"] = serde_json::Value::Null;
+        assert!(controller_execution_envelope_from_document(&partial, &value).is_none());
+        partial["release_bound_ns"] = serde_json::json!(5);
+        assert!(controller_execution_envelope_from_document(&partial, &value).is_none());
+
+        value.edge_attribution_envelope = Some(EdgeAttributionEnvelope {
+            source: "pi-extension-active-phase-v1".into(),
+            start_ns: 5,
+            end_ns: 35,
+        });
+        assert!(recorded_attribution_envelope(&partial, &value, None).is_none());
+        assert_eq!(
+            recorded_attribution_envelope(&receipt, &value, None),
+            value.edge_attribution_envelope
+        );
+        value.edge_attribution_envelope = None;
 
         value.edge_attribution_envelope = Some(EdgeAttributionEnvelope {
             source: "pi-extension-active-phase-v1".into(),
