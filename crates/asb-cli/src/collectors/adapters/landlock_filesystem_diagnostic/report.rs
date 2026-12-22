@@ -481,12 +481,10 @@ pub(crate) fn verify_report_details_and_qualification(
         return Ok(ReportVerification {
             status: if classification_complete {
                 "turn-evidence-unavailable"
+            } else if unavailable_operation {
+                "operation-classifier-unverifiable"
             } else {
-                if unavailable_operation {
-                    "operation-classifier-unverifiable"
-                } else {
-                    "sigio-classifier-unverifiable"
-                }
+                "sigio-classifier-unverifiable"
             },
             classification_complete,
             classification_reconciled: classification_complete || !historical_classification,
@@ -553,12 +551,10 @@ pub(crate) fn verify_report_details_and_qualification(
         Ok(ReportVerification {
             status: if classification_complete {
                 "turn-evidence-unavailable"
+            } else if unavailable_operation {
+                "operation-classifier-unverifiable"
             } else {
-                if unavailable_operation {
-                    "operation-classifier-unverifiable"
-                } else {
-                    "sigio-classifier-unverifiable"
-                }
+                "sigio-classifier-unverifiable"
             },
             classification_complete,
             classification_reconciled: classification_complete || !historical_classification,
