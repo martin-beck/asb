@@ -84,7 +84,8 @@ receipts without the separate interval retain partial edge allocation.
 
 Historical controller-only execution receipts can begin after an isolated
 agent was resumed, so regenerated shared context does not use them to qualify
-execution edges. A separately validated adapter envelope remains eligible.
+execution edges. The Pi adapter's active-phase interval is narrower than the
+execution lifecycle and likewise does not establish those edges.
 Previously recorded phase-enriched assignments and their original bounds are
 preserved for historical verification and identified as recorded evidence;
 they do not establish complete startup or process-tree coverage.

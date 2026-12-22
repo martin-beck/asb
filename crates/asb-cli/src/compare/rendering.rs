@@ -612,9 +612,9 @@ impl AppArmorPhaseWindows {
         } else {
             controller_execution_envelope_from_document(&execution, &raw)
         };
-        let phase = raw.with_edge_attribution_envelope(
-            controller.or_else(|| raw.edge_attribution_envelope.clone()),
-        );
+        // Adapter activity is narrower than the complete execution lifecycle;
+        // do not infer that observations outside it were outside execution.
+        let phase = raw.with_edge_attribution_envelope(controller);
         let timeline = crate::measurements::turns::ContextTimeline::new(
             &raw,
             phase.edge_attribution_envelope.clone(),
@@ -3433,7 +3433,7 @@ mod tests {
         .unwrap();
         let details = root.join("landlock-candidate-details");
         fs::create_dir(&details).unwrap();
-        let boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,"completed":true,"turn_end_events":2,"total_turns":2,"turns":[{"index":1,"start_ns":100,"end_ns":200},{"index":2,"start_ns":300,"end_ns":400}]});
+        let boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,"edge_attribution_envelope":{"source":"pi-extension-active-phase-v1","start_ns":55,"end_ns":405},"completed":true,"turn_end_events":2,"total_turns":2,"turns":[{"index":1,"start_ns":100,"end_ns":200},{"index":2,"start_ns":300,"end_ns":400}]});
         let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":0,"offset_nanos":0});
         let execution = json!({"schema_version":1,"status":"observed","scope":"controller-observed-execution-phase","clock":"CLOCK_MONOTONIC","root":null,"live_observations":0,"release_bound_ns":50,"exit_bound_ns":450,"phase_clock_begin":witness,"phase_clock_end":witness});
         fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
@@ -3474,6 +3474,7 @@ mod tests {
         assert_eq!(inline["allocated_turns"]["1"], 2);
         assert_eq!(inline["phases"]["before-first-turn"], 2);
         assert_eq!(inline["phases"]["after-last-turn"], 1);
+        assert!(inline["phases"].get("outside-execution").is_none());
         assert_eq!(inline["execution_envelope_available"], false);
         let missing_clock = json!({"status":"sigio-classifier-unverifiable","raw_capture_bound":true,"turn_clock_reconciled":false});
         assert!(landlock_source_qualified(Some(&missing_clock)));
@@ -3987,20 +3988,18 @@ mod tests {
             serde_json::json!({"source":"pi-extension-active-phase-v1","start_ns":80,"end_ns":220});
         fs::write(root.join("agent-turns.json"), raw.to_string()).unwrap();
         let adapter = AppArmorPhaseWindows::from_evidence(&root).unwrap();
-        assert_eq!(
-            adapter
+        assert!(adapter.phase.edge_attribution_envelope.is_none());
+        for (start, end, expected) in [
+            (75, 79, "before-first-turn"),
+            (85, 88, "before-first-turn"),
+            (201, 205, "after-last-turn"),
+            (221, 225, "after-last-turn"),
+        ] {
+            let context = adapter
                 .timeline
-                .classify(&adapter.raw.clock_domain, 85, 88)
-                .phase,
-            "startup"
-        );
-        assert_eq!(
-            adapter
-                .timeline
-                .classify(&adapter.raw.clock_domain, 201, 205)
-                .phase,
-            "teardown"
-        );
+                .classify(&adapter.raw.clock_domain, start, end);
+            assert_eq!((context.phase, context.allocated_turn), (expected, None));
+        }
         raw.as_object_mut()
             .unwrap()
             .remove("edge_attribution_envelope");
@@ -4100,8 +4099,9 @@ mod tests {
             "kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
             "edge_attribution_envelope":{"source":"pi-extension-active-phase-v1","start_ns":90,"end_ns":310},
             "completed":true,"turn_end_events":2,"total_turns":2,"turns":[{"index":1,"start_ns":100,"end_ns":200},{"index":2,"start_ns":210,"end_ns":300}]});
-        let execution = serde_json::json!({"schema_version":1,"status":"observed","scope":"controller-observed-execution-phase",
-            "clock":"CLOCK_MONOTONIC","root":null,"live_observations":0,"release_bound_ns":90,"exit_bound_ns":310,
+        let execution = serde_json::json!({"schema_version":1,"status":"observed","scope":"verified-native-agent-principal-lifetime",
+            "clock":"CLOCK_MONOTONIC","root":{"pid":1,"start_time_ticks":1},"live_observations":2,"release_bound_ns":91,"start_bound_ns":92,"end_bound_ns":308,"exit_bound_ns":309,
+            "controller_phase":{"schema_version":1,"scope":"controller-observed-execution-phase","clock":"CLOCK_MONOTONIC","start_ns":90,"end_ns":310},
             "phase_clock_begin":witness,"phase_clock_end":witness});
         fs::write(root.join("agent-turns.json"), raw.to_string()).unwrap();
         fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
@@ -4155,14 +4155,16 @@ mod tests {
         assert!(crossing.contains("data-allocated-unassigned=\"true\" data-allocated-turns=\"\" data-allocated-unassigned-turns=\"1,2\""));
         assert!(crossing.contains("Unassigned (outside-or-crossing)"));
 
-        // The same pages regenerated from a legacy controller-only receipt
-        // must not allocate either edge without an independent adapter bound.
-        let mut legacy_raw = raw.clone();
-        legacy_raw
-            .as_object_mut()
-            .unwrap()
-            .remove("edge_attribution_envelope");
-        fs::write(root.join("agent-turns.json"), legacy_raw.to_string()).unwrap();
+        // A legacy controller receipt and Pi's narrower active phase cannot
+        // establish the complete execution edges.
+        let legacy_execution = serde_json::json!({"schema_version":1,"status":"observed","scope":"controller-observed-execution-phase",
+            "clock":"CLOCK_MONOTONIC","root":null,"live_observations":0,"release_bound_ns":90,"exit_bound_ns":310,
+            "phase_clock_begin":witness,"phase_clock_end":witness});
+        fs::write(
+            root.join("execution-window.json"),
+            legacy_execution.to_string(),
+        )
+        .unwrap();
         write_apparmor_detail_pages(&root, 1, &serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
         let legacy: Value = serde_json::from_slice(
             &fs::read(root.join("apparmor-details-1-attribution.json")).unwrap(),
