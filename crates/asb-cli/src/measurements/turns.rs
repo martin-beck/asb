@@ -2951,6 +2951,49 @@ mod tests {
     }
 
     #[test]
+    fn publisher_does_not_promote_pi_envelope_for_unavailable_isolated_phase() {
+        use crate::collectors::LifecycleEvent;
+        for failed in [false, true] {
+            let dir = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-isolated-pi-publication-",
+            )
+            .unwrap();
+            let mut session =
+                super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+            session.mark_isolated_post_resume();
+            if failed {
+                session.event(LifecycleEvent::AgentExecuteBegin).unwrap();
+                session.event(LifecycleEvent::AgentWaitFailed).unwrap();
+            }
+            let mut turns = boundaries();
+            turns.edge_attribution_envelope = Some(EdgeAttributionEnvelope {
+                source: "pi-extension-active-phase-v1".into(),
+                start_ns: 5,
+                end_ns: 35,
+            });
+            session.state::<State>().borrow_mut().boundaries = Some(turns);
+            let execution = session.execution_window_document();
+            assert_eq!(execution["status"], "unavailable");
+            assert_eq!(execution["scope"], "controller-post-resume-observation-v1");
+            publish(&mut session, Some(2), &[]).unwrap();
+            let published: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("turn-measurements.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                published["adapter_edge_attribution_envelope"]["source"],
+                "pi-extension-active-phase-v1"
+            );
+            assert!(published["controller_execution_envelope"].is_null());
+            assert!(published["attribution_edge_envelope"].is_null());
+            assert_eq!(published["phase_enriched_turns"][0]["start_ns"], 10);
+            assert_eq!(published["phase_enriched_turns"][1]["end_ns"], 30);
+            drop(session);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn observed_sources_accept_empty_collectors_without_inventing_events() {
         let operations = serde_json::json!({"observed_source_version":1,"observed_collector_order":["empty"],"observed_operations":[],"observed_operation_pages":null});
         let turns =

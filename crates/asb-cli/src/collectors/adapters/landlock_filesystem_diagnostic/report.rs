@@ -2330,6 +2330,20 @@ mod tests {
         incorrectly_promoted["phase_enriched_turns"][0]["end_ns"] = json!(105);
         assert!(verify_report_details(&root, &analysis, Some(&incorrectly_promoted)).is_err());
 
+        // The isolated scope is authoritative even when the host never
+        // observed a complete post-resume interval.
+        execution["status"] = json!("unavailable");
+        execution["release_bound_ns"] = Value::Null;
+        execution["start_bound_ns"] = Value::Null;
+        execution["end_bound_ns"] = Value::Null;
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "legacy-unbound"
+        );
+        assert!(verify_report_details(&root, &analysis, Some(&incorrectly_promoted)).is_err());
+
+        execution["status"] = json!("observed");
         execution["scope"] = json!("controller-observed-execution-phase");
         fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
         assert_eq!(

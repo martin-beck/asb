@@ -199,10 +199,12 @@ impl Window {
         Receipt {
             schema_version: 1,
             status: if observed { "observed" } else { "unavailable" },
-            scope: if native_observed || !phase_observed {
+            scope: if native_observed {
                 "verified-native-agent-principal-lifetime"
             } else if self.isolated_post_resume {
                 "controller-post-resume-observation-v1"
+            } else if !phase_observed {
+                "verified-native-agent-principal-lifetime"
             } else {
                 "controller-observed-execution-phase"
             },
@@ -229,8 +231,8 @@ impl Window {
             end_bound_ns: if native_observed { self.last_before } else if phase_observed { self.phase_end } else { None },
             live_observations: if native_observed { self.samples } else { 0 },
             sampling_interval_ms: if native_observed { 100 } else { 0 },
-            unavailable_reason: (!observed).then_some("requires two ordered live observations of the verified actual native agent principal, a stable clock domain and completed execution"),
-            limitations: if native_observed || !phase_observed { "Conservative interior of a generation-verified live native principal lifetime, not CPU execution/residency or the full process-tree duration. Includes sleeping and stopped time between observations. Unsampled launch/exit tails and descendants after principal exit are excluded. Only identical boot/time-namespace clock domains are comparable. Missing, short, failed or unsupported observations remain unavailable." } else if self.isolated_post_resume { "Controller observation after isolated resume acknowledgement; the start can exclude agent startup and is not an execution-release bound. It is not a generation-verified agent principal, CPU residency, process-tree lifetime, or proof of container-internal PID identity. Only identical boot/time-namespace clock domains are comparable." } else { "Controller-observed host execution lifecycle. It is not a generation-verified agent principal, CPU residency, process-tree lifetime, or proof of container-internal PID identity. Only identical boot/time-namespace clock domains are comparable." },
+            unavailable_reason: (!observed).then_some(if self.isolated_post_resume { "requires a completed, ordered post-resume observation with a stable clock domain" } else { "requires two ordered live observations of the verified actual native agent principal, a stable clock domain and completed execution" }),
+            limitations: if self.isolated_post_resume && !native_observed { "Controller observation after isolated resume acknowledgement; the start can exclude agent startup and is not an execution-release bound. It is not a generation-verified agent principal, CPU residency, process-tree lifetime, or proof of container-internal PID identity. Only identical boot/time-namespace clock domains are comparable." } else if native_observed || !phase_observed { "Conservative interior of a generation-verified live native principal lifetime, not CPU execution/residency or the full process-tree duration. Includes sleeping and stopped time between observations. Unsampled launch/exit tails and descendants after principal exit are excluded. Only identical boot/time-namespace clock domains are comparable. Missing, short, failed or unsupported observations remain unavailable." } else { "Controller-observed host execution lifecycle. It is not a generation-verified agent principal, CPU residency, process-tree lifetime, or proof of container-internal PID identity. Only identical boot/time-namespace clock domains are comparable." },
             phase_clock_begin: &self.phase_clock_begin,
             phase_clock_end: &self.phase_clock_end,
             controller_phase,
@@ -453,6 +455,37 @@ mod tests {
             "controller-observed-execution-phase"
         );
         assert_eq!(direct.receipt().release_bound_ns, Some(10));
+    }
+
+    #[test]
+    fn unavailable_isolated_phase_preserves_post_resume_scope() {
+        for mut window in [
+            Window::default(),
+            Window {
+                completed: true,
+                phase_domain: Some("domain".into()),
+                phase_begin: Some(10),
+                phase_end: None,
+                ..Window::default()
+            },
+            Window {
+                completed: true,
+                invalid: true,
+                phase_domain: Some("domain".into()),
+                phase_begin: Some(10),
+                phase_end: Some(20),
+                ..Window::default()
+            },
+        ] {
+            window.mark_isolated_post_resume();
+            let receipt = window.receipt();
+            assert_eq!(receipt.status, "unavailable");
+            assert_eq!(receipt.scope, "controller-post-resume-observation-v1");
+            assert_eq!(receipt.release_bound_ns, None);
+            assert_eq!(receipt.start_bound_ns, None);
+            assert_eq!(receipt.end_bound_ns, None);
+            assert!(receipt.unavailable_reason.unwrap().contains("post-resume"));
+        }
     }
 
     #[test]
