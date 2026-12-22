@@ -88,6 +88,9 @@ zero. Landlock capture binding, independent clock reconciliation, and SIGIO
 classification are separate qualifications. Unbound legacy records are shown
 as provisional rather than eligible; a reconciled mixed stream excludes the
 unqualified SIGIO records but can still show its other candidate events.
+Undecodable operation payloads also make classification incomplete; historical
+receipts that recorded complete classification remain readable but cannot
+qualify their candidate or turn partition as fully classified.
 Inline and paged Landlock candidate records use the same accounting.
 AppArmor event pages offer a separate temporal-allocation filter; their raw
 lifecycle and execution-edge filters keep their original meanings. The

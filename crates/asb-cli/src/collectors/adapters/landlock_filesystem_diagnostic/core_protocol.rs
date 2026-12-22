@@ -443,11 +443,18 @@ impl Event {
     }
 
     pub(super) fn classification_unqualified(&self, inventory: &Inventory) -> bool {
-        matches!(
-            self.operation()
-                .map(|operation| operation.classify(inventory)),
-            Some(Classification::Unqualified(_))
-        )
+        self.candidate_classification_unavailable()
+            || matches!(
+                self.operation()
+                    .map(|operation| operation.classify(inventory)),
+                Some(Classification::Unqualified(_))
+            )
+    }
+
+    pub(super) fn candidate_classification_unavailable(&self) -> bool {
+        // The namespace-copy fallback is deliberately hook-detail-only.
+        self.operation().is_none()
+            && !(self.hook_id == 38 && self.operation == OPERATION_NAMESPACE_COPY)
     }
 }
 
@@ -1107,9 +1114,15 @@ mod tests {
             event.captured_detail(&inventory).unwrap()["classification"],
             "unavailable"
         );
+        assert!(event.classification_unqualified(&inventory));
+        event.operation = u16::MAX;
+        assert!(event.classification_unqualified(&inventory));
         event.operation = OPERATION_MMAP_ADDRESS;
         event.hook_id = 30;
+        event.values = [0x123456789, 0x10000, 0, 0];
+        assert!(event.classification_unqualified(&inventory));
         event.values = [0x123456789, 0x10000, 1, 0];
+        assert!(!event.classification_unqualified(&inventory));
         let detail = event.captured_detail(&inventory).unwrap();
         assert_eq!(detail["operation_attributes"]["below_dac_minimum"], false);
         assert!(!detail.to_string().contains("4886718345"));
@@ -1564,6 +1577,7 @@ mod tests {
         );
         assert_eq!(detail["result_semantics"], "namespace-copy-function-return");
         assert_eq!(detail["classification"], "unavailable");
+        assert!(!event.classification_unqualified(&Inventory::bundled().unwrap()));
         assert!(
             event
                 .usage(&Inventory::bundled().unwrap())

@@ -1399,6 +1399,9 @@ fn landlock_verification_explanation(status: &str) -> &'static str {
         "sigio-classifier-unverifiable" => {
             "The capture contains SIGIO events, but the classifier generation and its historical partition are not bound to the raw capture; candidate and turn interpretations cannot be verified."
         }
+        "operation-classifier-unverifiable" => {
+            "The capture contains an undecodable operation; its candidate classification is unavailable. The retained candidate subset does not establish complete classification or causal ownership."
+        }
         "turn-evidence-unavailable" => {
             "Raw capture and candidate events match, but turn-level reconciliation is unavailable because completed turn evidence or independent clock witnesses are unavailable."
         }

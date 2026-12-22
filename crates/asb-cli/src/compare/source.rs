@@ -2055,7 +2055,7 @@ pub(super) fn load_collectors(
         documents.insert(
             "landlock-effective-qualification".into(),
             serde_json::json!({"status":if status == "raw-capture-unavailable" {"unavailable"} else {"observed-incomplete"},
-                "reason":if status == "raw-capture-unavailable" {"retained raw capture is unavailable for reconciliation"} else if !verification.classification_complete {"raw SIGIO classification is unqualified; shutdown callback quiescence is also unproven"} else {"shutdown callback quiescence has no independently verifiable witness"},
+                "reason":if status == "raw-capture-unavailable" {"retained raw capture is unavailable for reconciliation"} else if !verification.classification_complete {"some captured operations are unclassified or unqualified; shutdown callback quiescence is also unproven"} else {"shutdown callback quiescence has no independently verifiable witness"},
                 "classification_complete":verification.classification_complete,
                 "count_scope":if status == "raw-capture-unavailable" || !verification.classification_complete {"unknown"} else {"classified-candidate-subset"},
                 "recorded_status":analysis["coverage"]["status"],
