@@ -446,6 +446,64 @@ fn release_confirmed_capture_reservations(
         .collect()
 }
 impl Collector {
+    /// Opt-in infrastructure only. The caller must complete its adapter's
+    /// ordinary readiness checks before registering this collector in Session.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub(crate) fn spawn_with_boundary_channel(
+        name: &str,
+        adapter: &'static dyn collectors::CollectorAdapter,
+        mut command: Command,
+        route: crate::launch::CommandRoute,
+        captures: [crate::evidence::Capture; 2],
+        startup_timeout: Duration,
+        policy: ProducerPolicy,
+    ) -> Result<Self, String> {
+        let files = [captures[0].writer()?, captures[1].writer()?];
+        let producer = Producer::spawn_with_owned_channel(
+            &mut command,
+            route,
+            policy,
+            files,
+            None,
+            Some(startup_timeout),
+            Path::new(""),
+        )?;
+        Ok(Self {
+            name: name.into(),
+            adapter,
+            producer,
+            started: Instant::now(),
+            captures,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_with_boundary_channel_reserved(
+        name: &str,
+        adapter: &'static dyn collectors::CollectorAdapter,
+        mut command: Command,
+        route: crate::launch::CommandRoute,
+        mut captures: [crate::evidence::Capture; 2],
+        startup_timeout: Duration,
+        policy: ProducerPolicy,
+    ) -> Result<Self, String> {
+        let files = [captures[0].writer()?, captures[1].writer()?];
+        reserve_collector_captures(&mut captures, policy.stream_bytes)?;
+        let producer = Producer::spawn_with_owned_channel(
+            &mut command, route, policy, files, None, Some(startup_timeout), Path::new(""),
+        ).map_err(|error| format!(
+            "{error}; raw captures and reservations retained at {} and {}; producer startup did not establish quiescence",
+            captures[0].path().display(), captures[1].path().display()
+        ))?;
+        Ok(Self {
+            name: name.into(),
+            adapter,
+            producer,
+            started: Instant::now(),
+            captures,
+        })
+    }
     fn stop_before_with_owner(
         &mut self,
         deadline: Instant,
@@ -742,6 +800,15 @@ pub struct Session {
     pub(crate) cgroup_parent: Option<PathBuf>,
     started_unix_ms: u128,
     pub(crate) collectors: Vec<Collector>,
+    #[cfg(target_os = "linux")]
+    pub(crate) boundary_channels_requested: bool,
+    #[cfg(target_os = "linux")]
+    boundary_handshake_incomplete: bool,
+    #[cfg(target_os = "linux")]
+    boundary_handshake_attempted: bool,
+    #[cfg(target_os = "linux")]
+    boundary_publication_attempted: bool,
+    boundary_publication_failure: Option<String>,
     stopped_collectors: Vec<StoppedCollector>,
     states: collectors::CollectorStates,
     shared_artifacts: BTreeMap<collectors::SharedArtifact, PathBuf>,
@@ -769,6 +836,7 @@ pub struct Session {
     execution_window: Rc<RefCell<execution_window::Window>>,
     incomplete_collectors: BTreeMap<String, String>,
     unconfirmed_collector_invalidation: bool,
+    unconfirmed_boundary_capture_custody: bool,
     startup_ignored: Vec<String>,
     ignore_collector_failures: bool,
     clock_ticks_per_second: Option<u64>,
@@ -1087,6 +1155,15 @@ impl Session {
             cgroup_parent: cgroup_parent.map(Path::to_path_buf),
             started_unix_ms,
             collectors: Vec::new(),
+            #[cfg(target_os = "linux")]
+            boundary_channels_requested: false,
+            #[cfg(target_os = "linux")]
+            boundary_handshake_incomplete: false,
+            #[cfg(target_os = "linux")]
+            boundary_handshake_attempted: false,
+            #[cfg(target_os = "linux")]
+            boundary_publication_attempted: false,
+            boundary_publication_failure: None,
             stopped_collectors: Vec::new(),
             states,
             shared_artifacts: BTreeMap::new(),
@@ -1116,6 +1193,7 @@ impl Session {
             execution_window: Rc::new(RefCell::new(execution_window::Window::default())),
             incomplete_collectors: BTreeMap::new(),
             unconfirmed_collector_invalidation: false,
+            unconfirmed_boundary_capture_custody: false,
             startup_ignored: unavailable
                 .into_iter()
                 .map(|(name, failure)| {
@@ -1619,7 +1697,7 @@ impl Session {
     }
 
     /// Finish collectors and write the run record and aggregate summary.
-    pub fn finish<'a>(mut self, measurement: RunMeasurement<'a>) -> Result<(), String> {
+    pub fn finish<'a>(mut self, mut measurement: RunMeasurement<'a>) -> Result<(), String> {
         let mut errors = Vec::new();
         let mut observe = |result: Result<(), String>| {
             if let Err(error) = result {
@@ -1631,6 +1709,15 @@ impl Session {
             observer.finish();
         }
         observe(self.process_stopped_collectors());
+        if self.unconfirmed_boundary_capture_custody || self.boundary_publication_failure.is_some()
+        {
+            measurement.status = crate::runner::disposition::RunStatus::Failed;
+            measurement.success = false;
+            measurement.failure_kind =
+                Some(crate::runner::disposition::FailureKind::CollectorError);
+            measurement.failure_reason = Some("collector boundary evidence finalization failed");
+            measurement.success_rate = None;
+        }
         observe(write_json(
             &self.dir.join("tool-calls.json"),
             &ToolCallMeasurements {
@@ -1781,8 +1868,27 @@ impl Session {
             measurement.failure_reason = Some(reason);
             measurement.success_rate = None;
             let custody_error = format!("{reason}; {}", errors.join("; "));
-            write_json(&self.dir.join("run.json"), &measurement)?;
+            let record = serde_json::to_value(&measurement).map_err(|error| error.to_string())?;
+            write_json(&self.dir.join("run.json"), &record)?;
+            crate::workloads::summary::update_summary(&self.dir, record)?;
             return Err(custody_error);
+        }
+        if self.boundary_publication_failure.is_some() || self.unconfirmed_boundary_capture_custody
+        {
+            measurement.status = crate::runner::disposition::RunStatus::Failed;
+            measurement.success = false;
+            measurement.failure_kind =
+                Some(crate::runner::disposition::FailureKind::CollectorError);
+            measurement.failure_reason = Some("collector boundary evidence finalization failed");
+            measurement.success_rate = None;
+            let record = serde_json::to_value(&measurement).map_err(|error| error.to_string())?;
+            write_json(&self.dir.join("run.json"), &record)?;
+            crate::workloads::summary::update_summary(&self.dir, record)?;
+            let failure = self.boundary_publication_failure.as_deref().unwrap_or("");
+            return Err(format!(
+                "collector boundary evidence finalization failed: {failure}; {}",
+                errors.join("; ")
+            ));
         }
         write_json(
             &self.dir.join("tool-calls.json"),
@@ -1821,6 +1927,29 @@ impl Session {
     fn stop_collector_processes(&mut self, execution_only: bool) -> Result<(), String> {
         let finished_at = Instant::now();
         let mut errors = Vec::new();
+        #[cfg(target_os = "linux")]
+        if self.boundary_channels_requested && self.boundary_handshake_incomplete {
+            let reason = "collector boundary handshake is incomplete or failed".to_owned();
+            if !self.boundary_publication_attempted {
+                self.boundary_publication_attempted = true;
+                if let Err(error) = write_json(
+                    &self.dir.join("collector-boundary.json"),
+                    &serde_json::json!({"schema_version":1,"status":"unavailable","reason":reason}),
+                ) {
+                    self.boundary_publication_failure = Some(format!(
+                        "cannot publish unavailable collector boundary status: {error}"
+                    ));
+                }
+            }
+            if let Some(error) = &self.boundary_publication_failure {
+                errors.push(error.clone());
+            }
+            for name in ["landlock", "apparmor"] {
+                self.incomplete_collectors
+                    .entry(name.to_owned())
+                    .or_insert_with(|| reason.clone());
+            }
+        }
         let (collectors, remaining) = std::mem::take(&mut self.collectors)
             .into_iter()
             .partition::<Vec<_>, _>(|collector| {
@@ -1904,16 +2033,27 @@ impl Session {
                 && collector.adapter.allows_failed_termination(&collector.name);
             // Admission owns exact source handles, not post-exit pathnames.
             let captures = &mut collector.captures;
+            #[cfg(target_os = "linux")]
+            let boundary_requested = self.boundary_channels_requested
+                && self.boundary_handshake_incomplete
+                && matches!(collector.name.as_str(), "landlock" | "apparmor");
+            #[cfg(not(target_os = "linux"))]
+            let boundary_requested = false;
+            let boundary_settled =
+                boundary_requested && completion.guardian_cleanup_confirmed == Some(true);
+            let boundary_incomplete = boundary_settled && completion.capture_complete;
             let producer_incomplete = self.incomplete_collectors.contains_key(&collector.name)
                 || !completion.capture_complete
                 || completion.guardian_cleanup_confirmed == Some(false);
             let mut read_failed = producer_incomplete;
+            let mut boundary_custody_failed = false;
             // An unfinished worker can still own these exact writer handles.
             // Neither freeze nor parse that evidence as a stopped capture.
-            if !producer_incomplete {
+            if !producer_incomplete || boundary_settled {
                 for capture in captures.iter_mut() {
                     if let Err(error) = capture.freeze() {
                         read_failed = true;
+                        boundary_custody_failed |= boundary_settled;
                         errors.push(error);
                     }
                 }
@@ -1947,31 +2087,53 @@ impl Session {
                 [&captures[0], &captures[1]],
             );
             let processing_attempted = !read_failed;
-            let (mut data, processed) = match if read_failed {
-                Err("producer capture is incomplete".into())
+            let (mut data, processed) = if boundary_incomplete {
+                let mut data = collectors::ProcessData::from_output(&context);
+                data.status = "unavailable".into();
+                (data, false)
             } else {
-                collector.adapter.process(self, &context)
-            } {
-                Ok(data) => (data, true),
-                Err(error) => {
-                    errors.push(format!(
-                        "collector {} result processing failed: {error}",
-                        collector.name
-                    ));
-                    read_failed |= collector.adapter.retain_raw_on_processing_failure();
-                    let mut data = collectors::ProcessData::from_output(&context);
-                    data.status = "failed".into();
-                    stderr = bounded(
-                        format!("collector result processing failed: {error}\n{stderr}").as_bytes(),
-                    );
-                    (data, false)
+                match if read_failed {
+                    Err("producer capture is incomplete".into())
+                } else {
+                    collector.adapter.process(self, &context)
+                } {
+                    Ok(data) => (data, true),
+                    Err(error) => {
+                        errors.push(format!(
+                            "collector {} result processing failed: {error}",
+                            collector.name
+                        ));
+                        read_failed |= collector.adapter.retain_raw_on_processing_failure();
+                        let mut data = collectors::ProcessData::from_output(&context);
+                        data.status = "failed".into();
+                        stderr = bounded(
+                            format!("collector result processing failed: {error}\n{stderr}")
+                                .as_bytes(),
+                        );
+                        (data, false)
+                    }
                 }
             };
-            for capture in captures.iter() {
-                if let Err(error) = capture.verify_stopped() {
+            for capture in captures
+                .iter()
+                .filter(|_| !producer_incomplete || boundary_settled)
+            {
+                let verification = if boundary_settled {
+                    capture.verify_retained_path()
+                } else {
+                    capture.verify_stopped()
+                };
+                if let Err(error) = verification {
                     read_failed = true;
+                    boundary_custody_failed |= boundary_settled;
                     errors.push(error);
                 }
+            }
+            if boundary_custody_failed {
+                self.unconfirmed_boundary_capture_custody = true;
+                stderr = bounded(format!(
+                    "retained raw capture custody cannot be confirmed; inspect the finalization errors and preserve all remaining evidence\n{stderr}"
+                ).as_bytes());
             }
             if processing_attempted
                 && (!processed || read_failed)
@@ -1984,8 +2146,12 @@ impl Session {
                 ));
             }
             read_failed |= failed_termination;
-            if read_failed {
+            if read_failed
+                && (!boundary_incomplete || boundary_custody_failed || failed_termination)
+            {
                 data.status = "failed".into();
+            }
+            if read_failed {
                 data.metrics.clear();
                 data.series.clear();
                 data.timestamps.clear();
@@ -2101,6 +2267,31 @@ impl Session {
         } else {
             crate::launch::ProcessLaunch::new(executable)
         };
+        producer::command(&mut launch)
+    }
+
+    /// Prepare an owned control channel without changing ordinary collector
+    /// launches. This route is dormant until a boundary-aware caller opts in.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn boundary_collector_command(
+        &self,
+        name: &str,
+    ) -> Result<(Command, crate::launch::CommandRoute), String> {
+        let runtime = snapshot::runtime().map_err(|error| error.to_string())?;
+        let executable = self.executable(name);
+        if !executable.is_absolute() {
+            return Err(format!(
+                "boundary collector {name} requires an absolute project-local helper path"
+            ));
+        }
+        let mut launch = if self.sudo_collectors.contains(name) {
+            let mut launch = crate::launch::ProcessLaunch::new("sudo");
+            launch.arg("-n").arg("--").arg(runtime);
+            launch
+        } else {
+            crate::launch::ProcessLaunch::new(runtime)
+        };
+        launch.arg("__asb-collector-channel").arg(executable);
         producer::command(&mut launch)
     }
 
@@ -3652,7 +3843,7 @@ mod tests {
             Session::start_with_collectors(&failed_dir, &[], None).expect("failed session");
         failed_session.test_collector_cleanup_unconfirmed = true;
         let error = failed_session
-            .finish_ignoring_collector_failures(run)
+            .finish_ignoring_collector_failures(run.clone())
             .expect_err("unconfirmed cleanup is fatal");
         assert!(error.contains("collector cleanup is unconfirmed"));
         let failed: serde_json::Value =
@@ -3663,6 +3854,325 @@ mod tests {
         assert_eq!(failed["failure_reason"], "collector cleanup is unconfirmed");
         assert_eq!(failed["success"], false);
         assert_eq!(failed["process_success"], true);
+        #[cfg(target_os = "linux")]
+        {
+            for (ignore_failures, grade) in
+                [(false, true), (true, true), (false, false), (true, false)]
+            {
+                let boundary_dir = crate::fixture_namespace::allocate(
+                    &std::env::temp_dir(),
+                    "asb-measure-boundary-",
+                )
+                .unwrap();
+                let mut boundary_session =
+                    Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
+                // Preserve the original benchmark disposition and workload grade.
+                crate::workloads::summary::update_summary(
+                    &boundary_dir,
+                    serde_json::to_value(&run).unwrap(),
+                )
+                .unwrap();
+                boundary_session.boundary_channels_requested = true;
+                boundary_session.boundary_handshake_incomplete = true;
+                use super::boundary_coordinator::session::tests::{
+                    ADAPTER, APPARMOR, channel_collector, time_out_handshake,
+                };
+                boundary_session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+                boundary_session
+                    .collectors
+                    .push(channel_collector(&boundary_dir, &ADAPTER));
+                boundary_session
+                    .collectors
+                    .push(channel_collector(&boundary_dir, &APPARMOR));
+                time_out_handshake(&mut boundary_session);
+                let mut graded_run = run.clone();
+                graded_run.workload_success = Some(grade);
+                if ignore_failures {
+                    boundary_session
+                        .finish_ignoring_collector_failures(graded_run)
+                        .unwrap();
+                } else {
+                    boundary_session.finish(graded_run).unwrap();
+                }
+                let failed: serde_json::Value =
+                    serde_json::from_slice(&fs::read(boundary_dir.join("run.json")).unwrap())
+                        .unwrap();
+                let boundary: serde_json::Value = serde_json::from_slice(
+                    &fs::read(boundary_dir.join("collector-boundary.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(boundary["status"], "unavailable");
+                for name in ["landlock", "apparmor"] {
+                    let collector: serde_json::Value = serde_json::from_slice(
+                        &fs::read(boundary_dir.join(format!("{name}.json"))).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(collector["status"], "unavailable");
+                    assert!(boundary_dir.join(format!("{name}.stdout")).is_file());
+                    assert!(boundary_dir.join(format!("{name}.stderr")).is_file());
+                }
+                use std::os::unix::fs::MetadataExt;
+                assert!(
+                    fs::metadata(boundary_dir.join("apparmor.stdout"))
+                        .unwrap()
+                        .blocks()
+                        * 512
+                        < 1024 * 1024
+                );
+                assert_eq!(
+                    fs::metadata(boundary_dir.join("apparmor.stderr"))
+                        .unwrap()
+                        .blocks(),
+                    0
+                );
+                assert_eq!(failed["status"], serde_json::to_value(run.status).unwrap());
+                assert_eq!(failed["success"], run.success);
+                assert_eq!(failed["workload_success"], grade);
+                let summary: serde_json::Value =
+                    serde_json::from_slice(&fs::read(boundary_dir.join("summary.json")).unwrap())
+                        .unwrap();
+                assert_eq!(summary["runs"].as_array().unwrap().len(), 2);
+                assert_eq!(
+                    summary["runs"][1]["status"],
+                    serde_json::to_value(run.status).unwrap()
+                );
+                assert_eq!(summary["success_count"], if grade { 2 } else { 1 });
+                assert_eq!(summary["failure_count"], if grade { 0 } else { 1 });
+                assert_eq!(summary["success_rate"], if grade { 1.0 } else { 0.5 });
+                let _ = fs::remove_dir_all(boundary_dir);
+            }
+            for ignore_failures in [false, true] {
+                for (replace, failed_producer) in [(false, false), (true, false), (true, true)] {
+                    use super::boundary_coordinator::session::tests::{
+                        ADAPTER, APPARMOR, channel_collector, channel_collector_with_exit,
+                        time_out_handshake,
+                    };
+                    let boundary_dir = crate::fixture_namespace::allocate(
+                        &std::env::temp_dir(),
+                        "asb-boundary-capture-custody-",
+                    )
+                    .unwrap();
+                    let mut session =
+                        Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
+                    session.boundary_channels_requested = true;
+                    session.boundary_handshake_incomplete = true;
+                    session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+                    session
+                        .collectors
+                        .push(channel_collector(&boundary_dir, &ADAPTER));
+                    session.collectors.push(channel_collector_with_exit(
+                        &boundary_dir,
+                        &APPARMOR,
+                        if failed_producer { 1 } else { 0 },
+                    ));
+                    time_out_handshake(&mut session);
+                    let stopped = session.stop_collector_processes(false);
+                    if failed_producer {
+                        assert!(stopped.is_err());
+                    } else {
+                        stopped.unwrap();
+                    }
+                    let capture = boundary_dir.join("apparmor.stdout");
+                    let saved = boundary_dir.join("apparmor.saved");
+                    if replace {
+                        fs::rename(&capture, &saved).unwrap();
+                        fs::write(&capture, b"foreign evidence").unwrap();
+                    } else {
+                        fs::remove_file(&capture).unwrap();
+                    }
+                    let error = if ignore_failures {
+                        session
+                            .finish_ignoring_collector_failures(run.clone())
+                            .unwrap_err()
+                    } else {
+                        session.finish(run.clone()).unwrap_err()
+                    };
+                    assert!(
+                        error.contains("retained raw capture custody cannot be confirmed"),
+                        "{error}"
+                    );
+                    let record: serde_json::Value =
+                        serde_json::from_slice(&fs::read(boundary_dir.join("run.json")).unwrap())
+                            .unwrap();
+                    assert_eq!(record["workload_success"], run.workload_success.unwrap());
+                    assert_eq!(record["success"], false);
+                    assert_eq!(record["status"], "failed");
+                    assert_eq!(record["failure_kind"], "collector_error");
+                    assert!(record["success_rate"].is_null());
+                    let collector: serde_json::Value = serde_json::from_slice(
+                        &fs::read(boundary_dir.join("apparmor.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(collector["status"], "failed");
+                    assert!(
+                        collector["stderr"]
+                            .as_str()
+                            .unwrap()
+                            .contains("custody cannot be confirmed")
+                    );
+                    if replace {
+                        assert_eq!(fs::read(&capture).unwrap(), b"foreign evidence");
+                        assert!(fs::read(&saved).unwrap().starts_with(b"READY\n"));
+                    } else {
+                        assert!(!capture.exists());
+                    }
+                    fs::remove_dir_all(boundary_dir).unwrap();
+                }
+                let boundary_dir = crate::fixture_namespace::allocate(
+                    &std::env::temp_dir(),
+                    "asb-boundary-publication-failure-",
+                )
+                .unwrap();
+                let mut session = Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
+                session.boundary_channels_requested = true;
+                session.boundary_handshake_incomplete = true;
+                fs::create_dir(boundary_dir.join("collector-boundary.json")).unwrap();
+                let error = if ignore_failures {
+                    session
+                        .finish_ignoring_collector_failures(run.clone())
+                        .unwrap_err()
+                } else {
+                    session.finish(run.clone()).unwrap_err()
+                };
+                assert!(error.contains("cannot publish unavailable collector boundary status"));
+                assert!(boundary_dir.join("collector-boundary.json").is_dir());
+                let record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(boundary_dir.join("run.json")).unwrap())
+                        .unwrap();
+                assert_eq!(record["workload_success"], true);
+                assert_eq!(record["status"], "failed");
+                assert_eq!(record["success"], false);
+                fs::remove_dir_all(boundary_dir).unwrap();
+            }
+            for ignore_failures in [false, true] {
+                use super::boundary_coordinator::session::tests::{
+                    ADAPTER, APPARMOR_ALLOWS_FAILURE, channel_collector,
+                    channel_collector_with_exit, time_out_handshake,
+                };
+                let boundary_dir = crate::fixture_namespace::allocate(
+                    &std::env::temp_dir(),
+                    "asb-boundary-allowed-producer-failure-",
+                )
+                .unwrap();
+                let mut session = Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
+                session.boundary_channels_requested = true;
+                session.boundary_handshake_incomplete = true;
+                session.set_test_adapters(vec![&ADAPTER, &APPARMOR_ALLOWS_FAILURE]);
+                session
+                    .collectors
+                    .push(channel_collector(&boundary_dir, &ADAPTER));
+                session.collectors.push(channel_collector_with_exit(
+                    &boundary_dir,
+                    &APPARMOR_ALLOWS_FAILURE,
+                    1,
+                ));
+                time_out_handshake(&mut session);
+                if ignore_failures {
+                    session
+                        .finish_ignoring_collector_failures(run.clone())
+                        .unwrap();
+                } else {
+                    session.finish(run.clone()).unwrap();
+                }
+                let collector: serde_json::Value =
+                    serde_json::from_slice(&fs::read(boundary_dir.join("apparmor.json")).unwrap())
+                        .unwrap();
+                assert_eq!(collector["status"], "failed");
+                assert_eq!(collector["exit_code"], 1);
+                assert!(boundary_dir.join("apparmor.stdout").is_file());
+                fs::remove_dir_all(boundary_dir).unwrap();
+            }
+            for ignore_failures in [false, true] {
+                for point in [
+                    crate::evidence::FaultPoint::RenameOutcome,
+                    crate::evidence::FaultPoint::DirectorySync,
+                ] {
+                    let boundary_dir = crate::fixture_namespace::allocate(
+                        &std::env::temp_dir(),
+                        "asb-boundary-ambiguous-publication-",
+                    )
+                    .unwrap();
+                    let mut session =
+                        Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
+                    session.boundary_channels_requested = true;
+                    session.boundary_handshake_incomplete = true;
+                    let path = boundary_dir.join("collector-boundary.json");
+                    let scope =
+                        crate::evidence::tests::Scope::new(path.clone(), Some(point), vec![]);
+                    let error = session
+                        .event(collectors::LifecycleEvent::AgentExecuteEnd)
+                        .unwrap_err();
+                    assert!(
+                        error.contains("publication") || error.contains("published"),
+                        "{error}"
+                    );
+                    assert_eq!(scope.hits(), 1);
+                    let published = fs::read(&path).unwrap();
+                    let failure = if ignore_failures {
+                        session
+                            .finish_ignoring_collector_failures(run.clone())
+                            .unwrap_err()
+                    } else {
+                        session.finish(run.clone()).unwrap_err()
+                    };
+                    assert!(
+                        failure.contains("cannot publish unavailable collector boundary status"),
+                        "{failure}"
+                    );
+                    assert_eq!(scope.hits(), 1);
+                    assert_eq!(fs::read(&path).unwrap(), published);
+                    let record: serde_json::Value =
+                        serde_json::from_slice(&fs::read(boundary_dir.join("run.json")).unwrap())
+                            .unwrap();
+                    assert_eq!(record["status"], "failed");
+                    assert_eq!(record["workload_success"], true);
+                    drop(scope);
+                    fs::remove_dir_all(boundary_dir).unwrap();
+                }
+            }
+            for ignore_failures in [false, true] {
+                let boundary_dir = crate::fixture_namespace::allocate(
+                    &std::env::temp_dir(),
+                    "asb-boundary-early-publication-failure-",
+                )
+                .unwrap();
+                let mut session = Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
+                session.boundary_channels_requested = true;
+                session.boundary_handshake_incomplete = true;
+                fs::create_dir(boundary_dir.join("collector-boundary.json")).unwrap();
+                assert!(
+                    session
+                        .event(collectors::LifecycleEvent::AgentExecuteEnd)
+                        .is_err()
+                );
+                fs::remove_dir(boundary_dir.join("collector-boundary.json")).unwrap();
+                let error = if ignore_failures {
+                    session
+                        .finish_ignoring_collector_failures(run.clone())
+                        .unwrap_err()
+                } else {
+                    session.finish(run.clone()).unwrap_err()
+                };
+                assert!(
+                    error.contains("cannot publish unavailable collector boundary status"),
+                    "{error}"
+                );
+                let record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(boundary_dir.join("run.json")).unwrap())
+                        .unwrap();
+                assert_eq!(record["status"], "failed");
+                assert_eq!(record["success"], false);
+                assert_eq!(record["workload_success"], true);
+                assert_eq!(record["failure_kind"], "collector_error");
+                assert!(record["success_rate"].is_null());
+                let summary: serde_json::Value =
+                    serde_json::from_slice(&fs::read(boundary_dir.join("summary.json")).unwrap())
+                        .unwrap();
+                assert_eq!(summary["runs"][0]["status"], "failed");
+                assert_eq!(summary["runs"][0]["workload_success"], true);
+                fs::remove_dir_all(boundary_dir).unwrap();
+            }
+        }
         let _ = fs::remove_dir_all(failed_dir);
         let _ = fs::remove_dir_all(dir);
     }

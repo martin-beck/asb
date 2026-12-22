@@ -107,7 +107,7 @@ impl Drop for Startup {
 }
 
 struct ManagedAttempt {
-    driver: Driver,
+    driver: Driver<'static>,
     owner: Arc<crate::output_lock::OutputLock>,
     settled: bool,
 }

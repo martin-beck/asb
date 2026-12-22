@@ -12,9 +12,35 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 pub(super) const FRAME_BYTES: usize = 40;
 const MAGIC: [u8; 4] = *b"ASBC";
+
+fn poll_before(fds: &mut [libc::pollfd], deadline: Instant) -> io::Result<bool> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        let millis = remaining
+            .as_millis()
+            .saturating_add(1)
+            .min(i32::MAX as u128) as i32;
+        // SAFETY: the slice contains initialized pollfd values for the call.
+        let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+        if result > 0 {
+            return Ok(true);
+        }
+        if result == 0 {
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Message {
@@ -81,18 +107,28 @@ pub(super) fn decode(bytes: &[u8; FRAME_BYTES]) -> Result<(Boundary, Message), (
     ))
 }
 
-enum Endpoint {
+enum Endpoint<'a> {
     Socket(UnixStream),
     #[cfg(target_os = "linux")]
     Producer(crate::measurements::Producer),
+    #[cfg(target_os = "linux")]
+    BorrowedProducer(&'a mut crate::measurements::Producer),
+    #[cfg(not(target_os = "linux"))]
+    Borrowed(std::marker::PhantomData<&'a mut ()>),
 }
 
-impl Endpoint {
+impl Endpoint<'_> {
     fn fd(&mut self) -> io::Result<RawFd> {
         match self {
             Self::Socket(socket) => Ok(socket.as_raw_fd()),
             #[cfg(target_os = "linux")]
             Self::Producer(producer) => producer.channel_poll_fd().map_err(io::Error::other),
+            #[cfg(target_os = "linux")]
+            Self::BorrowedProducer(producer) => {
+                producer.channel_poll_fd().map_err(io::Error::other)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Self::Borrowed(_) => unreachable!(),
         }
     }
 
@@ -107,6 +143,12 @@ impl Endpoint {
                     io::Error::other(error)
                 }
             }),
+            #[cfg(target_os = "linux")]
+            Self::BorrowedProducer(producer) => {
+                producer.channel_read(data).map_err(channel_read_error)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Self::Borrowed(_) => unreachable!(),
         }
     }
 
@@ -121,26 +163,51 @@ impl Endpoint {
                     io::Error::other(error)
                 }
             }),
+            #[cfg(target_os = "linux")]
+            Self::BorrowedProducer(producer) => {
+                producer.channel_write(data).map_err(channel_write_error)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Self::Borrowed(_) => unreachable!(),
         }
     }
 }
 
-struct Peer {
-    endpoint: Endpoint,
+#[cfg(target_os = "linux")]
+fn channel_read_error(error: String) -> io::Error {
+    if error.starts_with("collector channel read pending:") {
+        io::ErrorKind::WouldBlock.into()
+    } else {
+        io::Error::other(error)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn channel_write_error(error: String) -> io::Error {
+    if error.starts_with("collector channel write pending:") {
+        io::ErrorKind::WouldBlock.into()
+    } else {
+        io::Error::other(error)
+    }
+}
+
+struct Peer<'a> {
+    endpoint: Endpoint<'a>,
     incoming: [u8; FRAME_BYTES],
     incoming_len: usize,
     outgoing: Option<([u8; FRAME_BYTES], usize)>,
 }
 
-pub(super) struct Driver {
+pub(super) struct Driver<'a> {
     coordinator: Coordinator,
-    peers: BTreeMap<String, Peer>,
+    peers: BTreeMap<String, Peer<'a>>,
     cancel: UnixStream,
     closing: bool,
     eof_observed: bool,
+    pending_deadline: Option<Instant>,
 }
 
-impl Driver {
+impl<'a> Driver<'a> {
     #[cfg(test)]
     pub(super) fn finish_fixture(&mut self) -> Status {
         self.coordinator.finish()
@@ -174,6 +241,7 @@ impl Driver {
             cancel,
             closing: false,
             eof_observed: false,
+            pending_deadline: None,
         })
     }
 
@@ -239,7 +307,45 @@ impl Driver {
             cancel,
             closing: false,
             eof_observed: false,
+            pending_deadline: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_borrowed_producers(
+        nonce: [u8; 16],
+        mut producers: Vec<(&str, &'a mut crate::measurements::Producer)>,
+        cancel: UnixStream,
+    ) -> io::Result<Self> {
+        let names = producers.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        let coordinator = Coordinator::new(nonce, &names)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        cancel.set_nonblocking(true)?;
+        for (_, producer) in &mut producers {
+            producer.channel_poll_fd().map_err(io::Error::other)?;
+        }
+        let peers = producers
+            .into_iter()
+            .map(|(name, producer)| {
+                (
+                    name.to_owned(),
+                    Peer {
+                        endpoint: Endpoint::BorrowedProducer(producer),
+                        incoming: [0; FRAME_BYTES],
+                        incoming_len: 0,
+                        outgoing: None,
+                    },
+                )
+            })
+            .collect();
+        Ok(Self {
+            coordinator,
+            peers,
+            cancel,
+            closing: false,
+            eof_observed: false,
+            pending_deadline: None,
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -264,6 +370,11 @@ impl Driver {
                         return self.coordinator.fail(Unavailable::CollectorFailed);
                     }
                 }
+                Endpoint::BorrowedProducer(producer) => {
+                    if producer.channel_close_writes().is_err() {
+                        return self.coordinator.fail(Unavailable::CollectorFailed);
+                    }
+                }
                 _ => return self.coordinator.fail(Unavailable::CollectorFailed),
             }
         }
@@ -273,6 +384,11 @@ impl Driver {
 
     #[cfg(target_os = "linux")]
     pub(super) fn await_producer_eof(&mut self) -> Status {
+        self.await_producer_eof_before(Instant::now() + Duration::from_secs(30))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn await_producer_eof_before(&mut self, deadline: Instant) -> Status {
         if !self.closing || self.coordinator.status() != Status::Finished {
             return self.coordinator.fail(Unavailable::MissingReceipt);
         }
@@ -305,12 +421,10 @@ impl Driver {
                     revents: 0,
                 });
             }
-            let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-            if result < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return self.coordinator.fail(Unavailable::CollectorFailed);
+            match poll_before(&mut fds, deadline) {
+                Ok(true) => {}
+                Ok(false) => return self.coordinator.fail(Unavailable::TimedOut),
+                Err(_) => return self.coordinator.fail(Unavailable::CollectorFailed),
             }
             if fds[0].revents != 0 {
                 return self.coordinator.cancel();
@@ -333,6 +447,7 @@ impl Driver {
                     }
                     Ok(_) => return self.coordinator.fail(Unavailable::UnexpectedReceipt),
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => return self.coordinator.fail(Unavailable::CollectorFailed),
                 }
             }
@@ -359,6 +474,7 @@ impl Driver {
                 .values()
                 .filter_map(|peer| match &peer.endpoint {
                     Endpoint::Producer(producer) => Some(producer.stop_budget()),
+                    Endpoint::BorrowedProducer(_) => None,
                     Endpoint::Socket(_) => None,
                 })
                 .max()
@@ -372,6 +488,13 @@ impl Driver {
         owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
         deadline: std::time::Instant,
     ) -> Vec<(String, crate::measurements::ProducerCompletion)> {
+        assert!(
+            !self
+                .peers
+                .values()
+                .any(|peer| matches!(peer.endpoint, Endpoint::BorrowedProducer(_))),
+            "borrowed producers must be stopped by their owning Session"
+        );
         if !self.eof_observed {
             self.coordinator.fail(Unavailable::MissingReceipt);
         }
@@ -387,6 +510,7 @@ impl Driver {
                     name.clone(),
                     producer.stop_before_with_owner(deadline, owner.clone()),
                 )),
+                Endpoint::BorrowedProducer(_) => None,
                 Endpoint::Socket(_) => None,
             })
             .collect()
@@ -397,9 +521,18 @@ impl Driver {
         self.coordinator.status()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn completed_with_eof(&self) -> bool {
+        self.closing && self.eof_observed && self.coordinator.status() == Status::Finished
+    }
+
     pub(super) fn request(&mut self, boundary: Boundary) -> Status {
+        if self.peers.values().any(|peer| peer.incoming_len != 0) {
+            return self.coordinator.fail(Unavailable::UnexpectedReceipt);
+        }
         let status = self.coordinator.request(boundary);
         if matches!(status, Status::Pending { .. }) {
+            self.pending_deadline = Some(Instant::now() + Duration::from_secs(30));
             for peer in self.peers.values_mut() {
                 peer.outgoing = Some((encode(boundary, Message::Request), 0));
             }
@@ -407,10 +540,17 @@ impl Driver {
         status
     }
 
-    /// Blocks on readiness, not a clock. Cancellation is a byte or closure of
+    /// Blocks on readiness up to a deadline. Cancellation is a byte or closure of
     /// the cancellation socket; a peer EOF is a missing receipt. A caller
     /// must keep driving after an acknowledgement to observe late messages.
     pub(super) fn drive(&mut self) -> Status {
+        self.drive_before(
+            self.pending_deadline
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(30)),
+        )
+    }
+
+    pub(super) fn drive_before(&mut self, deadline: Instant) -> Status {
         let state = self.coordinator.status();
         if matches!(state, Status::Unavailable(_) | Status::Finished) {
             return state;
@@ -437,21 +577,18 @@ impl Driver {
                 revents: 0,
             });
         }
-        loop {
-            // SAFETY: descriptors points to initialized pollfd values for the call.
-            let result = unsafe {
-                libc::poll(
-                    descriptors.as_mut_ptr(),
-                    descriptors.len() as libc::nfds_t,
-                    -1,
-                )
-            };
-            if result >= 0 {
-                break;
-            }
-            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                return self.coordinator.fail(Unavailable::CollectorFailed);
-            }
+        let deadline = self
+            .pending_deadline
+            .map_or(deadline, |stored| stored.min(deadline));
+        let pending = matches!(state, Status::Pending { .. });
+        if pending {
+            self.pending_deadline = Some(deadline);
+        }
+        match poll_before(&mut descriptors, deadline) {
+            Ok(true) => {}
+            Ok(false) if !pending => return self.coordinator.status(),
+            Ok(false) => return self.coordinator.fail(Unavailable::TimedOut),
+            Err(_) => return self.coordinator.fail(Unavailable::CollectorFailed),
         }
         if descriptors[0].revents != 0 {
             return self.coordinator.cancel();
@@ -459,10 +596,29 @@ impl Driver {
         for ((name, peer), descriptor) in self.peers.iter_mut().zip(&descriptors[1..]) {
             if descriptor.revents & libc::POLLIN != 0 {
                 loop {
+                    if Instant::now() >= deadline {
+                        return if pending {
+                            self.coordinator.fail(Unavailable::TimedOut)
+                        } else {
+                            self.coordinator.status()
+                        };
+                    }
                     match peer.endpoint.read(&mut peer.incoming[peer.incoming_len..]) {
                         Ok(0) => return self.coordinator.fail(Unavailable::MissingReceipt),
+                        Ok(_) if !pending => {
+                            return self.coordinator.fail(Unavailable::UnexpectedReceipt);
+                        }
                         Ok(count) => peer.incoming_len += count,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                            if Instant::now() >= deadline {
+                                return if pending {
+                                    self.coordinator.fail(Unavailable::TimedOut)
+                                } else {
+                                    self.coordinator.status()
+                                };
+                            }
+                            continue;
+                        }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                         Err(_) => return self.coordinator.fail(Unavailable::CollectorFailed),
                     }
@@ -495,10 +651,18 @@ impl Driver {
             }
             if descriptor.revents & libc::POLLOUT != 0 {
                 while let Some((bytes, offset)) = &mut peer.outgoing {
+                    if Instant::now() >= deadline {
+                        return self.coordinator.fail(Unavailable::TimedOut);
+                    }
                     match peer.endpoint.write(&bytes[*offset..]) {
                         Ok(0) => return self.coordinator.fail(Unavailable::CollectorFailed),
                         Ok(count) => *offset += count,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                            if Instant::now() >= deadline {
+                                return self.coordinator.fail(Unavailable::TimedOut);
+                            }
+                            continue;
+                        }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                         Err(_) => return self.coordinator.fail(Unavailable::CollectorFailed),
                     }
@@ -508,7 +672,11 @@ impl Driver {
                 }
             }
         }
-        self.coordinator.status()
+        let status = self.coordinator.status();
+        if status == Status::Ready {
+            self.pending_deadline = None;
+        }
+        status
     }
 }
 
@@ -761,7 +929,7 @@ pub(super) mod tests {
         }
     }
 
-    fn setup() -> (Driver, UnixStream, UnixStream, UnixStream) {
+    fn setup() -> (Driver<'static>, UnixStream, UnixStream, UnixStream) {
         let (landlock, landlock_peer) = UnixStream::pair().unwrap();
         let (apparmor, apparmor_peer) = UnixStream::pair().unwrap();
         let (cancel, cancel_peer) = UnixStream::pair().unwrap();
@@ -774,7 +942,72 @@ pub(super) mod tests {
         (driver, landlock_peer, apparmor_peer, cancel_peer)
     }
 
-    fn request(driver: &mut Driver, a: &mut UnixStream, b: &mut UnixStream, boundary: Boundary) {
+    #[test]
+    fn silent_peer_times_out_without_cancellation() {
+        let (mut driver, _landlock, _apparmor, _cancel) = setup();
+        let boundary = Boundary {
+            nonce: NONCE,
+            sequence: 1,
+            turn: 1,
+            kind: BoundaryKind::Begin,
+        };
+        assert!(matches!(driver.request(boundary), Status::Pending { .. }));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while matches!(driver.drive_before(deadline), Status::Pending { .. }) {}
+        assert_eq!(
+            driver.coordinator.status(),
+            Status::Unavailable(Unavailable::TimedOut)
+        );
+    }
+
+    #[test]
+    fn trickled_partial_receipt_cannot_extend_pending_deadline() {
+        let (mut driver, mut landlock, _apparmor, _cancel) = setup();
+        let boundary = Boundary {
+            nonce: NONCE,
+            sequence: 1,
+            turn: 1,
+            kind: BoundaryKind::Begin,
+        };
+        assert!(matches!(driver.request(boundary), Status::Pending { .. }));
+        let start = Instant::now();
+        driver.pending_deadline = Some(start + Duration::from_millis(150));
+        let sender = std::thread::spawn(move || {
+            for byte in encode(boundary, Message::Observed) {
+                if landlock.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        while matches!(driver.drive(), Status::Pending { .. }) {}
+        assert_eq!(
+            driver.coordinator.status(),
+            Status::Unavailable(Unavailable::TimedOut)
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(driver);
+        sender.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn silent_peer_times_out_during_eof_settlement() {
+        let (mut driver, _landlock, _apparmor, _cancel) = setup();
+        driver.coordinator.finished = true;
+        driver.closing = true;
+        assert_eq!(
+            driver.await_producer_eof_before(Instant::now() + Duration::from_millis(100)),
+            Status::Unavailable(Unavailable::TimedOut)
+        );
+    }
+
+    fn request(
+        driver: &mut Driver<'_>,
+        a: &mut UnixStream,
+        b: &mut UnixStream,
+        boundary: Boundary,
+    ) {
         assert!(matches!(driver.request(boundary), Status::Pending { .. }));
         while driver.peers.values().any(|peer| peer.outgoing.is_some()) {
             assert!(matches!(driver.drive(), Status::Pending { .. }));
@@ -804,6 +1037,76 @@ pub(super) mod tests {
         b.write_all(&encode(end, Message::Observed)).unwrap();
         assert_eq!(driver.drive(), Status::Ready);
         assert_eq!(driver.coordinator.finish(), Status::Finished);
+    }
+
+    #[test]
+    fn ready_clears_previous_deadline_and_late_receipt_is_still_rejected() {
+        let (mut driver, mut a, mut b, _cancel) = setup();
+        let begin = boundary(1, 1, BoundaryKind::Begin);
+        request(&mut driver, &mut a, &mut b, begin);
+        driver.pending_deadline = Some(Instant::now() + Duration::from_millis(100));
+        a.write_all(&encode(begin, Message::Observed)).unwrap();
+        b.write_all(&encode(begin, Message::Observed)).unwrap();
+        while matches!(driver.drive(), Status::Pending { .. }) {}
+        assert_eq!(driver.coordinator.status(), Status::Ready);
+        assert!(driver.pending_deadline.is_none());
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            driver.drive_before(Instant::now() + Duration::from_millis(10)),
+            Status::Ready
+        );
+        assert!(driver.pending_deadline.is_none());
+        a.write_all(&encode(begin, Message::Observed)).unwrap();
+        assert_eq!(
+            driver.drive(),
+            Status::Unavailable(Unavailable::UnexpectedReceipt)
+        );
+    }
+
+    #[test]
+    fn ready_idle_timeout_does_not_prevent_next_boundary() {
+        let (mut driver, mut a, mut b, _cancel) = setup();
+        let begin = boundary(1, 1, BoundaryKind::Begin);
+        request(&mut driver, &mut a, &mut b, begin);
+        a.write_all(&encode(begin, Message::Observed)).unwrap();
+        b.write_all(&encode(begin, Message::Observed)).unwrap();
+        while matches!(driver.drive(), Status::Pending { .. }) {}
+        for _ in 0..2 {
+            assert_eq!(
+                driver.drive_before(Instant::now() + Duration::from_millis(10)),
+                Status::Ready
+            );
+            assert!(driver.pending_deadline.is_none());
+        }
+        let end = boundary(2, 1, BoundaryKind::End);
+        request(&mut driver, &mut a, &mut b, end);
+        a.write_all(&encode(end, Message::Observed)).unwrap();
+        b.write_all(&encode(end, Message::Observed)).unwrap();
+        while matches!(driver.drive(), Status::Pending { .. }) {}
+        assert_eq!(driver.coordinator.status(), Status::Ready);
+    }
+
+    #[test]
+    fn late_partial_receipt_while_idle_cannot_reach_next_boundary() {
+        let (mut driver, mut a, mut b, _cancel) = setup();
+        let begin = boundary(1, 1, BoundaryKind::Begin);
+        request(&mut driver, &mut a, &mut b, begin);
+        a.write_all(&encode(begin, Message::Observed)).unwrap();
+        b.write_all(&encode(begin, Message::Observed)).unwrap();
+        while matches!(driver.drive(), Status::Pending { .. }) {}
+        assert_eq!(
+            driver.drive_before(Instant::now() + Duration::from_millis(10)),
+            Status::Ready
+        );
+        a.write_all(&encode(begin, Message::Observed)[..5]).unwrap();
+        assert_eq!(
+            driver.drive_before(Instant::now() + Duration::from_secs(1)),
+            Status::Unavailable(Unavailable::UnexpectedReceipt)
+        );
+        assert_eq!(
+            driver.request(boundary(2, 1, BoundaryKind::End)),
+            Status::Unavailable(Unavailable::UnexpectedReceipt)
+        );
     }
 
     #[cfg(target_os = "linux")]

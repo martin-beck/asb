@@ -955,12 +955,48 @@ impl measurements::Session {
         {
             return Err("AppArmor collector helper changed after preflight; reinstall apparmor-core and retry".into());
         }
+        #[cfg(target_os = "linux")]
+        let channel = self.boundary_channels_requested;
+        #[cfg(target_os = "linux")]
+        let (mut command, route) = if channel {
+            self.boundary_collector_command("apparmor-core")?
+        } else {
+            self.collector_command("apparmor-core")?
+        };
+        #[cfg(not(target_os = "linux"))]
         let (mut command, route) = self.collector_command("apparmor-core")?;
-        command.arg(object).arg(pid.to_string());
+        command.arg(&object).arg(pid.to_string());
         let captures = [
             crate::evidence::Capture::create(&self.dir.join("apparmor.stdout"))?,
             crate::evidence::Capture::create(&self.dir.join("apparmor.stderr"))?,
         ];
+        let policy = measurements::ProducerPolicy {
+            stream_bytes: quota,
+            ..ADAPTER.producer_policy(ADAPTER.id())
+        };
+        #[cfg(target_os = "linux")]
+        let mut collector = if channel {
+            measurements::Collector::spawn_with_boundary_channel_reserved(
+                ADAPTER.id(),
+                &ADAPTER,
+                command,
+                route,
+                captures,
+                std::time::Duration::from_secs(15),
+                policy,
+            )?
+        } else {
+            measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(
+                ADAPTER.id(),
+                &ADAPTER,
+                command,
+                route,
+                captures,
+                std::time::Duration::from_secs(15),
+                policy,
+            )?
+        };
+        #[cfg(not(target_os = "linux"))]
         let mut collector =
             measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(
                 ADAPTER.id(),
@@ -969,10 +1005,7 @@ impl measurements::Session {
                 route,
                 captures,
                 std::time::Duration::from_secs(15),
-                measurements::ProducerPolicy {
-                    stream_bytes: quota,
-                    ..ADAPTER.producer_policy(ADAPTER.id())
-                },
+                policy,
             )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {

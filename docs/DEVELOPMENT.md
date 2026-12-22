@@ -84,10 +84,34 @@ and monotonic epoch must match exactly, and unknown or failed outcomes cannot
 become ASEP acknowledgements. A matching frame remains a peer assertion, not
 proof of same-ring provenance, agent settlement, kernel quiescence, or causal
 ownership. Neither the bridge nor the socket driver is a production path.
-An additional test-only session negotiation fixture checks that the requested
-channel names match the session's negotiated adapter and producer records.
-Those records alone do not prove a producer is live, ready, or owns a channel;
-session negotiation is not yet connected to the supervised producer path.
+The dormant session-owned route can opt in before attachment to launch the
+normal Landlock and AppArmor helpers with control channels, retain their usual
+readiness checks and borrow those existing supervised producers for negotiation.
+The session retains their process, capture and output-lock ownership; the driver
+does not stop them. A session-owned guard marks both collector results incomplete
+unless the handshake completes and both channel EOFs are observed. Boundary
+failure publishes `collector-boundary.json` as unavailable without changing
+the benchmark outcome; failure to publish this status is a finalization error
+and the original benchmark result is retained. Independently unconfirmed
+collector cleanup or evidence invalidation remains fatal. After a boundary
+failure, stopped raw captures are checked against their admitted file identities
+before their paths are retained. A missing, replaced, or changed capture is a
+finalization error even when collector failures are otherwise ignored. The run
+is marked failed while its independently measured workload grade is preserved.
+This check is point-in-time; it
+cannot guarantee subsequent path custody or detect changes before the stopped
+snapshot. Handshake and EOF
+waits have deadlines and a timeout is unavailable evidence, not an acknowledgement.
+The handshake deadline is fixed at request admission and is not extended by
+partial frames; callers may shorten it but cannot extend it. Idle polling after
+an acknowledgement is nonfatal, while any unsolicited bytes remain invalid.
+Boundary status publication is attempted only once, including when its commit
+outcome or durability is unconfirmed; later stops retain the original failure.
+Synthetic tests cover readiness, custody, invalid selection and abandoned or
+failed handshakes. This route is not selected by benchmark execution and does
+not yet join agent boundaries, establish kernel quiescence, or provide turn
+attribution. Real-helper session integration and independent guest qualification
+remain required before activation.
 The test-only driver can also own supervised producer channels and exercise
 ordered requests, partial replies, half-close, EOF and producer settlement.
 Run the ignored `managed_real_landlock_coordinator_handshake` test only in a

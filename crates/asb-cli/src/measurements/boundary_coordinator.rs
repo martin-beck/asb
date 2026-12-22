@@ -15,8 +15,12 @@ mod epoch_bridge;
 mod managed_startup;
 #[cfg(all(test, unix))]
 mod pi_integration;
-#[cfg(all(test, unix))]
-mod session;
+#[cfg(unix)]
+#[allow(
+    dead_code,
+    reason = "session-owned channel integration is not yet activated"
+)]
+pub(super) mod session;
 #[cfg(unix)]
 mod transport;
 
@@ -51,6 +55,7 @@ enum Unavailable {
     UnknownReceipt,
     CollectorFailed,
     MissingReceipt,
+    TimedOut,
     Cancelled,
 }
 

@@ -201,6 +201,26 @@ impl Capture {
         }
         Ok(())
     }
+    /// Check the retained pathname against the admitted object at this instant.
+    pub(crate) fn verify_retained_path(&self) -> Result<(), String> {
+        self.verify_stopped().map_err(|error| {
+            format!("retained raw capture custody cannot be confirmed: {error}")
+        })?;
+        match self.matches(&self.path) {
+            Ok(true) => self.verify_stopped().map_err(|error| {
+                format!("retained raw capture custody cannot be confirmed: {error}")
+            }),
+            result => Err(format!(
+                "retained raw capture custody cannot be confirmed at {}: {}; preserve all remaining evidence; the admitted file may no longer be reachable at this path",
+                self.path.display(),
+                match result {
+                    Ok(false) => "path is missing, replaced, or changed".to_owned(),
+                    Err(error) => error.to_string(),
+                    Ok(true) => unreachable!(),
+                }
+            )),
+        }
+    }
     #[cfg(test)]
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
         let file = open_regular(path)
@@ -620,6 +640,46 @@ mod tests {
         assert_eq!(parsed, "A=17\n");
         assert_eq!(fs::read(&path).unwrap(), b"A=99\n");
         drop(writer);
+        drop(capture);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_path_check_detects_post_freeze_changes_and_replacement() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-retained-capture-check-",
+        )
+        .unwrap();
+        let path = root.join("capture");
+        let mut capture = Capture::create(&path).unwrap();
+        let mut writer = capture.writer().unwrap();
+        writer.write_all(b"original").unwrap();
+        capture.freeze().unwrap();
+        capture.verify_retained_path().unwrap();
+        writer.write_all(b"mutation").unwrap();
+        assert!(
+            capture
+                .verify_retained_path()
+                .unwrap_err()
+                .contains("changed after stop")
+        );
+        drop(writer);
+        drop(capture);
+
+        let path = root.join("replacement");
+        let mut capture = Capture::create(&path).unwrap();
+        capture.freeze().unwrap();
+        fs::rename(&path, root.join("saved")).unwrap();
+        fs::write(&path, b"foreign").unwrap();
+        assert!(
+            capture
+                .verify_retained_path()
+                .unwrap_err()
+                .contains("missing, replaced, or changed")
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"foreign");
         drop(capture);
         fs::remove_dir_all(root).unwrap();
     }
