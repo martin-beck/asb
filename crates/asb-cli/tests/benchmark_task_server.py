@@ -156,6 +156,37 @@ class ProtocolTests(unittest.TestCase):
                          ["ready", "completed", "closed"])
         self.assertFalse(task.interrupted)
 
+    def test_guest_survives_multiple_preparation_waves_before_first_agent(self):
+        now = [0.0]
+        requests = [
+            {"op": "agent", "idle_timeout_seconds": 475320},
+            {"op": "close"},
+        ]
+        class MultiWaveQueue:
+            def get(self, timeout):
+                request = requests.pop(0)
+                if request["op"] == "agent":
+                    # The first ready guest waits through 63 later waves and
+                    # the deferred launch and collector gate windows.
+                    now[0] += 63 * 7200 + 2 * 7200
+                return request
+        def execute(_task, _request, _attach, *_args, **_kwargs):
+            return dict(stdout=b"", stderr=b"", exit_code=0)
+        with patch.dict(os.environ, {subject.INITIAL_IDLE_TIMEOUT_ENV: "475320"}, clear=False), \
+             patch.object(subject, "time", SimpleNamespace(monotonic=lambda: now[0])), \
+             patch.object(subject.queue, "Queue", return_value=MultiWaveQueue()), \
+             patch.object(subject.threading, "Thread"), \
+             patch("asb_guest.execute_agent", side_effect=execute):
+            output, task = io.StringIO(), Task()
+            self.assertEqual(serve(task, io.StringIO(""), output), 0)
+        self.assertEqual([json.loads(line)["event"] for line in output.getvalue().splitlines()],
+                         ["ready", "completed", "closed"])
+        self.assertFalse(task.interrupted)
+
+    def test_long_initial_lease_rejects_shorter_post_agent_lease(self):
+        with self.assertRaisesRegex(subject.ExecutionError, "out-of-range idle timeout"):
+            subject.idle_timeout_seconds({"idle_timeout_seconds": 900}, 475320)
+
     def test_controller_eof_cancels_even_with_long_idle_lease(self):
         task = Task()
         output = io.StringIO()

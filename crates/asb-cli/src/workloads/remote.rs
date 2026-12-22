@@ -246,7 +246,7 @@ fn controller_command(program: impl AsRef<std::ffi::OsStr>) -> Result<Controller
 const TASK_SERVER_INITIAL_IDLE_TIMEOUT_ENV: &str = "ASB_TASK_SERVER_INITIAL_IDLE_TIMEOUT_SECONDS";
 const TASK_SERVER_DEFAULT_INITIAL_IDLE_SECONDS: u64 = 900;
 // Keep in sync with MAX_IDLE_TIMEOUT in asb_task_server.py.
-const TASK_SERVER_MAX_IDLE_SECONDS: u64 = 3 * 24 * 60 * 60;
+const TASK_SERVER_MAX_IDLE_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 fn task_server_initial_idle_seconds(preparation_seconds: u64) -> Result<u64, String> {
     let seconds = preparation_seconds.max(TASK_SERVER_DEFAULT_INITIAL_IDLE_SECONDS);
@@ -256,6 +256,23 @@ fn task_server_initial_idle_seconds(preparation_seconds: u64) -> Result<u64, Str
     Ok(seconds)
 }
 
+fn task_server_admission_idle_seconds(
+    preparation_seconds: u64,
+    admission_idle: Option<Duration>,
+) -> Result<u64, String> {
+    let initial = task_server_initial_idle_seconds(preparation_seconds)?;
+    let Some(admission) = admission_idle else {
+        return Ok(initial);
+    };
+    let seconds = admission
+        .as_secs()
+        .checked_add(u64::from(admission.subsec_nanos() != 0))
+        .and_then(|seconds| seconds.checked_add(COHORT_IDLE_ALLOWANCE.as_secs()))
+        .filter(|seconds| *seconds <= TASK_SERVER_MAX_IDLE_SECONDS)
+        .ok_or("workload admission exceeds the task server idle timeout limit")?;
+    Ok(initial.max(seconds))
+}
+
 /// Reserve both independently bounded settlement barriers and the maximum
 /// permitted collector stop budget: a collector may attach after dispatch.
 /// Adapter hooks and proxy shutdown can still exceed this conservative lease;
@@ -263,8 +280,12 @@ fn task_server_initial_idle_seconds(preparation_seconds: u64) -> Result<u64, Str
 fn task_server_settlement_idle_seconds(
     preparation_seconds: u64,
     agent_timeout: Duration,
+    initial_idle_seconds: u64,
 ) -> Result<u64, String> {
-    let initial = task_server_initial_idle_seconds(preparation_seconds)?;
+    let initial = task_server_initial_idle_seconds(preparation_seconds)?.max(initial_idle_seconds);
+    if initial > TASK_SERVER_MAX_IDLE_SECONDS {
+        return Err("workload admission exceeds the task server idle timeout limit".into());
+    }
     let execution = agent_timeout
         .as_secs()
         .checked_add(u64::from(agent_timeout.subsec_nanos() != 0))
@@ -920,6 +941,7 @@ struct Session {
     snapshot: bool,
     evaluation_seconds: u64,
     preparation_seconds: u64,
+    initial_idle_seconds: u64,
     task_default_execution_seconds: f64,
     process_lifetime: super::session::ProcessLifetime,
     controller: Controller,
@@ -1114,9 +1136,20 @@ fn launch_inner(
     let preparation_seconds =
         preparation_seconds(workload, context.budgets.environment_preparation_seconds);
     let mut command = controller_command(tool.join("venv/bin/python"))?;
+    let admission_idle = context
+        .admission_idle_deadline
+        .map(|deadline| {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or("workload admission deadline exceeded")
+        })
+        .transpose()?;
+    let initial_idle_seconds =
+        task_server_admission_idle_seconds(preparation_seconds, admission_idle)?;
     command.env(
         TASK_SERVER_INITIAL_IDLE_TIMEOUT_ENV,
-        task_server_initial_idle_seconds(preparation_seconds)?.to_string(),
+        initial_idle_seconds.to_string(),
     );
     if let Some(cpus) = context.cpu_allocation {
         let mask = crate::runtime::affinity::AffinityMask::new(cpus)?;
@@ -1234,6 +1267,7 @@ fn launch_inner(
             .evaluation_seconds
             .unwrap_or(EVALUATION_TIMEOUT_SECONDS),
         preparation_seconds,
+        initial_idle_seconds,
         task_default_execution_seconds: agent_timeout,
         process_lifetime: super::adapters::find(workload)
             .ok_or("workload adapter disappeared before execution")?
@@ -1519,6 +1553,7 @@ impl Session {
             idle_timeout_seconds: task_server_settlement_idle_seconds(
                 self.preparation_seconds,
                 self.agent_timeout,
+                self.initial_idle_seconds,
             )?,
             tools_root: &tools_root,
             bootstrap: &bootstrap,
@@ -2653,16 +2688,45 @@ mod tests {
         let collector = crate::measurements::MAX_PROCESS_STOP_BUDGET.as_secs();
         assert_eq!(collector, 930);
         assert_eq!(
-            calculate(1, Duration::from_millis(1)).unwrap(),
+            calculate(1, Duration::from_millis(1), 900).unwrap(),
             1 + 1 + 2 * barrier + collector + 120
         );
         assert_eq!(
-            calculate(86_400, Duration::from_secs(86_400)).unwrap(),
+            calculate(86_400, Duration::from_secs(86_400), 86_400).unwrap(),
             172_800 + 2 * barrier + collector + 120
         );
-        assert!(calculate(u64::MAX, Duration::from_secs(1)).is_err());
-        assert!(calculate(1, Duration::from_secs(u64::MAX)).is_err());
-        assert!(calculate(86_400, Duration::from_secs(200_000)).is_err());
+        assert!(calculate(u64::MAX, Duration::from_secs(1), 900).is_err());
+        assert!(calculate(1, Duration::from_secs(u64::MAX), 900).is_err());
+        assert!(calculate(86_400, Duration::from_secs(u64::MAX - 1), 900).is_err());
+        assert_eq!(
+            calculate(1, Duration::from_secs(1), 500_000).unwrap(),
+            500_000
+        );
+        assert!(calculate(1, Duration::from_secs(1), 604_801).is_err());
+    }
+
+    #[test]
+    fn task_server_initial_idle_covers_maximum_admission_and_rejects_overflow() {
+        use std::time::Duration;
+        let policy = crate::planning::BatchAdmissionPolicy::current();
+        let material = policy
+            .material_timeout_for(crate::benchmark::MAX_CONCURRENCY)
+            .unwrap();
+        let admission = material + policy.launch_timeout() + policy.collector_timeout();
+        let lease = super::task_server_admission_idle_seconds(900, Some(admission)).unwrap();
+        assert_eq!(lease, 64 * 7200 + 2 * 7200 + 120);
+        assert_eq!(
+            super::task_server_admission_idle_seconds(900, None).unwrap(),
+            900
+        );
+        assert!(
+            super::task_server_admission_idle_seconds(900, Some(Duration::from_secs(u64::MAX)))
+                .is_err()
+        );
+        assert!(
+            super::task_server_admission_idle_seconds(900, Some(Duration::from_secs(604_800)))
+                .is_err()
+        );
     }
 
     #[test]
@@ -3275,6 +3339,7 @@ sys.stdout.write(result['project_configuration'])
             initial_material: Err("fixture has no captured initial material".into()),
             evaluation_seconds: EVALUATION_TIMEOUT_SECONDS,
             preparation_seconds: WORKLOAD_READY_TIMEOUT.as_secs(),
+            initial_idle_seconds: 900,
             task_default_execution_seconds: 1.0,
             process_lifetime: super::super::session::ProcessLifetime::Quiesce,
             controller,

@@ -170,6 +170,7 @@ fn preparation_checks_selection_runtime_and_allocation_before_any_task_launch() 
             tool_mode: None,
             native_snapshot_replay: false,
             verify_initial_material: false,
+            admission_idle_deadline: None,
             budgets: Default::default(),
             on_allocation: Some(&observer),
             workload: adapter.id,

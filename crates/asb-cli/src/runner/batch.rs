@@ -540,6 +540,11 @@ pub(crate) struct Arrival<'a> {
 }
 
 impl Gate {
+    /// Full budget for a deferred boundary that has not necessarily armed yet.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     fn abort_reason(&self) -> Result<Option<String>, Error> {
         Ok(self
             .state
@@ -821,6 +826,18 @@ impl Gate {
 }
 
 impl Arrival<'_> {
+    /// Absolute material deadline, shared by every admitted replica.
+    pub(crate) fn deadline(&self) -> Result<Instant, Error> {
+        let state = self.gate.state.lock().map_err(|_| unavailable())?;
+        if let Some(reason) = &state.aborted {
+            return Err(Error::Run(reason.clone()));
+        }
+        state
+            .deadline
+            .filter(|deadline| *deadline > Instant::now())
+            .ok_or_else(|| Error::Run("batch preparation deadline exceeded".into()))
+    }
+
     pub(crate) fn abort(&mut self, reason: &str) {
         self.gate.abort(reason);
     }
@@ -1097,6 +1114,34 @@ mod tests {
         );
     }
     use super::*;
+    #[test]
+    fn admission_deadline_is_existing_bounded_gate_and_rejects_abort_or_expiry() {
+        let gate = Gate::selected(1, &[1], None, Duration::from_secs(30)).unwrap();
+        let mut arrival = gate.register(Identity { index: 1, total: 1 }).unwrap();
+        let deadline = arrival.deadline().unwrap();
+        assert!(deadline > Instant::now());
+        assert_eq!(deadline, arrival.deadline().unwrap());
+        arrival.abort("fixture admission cancelled");
+        assert!(
+            arrival
+                .deadline()
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+
+        let gate = Gate::selected(1, &[1], None, Duration::from_secs(30)).unwrap();
+        let arrival = gate.register(Identity { index: 1, total: 1 }).unwrap();
+        gate.state.lock().unwrap().deadline = Some(Instant::now());
+        assert!(
+            arrival
+                .deadline()
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+    }
+
     #[test]
     fn swe_client_environment_changes_only_swe_replay_identity() {
         let policy = crate::workloads::outcome::MetricPolicy::default();
