@@ -1318,6 +1318,54 @@ fn unavailable_apparmor_turns_do_not_claim_zero_usage() {
 }
 
 #[test]
+fn report_rejects_malformed_persisted_native_replay_identity() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    let directory = "sweep-results/000-0/measurements";
+    fixture.write(
+        &format!("{directory}/agent-turns.json"),
+        json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200,"tool_calls":1}]})
+        .to_string(),
+    );
+    let operations = json!({"schema_version":1,"status":"partial","semantic_validation_version":1,
+        "semantic_operations":[
+            {"id":"turn-1","turn":1,"kind":"agent.turn","source":"pi-extension-turn-end-v1"},
+            {"id":"turn-1-model","turn":1,"parent":"turn-1","kind":"model.response","source":"pi-extension-turn-end-v1"},
+            {"id":"turn-1-tool-1","turn":1,"parent":"turn-1","kind":"filesystem.read","source":"pi-extension-turn-end-v1"}
+        ],
+        "native_replay_observation":{"schema_version":1,"agent":"pi","completed_exchanges":1,
+            "overflow":false,"assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-1","turn":1}],
+            "unassigned_count":0}});
+    let path = format!("{directory}/operation-events.json");
+    fixture.write(&path, operations.to_string());
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+
+    for (field, value) in [
+        ("ordinal", json!(1)),
+        ("semantic_operation", json!("missing-operation")),
+        ("turn", json!(2)),
+    ] {
+        let mut tampered = operations.clone();
+        tampered["native_replay_observation"]["assigned"][0][field] = value;
+        fixture.write(&path, tampered.to_string());
+        assert!(
+            run(manifest.to_str().unwrap(), &mut Vec::new()).is_err(),
+            "accepted altered {field}"
+        );
+    }
+    let mut tampered = operations.clone();
+    tampered["native_replay_observation"]["agent"] = json!("opencode");
+    fixture.write(&path, tampered.to_string());
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+    tampered = operations;
+    tampered["native_replay_observation"]["digest"] = json!("private");
+    fixture.write(&path, tampered.to_string());
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+}
+
+#[test]
 fn report_accepts_historical_large_tool_count_but_rejects_versioned_or_invalid() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);

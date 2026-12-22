@@ -2434,14 +2434,22 @@ mod tests {
                     digest: Some(digest.clone()),
                 }],
             };
-            let joined = correlate_native_replay_operations(&[operation.clone()], &receipt, true);
+            let joined = correlate_native_replay_operations(
+                std::slice::from_ref(&operation),
+                &receipt,
+                true,
+            );
             assert_eq!(joined.assigned.len(), 1);
             assert_eq!(joined.unassigned_count, 0);
             assert!(!serde_json::to_string(&joined).unwrap().contains(&digest));
             assert!(
-                correlate_native_replay_operations(&[operation.clone()], &receipt, false)
-                    .assigned
-                    .is_empty()
+                correlate_native_replay_operations(
+                    std::slice::from_ref(&operation),
+                    &receipt,
+                    false
+                )
+                .assigned
+                .is_empty()
             );
             assert!(
                 correlate_native_replay_operations(
@@ -2458,15 +2466,23 @@ mod tests {
                 digest: Some(digest.clone()),
             });
             assert!(
-                correlate_native_replay_operations(&[operation.clone()], &receipt, true)
-                    .assigned
-                    .is_empty()
+                correlate_native_replay_operations(
+                    std::slice::from_ref(&operation),
+                    &receipt,
+                    true
+                )
+                .assigned
+                .is_empty()
             );
             receipt.entries[1].digest = None;
             assert!(
-                correlate_native_replay_operations(&[operation.clone()], &receipt, true)
-                    .assigned
-                    .is_empty()
+                correlate_native_replay_operations(
+                    std::slice::from_ref(&operation),
+                    &receipt,
+                    true
+                )
+                .assigned
+                .is_empty()
             );
             receipt.entries.pop();
             receipt.completed_exchanges = 1;
@@ -2480,9 +2496,13 @@ mod tests {
             );
             receipt.overflow = true;
             assert!(
-                correlate_native_replay_operations(&[operation.clone()], &receipt, true)
-                    .assigned
-                    .is_empty()
+                correlate_native_replay_operations(
+                    std::slice::from_ref(&operation),
+                    &receipt,
+                    true
+                )
+                .assigned
+                .is_empty()
             );
             receipt.overflow = false;
             receipt.entries[0].digest = Some("cd".repeat(32));
