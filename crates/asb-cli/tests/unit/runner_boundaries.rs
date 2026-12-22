@@ -129,6 +129,104 @@ fn ordinary_run_error_aborts_a_waiting_sweep_settlement_peer() {
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
+fn bounded_settlement_fixture(
+    mut command: Command,
+    timeout: Duration,
+    timeout_ready: Option<&Path>,
+    diagnostics: &Path,
+) -> (std::process::ExitStatus, bool, String) {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    // Both streams go to one owned regular file, so a verbose failure cannot
+    // block the child on an unread pipe. Display is bounded on readback.
+    let log = std::fs::File::create(diagnostics).unwrap();
+    command
+        .process_group(0)
+        .stdout(Stdio::from(log.try_clone().unwrap()))
+        .stderr(Stdio::from(log));
+    let mut child = command.spawn().unwrap();
+    let pid = i32::try_from(child.id()).unwrap();
+    let start_deadline = Instant::now() + Duration::from_secs(30);
+    let mut deadline = timeout_ready.is_none().then(|| Instant::now() + timeout);
+    let (observed, timed_out) = loop {
+        // waitid(WNOWAIT) observes terminal state without releasing the group
+        // leader's PID, allowing cleanup even after an assertion failure.
+        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if waited != 0 {
+            break (false, false);
+        }
+        if unsafe { info.si_pid() } == pid {
+            break (true, false);
+        }
+        if deadline.is_none() && timeout_ready.is_some_and(Path::exists) {
+            deadline = Some(Instant::now() + timeout);
+        }
+        if deadline.map_or_else(
+            || Instant::now() >= start_deadline,
+            |end| Instant::now() >= end,
+        ) {
+            break (false, true);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The leader is still unreaped, so its group ID remains reserved. Signal
+    // the controlled fixture group on both failure and timeout, not only on
+    // the happy path. Empty collector selection avoids separate-group helpers.
+    let term = unsafe { libc::kill(-pid, libc::SIGTERM) };
+    let term_error = (term != 0).then(std::io::Error::last_os_error);
+    if !observed {
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    let kill = unsafe { libc::kill(-pid, libc::SIGKILL) };
+    let kill_error = (kill != 0).then(std::io::Error::last_os_error);
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < reap_deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break None,
+        }
+    };
+    if status.is_none() {
+        // Never block the test indefinitely on an uninterruptible child.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    let mut bytes = Vec::new();
+    if let Ok(file) = std::fs::File::open(diagnostics) {
+        let _ = file.take(65_536).read_to_end(&mut bytes);
+    }
+    let output = String::from_utf8_lossy(&bytes).into_owned();
+    for (name, error) in [("SIGTERM", term_error), ("SIGKILL", kill_error)] {
+        assert!(
+            error
+                .as_ref()
+                .is_none_or(|error| error.raw_os_error() == Some(libc::ESRCH)),
+            "{name} fixture group: {error:?}; {output}"
+        );
+    }
+    (
+        status.expect("fixture child could not be reaped within deadline"),
+        timed_out,
+        output,
+    )
+}
+
+#[cfg(unix)]
 #[test]
 fn interrupted_local_and_sweep_settlement_skip_grading_and_clean_up() {
     use crate::test_support::IsolatedEnvironment;
@@ -139,25 +237,48 @@ fn interrupted_local_and_sweep_settlement_skip_grading_and_clean_up() {
     if std::env::var_os("ASB_SETTLEMENT_INTERRUPT_CASE").is_none() {
         let executable = std::env::current_exe().unwrap();
         let runtime = executable.parent().unwrap().parent().unwrap().join("asb");
-        for case in ["local", "sweep"] {
-            let result = Command::new(&executable)
+        for case in ["local", "sweep", "timeout"] {
+            let timeout_namespace = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-settlement-interrupt-watchdog-",
+            )
+            .unwrap();
+            let timeout_ready = timeout_namespace.join("ready");
+            let mut command = Command::new(&executable);
+            command
                 .isolated_env()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("ASB_RUNTIME_EXECUTABLE", &runtime)
                 .env("ASB_SETTLEMENT_INTERRUPT_CASE", case)
+                .env("ASB_SETTLEMENT_TIMEOUT_READY", &timeout_ready)
                 .args([
                     "--exact",
                     "runner::boundary_tests::interrupted_local_and_sweep_settlement_skip_grading_and_clean_up",
                     "--nocapture",
-                ])
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{case}: stdout={} stderr={}",
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr)
+                ]);
+            let (status, timed_out, output) = bounded_settlement_fixture(
+                command,
+                Duration::from_secs(if case == "timeout" { 1 } else { 45 }),
+                (case == "timeout").then_some(timeout_ready.as_path()),
+                &timeout_namespace.join("diagnostics"),
             );
+            assert_eq!(timed_out, case == "timeout", "{case}: {status}; {output}");
+            assert!(
+                case == "timeout" || status.success(),
+                "{case}: {status}; {output}"
+            );
+            if case == "timeout" {
+                let pid = std::fs::read_to_string(&timeout_ready).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Path::new("/proc").join(pid.trim()).exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    !Path::new("/proc").join(pid.trim()).exists(),
+                    "held agent survived timeout: {output}"
+                );
+            }
+            std::fs::remove_dir_all(&timeout_namespace).unwrap();
         }
         return;
     }
@@ -205,7 +326,7 @@ const body={model:'fixture',tools:[{type:'function',function:{name:'fixture',par
 })().catch(error=>{console.error(error.message);process.exitCode=9;});
 "#
     .replace("NODE_PLACEHOLDER", node.to_str().unwrap())
-    .replace("HOLD_PLACEHOLDER", if case == "local" { "true" } else { "false" })
+    .replace("HOLD_PLACEHOLDER", if case != "sweep" { "true" } else { "false" })
     .replace("ROOT_PLACEHOLDER", &serde_json::to_string(root).unwrap());
     std::fs::write(&agent, script).unwrap();
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -232,7 +353,7 @@ const body={model:'fixture',tools:[{type:'function',function:{name:'fixture',par
             if phase == Phase::BeforeGrading {
                 grading.fetch_add(1, Ordering::SeqCst);
             }
-            if (case == "local" && phase == Phase::LocalBarrier)
+            if (case != "sweep" && phase == Phase::LocalBarrier)
                 || (case == "sweep" && phase == Phase::BeforeSweepBarrier)
             {
                 let (lock, changed) = &*observed;
@@ -269,7 +390,7 @@ const body={model:'fixture',tools:[{type:'function',function:{name:'fixture',par
         assert!(*seen, "replica did not reach target settlement boundary");
         drop(seen);
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let barrier = if case == "local" {
+        let barrier = if case != "sweep" {
             admission.settlement()
         } else {
             sweep.as_ref()
@@ -279,6 +400,17 @@ const body={model:'fixture',tools:[{type:'function',function:{name:'fixture',par
             "replica did not enter target barrier"
         );
         assert!(root.join("agent-2").exists(), "peer did not run");
+        if case == "timeout" {
+            // Exercise the parent's timeout cleanup while a real agent is held.
+            std::fs::write(
+                std::env::var_os("ASB_SETTLEMENT_TIMEOUT_READY").unwrap(),
+                std::fs::read(root.join("agent-2")).unwrap(),
+            )
+            .unwrap();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
         assert!(
             Command::new("kill")
                 .args(["-INT", &std::process::id().to_string()])
