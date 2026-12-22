@@ -280,6 +280,15 @@ participants; v4 remains readable without that generation field. Existing
 root admission remains tick-based. A generation or a fork is not proof of
 causal turn ownership.
 
+Both security helpers limit their final nonblocking ring-poll loop to 120
+seconds, leaving time within their 300-second graceful-stop budget to inspect
+maps and publish a terminal receipt. The limit is checked between poll calls;
+one stuck libbpf call or blocked output write can still exceed it. Timeout or
+clock failure retains the unsuccessful drain outcome and a reader truncation,
+so capture completeness remains unproven. A zero poll does not establish
+callback quiescence. The native helper fixtures exercise these outcomes without
+running a collector or requiring an attached BPF program.
+
 Both collector exit handlers leave an admission slot untouched when its tick
 identity does not match the exiting task, while recording a fatal lifecycle
 gap. Both forks use insert-only admission: an existing slot invalidates the

@@ -49,6 +49,7 @@
 #include <bpf/libbpf.h>
 #include "apparmor_hooks.h"
 #define MAX_LINKS (APPARMOR_HOOK_COUNT * 2 + 5)
+#define DRAIN_BUDGET_NS (120ULL * 1000000000ULL)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; char audit_op[32], audit_name[256]; uint32_t profile_status, profile_mode; char profile_name[128], profile_namespace[128]; uint64_t start_boottime_ns, process_start_boottime_ns; };
 struct fork_event { uint32_t parent_tgid, parent_tid, child_tgid, child_tid; uint64_t parent_start_ticks, child_start_ticks, fork_ns, parent_start_boottime_ns, child_start_boottime_ns; };
@@ -442,12 +443,23 @@ static uint64_t admitted_remainder(struct instance *in)
     }
     return error == -ENOENT ? gaps : UINT64_MAX;
 }
-static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buffer *, int))
+static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buffer *, int),
+                      uint64_t (*clock_ns)(void))
 {
     int polled;
     unsigned interruptions = 0;
+    uint64_t start = clock_ns(), previous = start;
+    if (!start) return -EIO;
     for (;;) {
+        uint64_t current = clock_ns();
+        if (!current || current < previous) return -EIO;
+        if (current - start >= DRAIN_BUDGET_NS) return -ETIMEDOUT;
+        previous = current;
         polled = poll_ring(ring, 0);
+        current = clock_ns();
+        if (!current || current < previous) return -EIO;
+        if (current - start >= DRAIN_BUDGET_NS) return -ETIMEDOUT;
+        previous = current;
         if (polled > 0) { interruptions = 0; continue; }
         if (polled == -EINTR && ++interruptions <= 3) continue;
         return polled;
@@ -459,7 +471,7 @@ static struct final settle(struct instance *in)
     total.reserved = 2;
     detach(in);
     if (in->ring) {
-        int polled = drain_ring(in->ring, ring_buffer__poll);
+        int polled = drain_ring(in->ring, ring_buffer__poll, now);
         if (polled < 0) { failure("final ring drain", polled); reader_errors++; }
         else if (polled == 0) total.reserved = 1;
     }

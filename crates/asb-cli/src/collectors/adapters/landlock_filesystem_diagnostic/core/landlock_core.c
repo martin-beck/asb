@@ -26,6 +26,7 @@
 #define HOOK_COUNT 33U
 #define FALLBACK_COUNT 5U
 #define MAX_LINKS (6U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
+#define DRAIN_BUDGET_NS (120ULL * 1000000000ULL)
 
 /* Try every available subset in descending size, at most 32 object loads. */
 static unsigned fallback_candidates(unsigned available, unsigned size, unsigned previous) {
@@ -432,10 +433,21 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   if (!instance->ring) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
   return 0;
 }
-static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buffer *, int)) {
+static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buffer *, int),
+                      uint64_t (*clock_ns)(void)) {
   unsigned interruptions = 0;
+  uint64_t start = clock_ns(), previous = start;
+  if (!start) return -EIO;
   for (;;) {
+    uint64_t current = clock_ns();
+    if (!current || current < previous) return -EIO;
+    if (current - start >= DRAIN_BUDGET_NS) return -ETIMEDOUT;
+    previous = current;
     int result = poll_ring(ring, 0);
+    current = clock_ns();
+    if (!current || current < previous) return -EIO;
+    if (current - start >= DRAIN_BUDGET_NS) return -ETIMEDOUT;
+    previous = current;
     if (result > 0) { interruptions = 0; continue; }
     if (result == -EINTR && ++interruptions <= 3) continue;
     return result;
@@ -449,7 +461,7 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
     reader->truncations++;
     return;
   }
-  int drained = drain_ring(instance->ring, ring_buffer__poll);
+  int drained = drain_ring(instance->ring, ring_buffer__poll, monotonic_ns);
   if (drained < 0) {
     fprintf(stderr, "landlock-core: final ring drain failed: %s\n", strerror(-drained));
     reader->truncations++;
