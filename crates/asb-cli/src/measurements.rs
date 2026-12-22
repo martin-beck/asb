@@ -618,11 +618,10 @@ impl Collector {
             self.captures[0].path().display(),
             self.captures[1].path().display()
         );
-        let result = match completion.error {
+        match completion.error {
             Some(cleanup) => format!("{reason}; {cleanup}; {raw}"),
             None => format!("{reason}; {raw}"),
-        };
-        result
+        }
     }
     /// Optional collectors can fail after their process and capture worker have
     /// been admitted but before they observe the measured target. Treat that
