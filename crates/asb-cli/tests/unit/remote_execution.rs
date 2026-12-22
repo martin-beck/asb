@@ -993,6 +993,184 @@ fn unmeasured_shared_launch_requires_valid_target_and_aborts_before_cancellation
 }
 
 #[test]
+fn completed_guest_survives_slow_collector_stop_after_execution_ended() {
+    struct SlowStop;
+    impl crate::collectors::CollectorAdapter for SlowStop {
+        fn id(&self) -> &'static str {
+            "fixture-slow-stop"
+        }
+        fn lifecycle_event(
+            &self,
+            _session: &mut crate::measurements::Session,
+            event: crate::collectors::LifecycleEvent,
+        ) -> Result<(), String> {
+            if event == crate::collectors::LifecycleEvent::AgentExecuteEnd {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Ok(())
+        }
+    }
+    static SLOW_STOP: SlowStop = SlowStop;
+    let fixture = Fixture::new();
+    let mut session = fixture.session(
+        &[
+            json!({"event":"execution_ended"}),
+            json!({"event":"output","data":"aGk="}),
+            completed(),
+        ],
+        "removed",
+    );
+    session.measurement_active = true;
+    let mut measurements = crate::measurements::Session::start_with_collectors(
+        &fixture.0.join("measurements"),
+        &[],
+        None,
+    )
+    .unwrap();
+    measurements.add_test_adapter(&SLOW_STOP);
+    let config = configuration();
+    let project = crate::project::ProjectConfig::default();
+    let connection = connection();
+    let mut context = ExecutionContext {
+        observation_key: None,
+        ignore_tool_mismatch: false,
+        ignore_mcp_mismatch: false,
+        launch: None,
+        config: &config,
+        connection: Some(&connection),
+        project_root: &fixture.0,
+        project_config: &project,
+        replay: true,
+        max_steps: None,
+        tape_cassette: None,
+        tool_replay: false,
+        tool_tape_cassette: None,
+        mcp_mode: None,
+        mcp_tape_cassette: None,
+        measurements: Some(&mut measurements),
+        show_output: false,
+        progress: None,
+        collector_ready: None,
+    };
+    // Queue the real terminal frames before receiving, then let settlement
+    // exceed the original response deadline without a minute-long test.
+    session
+        .dispatch_agent(
+            &mut context,
+            &connection,
+            fixture.prepared(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+    let result = session
+        .receive_execution(
+            &mut context,
+            &mut Vec::new(),
+            Instant::now() + Duration::from_millis(100),
+        )
+        .unwrap();
+    assert_eq!(result.output.status.code(), Some(7));
+    assert!(result.collector_errors.is_empty());
+}
+
+#[test]
+fn repeated_execution_ended_is_rejected_without_resetting_result_deadline() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(
+        &[
+            json!({"event":"execution_ended"}),
+            json!({"event":"execution_ended"}),
+        ],
+        "removed",
+    );
+    let config = configuration();
+    let project = crate::project::ProjectConfig::default();
+    let connection = connection();
+    let mut context = ExecutionContext {
+        observation_key: None,
+        ignore_tool_mismatch: false,
+        ignore_mcp_mismatch: false,
+        launch: None,
+        config: &config,
+        connection: Some(&connection),
+        project_root: &fixture.0,
+        project_config: &project,
+        replay: true,
+        max_steps: None,
+        tape_cassette: None,
+        tool_replay: false,
+        tool_tape_cassette: None,
+        mcp_mode: None,
+        mcp_tape_cassette: None,
+        measurements: None,
+        show_output: false,
+        progress: None,
+        collector_ready: None,
+    };
+    let error = match session.run_prepared(
+        &mut context,
+        &mut Vec::new(),
+        &connection,
+        fixture.prepared(),
+    ) {
+        Ok(_) => panic!("duplicate execution-ended event was accepted"),
+        Err(error) => error,
+    };
+    assert!(error.contains("event after execution ended"));
+    let now = Instant::now();
+    assert_eq!(
+        super::post_settlement_response_deadline(now) - now,
+        AGENT_COMPLETION_ALLOWANCE
+    );
+}
+
+#[test]
+fn missing_completion_after_execution_end_times_out() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(&[json!({"event":"execution_ended"})], "removed");
+    let config = configuration();
+    let project = crate::project::ProjectConfig::default();
+    let connection = connection();
+    let mut context = ExecutionContext {
+        observation_key: None,
+        ignore_tool_mismatch: false,
+        ignore_mcp_mismatch: false,
+        launch: None,
+        config: &config,
+        connection: Some(&connection),
+        project_root: &fixture.0,
+        project_config: &project,
+        replay: true,
+        max_steps: None,
+        tape_cassette: None,
+        tool_replay: false,
+        tool_tape_cassette: None,
+        mcp_mode: None,
+        mcp_tape_cassette: None,
+        measurements: None,
+        show_output: false,
+        progress: None,
+        collector_ready: None,
+    };
+    super::TEST_POST_SETTLEMENT_ALLOWANCE
+        .with(|allowance| allowance.set(Some(Duration::from_millis(100))));
+    let start = Instant::now();
+    let result = session.run_prepared(
+        &mut context,
+        &mut Vec::new(),
+        &connection,
+        fixture.prepared(),
+    );
+    super::TEST_POST_SETTLEMENT_ALLOWANCE.with(|allowance| allowance.set(None));
+    let error = match result {
+        Ok(_) => panic!("missing completion was accepted"),
+        Err(error) => error,
+    };
+    assert!(error.contains("response deadline"));
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
 fn completed_guest_survives_capture_end_errors_and_still_grades_then_closes() {
     for failed_event in [
         crate::collectors::LifecycleEvent::AgentExecuteEnd,

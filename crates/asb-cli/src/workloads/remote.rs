@@ -44,6 +44,19 @@ fn activated_response_deadline(now: Instant, agent_timeout: Duration) -> Instant
     now + agent_timeout + AGENT_COMPLETION_ALLOWANCE
 }
 
+fn post_settlement_response_deadline(now: Instant) -> Instant {
+    #[cfg(test)]
+    if let Some(allowance) = TEST_POST_SETTLEMENT_ALLOWANCE.with(std::cell::Cell::get) {
+        return now + allowance;
+    }
+    now + AGENT_COMPLETION_ALLOWANCE
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_POST_SETTLEMENT_ALLOWANCE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
 /// Keep checks for one short-lived Docker target ordered without forcing
 /// independently owned targets through a bounded shard queue. Weak entries
 /// are discarded as soon as no verification still owns their lock.
@@ -1520,6 +1533,7 @@ impl Session {
         let mut output_error = None;
         let mut launched = false;
         let mut preparation_failed = false;
+        let mut execution_ended = false;
         let mut progress_stdout = Vec::new();
         loop {
             if self.measurement_active
@@ -1558,6 +1572,14 @@ impl Session {
                 }
                 continue;
             };
+            if execution_ended
+                && !matches!(
+                    EventKind::of(&event),
+                    Some(EventKind::Output | EventKind::Completed)
+                )
+            {
+                return Err("isolated execution returned an event after execution ended".into());
+            }
             match EventKind::of(&event) {
                 Some(EventKind::Paused) => {
                     if launched {
@@ -1611,6 +1633,7 @@ impl Session {
                 }
                 Some(EventKind::ExecutionEnded) => {
                     self.require_resume_acknowledged()?;
+                    execution_ended = true;
                     if let Some(session) = context.measurements.as_deref_mut() {
                         if !self.measurement_active {
                             return Err(
@@ -1627,6 +1650,10 @@ impl Session {
                         }
                         self.measurement_active = false;
                     }
+                    // The agent has ended. Collector settlement is separate
+                    // from the guest execution budget and may take minutes;
+                    // allow bounded result transport after it completes.
+                    deadline = post_settlement_response_deadline(Instant::now());
                 }
                 Some(EventKind::Completed) => {
                     self.require_resume_acknowledged()?;
