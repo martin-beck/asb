@@ -397,7 +397,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         state.reason = Some(if classification_complete {
             "observed events only: callback quiescence at collector shutdown has not been proven"
         } else {
-            "observed events only: SIGIO exemption semantics and shutdown quiescence are unproven"
+            "observed events only: some captured operations are unclassified or unqualified and shutdown quiescence is unproven"
         }.into());
         let many_events = count > 1024;
         let mut document = core_analysis_document(

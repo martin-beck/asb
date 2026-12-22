@@ -282,10 +282,12 @@ pub(crate) fn verify_report_details_and_qualification(
         .transpose()?;
     let mut derived_event_count = 0usize;
     let mut classification_complete = true;
+    let mut unavailable_operation = false;
     let historical_classification =
         analysis["coverage"]["integrity"]["classification_complete"] == true;
     let stream = core_protocol::visit(BufReader::new(&mut raw), |event| {
         classification_complete &= !event.classification_unqualified(&inventory);
+        unavailable_operation |= event.candidate_classification_unavailable();
         if let Some(cursor) = hooks.as_mut()
             && !compatible_evidence(cursor.next()?, event.captured_detail(&inventory)?)
         {
@@ -479,6 +481,8 @@ pub(crate) fn verify_report_details_and_qualification(
         return Ok(ReportVerification {
             status: if classification_complete {
                 "turn-evidence-unavailable"
+            } else if unavailable_operation {
+                "operation-classifier-unverifiable"
             } else {
                 "sigio-classifier-unverifiable"
             },
@@ -492,7 +496,13 @@ pub(crate) fn verify_report_details_and_qualification(
         json!({"complete":classification_complete,"count_scope":"classified-candidate-subset"});
     let turn_classification =
         document["collectors"]["landlock"]["source_evidence"].get("classification");
-    if turn_classification.is_some_and(|value| *value != expected_classification) {
+    let historical_unavailable_classification = unavailable_operation
+        && historical_classification
+        && turn_classification
+            == Some(&json!({"complete":true,"count_scope":"classified-candidate-subset"}));
+    if turn_classification.is_some_and(|value| *value != expected_classification)
+        && !historical_unavailable_classification
+    {
         return Err("Landlock turn source classification differs from raw capture".into());
     }
     let operation_path = directory.join("operation-events.json");
@@ -512,7 +522,9 @@ pub(crate) fn verify_report_details_and_qualification(
                 let operation_classification = map
                     .get("landlock")
                     .ok_or("Landlock operation source classification is missing")?;
-                if *operation_classification != expected_classification
+                if (*operation_classification != expected_classification
+                    && !(historical_unavailable_classification
+                        && Some(operation_classification) == turn_classification))
                     || turn_classification != Some(operation_classification)
                 {
                     return Err("Landlock operation source classification differs from raw capture or turn evidence".into());
@@ -539,6 +551,8 @@ pub(crate) fn verify_report_details_and_qualification(
         Ok(ReportVerification {
             status: if classification_complete {
                 "turn-evidence-unavailable"
+            } else if unavailable_operation {
+                "operation-classifier-unverifiable"
             } else {
                 "sigio-classifier-unverifiable"
             },
@@ -745,7 +759,11 @@ pub(crate) fn verify_report_details_and_qualification(
         {
             return Ok(ReportVerification {
                 status: if !classification_complete {
-                    "sigio-classifier-unverifiable"
+                    if unavailable_operation {
+                        "operation-classifier-unverifiable"
+                    } else {
+                        "sigio-classifier-unverifiable"
+                    }
                 } else if analysis.get("raw_capture_sha256").is_some() {
                     "verified"
                 } else {
@@ -807,7 +825,11 @@ pub(crate) fn verify_report_details_and_qualification(
     }
     Ok(ReportVerification {
         status: if !classification_complete {
-            "sigio-classifier-unverifiable"
+            if unavailable_operation {
+                "operation-classifier-unverifiable"
+            } else {
+                "sigio-classifier-unverifiable"
+            }
         } else if analysis.get("raw_capture_sha256").is_some() {
             "verified"
         } else {
@@ -942,6 +964,124 @@ mod tests {
             execution,
             document,
         )
+    }
+
+    #[test]
+    fn unavailable_operation_downgrades_legacy_and_new_candidate_receipts() {
+        use sha2::{Digest, Sha256};
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "landlock-unavailable-operation-",
+        )
+        .unwrap();
+        let (mut bytes, mut analysis, boundaries, execution, mut document) = fixture();
+        let offset = 32 + 33 * 40 + 32;
+        bytes[offset + 40..offset + 42].copy_from_slice(&0u16.to_le_bytes());
+        fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        analysis["candidate_interface_events"] = json!([]);
+        analysis["schema_version"] = json!(2);
+        analysis["raw_capture_sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+        document["collectors"]["landlock"]["events"] = json!([]);
+        document["collectors"]["landlock"]["event_coverage"]["accepted_events"] = json!(0);
+        document["collectors"]["landlock"]["retained_event_coverage"]["accepted_events"] = json!(0);
+        document["collectors"]["landlock"]["source_evidence"]["events_observed"] = json!(0);
+        let complete = json!({"complete":true,"count_scope":"classified-candidate-subset"});
+        document["collectors"]["landlock"]["source_evidence"]["classification"] = complete.clone();
+        fs::write(
+            root.join("operation-events.json"),
+            json!({"status":"unavailable","observed_source_classification":{"landlock":complete}})
+                .to_string(),
+        )
+        .unwrap();
+
+        let historical =
+            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+        assert_eq!(historical.status, "operation-classifier-unverifiable");
+        assert!(!historical.classification_complete);
+        assert!(!historical.classification_reconciled);
+        assert!(historical.raw_capture_bound && historical.turn_clock_reconciled);
+
+        analysis["coverage"]["integrity"]["classification_complete"] = json!(false);
+        analysis["coverage"]["status"] = json!("observed-incomplete");
+        analysis["status"] = json!("observed-incomplete");
+        analysis["coverage"]["complete_for_declared_surface"] = json!(false);
+        analysis["coverage"]["complete_for_available_surface"] = json!(false);
+        let incomplete = json!({"complete":false,"count_scope":"classified-candidate-subset"});
+        document["collectors"]["landlock"]["source_evidence"]["classification"] =
+            incomplete.clone();
+        fs::write(root.join("operation-events.json"),
+            json!({"status":"unavailable","observed_source_classification":{"landlock":incomplete}}).to_string()).unwrap();
+        let current =
+            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+        assert_eq!(current.status, "operation-classifier-unverifiable");
+        assert!(!current.classification_complete);
+        assert!(current.classification_reconciled);
+        document["collectors"]["landlock"]["source_evidence"]["classification"]["complete"] =
+            json!(true);
+        assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unavailable_operation_suppresses_complete_candidate_metric_in_production() {
+        use crate::collectors::CollectorAdapter;
+        use crate::measurements;
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "landlock-unavailable-process-",
+        )
+        .unwrap();
+        let (mut bytes, _, _, _, _) = fixture();
+        let offset = 32 + 33 * 40 + 32;
+        bytes[offset + 40..offset + 42].copy_from_slice(&0u16.to_le_bytes());
+        let mut session = measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+        {
+            let state = session.state::<super::super::CoreState>();
+            let mut state = state.borrow_mut();
+            state.enabled = true;
+            state.attached = true;
+            state.clock = Some(
+                KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap(),
+            );
+        }
+        let mut stdout = crate::evidence::Capture::create(&root.join("landlock.stdout")).unwrap();
+        stdout.writer().unwrap().write_all(&bytes).unwrap();
+        stdout.freeze().unwrap();
+        let mut stderr = crate::evidence::Capture::create(&root.join("landlock.stderr")).unwrap();
+        stderr.freeze().unwrap();
+        let status = std::process::ExitStatus::from_raw(0);
+        let context = crate::collectors::ProcessContext::new(
+            "landlock",
+            &status,
+            ["", ""],
+            [&stdout, &stderr],
+        );
+        let receipt = super::super::CORE_ADAPTER
+            .process(&mut session, &context)
+            .unwrap();
+        let receipt = serde_json::to_value(receipt).unwrap();
+        assert!(
+            receipt["metrics"]
+                .get("landlock.candidate_events")
+                .is_none()
+        );
+        assert_eq!(receipt["metrics"]["landlock.captured_events"], 1.0);
+        let analysis: Value =
+            serde_json::from_slice(&fs::read(root.join("landlock-analysis.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            analysis["coverage"]["integrity"]["classification_complete"],
+            false
+        );
+        assert_eq!(analysis["captured_hook_event_pages"]["events"], 1);
+        assert_eq!(analysis["candidate_interface_events"], json!([]));
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
