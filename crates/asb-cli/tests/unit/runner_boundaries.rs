@@ -128,6 +128,192 @@ fn ordinary_run_error_aborts_a_waiting_sweep_settlement_peer() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn interrupted_local_and_sweep_settlement_skip_grading_and_clean_up() {
+    use crate::test_support::IsolatedEnvironment;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar};
+
+    if std::env::var_os("ASB_SETTLEMENT_INTERRUPT_CASE").is_none() {
+        let executable = std::env::current_exe().unwrap();
+        let runtime = executable.parent().unwrap().parent().unwrap().join("asb");
+        for case in ["local", "sweep"] {
+            let result = Command::new(&executable)
+                .isolated_env()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("ASB_RUNTIME_EXECUTABLE", &runtime)
+                .env("ASB_SETTLEMENT_INTERRUPT_CASE", case)
+                .args([
+                    "--exact",
+                    "runner::boundary_tests::interrupted_local_and_sweep_settlement_skip_grading_and_clean_up",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{case}: stdout={} stderr={}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        return;
+    }
+    let case = std::env::var("ASB_SETTLEMENT_INTERRUPT_CASE").unwrap();
+    let _interruption_guard = crate::interruption::Guard::install();
+    let _disk = crate::disk_space::test_available_mib(100_000);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/settlement-interrupt-fixtures")
+        .join(workloads::TaskIdentity::local("interrupt", None).attempt_id);
+    std::fs::create_dir_all(&root).unwrap();
+    let fixture = Fixture(root.canonicalize().unwrap());
+    let root = &fixture.0;
+    std::env::set_current_dir(root).unwrap();
+    std::fs::create_dir(root.join(".asb")).unwrap();
+    let project = project::ProjectConfig {
+        tools_dir: "tools".into(),
+        workloads_dir: "workloads".into(),
+        workspace_dir: "workspace".into(),
+        ..Default::default()
+    };
+    std::fs::write(
+        root.join(".asb/project.toml"),
+        toml::to_string(&project).unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("workloads")).unwrap();
+    workloads::populate(&root.join("workloads")).unwrap();
+    let agent = root.join("tools/pi/bin/pi");
+    std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    let node = crate::tools::host_executable(Path::new("node")).unwrap();
+    let script = r#"#!NODE_PLACEHOLDER
+const fs=require('node:fs');
+const root=ROOT_PLACEHOLDER;
+const hold=HOLD_PLACEHOLDER;
+const replica=Number(process.cwd().match(/concurrency-(\d+)$/)[1]);
+const body={model:'fixture',tools:[{type:'function',function:{name:'fixture',parameters:{type:'object'}}}],messages:[]};
+(async()=>{
+ const response=await fetch(process.env.OPENAI_BASE_URL+'/chat/completions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+ if(!response.ok)throw new Error('fixture replay request');
+ await response.text();
+ fs.writeFileSync(root+'/agent-'+replica,String(process.pid));
+ if(hold&&replica===2)while(true)await new Promise(resolve=>setTimeout(resolve,20));
+ fs.writeFileSync(process.env.ASB_PI_SUMMARY_PATH,JSON.stringify({schema_version:1,completed:true,steps:1,usage_complete:false,final_answer:'src/cli.py src/registry.py lookup'}));
+ console.log(JSON.stringify({type:'agent_end',messages:[{role:'assistant',content:[{type:'text',text:'src/cli.py src/registry.py lookup'}]}]}));
+})().catch(error=>{console.error(error.message);process.exitCode=9;});
+"#
+    .replace("NODE_PLACEHOLDER", node.to_str().unwrap())
+    .replace("HOLD_PLACEHOLDER", if case == "local" { "true" } else { "false" })
+    .replace("ROOT_PLACEHOLDER", &serde_json::to_string(root).unwrap());
+    std::fs::write(&agent, script).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config_path = root.join("benchmark.toml");
+    std::fs::write(&config_path,"agent='pi'\nprovider='openrouter'\nmodel='fixture'\nworkload='repository-navigation'\nconcurrency=2\nworkspace='workspace'\nlog_file='run.log'\n[measurements]\nenabled=true\ndirectory='measurements'\ncollectors=[]\n").unwrap();
+    let config: BenchmarkConfig =
+        toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    let body = serde_json::json!({"model":"fixture","tools":[{"type":"function","function":{"name":"fixture","parameters":{"type":"object"}}}],"messages":[]});
+    let cassette = root.join("input.jsonl");
+    let trace = serde_json::json!({"request":{"method":"POST","url":"/v1/chat/completions","body":body.to_string()},"response":{"status":200,"headers":{"content-type":"application/json"},"body":"{}"}});
+    std::fs::write(&cassette, format!("{trace}\n")).unwrap();
+    let original_cassette = std::fs::read(&cassette).unwrap();
+    let admission = batch::Admission::for_test(2, vec![1, 2], Duration::from_secs(10)).unwrap();
+    let sweep = Arc::new(batch::SettlementBarrier::for_test(3, Duration::from_secs(10)).unwrap());
+    let sweep_member = batch::SweepSettlement::selected(Arc::clone(&sweep), 1, 3).unwrap();
+    let grading = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new((Mutex::new(false), Condvar::new()));
+    let callback = {
+        let grading = Arc::clone(&grading);
+        let observed = Arc::clone(&observed);
+        let case = case.clone();
+        Arc::new(move |phase| {
+            use super::test_support::CampaignSettlementPhase as Phase;
+            if phase == Phase::BeforeGrading {
+                grading.fetch_add(1, Ordering::SeqCst);
+            }
+            if (case == "local" && phase == Phase::LocalBarrier)
+                || (case == "sweep" && phase == Phase::BeforeSweepBarrier)
+            {
+                let (lock, changed) = &*observed;
+                *lock.lock().unwrap() = true;
+                changed.notify_all();
+            }
+        })
+    };
+    let _probe = super::test_support::CampaignSettlementProbeScope::new(root, callback);
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut output = Vec::new();
+            let result = run_admitted_batch(
+                &config_path,
+                config,
+                RunOptions {
+                    mode: Some(tape::Mode::Replay),
+                    cassette: cassette.to_str(),
+                    sweep_settlement: (case == "sweep").then_some(&sweep_member),
+                    ..Default::default()
+                },
+                &admission,
+                &mut output,
+                &Mutex::new(BTreeSet::new()),
+            );
+            (result, output)
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (lock, changed) = &*observed;
+        let seen = lock.lock().unwrap();
+        let (seen, _) = changed
+            .wait_timeout_while(seen, Duration::from_secs(30), |seen| !*seen)
+            .unwrap();
+        assert!(*seen, "replica did not reach target settlement boundary");
+        drop(seen);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let barrier = if case == "local" {
+            admission.settlement()
+        } else {
+            sweep.as_ref()
+        };
+        assert!(
+            barrier.wait_for_arrivals(1, remaining),
+            "replica did not enter target barrier"
+        );
+        assert!(root.join("agent-2").exists(), "peer did not run");
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &std::process::id().to_string()])
+                .status()
+                .unwrap()
+                .success(),
+            "could not interrupt the isolated fixture process"
+        );
+        worker.join().unwrap()
+    });
+    let error = result.0.unwrap_err().to_string();
+    assert!(error.contains("ASB interruption requested"), "{error}");
+    if case == "local" {
+        assert!(
+            error.contains(
+                "ASB interruption requested graceful agent shutdown; owned work was settled"
+            ),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        grading.load(Ordering::SeqCst),
+        0,
+        "grading began after interruption"
+    );
+    for replica in 1..=2 {
+        let pid = std::fs::read_to_string(root.join(format!("agent-{replica}"))).unwrap();
+        assert!(
+            !Path::new("/proc").join(pid.trim()).exists(),
+            "owned agent {replica} survived"
+        );
+    }
+    assert_eq!(std::fs::read(&cassette).unwrap(), original_cassette);
+}
+
 #[test]
 fn single_reused_result_renders_without_provider_project_or_agent_startup() {
     let _disk = crate::disk_space::test_available_mib(100_000);
