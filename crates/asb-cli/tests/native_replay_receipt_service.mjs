@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { brokerRequest } from '../assets/scripts/native-tool-broker.mjs';
+import { encodeSidecar } from '../assets/scripts/native-tool-sidecar.mjs';
+
+const root=mkdtempSync(join(tmpdir(),'asb-receipt-service-'));
+try {
+  const service=fileURLToPath(new URL('../assets/scripts/native-tool-service.mjs',import.meta.url));
+  const program=join(root,'bundle'), archive=join(root,'archive'), sidecar=join(root,'sidecar');
+  const marker=join(root,'marker.sock'), socket=join(root,'broker.sock');
+  const digest=value=>createHash('sha256').update(value).digest('hex');
+  writeFileSync(program,'bundle'); writeFileSync(archive,'archive');
+  writeFileSync(sidecar,encodeSidecar([{ordinal:0,request:{tool:'read'},outcome:{ok:true,value:'value'}}],digest('bundle'),digest('archive'),'opencode'));
+  const server=createServer(client=>client.once('data',()=>client.end('1\n')));
+  await new Promise(resolve=>server.listen(marker,resolve));
+  const fd=Number(process.env.ASB_NATIVE_REPLAY_OBSERVATION_FD);
+  const child=spawn(process.execPath,[service,socket,program,sidecar,archive,marker],{stdio:['pipe','pipe','inherit',fd],env:{...process.env,ASB_NATIVE_REPLAY_OBSERVATION_FD:'3'}});
+  const exited=once(child,'exit');
+  assert.equal((await once(child.stdout,'data'))[0].toString(),'READY\n');
+  assert.equal((await brokerRequest(socket,{op:'invoke',request:{tool:'read'},observation:{call_id:'private-call'}})).value,'value');
+  child.stdin.end('S\n'); assert.equal((await exited)[0],0);
+  await new Promise(resolve=>server.close(resolve));
+  process.stdout.write('READY\n');
+  for await (const ignored of process.stdin) { break; }
+} finally { rmSync(root,{recursive:true,force:true}); }

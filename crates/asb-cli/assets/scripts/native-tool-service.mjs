@@ -1,14 +1,44 @@
 // Adapter-owned recording service, launched as a sibling of the agent by its
 // process owner. Only the owner sends S after agent descendants have stopped.
-import { createReadStream } from 'node:fs';
+import { createReadStream, fstatSync, writeSync, closeSync } from 'node:fs';
 import { chmod, open, readFile, readdir, unlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { NativeToolBroker } from './native-tool-broker.mjs';
 import { sealPendingBroker, replayBroker } from './native-tool-custody.mjs';
 import { replayEffects } from './native-snapshot-boundary.mjs';
+import { createReplayObserver } from './native-replay-observation.mjs';
 
 const [socket, program, target, archive, marker] = process.argv.slice(2);
 const agent = process.env.ASB_NATIVE_TOOL_AGENT || 'continue';
+const observationText = process.env.ASB_NATIVE_REPLAY_OBSERVATION_FD;
+const observationDev = process.env.ASB_NATIVE_REPLAY_OBSERVATION_DEV;
+const observationIno = process.env.ASB_NATIVE_REPLAY_OBSERVATION_INO;
+const observationKey = process.env.ASB_NATIVE_REPLAY_OBSERVATION_KEY;
+const observationFormat = process.env.ASB_NATIVE_REPLAY_OBSERVATION_FORMAT;
+delete process.env.ASB_NATIVE_REPLAY_OBSERVATION_FD;
+delete process.env.ASB_NATIVE_REPLAY_OBSERVATION_DEV;
+delete process.env.ASB_NATIVE_REPLAY_OBSERVATION_INO;
+delete process.env.ASB_NATIVE_REPLAY_OBSERVATION_KEY;
+delete process.env.ASB_NATIVE_REPLAY_OBSERVATION_FORMAT;
+let observationFd;
+try {
+  if (/^[0-9]{1,6}$/.test(observationText || '') && Number(observationText) >= 3 &&
+      /^[0-9]{1,20}$/.test(observationDev || '') && /^[0-9]{1,20}$/.test(observationIno || '')) {
+    const fd = Number(observationText);
+    const state = fstatSync(fd, {bigint:true});
+    if (state.isSocket() && state.dev === BigInt(observationDev) && state.ino === BigInt(observationIno)) observationFd = fd;
+  }
+} catch { /* Optional evidence never changes replay. */ }
+const replayObserver = observationFd === undefined ? undefined : createReplayObserver(agent, observationKey, observationFormat);
+function observeSettledReplay(count) {
+  if (observationFd === undefined) return;
+  try {
+    const frame = replayObserver && Buffer.from(JSON.stringify(replayObserver.finish(count)) + '\n');
+    if (frame && frame.length <= 8192) writeSync(observationFd, frame);
+  } catch { /* Full, closed or unavailable observation channels are ignored. */ }
+  try { closeSync(observationFd); } catch { /* Already closed. */ }
+  observationFd = undefined;
+}
 if (!/^[a-z][a-z0-9-]{0,31}$/.test(agent)) throw new Error('native tool service agent is invalid');
 const mode = process.argv.length === 5 ? 'record' : process.argv.length === 7 ? 'replay' : '';
 if (!socket || !program || !target || !mode || (mode === 'replay' && (!archive || !marker))) throw new Error('Native tool native service configuration is incomplete');
@@ -22,6 +52,7 @@ const snapshotSha256 = mode === 'replay' && archive.startsWith('sha256:') ? arch
 if (mode === 'replay' && !/^[a-f0-9]{64}$/.test(snapshotSha256)) throw new Error('Native tool replay snapshot digest is invalid');
 const broker = mode === 'record' ? new NativeToolBroker('record', [], undefined, {agent}) : replayBroker(await readFile(target), {
   programSha256, workspaceEffectSha256: snapshotSha256, applyEffects: replayEffects(marker, agent), agent,
+  observeReplay: replayObserver && (message => replayObserver.capture(message)),
 });
 await broker.listen(socket);
 if (agent === 'claude-code') await chmod(socket, 0o666);
@@ -72,7 +103,10 @@ try {
     const pending = await sealPendingBroker(broker, { programSha256, agent });
     const file = await open(target, 'wx', 0o600);
     try { await file.writeFile(pending); await file.sync(); } finally { await file.close(); }
-  } else await broker.finish();
+  } else {
+    await broker.finish();
+    observeSettledReplay(broker.session.nextCompletion);
+  }
   if (webService) await webService.finish();
 } catch (error) {
   await broker.abort().catch(() => {});

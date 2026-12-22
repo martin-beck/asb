@@ -75,7 +75,11 @@ export function createOpenCodeNativePlugin({ mode, socket, marker, directory, de
       // JSON Schema entries keep OpenCode's plugin adapter from stripping
       // optional arguments; the definition hook restores the full schema.
       args:Object.fromEntries(Object.keys(properties).map(key => [key, true])),
-      execute: async args => brokerRequest(socket, {op:'invoke', request:request(name, args)}).then(result => result.value),
+      execute: async (args, context) => {
+        let callId;
+        try { if (typeof context?.callID === 'string' && Buffer.byteLength(context.callID, 'utf8') <= 256) callId = context.callID; } catch { /* Missing observation does not affect execution. */ }
+        return brokerRequest(socket, {op:'invoke', request:request(name, args), ...(callId ? {observation:{call_id:callId}} : {})}).then(result => result.value);
+      },
     };
   }
   return {

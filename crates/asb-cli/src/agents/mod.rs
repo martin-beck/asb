@@ -157,6 +157,15 @@ pub(crate) trait AgentAdapter: Sync {
     fn needs_observation_key(&self) -> bool {
         false
     }
+    fn replay_semantic_operations(
+        &self,
+        _frozen: &FrozenArtifacts,
+    ) -> Option<Vec<crate::measurements::turns::SemanticOperation>> {
+        None
+    }
+    fn supports_replay_identity(&self) -> bool {
+        false
+    }
     fn prepare(&self, context: &mut PreparationContext<'_>) -> Result<(), Error>;
     fn prepare_guest_service(
         &self,
@@ -630,6 +639,8 @@ type NativeSnapshotHook = fn(&[u8], &mut std::fs::File, &str) -> Result<(), Erro
 type SnapshotReplayReceiptHook = fn(&FrozenArtifacts) -> Result<Option<bool>, Error>;
 type ToolReplayHook = for<'a> fn(&mut PreparationContext<'a>, TapeContext<'a>) -> Result<(), Error>;
 type CollectionHook = for<'a> fn(&CollectionContext<'a>) -> AgentArtifacts;
+type ReplaySemanticHook =
+    fn(&FrozenArtifacts) -> Option<Vec<crate::measurements::turns::SemanticOperation>>;
 /// An adapter-selected extension which may attach its own bounded replay
 /// evidence to the opaque artifact envelope.  Static dispatch deliberately
 /// does not interpret adapter filenames or replay formats.
@@ -696,6 +707,7 @@ pub(super) struct StaticAdapter {
     native_tool_transport: bool,
     native_snapshot_recording_preferred: bool,
     observation_key: bool,
+    replay_semantic_operations: Option<ReplaySemanticHook>,
     snapshot_replay_settlement: bool,
     snapshot_replay_receipt: Option<SnapshotReplayReceiptHook>,
     guest_service: Option<GuestServiceHook>,
@@ -763,6 +775,7 @@ impl StaticAdapter {
             native_tool_transport: false,
             native_snapshot_recording_preferred: false,
             observation_key: false,
+            replay_semantic_operations: None,
             snapshot_replay_settlement: false,
             snapshot_replay_receipt: None,
             guest_service: None,
@@ -807,6 +820,13 @@ impl StaticAdapter {
     }
     pub(super) const fn with_observation_key(mut self) -> Self {
         self.observation_key = true;
+        self
+    }
+    pub(super) const fn with_replay_semantic_operations(
+        mut self,
+        hook: ReplaySemanticHook,
+    ) -> Self {
+        self.replay_semantic_operations = Some(hook);
         self
     }
     pub(super) const fn with_guest_service(mut self, hook: GuestServiceHook) -> Self {
@@ -1057,6 +1077,16 @@ impl StaticAdapter {
 impl AgentAdapter for StaticAdapter {
     fn needs_observation_key(&self) -> bool {
         self.observation_key
+    }
+    fn replay_semantic_operations(
+        &self,
+        frozen: &FrozenArtifacts,
+    ) -> Option<Vec<crate::measurements::turns::SemanticOperation>> {
+        self.replay_semantic_operations
+            .and_then(|hook| hook(frozen))
+    }
+    fn supports_replay_identity(&self) -> bool {
+        self.replay_semantic_operations.is_some()
     }
     fn bridge_aliases(&self) -> &'static [&'static str] {
         self.bridge_aliases

@@ -149,6 +149,24 @@ the available inputs, not causation or delivery during replay. Exercise the
 privacy and duplicate cases with `cargo test -p asb-cli --lib publisher_links_unique_proxy_ids` and
 `cargo test -p asb-cli --lib pi_join_diagnostics`.
 
+For snapshot native replay with Pi or OpenCode, an optional bounded private
+broker receipt can match a replay dispatch ordinal to one completed semantic
+tool operation by an attempt-local keyed call-ID digest. Only one-to-one
+matches from a complete, non-overflowed receipt are published. Missing IDs,
+duplicate IDs, unavailable receipts, and overflow remain unassigned. Neither
+the call ID, digest, nor key is published in operation events. This link is
+identity correspondence only; it does not attribute kernel collector events
+to a process, tool call, or turn. Persisted relationships are checked against
+the retained semantic operations but cannot reauthenticate the discarded keyed
+comparison. The broker receives the key in its startup environment and deletes
+it on startup; same-user process inspection or inherited startup hooks may see
+it before deletion. The receipt is best effort and is omitted for
+controller-custody snapshots. Run `node crates/asb-cli/tests/native_replay_observation.mjs`,
+`node crates/asb-cli/tests/opencode_native_plugin.mjs`, and
+`cargo test -p asb-cli --lib optional_real_native_replay_service` for offline
+fixtures. They do not establish coverage for installed agent versions or real
+workloads.
+
 The Pi summary extension records an optional bounded semantic marker stream
 from Pi lifecycle callbacks. `agents::adapters::pi::tests::pi_semantic_markers`
 exercises concurrent calls, missing or duplicate events, overflow and privacy

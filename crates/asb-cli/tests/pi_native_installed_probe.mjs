@@ -48,6 +48,8 @@ if (process.argv[2] === 'child') {
   process.stdout.write(JSON.stringify({ turns, completion }) + '\n');
 } else {
   const { NativeToolBroker } = await import(pathToFileURL(join(scripts, 'native-tool-broker.mjs')));
+  const { createReplayObserver } = await import(pathToFileURL(join(scripts, 'native-replay-observation.mjs')));
+  const { createHmac } = await import('node:crypto');
   const root = mkdtempSync(join(tmpdir(), 'asb-pi-real-order-'));
   const marker = join(root, 'marker.sock');
   const effect = join(root, 'effects');
@@ -81,7 +83,10 @@ if (process.argv[2] === 'child') {
   await new Promise(resolve => markerServer.listen(marker, resolve));
   async function run(mode, events = [], id = '') {
     const applied = [];
-    const broker = new NativeToolBroker(mode, events, async event => { applied.push(event.ordinal); });
+    const key = '2a'.repeat(32);
+    const observer = mode === 'replay' ? createReplayObserver('pi', key, 'exact') : undefined;
+    const broker = new NativeToolBroker(mode, events, async event => { applied.push(event.ordinal); },
+      {agent:'pi', observeReplay:observer && (message => observer.capture(message))});
     if (mode === 'record') activeBroker = broker;
     const socket = join(root, `broker-${id || 'record'}.sock`);
     await broker.listen(socket);
@@ -98,7 +103,14 @@ if (process.argv[2] === 'child') {
     try {
       const [code] = await once(child, 'exit');
       assert.equal(code, 0, stderr);
-      return { value: JSON.parse(stdout), recorded: await broker.finish(), applied };
+      const recorded = await broker.finish();
+      const receipt = observer?.finish(events.length);
+      if (receipt) {
+        const digest = value => createHmac('sha256',Buffer.from(key,'hex')).update(value).digest('hex');
+        for (const entry of receipt.entries) assert.equal(entry.digest, digest(events.find(event => event.ordinal === entry.ordinal).request.call_id));
+        assert(!JSON.stringify(receipt).includes(key));
+      }
+      return { value: JSON.parse(stdout), recorded, applied, receipt };
     } catch (error) {
       await broker.abort().catch(() => {});
       throw error;

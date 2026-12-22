@@ -59,6 +59,17 @@ try {
   assert.equal((await brokerRequest(replaySocket,{op:'invoke',request:{tool:'Read'}})).value,'replayed');
   replay.stdin.end('S\n');
   assert.equal((await replayExit)[0],0);
+  {
+    const observed = spawn(process.execPath, [service, join(root,'observed.sock'), program, sidecar, archive, markerPath], {
+      stdio:['pipe','pipe','ignore','pipe'],
+      env:{...process.env, ASB_NATIVE_REPLAY_OBSERVATION_FD:'3', ASB_NATIVE_REPLAY_OBSERVATION_DEV:'0', ASB_NATIVE_REPLAY_OBSERVATION_INO:'0'},
+    });
+    const observationExit = once(observed,'exit');
+    assert.equal((await once(observed.stdout,'data'))[0].toString(),'READY\n');
+    assert.equal((await brokerRequest(join(root,'observed.sock'),{op:'invoke',request:{tool:'Read'}})).value,'replayed');
+    observed.stdin.end('S\n');
+    assert.equal((await observationExit)[0],0, 'a mismatched optional descriptor must not change replay');
+  }
   await new Promise(resolve => marker.close(resolve));
   const byDigest = spawn(process.execPath,[service,join(root,'digest.sock'),program,sidecar,`sha256:${digest('snapshot')}`,markerPath],{stdio:['pipe','pipe','ignore']});
   const digestExit = once(byDigest,'exit');
