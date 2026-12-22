@@ -1307,6 +1307,48 @@ fn traced_principal_completion_quiesces_live_adopted_descendant() {
 }
 
 #[test]
+fn natural_descendants_finish_before_guardian_returns() {
+    let root = root();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(
+        &binary,
+        "/bin/sh",
+        &[
+            "-c".into(),
+            "(sleep 0.2; printf done > child-finished) & exit 0".into(),
+        ],
+    );
+    command.current_dir(&root);
+    let mut gate = Admission::with_natural_descendants(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let principal = gate.start_measured_principal().unwrap();
+    gate.resume_measured_principal(principal).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = gate.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success());
+    assert!(!gate.guardian_failed());
+    assert_eq!(
+        std::fs::read_to_string(root.join("child-finished")).unwrap(),
+        "done"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn measured_principal_stops_before_exec_and_remains_outside_guardian_helpers() {
     let root = root();
     let marker = root.join("principal-pid");
