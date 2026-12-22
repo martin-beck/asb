@@ -286,9 +286,14 @@ fn run(mut options: Options) -> Result<u8, String> {
         if let Err(error) = gate.request_cancel() {
             execution_error = Some(format!("cannot cancel process gate: {error}"));
         }
-    } else {
-        gate.resume_measured_principal(pid)
-            .map_err(|error| error.to_string())?;
+    } else if !gate
+        .resume_measured_principal_when(pid, || !crate::interruption::requested())
+        .map_err(|error| error.to_string())?
+    {
+        interrupted = true;
+        if let Err(error) = gate.request_cancel() {
+            execution_error = Some(format!("cannot cancel process gate: {error}"));
+        }
     }
     let status = loop {
         match gate.try_wait() {
@@ -297,7 +302,16 @@ fn run(mut options: Options) -> Result<u8, String> {
             Err(error) => {
                 execution_error
                     .get_or_insert_with(|| format!("process gate observation failed: {error}"));
-                break gate.stop().ok();
+                break match gate.stop() {
+                    Ok(status) => Some(status),
+                    Err(cleanup) => {
+                        execution_error = Some(format!(
+                            "{}; process gate cleanup failed: {cleanup}",
+                            execution_error.as_deref().unwrap_or("process gate failed")
+                        ));
+                        None
+                    }
+                };
             }
         }
         if !interrupted {
@@ -322,6 +336,27 @@ fn run(mut options: Options) -> Result<u8, String> {
         .refresh_principal_exit()
         .map_err(|error| error.to_string());
     let mut errors = Vec::new();
+    let incomplete_reason = status.is_none().then_some(
+        "Workload quiescence was not confirmed; the process tree may still be running and these observations are incomplete.",
+    );
+    if let Some(reason) = incomplete_reason {
+        let marker = serde_json::json!({"complete": false, "reason": reason});
+        match serde_json::to_vec_pretty(&marker) {
+            Ok(data) => {
+                let result = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(output.join("execution-incomplete.json"))
+                    .and_then(|mut file| file.write_all(&data));
+                if let Err(error) = result {
+                    errors.push(format!("cannot write incomplete execution marker: {error}"));
+                }
+            }
+            Err(error) => errors.push(format!(
+                "cannot encode incomplete execution marker: {error}"
+            )),
+        }
+    }
     for event in [
         LifecycleEvent::AgentExecuteEnd,
         LifecycleEvent::AgentExited,
@@ -335,7 +370,7 @@ fn run(mut options: Options) -> Result<u8, String> {
         errors.push(error);
     }
     for collector in &options.collectors {
-        if let Err(error) = render_report(&measurements, &output, collector) {
+        if let Err(error) = render_report(&measurements, &output, collector, incomplete_reason) {
             errors.push(format!("{collector} report: {error}"));
         }
     }
@@ -410,7 +445,12 @@ fn actor(event: &serde_json::Value) -> Option<(u64, u64)> {
     Some((pid, start))
 }
 
-fn render_report(measurements: &Path, output: &Path, collector: &str) -> Result<(), String> {
+fn render_report(
+    measurements: &Path,
+    output: &Path,
+    collector: &str,
+    incomplete_reason: Option<&str>,
+) -> Result<(), String> {
     let adapter = crate::collectors::find(collector)
         .ok_or_else(|| format!("unsupported standalone collector: {collector}"))?;
     let text = crate::compare::read_collector_evidence(
@@ -491,7 +531,22 @@ fn render_report(measurements: &Path, output: &Path, collector: &str) -> Result<
     let coverage =
         serde_json::to_string_pretty(&analysis["coverage"]).map_err(|error| error.to_string())?;
     let status = analysis["status"].as_str().unwrap_or("unavailable");
-    write!(file, "{}<main class=\"shell\"><h1>{} process observations</h1><p>Captured events only. Shutdown completeness is unproven; observations do not establish policy decisions or syscall outcomes.</p><h2>Coverage</h2><p>Analysis status: {}</p><pre>{}</pre>", crate::compare::HTML_HEAD, crate::compare::escape(collector), crate::compare::escape(status), crate::compare::escape(&coverage)).map_err(|error| error.to_string())?;
+    write!(
+        file,
+        "{}<main class=\"shell\"><h1>{} process observations</h1>",
+        crate::compare::HTML_HEAD,
+        crate::compare::escape(collector)
+    )
+    .map_err(|error| error.to_string())?;
+    if let Some(reason) = incomplete_reason {
+        write!(
+            file,
+            "<p><strong>INCOMPLETE EXECUTION:</strong> {}</p>",
+            crate::compare::escape(reason)
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    write!(file, "<p>Captured events only. Shutdown completeness is unproven; observations do not establish policy decisions or syscall outcomes.</p><h2>Coverage</h2><p>Analysis status: {}</p><pre>{}</pre>", crate::compare::escape(status), crate::compare::escape(&coverage)).map_err(|error| error.to_string())?;
     let mut lines =
         BufReader::new(std::fs::File::open(&sorted).map_err(|error| error.to_string())?).lines();
     for (process, count) in counts {
@@ -607,13 +662,21 @@ mod tests {
             serde_json::to_vec(&analysis).unwrap(),
         )
         .unwrap();
-        render_report(&measurements, &output, "apparmor").unwrap();
+        render_report(
+            &measurements,
+            &output,
+            "apparmor",
+            Some("test <incomplete>"),
+        )
+        .unwrap();
         let html = fs::read_to_string(output.join("apparmor.html")).unwrap();
         assert_eq!(html.matches("Process 7, start boottime").count(), 2);
         assert!(html.contains("2 captured events"));
         assert!(html.contains("&lt;hook&gt;"));
         assert!(html.find("<td>20</td>").unwrap() < html.find("<td>30</td>").unwrap());
         assert!(html.contains("unproven"));
+        assert!(html.contains("INCOMPLETE EXECUTION"));
+        assert!(html.contains("test &lt;incomplete&gt;"));
         fs::remove_dir_all(root).unwrap();
     }
 }

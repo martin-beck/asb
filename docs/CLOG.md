@@ -40,7 +40,9 @@ syscall outcomes, or proof that no other events occurred. In particular,
 collector shutdown does not prove a callback-quiescence boundary. Each report
 includes its collector's coverage and qualification details. Collector streams
 are bounded; quota, integrity, or processing failures retain raw evidence and
-cause a nonzero exit. `ASB_APPARMOR_CAPTURE_MIB` controls the AppArmor capture
+cause a nonzero exit. If workload quiescence cannot be confirmed, the run also
+writes `execution-incomplete.json` and prominently marks any generated HTML as
+incomplete; descendants may still be running. `ASB_APPARMOR_CAPTURE_MIB` controls the AppArmor capture
 quota; its preflight also requires space for bounded detail and report work.
 
 On a disposable host where both collectors are available, the opt-in end-to-end

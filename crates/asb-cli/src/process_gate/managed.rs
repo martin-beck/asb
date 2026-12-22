@@ -77,6 +77,18 @@ impl<'a> Admission<'a> {
         let mut admission = Self::with_measured_principal_control(validated)?;
         admission.role = "natural-descendants";
         admission.command.env(super::NATURAL_DESCENDANTS, "1");
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            admission.command.pre_exec(|| {
+                let mut signals = std::mem::zeroed::<libc::sigset_t>();
+                libc::sigemptyset(&mut signals);
+                libc::sigaddset(&mut signals, libc::SIGTERM);
+                if libc::sigprocmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         Ok(admission)
     }
 
@@ -246,12 +258,13 @@ impl ManagedGate {
     /// Resume the guardian, then wait for its exact direct principal to stop
     /// before exec. The caller may attach collectors and externally resume it.
     pub(crate) fn start_measured_principal(&mut self) -> io::Result<u32> {
-        self.resume()?;
+        self.wait_stopped()?;
         if self.role == "natural-descendants" && !self.receiver.natural_supported {
             return Err(io::Error::other(
                 "runtime gate does not support natural descendant observation",
             ));
         }
+        self.resume()?;
         let deadline = Instant::now() + MEASURED_PRINCIPAL_STARTUP;
         loop {
             let gate = self.id();
@@ -302,6 +315,15 @@ impl ManagedGate {
     /// Resume only this guardian's proven stopped principal, using a pidfd so
     /// an exit/PID-reuse race cannot signal an unrelated process.
     pub(crate) fn resume_measured_principal(&mut self, pid: u32) -> io::Result<()> {
+        self.resume_measured_principal_when(pid, || true)
+            .map(|_| ())
+    }
+
+    pub(crate) fn resume_measured_principal_when(
+        &mut self,
+        pid: u32,
+        continue_operation: impl FnOnce() -> bool,
+    ) -> io::Result<bool> {
         use std::os::fd::{FromRawFd, OwnedFd};
         let gate = self.id();
         let control = self
@@ -333,6 +355,9 @@ impl ManagedGate {
                 "measured principal is not stopped under its owned guardian",
             ));
         }
+        if !continue_operation() {
+            return Ok(false);
+        }
         if unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
@@ -345,7 +370,7 @@ impl ManagedGate {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Establish current-ABI custody without admitting the application. This
@@ -512,7 +537,13 @@ impl ManagedGate {
     pub(crate) fn refresh_principal_exit(
         &mut self,
     ) -> io::Result<Option<super::control::PrincipalExit>> {
-        let id = self.id();
+        let id = self
+            .child
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::other("gate retained in wait-only custody; principal exit unavailable")
+            })?
+            .id();
         if let Some(control) = self.control.as_mut() {
             control.poll(id)?;
             return Ok(control.exited);

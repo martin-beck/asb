@@ -814,6 +814,12 @@ fn startup_poll_error_transfers_real_child_custody_without_resuming_it() {
         "{error}"
     );
     assert!(gate.child.is_none());
+    assert!(
+        gate.refresh_principal_exit()
+            .unwrap_err()
+            .to_string()
+            .contains("wait-only custody")
+    );
     drop(gate);
     scope.wait_finished();
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
@@ -1303,6 +1309,61 @@ fn traced_principal_completion_quiesces_live_adopted_descendant() {
     );
     drop(gate);
     scope.wait_finished();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn natural_gate_rejects_old_capability_before_resume() {
+    let root = root();
+    let launcher = root.join("old-natural.py");
+    let marker = root.join("must-not-run");
+    let reaped = root.join("watchdog-reaped");
+    crate::write_test_file(&root, &launcher, format!("#!/usr/bin/python3\nimport os,signal,socket,struct,time\ns=socket.socket(fileno=int(os.environ['ASB_GATE_RECEIPT_FD']))\nc=socket.socket(fileno=int(os.environ['ASB_GATE_CONTROL_FD']))\nwatcher=os.fork()\nif not watcher:\n while True: time.sleep(1)\ncancelled=False\ndef cancel(*args):\n global cancelled\n cancelled=True\nsignal.signal(signal.SIGTERM,cancel)\ns.sendall(b'ASBGATE2'+bytes([1,0,0,0])+struct.pack('<I',os.getpid()))\nc.sendall(b'ASBCTRL1'+bytes([1,0,0,0])+struct.pack('<I',os.getpid()))\nos.kill(os.getpid(),signal.SIGSTOP)\nif not cancelled: open({:?},'w').write('resumed')\nos.kill(watcher,signal.SIGKILL)\nos.waitpid(watcher,0)\nopen({:?},'w').write('reaped')\ns.sendall(b'ASBGATE2'+bytes([2,0,0,0])+struct.pack('<I',os.getpid()))\n", marker.to_str().unwrap(), reaped.to_str().unwrap())).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut command, route) = command(&launcher, "/bin/true", &[]);
+    let mut gate = Admission::with_natural_descendants(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    assert!(
+        gate.start_measured_principal()
+            .unwrap_err()
+            .to_string()
+            .contains("does not support")
+    );
+    assert!(!marker.exists());
+    gate.stop().unwrap();
+    assert!(!marker.exists());
+    assert!(reaped.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn measured_principal_release_can_be_cancelled_after_validation() {
+    let root = root();
+    let marker = root.join("must-not-run");
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(
+        &binary,
+        "/bin/sh",
+        &["-c".into(), "printf unsafe > must-not-run".into()],
+    );
+    command.current_dir(&root);
+    let mut gate = Admission::with_natural_descendants(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let pid = gate.start_measured_principal().unwrap();
+    assert!(!gate.resume_measured_principal_when(pid, || false).unwrap());
+    gate.request_cancel().unwrap();
+    gate.stop().unwrap();
+    assert!(!marker.exists());
     std::fs::remove_dir_all(root).unwrap();
 }
 
