@@ -45,6 +45,15 @@ the collectors' clock. Other Bun runtime layouts are not yet qualified.
 
 ## Shared temporal accounting
 
+New AppArmor and Landlock captures record whether the reader's final
+nonblocking ring poll consumed no records after link-detach was attempted. The
+analysis field `terminal_ring_poll_zero` is `true` for that observed outcome
+and `null` for older captures without the receipt. An unsuccessful terminal
+poll or loss still invalidates the capture. A zero poll does not prove that the
+ring was empty: uncommitted records or absent wakeups can hide pending work.
+This narrow reader observation does not establish callback quiescence, exclude later submissions, or qualify
+`reader_drained` or complete coverage.
+
 Pi and OpenCode use the same validated, half-open raw turn timeline for
 AppArmor and Landlock report comparisons. A retained interval wholly inside
 a raw turn has a temporal turn association. An interval crossing even one

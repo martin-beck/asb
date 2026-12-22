@@ -96,11 +96,20 @@ pub(crate) const DETAIL_MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const DETAIL_MAX_PAGES: usize = (protocol::MAX_BYTES / 112).div_ceil(DETAIL_PAGE_EVENTS);
 pub(crate) const DETAIL_MAX_BYTES: usize = DETAIL_MAX_PAGES * DETAIL_MAX_PAGE_BYTES;
 
+#[cfg(test)]
 pub(crate) fn verify_report_details(
     directory: &Path,
     manifest: &serde_json::Value,
 ) -> Result<bool, String> {
     detail::verify_report(directory, manifest, &hooks()?)
+}
+
+pub(crate) fn verify_report_details_with_analysis(
+    directory: &Path,
+    manifest: &serde_json::Value,
+    analysis: &serde_json::Value,
+) -> Result<bool, String> {
+    detail::verify_report_with_analysis(directory, manifest, &hooks()?, Some(analysis))
 }
 
 pub(crate) struct AppArmorCollector;
@@ -703,6 +712,7 @@ impl CollectorAdapter for AppArmorCollector {
                 "scope":"calls executed by verified agent process tree","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
                 "coverage":{"linux_release":"7.3.8","inventory_hooks":inventory.len(),
                     "attached_hook_and_audit_receipts":stream.receipts.len(),"transport_losses":stream.losses,
+                    "terminal_ring_poll_zero":stream.terminal_ring_poll_zero,
                     "admission_precedes_execution":state.attached,"kernel_clock_proven":state.root_clock.is_some(),"reader_drained":false,
                     "shutdown_scope":"Probes detach sequentially without a proven callback-quiescence barrier; observations at shutdown may be missing.",
                     "active_lsm":"apparmor", "coverage_scope":"calls in admitted task context only; asynchronous object cleanup is not proven",

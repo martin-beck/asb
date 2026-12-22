@@ -1,6 +1,6 @@
 /*
- * AppArmor binary protocol v6, little-endian (Linux host endianness required).
- * Header, 32 bytes: magic u32=0x41534c4c, version u16=6, kind u16,
+ * AppArmor binary protocol v7, little-endian (Linux host endianness required).
+ * Header, 32 bytes: magic u32=0x41534c4c, version u16=7, kind u16,
  * total length u32, stream u32=0, sequence u64, CLOCK_MONOTONIC ns u64.
  * Kinds: 1 READY (no body), 2 EVENT (96 hook / 648 audit), 3 FINAL (48), 4 RECEIPT (8), 5 FORK (56).
  * Event bodies append task and process-leader start_boottime in nanoseconds after
@@ -20,10 +20,13 @@
  * Hashes are only candidate identifiers, NOT literal rule text or proof of
  * complete rule generation. Audit attempts are NOT mediation verdicts.
  * FINAL: six u64 at offsets 0,8,16,24,32,40: ring drops, correlation
- * overflows, unmatched entries, lifecycle gaps, reader truncations, zero.
+ * overflows, unmatched entries, lifecycle gaps, reader truncations, drain
+ * outcome (1=final nonblocking ring poll consumed no records; 2=unavailable or
+ * failed). This is not a callback-quiescence or capture-completeness proof.
  * RECEIPT: hook_id u16, status u8 (1 attached, 2 missing, 3 attach failed,
  * 4 load rejected), five zero bytes. Exactly 82 receipts follow READY.
- * Any non-attached status or nonzero final integrity invalidates evidence.
+ * Any non-attached status or nonzero first-five final integrity counters
+ * invalidates evidence; the drain outcome is checked separately.
  * All events are monotonic entry/return pairs; no audit text timestamps.
  */
 #include <errno.h>
@@ -86,7 +89,7 @@ static int emit_to(FILE *output, uint16_t kind, const void *body, uint32_t size)
 {
     uint64_t stamp = now();
     if (!stamp) return -1;
-    struct header h = { 0x41534c4cU, 6, kind, sizeof(h) + size, 0, ++sequence, stamp };
+    struct header h = { 0x41534c4cU, 7, kind, sizeof(h) + size, 0, ++sequence, stamp };
     return fwrite(&h, sizeof(h), 1, output) == 1 && (!size || fwrite(body, size, 1, output) == 1)
         && !ferror(output)
         ? 0 : -1;
@@ -452,15 +455,19 @@ static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buf
 static struct final settle(struct instance *in)
 {
     struct final total = {};
+    total.reserved = 2;
     detach(in);
     if (in->ring) {
         int polled = drain_ring(in->ring, ring_buffer__poll);
         if (polled < 0) { failure("final ring drain", polled); reader_errors++; }
+        else if (polled == 0) total.reserved = 1;
     }
     if (in->obj) {
         uint32_t zero = 0;
         struct bpf_map *map = bpf_object__find_map_by_name(in->obj, "integrity");
+        uint64_t drain_outcome = total.reserved;
         if (!map || bpf_map_lookup_elem(bpf_map__fd(map), &zero, &total)) reader_errors++;
+        total.reserved = drain_outcome;
         const char *names[] = { "inflight", "depths", "admitted_tasks" };
         for (size_t i = 0; i < 3; i++) {
             uint64_t remaining = i == 2 ? admitted_remainder(in)

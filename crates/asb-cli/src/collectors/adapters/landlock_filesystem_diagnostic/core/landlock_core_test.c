@@ -26,6 +26,8 @@ int main(void) {
   check_drain(success, 4, 0);
   check_drain(interrupted, 4, -EINTR);
   check_drain(failed, 2, -EIO);
+  struct final terminal = { .drain_outcome = 1 };
+  assert(sizeof(terminal) == 56 && terminal.drain_outcome == 1);
   int channel[2];
   assert(pipe(channel) == 0);
   pid_t child = fork();

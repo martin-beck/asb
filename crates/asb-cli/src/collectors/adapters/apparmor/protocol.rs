@@ -66,6 +66,7 @@ pub(super) struct Stream {
     pub forks: Vec<Fork>,
     pub receipts: BTreeMap<u16, u8>,
     pub losses: [u64; 5],
+    pub terminal_ring_poll_zero: Option<bool>,
     pub total_events: u64,
     pub hook_counts: BTreeMap<u16, u64>,
 }
@@ -109,7 +110,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     }
     let version = number(prefix, 4, 2);
     if number(prefix, 0, 4) != 0x4153_4c4c
-        || !matches!(version, 4..=6)
+        || !matches!(version, 4..=7)
         || number(prefix, 6, 2) != 1
         || number(prefix, 8, 4) != HEADER as u64
         || number(prefix, 12, 4) != 0
@@ -173,6 +174,7 @@ pub(super) fn decode_reader_events(
     let mut events = Vec::new();
     let mut forks = Vec::new();
     let mut losses = None;
+    let mut terminal_ring_poll_zero = None;
     let mut total_events = 0u64;
     let mut hook_counts = BTreeMap::<u16, u64>::new();
     loop {
@@ -199,7 +201,7 @@ pub(super) fn decode_reader_events(
                 (kind, length),
                 (1, 32) | (2, 120) | (2, 672) | (3, 80) | (4, 40) | (5, 88)
             ),
-            6 => matches!(
+            6 | 7 => matches!(
                 (kind, length),
                 (1, 32) | (2, 128) | (2, 680) | (3, 80) | (4, 40) | (5, 88)
             ),
@@ -253,12 +255,12 @@ pub(super) fn decode_reader_events(
                     || (id == 0
                         && length
                             != match frame_version {
-                                6 => 680,
+                                6 | 7 => 680,
                                 5 => 672,
                                 _ => 664,
                             })
                     || (id != 0 && frame_version == 5 && length != 120)
-                    || (id != 0 && frame_version == 6 && length != 128)
+                    || (id != 0 && frame_version >= 6 && length != 128)
                     || !receipts.contains_key(&id)
                     || operation != u16::from(id == 0)
                     || flags & !63 != 0
@@ -276,10 +278,10 @@ pub(super) fn decode_reader_events(
                     || (frame_version >= 5
                         && number(
                             body,
-                            body.len() - if frame_version == 6 { 16 } else { 8 },
+                            body.len() - if frame_version >= 6 { 16 } else { 8 },
                             8,
                         ) == 0)
-                    || (frame_version == 6 && number(body, body.len() - 8, 8) == 0)
+                    || (frame_version >= 6 && number(body, body.len() - 8, 8) == 0)
                     || entry_ns == 0
                     || exit_ns < entry_ns
                     || number(body, 44, 4) != 0
@@ -330,11 +332,11 @@ pub(super) fn decode_reader_events(
                     start_boottime_ns: (frame_version >= 5).then(|| {
                         number(
                             body,
-                            body.len() - if frame_version == 6 { 16 } else { 8 },
+                            body.len() - if frame_version >= 6 { 16 } else { 8 },
                             8,
                         )
                     }),
-                    process_start_boottime_ns: (frame_version == 6)
+                    process_start_boottime_ns: (frame_version >= 6)
                         .then(|| number(body, body.len() - 8, 8)),
                     entry_ns,
                     exit_ns,
@@ -385,14 +387,20 @@ pub(super) fn decode_reader_events(
                 forks.push(fork);
             }
             3 if sequence > 83 && losses.is_none() => {
-                if number(body, 40, 8) != 0 {
-                    return Err("reserved AppArmor loss counter is nonzero".into());
-                }
+                terminal_ring_poll_zero = match (frame_version, number(body, 40, 8)) {
+                    (4..=6, 0) => None,
+                    (7, 1) => Some(true),
+                    (7, 2) => Some(false),
+                    _ => return Err("invalid AppArmor terminal ring poll receipt".into()),
+                };
                 let counters: [u64; 5] = std::array::from_fn(|i| number(body, i * 8, 8));
                 if counters.iter().any(|value| *value != 0) {
                     return Err(format!(
                         "AppArmor transport or lifecycle losses: {counters:?}"
                     ));
+                }
+                if terminal_ring_poll_zero == Some(false) {
+                    return Err("AppArmor terminal ring poll did not complete".into());
                 }
                 losses = Some(counters);
             }
@@ -411,6 +419,7 @@ pub(super) fn decode_reader_events(
         forks,
         receipts,
         losses: losses.unwrap(),
+        terminal_ring_poll_zero,
         total_events,
         hook_counts,
     })
@@ -504,6 +513,36 @@ mod tests {
     #[test]
     fn complete_empty_stream() {
         assert_eq!(decode(&complete()).unwrap().receipts.len(), 82);
+    }
+
+    #[test]
+    fn terminal_ring_poll_is_versioned_and_never_accepts_failure_as_empty() {
+        for version in 4..=6 {
+            assert_eq!(
+                decode(&complete_version(version))
+                    .unwrap()
+                    .terminal_ring_poll_zero,
+                None
+            );
+        }
+        let mut bytes = complete_version(7);
+        let outcome = bytes.len() - 8;
+        assert!(decode(&bytes).is_err());
+        bytes[outcome] = 1;
+        assert_eq!(decode(&bytes).unwrap().terminal_ring_poll_zero, Some(true));
+        assert!(ready(&bytes).unwrap());
+        bytes.extend(versioned_frame(7, 3, 85, &[0; 48]));
+        assert!(decode(&bytes).is_err());
+        bytes.truncate(bytes.len() - 80);
+        bytes[outcome] = 2;
+        assert!(decode(&bytes).is_err());
+        bytes[outcome] = 3;
+        assert!(decode(&bytes).is_err());
+        bytes[outcome] = 1;
+        bytes[outcome - 8] = 1;
+        assert!(decode(&bytes).is_err());
+        bytes.truncate(bytes.len() - 1);
+        assert!(decode(&bytes).is_err());
     }
 
     #[test]

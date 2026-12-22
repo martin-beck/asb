@@ -300,6 +300,17 @@ mod tests {
         let receipt = super::build_receipt(&root).unwrap();
         crate::evidence::write_json(&root.join("build-receipt.json"), &receipt).unwrap();
         assert!(super::require_current_sources(&root).is_ok());
+        fs::write(
+            root.join("source/landlock_core.c"),
+            super::HELPER_SOURCE.replace("#define VERSION 4U", "#define VERSION 3U"),
+        )
+        .unwrap();
+        assert!(
+            super::require_current_sources(&root)
+                .unwrap_err()
+                .contains("asb tool install landlock-core")
+        );
+        fs::write(root.join("source/landlock_core.c"), super::HELPER_SOURCE).unwrap();
         fs::write(root.join("landlock_core.bpf.o"), b"different object").unwrap();
         assert!(super::require_current_sources(&root).is_err());
         fs::write(root.join("landlock_core.bpf.o"), b"old object").unwrap();

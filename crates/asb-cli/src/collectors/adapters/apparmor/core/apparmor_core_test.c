@@ -167,7 +167,7 @@ static void check_buffered_burst(void)
         assert(receive(NULL, i % 2 ? &audit : &hook, sizeof(hook)) == 0);
         if (i % 100 == 0) assert(receive(NULL, &forked, sizeof(forked)) == 0);
     }
-    struct final final = {};
+    struct final final = { .reserved = 1 };
     assert(emit(3, &final, sizeof(final)) == 0 && fflush(stdout) == 0);
     assert(fseek(capture, 0, SEEK_END) == 0);
     long length = ftell(capture);
@@ -180,7 +180,7 @@ static void check_buffered_burst(void)
         assert((size_t)length - pos >= sizeof(struct header));
         struct header header;
         memcpy(&header, data + pos, sizeof(header));
-        assert(header.magic == 0x41534c4cU && header.version == 6 && header.sequence == expected++);
+        assert(header.magic == 0x41534c4cU && header.version == 7 && header.sequence == expected++);
         assert(header.length >= sizeof(header) && header.length <= (size_t)length - pos);
         if (header.kind == 2) {
             uint16_t id;
@@ -191,6 +191,11 @@ static void check_buffered_burst(void)
             assert(generation == hook.process_start_boottime_ns);
             memcpy(&generation, data + pos + header.length - 2 * sizeof(generation), sizeof(generation));
             assert(generation == hook.start_boottime_ns);
+        } else if (header.kind == 3) {
+            struct final decoded;
+            assert(header.length == sizeof(header) + sizeof(decoded));
+            memcpy(&decoded, data + pos + sizeof(header), sizeof(decoded));
+            assert(decoded.reserved == 1);
         } else if (header.kind == 5) {
             struct fork_event decoded;
             assert(header.length == sizeof(header) + sizeof(decoded));
