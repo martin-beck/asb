@@ -53,6 +53,7 @@ struct file_owner {
     __u64 start_ticks;
     __u64 registered_ns;
     __u64 start_boottime_ns;
+    __u64 process_start_boottime_ns;
     __u64 sequence;
     __u64 delivery_high_water_ns;
 };
@@ -90,6 +91,7 @@ struct pending {
     __u64 actor_start_ticks;
     __u64 values[4];
     __u64 actor_start_boottime_ns;
+    __u64 actor_process_start_boottime_ns;
     __u64 delivery_start_boottime_ns;
     __u64 owner_file_key;
     __u64 owner_sequence;
@@ -108,6 +110,7 @@ struct event {
     __u32 reserved;
     __u64 values[4];
     __u64 start_boottime_ns;
+    __u64 process_start_boottime_ns;
 };
 struct integrity {
     __u64 ring_drops;
@@ -247,8 +250,9 @@ static __always_inline int enter_hook(__u16 hook_id, __u16 operation, __u64 valu
     pending.operation = operation;
     pending.actor_start_ticks = identity.start_ticks;
     pending.actor_start_boottime_ns = BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime);
+    pending.actor_process_start_boottime_ns = BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), group_leader, start_boottime);
     pending.delivery_start_boottime_ns = pending.actor_start_boottime_ns;
-    if (!pending.actor_start_boottime_ns) {
+    if (!pending.actor_start_boottime_ns || !pending.actor_process_start_boottime_ns) {
         lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH);
         bpf_map_delete_elem(&depths, &depth_key);
         return 0;
@@ -310,6 +314,7 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
             record->pad = 0;
             record->start_ticks = pending->actor_start_ticks;
             record->start_boottime_ns = pending->actor_start_boottime_ns;
+            record->process_start_boottime_ns = pending->actor_process_start_boottime_ns;
             record->entry_ns = pending->entry_ns;
             record->exit_ns = bpf_ktime_get_ns();
             record->operation = pending->operation;
@@ -362,6 +367,7 @@ static __always_inline int enter_async_signal(struct task_struct *target,
         pending.tid = owner->tid;
         pending.actor_start_ticks = owner->start_ticks;
         pending.actor_start_boottime_ns = owner->start_boottime_ns;
+        pending.actor_process_start_boottime_ns = owner->process_start_boottime_ns;
         pending.values[1] = owner->registered_ns;
         pending.owner_sequence = owner->sequence;
     }
@@ -370,7 +376,7 @@ static __always_inline int enter_async_signal(struct task_struct *target,
     if (raced) { lifecycle_failure(LIFECYCLE_OWNER_RACE); return 0; }
     if (!pending.pid) return 0;
     pending.delivery_start_boottime_ns = BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime);
-    if (!pending.delivery_start_boottime_ns || !pending.actor_start_boottime_ns) {
+    if (!pending.delivery_start_boottime_ns || !pending.actor_start_boottime_ns || !pending.actor_process_start_boottime_ns) {
         lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH); return 0;
     }
     pending.owner_file_key = file_key;
@@ -457,6 +463,7 @@ static __always_inline int exit_async_signal(__s16 outcome)
             record->pad = 0;
             record->start_ticks = pending->actor_start_ticks;
             record->start_boottime_ns = pending->actor_start_boottime_ns;
+            record->process_start_boottime_ns = pending->actor_process_start_boottime_ns;
             record->entry_ns = pending->entry_ns;
             record->exit_ns = bpf_ktime_get_ns();
             record->operation = pending->operation;
@@ -493,12 +500,12 @@ static __always_inline void release_task(struct task_struct *task)
         return;
     start_ticks = task_start_ticks(task);
     if (!start_ticks || identity->tgid != tgid || identity->start_ticks != start_ticks) {
+        /* The slot identity differs; leave it untouched and invalidate capture. */
         stats = receipt();
         if (stats) {
             __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
             __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_IDENTITY_MISMATCH);
         }
-        bpf_map_delete_elem(&admitted_tasks, &tid);
         return;
     }
     /* Bounded cleanup makes task exit a settlement boundary, not a map leak. */
@@ -547,7 +554,7 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
                 __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MISSING_START);
             }
-        } else if (bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_ANY)) {
+        } else if (bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_NOEXIST)) {
             struct integrity *stats = receipt();
             if (stats) {
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
@@ -737,6 +744,7 @@ int BPF_PROG(landlock_file_owner_register, struct file *file)
     __u64 key = (__u64)file;
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u64 generation = BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime);
+    __u64 process_generation = BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), group_leader, start_boottime);
     __u64 registered = bpf_ktime_get_ns();
     __u32 admitted = admitted_current(&identity), ambiguous;
     if (!file) return 0;
@@ -752,14 +760,15 @@ int BPF_PROG(landlock_file_owner_register, struct file *file)
         || (owner->delivery_high_water_ns && registered <= owner->delivery_high_water_ns);
     owner->active++;
     owner->sequence++;
-    owner->pid = admitted && generation ? identity.tgid : 0;
+    owner->pid = admitted && generation && process_generation ? identity.tgid : 0;
     owner->tid = (__u32)pid_tgid;
     owner->start_ticks = identity.start_ticks;
     owner->start_boottime_ns = generation;
+    owner->process_start_boottime_ns = process_generation;
     owner->registered_ns = registered;
     bpf_spin_unlock(&owner->lock);
     if (ambiguous) lifecycle_failure(LIFECYCLE_OWNER_RACE);
-    if (admitted && !generation) lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH);
+    if (admitted && (!generation || !process_generation)) lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH);
     return 0;
 }
 

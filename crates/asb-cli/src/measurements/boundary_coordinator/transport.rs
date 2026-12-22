@@ -637,7 +637,11 @@ impl<'a> Driver<'a> {
                 }
             }
         }
-        self.coordinator.status()
+        let status = self.coordinator.status();
+        if status == Status::Ready {
+            self.pending_deadline = None;
+        }
+        status
     }
 }
 
@@ -998,6 +1002,25 @@ pub(super) mod tests {
         b.write_all(&encode(end, Message::Observed)).unwrap();
         assert_eq!(driver.drive(), Status::Ready);
         assert_eq!(driver.coordinator.finish(), Status::Finished);
+    }
+
+    #[test]
+    fn ready_clears_previous_deadline_and_late_receipt_is_still_rejected() {
+        let (mut driver, mut a, mut b, _cancel) = setup();
+        let begin = boundary(1, 1, BoundaryKind::Begin);
+        request(&mut driver, &mut a, &mut b, begin);
+        driver.pending_deadline = Some(Instant::now() + Duration::from_millis(100));
+        a.write_all(&encode(begin, Message::Observed)).unwrap();
+        b.write_all(&encode(begin, Message::Observed)).unwrap();
+        while matches!(driver.drive(), Status::Pending { .. }) {}
+        assert_eq!(driver.coordinator.status(), Status::Ready);
+        assert!(driver.pending_deadline.is_none());
+        std::thread::sleep(Duration::from_millis(120));
+        a.write_all(&encode(begin, Message::Observed)).unwrap();
+        assert_eq!(
+            driver.drive(),
+            Status::Unavailable(Unavailable::UnexpectedReceipt)
+        );
     }
 
     #[cfg(target_os = "linux")]

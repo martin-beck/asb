@@ -12,6 +12,59 @@ const MAX_DETAIL_BYTES: usize = super::DETAIL_MAX_BYTES;
 const MAX_PAGE_BYTES: usize = super::DETAIL_MAX_PAGE_BYTES;
 const DETAIL_DIR: &str = "apparmor-event-details";
 
+pub(super) fn visit_pages(
+    directory: &Path,
+    manifest: &Value,
+    mut visit: impl FnMut(&[Value]) -> Result<(), String>,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    if manifest["schema_version"] != 1 || manifest["directory"] != DETAIL_DIR {
+        return Err("invalid AppArmor page manifest".into());
+    }
+    let pages = manifest["pages"]
+        .as_array()
+        .ok_or("AppArmor pages missing")?;
+    if pages.len() > MAX_PAGES {
+        return Err("AppArmor page count exceeds its bound".into());
+    }
+    let mut total_bytes = 0usize;
+    let mut total_events = 0u64;
+    for (index, page) in pages.iter().enumerate() {
+        let filename = format!("page-{:05}.json", index + 1);
+        if page["file"] != filename {
+            return Err("AppArmor page name or order mismatch".into());
+        }
+        let text =
+            crate::compare::read_apparmor_detail_page(&directory.join(DETAIL_DIR), &filename)
+                .map_err(|error| error.to_string())?;
+        total_bytes = check_page_limits(index, total_bytes, text.len())?;
+        if page["sha256"].as_str()
+            != Some(format!("{:x}", Sha256::digest(text.as_bytes())).as_str())
+        {
+            return Err("AppArmor page checksum mismatch".into());
+        }
+        let document: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        let entries = document["events"]
+            .as_array()
+            .ok_or("AppArmor page events missing")?;
+        if document["schema_version"] != 1
+            || entries.is_empty()
+            || entries.len() > PAGE_EVENTS
+            || page["count"].as_u64() != Some(entries.len() as u64)
+        {
+            return Err("AppArmor page count or schema mismatch".into());
+        }
+        total_events += entries.len() as u64;
+        visit(entries)?;
+    }
+    if manifest["events"].as_u64() != Some(total_events)
+        || manifest["detail_bytes"].as_u64() != Some(total_bytes as u64)
+    {
+        return Err("AppArmor page totals mismatch".into());
+    }
+    Ok(())
+}
+
 fn check_page_limits(pages: usize, total_bytes: usize, next_bytes: usize) -> Result<usize, String> {
     if next_bytes > MAX_PAGE_BYTES {
         return Err("AppArmor event detail page exceeds the 2 MiB page bound; preserve raw capture and partial pages".into());
@@ -547,12 +600,6 @@ pub(super) fn attribute_existing(
 ) -> Result<Value, String> {
     use sha2::{Digest, Sha256};
     let attribution = AttributionIndex::new(boundaries, clock)?;
-    let pages = manifest["pages"]
-        .as_array()
-        .ok_or("AppArmor detail page manifest is malformed")?;
-    if pages.len() > MAX_PAGES {
-        return Err("AppArmor detail page count exceeds its bound".into());
-    }
     let mut rewritten = Vec::new();
     let staging_dir = directory.join("apparmor-attributed-event-details");
     std::fs::create_dir(&staging_dir).map_err(|error| format!("cannot create attributed AppArmor detail directory: {error}; preserve existing evidence"))?;
@@ -561,25 +608,14 @@ pub(super) fn attribute_existing(
     let mut audit_total = 0u64;
     let mut total_bytes = 0usize;
     let mut total_events = 0u64;
-    for (index, page) in pages.iter().enumerate() {
+    visit_pages(directory, manifest, |source_events| {
+        let index = rewritten.len();
         let expected = format!("page-{:05}.json", index + 1);
-        if page["file"] != expected {
-            return Err("AppArmor detail page name mismatch".into());
-        }
-        let text =
-            crate::compare::read_apparmor_detail_page(&directory.join(DETAIL_DIR), &expected)
-                .map_err(|error| error.to_string())?;
-        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
-        if page["sha256"].as_str() != Some(digest.as_str()) {
-            return Err("AppArmor detail page checksum mismatch".into());
-        }
-        let mut document: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        let mut document = json!({"schema_version": 1, "events": source_events});
         let events = document["events"]
             .as_array_mut()
             .ok_or("AppArmor detail page events missing")?;
-        if events.len() > PAGE_EVENTS || page["count"].as_u64() != Some(events.len() as u64) {
-            return Err("AppArmor detail page event count mismatch".into());
-        }
+        let count = events.len();
         total_events += events.len() as u64;
         for event in events {
             let start = event["entry_kernel_ns"]
@@ -608,8 +644,9 @@ pub(super) fn attribute_existing(
         let encoded = crate::evidence::json_bytes(&document)?;
         total_bytes = check_page_limits(index, total_bytes, encoded.len())?;
         crate::evidence::write_prepared_json(&staging_dir.join(&expected), &encoded)?;
-        rewritten.push(json!({"file":expected,"count":page["count"],"sha256":format!("{:x}",Sha256::digest(&encoded))}));
-    }
+        rewritten.push(json!({"file":expected,"count":count,"sha256":format!("{:x}",Sha256::digest(&encoded))}));
+        Ok(())
+    })?;
     if manifest["events"].as_u64() != Some(total_events) {
         return Err("AppArmor detail event count mismatch".into());
     }
@@ -830,6 +867,7 @@ mod tests {
             tid: 5,
             start_ticks: 6,
             start_boottime_ns: None,
+            process_start_boottime_ns: None,
             entry_ns: start,
             exit_ns: end,
             operation: 0,

@@ -57,8 +57,16 @@ pub(crate) fn read_apparmor_evidence(
     name: &str,
     limit: u64,
 ) -> Result<Vec<u8>, String> {
+    read_collector_evidence(directory, name, limit)
+}
+
+pub(crate) fn read_collector_evidence(
+    directory: &Path,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
     let text =
-        read_text_limit_with_policy(&directory.join(name), "AppArmor turn evidence", limit, true)
+        read_text_limit_with_policy(&directory.join(name), "collector evidence", limit, true)
             .map_err(|error| error.to_string())?;
     Ok(text.into_bytes())
 }
@@ -2047,7 +2055,7 @@ pub(super) fn load_collectors(
         documents.insert(
             "landlock-effective-qualification".into(),
             serde_json::json!({"status":if status == "raw-capture-unavailable" {"unavailable"} else {"observed-incomplete"},
-                "reason":if status == "raw-capture-unavailable" {"retained raw capture is unavailable for reconciliation"} else if !verification.classification_complete {"raw SIGIO classification is unqualified; shutdown callback quiescence is also unproven"} else {"shutdown callback quiescence has no independently verifiable witness"},
+                "reason":if status == "raw-capture-unavailable" {"retained raw capture is unavailable for reconciliation"} else if !verification.classification_complete {"some captured operations are unclassified or unqualified; shutdown callback quiescence is also unproven"} else {"shutdown callback quiescence has no independently verifiable witness"},
                 "classification_complete":verification.classification_complete,
                 "count_scope":if status == "raw-capture-unavailable" || !verification.classification_complete {"unknown"} else {"classified-candidate-subset"},
                 "recorded_status":analysis["coverage"]["status"],

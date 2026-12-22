@@ -109,33 +109,19 @@ const PROFILE: &str = "asb-observe-complain";
 const QUOTA_ENV: &str = "ASB_APPARMOR_CAPTURE_MIB";
 const DEFAULT_QUOTA_MIB: u64 = 768;
 const MAX_QUOTA_MIB: u64 = 4096;
-// For each possible 512-event page, allow its 2 MiB limit in two detail
-// trees, an HTML page up to six times the source JSON, and a 1 MiB index
-// entry envelope. This includes a second report generation on the same
-// filesystem. Other measurements, concurrent writers, and report filesystems
-// have separate budgets; a capacity probe is not a reservation.
-const PAGE_SPACE_MIB: u64 = 29;
-// The benchmark-wide estimate applies its own factor of two. This single-run
-// allowance covers the two detail trees and one report/index generation.
-const ESTIMATED_PAGE_SPACE_MIB: u64 = 17;
-const FIXED_SPACE_MIB: u64 = 256;
-
 fn capture_space_mib(quota: u64) -> u64 {
-    let pages = quota.div_ceil((112 * DETAIL_PAGE_EVENTS) as u64);
-    let capture_mib = quota.div_ceil(1024 * 1024);
-    capture_mib
-        .saturating_mul(2)
-        .saturating_add(pages.saturating_mul(PAGE_SPACE_MIB))
-        .saturating_add(FIXED_SPACE_MIB)
+    // Both producer streams have the same independent quota. Detail pages and
+    // reports depend on the actual captured events and are not reserved here.
+    quota.div_ceil(1024 * 1024).saturating_mul(2)
 }
 
 fn capture_estimate_mib(quota: u64) -> u64 {
+    // Report and detail expansion is an estimate, not an admission check or a
+    // reservation. The benchmark-wide estimate applies its own factor of two.
     let pages = quota.div_ceil((112 * DETAIL_PAGE_EVENTS) as u64);
-    quota
-        .div_ceil(1024 * 1024)
-        .saturating_mul(2)
-        .saturating_add(pages.saturating_mul(ESTIMATED_PAGE_SPACE_MIB))
-        .saturating_add(FIXED_SPACE_MIB)
+    capture_space_mib(quota)
+        .saturating_add(pages.saturating_mul(17))
+        .saturating_add(256)
 }
 
 fn capture_quota(value: Option<&str>) -> Result<u64, String> {
@@ -367,6 +353,38 @@ fn require_complain_profile(executable: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map_err(|error| format!("cannot qualify AppArmor kernel release: {error}"))?;
+    let active = std::fs::read_to_string("/sys/kernel/security/lsm")
+        .map_err(|error| format!("cannot qualify active LSMs: {error}; mount securityfs"))?;
+    if !supported_release(release.trim()) || !active.trim().split(',').any(|lsm| lsm == "apparmor")
+    {
+        return Err(
+            "AppArmor collector requires the reviewed Linux 7.3.8 kernel with AppArmor active"
+                .into(),
+        );
+    }
+    if !Path::new("/sys/kernel/btf/vmlinux").is_file() {
+        return Err("enable kernel BTF and mount sysfs".into());
+    }
+    let tools = tools.ok_or("initialize an ASB project with `asb init`")?;
+    let executable = measurements::resolve_executable(Some(tools), "apparmor-core");
+    let object = tools.join("apparmor-core/apparmor_core.bpf.o");
+    if !executable.is_file() || !object.is_file() {
+        return Err("AppArmor collection requires the project-local helper and object. Run `asb tool install apparmor-core` and retry.".into());
+    }
+    crate::tools::apparmor_core::require_current_sources(&tools.join("apparmor-core"))?;
+    if !measurements::passwordless_sudo_available() {
+        return Err(measurements::passwordless_sudo_error(
+            "apparmor-core",
+            &executable,
+        ));
+    }
+    require_complain_profile(&executable)?;
+    Ok(object)
+}
+
 fn hooks() -> Result<Vec<String>, String> {
     let inventory: serde_json::Value =
         serde_json::from_str(include_str!("inventory.json")).map_err(|error| error.to_string())?;
@@ -391,6 +409,60 @@ fn hooks() -> Result<Vec<String>, String> {
 }
 
 impl CollectorAdapter for AppArmorCollector {
+    fn supports_standalone(&self) -> bool {
+        true
+    }
+    fn standalone_prepare_launch(&self, command: &mut std::process::Command) -> Result<(), String> {
+        command.env(crate::process_gate::APPARMOR_PROFILE_REQUEST, "1");
+        Ok(())
+    }
+    fn standalone_verify_launch(
+        &self,
+        session: &mut measurements::Session,
+        pid: u32,
+    ) -> Result<(), String> {
+        session.verify_apparmor_launch(pid)
+    }
+    fn standalone_events(
+        &self,
+        directory: &Path,
+        analysis: &serde_json::Value,
+        visit: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
+    ) -> Result<(), String> {
+        detail::visit_pages(directory, &analysis["complete_event_details"], |events| {
+            for event in events {
+                visit(event)?;
+            }
+            Ok(())
+        })
+    }
+    fn standalone_labels<'a>(&self, event: &'a serde_json::Value) -> (&'a str, &'a str) {
+        (
+            event["hook"].as_str().unwrap_or("unavailable"),
+            if event["hook_id"] == 0 {
+                "audit attempt"
+            } else {
+                "hook call"
+            },
+        )
+    }
+    fn standalone_check(&self, tools: Option<&Path>) -> Option<Result<(), String>> {
+        Some((|| {
+            if !cfg!(target_os = "linux") {
+                return Err("use a supported Linux host".into());
+            }
+            core_prerequisites(tools)?;
+            let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
+                .map_err(|error| format!("cannot inspect current AppArmor label: {error}"))?;
+            if !matches!(
+                label.trim(),
+                "unconfined" | "unconfined (unconfined)" | "asb-observe-complain (complain)"
+            ) {
+                return Err("use an unconfined disposable environment; Clog refuses to replace an existing AppArmor profile".into());
+            }
+            Ok(())
+        })())
+    }
     fn must_run_during_execution(&self, _: &str) -> bool {
         true
     }
@@ -470,39 +542,11 @@ impl CollectorAdapter for AppArmorCollector {
                 .ok_or("cannot check free space for AppArmor capture; verify the measurement filesystem and retry")?;
             if available_mib < required_mib {
                 return Err(format!(
-                    "AppArmor capture and bounded detail/report processing require an estimated {required_mib} MiB, but only {available_mib} MiB is available. Free space or set {QUOTA_ENV} to a smaller integer MiB and retry; this check does not reserve space, and reaching the quota fails the run without discarding raw evidence."
+                    "AppArmor's two raw capture streams require {required_mib} MiB, but only {available_mib} MiB is available. Free space or set {QUOTA_ENV} to a smaller integer MiB and retry; each stream is reserved before collector startup. Detail pages and reports need additional space and can fail separately; reaching the quota fails the capture."
                 ));
             }
             hooks()?;
-            let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                .map_err(|error| format!("cannot qualify AppArmor kernel release: {error}"))?;
-            let active = std::fs::read_to_string("/sys/kernel/security/lsm")
-                .map_err(|error| format!("cannot qualify active LSMs: {error}"))?;
-            if !supported_release(release.trim())
-                || !active.trim().split(',').any(|lsm| lsm == "apparmor")
-            {
-                return Err("AppArmor collector requires the reviewed Linux 7.3.8 kernel with AppArmor active".into());
-            }
-            let executable = measurements::resolve_executable(context.tool_dir, "apparmor-core");
-            let object = context
-                .tool_dir
-                .map(|dir| dir.join("apparmor-core/apparmor_core.bpf.o"))
-                .ok_or("AppArmor collection requires a project tools directory")?;
-            if !executable.is_file() || !object.is_file() {
-                return Err("AppArmor collection requires the project-local helper and object. Run asb tool install apparmor-core and retry.".into());
-            }
-            crate::tools::apparmor_core::require_current_sources(
-                object
-                    .parent()
-                    .ok_or("AppArmor collector directory missing")?,
-            )?;
-            if !measurements::passwordless_sudo_available() {
-                return Err(measurements::passwordless_sudo_error(
-                    "apparmor-core",
-                    &executable,
-                ));
-            }
-            require_complain_profile(&executable)?;
+            let object = core_prerequisites(context.tool_dir)?;
             context.sudo_collectors.insert("apparmor-core".into());
             state.object = Some(object);
         }
@@ -568,6 +612,8 @@ impl CollectorAdapter for AppArmorCollector {
         if !state.attached || state.root_clock.is_none() || !state.profile_verified {
             return Err("AppArmor admission, reference clock, or running complain-mode profile was not established".into());
         }
+        // The raw streams have stopped and their unused reservations have
+        // been released. Derived page publication is a separate fallible stage.
         let detail = detail::publish(
             &session.dir,
             context.stdout_reader()?,
@@ -920,7 +966,7 @@ impl measurements::Session {
         };
         #[cfg(target_os = "linux")]
         let mut collector = if channel {
-            measurements::Collector::spawn_with_boundary_channel(
+            measurements::Collector::spawn_with_boundary_channel_reserved(
                 ADAPTER.id(),
                 &ADAPTER,
                 command,
@@ -930,7 +976,7 @@ impl measurements::Session {
                 policy,
             )?
         } else {
-            measurements::Collector::spawn_with_startup_timeout_and_policy(
+            measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(
                 ADAPTER.id(),
                 &ADAPTER,
                 command,
@@ -941,27 +987,42 @@ impl measurements::Session {
             )?
         };
         #[cfg(not(target_os = "linux"))]
-        let mut collector = measurements::Collector::spawn_with_startup_timeout_and_policy(
-            ADAPTER.id(),
-            &ADAPTER,
-            command,
-            route,
-            captures,
-            std::time::Duration::from_secs(15),
-            policy,
-        )?;
+        let mut collector =
+            measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(
+                ADAPTER.id(),
+                &ADAPTER,
+                command,
+                route,
+                captures,
+                std::time::Duration::from_secs(15),
+                policy,
+            )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
-            if let Some(done) = collector.producer.poll()? {
+            let polled = match collector.producer.poll() {
+                Ok(polled) => polled,
+                Err(error) => {
+                    return Err(collector.startup_failure(error, self._directory_owner.clone()));
+                }
+            };
+            if let Some(done) = polled {
+                let diagnostic = collector.captures[1]
+                    .startup_diagnostic(4096)
+                    .unwrap_or_else(|error| format!("startup diagnostic unavailable: {error}"));
                 let error = format!(
                     "AppArmor collector exited before hook receipts: {:?}; {}; {}",
                     done.exit,
                     done.error.unwrap_or_default(),
-                    collector.captures[1].startup_diagnostic(4096)?
+                    diagnostic
                 );
                 return Err(collector.startup_failure(error, self._directory_owner.clone()));
             }
-            let prefix = collector.captures[0].startup_bytes(4096)?;
+            let prefix = match collector.captures[0].startup_bytes(4096) {
+                Ok(prefix) => prefix,
+                Err(error) => {
+                    return Err(collector.startup_failure(error, self._directory_owner.clone()));
+                }
+            };
             match protocol::ready(&prefix) {
                 Ok(true) => break,
                 Err(error) => {
@@ -988,6 +1049,9 @@ fn actor_identity(event: &protocol::Event) -> serde_json::Value {
         serde_json::json!({"pid":event.pid,"tid":event.tid,"start_ticks":event.start_ticks});
     if let Some(generation) = event.start_boottime_ns {
         actor["start_boottime_ns"] = serde_json::json!(generation);
+    }
+    if let Some(generation) = event.process_start_boottime_ns {
+        actor["process_start_boottime_ns"] = serde_json::json!(generation);
     }
     actor
 }
@@ -1377,6 +1441,7 @@ mod tests {
             tid: 7,
             start_ticks: 1,
             start_boottime_ns: None,
+            process_start_boottime_ns: None,
             entry_ns: 10,
             exit_ns: 11,
             operation: 1,
@@ -1579,16 +1644,171 @@ mod tests {
     }
 
     #[test]
-    fn capture_space_includes_both_detail_trees_and_two_bounded_reports() {
+    fn capture_estimate_covers_both_independent_producer_streams() {
         for mib in [1_u64, 110, 512, 768, 4096] {
             let quota = mib * 1024 * 1024;
-            let pages = quota.div_ceil((112 * DETAIL_PAGE_EVENTS) as u64);
-            let required = capture_space_mib(quota);
-            assert!(required >= 2 * mib + pages * (4 + 2 * 12 + 1));
-            assert!(capture_estimate_mib(quota).saturating_mul(2) >= required);
+            assert_eq!(capture_space_mib(quota), 2 * mib);
+            assert!(capture_estimate_mib(quota) > capture_space_mib(quota));
         }
-        // The observed 110 MiB capture used more than 23 times its raw size.
-        assert!(capture_space_mib(110 * 1024 * 1024) > 110 * 23);
+        assert_eq!(capture_space_mib(1), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_reservations_fail_closed_and_preserve_owned_files() {
+        use std::io::Write;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-apparmor-capture-reservation-",
+        )
+        .unwrap();
+        let mut captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        captures[0].reserve_empty(4096).unwrap();
+        captures[1].reserve_empty(4096).unwrap();
+        assert_eq!(std::fs::metadata(root.join("stdout")).unwrap().len(), 0);
+        assert_eq!(std::fs::metadata(root.join("stderr")).unwrap().len(), 0);
+        captures[1].release_reservation().unwrap();
+        captures[1].writer().unwrap().write_all(b"failure").unwrap();
+        assert!(
+            captures[1]
+                .reserve_empty(4096)
+                .unwrap_err()
+                .contains("empty")
+        );
+        assert_eq!(std::fs::read(root.join("stderr")).unwrap(), b"failure");
+        drop(captures);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_second_reservation_never_starts_or_replaces_evidence() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-apparmor-capture-second-failure-",
+        )
+        .unwrap();
+        let mut captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        captures[1]
+            .writer()
+            .unwrap()
+            .write_all(b"existing")
+            .unwrap();
+        let error = measurements::reserve_collector_captures(&mut captures, 4096).unwrap_err();
+        assert!(error.contains("empty"));
+        assert_eq!(std::fs::metadata(root.join("stdout")).unwrap().blocks(), 0);
+        assert_eq!(std::fs::read(root.join("stderr")).unwrap(), b"existing");
+        drop(captures);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_detail_publication_keeps_original_capture_and_existing_evidence() {
+        use crate::collectors::CollectorAdapter;
+        use std::io::Write;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-apparmor-detail-failure-",
+        )
+        .unwrap();
+        let path = root.join("apparmor.stdout");
+        let mut capture = crate::evidence::Capture::create(&path).unwrap();
+        capture
+            .writer()
+            .unwrap()
+            .write_all(b"raw evidence")
+            .unwrap();
+        capture.freeze().unwrap();
+        let existing = root.join("apparmor-event-details");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::write(existing.join("prior"), b"prior evidence").unwrap();
+        let error = detail::publish(&root, capture.reader().unwrap(), &[], None, None)
+            .err()
+            .unwrap();
+        assert!(error.contains("preserve existing evidence"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"raw evidence");
+        assert_eq!(
+            std::fs::read(existing.join("prior")).unwrap(),
+            b"prior evidence"
+        );
+        assert!(ADAPTER.retain_raw_on_processing_failure());
+        drop(capture);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn partial_detail_write_failure_retains_complete_raw_and_published_pages() {
+        use crate::evidence::tests::{Scope, WriteAction};
+        use std::io::Write;
+        fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
+            let mut frame = vec![0u8; 32 + body.len()];
+            frame[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
+            frame[4..6].copy_from_slice(&4u16.to_le_bytes());
+            frame[6..8].copy_from_slice(&kind.to_le_bytes());
+            frame[8..12].copy_from_slice(&((32 + body.len()) as u32).to_le_bytes());
+            frame[16..24].copy_from_slice(&sequence.to_le_bytes());
+            frame[24..32].copy_from_slice(&100u64.to_le_bytes());
+            frame[32..].copy_from_slice(body);
+            frame
+        }
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-apparmor-partial-pages-",
+        )
+        .unwrap();
+        let path = root.join("apparmor.stdout");
+        let mut bytes = frame(1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(frame(4, id as u64 + 2, &receipt));
+        }
+        for sequence in 84..=596 {
+            let mut body = [0u8; 80];
+            body[0..2].copy_from_slice(&1u16.to_le_bytes());
+            body[4..8].copy_from_slice(&12u32.to_le_bytes());
+            body[8..12].copy_from_slice(&12u32.to_le_bytes());
+            body[16..24].copy_from_slice(&1u64.to_le_bytes());
+            body[24..32].copy_from_slice(&10u64.to_le_bytes());
+            body[32..40].copy_from_slice(&11u64.to_le_bytes());
+            bytes.extend(frame(2, sequence, &body));
+        }
+        bytes.extend(frame(3, 597, &[0; 48]));
+        let mut capture = crate::evidence::Capture::create(&path).unwrap();
+        capture.writer().unwrap().write_all(&bytes).unwrap();
+        capture.freeze().unwrap();
+        let second = root.join("apparmor-event-details/page-00002.json");
+        let fault = Scope::new(second.clone(), None, vec![WriteAction::NoSpace]);
+        assert!(
+            detail::publish(
+                &root,
+                capture.reader().unwrap(),
+                &["file_open".into()],
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(fault.hits() > 0);
+        drop(fault);
+        assert!(
+            root.join("apparmor-event-details/page-00001.json")
+                .is_file()
+        );
+        assert!(!second.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        capture.verify_stopped().unwrap();
+        drop(capture);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

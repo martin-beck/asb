@@ -225,21 +225,35 @@ pub(in crate::measurements) mod tests {
             .arg("-c")
             .arg(script);
         let (command, route) = crate::measurements::producer::command(&mut launch).unwrap();
-        let mut collector = Collector::spawn_with_boundary_channel(
-            name,
-            adapter,
-            command,
-            route,
-            [
-                crate::evidence::Capture::create(&root.join(format!("{name}.stdout"))).unwrap(),
-                crate::evidence::Capture::create(&root.join(format!("{name}.stderr"))).unwrap(),
-            ],
-            std::time::Duration::from_secs(10),
-            crate::measurements::ProducerPolicy {
-                stream_bytes: 1024 * 1024,
-                graceful: Some(std::time::Duration::from_secs(2)),
-            },
-        )
+        let captures = [
+            crate::evidence::Capture::create(&root.join(format!("{name}.stdout"))).unwrap(),
+            crate::evidence::Capture::create(&root.join(format!("{name}.stderr"))).unwrap(),
+        ];
+        let policy = crate::measurements::ProducerPolicy {
+            stream_bytes: 1024 * 1024,
+            graceful: Some(std::time::Duration::from_secs(2)),
+        };
+        let mut collector = if name == "apparmor" {
+            Collector::spawn_with_boundary_channel_reserved(
+                name,
+                adapter,
+                command,
+                route,
+                captures,
+                std::time::Duration::from_secs(10),
+                policy,
+            )
+        } else {
+            Collector::spawn_with_boundary_channel(
+                name,
+                adapter,
+                command,
+                route,
+                captures,
+                std::time::Duration::from_secs(10),
+                policy,
+            )
+        }
         .unwrap();
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         loop {
@@ -258,6 +272,27 @@ pub(in crate::measurements) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         collector
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::measurements) fn time_out_handshake(session: &mut Session) {
+        let (cancel, _peer) = UnixStream::pair().unwrap();
+        let mut driver = session
+            .boundary_driver(NONCE, &["landlock", "apparmor"], cancel)
+            .unwrap();
+        assert!(matches!(
+            driver.request(Boundary {
+                nonce: NONCE,
+                sequence: 1,
+                turn: 1,
+                kind: BoundaryKind::Begin
+            }),
+            Status::Pending { .. }
+        ));
+        assert_eq!(
+            driver.drive(Instant::now()),
+            Status::Unavailable(Unavailable::TimedOut)
+        );
     }
 
     #[cfg(target_os = "linux")]

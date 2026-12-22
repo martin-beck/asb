@@ -42,14 +42,24 @@ impl Sender {
     pub(super) fn hello(&mut self) -> io::Result<()> {
         self.send(1, 0)
     }
+    pub(super) fn hello_natural(&mut self) -> io::Result<()> {
+        self.send_frame(1, 0, 2)
+    }
     pub(super) fn quiescent(&mut self, code: u8) -> io::Result<()> {
         self.send(2, code)
     }
+    pub(super) fn quiescent_with_failure(&mut self, code: u8, failed: bool) -> io::Result<()> {
+        self.send_frame(2, code, u8::from(failed))
+    }
     fn send(&mut self, kind: u8, code: u8) -> io::Result<()> {
+        self.send_frame(kind, code, 0)
+    }
+    fn send_frame(&mut self, kind: u8, code: u8, failed: u8) -> io::Result<()> {
         let mut frame = [0; FRAME];
         frame[..8].copy_from_slice(MAGIC);
         frame[8] = kind;
         frame[9] = code;
+        frame[10] = failed;
         frame[12..].copy_from_slice(&std::process::id().to_le_bytes());
         // Two tiny frames on an initially empty nonblocking socket. Failure is
         // explicit; never wait indefinitely for a departed/blocked caller.
@@ -67,6 +77,8 @@ pub(super) struct Receiver {
     frames: usize,
     pub(super) hello: bool,
     pub(super) quiescent: Option<u8>,
+    pub(super) guardian_failed: bool,
+    pub(super) natural_supported: bool,
 }
 impl Receiver {
     #[cfg(test)]
@@ -89,6 +101,8 @@ impl Receiver {
                 frames: 0,
                 hello: false,
                 quiescent: None,
+                guardian_failed: false,
+                natural_supported: false,
             },
             writer,
         ))
@@ -112,7 +126,9 @@ impl Receiver {
         while self.bytes.len() >= (self.frames + 1) * FRAME {
             let frame = &self.bytes[self.frames * FRAME..(self.frames + 1) * FRAME];
             if &frame[..8] != MAGIC
-                || frame[10..12] != [0, 0]
+                || (self.frames == 0 && !matches!(frame[10], 0 | 2))
+                || (self.frames == 1 && frame[10] > 1)
+                || frame[11] != 0
                 || u32::from_le_bytes(frame[12..].try_into().expect("fixed frame")) != expected_pid
                 || frame[8] != (self.frames + 1) as u8
                 || self.frames == 0 && frame[9] != 0
@@ -121,8 +137,10 @@ impl Receiver {
             }
             if self.frames == 0 {
                 self.hello = true;
+                self.natural_supported = frame[10] == 2;
             } else {
                 self.quiescent = Some(frame[9]);
+                self.guardian_failed = frame[10] != 0;
             }
             self.frames += 1;
         }
@@ -212,6 +230,32 @@ mod tests {
         receiver.poll(17).unwrap();
         assert_eq!(receiver.quiescent, Some(127));
         drop(duplicate);
+    }
+
+    #[test]
+    fn guardian_failure_is_distinct_from_principal_exit_127() {
+        let (mut receiver, mut writer) = Receiver::pair().unwrap();
+        writer.write_all(&frame(17, 1, 0)).unwrap();
+        let mut final_frame = frame(17, 2, 127);
+        final_frame[10] = 1;
+        writer.write_all(&final_frame).unwrap();
+        receiver.poll(17).unwrap();
+        assert_eq!(receiver.quiescent, Some(127));
+        assert!(receiver.guardian_failed);
+    }
+
+    #[test]
+    fn natural_descendants_require_explicit_gate_capability() {
+        let (mut old, mut writer) = Receiver::pair().unwrap();
+        writer.write_all(&frame(17, 1, 0)).unwrap();
+        old.poll(17).unwrap();
+        assert!(old.hello && !old.natural_supported);
+        let (mut current, mut writer) = Receiver::pair().unwrap();
+        let mut hello = frame(17, 1, 0);
+        hello[10] = 2;
+        writer.write_all(&hello).unwrap();
+        current.poll(17).unwrap();
+        assert!(current.hello && current.natural_supported);
     }
 
     #[test]

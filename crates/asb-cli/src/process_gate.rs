@@ -27,6 +27,10 @@ const TRACE_READY_FD: &str = "ASB_NATIVE_TRACE_READY_FD";
 #[cfg(target_os = "linux")]
 const MEASURE_PRINCIPAL: &str = "ASB_GATE_MEASURE_PRINCIPAL";
 #[cfg(target_os = "linux")]
+const NATURAL_DESCENDANTS: &str = "ASB_GATE_NATURAL_DESCENDANTS";
+#[cfg(target_os = "linux")]
+const ORIGINAL_TERM_BLOCKED: &str = "ASB_GATE_ORIGINAL_TERM_BLOCKED";
+#[cfg(target_os = "linux")]
 pub(crate) const COLLECTOR_CHANNEL_STDIN: &str = "ASB_GATE_COLLECTOR_CHANNEL_STDIN";
 #[cfg(target_os = "linux")]
 const WORKLOAD_CLEANUP: &str = "ASB_GATE_WORKLOAD_CLEANUP";
@@ -343,6 +347,26 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         std::env::remove_var(MEASURE_PRINCIPAL)
     };
     #[cfg(target_os = "linux")]
+    let natural_descendants = match std::env::var(NATURAL_DESCENDANTS) {
+        Ok(value) if value == "1" && measured_principal => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => return std::process::ExitCode::from(2),
+    };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        std::env::remove_var(NATURAL_DESCENDANTS)
+    };
+    #[cfg(target_os = "linux")]
+    let original_term_blocked = match std::env::var(ORIGINAL_TERM_BLOCKED) {
+        Ok(value) if value == "1" && natural_descendants => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => return std::process::ExitCode::from(2),
+    };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        std::env::remove_var(ORIGINAL_TERM_BLOCKED)
+    };
+    #[cfg(target_os = "linux")]
     let collector_channel_stdin = match std::env::var(COLLECTOR_CHANNEL_STDIN) {
         Ok(value) if value == "1" && measured_principal => true,
         Err(std::env::VarError::NotPresent) => false,
@@ -414,7 +438,11 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
     }
     #[cfg(target_os = "linux")]
     if let Some(receipt) = receipt.as_mut()
-        && let Err(error) = receipt.hello()
+        && let Err(error) = if natural_descendants {
+            receipt.hello_natural()
+        } else {
+            receipt.hello()
+        }
     {
         eprintln!("asb process gate admission receipt failed: {error}");
         return std::process::ExitCode::from(2);
@@ -423,7 +451,7 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         return std::process::ExitCode::from(2);
     }
     #[cfg(target_os = "linux")]
-    let status = (|| {
+    let mut status = (|| {
         consume_archive_gate_release()?;
         if owner.cancelled()? {
             return Err(io::Error::other(
@@ -442,6 +470,20 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         } else {
             target_command(program, target_args, arg0, trace.is_some())?
         };
+        if original_term_blocked {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                command.pre_exec(|| {
+                    let mut signals = std::mem::zeroed::<libc::sigset_t>();
+                    libc::sigemptyset(&mut signals);
+                    libc::sigaddset(&mut signals, libc::SIGTERM);
+                    if libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         if std::env::var_os("ASB_GATE_SEPARATE_PRINCIPAL_GROUP").is_some() {
             use std::os::unix::process::CommandExt;
             command.env_remove("ASB_GATE_SEPARATE_PRINCIPAL_GROUP");
@@ -486,6 +528,29 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
     let status =
         target_command(program, target_args, arg0, false).and_then(|mut command| command.status());
     #[cfg(target_os = "linux")]
+    if natural_descendants && status.is_ok() {
+        loop {
+            match descendants.is_empty_except(owner.watcher_id()) {
+                Ok(true) => break,
+                Ok(false) => match owner.cancelled() {
+                    Ok(false) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    Ok(true) => {
+                        status = Err(io::Error::other("descendant observation cancelled"));
+                        break;
+                    }
+                    Err(error) => {
+                        status = Err(error);
+                        break;
+                    }
+                },
+                Err(error) => {
+                    status = Err(error);
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
     owner.stop_waker();
     #[cfg(target_os = "linux")]
     {
@@ -506,6 +571,8 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
+    #[cfg(target_os = "linux")]
+    let guardian_failed = status.is_err();
     let code = match status {
         Ok(status) => status.code().unwrap_or(1).clamp(0, 255) as u8,
         Err(error) => {
@@ -515,7 +582,11 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
     };
     #[cfg(target_os = "linux")]
     if let Some(receipt) = receipt.as_mut()
-        && let Err(error) = receipt.quiescent(code)
+        && let Err(error) = if natural_descendants {
+            receipt.quiescent_with_failure(code, guardian_failed)
+        } else {
+            receipt.quiescent(code)
+        }
     {
         eprintln!("asb process gate completion receipt failed: {error}");
         return std::process::ExitCode::from(2);

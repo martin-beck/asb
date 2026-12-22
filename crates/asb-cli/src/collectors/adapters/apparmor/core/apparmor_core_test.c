@@ -160,8 +160,8 @@ static void check_buffered_burst(void)
     struct stat visible;
     assert(fstat(fileno(capture), &visible) == 0);
     assert(visible.st_size == 32 + 82 * 40);
-    struct event hook = { .id = 1, .start_boottime_ns = 0x123456789ULL };
-    struct event audit = { .id = 0, .start_boottime_ns = 0x123456789ULL };
+    struct event hook = { .id = 1, .start_boottime_ns = 0x123456789ULL, .process_start_boottime_ns = 0x123456780ULL };
+    struct event audit = { .id = 0, .start_boottime_ns = 0x123456789ULL, .process_start_boottime_ns = 0x123456780ULL };
     struct fork_event forked = { .parent_start_boottime_ns = 0x123456789ULL, .child_start_boottime_ns = 0x987654321ULL };
     for (unsigned i = 0; i < 100000; i++) {
         assert(receive(NULL, i % 2 ? &audit : &hook, sizeof(hook)) == 0);
@@ -180,14 +180,16 @@ static void check_buffered_burst(void)
         assert((size_t)length - pos >= sizeof(struct header));
         struct header header;
         memcpy(&header, data + pos, sizeof(header));
-        assert(header.magic == 0x41534c4cU && header.version == 5 && header.sequence == expected++);
+        assert(header.magic == 0x41534c4cU && header.version == 6 && header.sequence == expected++);
         assert(header.length >= sizeof(header) && header.length <= (size_t)length - pos);
         if (header.kind == 2) {
             uint16_t id;
             uint64_t generation;
             memcpy(&id, data + pos + sizeof(header), sizeof(id));
-            assert(header.length == sizeof(header) + (id ? 88 : sizeof(audit)));
+            assert(header.length == sizeof(header) + (id ? 96 : sizeof(audit)));
             memcpy(&generation, data + pos + header.length - sizeof(generation), sizeof(generation));
+            assert(generation == hook.process_start_boottime_ns);
+            memcpy(&generation, data + pos + header.length - 2 * sizeof(generation), sizeof(generation));
             assert(generation == hook.start_boottime_ns);
         } else if (header.kind == 5) {
             struct fork_event decoded;

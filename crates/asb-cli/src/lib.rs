@@ -5,6 +5,7 @@ mod benchmark;
 mod benchmark_paths;
 pub mod cassette;
 mod cassette_bundle;
+mod clog;
 mod collectors;
 mod compare;
 mod completion;
@@ -214,6 +215,23 @@ pub fn entry(args: Vec<OsString>) -> ExitCode {
 /// Run one CLI request with injectable streams for tests.
 pub fn run(args: &[OsString], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
     parser::run(args, stdout, stderr)
+}
+
+/// Run the standalone collector logging CLI.
+#[must_use]
+pub fn clog_entry(args: Vec<OsString>) -> ExitCode {
+    if args.first().is_some_and(|arg| {
+        arg == "__asb-gate"
+            || arg == "__asb-measure-launch"
+            || arg == "__asb-collector-service"
+            || arg == "__asb-owned-fd-exec"
+    }) {
+        return entry(args);
+    }
+    if let Some(code) = collectors::legacy_private_service_entry(&args) {
+        return code;
+    }
+    clog::entry(args)
 }
 
 fn io_error(error: io::Error) -> CliError {

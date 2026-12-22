@@ -407,6 +407,44 @@ pub(crate) struct Collector {
     pub(crate) started: Instant,
     pub(crate) captures: [crate::evidence::Capture; 2],
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) fn reserve_collector_captures(
+    captures: &mut [crate::evidence::Capture; 2],
+    quota: u64,
+) -> Result<(), String> {
+    for index in 0..captures.len() {
+        if let Err(error) = captures[index].reserve_empty(quota) {
+            let rollback = captures[..index]
+                .iter_mut()
+                .filter_map(|capture| capture.release_reservation().err())
+                .collect::<Vec<_>>();
+            return if rollback.is_empty() {
+                Err(error)
+            } else {
+                Err(format!(
+                    "{error}; unused capture reservation rollback failed: {}; preserve owned files",
+                    rollback.join("; ")
+                ))
+            };
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn release_confirmed_capture_reservations(
+    captures: &mut [crate::evidence::Capture; 2],
+    completion: &ProducerCompletion,
+) -> Vec<String> {
+    if completion.guardian_cleanup_confirmed != Some(true) {
+        return Vec::new();
+    }
+    captures
+        .iter_mut()
+        .filter_map(|capture| capture.release_reservation().err())
+        .collect()
+}
 impl Collector {
     /// Opt-in infrastructure only. The caller must complete its adapter's
     /// ordinary readiness checks before registering this collector in Session.
@@ -439,12 +477,60 @@ impl Collector {
             captures,
         })
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_with_boundary_channel_reserved(
+        name: &str,
+        adapter: &'static dyn collectors::CollectorAdapter,
+        mut command: Command,
+        route: crate::launch::CommandRoute,
+        mut captures: [crate::evidence::Capture; 2],
+        startup_timeout: Duration,
+        policy: ProducerPolicy,
+    ) -> Result<Self, String> {
+        let files = [captures[0].writer()?, captures[1].writer()?];
+        reserve_collector_captures(&mut captures, policy.stream_bytes)?;
+        let producer = Producer::spawn_with_owned_channel(
+            &mut command, route, policy, files, None, Some(startup_timeout), Path::new(""),
+        ).map_err(|error| format!(
+            "{error}; raw captures and reservations retained at {} and {}; producer startup did not establish quiescence",
+            captures[0].path().display(), captures[1].path().display()
+        ))?;
+        Ok(Self {
+            name: name.into(),
+            adapter,
+            producer,
+            started: Instant::now(),
+            captures,
+        })
+    }
+    fn stop_before_with_owner(
+        &mut self,
+        deadline: Instant,
+        owner: std::sync::Arc<crate::output_lock::OutputLock>,
+    ) -> ProducerCompletion {
+        let completion = self.producer.stop_before_with_owner(deadline, Some(owner));
+        #[cfg(target_os = "linux")]
+        let completion = {
+            let mut completion = completion;
+            for error in release_confirmed_capture_reservations(&mut self.captures, &completion) {
+                completion.capture_complete = false;
+                completion.error = Some(match completion.error {
+                    Some(existing) => format!("{existing}; {error}"),
+                    None => error,
+                });
+            }
+            completion
+        };
+        completion
+    }
+
     pub(crate) fn stop_optional_before(
         &mut self,
         deadline: Instant,
         owner: std::sync::Arc<crate::output_lock::OutputLock>,
     ) -> ProducerCompletion {
-        self.producer.stop_before_with_owner(deadline, Some(owner))
+        self.stop_before_with_owner(deadline, owner)
     }
     pub(crate) fn spawn(
         name: &str,
@@ -501,6 +587,59 @@ impl Collector {
             captures,
         })
     }
+
+    /// Reserve the exact admitted raw files only after both writer clones are
+    /// ready. An error after producer admission preserves the reservations,
+    /// because the asynchronous guardian may still own the writers.
+    pub(crate) fn spawn_with_startup_timeout_and_policy_reserved(
+        name: &str,
+        adapter: &'static dyn collectors::CollectorAdapter,
+        mut command: Command,
+        route: crate::launch::CommandRoute,
+        mut captures: [crate::evidence::Capture; 2],
+        startup_timeout: Duration,
+        policy: ProducerPolicy,
+    ) -> Result<Self, String> {
+        let files = [captures[0].writer()?, captures[1].writer()?];
+        #[cfg(target_os = "linux")]
+        reserve_collector_captures(&mut captures, policy.stream_bytes)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (
+                name,
+                adapter,
+                command,
+                route,
+                captures,
+                startup_timeout,
+                policy,
+                files,
+            );
+            return Err("AppArmor capture reservation requires Linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let producer = Producer::spawn_with_dependency_and_startup_timeout(
+                &mut command,
+                route,
+                policy,
+                files,
+                None,
+                Some(startup_timeout),
+            )
+            .map_err(|error| format!(
+                "{error}; raw captures and reservations retained at {} and {}; producer startup did not establish quiescence",
+                captures[0].path().display(), captures[1].path().display()
+            ))?;
+            Ok(Self {
+                name: name.into(),
+                adapter,
+                producer,
+                started: Instant::now(),
+                captures,
+            })
+        }
+    }
     pub(crate) fn spawn_with_dependency(
         name: &str,
         adapter: &'static dyn collectors::CollectorAdapter,
@@ -531,7 +670,7 @@ impl Collector {
         owner: std::sync::Arc<crate::output_lock::OutputLock>,
     ) -> String {
         let deadline = Instant::now() + self.producer.stop_budget();
-        let completion = self.producer.stop_before_with_owner(deadline, Some(owner));
+        let completion = self.stop_before_with_owner(deadline, owner);
         let raw = format!(
             "raw captures retained at {} and {}",
             self.captures[0].path().display(),
@@ -721,9 +860,11 @@ impl Drop for Session {
             collector.producer.request_stop();
         }
         for collector in &mut self.collectors {
-            let _ = collector
-                .producer
-                .stop_before_with_owner(deadline, Some(self._directory_owner.clone()));
+            let completion =
+                collector.stop_before_with_owner(deadline, self._directory_owner.clone());
+            if let Some(message) = collector_drop_diagnostic(collector, &completion) {
+                eprintln!("{message}");
+            }
         }
         self.collectors.clear();
         if let Some(mut observer) = self.replay_observer.take() {
@@ -733,6 +874,20 @@ impl Drop for Session {
             let _ = write_json(&self.dir.join("lifecycle.json"), &self.lifecycle);
         }
     }
+}
+
+fn collector_drop_diagnostic(
+    collector: &Collector,
+    completion: &ProducerCompletion,
+) -> Option<String> {
+    completion.error.as_ref().map(|error| {
+        format!(
+            "collector {} cleanup during session drop: {error}; raw captures retained at {} and {}",
+            collector.name,
+            collector.captures[0].path().display(),
+            collector.captures[1].path().display()
+        )
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1601,6 +1756,33 @@ impl Session {
         }
     }
 
+    /// Settle collectors without creating benchmark or agent-turn records.
+    pub(crate) fn finish_standalone(mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Err(error) = self.stop_collector_processes(false) {
+            errors.push(error);
+        }
+        if let Err(error) = self.process_stopped_collectors() {
+            errors.push(error);
+        }
+        for adapter in self.adapters.clone() {
+            if let Err(error) = adapter.finish(&mut self) {
+                errors.push(error);
+            }
+        }
+        if self.run_started
+            && let Err(error) = write_json(&self.dir.join("lifecycle.json"), &self.lifecycle)
+        {
+            errors.push(error);
+        }
+        self.run_finishing = true;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
     /// Finish optional collectors, retaining their failures in durable run
     /// evidence. Publication failures and unconfirmed producer cleanup remain
     /// fatal: an ignored measurement cannot imply safe ownership or a record.
@@ -1612,6 +1794,9 @@ impl Session {
         if let Err(error) = self.stop_collector_processes(false) {
             errors.push(error);
         }
+        let boundary_publication_failed = errors
+            .iter()
+            .any(|error| error.contains("cannot publish unavailable collector boundary status"));
         if let Some(mut observer) = self.replay_observer.take() {
             observer.finish();
         }
@@ -1673,6 +1858,12 @@ impl Session {
             write_json(&self.dir.join("run.json"), &record)?;
             crate::workloads::summary::update_summary(&self.dir, record)?;
             return Err(custody_error);
+        }
+        if boundary_publication_failed {
+            let record = serde_json::to_value(&measurement).map_err(|error| error.to_string())?;
+            write_json(&self.dir.join("run.json"), &record)?;
+            crate::workloads::summary::update_summary(&self.dir, record)?;
+            return Err(errors.join("; "));
         }
         write_json(
             &self.dir.join("tool-calls.json"),
@@ -1743,9 +1934,8 @@ impl Session {
             collector.producer.request_stop();
         }
         for mut collector in collectors {
-            let mut completion = collector
-                .producer
-                .stop_before_with_owner(deadline, Some(self._directory_owner.clone()));
+            let mut completion =
+                collector.stop_before_with_owner(deadline, self._directory_owner.clone());
             if (execution_only || self.run_started)
                 && completion.capture_complete
                 && collector.adapter.must_run_during_execution(&collector.name)
@@ -2372,6 +2562,158 @@ fn clock_ticks_per_second() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reservation_release_requires_confirmed_custody_even_after_capture_failure() {
+        use std::os::unix::fs::MetadataExt;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-collector-reservation-custody-",
+        )
+        .unwrap();
+        let mut captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        reserve_collector_captures(&mut captures, 1024 * 1024).unwrap();
+        let mut failure = ProducerCompletion::test_failed("quota failure");
+        assert!(release_confirmed_capture_reservations(&mut captures, &failure).is_empty());
+        assert!(std::fs::metadata(root.join("stdout")).unwrap().blocks() * 512 >= 1024 * 1024);
+        failure.guardian_cleanup_confirmed = Some(false);
+        assert!(release_confirmed_capture_reservations(&mut captures, &failure).is_empty());
+        assert!(std::fs::metadata(root.join("stderr")).unwrap().blocks() * 512 >= 1024 * 1024);
+        failure.guardian_cleanup_confirmed = Some(true);
+        assert!(release_confirmed_capture_reservations(&mut captures, &failure).is_empty());
+        assert_eq!(std::fs::metadata(root.join("stdout")).unwrap().blocks(), 0);
+        assert_eq!(std::fs::metadata(root.join("stderr")).unwrap().blocks(), 0);
+        drop(captures);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_drop_releases_only_confirmed_reservations_and_preserves_capture_bytes() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "reservation-fixture"
+            }
+        }
+        static ADAPTER: Fixture = Fixture;
+
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-collector-drop-reservation-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        for (name, custody) in [
+            ("confirmed", Some(true)),
+            ("unknown", None),
+            ("unconfirmed", Some(false)),
+        ] {
+            let mut captures = [
+                crate::evidence::Capture::create(&root.join(format!("{name}.stdout"))).unwrap(),
+                crate::evidence::Capture::create(&root.join(format!("{name}.stderr"))).unwrap(),
+            ];
+            reserve_collector_captures(&mut captures, 1024 * 1024).unwrap();
+            captures[0]
+                .writer()
+                .unwrap()
+                .write_all(b"preserved evidence")
+                .unwrap();
+            let mut completion = ProducerCompletion::test_failed("capture failed");
+            completion.guardian_cleanup_confirmed = custody;
+            session.collectors.push(Collector {
+                name: name.into(),
+                adapter: &ADAPTER,
+                producer: Producer::observed(completion),
+                started: Instant::now(),
+                captures,
+            });
+        }
+        drop(session);
+
+        for name in ["confirmed", "unknown", "unconfirmed"] {
+            assert_eq!(
+                fs::read(root.join(format!("{name}.stdout"))).unwrap(),
+                b"preserved evidence"
+            );
+            assert_eq!(
+                fs::metadata(root.join(format!("{name}.stderr")))
+                    .unwrap()
+                    .len(),
+                0
+            );
+        }
+        assert!(
+            fs::metadata(root.join("confirmed.stdout"))
+                .unwrap()
+                .blocks()
+                * 512
+                < 1024 * 1024
+        );
+        assert_eq!(
+            fs::metadata(root.join("confirmed.stderr"))
+                .unwrap()
+                .blocks(),
+            0
+        );
+        for name in ["unknown", "unconfirmed"] {
+            for stream in ["stdout", "stderr"] {
+                assert!(
+                    fs::metadata(root.join(format!("{name}.{stream}")))
+                        .unwrap()
+                        .blocks()
+                        * 512
+                        >= 1024 * 1024
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drop_diagnostic_reports_release_failure_and_retained_paths() {
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "reservation-fixture"
+            }
+        }
+        static ADAPTER: Fixture = Fixture;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-drop-release-error-")
+                .unwrap();
+        let mut captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        reserve_collector_captures(&mut captures, 1024 * 1024).unwrap();
+        let mut completion = ProducerCompletion::test_failed(
+            "cannot release unused raw capture reservation: injected failure",
+        );
+        completion.guardian_cleanup_confirmed = Some(true);
+        let collector = Collector {
+            name: "apparmor".into(),
+            adapter: &ADAPTER,
+            producer: Producer::observed(completion.clone()),
+            started: Instant::now(),
+            captures,
+        };
+        let diagnostic = collector_drop_diagnostic(&collector, &completion).unwrap();
+        assert!(diagnostic.contains("cannot release unused raw capture reservation"));
+        assert!(diagnostic.contains(&root.join("stdout").display().to_string()));
+        assert!(diagnostic.contains(&root.join("stderr").display().to_string()));
+        assert!(root.join("stdout").exists() && root.join("stderr").exists());
+        drop(collector);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -3481,14 +3823,16 @@ mod tests {
                 boundary_session.boundary_channels_requested = true;
                 boundary_session.boundary_handshake_incomplete = true;
                 use super::boundary_coordinator::session::tests::{
-                    ADAPTER, APPARMOR, channel_collector,
+                    ADAPTER, APPARMOR, channel_collector, time_out_handshake,
                 };
+                boundary_session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
                 boundary_session
                     .collectors
                     .push(channel_collector(&boundary_dir, &ADAPTER));
                 boundary_session
                     .collectors
                     .push(channel_collector(&boundary_dir, &APPARMOR));
+                time_out_handshake(&mut boundary_session);
                 let mut graded_run = run.clone();
                 graded_run.workload_success = Some(grade);
                 if ignore_failures {
@@ -3515,6 +3859,20 @@ mod tests {
                     assert!(boundary_dir.join(format!("{name}.stdout")).is_file());
                     assert!(boundary_dir.join(format!("{name}.stderr")).is_file());
                 }
+                use std::os::unix::fs::MetadataExt;
+                assert!(
+                    fs::metadata(boundary_dir.join("apparmor.stdout"))
+                        .unwrap()
+                        .blocks()
+                        * 512
+                        < 1024 * 1024
+                );
+                assert_eq!(
+                    fs::metadata(boundary_dir.join("apparmor.stderr"))
+                        .unwrap()
+                        .blocks(),
+                    0
+                );
                 assert_eq!(failed["status"], serde_json::to_value(run.status).unwrap());
                 assert_eq!(failed["success"], run.success);
                 assert_eq!(failed["workload_success"], grade);
@@ -3531,19 +3889,31 @@ mod tests {
                 assert_eq!(summary["success_rate"], if grade { 1.0 } else { 0.5 });
                 let _ = fs::remove_dir_all(boundary_dir);
             }
-            let boundary_dir = crate::fixture_namespace::allocate(
-                &std::env::temp_dir(),
-                "asb-boundary-publication-failure-",
-            )
-            .unwrap();
-            let mut session = Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
-            session.boundary_channels_requested = true;
-            session.boundary_handshake_incomplete = true;
-            fs::create_dir(boundary_dir.join("collector-boundary.json")).unwrap();
-            let error = session.finish(run.clone()).unwrap_err();
-            assert!(error.contains("cannot publish unavailable collector boundary status"));
-            assert!(boundary_dir.join("collector-boundary.json").is_dir());
-            fs::remove_dir_all(boundary_dir).unwrap();
+            for ignore_failures in [false, true] {
+                let boundary_dir = crate::fixture_namespace::allocate(
+                    &std::env::temp_dir(),
+                    "asb-boundary-publication-failure-",
+                )
+                .unwrap();
+                let mut session = Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
+                session.boundary_channels_requested = true;
+                session.boundary_handshake_incomplete = true;
+                fs::create_dir(boundary_dir.join("collector-boundary.json")).unwrap();
+                let error = if ignore_failures {
+                    session
+                        .finish_ignoring_collector_failures(run.clone())
+                        .unwrap_err()
+                } else {
+                    session.finish(run.clone()).unwrap_err()
+                };
+                assert!(error.contains("cannot publish unavailable collector boundary status"));
+                assert!(boundary_dir.join("collector-boundary.json").is_dir());
+                let record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(boundary_dir.join("run.json")).unwrap())
+                        .unwrap();
+                assert_eq!(record["workload_success"], true);
+                fs::remove_dir_all(boundary_dir).unwrap();
+            }
         }
         let _ = fs::remove_dir_all(failed_dir);
         let _ = fs::remove_dir_all(dir);

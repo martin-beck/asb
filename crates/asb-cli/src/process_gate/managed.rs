@@ -70,6 +70,28 @@ impl<'a> Admission<'a> {
         Ok(admission)
     }
 
+    /// Observe the complete descendant lifetime without terminating live children.
+    pub(crate) fn with_natural_descendants(
+        validated: crate::launch::ValidatedGate<'a>,
+    ) -> io::Result<Self> {
+        let mut admission = Self::with_measured_principal_control(validated)?;
+        admission.role = "natural-descendants";
+        admission.command.env(super::NATURAL_DESCENDANTS, "1");
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            admission.command.pre_exec(|| {
+                let mut signals = std::mem::zeroed::<libc::sigset_t>();
+                libc::sigemptyset(&mut signals);
+                libc::sigaddset(&mut signals, libc::SIGTERM);
+                if libc::sigprocmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok(admission)
+    }
+
     pub(crate) fn with_principal_observation(
         validated: crate::launch::ValidatedGate<'a>,
     ) -> io::Result<Self> {
@@ -96,6 +118,8 @@ impl<'a> Admission<'a> {
         let (command, diagnostic_program) = validated.into_parts();
         command.env_remove(super::MEASURE_PRINCIPAL);
         command.env_remove(super::WORKLOAD_CLEANUP);
+        command.env_remove(super::NATURAL_DESCENDANTS);
+        command.env_remove(super::ORIGINAL_TERM_BLOCKED);
         let keeper = OwnedReaper::new("asb-gate-custody").map_err(io::Error::other)?;
         let (receiver, writer) = Receiver::pair()?;
         let fd = writer.as_raw_fd();
@@ -140,6 +164,17 @@ impl<'a> Admission<'a> {
                 io::ErrorKind::InvalidInput,
                 "process gate startup timeout must be between 5 and 60 seconds",
             ));
+        }
+        if self.role == "natural-descendants" {
+            let mut current = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+            let result =
+                unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut current) };
+            if result != 0 {
+                return Err(io::Error::from_raw_os_error(result));
+            }
+            if unsafe { libc::sigismember(&current, libc::SIGTERM) } == 1 {
+                self.command.env(super::ORIGINAL_TERM_BLOCKED, "1");
+            }
         }
         let child = self.command.spawn()?;
         let Self {
@@ -235,6 +270,12 @@ impl ManagedGate {
     /// Resume the guardian, then wait for its exact direct principal to stop
     /// before exec. The caller may attach collectors and externally resume it.
     pub(crate) fn start_measured_principal(&mut self) -> io::Result<u32> {
+        self.wait_stopped()?;
+        if self.role == "natural-descendants" && !self.receiver.natural_supported {
+            return Err(io::Error::other(
+                "runtime gate does not support natural descendant observation",
+            ));
+        }
         self.resume()?;
         let deadline = Instant::now() + MEASURED_PRINCIPAL_STARTUP;
         loop {
@@ -286,6 +327,15 @@ impl ManagedGate {
     /// Resume only this guardian's proven stopped principal, using a pidfd so
     /// an exit/PID-reuse race cannot signal an unrelated process.
     pub(crate) fn resume_measured_principal(&mut self, pid: u32) -> io::Result<()> {
+        self.resume_measured_principal_when(pid, || true)
+            .map(|_| ())
+    }
+
+    pub(crate) fn resume_measured_principal_when(
+        &mut self,
+        pid: u32,
+        continue_operation: impl FnOnce() -> bool,
+    ) -> io::Result<bool> {
         use std::os::fd::{FromRawFd, OwnedFd};
         let gate = self.id();
         let control = self
@@ -317,6 +367,9 @@ impl ManagedGate {
                 "measured principal is not stopped under its owned guardian",
             ));
         }
+        if !continue_operation() {
+            return Ok(false);
+        }
         if unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
@@ -329,7 +382,7 @@ impl ManagedGate {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Establish current-ABI custody without admitting the application. This
@@ -461,6 +514,10 @@ impl ManagedGate {
         Ok(())
     }
 
+    pub(crate) fn guardian_failed(&self) -> bool {
+        self.receiver.guardian_failed
+    }
+
     /// A request acknowledgement is not completion. Callers still need the
     /// existing guardian exit plus quiescence proof before parsing captures.
     pub(crate) fn interrupt_principal(&mut self, deadline: Instant) -> io::Result<()> {
@@ -492,7 +549,13 @@ impl ManagedGate {
     pub(crate) fn refresh_principal_exit(
         &mut self,
     ) -> io::Result<Option<super::control::PrincipalExit>> {
-        let id = self.id();
+        let id = self
+            .child
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::other("gate retained in wait-only custody; principal exit unavailable")
+            })?
+            .id();
         if let Some(control) = self.control.as_mut() {
             control.poll(id)?;
             return Ok(control.exited);

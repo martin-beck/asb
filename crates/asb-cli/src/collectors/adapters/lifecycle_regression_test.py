@@ -1,0 +1,149 @@
+"""Exercise the production BPF lifecycle bodies with stubbed helpers.
+
+This deterministic host fixture is not a BPF-verifier or kernel-ordering test.
+It checks failure behavior and deliberately does not claim generation safety.
+"""
+import pathlib
+import subprocess
+import tempfile
+
+HERE = pathlib.Path(__file__).parent
+
+
+def body(source, signature):
+    start = source.index(signature)
+    opening = source.index("{", start)
+    depth = 1
+    for pos in range(opening + 1, len(source)):
+        depth += (source[pos] == "{") - (source[pos] == "}")
+        if not depth:
+            return source[opening + 1 : pos]
+    raise ValueError(f"unterminated function: {signature}")
+
+
+apparmor = (HERE / "apparmor/core/apparmor_core.bpf.c").read_text()
+landlock = (HERE / "landlock_filesystem_diagnostic/core/landlock_core.bpf.c").read_text()
+fork = body(apparmor, "int BPF_PROG(apparmor_fork,")
+app_exit = body(apparmor, "int BPF_PROG(apparmor_task_exit,")
+land_exit = body(landlock, "static __always_inline void release_task(")
+land_fork = body(landlock, "int BPF_PROG(landlock_admit_fork,")
+
+fixture = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint32_t __u32;
+typedef uint64_t __u64;
+typedef uint16_t __u16;
+typedef uint8_t __u8;
+struct task_struct { __u32 pid, tgid; __u64 start_boottime; };
+struct lifetime { __u32 tgid, pad; __u64 start_ticks; };
+struct task_lifetime { __u32 tgid; __u64 start_ticks; };
+struct depth_key { __u32 tid; __u64 start_ticks; __u16 hook_id; };
+struct pending_key { __u32 tid; __u64 start_ticks; __u16 hook_id; __u8 depth; };
+struct fork_event {
+    __u32 parent_tgid, parent_tid, child_tgid, child_tid;
+    __u64 parent_start_ticks, child_start_ticks, fork_ns;
+    __u64 parent_start_boottime_ns, child_start_boottime_ns;
+};
+struct integrity { __u64 lifecycle_gaps, lifecycle_causes, unmatched_entries; };
+static int admitted_tasks, root_task, depths, inflight, events;
+enum { BPF_NOEXIST = 1, MAX_DEPTH = 8, LIFECYCLE_IDENTITY_MISMATCH = 1,
+       LIFECYCLE_FORK_PARENT_MISMATCH = 2, LIFECYCLE_FORK_MISSING_START = 4, LIFECYCLE_FORK_MAP_UPDATE = 8 };
+static struct lifetime app_slot, app_root;
+static struct task_lifetime land_slot;
+static struct fork_event record;
+static struct integrity integrity;
+static __u64 root_seen, clock_value, drops, gaps;
+static int slot_tid, deleted, reserve_failure, update_failure, reserved, submitted, discarded;
+static bool for_landlock;
+#define BPF_CORE_READ(task, field) ((task)->field)
+#define LOSS(field) (++field)
+static __u64 ticks(struct task_struct *task) { return task->start_boottime; }
+static __u64 task_start_ticks(struct task_struct *task) { return ticks(task); }
+static struct integrity *receipt(void) { return &integrity; }
+static void *bpf_map_lookup_elem(const void *map, const void *key) {
+    if (map == &root_task) return &app_root;
+    if (map == &admitted_tasks && *(__u32 *)key == (__u32)slot_tid)
+        return for_landlock ? (void *)&land_slot : (void *)&app_slot;
+    return 0;
+}
+static int bpf_map_delete_elem(const void *map, const void *key) {
+    (void)key;
+    if (map == &admitted_tasks) { deleted++; slot_tid = 0; return 0; }
+    return -1;
+}
+static int bpf_map_update_elem(const void *map, const void *key, const void *value, int flags) {
+    if (map != &admitted_tasks) return 0;
+    assert(flags == BPF_NOEXIST);
+    if (!for_landlock) assert(reserved && !submitted && !discarded);
+    if (update_failure || slot_tid == (int)*(__u32 *)key) return -1;
+    slot_tid = *(__u32 *)key;
+    if (for_landlock) land_slot = *(const struct task_lifetime *)value;
+    else app_slot = *(const struct lifetime *)value;
+    return 0;
+}
+static struct fork_event *bpf_ringbuf_reserve(const void *map, unsigned long size, int flags) {
+    assert(map == &events && size == sizeof(record) && flags == 0);
+    if (reserve_failure) return 0;
+    reserved++;
+    return &record;
+}
+static void bpf_ringbuf_submit(struct fork_event *event, int flags) {
+    assert(event == &record && !flags && reserved && slot_tid == (int)record.child_tid);
+    submitted++;
+}
+static void bpf_ringbuf_discard(struct fork_event *event, int flags) {
+    assert(event == &record && !flags && reserved && !submitted);
+    discarded++;
+}
+static __u64 bpf_ktime_get_ns(void) { return ++clock_value; }
+#define ring_drops drops
+#define lifecycle_gaps gaps
+static int apparmor_fork(struct task_struct *parent, struct task_struct *child) { @APP_FORK@ }
+static int apparmor_exit(struct task_struct *task) { @APP_EXIT@ }
+#undef lifecycle_gaps
+static void landlock_exit(struct task_struct *task) { @LAND_EXIT@ }
+static int landlock_fork(struct task_struct *parent, struct task_struct *child) { @LAND_FORK@ }
+int main(void) {
+    struct task_struct old = { .pid = 9, .tgid = 9, .start_boottime = 10 };
+    struct task_struct child = { .pid = 11, .tgid = 11, .start_boottime = 20 };
+    slot_tid = 9; app_slot = (struct lifetime){ .tgid = 9, .start_ticks = 11 };
+    app_root = (struct lifetime){ .tgid = 1, .start_ticks = 1 };
+    assert(apparmor_exit(&old) == 0 && gaps == 1 && deleted == 0 && slot_tid == 9);
+    assert(app_slot.start_ticks == 11);
+    app_slot.start_ticks = 10;
+    assert(apparmor_exit(&old) == 0 && gaps == 1 && deleted == 1 && slot_tid == 0);
+    for_landlock = true; slot_tid = 9; land_slot = (struct task_lifetime){9, 11}; deleted = 0;
+    landlock_exit(&old);
+    assert(integrity.lifecycle_gaps == 1 && integrity.lifecycle_causes == 1 && deleted == 0);
+    assert(slot_tid == 9 && land_slot.start_ticks == 11);
+    land_slot.start_ticks = 10; landlock_exit(&old);
+    assert(integrity.lifecycle_gaps == 1 && deleted == 1 && slot_tid == 0);
+    for_landlock = false; slot_tid = 9; app_slot = (struct lifetime){ .tgid = 9, .start_ticks = 10 };
+    reserve_failure = 1;
+    assert(apparmor_fork(&old, &child) == 0 && drops == 1 && slot_tid == 9 && !reserved);
+    reserve_failure = 0; update_failure = 1;
+    assert(apparmor_fork(&old, &child) == 0 && gaps == 2 && slot_tid == 9 && discarded == 1 && !submitted);
+    update_failure = 0; reserved = discarded = 0;
+    assert(apparmor_fork(&old, &child) == 0 && submitted == 1 && slot_tid == 11);
+    assert(record.parent_tid == 9 && record.child_tid == 11 && record.fork_ns == 2);
+    assert(record.parent_start_boottime_ns == 10 && record.child_start_boottime_ns == 20);
+    slot_tid = 11; app_slot = (struct lifetime){ .tgid = 11, .start_ticks = 21 };
+    struct task_struct same = { .pid = 11, .tgid = 11, .start_boottime = 21 };
+    reserved = submitted = discarded = 0;
+    assert(apparmor_fork(&same, &child) == 0 && gaps == 3 && discarded == 1 && app_slot.start_ticks == 21);
+    for_landlock = true; slot_tid = 11; land_slot = (struct task_lifetime){11, 21};
+    assert(landlock_fork(&same, &child) == 0 && integrity.lifecycle_gaps == 2);
+    assert((integrity.lifecycle_causes & LIFECYCLE_FORK_MAP_UPDATE) && land_slot.start_ticks == 21);
+    return 0;
+}
+""".replace("@LAND_FORK@", land_fork).replace("@APP_FORK@", fork).replace("@APP_EXIT@", app_exit).replace("@LAND_EXIT@", land_exit)
+
+with tempfile.TemporaryDirectory(prefix="asb-bpf-lifecycle-") as temporary:
+    source = pathlib.Path(temporary) / "fixture.c"
+    executable = pathlib.Path(temporary) / "fixture"
+    source.write_text(fixture)
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", str(source), "-o", str(executable)], check=True)
+    subprocess.run([str(executable)], check=True)
