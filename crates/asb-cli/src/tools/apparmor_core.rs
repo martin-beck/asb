@@ -397,6 +397,17 @@ mod tests {
         assert!(require_current_sources(&root).is_err());
         fs::write(root.join("bin/apparmor-core"), b"new helper").unwrap();
         assert!(require_current_sources(&root).is_ok());
+        fs::write(
+            root.join("source/apparmor_core.c"),
+            HELPER_SOURCE.replace("version u16=7", "version u16=6"),
+        )
+        .unwrap();
+        assert!(
+            require_current_sources(&root)
+                .unwrap_err()
+                .contains("asb tool install apparmor-core")
+        );
+        fs::write(root.join("source/apparmor_core.c"), HELPER_SOURCE).unwrap();
         fs::write(root.join("source/apparmor_core.bpf.c"), "outdated").unwrap();
         assert!(
             require_current_sources(&root)

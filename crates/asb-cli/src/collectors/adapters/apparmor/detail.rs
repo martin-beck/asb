@@ -100,10 +100,20 @@ struct AttributionIndex<'a> {
 
 /// Verify pages against the retained wire stream and the recorded raw lifecycle
 /// windows. This establishes internal consistency, not a causal relationship.
+#[cfg(test)]
 pub(super) fn verify_report(
     directory: &Path,
     manifest: &Value,
     inventory: &[String],
+) -> Result<bool, String> {
+    verify_report_with_analysis(directory, manifest, inventory, None)
+}
+
+pub(super) fn verify_report_with_analysis(
+    directory: &Path,
+    manifest: &Value,
+    inventory: &[String],
+    analysis: Option<&Value>,
 ) -> Result<bool, String> {
     let pages = manifest["pages"]
         .as_array()
@@ -380,6 +390,20 @@ pub(super) fn verify_report(
         validated += 1;
         Ok(())
     })?;
+    if let Some(analysis) = analysis {
+        match (
+            analysis["coverage"].get("terminal_ring_poll_zero"),
+            stream.terminal_ring_poll_zero,
+        ) {
+            (None, None) => {}
+            (Some(value), outcome) if *value == json!(outcome) => {}
+            _ => {
+                return Err(
+                    "AppArmor terminal ring poll outcome differs from the raw capture".into(),
+                );
+            }
+        }
+    }
     if !source_events.is_empty() {
         return Err("AppArmor turn source is missing from retained raw capture".into());
     }
@@ -938,6 +962,36 @@ mod tests {
         let report_dir = root.join("rendered");
         std::fs::create_dir(&report_dir).unwrap();
         assert!(crate::compare::test_render_apparmor_details(&root, &report_dir).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn terminal_ring_poll_is_reconciled_with_retained_capture() {
+        let mut bytes = versioned_frame(7, 1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(7, 4, id as u64 + 2, &receipt));
+        }
+        let mut terminal = [0u8; 48];
+        terminal[40] = 1;
+        bytes.extend(versioned_frame(7, 3, 84, &terminal));
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-ring-poll-")
+            .unwrap();
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let published = publish(&root, &bytes[..], &[], None, None).unwrap();
+        for (analysis, expected) in [
+            (json!({"coverage":{"terminal_ring_poll_zero":true}}), true),
+            (json!({"coverage":{"terminal_ring_poll_zero":false}}), false),
+            (json!({"coverage":{}}), false),
+        ] {
+            assert_eq!(
+                verify_report_with_analysis(&root, &published.manifest, &[], Some(&analysis))
+                    .is_ok(),
+                expected
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

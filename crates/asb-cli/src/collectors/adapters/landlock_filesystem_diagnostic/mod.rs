@@ -447,6 +447,8 @@ impl CollectorAdapter for LandlockCoreCollector {
             stream.event_count,
             if many_events { &[] } else { &state.events },
         );
+        document["coverage"]["terminal_ring_poll_zero"] =
+            serde_json::json!(stream.integrity.terminal_ring_poll_zero);
         document["network_observation"] = network.receipt(&coverage);
         let should_page = many_events
             || match crate::evidence::json_bytes(&document) {

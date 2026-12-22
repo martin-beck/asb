@@ -1,12 +1,32 @@
 /* Compile with the same libbpf headers/library as the helper. */
 #define main collector_main
 #define ASB_BOUNDARY_TEST
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+static int test_ring_buffer__poll(struct ring_buffer *, int);
+static struct bpf_map *test_find_map(const struct bpf_object *, const char *);
+static int test_map_fd(const struct bpf_map *);
+static __u32 test_key_size(const struct bpf_map *);
+static int test_lookup(int, const void *, void *);
+static int test_next_key(int, const void *, void *);
+#define ring_buffer__poll test_ring_buffer__poll
+#define bpf_object__find_map_by_name test_find_map
+#define bpf_map__fd test_map_fd
+#define bpf_map__key_size test_key_size
+#define bpf_map_lookup_elem test_lookup
+#define bpf_map_get_next_key test_next_key
 #include <stdint.h>
 struct instance;
 static int boundary_request_marker(struct instance *, uint64_t);
 static int boundary_integrity_ok(struct instance *);
 #include "apparmor_core.c"
 #undef main
+#undef ring_buffer__poll
+#undef bpf_object__find_map_by_name
+#undef bpf_map__fd
+#undef bpf_map__key_size
+#undef bpf_map_lookup_elem
+#undef bpf_map_get_next_key
 #include <assert.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
@@ -112,11 +132,49 @@ static void check_boundary(void)
 }
 static int poll_results[8];
 static size_t poll_count, poll_index;
+static int map_integrity, map_root, map_other;
+static struct bpf_map *test_find_map(const struct bpf_object *obj, const char *name)
+{
+    (void)obj;
+    return (struct bpf_map *)(!strcmp(name, "integrity") ? &map_integrity :
+        !strcmp(name, "root_seen") ? &map_root : &map_other);
+}
+static int test_map_fd(const struct bpf_map *map)
+{
+    return map == (struct bpf_map *)&map_integrity ? 1 :
+        map == (struct bpf_map *)&map_root ? 2 : 3;
+}
+static __u32 test_key_size(const struct bpf_map *map)
+{
+    (void)map;
+    return sizeof(uint32_t);
+}
+static int test_lookup(int fd, const void *key, void *value)
+{
+    (void)key;
+    if (fd == 1) {
+        struct final *receipt = value;
+        *receipt = (struct final){ .ring_drops = 7, .reserved = 99 };
+    } else {
+        assert(fd == 2);
+        *(uint64_t *)value = 1;
+    }
+    return 0;
+}
+static int test_next_key(int fd, const void *key, void *next)
+{
+    (void)fd; (void)key; (void)next;
+    return -ENOENT;
+}
 static int fake_poll(struct ring_buffer *ring, int timeout)
 {
     (void)ring;
     assert(timeout == 0 && poll_index < poll_count);
     return poll_results[poll_index++];
+}
+static int test_ring_buffer__poll(struct ring_buffer *ring, int timeout)
+{
+    return fake_poll(ring, timeout);
 }
 static void check_drain(const int *results, size_t count, int expected)
 {
@@ -126,6 +184,29 @@ static void check_drain(const int *results, size_t count, int expected)
     poll_index = 0;
     assert(drain_ring(NULL, fake_poll) == expected);
     assert(poll_index == count);
+}
+static void check_terminal_receipt(int result, bool has_ring, uint64_t expected)
+{
+    struct instance instance = {
+        .obj = (struct bpf_object *)&map_integrity,
+        .ring = has_ring ? (struct ring_buffer *)&map_integrity : NULL,
+    };
+    poll_results[0] = result;
+    poll_count = has_ring ? 1 : 0;
+    poll_index = 0;
+    reader_errors = 0;
+    struct final receipt = settle(&instance);
+    assert(poll_index == poll_count);
+    assert(receipt.reserved == expected && receipt.ring_drops == 7);
+    assert(receipt.reader_truncations >= (result < 0 && has_ring ? 1U : 0U));
+    FILE *stream = tmpfile();
+    assert(stream && emit_to(stream, 3, &receipt, sizeof(receipt)) == 0);
+    assert(fflush(stream) == 0 && fseek(stream, sizeof(struct header), SEEK_SET) == 0);
+    struct final emitted;
+    assert(fread(&emitted, sizeof(emitted), 1, stream) == 1);
+    assert(emitted.reserved == expected && emitted.ring_drops == 7);
+    assert(fclose(stream) == 0);
+    reader_errors = 0;
 }
 static bool check_profile(const char *text)
 {
@@ -167,7 +248,7 @@ static void check_buffered_burst(void)
         assert(receive(NULL, i % 2 ? &audit : &hook, sizeof(hook)) == 0);
         if (i % 100 == 0) assert(receive(NULL, &forked, sizeof(forked)) == 0);
     }
-    struct final final = {};
+    struct final final = { .reserved = 1 };
     assert(emit(3, &final, sizeof(final)) == 0 && fflush(stdout) == 0);
     assert(fseek(capture, 0, SEEK_END) == 0);
     long length = ftell(capture);
@@ -180,7 +261,7 @@ static void check_buffered_burst(void)
         assert((size_t)length - pos >= sizeof(struct header));
         struct header header;
         memcpy(&header, data + pos, sizeof(header));
-        assert(header.magic == 0x41534c4cU && header.version == 6 && header.sequence == expected++);
+        assert(header.magic == 0x41534c4cU && header.version == 7 && header.sequence == expected++);
         assert(header.length >= sizeof(header) && header.length <= (size_t)length - pos);
         if (header.kind == 2) {
             uint16_t id;
@@ -191,6 +272,11 @@ static void check_buffered_burst(void)
             assert(generation == hook.process_start_boottime_ns);
             memcpy(&generation, data + pos + header.length - 2 * sizeof(generation), sizeof(generation));
             assert(generation == hook.start_boottime_ns);
+        } else if (header.kind == 3) {
+            struct final decoded;
+            assert(header.length == sizeof(header) + sizeof(decoded));
+            memcpy(&decoded, data + pos + sizeof(header), sizeof(decoded));
+            assert(decoded.reserved == 1);
         } else if (header.kind == 5) {
             struct fork_event decoded;
             assert(header.length == sizeof(header) + sizeof(decoded));
@@ -329,5 +415,8 @@ int main(void)
     check_drain(interrupted, 4, 0);
     check_drain(persistent, 4, -EINTR);
     check_drain(failed, 2, -EIO);
+    check_terminal_receipt(0, true, 1);
+    check_terminal_receipt(-EIO, true, 2);
+    check_terminal_receipt(0, false, 2);
     return 0;
 }

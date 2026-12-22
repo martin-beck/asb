@@ -21,7 +21,7 @@
 #endif
 
 #define MAGIC 0x41534c4cU
-#define VERSION 3U
+#define VERSION 4U
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
 #define FALLBACK_COUNT 5U
@@ -49,7 +49,9 @@ static unsigned fallback_next(unsigned available, unsigned mask, unsigned *size)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; uint64_t start_boottime_ns, process_start_boottime_ns; } __attribute__((packed));
 _Static_assert(sizeof(struct event) == 96, "Landlock v3 event ABI");
-struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; } __attribute__((packed));
+/* Version 4 appends the nonblocking final poll outcome; it is not a proof of
+ * callback quiescence. 1 means poll consumed no records, 2 means unavailable/error. */
+struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved, drain_outcome; } __attribute__((packed));
 struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes; };
 #define LIFECYCLE_DIAGNOSTIC_V1 (1ULL << 63)
 #define LIFECYCLE_RESIDUAL_DEPTH (1ULL << 3)
@@ -441,6 +443,7 @@ static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buf
 }
 static void drain_and_receipt(struct instance *instance, struct final *total, struct reader *reader) {
   uint32_t index = ROOT_SLOT;
+  total->drain_outcome = 2;
   release_links(instance);
   if (!instance->ring) {
     reader->truncations++;
@@ -450,7 +453,7 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
   if (drained < 0) {
     fprintf(stderr, "landlock-core: final ring drain failed: %s\n", strerror(-drained));
     reader->truncations++;
-  }
+  } else if (drained == 0) total->drain_outcome = 1;
   struct bpf_map *integrity = bpf_object__find_map_by_name(instance->object, "integrity");
   struct bpf_map *inflight = bpf_object__find_map_by_name(instance->object, "inflight");
   struct bpf_map *depths = bpf_object__find_map_by_name(instance->object, "depths");
@@ -660,7 +663,7 @@ int main(int argc, char **argv) {
     }
   }
   if (boundary.fd >= 0 && boundary_incomplete(&boundary, stop)) reader.truncations++;
-  struct final total = {0};
+  struct final total = {.drain_outcome = 2};
   if (instance.object) drain_and_receipt(&instance, &total, &reader);
   total.reader_truncations += reader.truncations;
   if (emit(3, &total, sizeof(total))) goto fail;
