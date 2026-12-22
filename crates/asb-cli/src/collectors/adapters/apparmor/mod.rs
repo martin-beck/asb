@@ -711,6 +711,8 @@ impl CollectorAdapter for AppArmorCollector {
                 "schema_version":1,"collector":"apparmor","status":if state.audit_events > stream.events.len() as u64 { "partial-audit-details" } else { "attached-symbol-observations" },
                 "scope":"calls executed by verified agent process tree","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
                 "coverage":{"linux_release":"7.3.8","inventory_hooks":inventory.len(),
+                    "lineage_receipt_version":1,
+                    "lineage_root_identity_v1":state.root_identity,
                     "attached_hook_and_audit_receipts":stream.receipts.len(),"transport_losses":stream.losses,
                     "terminal_ring_poll_zero":stream.terminal_ring_poll_zero,
                     "admission_precedes_execution":state.attached,"kernel_clock_proven":state.root_clock.is_some(),"reader_drained":false,

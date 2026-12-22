@@ -30,9 +30,13 @@ causal ownership, complete capture, or task success. Existing per-collector
 classification and shutdown qualifications still apply.
 For AppArmor, reconciliation checks the complete assigned retained audit
 sample, including its raw-derived event fields, against the retained capture.
-The separate `lineage_spawn_turn` hint is not independently verified by this
-check and must not be interpreted as causal ownership. Refer to the raw-verified
-detail pages for captured fields.
+For new captures with a `lineage_root_identity_v1` receipt, the report also
+recomputes `lineage_spawn_turn` from the retained fork stream and recorded root
+identity. Older captures without this receipt retain an unverified hint. This
+checks consistency with the stored root observation, which is not independently
+authenticated; the root match is still tick-based and neither case establishes
+causal ownership. Refer to the raw-verified detail pages for
+captured fields.
 
 The opt-in Pi SDK turn prototype in `assets/scripts/pi-sdk-turn-prototype.mjs`
 is not called by ASB. Its offline fixture exercises an awaited direct core-agent

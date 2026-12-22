@@ -182,7 +182,7 @@ fn turn_report_keeps_legacy_apparmor_out_of_raw_turn_tables_and_charts() {
     let root = fixture.0.join("results/sweep-comparison");
     let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
     assert!(html.contains("Historical phase-enriched AppArmor evidence"));
-    assert!(html.contains("lineage_spawn_turn hint is not independently verified"));
+    assert!(html.contains("lineage_spawn_turn hint may be checked"));
     assert!(html.contains("987654"));
     assert!(!html.contains("<td>1</td><td>987654</td>"));
     assert!(!root.join("agent-turn-0.svg").exists());
@@ -207,8 +207,36 @@ fn unknown_apparmor_scope_retains_warning_without_a_raw_chart() {
     let root = fixture.0.join("results/sweep-comparison");
     let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
     assert!(html.contains("Unknown-scope AppArmor evidence"));
-    assert!(html.contains("lineage_spawn_turn hint is not independently verified"));
+    assert!(html.contains("lineage_spawn_turn hint may be checked"));
     assert!(!root.join("agent-turn-0.svg").exists());
+}
+
+#[test]
+fn apparmor_retained_only_events_show_lineage_warning() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.security_clock_witness(0);
+    fixture.write(
+        "sweep-results/000-0/measurements/turn-measurements.json",
+        json!({
+            "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20}],
+            "collectors":{"apparmor":{"status":"partial","source_evidence":{"scope":"fixture"},
+                "observations":[],"events":[],"unattributed_events":[{"id":1,"start_ns":1,"end_ns":2,
+                    "name":"fixture_event","reason":"outside-completed-turn","adjacent_turns":[],
+                    "fields":{"lineage_spawn_turn":1}}]}}
+        }).to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/agent-turn-report.html"),
+    )
+    .unwrap();
+    assert!(html.contains("Retained non-exclusive events"));
+    assert!(html.contains("lineage_spawn_turn hint may be checked"));
+    assert!(html.contains("does not establish causal ownership"));
 }
 
 #[test]
@@ -1011,7 +1039,7 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
     );
     let turns = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
     assert!(turns.contains("href=\"landlock-analysis-report.html\""));
-    assert!(turns.contains("lineage_spawn_turn hint is not independently verified"));
+    assert!(turns.contains("lineage_spawn_turn hint may be checked"));
 }
 
 #[test]
