@@ -1,7 +1,10 @@
 /* Compile with the same libbpf headers and library as the collector. */
 #define main collector_main
+#include <time.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
+static int test_clock_gettime(clockid_t, struct timespec *);
+#define clock_gettime test_clock_gettime
 static int test_ring_buffer__poll(struct ring_buffer *, int);
 static struct bpf_map *test_find_map(const struct bpf_object *, const char *);
 static int test_map_fd(const struct bpf_map *);
@@ -17,6 +20,7 @@ static int test_next_key(int, const void *, void *);
 #define bpf_map_lookup_elem test_lookup
 #define bpf_map_get_next_key test_next_key
 #include "landlock_core.c"
+#undef clock_gettime
 #undef main
 #undef ring_buffer__poll
 #undef bpf_object__find_map_by_name
@@ -30,6 +34,21 @@ static int test_next_key(int, const void *, void *);
 
 static int results[8];
 static size_t count, cursor;
+static uint64_t clock_values[32];
+static size_t clock_count, clock_index;
+static bool fake_clock_enabled;
+static uint64_t fake_clock(void) {
+  assert(clock_index < clock_count);
+  return clock_values[clock_index++];
+}
+static int test_clock_gettime(clockid_t clock, struct timespec *value) {
+  if (!fake_clock_enabled) return clock_gettime(clock, value);
+  uint64_t stamp = fake_clock();
+  if (!stamp) { errno = EIO; return -1; }
+  value->tv_sec = (time_t)(stamp / 1000000000ULL);
+  value->tv_nsec = (long)(stamp % 1000000000ULL);
+  return 0;
+}
 static bool stop_after_polls;
 static int fake_map, fake_admitted;
 static struct bpf_map *test_find_map(const struct bpf_object *obj, const char *name) {
@@ -70,7 +89,47 @@ static void check_drain(const int *values, size_t length, int expected) {
   memcpy(results, values, length * sizeof(*values));
   count = length;
   cursor = 0;
-  assert(drain_ring(NULL, fake_poll) == expected && cursor == length);
+  assert(drain_ring(NULL, fake_poll, monotonic_ns) == expected && cursor == length);
+}
+static void check_deadline(const int *values, size_t length, const uint64_t *times,
+                           size_t time_count, int expected, size_t polls) {
+  assert(length <= sizeof(results) / sizeof(results[0]));
+  assert(time_count <= sizeof(clock_values) / sizeof(clock_values[0]));
+  memcpy(results, values, length * sizeof(*values));
+  memcpy(clock_values, times, time_count * sizeof(*times));
+  count = length; cursor = 0;
+  clock_count = time_count; clock_index = 0;
+  assert(drain_ring(NULL, fake_poll, fake_clock) == expected);
+  assert(cursor == polls && clock_index == time_count);
+}
+static void check_settlement_timeout(void) {
+  struct instance instance = {
+    .object = (struct bpf_object *)&fake_map,
+    .ring = (struct ring_buffer *)&fake_map,
+  };
+  const uint64_t times[] = {1, 2, DRAIN_BUDGET_NS + 1};
+  memcpy(clock_values, times, sizeof(times));
+  clock_count = 3; clock_index = 0;
+  results[0] = 4; count = 1; cursor = 0;
+  struct final receipt = {};
+  struct reader reader = {};
+  fake_clock_enabled = true;
+  drain_and_receipt(&instance, &receipt, &reader);
+  fake_clock_enabled = false;
+  receipt.reader_truncations += reader.truncations;
+  assert(clock_index == 3 && cursor == 1);
+  assert(receipt.drain_outcome == 2 && receipt.ring_drops == 7 && receipt.reader_truncations >= 1);
+  FILE *stream = tmpfile();
+  assert(stream);
+  int saved = dup(STDOUT_FILENO);
+  assert(saved >= 0 && fflush(stdout) == 0 && dup2(fileno(stream), STDOUT_FILENO) >= 0);
+  assert(emit(3, &receipt, sizeof(receipt)) == 0);
+  assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+  assert(fseek(stream, sizeof(struct header), SEEK_SET) == 0);
+  struct final emitted;
+  assert(fread(&emitted, sizeof(emitted), 1, stream) == 1);
+  assert(emitted.drain_outcome == 2 && emitted.ring_drops == 7 && emitted.reader_truncations >= 1);
+  assert(fclose(stream) == 0);
 }
 static void check_terminal_receipt(int result, bool has_ring, uint64_t expected) {
   struct instance instance = {
@@ -155,6 +214,23 @@ int main(void) {
   check_drain(success, 4, 0);
   check_drain(interrupted, 4, -EINTR);
   check_drain(failed, 2, -EIO);
+  const int busy[] = {1, -EINTR, 1};
+  const uint64_t timeout[] = {1, 2, 3, 4, 5, 6, DRAIN_BUDGET_NS + 1};
+  check_deadline(busy, 3, timeout, 7, -ETIMEDOUT, 3);
+  const int empty[] = {0};
+  const uint64_t just_in_time[] = {1, 2, DRAIN_BUDGET_NS};
+  check_deadline(empty, 1, just_in_time, 3, 0, 1);
+  const uint64_t late_zero[] = {1, 2, DRAIN_BUDGET_NS + 1};
+  check_deadline(empty, 1, late_zero, 3, -ETIMEDOUT, 1);
+  const uint64_t deadline_before_poll[] = {1, DRAIN_BUDGET_NS + 1};
+  check_deadline(empty, 1, deadline_before_poll, 2, -ETIMEDOUT, 0);
+  const uint64_t clock_start_failure[] = {0};
+  check_deadline(empty, 1, clock_start_failure, 1, -EIO, 0);
+  const uint64_t clock_failure[] = {1, 2, 0};
+  check_deadline(empty, 1, clock_failure, 3, -EIO, 1);
+  const uint64_t clock_reverse[] = {2, 1};
+  check_deadline(empty, 1, clock_reverse, 2, -EIO, 0);
+  check_settlement_timeout();
   check_terminal_receipt(0, true, 1);
   check_terminal_receipt(-EIO, true, 2);
   check_terminal_receipt(0, false, 2);
