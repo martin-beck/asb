@@ -31,5 +31,9 @@ errno = "=0.3.14"
 name = "asb"
 path = "src/main.rs"
 
+[[bin]]
+name = "clog"
+path = "src/clog_main.rs"
+
 [lints]
 workspace = true

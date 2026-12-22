@@ -218,7 +218,67 @@ struct CoreState {
     turn_attribution_error: Option<String>,
 }
 
+fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String> {
+    let tools = tools.ok_or("initialize an ASB project with `asb init`")?;
+    let executable = measurements::resolve_executable(Some(tools), "landlock-core");
+    let object = tools.join("landlock-core/landlock_core.bpf.o");
+    if !executable.is_file() || !object.is_file() {
+        return Err("Landlock collection requires the project-local helper and object. Run `asb tool install landlock-core` and retry.".into());
+    }
+    crate::tools::landlock_core::require_current_sources(&tools.join("landlock-core"))?;
+    if !measurements::passwordless_sudo_available() {
+        return Err(measurements::passwordless_sudo_error(
+            "landlock-core",
+            &executable,
+        ));
+    }
+    Ok(object)
+}
+
 impl CollectorAdapter for LandlockCoreCollector {
+    fn supports_standalone(&self) -> bool {
+        true
+    }
+    fn standalone_events(
+        &self,
+        directory: &Path,
+        analysis: &serde_json::Value,
+        visit: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
+    ) -> Result<(), String> {
+        detail::for_each_page(
+            directory,
+            &analysis["captured_hook_event_pages"],
+            |events| {
+                for event in events {
+                    visit(event)?;
+                }
+                Ok(())
+            },
+        )
+    }
+    fn standalone_labels<'a>(&self, event: &'a serde_json::Value) -> (&'a str, &'a str) {
+        (
+            event["dispatcher"].as_str().unwrap_or("unavailable"),
+            event["classification"].as_str().unwrap_or("unavailable"),
+        )
+    }
+    fn standalone_check(&self, tools: Option<&Path>) -> Option<Result<(), String>> {
+        Some((|| {
+            if !cfg!(target_os = "linux") {
+                return Err("use a supported Linux host".into());
+            }
+            let active = std::fs::read_to_string("/sys/kernel/security/lsm")
+                .map_err(|_| "make active LSMs readable by mounting securityfs".to_owned())?;
+            if !active.trim().split(',').any(|lsm| lsm == "landlock") {
+                return Err("enable the Landlock LSM in the kernel boot configuration".into());
+            }
+            if !Path::new("/sys/kernel/btf/vmlinux").is_file() {
+                return Err("enable kernel BTF and mount sysfs".into());
+            }
+            core_prerequisites(tools)?;
+            Ok(())
+        })())
+    }
     fn must_run_during_execution(&self, _: &str) -> bool {
         true
     }
@@ -287,25 +347,7 @@ impl CollectorAdapter for LandlockCoreCollector {
             *context.states.state::<CoreState>().borrow_mut() = state;
             return Ok(());
         }
-        let executable = measurements::resolve_executable(context.tool_dir, "landlock-core");
-        let object = context
-            .tool_dir
-            .map(|tools| tools.join("landlock-core/landlock_core.bpf.o"))
-            .ok_or("Landlock collection requires a project tools directory")?;
-        if !executable.is_file() || !object.is_file() {
-            return Err("Landlock collection requires the project-local CO-RE helper and object. Run `asb tool install landlock-core` and retry.".into());
-        }
-        crate::tools::landlock_core::require_current_sources(
-            object
-                .parent()
-                .ok_or("Landlock collector directory missing")?,
-        )?;
-        if !measurements::passwordless_sudo_available() {
-            return Err(measurements::passwordless_sudo_error(
-                "landlock-core",
-                &executable,
-            ));
-        }
+        let object = core_prerequisites(context.tool_dir)?;
         context.sudo_collectors.insert("landlock-core".into());
         state.object = Some(object);
         *context.states.state::<CoreState>().borrow_mut() = state;
@@ -1737,6 +1779,7 @@ mod disabled_turn_tests {
             tid: 4,
             start_ticks: 5,
             start_boottime_ns: None,
+            process_start_boottime_ns: None,
             entry_ns: 6,
             exit_ns: 7,
             operation: 7,

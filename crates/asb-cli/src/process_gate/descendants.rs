@@ -50,6 +50,11 @@ impl DescendantScope {
         first_error.map_or(Ok(()), Err)
     }
 
+    pub(super) fn is_empty_except(&self, retained: u32) -> io::Result<bool> {
+        self.reap_exited()?;
+        Ok(children(self.owner)?.iter().all(|pid| *pid == retained))
+    }
+
     /// Called after the principal client is reaped, before accepting its
     /// submission. A short TERM grace is followed by KILL; repeated sweeps
     /// retain and reap double-forked helpers as their parents exit.
