@@ -123,7 +123,12 @@ impl Capture {
     }
     pub(crate) fn freeze(&mut self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
-        self.release_reservation()?;
+        if self.reserved_bytes.is_some() {
+            return Err(format!(
+                "cannot freeze raw capture {} while its reservation remains active; collector custody is unconfirmed or reservation release failed; preserve capture evidence",
+                self.path.display()
+            ));
+        }
         self.stopped = Some(self.file.metadata().map_err(|error| {
             format!(
                 "cannot freeze admitted raw source {}: {error}",
@@ -526,6 +531,11 @@ mod tests {
             .write_all(b"actual evidence")
             .unwrap();
         assert!(capture.reserve_empty(4096).is_err());
+        let error = capture.freeze().unwrap_err();
+        assert!(error.contains("reservation remains active"));
+        assert!(fs::metadata(&path).unwrap().blocks() * 512 >= 1024 * 1024);
+        assert!(capture.reader().is_err());
+        capture.release_reservation().unwrap();
         capture.freeze().unwrap();
         assert!(fs::metadata(&path).unwrap().blocks() * 512 < 1024 * 1024);
         assert_eq!(capture.diagnostic(100).unwrap(), "actual evidence");

@@ -451,15 +451,19 @@ impl Collector {
         deadline: Instant,
         owner: std::sync::Arc<crate::output_lock::OutputLock>,
     ) -> ProducerCompletion {
-        let mut completion = self.producer.stop_before_with_owner(deadline, Some(owner));
+        let completion = self.producer.stop_before_with_owner(deadline, Some(owner));
         #[cfg(target_os = "linux")]
-        for error in release_confirmed_capture_reservations(&mut self.captures, &completion) {
-            completion.capture_complete = false;
-            completion.error = Some(match completion.error {
-                Some(existing) => format!("{existing}; {error}"),
-                None => error,
-            });
-        }
+        let completion = {
+            let mut completion = completion;
+            for error in release_confirmed_capture_reservations(&mut self.captures, &completion) {
+                completion.capture_complete = false;
+                completion.error = Some(match completion.error {
+                    Some(existing) => format!("{existing}; {error}"),
+                    None => error,
+                });
+            }
+            completion
+        };
         completion
     }
 
@@ -793,7 +797,11 @@ impl Drop for Session {
             collector.producer.request_stop();
         }
         for collector in &mut self.collectors {
-            let _ = collector.stop_before_with_owner(deadline, self._directory_owner.clone());
+            let completion =
+                collector.stop_before_with_owner(deadline, self._directory_owner.clone());
+            if let Some(message) = collector_drop_diagnostic(collector, &completion) {
+                eprintln!("{message}");
+            }
         }
         self.collectors.clear();
         if let Some(mut observer) = self.replay_observer.take() {
@@ -803,6 +811,20 @@ impl Drop for Session {
             let _ = write_json(&self.dir.join("lifecycle.json"), &self.lifecycle);
         }
     }
+}
+
+fn collector_drop_diagnostic(
+    collector: &Collector,
+    completion: &ProducerCompletion,
+) -> Option<String> {
+    completion.error.as_ref().map(|error| {
+        format!(
+            "collector {} cleanup during session drop: {error}; raw captures retained at {} and {}",
+            collector.name,
+            collector.captures[0].path().display(),
+            collector.captures[1].path().display()
+        )
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -2514,6 +2536,44 @@ mod tests {
                 );
             }
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drop_diagnostic_reports_release_failure_and_retained_paths() {
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "reservation-fixture"
+            }
+        }
+        static ADAPTER: Fixture = Fixture;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-drop-release-error-")
+                .unwrap();
+        let mut captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        reserve_collector_captures(&mut captures, 1024 * 1024).unwrap();
+        let mut completion = ProducerCompletion::test_failed(
+            "cannot release unused raw capture reservation: injected failure",
+        );
+        completion.guardian_cleanup_confirmed = Some(true);
+        let collector = Collector {
+            name: "apparmor".into(),
+            adapter: &ADAPTER,
+            producer: Producer::observed(completion.clone()),
+            started: Instant::now(),
+            captures,
+        };
+        let diagnostic = collector_drop_diagnostic(&collector, &completion).unwrap();
+        assert!(diagnostic.contains("cannot release unused raw capture reservation"));
+        assert!(diagnostic.contains(&root.join("stdout").display().to_string()));
+        assert!(diagnostic.contains(&root.join("stderr").display().to_string()));
+        assert!(root.join("stdout").exists() && root.join("stderr").exists());
+        drop(collector);
         fs::remove_dir_all(root).unwrap();
     }
 
