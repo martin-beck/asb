@@ -39,6 +39,7 @@ const BINARY_LIMIT: u64 = 128 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 struct BuildReceipt {
     schema_version: u32,
+    audit_enabled: bool,
     source_sha256: String,
     object_sha256: String,
     helper_sha256: String,
@@ -89,9 +90,10 @@ pub(super) fn binary_digest(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn build_receipt(root: &Path, header: &str) -> Result<BuildReceipt, String> {
+fn build_receipt(root: &Path, header: &str, audit_enabled: bool) -> Result<BuildReceipt, String> {
     Ok(BuildReceipt {
-        schema_version: 1,
+        schema_version: 2,
+        audit_enabled,
         source_sha256: source_digest(header),
         object_sha256: binary_digest(&root.join("apparmor_core.bpf.o"))?,
         helper_sha256: binary_digest(&root.join("bin/apparmor-core"))?,
@@ -125,7 +127,10 @@ pub(crate) fn require_current_sources(root: &Path) -> Result<(), String> {
     let receipt = crate::compare::read_apparmor_evidence(root, "build-receipt.json", 4096)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<BuildReceipt>(&bytes).ok());
-    if receipt != build_receipt(root, &expected_header).ok() || receipt.is_none() {
+    let release =
+        fs::read_to_string("/proc/sys/kernel/osrelease").map_err(|error| error.to_string())?;
+    let audit_enabled = crate::collectors::adapters::apparmor::reviewed_release(release.trim());
+    if receipt != build_receipt(root, &expected_header, audit_enabled).ok() || receipt.is_none() {
         return Err("The project-local AppArmor collector build receipt is missing, stale or does not match the installed binaries. Run `asb tool install apparmor-core` and retry; existing captures are not modified.".into());
     }
     Ok(())
@@ -278,6 +283,11 @@ fn install(
     progress(50, crate::install::ProgressStage::Building);
     let object = root.join("apparmor_core.bpf.o");
     let mut bpf = scope.prepare(&clang, Purpose::Build, "AppArmor CO-RE BPF compilation")?;
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").map_err(crate::io_error)?;
+    let audit_enabled = crate::collectors::adapters::apparmor::reviewed_release(release.trim());
+    if !audit_enabled {
+        bpf.command_mut().arg("-DASB_NO_AUDIT");
+    }
     bpf.command_mut()
         .args([
             "-g",
@@ -320,8 +330,12 @@ fn install(
     }
     make_executable(&executable)?;
     owner.consume(scope.finish()?)?;
-    let receipt =
-        build_receipt(root, &hook_header(INVENTORY).map_err(Error::Input)?).map_err(Error::Io)?;
+    let receipt = build_receipt(
+        root,
+        &hook_header(INVENTORY).map_err(Error::Input)?,
+        audit_enabled,
+    )
+    .map_err(Error::Io)?;
     let source = |path: &Path| {
         path.to_str()
             .map(str::to_owned)
@@ -387,9 +401,17 @@ mod tests {
         fs::write(root.join("apparmor_core.bpf.o"), b"new object").unwrap();
         fs::write(root.join("bin/apparmor-core"), b"new helper").unwrap();
         assert!(require_current_sources(&root).is_err());
-        let receipt = build_receipt(&root, &hook_header(INVENTORY).unwrap()).unwrap();
+        let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+        let audit_enabled = crate::collectors::adapters::apparmor::reviewed_release(release.trim());
+        let receipt =
+            build_receipt(&root, &hook_header(INVENTORY).unwrap(), audit_enabled).unwrap();
         crate::evidence::write_json(&root.join("build-receipt.json"), &receipt).unwrap();
         assert!(require_current_sources(&root).is_ok());
+        let incompatible =
+            build_receipt(&root, &hook_header(INVENTORY).unwrap(), !audit_enabled).unwrap();
+        crate::evidence::write_json(&root.join("build-receipt.json"), &incompatible).unwrap();
+        assert!(require_current_sources(&root).is_err());
+        crate::evidence::write_json(&root.join("build-receipt.json"), &receipt).unwrap();
         fs::write(root.join("apparmor_core.bpf.o"), b"old object").unwrap();
         assert!(require_current_sources(&root).is_err());
         fs::write(root.join("apparmor_core.bpf.o"), b"new object").unwrap();

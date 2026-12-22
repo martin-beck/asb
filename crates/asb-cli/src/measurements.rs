@@ -795,6 +795,7 @@ impl Session {
     /// Use exactly the negotiated adapter set. Later environment changes cannot
     /// activate an adapter omitted from the saved plan.
     /// Project authority is explicit; output paths never select capabilities.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_with_resolved_collectors_and_parent(
         project_root: &Path,
         dir: &Path,
@@ -803,6 +804,8 @@ impl Session {
         tool_dir: Option<&Path>,
         cgroup_parent: Option<&Path>,
         ignore_collector: bool,
+        standalone: bool,
+        standalone_options: collectors::StandaloneOptions,
     ) -> Result<Self, String> {
         let adapters = active
             .iter()
@@ -819,6 +822,8 @@ impl Session {
             false,
             Some(project_root),
             ignore_collector,
+            standalone,
+            standalone_options,
         )
     }
 
@@ -863,6 +868,8 @@ impl Session {
             _namespace_only,
             project_root,
             false,
+            false,
+            collectors::StandaloneOptions::default(),
         )
     }
 
@@ -876,6 +883,8 @@ impl Session {
         _namespace_only: bool,
         project_root: Option<&Path>,
         ignore_collector: bool,
+        standalone: bool,
+        standalone_options: collectors::StandaloneOptions,
     ) -> Result<Self, String> {
         let selected = collectors::expand_dependencies(selected);
         fs::create_dir_all(dir).map_err(|e| {
@@ -946,8 +955,15 @@ impl Session {
         }
         // Privilege and tracefs checks must complete before any agent process
         // is prepared. This prevents a partially measured benchmark run.
-        let (sudo_collectors, states) =
-            preflight_collectors(project_root, dir, &selected, tool_dir, &adapters)?;
+        let (sudo_collectors, states) = preflight_collectors(
+            project_root,
+            dir,
+            &selected,
+            tool_dir,
+            &adapters,
+            standalone,
+            &standalone_options,
+        )?;
         let started_unix_ms = unix_ms();
         let mut session = Self {
             adapters,
@@ -2159,10 +2175,14 @@ fn preflight_collectors(
     selected: &[String],
     tool_dir: Option<&Path>,
     adapters: &[&'static dyn collectors::CollectorAdapter],
+    standalone: bool,
+    standalone_options: &collectors::StandaloneOptions,
 ) -> Result<(BTreeSet<String>, collectors::CollectorStates), String> {
     let mut sudo_collectors = BTreeSet::new();
     let mut states = collectors::CollectorStates::default();
     let mut context = collectors::PreflightContext {
+        standalone,
+        standalone_options,
         project_root,
         measurement_dir,
         selected,

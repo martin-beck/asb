@@ -6,18 +6,19 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const HELP: &str = "Usage: clog check [--project-dir DIR]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... -- PROGRAM [ARG]...\n\nRuns use available Landlock and AppArmor collectors by default. AppArmor collection transitions the command to the asb-observe-complain profile; this changes its security context and explicit denies may still apply. The selected ASB project must have collector tools installed.\n";
+const HELP: &str = "Usage: clog check [--project-dir DIR] [--apparmor-complain]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... [--apparmor-complain] -- PROGRAM [ARG]...\n\nRuns use available Landlock and AppArmor collectors by default. AppArmor observes the existing profile unless --apparmor-complain explicitly requests a transition. The selected ASB project must have collector tools installed.\n";
 
 struct Options {
     project: PathBuf,
     output: PathBuf,
     collectors: Vec<String>,
     command: Vec<OsString>,
+    collector_options: crate::collectors::StandaloneOptions,
 }
 
 enum Request {
     Help,
-    Check(PathBuf),
+    Check(PathBuf, crate::collectors::StandaloneOptions),
     Run(Options),
 }
 
@@ -33,6 +34,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
     let mut output = PathBuf::from("clog-results");
     let mut collectors = Vec::new();
     let mut command = None;
+    let mut collector_options = crate::collectors::StandaloneOptions::default();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Request::Help),
@@ -45,6 +47,12 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
                     .next()
                     .ok_or("--project-dir requires a directory")?
                     .into();
+            }
+            Some("--apparmor-complain") => {
+                if collector_options.apparmor_complain {
+                    return Err("duplicate --apparmor-complain".into());
+                }
+                collector_options.apparmor_complain = true;
             }
             Some("--output") if !check => {
                 output = args.next().ok_or("--output requires a directory")?.into();
@@ -66,7 +74,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
         }
     }
     if check {
-        return Ok(Request::Check(project));
+        return Ok(Request::Check(project, collector_options));
     }
     let command = command
         .filter(|command| !command.is_empty())
@@ -76,6 +84,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
         output,
         collectors,
         command,
+        collector_options,
     }))
 }
 
@@ -85,8 +94,8 @@ pub(super) fn entry(args: Vec<OsString>) -> ExitCode {
             print!("{HELP}");
             ExitCode::SUCCESS
         }
-        Ok(Request::Check(project)) => {
-            check(&project);
+        Ok(Request::Check(project, options)) => {
+            check(&project, &options);
             ExitCode::SUCCESS
         }
         Ok(Request::Run(options)) => match run(options) {
@@ -109,7 +118,7 @@ struct Capability {
     explanation: String,
 }
 
-fn capabilities(project: &Path) -> Vec<Capability> {
+fn capabilities(project: &Path, options: &crate::collectors::StandaloneOptions) -> Vec<Capability> {
     let tools = crate::project::load(project)
         .ok()
         .map(|(root, config)| crate::project::resolve(&root, &config.tools_dir));
@@ -117,7 +126,7 @@ fn capabilities(project: &Path) -> Vec<Capability> {
         .iter()
         .filter_map(|adapter| {
             adapter
-                .standalone_check(tools.as_deref())
+                .standalone_check(tools.as_deref(), options)
                 .map(|result| match result {
                     Ok(()) => Capability {
                         name: adapter.id(),
@@ -136,7 +145,7 @@ fn capabilities(project: &Path) -> Vec<Capability> {
         .collect()
 }
 
-fn check(project: &Path) {
+fn check(project: &Path, options: &crate::collectors::StandaloneOptions) {
     println!(
         "{:<24} {:<12} Description / enablement",
         "Feature", "Host status"
@@ -154,7 +163,7 @@ fn check(project: &Path) {
         "{:<24} {:<12} Per-collector HTML and retained machine-readable captures",
         "Reports", "supported"
     );
-    for capability in capabilities(project) {
+    for capability in capabilities(project, options) {
         println!(
             "{:<24} {:<12} {}",
             capability.name,
@@ -180,9 +189,26 @@ fn run(mut options: Options) -> Result<u8, String> {
     if crate::interruption::requested() {
         return Ok(130);
     }
-    let available = capabilities(&options.project);
+    let available = capabilities(&options.project, &options.collector_options);
     if crate::interruption::requested() {
         return Ok(130);
+    }
+    if options.collector_options.apparmor_complain {
+        if !options.collectors.is_empty()
+            && !options.collectors.iter().any(|name| name == "apparmor")
+        {
+            return Err("--apparmor-complain requires the AppArmor collector".into());
+        }
+        let capability = available
+            .iter()
+            .find(|capability| capability.name == "apparmor")
+            .ok_or("AppArmor collector is unavailable")?;
+        if !capability.ready {
+            return Err(format!(
+                "apparmor unavailable: {}; run `clog check --apparmor-complain`",
+                capability.explanation
+            ));
+        }
     }
     if options.collectors.is_empty() {
         for capability in &available {
@@ -235,6 +261,8 @@ fn run(mut options: Options) -> Result<u8, String> {
         Some(&tools),
         None,
         false,
+        true,
+        options.collector_options,
     )?;
     session.event(LifecycleEvent::RunStarted)?;
     if crate::interruption::requested() {
@@ -251,7 +279,7 @@ fn run(mut options: Options) -> Result<u8, String> {
     for name in &options.collectors {
         crate::collectors::find(name)
             .expect("validated collector")
-            .standalone_prepare_launch(&mut command)?;
+            .standalone_prepare_launch(&mut command, &options.collector_options)?;
     }
     let target = route.target(&command);
     session.agent_launch_prepared(&target);
@@ -275,7 +303,7 @@ fn run(mut options: Options) -> Result<u8, String> {
     for name in &options.collectors {
         crate::collectors::find(name)
             .expect("validated collector")
-            .standalone_verify_launch(&mut session, pid)?;
+            .standalone_verify_launch(&mut session, pid, &options.collector_options)?;
     }
     session.event(LifecycleEvent::AgentStarted)?;
     session.attach_native_principal(root, guardian)?;

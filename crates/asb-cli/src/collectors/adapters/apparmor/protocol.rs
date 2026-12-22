@@ -23,6 +23,7 @@ pub(super) struct Event {
     pub exit_ns: u64,
     pub operation: u16,
     pub flags: u16,
+    pub unqualified_return: bool,
     pub values: [u64; 4],
     pub audit_op: Option<String>,
     pub audit_name: Option<String>,
@@ -62,6 +63,7 @@ pub(super) struct Fork {
 
 #[derive(Debug)]
 pub(super) struct Stream {
+    pub version: u16,
     pub events: Vec<Event>,
     pub forks: Vec<Fork>,
     pub receipts: BTreeMap<u16, u8>,
@@ -109,7 +111,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     }
     let version = number(prefix, 4, 2);
     if number(prefix, 0, 4) != 0x4153_4c4c
-        || !matches!(version, 4..=6)
+        || !matches!(version, 4..=7)
         || number(prefix, 6, 2) != 1
         || number(prefix, 8, 4) != HEADER as u64
         || number(prefix, 12, 4) != 0
@@ -133,11 +135,19 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
             || number(frame, 16, 8) != (i + 2) as u64
             || number(frame, 24, 8) == 0
             || number(frame, HEADER, 2) != i as u64
-            || frame[HEADER + 2] != 1
+            || if version == 7 {
+                !matches!(frame[HEADER + 2], 1..=3)
+            } else {
+                frame[HEADER + 2] != 1
+            }
+            || (version == 7 && i == 0 && frame[HEADER + 2] != 2)
             || frame[HEADER + 3..HEADER + 8] != [0; 5]
         {
             return Err(format!("AppArmor hook/audit receipt {i} is not attached"));
         }
+    }
+    if version == 7 && !(1..82).any(|i| prefix[HEADER + i * (HEADER + 8) + HEADER + 2] == 1) {
+        return Err("no compatible AppArmor hooks were attached".into());
     }
     Ok(true)
 }
@@ -199,7 +209,7 @@ pub(super) fn decode_reader_events(
                 (kind, length),
                 (1, 32) | (2, 120) | (2, 672) | (3, 80) | (4, 40) | (5, 88)
             ),
-            6 => matches!(
+            6 | 7 => matches!(
                 (kind, length),
                 (1, 32) | (2, 128) | (2, 680) | (3, 80) | (4, 40) | (5, 88)
             ),
@@ -234,7 +244,12 @@ pub(super) fn decode_reader_events(
                 let id = number(body, 0, 2) as u16;
                 if id > HOOKS
                     || id as u64 != sequence - 2
-                    || body[2] != 1
+                    || if frame_version == 7 {
+                        !matches!(body[2], 1..=3)
+                    } else {
+                        body[2] != 1
+                    }
+                    || (frame_version == 7 && id == 0 && body[2] != 2)
                     || body[3..8] != [0; 5]
                     || receipts.insert(id, body[2]).is_some()
                 {
@@ -253,13 +268,14 @@ pub(super) fn decode_reader_events(
                     || (id == 0
                         && length
                             != match frame_version {
-                                6 => 680,
+                                6 | 7 => 680,
                                 5 => 672,
                                 _ => 664,
                             })
                     || (id != 0 && frame_version == 5 && length != 120)
-                    || (id != 0 && frame_version == 6 && length != 128)
-                    || !receipts.contains_key(&id)
+                    || (id != 0 && frame_version >= 6 && length != 128)
+                    || receipts.get(&id) != Some(&1)
+                    || (frame_version == 7 && (id == 0 || flags & 4 == 0))
                     || operation != u16::from(id == 0)
                     || flags & !63 != 0
                     || (id != 0 && flags & 51 != 0)
@@ -276,10 +292,10 @@ pub(super) fn decode_reader_events(
                     || (frame_version >= 5
                         && number(
                             body,
-                            body.len() - if frame_version == 6 { 16 } else { 8 },
+                            body.len() - if frame_version >= 6 { 16 } else { 8 },
                             8,
                         ) == 0)
-                    || (frame_version == 6 && number(body, body.len() - 8, 8) == 0)
+                    || (frame_version >= 6 && number(body, body.len() - 8, 8) == 0)
                     || entry_ns == 0
                     || exit_ns < entry_ns
                     || number(body, 44, 4) != 0
@@ -330,16 +346,17 @@ pub(super) fn decode_reader_events(
                     start_boottime_ns: (frame_version >= 5).then(|| {
                         number(
                             body,
-                            body.len() - if frame_version == 6 { 16 } else { 8 },
+                            body.len() - if frame_version >= 6 { 16 } else { 8 },
                             8,
                         )
                     }),
-                    process_start_boottime_ns: (frame_version == 6)
+                    process_start_boottime_ns: (frame_version >= 6)
                         .then(|| number(body, body.len() - 8, 8)),
                     entry_ns,
                     exit_ns,
                     operation,
                     flags,
+                    unqualified_return: frame_version == 7,
                     values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
                     audit_op,
                     audit_name,
@@ -403,10 +420,14 @@ pub(super) fn decode_reader_events(
             }
         }
     }
-    if receipts.len() != 82 || losses.is_none() {
+    if receipts.len() != 82
+        || losses.is_none()
+        || (version == Some(7) && !receipts.iter().any(|(id, status)| *id != 0 && *status == 1))
+    {
         return Err("AppArmor stream lacks complete receipts/final integrity".into());
     }
     Ok(Stream {
+        version: version.unwrap() as u16,
         events,
         forks,
         receipts,
@@ -504,6 +525,43 @@ mod tests {
     #[test]
     fn complete_empty_stream() {
         assert_eq!(decode(&complete()).unwrap().receipts.len(), 82);
+    }
+
+    #[test]
+    fn partial_receipts_require_attached_hooks_and_qualified_events() {
+        let mut bytes = complete_version(7);
+        for id in 0..82 {
+            bytes[HEADER + id * (HEADER + 8) + HEADER + 2] = 2;
+        }
+        assert!(ready(&bytes).is_err());
+        assert!(decode(&bytes).is_err());
+        bytes[HEADER + (HEADER + 8) + HEADER + 2] = 1;
+        assert!(ready(&bytes).unwrap());
+        assert_eq!(decode(&bytes).unwrap().receipts[&1], 1);
+        bytes[HEADER + HEADER + 2] = 1;
+        assert!(ready(&bytes).is_err());
+        assert!(decode(&bytes).is_err());
+        bytes[HEADER + HEADER + 2] = 2;
+        bytes.truncate(bytes.len() - 80);
+        let mut event = [0u8; 96];
+        event[0..2].copy_from_slice(&1u16.to_le_bytes());
+        event[4..8].copy_from_slice(&12u32.to_le_bytes());
+        event[8..12].copy_from_slice(&12u32.to_le_bytes());
+        event[16..24].copy_from_slice(&3u64.to_le_bytes());
+        event[24..32].copy_from_slice(&10u64.to_le_bytes());
+        event[32..40].copy_from_slice(&11u64.to_le_bytes());
+        event[42..44].copy_from_slice(&4u16.to_le_bytes());
+        event[80..88].copy_from_slice(&123u64.to_le_bytes());
+        event[88..96].copy_from_slice(&100u64.to_le_bytes());
+        bytes.extend(versioned_frame(7, 2, 84, &event));
+        bytes.extend(versioned_frame(7, 3, 85, &[0; 48]));
+        assert_eq!(decode(&bytes).unwrap().total_events, 1);
+        let event_start = bytes.len() - 80 - 128;
+        bytes[event_start + HEADER] = 2;
+        assert!(decode(&bytes).is_err());
+        bytes[event_start + HEADER] = 1;
+        bytes[event_start + HEADER + 42] = 0;
+        assert!(decode(&bytes).is_err());
     }
 
     #[test]

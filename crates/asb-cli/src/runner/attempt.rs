@@ -223,6 +223,8 @@ impl<'a> ConfiguredAttempt<'a> {
                         .flatten()
                         .map(Path::new),
                     options.ignore_collector,
+                    false,
+                    crate::collectors::StandaloneOptions::default(),
                 )
             })
             .transpose()

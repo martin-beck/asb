@@ -16,12 +16,22 @@ explicitly selected collector is an error. Hook attachment is verified during
 the run, not by `clog check`; a prerequisite check is not a coverage proof.
 
 Install the project-local helpers with `asb tool install apparmor-core` and
-`asb tool install landlock-core`. The AppArmor collector is qualified only for
-Linux 7.3.8 and requires the installed `asb-observe-complain` profile to be
-loaded in complain mode. Clog changes the command's AppArmor security context
-to that profile; explicit denies may still apply. Use an appropriately
-isolated host and follow the profile ownership and installation guidance in
-`APPARMOR_ANALYSIS.md`. Both collectors need kernel BTF and noninteractive
+`asb tool install landlock-core`. By default, AppArmor hook observation does
+not load, replace, or request a transition to a profile. Normal host policy may
+still transition the command on exec. Clog checks that its launcher has the same
+label as the caller and refuses to proceed if it does not. The label at target
+exec and later transitions are not continuously verified. Pass
+`--apparmor-complain` to both `clog check` and `clog run` to explicitly request
+the separately installed and loaded `asb-observe-complain` profile. That can
+weaken confinement; use an isolated disposable environment and follow
+`APPARMOR_ANALYSIS.md`.
+
+Linux 7.3.8 has a reviewed hook inventory and audit decoder. On other kernels,
+the helper attempts the available symbols from that inventory and reports the
+attachment status of each one. Such captures are partial: the inventory and
+hook signatures are not qualified, and hook return values and audit details
+are unavailable. Kernels missing required BPF, BTF, or tracing facilities may
+not support the helper at all. Both collectors need kernel BTF and noninteractive
 privilege for their helpers. `clog check` reports the first missing prerequisite
 and an actionable next step for each collector. The current ASB privilege route
 requires `sudo -n true`; it does not support helper-only sudo policies or a
@@ -55,6 +65,13 @@ ASB_APPARMOR_CAPTURE_MIB=1 python3 scripts/test_clog_e2e.py \
   --clog /absolute/path/to/clog --project-dir /path/to/project \
   --output /path/to/new/test-results
 ```
+
+Use `--collector apparmor` or `--collector landlock` to require only those
+collectors. On an isolated guest with the complain profile installed, repeat
+with `--apparmor-complain` and a different output directory to compare modes.
+Hook calls are eBPF observations, but exact counts can differ across executions;
+profile-dependent decisions, audit records, and workload behavior can also
+differ. Matching counts do not establish equivalent policy or full coverage.
 
 Standalone collectors opt in through `CollectorAdapter`; each adapter owns its
 readiness checks, launch preparation, event page traversal, and report labels.

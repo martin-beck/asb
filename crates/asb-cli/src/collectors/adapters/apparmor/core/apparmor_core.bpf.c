@@ -38,6 +38,7 @@ struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 25); } eve
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct lifetime); } root_task SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } clock_hz SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } apparmor_audit_pre SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } unqualified_returns SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } root_seen SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u32); __type(value, struct lifetime); } admitted_tasks SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 32768); __type(key, struct depth_key); __type(value, __u32); } depths SEC(".maps");
@@ -169,9 +170,13 @@ SEC("kretprobe.multi") int apparmor_exit(struct pt_regs *ctx)
     if (!cookie || cookie > APPARMOR_HOOK_COUNT) return 0;
     __u32 index = cookie - 1;
     __u16 is_void = (apparmor_void_bits[index / 8] >> (index % 8)) & 1;
+    __u32 zero = 0;
+    __u64 *unqualified = bpf_map_lookup_elem(&unqualified_returns, &zero);
+    if (unqualified && *unqualified) is_void = 1;
     __s64 result = (__s32)PT_REGS_RC(ctx);
     return leave(cookie, is_void ? 0 : result, is_void ? 4 : 0);
 }
+#ifndef ASB_NO_AUDIT
 /* FNV-1a over a complete, bounded kernel string; never emit a partial hash. */
 static __noinline __u64 hash_kernel(const char *text)
 {
@@ -250,6 +255,7 @@ SEC("kretprobe.multi") int apparmor_audit_exit(struct pt_regs *ctx)
     if (!bpf_map_lookup_elem(&depths, &key)) return 0;
     return leave(0, 0, 0);
 }
+#endif
 SEC("tp_btf/sched_process_fork") int BPF_PROG(apparmor_fork, struct task_struct *parent, struct task_struct *child)
 {
     __u32 parent_tid = BPF_CORE_READ(parent, pid), child_tid = BPF_CORE_READ(child, pid);

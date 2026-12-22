@@ -94,12 +94,19 @@ impl ProcessData {
 }
 
 pub(crate) struct PreflightContext<'a> {
+    pub standalone: bool,
+    pub standalone_options: &'a StandaloneOptions,
     pub project_root: Option<&'a Path>,
     pub measurement_dir: &'a Path,
     pub selected: &'a [String],
     pub tool_dir: Option<&'a Path>,
     pub sudo_collectors: &'a mut BTreeSet<String>,
     pub states: &'a mut CollectorStates,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StandaloneOptions {
+    pub apparmor_complain: bool,
 }
 
 /// A side-effect-free admission result: the adapter has not spawned a
@@ -404,18 +411,27 @@ pub(crate) trait CollectorAdapter: Sync {
     fn supports_standalone(&self) -> bool {
         false
     }
-    fn standalone_prepare_launch(&self, _: &mut std::process::Command) -> Result<(), String> {
+    fn standalone_prepare_launch(
+        &self,
+        _: &mut std::process::Command,
+        _: &StandaloneOptions,
+    ) -> Result<(), String> {
         Ok(())
     }
     fn standalone_verify_launch(
         &self,
         _: &mut crate::measurements::Session,
         _: u32,
+        _: &StandaloneOptions,
     ) -> Result<(), String> {
         Ok(())
     }
     /// Host prerequisites for standalone process capture, if supported.
-    fn standalone_check(&self, _: Option<&Path>) -> Option<Result<(), String>> {
+    fn standalone_check(
+        &self,
+        _: Option<&Path>,
+        _: &StandaloneOptions,
+    ) -> Option<Result<(), String>> {
         None
     }
     /// Visit validated, complete captured-event pages for standalone reports.

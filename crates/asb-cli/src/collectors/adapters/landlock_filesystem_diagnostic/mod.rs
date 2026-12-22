@@ -262,7 +262,11 @@ impl CollectorAdapter for LandlockCoreCollector {
             event["classification"].as_str().unwrap_or("unavailable"),
         )
     }
-    fn standalone_check(&self, tools: Option<&Path>) -> Option<Result<(), String>> {
+    fn standalone_check(
+        &self,
+        tools: Option<&Path>,
+        _: &crate::collectors::StandaloneOptions,
+    ) -> Option<Result<(), String>> {
         Some((|| {
             if !cfg!(target_os = "linux") {
                 return Err("use a supported Linux host".into());

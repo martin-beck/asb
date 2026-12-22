@@ -490,7 +490,7 @@ fn detail_event(
         "entry_kernel_ns":event.entry_ns,"exit_kernel_ns":event.exit_ns,
         "normalized_interval_ns":normalized,"turn":turn,"attribution":reason,"adjacent_turns":adjacent,
         "causal_ownership":"unknown","wire_operation":event.operation,"flags":event.flags,
-        "observed_result":if event.id == 0 { None } else { Some(event.result) },
+        "observed_result":if event.id == 0 || event.unqualified_return { None } else { Some(event.result) },
         "audit_type_and_class":(event.id == 0).then_some(event.values[0]),
         "requested_and_denied_masks":(event.id == 0).then_some(event.values[1]),
         "operation_hash":(event.id == 0 && event.flags & 1 == 0).then(|| format!("{:016x}",event.values[2])),
@@ -578,7 +578,7 @@ pub(super) fn publish(
     if count != stream.total_events {
         return Err("AppArmor event details failed the complete-stream partition check".into());
     }
-    let manifest = json!({
+    let mut manifest = json!({
         "schema_version":1,"audit_field_detail_version":1,"status":"complete-captured-events","directory":DETAIL_DIR,
         "events":count,"page_events":PAGE_EVENTS,"pages":pages,"detail_bytes":total_bytes,
         "attribution":{"inside":counts[0],"crossing":counts[1],"outside":counts[2],"clock_unavailable":counts[3]},
@@ -586,6 +586,14 @@ pub(super) fn publish(
         "audit_attribution":{"inside":audit_counts[0],"crossing":audit_counts[1],"outside":audit_counts[2],"clock_unavailable":audit_counts[3]},
         "limitations":"Captured hook events only; temporal turn membership does not establish causal ownership, syscall outcomes, or complete policy requirements."
     });
+    if stream.version == 7 {
+        manifest.as_object_mut().unwrap().remove("audit_events");
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("audit_attribution");
+        manifest["audit_availability"] = json!("unavailable-unqualified-kernel");
+    }
     Ok(Published {
         total: count,
         manifest,
@@ -661,8 +669,10 @@ pub(super) fn attribute_existing(
     result["detail_bytes"] = json!(total_bytes);
     result["attribution"] =
         json!({"inside":counts[0],"crossing":counts[1],"outside":counts[2],"clock_unavailable":0});
-    result["audit_events"] = json!(audit_total);
-    result["audit_attribution"] = json!({"inside":audit_counts[0],"crossing":audit_counts[1],"outside":audit_counts[2],"clock_unavailable":0});
+    if manifest.get("audit_events").is_some() {
+        result["audit_events"] = json!(audit_total);
+        result["audit_attribution"] = json!({"inside":audit_counts[0],"crossing":audit_counts[1],"outside":audit_counts[2],"clock_unavailable":0});
+    }
     Ok(result)
 }
 
@@ -872,6 +882,7 @@ mod tests {
             exit_ns: end,
             operation: 0,
             flags: 0,
+            unqualified_return: false,
             values: [0; 4],
             audit_op: None,
             audit_name: None,
@@ -881,6 +892,54 @@ mod tests {
             profile_namespace: None,
             profile_mode: None,
         }
+    }
+
+    #[test]
+    fn partial_stream_reattribution_keeps_audit_unavailable() {
+        let mut bytes = versioned_frame(7, 1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0u8; 8];
+            receipt[..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = if id == 1 { 1 } else { 2 };
+            bytes.extend(versioned_frame(7, 4, u64::from(id) + 2, &receipt));
+        }
+        let mut event = [0u8; 96];
+        event[0..2].copy_from_slice(&1u16.to_le_bytes());
+        event[4..8].copy_from_slice(&12u32.to_le_bytes());
+        event[8..12].copy_from_slice(&12u32.to_le_bytes());
+        event[16..24].copy_from_slice(&3u64.to_le_bytes());
+        event[24..32].copy_from_slice(&10u64.to_le_bytes());
+        event[32..40].copy_from_slice(&11u64.to_le_bytes());
+        event[42..44].copy_from_slice(&4u16.to_le_bytes());
+        event[80..88].copy_from_slice(&123u64.to_le_bytes());
+        event[88..96].copy_from_slice(&100u64.to_le_bytes());
+        bytes.extend(versioned_frame(7, 2, 84, &event));
+        bytes.extend(versioned_frame(7, 3, 85, &[0; 48]));
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-partial-reattribution-")
+                .unwrap();
+        let inventory = super::super::hooks().unwrap();
+        let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+        assert!(published.manifest.get("audit_events").is_none());
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "kernel_monotonic_boot_domain":"b".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}]
+        }))
+        .unwrap();
+        let attributed =
+            attribute_existing(&root, &published.manifest, &boundaries, &clock).unwrap();
+        assert!(attributed.get("audit_events").is_none());
+        assert!(attributed.get("audit_attribution").is_none());
+        assert_eq!(
+            attributed["audit_availability"],
+            "unavailable-unqualified-kernel"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

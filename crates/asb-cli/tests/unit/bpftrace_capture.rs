@@ -171,6 +171,8 @@ fn isolated_bpftrace_preflight_and_attachment_failures() {
         tool_dir: None,
         sudo_collectors: &mut sudo,
         states: &mut crate::collectors::CollectorStates::default(),
+        standalone: false,
+        standalone_options: &crate::collectors::StandaloneOptions::default(),
     };
     if !matches!(
         case.as_str(),
