@@ -406,6 +406,7 @@ impl Event {
                     tid: self.tid,
                     start_ticks: self.start_ticks,
                     start_boottime_ns: self.start_boottime_ns,
+                    process_start_boottime_ns: self.process_start_boottime_ns,
                 },
                 registered_kernel_ns: self.values[1],
             }
@@ -428,6 +429,7 @@ impl Event {
                 tid: self.tid,
                 start_ticks: self.start_ticks,
                 start_boottime_ns: self.start_boottime_ns,
+                process_start_boottime_ns: self.process_start_boottime_ns,
             },
             source_context,
             entry_kernel_ns: self.entry_ns,
@@ -1347,9 +1349,11 @@ mod tests {
             bytes.extend(matrix(&mut sequence));
             sequence += 1;
             let mut body = event();
+            body[0..2].copy_from_slice(&28u16.to_le_bytes());
             if owner {
                 body[0..2].copy_from_slice(&22u16.to_le_bytes());
                 body[40..42].copy_from_slice(&OPERATION_ASYNC_SIGNAL.to_le_bytes());
+                body[48..56].copy_from_slice(&0u64.to_le_bytes());
                 body[56..64].copy_from_slice(&19u64.to_le_bytes());
             }
             body.extend(123u64.to_le_bytes());
@@ -1380,6 +1384,23 @@ mod tests {
                 .captured_detail(&Inventory::bundled().unwrap())
                 .unwrap();
             assert_eq!(detail["actor"]["process_start_boottime_ns"], 100);
+            let usage = visited[0]
+                .historical_usage(&Inventory::bundled().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(usage.actor.process_start_boottime_ns, Some(100));
+            if owner {
+                assert!(matches!(
+                    usage.source_context,
+                    SourceContext::FileOwnerSetter {
+                        setter: TaskLifetime {
+                            process_start_boottime_ns: Some(100),
+                            ..
+                        },
+                        ..
+                    }
+                ));
+            }
         }
     }
 

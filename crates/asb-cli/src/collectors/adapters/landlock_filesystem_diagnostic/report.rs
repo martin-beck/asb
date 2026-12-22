@@ -138,7 +138,37 @@ fn compatible_evidence(actual: Option<Value>, expected: Value) -> bool {
     };
     normalize_legacy_setter(&mut actual);
     normalize_legacy_task_object(&mut actual, &expected);
+    normalize_legacy_process_generation(&mut actual, &expected, &["usage", "actor"]);
+    normalize_legacy_process_generation(
+        &mut actual,
+        &expected,
+        &["usage", "source_context", "setter"],
+    );
     actual == expected
+}
+
+// Older candidate and turn records omitted this field even when the raw
+// capture had it. A present field must still match the raw-derived value.
+fn normalize_legacy_process_generation(actual: &mut Value, expected: &Value, path: &[&str]) {
+    let mut actual = actual;
+    let mut expected = expected;
+    for key in path {
+        let Some(next_actual) = actual.get_mut(*key) else {
+            return;
+        };
+        let Some(next_expected) = expected.get(*key) else {
+            return;
+        };
+        actual = next_actual;
+        expected = next_expected;
+    }
+    if let (Some(actual), Some(generation)) = (
+        actual.as_object_mut(),
+        expected.get("process_start_boottime_ns"),
+    ) && !actual.contains_key("process_start_boottime_ns")
+    {
+        actual.insert("process_start_boottime_ns".into(), generation.clone());
+    }
 }
 
 // Older async records placed the setter in the target-object field. Only
@@ -178,6 +208,12 @@ fn compatible_turn_event(actual: Option<Value>, expected: Value) -> bool {
         return false;
     };
     normalize_legacy_setter(&mut actual);
+    normalize_legacy_process_generation(&mut actual, &expected, &["fields", "actor"]);
+    normalize_legacy_process_generation(
+        &mut actual,
+        &expected,
+        &["fields", "source_context", "setter"],
+    );
     if expected["name"] == "file_send_sigiotask"
         && expected["fields"]["object"] == json!({"kind":"unknown-task"})
         && actual["fields"]["object"]
@@ -950,6 +986,50 @@ mod tests {
         assert_eq!(display["usage"]["object"]["kind"], "unknown-task");
     }
 
+    #[test]
+    fn legacy_process_generation_is_optional_only_at_actor_and_setter_paths() {
+        let expected = json!({"usage":{"actor":{"pid":42,"tid":43,"start_ticks":7,"process_start_boottime_ns":100},"source_context":{"kind":"file-owner-setter","setter":{"pid":42,"tid":43,"start_ticks":7,"process_start_boottime_ns":100}}}});
+        let mut legacy = expected.clone();
+        legacy["usage"]["actor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("process_start_boottime_ns");
+        legacy["usage"]["source_context"]["setter"]
+            .as_object_mut()
+            .unwrap()
+            .remove("process_start_boottime_ns");
+        assert!(compatible_evidence(Some(legacy.clone()), expected.clone()));
+        for value in [Value::Null, json!(0), json!(101)] {
+            let mut changed = legacy.clone();
+            changed["usage"]["actor"]["process_start_boottime_ns"] = value.clone();
+            assert!(!compatible_evidence(Some(changed), expected.clone()));
+            let mut changed = legacy.clone();
+            changed["usage"]["source_context"]["setter"]["process_start_boottime_ns"] = value;
+            assert!(!compatible_evidence(Some(changed), expected.clone()));
+        }
+        let mut absent_expected = expected.clone();
+        absent_expected["usage"]["actor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("process_start_boottime_ns");
+        assert!(!compatible_evidence(
+            Some(expected.clone()),
+            absent_expected
+        ));
+        let mut unrelated_expected = expected.clone();
+        unrelated_expected["usage"]["object"] =
+            json!({"pid":42,"tid":43,"start_ticks":7,"process_start_boottime_ns":100});
+        let mut unrelated_legacy = unrelated_expected.clone();
+        unrelated_legacy["usage"]["object"]
+            .as_object_mut()
+            .unwrap()
+            .remove("process_start_boottime_ns");
+        assert!(!compatible_evidence(
+            Some(unrelated_legacy),
+            unrelated_expected
+        ));
+    }
+
     fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend(0x4153_4c4cu32.to_le_bytes());
@@ -1429,6 +1509,68 @@ mod tests {
     }
 
     #[test]
+    fn process_generation_reconciles_legacy_and_current_candidate_and_turn_evidence() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "landlock-process-generation-",
+        )
+        .unwrap();
+        let (legacy, mut analysis, boundaries, execution, mut document) = fixture();
+        let mut bytes = Vec::new();
+        let mut offset = 0;
+        while offset < legacy.len() {
+            let length =
+                u32::from_le_bytes(legacy[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            let kind = u16::from_le_bytes(legacy[offset + 6..offset + 8].try_into().unwrap());
+            let mut item = legacy[offset..offset + length].to_vec();
+            item[4..6].copy_from_slice(&3u16.to_le_bytes());
+            if kind == 2 {
+                item[8..12].copy_from_slice(&((length + 16) as u32).to_le_bytes());
+                item.extend(123u64.to_le_bytes());
+                item.extend(100u64.to_le_bytes());
+            }
+            bytes.extend(item);
+            offset += length;
+        }
+        fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        let event = core_protocol::decode(&bytes).unwrap().events.remove(0);
+        let inventory = inventory::Inventory::bundled().unwrap();
+        let usage = event.usage(&inventory).unwrap().unwrap();
+        analysis["candidate_interface_events"][0] =
+            super::super::candidate_event(event.sequence, &usage);
+        let actor = &mut document["collectors"]["landlock"]["events"][0]["fields"]["actor"];
+        actor["start_boottime_ns"] = json!(123);
+        actor["process_start_boottime_ns"] = json!(100);
+        assert!(verify_report_details(&root, &analysis, Some(&document)).is_ok());
+
+        let mut historical_analysis = analysis.clone();
+        historical_analysis["candidate_interface_events"][0]["usage"]["actor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("process_start_boottime_ns");
+        let mut historical_document = document.clone();
+        historical_document["collectors"]["landlock"]["events"][0]["fields"]["actor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("process_start_boottime_ns");
+        assert!(
+            verify_report_details(&root, &historical_analysis, Some(&historical_document)).is_ok()
+        );
+
+        let mut forged = analysis.clone();
+        forged["candidate_interface_events"][0]["usage"]["actor"]["process_start_boottime_ns"] =
+            json!(101);
+        assert!(verify_report_details(&root, &forged, Some(&document)).is_err());
+        let mut forged_document = document.clone();
+        forged_document["collectors"]["landlock"]["events"][0]["fields"]["actor"]["process_start_boottime_ns"] =
+            json!(101);
+        assert!(verify_report_details(&root, &analysis, Some(&forged_document)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn full_hook_pages_are_reconciled_against_capture() {
         let root = std::env::temp_dir().join(format!(
             "asb-landlock-hooks-{}",
@@ -1540,6 +1682,30 @@ mod tests {
         bytes[offset + 40..offset + 42].copy_from_slice(&22u16.to_le_bytes());
         bytes[offset + 48..offset + 56].copy_from_slice(&0u64.to_le_bytes());
         bytes[offset + 56..offset + 64].copy_from_slice(&19u64.to_le_bytes());
+        let mut generated = Vec::new();
+        let mut frame_offset = 0;
+        while frame_offset < bytes.len() {
+            let length = u32::from_le_bytes(
+                bytes[frame_offset + 8..frame_offset + 12]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let kind = u16::from_le_bytes(
+                bytes[frame_offset + 6..frame_offset + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let mut item = bytes[frame_offset..frame_offset + length].to_vec();
+            item[4..6].copy_from_slice(&3u16.to_le_bytes());
+            if kind == 2 {
+                item[8..12].copy_from_slice(&((length + 16) as u32).to_le_bytes());
+                item.extend(123u64.to_le_bytes());
+                item.extend(100u64.to_le_bytes());
+            }
+            generated.extend(item);
+            frame_offset += length;
+        }
+        let bytes = generated;
         fs::write(root.join("landlock.stdout"), &bytes).unwrap();
         fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
         fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
@@ -1555,6 +1721,14 @@ mod tests {
             .remove("setter")
             .unwrap();
         candidate["usage"]["source_context"]["owner"] = setter;
+        candidate["usage"]["actor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("process_start_boottime_ns");
+        candidate["usage"]["source_context"]["owner"]
+            .as_object_mut()
+            .unwrap()
+            .remove("process_start_boottime_ns");
         candidate["usage"]["object"] =
             json!({"kind":"task","pid":event.pid,"start_ticks":event.start_ticks,"signal":null});
         analysis["candidate_interface_events"] = json!([candidate.clone()]);
@@ -1571,13 +1745,21 @@ mod tests {
         let bounds: Boundaries = serde_json::from_value(boundaries).unwrap();
         let clock =
             KernelMonotonicClock::from_recorded_domain(bounds.clock_domain.clone(), 0, 0).unwrap();
-        let turn = serde_json::to_value(
+        let mut turn = serde_json::to_value(
             usage
                 .turn_event(event.sequence, &inventory, &clock, &bounds)
                 .unwrap()
                 .unwrap(),
         )
         .unwrap();
+        turn["fields"]["actor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("process_start_boottime_ns");
+        turn["fields"]["source_context"]["setter"]
+            .as_object_mut()
+            .unwrap()
+            .remove("process_start_boottime_ns");
         document["collectors"]["landlock"]["events"] = json!([turn.clone()]);
         let verified =
             verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
@@ -1635,11 +1817,11 @@ mod tests {
         analysis["raw_capture_sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
         analysis["candidate_interface_events"] = json!([]);
         analysis["candidate_event_pages"] =
-            detail::publish(&root, [candidate].into_iter()).unwrap();
+            detail::publish(&root, [candidate.clone()].into_iter()).unwrap();
         document["collectors"]["landlock"]["events"] = json!([]);
         document["collectors"]["landlock"]["event_pages"] = detail::publish_turns(
             &root,
-            [json!({"partition":"assigned","event":turn})].into_iter(),
+            [json!({"partition":"assigned","event":turn.clone()})].into_iter(),
         )
         .unwrap();
         let operations = detail::publish_operations(
@@ -1655,6 +1837,39 @@ mod tests {
         assert!(!verified.classification_reconciled);
         assert!(verified.raw_capture_bound);
         assert!(verified.turn_clock_reconciled);
+        let candidate_page = root.join("landlock-candidate-details/page-00001.json");
+        let original_candidate = fs::read(&candidate_page).unwrap();
+        let mut altered_candidate = candidate;
+        altered_candidate["usage"]["source_context"]["owner"]["process_start_boottime_ns"] =
+            json!(101);
+        let encoded =
+            crate::evidence::json_bytes(&json!({"schema_version":1,"events":[altered_candidate]}))
+                .unwrap();
+        fs::write(&candidate_page, &encoded).unwrap();
+        let mut changed_analysis = analysis.clone();
+        changed_analysis["candidate_event_pages"]["pages"][0]["sha256"] =
+            json!(format!("{:x}", Sha256::digest(&encoded)));
+        changed_analysis["candidate_event_pages"]["pages"][0]["bytes"] = json!(encoded.len());
+        changed_analysis["candidate_event_pages"]["detail_bytes"] = json!(encoded.len());
+        assert!(verify_report_details(&root, &changed_analysis, Some(&document)).is_err());
+        fs::write(&candidate_page, original_candidate).unwrap();
+        let turn_page = root.join("landlock-turn-details/page-00001.json");
+        let original_turn = fs::read(&turn_page).unwrap();
+        let mut altered_turn = turn;
+        altered_turn["fields"]["source_context"]["setter"]["process_start_boottime_ns"] =
+            json!(101);
+        let encoded = crate::evidence::json_bytes(
+            &json!({"schema_version":1,"events":[{"partition":"assigned","event":altered_turn}]}),
+        )
+        .unwrap();
+        fs::write(&turn_page, &encoded).unwrap();
+        let mut changed_document = document.clone();
+        let manifest = &mut changed_document["collectors"]["landlock"]["event_pages"];
+        manifest["pages"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(&encoded)));
+        manifest["pages"][0]["bytes"] = json!(encoded.len());
+        manifest["detail_bytes"] = json!(encoded.len());
+        assert!(verify_report_details(&root, &analysis, Some(&changed_document)).is_err());
+        fs::write(&turn_page, original_turn).unwrap();
         let qualification = json!({"complete":false,"count_scope":"classified-candidate-subset"});
         document["collectors"]["landlock"]["source_evidence"]["classification"] =
             qualification.clone();
