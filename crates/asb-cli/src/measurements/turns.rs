@@ -1694,6 +1694,7 @@ pub(crate) fn publish(
         &serde_json::json!({
             "schema_version":1,
             "status":"partial",
+            "semantic_validation_version":1,
             "semantic_operations":public_semantic_operations,
             "observed_operations":observed_operations,
             "observed_operation_pages":operation_pages,

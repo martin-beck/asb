@@ -2075,7 +2075,7 @@ fn render_landlock_turn_section(
         return "<p>Per-turn semantic and interface attribution is unavailable: this run did not retain completed turn operation or attributed event evidence.</p>".into();
     }
     let mut html = String::from(
-        "<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories; Landlock elements and AppArmor events are independently observed. Audit attempts include the captured process tree and are counted in the completed turn containing the entire observation. The association does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p>",
+        "<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories, structurally checked against retained turn boundaries but not independently authenticated; Landlock elements and AppArmor events are independently observed. Audit attempts include the captured process tree and are counted in the completed turn containing the entire observation. The association does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p>",
     );
     if let Some(document) = operation_document {
         let assigned = document["assigned_proxy_observations"]

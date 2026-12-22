@@ -1675,6 +1675,137 @@ fn provenance_source_requires_verification(
     Ok(assigned || clock_available || capture_exists)
 }
 
+fn validate_recorded_semantic_operations(
+    documents: &mut BTreeMap<String, Value>,
+) -> Result<(), Error> {
+    use crate::measurements::turns::{Boundaries, SemanticOperation, validate_semantic_operations};
+
+    let Some(document) = documents.get_mut("operation-events") else {
+        return Ok(());
+    };
+    let strict = match document.get("semantic_validation_version") {
+        None => false,
+        Some(value) if value == 1 => true,
+        Some(_) => {
+            return Err(Error::Input(
+                "unsupported semantic validation version".into(),
+            ));
+        }
+    };
+    // Historical records and unavailable publications need not contain the
+    // optional semantic stream. Versioned records must contain their stream.
+    let Some(value) = document.get("semantic_operations") else {
+        return if strict {
+            Err(Error::Input(
+                "versioned semantic operation stream is missing".into(),
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    let mut operations: Vec<SemanticOperation> = serde_json::from_value(value.clone())
+        .map_err(|error| Error::Input(format!("invalid recorded semantic operations: {error}")))?;
+    if operations.is_empty() {
+        return Ok(());
+    }
+    if strict
+        && operations
+            .iter()
+            .any(|operation| operation.proxy_call_id_sha256.is_some())
+    {
+        return Err(Error::Input(
+            "recorded semantic operations must not contain private call identity digests".into(),
+        ));
+    }
+    // Older releases persisted call digests. Remove them from the in-memory
+    // report document without mutating the retained historical artifact.
+    if !strict {
+        for operation in &mut operations {
+            operation.proxy_call_id_sha256 = None;
+        }
+        document["semantic_operations"] =
+            serde_json::to_value(&operations).map_err(|error| Error::Input(error.to_string()))?;
+    }
+    let value = documents.get("agent-turns").ok_or_else(|| {
+        Error::Input("recorded semantic operations require agent turn boundaries".into())
+    })?;
+    let boundaries: Boundaries = serde_json::from_value(value.clone()).map_err(|error| {
+        Error::Input(format!("invalid recorded agent turn boundaries: {error}"))
+    })?;
+    boundaries
+        .validate(Some(boundaries.total_turns))
+        .and_then(|()| {
+            if strict {
+                validate_semantic_operations(&operations, &boundaries)
+            } else {
+                validate_historical_semantic_operations(&operations, &boundaries)
+            }
+        })
+        .map_err(|error| {
+            Error::Input(format!(
+                "recorded semantic operation validation failed: {error}"
+            ))
+        })
+}
+
+fn validate_historical_semantic_operations(
+    operations: &[crate::measurements::turns::SemanticOperation],
+    boundaries: &crate::measurements::turns::Boundaries,
+) -> Result<(), String> {
+    if operations.len() > 65_536 {
+        return Err("historical semantic operation stream exceeds its record limit".into());
+    }
+    let bounded = |value: &str, max| {
+        !value.is_empty() && value.len() <= max && value.bytes().all(|byte| byte.is_ascii_graphic())
+    };
+    let mut ids = BTreeMap::new();
+    for operation in operations {
+        if !bounded(&operation.id, 160)
+            || !bounded(&operation.source, 96)
+            || !matches!(
+                operation.kind.as_str(),
+                "agent.turn"
+                    | "model.response"
+                    | "tool.call"
+                    | "filesystem.read"
+                    | "filesystem.write"
+                    | "process.execute"
+                    | "network.request"
+                    | "source_control.operation"
+                    | "package.install"
+                    | "build.execute"
+                    | "test.execute"
+                    | "agent.delegate"
+                    | "other"
+            )
+            || !boundaries
+                .turns
+                .iter()
+                .any(|turn| turn.index == operation.turn)
+            || ids.insert(operation.id.as_str(), operation).is_some()
+        {
+            return Err("invalid historical semantic operation".into());
+        }
+    }
+    for operation in operations {
+        let mut cursor = operation.parent.as_deref();
+        let mut seen = std::collections::BTreeSet::from([operation.id.as_str()]);
+        while let Some(parent) = cursor {
+            if !seen.insert(parent) {
+                return Err("historical semantic operation parent cycle".into());
+            }
+            let parent = ids
+                .get(parent)
+                .ok_or("historical semantic operation parent is missing")?;
+            if parent.turn != operation.turn {
+                return Err("historical semantic operation parent crosses a turn".into());
+            }
+            cursor = parent.parent.as_deref();
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn load_collectors(
     measurement_dir: &Path,
     measured: bool,
@@ -1761,6 +1892,7 @@ pub(super) fn load_collectors(
             }
         }
     }
+    validate_recorded_semantic_operations(&mut documents)?;
     if let Some(collector) = pending_apparmor_analysis
         && !matches!(collector["status"].as_str(), Some("failed" | "unavailable"))
         && !documents.get("apparmor").is_some_and(|receipt| {
@@ -2198,6 +2330,131 @@ mod pricing_tests {
                 .to_string();
             assert!(error.contains("must be a regular file"));
         });
+    }
+}
+
+#[cfg(test)]
+mod semantic_operation_tests {
+    use super::*;
+
+    fn boundaries() -> Value {
+        json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200,"tool_calls":1}]})
+    }
+
+    fn operation_document() -> Value {
+        json!({"schema_version":1,"status":"partial","semantic_validation_version":1,"semantic_operations":[
+            {"id":"turn-1","turn":1,"kind":"agent.turn","source":"pi-extension-turn-end-v1"},
+            {"id":"turn-1-model","turn":1,"parent":"turn-1","kind":"model.response","source":"pi-extension-turn-end-v1"},
+            {"id":"turn-1-tool-1","turn":1,"parent":"turn-1","kind":"filesystem.read","source":"pi-extension-turn-end-v1"}
+        ]})
+    }
+
+    #[test]
+    fn compare_reconciles_semantic_graph_against_retained_turns() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-semantic-report-")
+                .unwrap();
+        let write =
+            |name: &str, value: &Value| fs::write(root.join(name), value.to_string()).unwrap();
+        let load = || load_collectors(&root, true, &mut BTreeMap::new());
+        write("agent-turns.json", &boundaries());
+        let valid = operation_document();
+        write("operation-events.json", &valid);
+        assert!(load().is_ok());
+        for (field, value) in [
+            ("turn", json!(2)),
+            ("kind", json!("filesystem.mount")),
+            ("parent", json!("turn-1-model")),
+            ("id", json!("turn-1-tool-02")),
+            ("source", json!("unknown")),
+            ("extra", json!("unexpected")),
+            ("proxy_call_id_sha256", json!("a".repeat(64))),
+        ] {
+            let mut invalid = valid.clone();
+            invalid["semantic_operations"][2][field] = value;
+            write("operation-events.json", &invalid);
+            assert!(load().is_err(), "accepted altered {field}");
+        }
+        let mut duplicate = valid.clone();
+        duplicate["semantic_operations"][2]["id"] = json!("turn-1-model");
+        write("operation-events.json", &duplicate);
+        assert!(load().is_err());
+        write("operation-events.json", &valid);
+        let mut invalid_boundaries = boundaries();
+        invalid_boundaries["turns"][0]["tool_calls"] = json!(2);
+        write("agent-turns.json", &invalid_boundaries);
+        assert!(load().is_err());
+        fs::remove_file(root.join("agent-turns.json")).unwrap();
+        assert!(load().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compare_accepts_historical_absent_or_empty_semantics() {
+        for operations in [
+            json!({"status":"unavailable"}),
+            json!({"status":"partial","semantic_operations":[]}),
+        ] {
+            let mut documents = BTreeMap::from([("operation-events".to_owned(), operations)]);
+            assert!(validate_recorded_semantic_operations(&mut documents).is_ok());
+        }
+        let mut documents = BTreeMap::from([(
+            "operation-events".to_owned(),
+            json!({"semantic_operations":null}),
+        )]);
+        assert!(validate_recorded_semantic_operations(&mut documents).is_err());
+        let mut documents = BTreeMap::from([(
+            "operation-events".to_owned(),
+            json!({"semantic_validation_version":1}),
+        )]);
+        assert!(validate_recorded_semantic_operations(&mut documents).is_err());
+    }
+
+    #[test]
+    fn historical_semantics_keep_broader_graphs_but_quarantine_private_digests() {
+        let mut old = operation_document();
+        old.as_object_mut()
+            .unwrap()
+            .remove("semantic_validation_version");
+        old["semantic_operations"][2]["id"] = json!("historic-tool");
+        old["semantic_operations"][2]["proxy_call_id_sha256"] = json!("a".repeat(64));
+        let mut documents = BTreeMap::from([
+            ("operation-events".to_owned(), old),
+            ("agent-turns".to_owned(), boundaries()),
+        ]);
+        assert!(validate_recorded_semantic_operations(&mut documents).is_ok());
+        assert!(
+            documents["operation-events"]["semantic_operations"][2]
+                .get("proxy_call_id_sha256")
+                .is_none()
+        );
+        documents.get_mut("operation-events").unwrap()["semantic_operations"][2]["turn"] = json!(2);
+        assert!(validate_recorded_semantic_operations(&mut documents).is_err());
+    }
+
+    #[test]
+    fn historical_semantics_accept_large_tool_counts_and_missing_counts() {
+        let mut old = operation_document();
+        old.as_object_mut()
+            .unwrap()
+            .remove("semantic_validation_version");
+        let operations = old["semantic_operations"].as_array_mut().unwrap();
+        for index in 2..=70 {
+            operations.push(json!({"id":format!("historical-tool-{index}"),"turn":1,
+                "parent":"turn-1","kind":"tool.call","source":"legacy"}));
+        }
+        let mut old_boundaries = boundaries();
+        old_boundaries["turns"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("tool_calls");
+        let mut documents = BTreeMap::from([
+            ("operation-events".to_owned(), old),
+            ("agent-turns".to_owned(), old_boundaries),
+        ]);
+        assert!(validate_recorded_semantic_operations(&mut documents).is_ok());
     }
 }
 
