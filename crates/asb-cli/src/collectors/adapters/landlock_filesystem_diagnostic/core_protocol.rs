@@ -610,7 +610,7 @@ impl Integrity {
             0 => "unavailable (legacy receipt)".to_owned(),
             flags if flags & (1 << 63) != 0 && flags & !(1 << 63 | 511) == 0 => {
                 let names = [
-                    (1, "exit_identity_mismatch"),
+                    (1, "admission_or_exit_identity_mismatch"),
                     (2, "fork_missing_start"),
                     (4, "fork_map_update"),
                     (8, "residual_depth"),
@@ -1482,7 +1482,7 @@ mod tests {
     fn lifecycle_cause_bitmap_is_bounded_and_never_weakens_failure() {
         for (flags, expected) in [
             (0, "unavailable (legacy receipt)"),
-            ((1u64 << 63) | 1, "exit_identity_mismatch"),
+            ((1u64 << 63) | 1, "admission_or_exit_identity_mismatch"),
             ((1u64 << 63) | 2, "fork_missing_start"),
             ((1u64 << 63) | 4, "fork_map_update"),
             ((1u64 << 63) | 8, "residual_depth"),
@@ -1493,7 +1493,7 @@ mod tests {
             ((1u64 << 63) | 256, "owner_registration_race"),
             (
                 (1u64 << 63) | 17,
-                "exit_identity_mismatch,residual_admitted",
+                "admission_or_exit_identity_mismatch,residual_admitted",
             ),
             (
                 (1u64 << 63) | 512,

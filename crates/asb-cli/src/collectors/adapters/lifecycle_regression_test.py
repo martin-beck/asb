@@ -27,6 +27,7 @@ fork = body(apparmor, "int BPF_PROG(apparmor_fork,")
 app_exit = body(apparmor, "int BPF_PROG(apparmor_task_exit,")
 land_exit = body(landlock, "static __always_inline void release_task(")
 land_fork = body(landlock, "int BPF_PROG(landlock_admit_fork,")
+land_current = body(landlock, "static __always_inline int admitted_current(")
 
 fixture = r"""
 #include <assert.h>
@@ -53,18 +54,21 @@ enum { BPF_NOEXIST = 1, MAX_DEPTH = 8, LIFECYCLE_IDENTITY_MISMATCH = 1,
        LIFECYCLE_FORK_PARENT_MISMATCH = 2, LIFECYCLE_FORK_MISSING_START = 4, LIFECYCLE_FORK_MAP_UPDATE = 8 };
 static struct lifetime app_slot, app_root;
 static struct task_lifetime land_slot;
+static struct task_lifetime land_root, current;
 static struct fork_event record;
 static struct integrity integrity;
 static __u64 root_seen, clock_value, drops, gaps;
 static int slot_tid, deleted, reserve_failure, update_failure, reserved, submitted, discarded;
 static bool for_landlock;
+static bool identity_available = true, root_available = true;
+#define ROOT_SLOT 0
 #define BPF_CORE_READ(task, field) ((task)->field)
 #define LOSS(field) (++field)
 static __u64 ticks(struct task_struct *task) { return task->start_boottime; }
 static __u64 task_start_ticks(struct task_struct *task) { return ticks(task); }
 static struct integrity *receipt(void) { return &integrity; }
 static void *bpf_map_lookup_elem(const void *map, const void *key) {
-    if (map == &root_task) return &app_root;
+    if (map == &root_task) return for_landlock ? (root_available ? (void *)&land_root : 0) : (void *)&app_root;
     if (map == &admitted_tasks && *(__u32 *)key == (__u32)slot_tid)
         return for_landlock ? (void *)&land_slot : (void *)&app_slot;
     return 0;
@@ -99,6 +103,9 @@ static void bpf_ringbuf_discard(struct fork_event *event, int flags) {
     discarded++;
 }
 static __u64 bpf_ktime_get_ns(void) { return ++clock_value; }
+static __u64 bpf_get_current_pid_tgid(void) { return ((__u64)current.tgid << 32) | 9; }
+static int current_identity(struct task_lifetime *identity) { *identity = current; return identity_available; }
+static void lifecycle_failure(__u64 cause) { integrity.lifecycle_gaps++; integrity.lifecycle_causes |= cause; }
 #define ring_drops drops
 #define lifecycle_gaps gaps
 static int apparmor_fork(struct task_struct *parent, struct task_struct *child) { @APP_FORK@ }
@@ -106,6 +113,7 @@ static int apparmor_exit(struct task_struct *task) { @APP_EXIT@ }
 #undef lifecycle_gaps
 static void landlock_exit(struct task_struct *task) { @LAND_EXIT@ }
 static int landlock_fork(struct task_struct *parent, struct task_struct *child) { @LAND_FORK@ }
+static int landlock_current(struct task_lifetime *identity) { @LAND_CURRENT@ }
 int main(void) {
     struct task_struct old = { .pid = 9, .tgid = 9, .start_boottime = 10 };
     struct task_struct child = { .pid = 11, .tgid = 11, .start_boottime = 20 };
@@ -137,9 +145,26 @@ int main(void) {
     for_landlock = true; slot_tid = 11; land_slot = (struct task_lifetime){11, 21};
     assert(landlock_fork(&same, &child) == 0 && integrity.lifecycle_gaps == 2);
     assert((integrity.lifecycle_causes & LIFECYCLE_FORK_MAP_UPDATE) && land_slot.start_ticks == 21);
+    integrity = (struct integrity){}; deleted = 0; current = (struct task_lifetime){9, 10};
+    land_root = (struct task_lifetime){1, 1}; slot_tid = 0;
+    struct task_lifetime observed = {};
+    assert(!landlock_current(&observed) && !integrity.lifecycle_gaps && !deleted);
+    slot_tid = 9; land_slot = (struct task_lifetime){9, 10};
+    assert(landlock_current(&observed) && !integrity.lifecycle_gaps);
+    land_slot.start_ticks = 11;
+    assert(!landlock_current(&observed) && integrity.lifecycle_gaps == 1 && !deleted && land_slot.start_ticks == 11);
+    land_slot = (struct task_lifetime){8, 10};
+    assert(!landlock_current(&observed) && integrity.lifecycle_gaps == 2 && !deleted && land_slot.tgid == 8);
+    land_slot = current; land_root = (struct task_lifetime){9, 11};
+    assert(!landlock_current(&observed) && integrity.lifecycle_gaps == 3 && !deleted);
+    land_root.start_ticks = 10; identity_available = false;
+    assert(!landlock_current(&observed) && integrity.lifecycle_gaps == 4 && !deleted);
+    assert(integrity.lifecycle_causes & LIFECYCLE_IDENTITY_MISMATCH);
+    slot_tid = 0;
+    assert(!landlock_current(&observed) && integrity.lifecycle_gaps == 4 && !deleted);
     return 0;
 }
-""".replace("@LAND_FORK@", land_fork).replace("@APP_FORK@", fork).replace("@APP_EXIT@", app_exit).replace("@LAND_EXIT@", land_exit)
+""".replace("@LAND_CURRENT@", land_current).replace("@LAND_FORK@", land_fork).replace("@APP_FORK@", fork).replace("@APP_EXIT@", app_exit).replace("@LAND_EXIT@", land_exit)
 
 with tempfile.TemporaryDirectory(prefix="asb-bpf-lifecycle-") as temporary:
     source = pathlib.Path(temporary) / "fixture.c"

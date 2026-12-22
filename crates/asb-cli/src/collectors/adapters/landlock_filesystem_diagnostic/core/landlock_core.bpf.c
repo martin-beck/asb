@@ -202,13 +202,20 @@ static __always_inline int admitted_current(struct task_lifetime *identity)
     __u32 index = ROOT_SLOT;
     struct task_lifetime *root;
     struct task_lifetime *admitted;
-    if (!current_identity(identity))
-        return 0;
-    root = bpf_map_lookup_elem(&root_task, &index);
     admitted = bpf_map_lookup_elem(&admitted_tasks, &tid);
-    return admitted && admitted->tgid == identity->tgid
-        && admitted->start_ticks == identity->start_ticks
-        && (!root || tid != root->tgid || root->start_ticks == identity->start_ticks);
+    if (!admitted)
+        return 0;
+    if (!current_identity(identity)) {
+        lifecycle_failure(LIFECYCLE_IDENTITY_MISMATCH);
+        return 0;
+    }
+    root = bpf_map_lookup_elem(&root_task, &index);
+    if (admitted->tgid != identity->tgid || admitted->start_ticks != identity->start_ticks
+        || (root && tid == root->tgid && root->start_ticks != identity->start_ticks)) {
+        lifecycle_failure(LIFECYCLE_IDENTITY_MISMATCH);
+        return 0;
+    }
+    return 1;
 }
 
 static __always_inline int enter_hook(__u16 hook_id, __u16 operation, __u64 value0,
