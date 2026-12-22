@@ -48,7 +48,7 @@
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include "apparmor_hooks.h"
-#define MAX_LINKS (APPARMOR_HOOK_COUNT * 2 + 4)
+#define MAX_LINKS (APPARMOR_HOOK_COUNT * 2 + 5)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; char audit_op[32], audit_name[256]; uint32_t profile_status, profile_mode; char profile_name[128], profile_namespace[128]; uint64_t start_boottime_ns, process_start_boottime_ns; };
 struct fork_event { uint32_t parent_tgid, parent_tid, child_tgid, child_tid; uint64_t parent_start_ticks, child_start_ticks, fork_ns, parent_start_boottime_ns, child_start_boottime_ns; };
@@ -350,7 +350,8 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         || map_update(in, "admitted_tasks", &root->tgid, root)) {
         mark(status, 1, 3); return -1;
     }
-    if (attach_trace(in, "apparmor_fork") || attach_trace(in, "apparmor_task_exit")) {
+    if (attach_trace(in, "apparmor_fork") || attach_trace(in, "apparmor_prepare_exec")
+        || attach_trace(in, "apparmor_task_exit")) {
         mark(status, 1, 3); return -1;
     }
     if (attach_symbol(in, "apparmor_audit", "common_lsm_audit", 0, false)
