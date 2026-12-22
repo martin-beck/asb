@@ -249,6 +249,7 @@ fn usage_for(record: &CapturedEvent, inventory: &Inventory) -> Result<Option<Usa
             tid: record.tid,
             start_ticks: record.birth,
             start_boottime_ns: None,
+            process_start_boottime_ns: None,
         },
         source_context: SourceContext::AdmittedAgentTree,
         entry_kernel_ns: record.entry,

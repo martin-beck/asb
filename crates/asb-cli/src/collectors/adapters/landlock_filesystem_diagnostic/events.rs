@@ -11,6 +11,8 @@ pub(super) struct TaskLifetime {
     pub start_ticks: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_boottime_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_boottime_ns: Option<u64>,
 }
 
 /// A checked interval at a generic security entry point. Dispatcher results
@@ -72,6 +74,7 @@ impl Usage {
                 && actor.tid > 0
                 && actor.start_ticks > 0
                 && actor.start_boottime_ns != Some(0)
+                && actor.process_start_boottime_ns != Some(0)
         };
         let mut ids = std::collections::BTreeSet::new();
         if !valid_actor(&self.actor)
@@ -314,6 +317,7 @@ mod tests {
                 tid: 43,
                 start_ticks: 9,
                 start_boottime_ns: None,
+                process_start_boottime_ns: None,
             },
             source_context: SourceContext::AdmittedAgentTree,
             entry_kernel_ns: start,
@@ -395,6 +399,38 @@ mod tests {
             setter: usage.actor.clone(),
             registered_kernel_ns: 10,
         };
+        assert!(usage.validate(&inventory).is_err());
+    }
+
+    #[test]
+    fn process_generation_survives_turn_evidence_and_legacy_remains_unknown() {
+        let inventory = Inventory::bundled().unwrap();
+        let clock = ReferenceClock::new(BOOT, 1, 0).unwrap();
+        let bounds = boundaries(&clock);
+        let mut usage = event(11, 19);
+        let legacy = serde_json::to_value(&usage).unwrap();
+        assert!(legacy["actor"].get("process_start_boottime_ns").is_none());
+        let restored: Usage = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.actor.process_start_boottime_ns, None);
+
+        usage.actor.start_boottime_ns = Some(123);
+        usage.actor.process_start_boottime_ns = Some(100);
+        let assigned = usage
+            .turn_event(1, &inventory, &clock, &bounds)
+            .unwrap()
+            .unwrap();
+        assert_eq!(assigned.fields["actor"]["process_start_boottime_ns"], 100);
+        usage.entry_kernel_ns = 19;
+        usage.exit_kernel_ns = 21;
+        let retained = usage
+            .retained_turn_event(2, &inventory, &clock, &bounds)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.fields["actor"]["process_start_boottime_ns"], 100);
+        let mut reused = usage.actor.clone();
+        reused.process_start_boottime_ns = Some(101);
+        assert_ne!(usage.actor, reused);
+        usage.actor.process_start_boottime_ns = Some(0);
         assert!(usage.validate(&inventory).is_err());
     }
 
