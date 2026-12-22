@@ -103,7 +103,10 @@ cannot guarantee subsequent path custody or detect changes before the stopped
 snapshot. Handshake and EOF
 waits have deadlines and a timeout is unavailable evidence, not an acknowledgement.
 The handshake deadline is fixed at request admission and is not extended by
-partial frames; callers may shorten it but cannot extend it.
+partial frames; callers may shorten it but cannot extend it. Idle polling after
+an acknowledgement is nonfatal, while any unsolicited bytes remain invalid.
+Boundary status publication is attempted only once, including when its commit
+outcome or durability is unconfirmed; later stops retain the original failure.
 Synthetic tests cover readiness, custody, invalid selection and abandoned or
 failed handshakes. This route is not selected by benchmark execution and does
 not yet join agent boundaries, establish kernel quiescence, or provide turn

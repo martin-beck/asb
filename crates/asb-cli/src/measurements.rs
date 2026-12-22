@@ -806,6 +806,8 @@ pub struct Session {
     boundary_handshake_incomplete: bool,
     #[cfg(target_os = "linux")]
     boundary_handshake_attempted: bool,
+    #[cfg(target_os = "linux")]
+    boundary_publication_attempted: bool,
     boundary_publication_failure: Option<String>,
     stopped_collectors: Vec<StoppedCollector>,
     states: collectors::CollectorStates,
@@ -1159,6 +1161,8 @@ impl Session {
             boundary_handshake_incomplete: false,
             #[cfg(target_os = "linux")]
             boundary_handshake_attempted: false,
+            #[cfg(target_os = "linux")]
+            boundary_publication_attempted: false,
             boundary_publication_failure: None,
             stopped_collectors: Vec::new(),
             states,
@@ -1701,9 +1705,6 @@ impl Session {
             }
         };
         observe(self.stop_collector_processes(false));
-        if let Some(error) = &self.boundary_publication_failure {
-            observe(Err(error.clone()));
-        }
         if let Some(mut observer) = self.replay_observer.take() {
             observer.finish();
         }
@@ -1929,15 +1930,19 @@ impl Session {
         #[cfg(target_os = "linux")]
         if self.boundary_channels_requested && self.boundary_handshake_incomplete {
             let reason = "collector boundary handshake is incomplete or failed".to_owned();
-            if let Err(error) = write_json(
-                &self.dir.join("collector-boundary.json"),
-                &serde_json::json!({"schema_version":1,"status":"unavailable","reason":reason}),
-            ) {
-                let error =
-                    format!("cannot publish unavailable collector boundary status: {error}");
-                self.boundary_publication_failure
-                    .get_or_insert_with(|| error.clone());
-                errors.push(error);
+            if !self.boundary_publication_attempted {
+                self.boundary_publication_attempted = true;
+                if let Err(error) = write_json(
+                    &self.dir.join("collector-boundary.json"),
+                    &serde_json::json!({"schema_version":1,"status":"unavailable","reason":reason}),
+                ) {
+                    self.boundary_publication_failure = Some(format!(
+                        "cannot publish unavailable collector boundary status: {error}"
+                    ));
+                }
+            }
+            if let Some(error) = &self.boundary_publication_failure {
+                errors.push(error.clone());
             }
             for name in ["landlock", "apparmor"] {
                 self.incomplete_collectors
@@ -2141,7 +2146,9 @@ impl Session {
                 ));
             }
             read_failed |= failed_termination;
-            if read_failed && (!boundary_incomplete || boundary_custody_failed) {
+            if read_failed
+                && (!boundary_incomplete || boundary_custody_failed || failed_termination)
+            {
                 data.status = "failed".into();
             }
             if read_failed {
@@ -4036,6 +4043,92 @@ mod tests {
                 assert_eq!(record["status"], "failed");
                 assert_eq!(record["success"], false);
                 fs::remove_dir_all(boundary_dir).unwrap();
+            }
+            for ignore_failures in [false, true] {
+                use super::boundary_coordinator::session::tests::{
+                    ADAPTER, APPARMOR_ALLOWS_FAILURE, channel_collector,
+                    channel_collector_with_exit, time_out_handshake,
+                };
+                let boundary_dir = crate::fixture_namespace::allocate(
+                    &std::env::temp_dir(),
+                    "asb-boundary-allowed-producer-failure-",
+                )
+                .unwrap();
+                let mut session = Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
+                session.boundary_channels_requested = true;
+                session.boundary_handshake_incomplete = true;
+                session.set_test_adapters(vec![&ADAPTER, &APPARMOR_ALLOWS_FAILURE]);
+                session
+                    .collectors
+                    .push(channel_collector(&boundary_dir, &ADAPTER));
+                session.collectors.push(channel_collector_with_exit(
+                    &boundary_dir,
+                    &APPARMOR_ALLOWS_FAILURE,
+                    1,
+                ));
+                time_out_handshake(&mut session);
+                if ignore_failures {
+                    session
+                        .finish_ignoring_collector_failures(run.clone())
+                        .unwrap();
+                } else {
+                    session.finish(run.clone()).unwrap();
+                }
+                let collector: serde_json::Value =
+                    serde_json::from_slice(&fs::read(boundary_dir.join("apparmor.json")).unwrap())
+                        .unwrap();
+                assert_eq!(collector["status"], "failed");
+                assert_eq!(collector["exit_code"], 1);
+                assert!(boundary_dir.join("apparmor.stdout").is_file());
+                fs::remove_dir_all(boundary_dir).unwrap();
+            }
+            for ignore_failures in [false, true] {
+                for point in [
+                    crate::evidence::FaultPoint::RenameOutcome,
+                    crate::evidence::FaultPoint::DirectorySync,
+                ] {
+                    let boundary_dir = crate::fixture_namespace::allocate(
+                        &std::env::temp_dir(),
+                        "asb-boundary-ambiguous-publication-",
+                    )
+                    .unwrap();
+                    let mut session =
+                        Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
+                    session.boundary_channels_requested = true;
+                    session.boundary_handshake_incomplete = true;
+                    let path = boundary_dir.join("collector-boundary.json");
+                    let scope =
+                        crate::evidence::tests::Scope::new(path.clone(), Some(point), vec![]);
+                    let error = session
+                        .event(collectors::LifecycleEvent::AgentExecuteEnd)
+                        .unwrap_err();
+                    assert!(
+                        error.contains("publication") || error.contains("published"),
+                        "{error}"
+                    );
+                    assert_eq!(scope.hits(), 1);
+                    let published = fs::read(&path).unwrap();
+                    let failure = if ignore_failures {
+                        session
+                            .finish_ignoring_collector_failures(run.clone())
+                            .unwrap_err()
+                    } else {
+                        session.finish(run.clone()).unwrap_err()
+                    };
+                    assert!(
+                        failure.contains("cannot publish unavailable collector boundary status"),
+                        "{failure}"
+                    );
+                    assert_eq!(scope.hits(), 1);
+                    assert_eq!(fs::read(&path).unwrap(), published);
+                    let record: serde_json::Value =
+                        serde_json::from_slice(&fs::read(boundary_dir.join("run.json")).unwrap())
+                            .unwrap();
+                    assert_eq!(record["status"], "failed");
+                    assert_eq!(record["workload_success"], true);
+                    drop(scope);
+                    fs::remove_dir_all(boundary_dir).unwrap();
+                }
             }
             for ignore_failures in [false, true] {
                 let boundary_dir = crate::fixture_namespace::allocate(

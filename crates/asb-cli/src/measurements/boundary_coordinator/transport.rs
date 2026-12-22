@@ -527,6 +527,9 @@ impl<'a> Driver<'a> {
     }
 
     pub(super) fn request(&mut self, boundary: Boundary) -> Status {
+        if self.peers.values().any(|peer| peer.incoming_len != 0) {
+            return self.coordinator.fail(Unavailable::UnexpectedReceipt);
+        }
         let status = self.coordinator.request(boundary);
         if matches!(status, Status::Pending { .. }) {
             self.pending_deadline = Some(Instant::now() + Duration::from_secs(30));
@@ -577,9 +580,13 @@ impl<'a> Driver<'a> {
         let deadline = self
             .pending_deadline
             .map_or(deadline, |stored| stored.min(deadline));
-        self.pending_deadline = Some(deadline);
+        let pending = matches!(state, Status::Pending { .. });
+        if pending {
+            self.pending_deadline = Some(deadline);
+        }
         match poll_before(&mut descriptors, deadline) {
             Ok(true) => {}
+            Ok(false) if !pending => return self.coordinator.status(),
             Ok(false) => return self.coordinator.fail(Unavailable::TimedOut),
             Err(_) => return self.coordinator.fail(Unavailable::CollectorFailed),
         }
@@ -590,14 +597,25 @@ impl<'a> Driver<'a> {
             if descriptor.revents & libc::POLLIN != 0 {
                 loop {
                     if Instant::now() >= deadline {
-                        return self.coordinator.fail(Unavailable::TimedOut);
+                        return if pending {
+                            self.coordinator.fail(Unavailable::TimedOut)
+                        } else {
+                            self.coordinator.status()
+                        };
                     }
                     match peer.endpoint.read(&mut peer.incoming[peer.incoming_len..]) {
                         Ok(0) => return self.coordinator.fail(Unavailable::MissingReceipt),
+                        Ok(_) if !pending => {
+                            return self.coordinator.fail(Unavailable::UnexpectedReceipt);
+                        }
                         Ok(count) => peer.incoming_len += count,
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                             if Instant::now() >= deadline {
-                                return self.coordinator.fail(Unavailable::TimedOut);
+                                return if pending {
+                                    self.coordinator.fail(Unavailable::TimedOut)
+                                } else {
+                                    self.coordinator.status()
+                                };
                             }
                             continue;
                         }
@@ -1033,9 +1051,60 @@ pub(super) mod tests {
         assert_eq!(driver.coordinator.status(), Status::Ready);
         assert!(driver.pending_deadline.is_none());
         std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            driver.drive_before(Instant::now() + Duration::from_millis(10)),
+            Status::Ready
+        );
+        assert!(driver.pending_deadline.is_none());
         a.write_all(&encode(begin, Message::Observed)).unwrap();
         assert_eq!(
             driver.drive(),
+            Status::Unavailable(Unavailable::UnexpectedReceipt)
+        );
+    }
+
+    #[test]
+    fn ready_idle_timeout_does_not_prevent_next_boundary() {
+        let (mut driver, mut a, mut b, _cancel) = setup();
+        let begin = boundary(1, 1, BoundaryKind::Begin);
+        request(&mut driver, &mut a, &mut b, begin);
+        a.write_all(&encode(begin, Message::Observed)).unwrap();
+        b.write_all(&encode(begin, Message::Observed)).unwrap();
+        while matches!(driver.drive(), Status::Pending { .. }) {}
+        for _ in 0..2 {
+            assert_eq!(
+                driver.drive_before(Instant::now() + Duration::from_millis(10)),
+                Status::Ready
+            );
+            assert!(driver.pending_deadline.is_none());
+        }
+        let end = boundary(2, 1, BoundaryKind::End);
+        request(&mut driver, &mut a, &mut b, end);
+        a.write_all(&encode(end, Message::Observed)).unwrap();
+        b.write_all(&encode(end, Message::Observed)).unwrap();
+        while matches!(driver.drive(), Status::Pending { .. }) {}
+        assert_eq!(driver.coordinator.status(), Status::Ready);
+    }
+
+    #[test]
+    fn late_partial_receipt_while_idle_cannot_reach_next_boundary() {
+        let (mut driver, mut a, mut b, _cancel) = setup();
+        let begin = boundary(1, 1, BoundaryKind::Begin);
+        request(&mut driver, &mut a, &mut b, begin);
+        a.write_all(&encode(begin, Message::Observed)).unwrap();
+        b.write_all(&encode(begin, Message::Observed)).unwrap();
+        while matches!(driver.drive(), Status::Pending { .. }) {}
+        assert_eq!(
+            driver.drive_before(Instant::now() + Duration::from_millis(10)),
+            Status::Ready
+        );
+        a.write_all(&encode(begin, Message::Observed)[..5]).unwrap();
+        assert_eq!(
+            driver.drive_before(Instant::now() + Duration::from_secs(1)),
+            Status::Unavailable(Unavailable::UnexpectedReceipt)
+        );
+        assert_eq!(
+            driver.request(boundary(2, 1, BoundaryKind::End)),
             Status::Unavailable(Unavailable::UnexpectedReceipt)
         );
     }

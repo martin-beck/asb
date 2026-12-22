@@ -207,6 +207,21 @@ pub(in crate::measurements) mod tests {
     pub(in crate::measurements) static APPARMOR: AppArmor = AppArmor;
 
     #[cfg(target_os = "linux")]
+    pub(in crate::measurements) struct AppArmorAllowsFailedTermination;
+    #[cfg(target_os = "linux")]
+    impl CollectorAdapter for AppArmorAllowsFailedTermination {
+        fn id(&self) -> &'static str {
+            "apparmor"
+        }
+        fn allows_failed_termination(&self, _: &str) -> bool {
+            true
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(in crate::measurements) static APPARMOR_ALLOWS_FAILURE: AppArmorAllowsFailedTermination =
+        AppArmorAllowsFailedTermination;
+
+    #[cfg(target_os = "linux")]
     pub(in crate::measurements) fn channel_collector(
         root: &std::path::Path,
         adapter: &'static dyn CollectorAdapter,
