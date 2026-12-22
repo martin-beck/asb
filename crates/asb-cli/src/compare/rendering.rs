@@ -370,10 +370,19 @@ fn context_accounting_totals(value: &Value) -> Option<(u64, u64, u64, u64)> {
             return None;
         }
     }
+    let phases = value["phases"].as_object()?;
+    let phase_total = phases
+        .values()
+        .try_fold(0u64, |sum, value| sum.checked_add(value.as_u64()?))?;
+    if phase_total != events {
+        return None;
+    }
     let unknown = ["clock-or-context-unavailable", "clock-unavailable"]
         .iter()
-        .filter_map(|key| value["phases"][*key].as_u64())
-        .try_fold(0u64, u64::checked_add)?;
+        .try_fold(0u64, |sum, key| match phases.get(*key) {
+            Some(value) => sum.checked_add(value.as_u64()?),
+            None => Some(sum),
+        })?;
     (unknown <= events - allocated).then_some((events, raw, allocated, unknown))
 }
 
@@ -453,12 +462,8 @@ fn render_context_comparison(apparmor: Option<&Value>, landlock: Option<&Value>)
 
     fn counts(value: Option<&Value>) -> Option<ContextCounts<'_>> {
         let value = value?;
-        if value["context_available"] != true
-            || value["source_qualified"] == false
-            || context_accounting_totals(value).is_none()
-            || ["clock-or-context-unavailable", "clock-unavailable"]
-                .iter()
-                .any(|key| value["phases"][*key].as_u64().unwrap_or(0) != 0)
+        let (_, _, _, unknown) = context_accounting_totals(value)?;
+        if value["context_available"] != true || value["source_qualified"] == false || unknown != 0
         {
             return None;
         }
@@ -3220,8 +3225,8 @@ mod tests {
 
     #[test]
     fn shared_context_comparison_labels_allocation_and_missing_evidence() {
-        let apparmor = json!({"events":15,"context_available":true,"execution_envelope_available":false,"phases":{},"raw_turns":{"1":4,"2":3},"allocated_turns":{"1":10,"2":5}});
-        let landlock = json!({"events":7,"context_available":true,"execution_envelope_available":true,"phases":{},"raw_turns":{"1":2},"allocated_turns":{"1":7}});
+        let apparmor = json!({"events":15,"context_available":true,"execution_envelope_available":false,"phases":{"turn":7,"inter-turn":8},"raw_turns":{"1":4,"2":3},"allocated_turns":{"1":10,"2":5}});
+        let landlock = json!({"events":7,"context_available":true,"execution_envelope_available":true,"phases":{"turn":2,"inter-turn":5},"raw_turns":{"1":2},"allocated_turns":{"1":7}});
         let html = render_context_comparison(Some(&apparmor), Some(&landlock));
         assert!(html.contains("<td>1</td><td>4</td><td>10</td><td>2</td><td>7</td>"));
         assert!(html.contains("<td>2</td><td>3</td><td>5</td><td>0</td><td>0</td>"));
@@ -3261,14 +3266,18 @@ mod tests {
 
     #[test]
     fn inconsistent_context_accounting_never_populates_turn_table() {
-        let good = json!({"events":3,"context_available":true,"phases":{},
+        let good = json!({"events":3,"context_available":true,"phases":{"turn":1,"inter-turn":1,"outside-execution":1},
             "raw_turns":{"1":1},"allocated_turns":{"1":2}});
         for bad in [
-            json!({"events":1,"context_available":true,"phases":{},"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
-            json!({"events":3,"context_available":true,"phases":{},"raw_turns":{"1":2},"allocated_turns":{"1":1}}),
-            json!({"events":3,"context_available":true,"phases":{},"raw_turns":{"1":"invalid"},"allocated_turns":{"1":1}}),
-            json!({"events":3,"context_available":true,"phases":{"clock-unavailable":2},"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
-            json!({"events":3,"context_available":true,"phases":{},"raw_turns":{"1":1},"allocated_turns":{"2":2}}),
+            json!({"events":1,"context_available":true,"phases":{"turn":1},"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
+            json!({"events":3,"context_available":true,"phases":{"turn":3},"raw_turns":{"1":2},"allocated_turns":{"1":1}}),
+            json!({"events":3,"context_available":true,"phases":{"turn":3},"raw_turns":{"1":"invalid"},"allocated_turns":{"1":1}}),
+            json!({"events":3,"context_available":true,"phases":{"turn":1,"clock-unavailable":2},"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
+            json!({"events":3,"context_available":true,"phases":{"turn":3},"raw_turns":{"1":1},"allocated_turns":{"2":2}}),
+            json!({"events":3,"context_available":true,"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
+            json!({"events":3,"context_available":true,"phases":null,"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
+            json!({"events":3,"context_available":true,"phases":{"turn":3,"clock-unavailable":"bad"},"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
+            json!({"events":3,"context_available":true,"phases":{"turn":2},"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
         ] {
             let html = render_context_comparison(Some(&bad), Some(&good));
             assert!(html.contains("accounting incomplete or inconsistent"));
