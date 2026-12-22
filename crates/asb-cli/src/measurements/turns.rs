@@ -2312,17 +2312,48 @@ pub(crate) fn controller_execution_envelope_from_document(
 fn controller_execution_bounds(
     document: &serde_json::Value,
 ) -> Option<(u64, u64, MonotonicClockEvidence)> {
-    let field = |name| document.get(name).and_then(serde_json::Value::as_u64);
     if document.get("schema_version")?.as_u64() != Some(1)
-        || document.get("status")?.as_str() != Some("observed")
-        || document.get("scope")?.as_str() != Some("controller-observed-execution-phase")
         || document.get("clock")?.as_str() != Some("CLOCK_MONOTONIC")
-        || !document.get("root")?.is_null()
-        || document.get("live_observations")?.as_u64()? != 0
     {
         return None;
     }
-    let (start, end) = (field("release_bound_ns")?, field("exit_bound_ns")?);
+    let (start, end) = if let Some(phase) = document.get("controller_phase") {
+        if document.get("status")?.as_str() != Some("observed")
+            || document.get("scope")?.as_str() != Some("verified-native-agent-principal-lifetime")
+            || document.get("root")?.get("pid")?.as_u64()? == 0
+            || document.get("root")?.get("start_time_ticks")?.as_u64()? == 0
+            || document.get("live_observations")?.as_u64()? < 2
+            || phase.get("schema_version")?.as_u64() != Some(1)
+            || phase.get("scope")?.as_str() != Some("controller-observed-execution-phase")
+            || phase.get("clock")?.as_str() != Some("CLOCK_MONOTONIC")
+        {
+            return None;
+        }
+        let start = phase.get("start_ns")?.as_u64()?;
+        let end = phase.get("end_ns")?.as_u64()?;
+        let release = document.get("release_bound_ns")?.as_u64()?;
+        let first = document.get("start_bound_ns")?.as_u64()?;
+        let last = document.get("end_bound_ns")?.as_u64()?;
+        let exit = document.get("exit_bound_ns")?.as_u64()?;
+        if !(start <= release && release <= first && first < last && last <= exit && exit <= end) {
+            return None;
+        }
+        (start, end)
+    } else {
+        // Historical container receipts carried the controller phase as their
+        // primary window. Native principal bounds are not equivalent.
+        if document.get("status")?.as_str() != Some("observed")
+            || document.get("scope")?.as_str() != Some("controller-observed-execution-phase")
+            || !document.get("root")?.is_null()
+            || document.get("live_observations")?.as_u64()? != 0
+        {
+            return None;
+        }
+        (
+            document.get("release_bound_ns")?.as_u64()?,
+            document.get("exit_bound_ns")?.as_u64()?,
+        )
+    };
     let begin = serde_json::from_value(document.get("phase_clock_begin")?.clone()).ok()?;
     let finish = serde_json::from_value(document.get("phase_clock_end")?.clone()).ok()?;
     (end > start && begin == finish).then_some((start, end, begin))
@@ -3700,6 +3731,88 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn native_controller_phase_is_distinct_and_optional() {
+        let boot = boot_domain_from("12345678-1234-1234-1234-123456789abc").unwrap();
+        let witness = MonotonicClockEvidence {
+            boot_domain: boot.clone(),
+            offset_seconds: 0,
+            offset_nanos: 0,
+        };
+        let mut turns = boundaries();
+        turns.kernel_monotonic_boot_domain = Some(boot);
+        turns.kernel_monotonic_offset_seconds = Some(0);
+        turns.kernel_monotonic_offset_nanos = Some(0);
+        let mut native = controller_receipt(1, 100, &witness);
+        native["scope"] = serde_json::json!("verified-native-agent-principal-lifetime");
+        native["root"] = serde_json::json!({"pid":1,"start_time_ticks":1});
+        native["live_observations"] = serde_json::json!(2);
+        native["release_bound_ns"] = serde_json::json!(6);
+        native["start_bound_ns"] = serde_json::json!(7);
+        native["end_bound_ns"] = serde_json::json!(32);
+        native["exit_bound_ns"] = serde_json::json!(34);
+        // Historical native-principal bounds do not establish controller phase.
+        assert!(controller_execution_envelope_from_document(&native, &turns).is_none());
+        native["controller_phase"] = serde_json::json!({
+            "schema_version":1,"scope":"controller-observed-execution-phase",
+            "clock":"CLOCK_MONOTONIC","start_ns":5,"end_ns":35
+        });
+        let envelope = controller_execution_envelope_from_document(&native, &turns).unwrap();
+        assert_eq!((envelope.start_ns, envelope.end_ns), (5, 35));
+        let timeline = ContextTimeline::new(&turns, Some(envelope)).unwrap();
+        assert_eq!(
+            timeline.classify(&turns.clock_domain, 6, 9).phase,
+            "startup"
+        );
+        assert_eq!(
+            timeline.classify(&turns.clock_domain, 31, 34).phase,
+            "teardown"
+        );
+        assert_eq!(
+            timeline.classify(&turns.clock_domain, 36, 37).phase,
+            "outside-execution"
+        );
+
+        for (field, value) in [
+            ("schema_version", serde_json::json!(2)),
+            (
+                "scope",
+                serde_json::json!("verified-native-agent-principal-lifetime"),
+            ),
+            ("clock", serde_json::json!("CLOCK_REALTIME")),
+            ("start_ns", serde_json::json!(11)),
+            ("end_ns", serde_json::json!(29)),
+        ] {
+            let mut invalid = native.clone();
+            invalid["controller_phase"][field] = value;
+            assert!(controller_execution_envelope_from_document(&invalid, &turns).is_none());
+        }
+        for (field, value) in [
+            ("release_bound_ns", serde_json::json!(4)),
+            ("start_bound_ns", serde_json::json!(5)),
+            ("end_bound_ns", serde_json::json!(7)),
+            ("exit_bound_ns", serde_json::json!(31)),
+            ("exit_bound_ns", serde_json::json!(36)),
+        ] {
+            let mut invalid = native.clone();
+            invalid[field] = value;
+            assert!(controller_execution_envelope_from_document(&invalid, &turns).is_none());
+        }
+        let mut mismatch = native;
+        mismatch["phase_clock_end"]["offset_nanos"] = serde_json::json!(1);
+        assert!(controller_execution_envelope_from_document(&mismatch, &turns).is_none());
+        mismatch["phase_clock_end"] = serde_json::json!(witness);
+        for (field, value) in [
+            ("status", serde_json::json!("unavailable")),
+            ("root", serde_json::Value::Null),
+            ("live_observations", serde_json::json!(1)),
+        ] {
+            let mut invalid = mismatch.clone();
+            invalid[field] = value;
+            assert!(controller_execution_envelope_from_document(&invalid, &turns).is_none());
+        }
     }
 
     #[test]

@@ -76,6 +76,15 @@ of the adjacent turn. Explicit, validated operation-context evidence would be
 required to establish causality. OpenCode child-session activity is not yet
 assigned its own semantic turns.
 
+New native execution receipts retain the controller-observed execution phase
+separately from the sampled native principal lifetime. This is an accounting
+interval around ASB's execution lifecycle, not proof that all descendants have
+exited or that an event was caused by the adjacent turn. Historical native
+receipts without the separate interval retain partial edge allocation.
+Existing isolated-execution receipts keep their prior phase semantics: their
+controller start can follow the remote resume acknowledgement and therefore
+does not necessarily include all startup activity.
+
 The detailed collector reports link versioned JSON accounting files containing
 the event denominator, phase counts, raw turn counts, allocated turn counts,
 and the allocation policy. These are derived report artifacts, not changes to
