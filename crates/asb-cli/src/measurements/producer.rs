@@ -222,7 +222,7 @@ impl Producer {
                 || policy.stream_bytes > MAX_STREAM_BYTES
                 || policy
                     .graceful
-                    .is_some_and(|grace| grace.is_zero() || grace > Duration::from_secs(900))
+                    .is_some_and(|grace| grace.is_zero() || grace > MAX_GRACEFUL_STOP_BUDGET)
             {
                 return Err("invalid collector capture policy".into());
             }
@@ -549,7 +549,12 @@ const PRINCIPAL_EXIT_GUARDIAN_GRACE: Duration = Duration::from_secs(8);
 // The guardian must still prove quiescence and the pipes must drain before a
 // result can publish. This only gives a dense host enough bounded time to
 // schedule that cleanup after the principal has already exited.
+const MAX_GRACEFUL_STOP_BUDGET: Duration = Duration::from_secs(900);
 const GUARDIAN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(30);
+
+/// Maximum configured process collector stop budget, including its guardian.
+pub(crate) const MAX_PROCESS_STOP_BUDGET: Duration =
+    Duration::from_secs(MAX_GRACEFUL_STOP_BUDGET.as_secs() + GUARDIAN_SETTLEMENT_BUDGET.as_secs());
 
 #[cfg(target_os = "linux")]
 impl Process {
