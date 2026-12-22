@@ -2325,5 +2325,6 @@ cohort settlement deadlines, the maximum permitted process-collector stop
 budget, and protocol slack. The guest accepts at most three days and rejects
 larger values; the execution timeout itself is unchanged. Controller EOF or
 cancellation still interrupts the guest independently of that lease. Adapter
-hooks and proxy shutdown do not have a single aggregate deadline, so this
-reservation cannot guarantee survival of an arbitrarily stalled settlement.
+hooks, proxy shutdown, and post-barrier artifact collection do not have a
+single aggregate deadline, so this reservation cannot guarantee survival of
+arbitrarily stalled settlement or artifact collection.
