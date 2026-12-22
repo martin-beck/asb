@@ -30,6 +30,7 @@ static int test_next_key(int, const void *, void *);
 
 static int results[8];
 static size_t count, cursor;
+static bool stop_after_polls;
 static int fake_map, fake_admitted;
 static struct bpf_map *test_find_map(const struct bpf_object *obj, const char *name) {
   (void)obj;
@@ -55,6 +56,13 @@ static int fake_poll(struct ring_buffer *ring, int timeout) {
   return results[cursor++];
 }
 static int test_ring_buffer__poll(struct ring_buffer *ring, int timeout) {
+  if (timeout == 100) {
+    (void)ring;
+    assert(cursor < count);
+    int result = results[cursor++];
+    if (stop_after_polls && cursor == count) stop = 1;
+    return result;
+  }
   return fake_poll(ring, timeout);
 }
 static void check_drain(const int *values, size_t length, int expected) {
@@ -91,6 +99,55 @@ static void check_terminal_receipt(int result, bool has_ring, uint64_t expected)
   assert(emitted.drain_outcome == expected && emitted.reader_truncations == receipt.reader_truncations);
   assert(fclose(stream) == 0);
 }
+static void check_collection(const int *values, size_t length, bool stop_at_end, bool with_boundary, int final_poll, uint64_t truncations) {
+  assert(length <= sizeof(results) / sizeof(results[0]));
+  memcpy(results, values, length * sizeof(*values));
+  count = length;
+  cursor = 0;
+  stop = 0;
+  stop_after_polls = stop_at_end;
+  struct instance instance = {
+    .object = (struct bpf_object *)&fake_map,
+    .ring = (struct ring_buffer *)&fake_map,
+  };
+  struct reader reader = {};
+  struct boundary_channel boundary = {.fd = -1};
+  int sockets[2] = {-1, -1};
+  if (with_boundary) {
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+    boundary.fd = sockets[0];
+  }
+  collect_events(&instance, &reader, &boundary);
+  assert(cursor == length && reader.truncations == truncations);
+  if (with_boundary) {
+    if (truncations) assert(boundary_incomplete(&boundary, stop));
+    assert(close(sockets[0]) == 0 && close(sockets[1]) == 0);
+  }
+
+  /* The normal final drain still preserves its receipt and the earlier error. */
+  results[0] = final_poll;
+  count = 1;
+  cursor = 0;
+  struct final receipt = {};
+  drain_and_receipt(&instance, &receipt, &reader);
+  receipt.reader_truncations += reader.truncations;
+  uint64_t expected_truncations = truncations + (final_poll < 0 ? 1U : 0U);
+  assert(cursor == 1 && receipt.drain_outcome == (final_poll < 0 ? 2U : 1U) && receipt.ring_drops == 7);
+  assert(receipt.reader_truncations == expected_truncations);
+  FILE *stream = tmpfile();
+  assert(stream);
+  int saved = dup(STDOUT_FILENO);
+  assert(saved >= 0 && fflush(stdout) == 0 && dup2(fileno(stream), STDOUT_FILENO) >= 0);
+  assert(emit(3, &receipt, sizeof(receipt)) == 0);
+  assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+  assert(fseek(stream, sizeof(struct header), SEEK_SET) == 0);
+  struct final emitted;
+  assert(fread(&emitted, sizeof(emitted), 1, stream) == 1);
+  assert(emitted.reader_truncations == expected_truncations && emitted.ring_drops == 7);
+  assert(fclose(stream) == 0);
+  stop = 0;
+  stop_after_polls = false;
+}
 int main(void) {
   const int success[] = {4, -EINTR, 2, 0};
   const int interrupted[] = {-EINTR, -EINTR, -EINTR, -EINTR};
@@ -101,6 +158,13 @@ int main(void) {
   check_terminal_receipt(0, true, 1);
   check_terminal_receipt(-EIO, true, 2);
   check_terminal_receipt(0, false, 2);
+  const int fatal_poll[] = {-EIO};
+  const int interrupted_poll[] = {-EINTR, 2, 0};
+  check_collection(fatal_poll, 1, false, false, 0, 1);
+  check_collection(fatal_poll, 1, false, true, 0, 1);
+  check_collection(fatal_poll, 1, false, false, -EIO, 1);
+  check_collection(interrupted_poll, 3, true, false, 0, 0);
+  check_collection(interrupted_poll, 3, true, true, 0, 0);
   struct final terminal = { .drain_outcome = 1 };
   assert(sizeof(terminal) == 56 && terminal.drain_outcome == 1);
   int channel[2];
