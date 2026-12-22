@@ -1618,7 +1618,7 @@ mod tests {
             lineage_origins(&[child.clone(), first.clone()], root, &clock, &boundaries).unwrap();
         assert_eq!(valid[&(20, 2, Some(200))], Some(1));
         assert_eq!(valid[&(30, 3, Some(300))], Some(1));
-        assert!(lineage_origins(&[first.clone()], None, &clock, &boundaries).is_none());
+        assert!(lineage_origins(std::slice::from_ref(&first), None, &clock, &boundaries).is_none());
         assert!(
             lineage_origins(
                 &[protocol::Fork {
