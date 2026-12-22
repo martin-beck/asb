@@ -506,6 +506,15 @@ fn effective_resume_starts_execution_measurements_only_after_host_proof() {
         assert_eq!(proof_calls.get(), 1);
     }
     assert!(session.measurement_active);
+    measurements
+        .event(crate::collectors::LifecycleEvent::AgentExecuteEnd)
+        .unwrap();
+    let receipt = measurements.execution_window_document();
+    assert_eq!(receipt["scope"], "controller-post-resume-observation-v1");
+    assert_eq!(receipt["status"], "observed");
+    assert!(receipt["release_bound_ns"].is_null());
+    assert!(receipt["start_bound_ns"].as_u64().is_some());
+    assert!(receipt["end_bound_ns"].as_u64().is_some());
     drop(measurements);
     let lifecycle: Value =
         serde_json::from_slice(&fs::read(measurements_dir.join("lifecycle.json")).unwrap())

@@ -3696,6 +3696,17 @@ mod tests {
         let receipt = controller_receipt(5, 35, &controller);
         assert!(controller_execution_envelope_from_document(&receipt, &value).is_some());
 
+        // A post-resume observation is not a release-to-exit envelope, even
+        // if its times happen to enclose all recorded logical turns.
+        let mut partial = receipt.clone();
+        partial["scope"] = serde_json::json!("controller-post-resume-observation-v1");
+        partial["start_bound_ns"] = serde_json::json!(5);
+        partial["end_bound_ns"] = serde_json::json!(35);
+        partial["release_bound_ns"] = serde_json::Value::Null;
+        assert!(controller_execution_envelope_from_document(&partial, &value).is_none());
+        partial["release_bound_ns"] = serde_json::json!(5);
+        assert!(controller_execution_envelope_from_document(&partial, &value).is_none());
+
         value.edge_attribution_envelope = Some(EdgeAttributionEnvelope {
             source: "pi-extension-active-phase-v1".into(),
             start_ns: 4,

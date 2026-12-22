@@ -81,9 +81,11 @@ separately from the sampled native principal lifetime. This is an accounting
 interval around ASB's execution lifecycle, not proof that all descendants have
 exited or that an event was caused by the adjacent turn. Historical native
 receipts without the separate interval retain partial edge allocation.
-Existing isolated-execution receipts keep their prior phase semantics: their
-controller start can follow the remote resume acknowledgement and therefore
-does not necessarily include all startup activity.
+New isolated-execution receipts label their controller observation as
+`controller-post-resume-observation-v1`. Its start follows remote resume
+acknowledgement and can omit startup; it is not an execution-release bound and
+does not qualify full-execution turn edges or cohort timing. Historical receipts
+retain their original interpretation for evidence verification.
 
 The detailed collector reports link versioned JSON accounting files containing
 the event denominator, phase counts, raw turn counts, allocated turn counts,

@@ -452,6 +452,19 @@ mod tests {
     }
 
     #[test]
+    fn post_resume_observation_does_not_establish_a_full_cohort_window() {
+        let membership = membership(vec![1], 1);
+        let mut documents = container_docs(1, 6);
+        let window = documents.get_mut("execution-window").unwrap();
+        window["scope"] = json!("controller-post-resume-observation-v1");
+        window["release_bound_ns"] = Value::Null;
+        let metrics = BTreeMap::new();
+        assert!(parse_window(&row(1, &membership, &documents, &metrics), 1).is_none());
+        documents.get_mut("execution-window").unwrap()["release_bound_ns"] = json!(1);
+        assert!(parse_window(&row(1, &membership, &documents, &metrics), 1).is_none());
+    }
+
+    #[test]
     fn thinking_effort_is_typed_in_cohort_evidence_and_partitions_scaling() {
         use crate::benchmark::ThinkingEffort;
 

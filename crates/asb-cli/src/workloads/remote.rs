@@ -1878,6 +1878,7 @@ impl Session {
         // inner application gate after host collectors were armed.
         if let Some(session) = context.measurements.as_deref_mut() {
             use crate::collectors::LifecycleEvent as Event;
+            session.mark_isolated_post_resume();
             session.event(Event::AgentExecuteBegin)?;
             self.measurement_active = true;
             session.event(Event::AgentStarted)?;
