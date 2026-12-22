@@ -282,20 +282,39 @@ fn run(mut options: Options) -> Result<u8, String> {
     session.event(LifecycleEvent::AgentExecuteBegin)?;
     let mut interrupted = crate::interruption::requested();
     let mut execution_error = None;
+    let mut cancellation_deadline = None;
     if interrupted {
+        cancellation_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(6));
         if let Err(error) = gate.request_cancel() {
             execution_error = Some(format!("cannot cancel process gate: {error}"));
+            cancellation_deadline = Some(std::time::Instant::now());
         }
     } else if !gate
         .resume_measured_principal_when(pid, || !crate::interruption::requested())
         .map_err(|error| error.to_string())?
     {
         interrupted = true;
+        cancellation_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(6));
         if let Err(error) = gate.request_cancel() {
             execution_error = Some(format!("cannot cancel process gate: {error}"));
+            cancellation_deadline = Some(std::time::Instant::now());
         }
     }
     let status = loop {
+        if let Some(deadline) = cancellation_deadline
+            && std::time::Instant::now() >= deadline
+        {
+            break match gate.stop_until(deadline) {
+                Ok(status) => Some(status),
+                Err(cleanup) => {
+                    execution_error = Some(format!(
+                        "{}; process gate cleanup failed: {cleanup}",
+                        execution_error.as_deref().unwrap_or("process gate failed")
+                    ));
+                    None
+                }
+            };
+        }
         match gate.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
@@ -318,15 +337,22 @@ fn run(mut options: Options) -> Result<u8, String> {
             if let Err(error) = session.check_collector_health() {
                 execution_error = Some(error);
                 interrupted = true;
+                cancellation_deadline =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(6));
                 if let Err(error) = gate.request_cancel() {
-                    execution_error
-                        .get_or_insert_with(|| format!("cannot cancel process gate: {error}"));
+                    execution_error = Some(format!(
+                        "{}; cannot cancel process gate: {error}",
+                        execution_error.as_deref().unwrap_or("collector failed")
+                    ));
+                    cancellation_deadline = Some(std::time::Instant::now());
                 }
             } else if crate::interruption::requested() {
                 interrupted = true;
+                cancellation_deadline =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(6));
                 if let Err(error) = gate.request_cancel() {
-                    execution_error
-                        .get_or_insert_with(|| format!("cannot cancel process gate: {error}"));
+                    execution_error = Some(format!("cannot cancel process gate: {error}"));
+                    cancellation_deadline = Some(std::time::Instant::now());
                 }
             }
         }
@@ -336,9 +362,21 @@ fn run(mut options: Options) -> Result<u8, String> {
         .refresh_principal_exit()
         .map_err(|error| error.to_string());
     let mut errors = Vec::new();
-    let incomplete_reason = status.is_none().then_some(
-        "Workload quiescence was not confirmed; the process tree may still be running and these observations are incomplete.",
-    );
+    let incomplete_reason = if status.is_none() {
+        Some(
+            "Workload quiescence was not confirmed; the process tree may still be running and these observations are incomplete.",
+        )
+    } else if gate.guardian_failed() && interrupted {
+        Some(
+            "The workload was interrupted before natural completion; these observations are incomplete.",
+        )
+    } else if gate.guardian_failed() {
+        Some(
+            "The process gate failed before natural workload completion; these observations are incomplete.",
+        )
+    } else {
+        None
+    };
     if let Some(reason) = incomplete_reason {
         let marker = serde_json::json!({"complete": false, "reason": reason});
         match serde_json::to_vec_pretty(&marker) {

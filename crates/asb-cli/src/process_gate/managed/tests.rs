@@ -1368,6 +1368,52 @@ fn measured_principal_release_can_be_cancelled_after_validation() {
 }
 
 #[test]
+fn natural_principal_inherits_blocked_sigterm() {
+    let root = root();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(
+        &binary,
+        "/usr/bin/python3",
+        &["-c".into(), "import signal; print(int(signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])))".into()],
+    );
+    let mut signals = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    let mut old = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    unsafe {
+        libc::sigemptyset(&mut signals);
+        libc::sigaddset(&mut signals, libc::SIGTERM);
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_BLOCK, &signals, &mut old),
+            0
+        );
+    }
+    let admission = Admission::with_natural_descendants(route.validate_gate(&mut command).unwrap());
+    let result = admission.unwrap().spawn();
+    unsafe {
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()),
+            0
+        )
+    };
+    let mut gate = result.unwrap();
+    let pid = gate.start_measured_principal().unwrap();
+    gate.resume_measured_principal(pid).unwrap();
+    assert!(gate.wait().unwrap().success());
+    let mut output = String::new();
+    gate.take_stdout()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert_eq!(output.trim(), "1");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn natural_descendants_finish_before_guardian_returns() {
     let root = root();
     let binary = std::env::current_exe()

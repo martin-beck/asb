@@ -119,6 +119,7 @@ impl<'a> Admission<'a> {
         command.env_remove(super::MEASURE_PRINCIPAL);
         command.env_remove(super::WORKLOAD_CLEANUP);
         command.env_remove(super::NATURAL_DESCENDANTS);
+        command.env_remove(super::ORIGINAL_TERM_BLOCKED);
         let keeper = OwnedReaper::new("asb-gate-custody").map_err(io::Error::other)?;
         let (receiver, writer) = Receiver::pair()?;
         let fd = writer.as_raw_fd();
@@ -163,6 +164,17 @@ impl<'a> Admission<'a> {
                 io::ErrorKind::InvalidInput,
                 "process gate startup timeout must be between 5 and 60 seconds",
             ));
+        }
+        if self.role == "natural-descendants" {
+            let mut current = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+            let result =
+                unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut current) };
+            if result != 0 {
+                return Err(io::Error::from_raw_os_error(result));
+            }
+            if unsafe { libc::sigismember(&current, libc::SIGTERM) } == 1 {
+                self.command.env(super::ORIGINAL_TERM_BLOCKED, "1");
+            }
         }
         let child = self.command.spawn()?;
         let Self {

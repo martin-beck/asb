@@ -29,6 +29,8 @@ const MEASURE_PRINCIPAL: &str = "ASB_GATE_MEASURE_PRINCIPAL";
 #[cfg(target_os = "linux")]
 const NATURAL_DESCENDANTS: &str = "ASB_GATE_NATURAL_DESCENDANTS";
 #[cfg(target_os = "linux")]
+const ORIGINAL_TERM_BLOCKED: &str = "ASB_GATE_ORIGINAL_TERM_BLOCKED";
+#[cfg(target_os = "linux")]
 pub(crate) const COLLECTOR_CHANNEL_STDIN: &str = "ASB_GATE_COLLECTOR_CHANNEL_STDIN";
 #[cfg(target_os = "linux")]
 const WORKLOAD_CLEANUP: &str = "ASB_GATE_WORKLOAD_CLEANUP";
@@ -355,6 +357,16 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         std::env::remove_var(NATURAL_DESCENDANTS)
     };
     #[cfg(target_os = "linux")]
+    let original_term_blocked = match std::env::var(ORIGINAL_TERM_BLOCKED) {
+        Ok(value) if value == "1" && natural_descendants => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => return std::process::ExitCode::from(2),
+    };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        std::env::remove_var(ORIGINAL_TERM_BLOCKED)
+    };
+    #[cfg(target_os = "linux")]
     let collector_channel_stdin = match std::env::var(COLLECTOR_CHANNEL_STDIN) {
         Ok(value) if value == "1" && measured_principal => true,
         Err(std::env::VarError::NotPresent) => false,
@@ -458,6 +470,20 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         } else {
             target_command(program, target_args, arg0, trace.is_some())?
         };
+        if original_term_blocked {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                command.pre_exec(|| {
+                    let mut signals = std::mem::zeroed::<libc::sigset_t>();
+                    libc::sigemptyset(&mut signals);
+                    libc::sigaddset(&mut signals, libc::SIGTERM);
+                    if libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         if std::env::var_os("ASB_GATE_SEPARATE_PRINCIPAL_GROUP").is_some() {
             use std::os::unix::process::CommandExt;
             command.env_remove("ASB_GATE_SEPARATE_PRINCIPAL_GROUP");
