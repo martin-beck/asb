@@ -33,9 +33,10 @@ def optional_completed_frame(message):
         return json.dumps(dict(message, result=result))
     return encoded
 DEFAULT_IDLE_TIMEOUT = 900
-# Covers the documented 10-hour execution budget, the largest official
-# environment-preparation default (2h2m), and the bounded cohort allowance.
-MAX_IDLE_TIMEOUT = 12 * 60 * 60 + 5 * 60
+# Includes the maximum configurable preparation and execution windows, both
+# bounded cohort settlement barriers, collector shutdown, and protocol slack.
+# This is an idle lease, not an extension of the agent's execution timeout.
+MAX_IDLE_TIMEOUT = 3 * 24 * 60 * 60
 ATTACHMENT_TIMEOUT = 60
 REQUEST_POLL_INTERVAL = 0.05
 REQUEST_QUEUE_TIMEOUT = 1
@@ -202,7 +203,7 @@ def serve(task, source, destination, idle_timeout=None):
                             # cohort may deliberately defer capture/grading
                             # until every selected peer has settled execution.
                             # Retain this task only for the explicitly bounded
-                            # preparation-plus-execution window it supplied.
+                            # settlement window it supplied.
                             idle_timeout = idle_timeout_seconds(request, idle_timeout)
                             from asb_guest import execute_agent, PreparationBudget
                             seconds = request.get("preparation_seconds")

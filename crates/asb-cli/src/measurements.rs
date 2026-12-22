@@ -22,6 +22,7 @@ pub(crate) use collector_channel_launcher::entry as collector_channel_launch;
 mod snapshot;
 pub(crate) mod turns;
 pub(crate) use execution_window::monotonic_ns;
+pub(crate) use producer::MAX_PROCESS_STOP_BUDGET;
 pub(crate) use producer::MAX_STREAM_BYTES as MAX_PRODUCER_STREAM_BYTES;
 pub(crate) use producer::command as producer_command;
 pub(crate) use producer::{Completion as ProducerCompletion, Policy as ProducerPolicy, Producer};

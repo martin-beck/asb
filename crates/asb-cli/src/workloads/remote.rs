@@ -245,9 +245,43 @@ fn controller_command(program: impl AsRef<std::ffi::OsStr>) -> Result<Controller
 
 const TASK_SERVER_INITIAL_IDLE_TIMEOUT_ENV: &str = "ASB_TASK_SERVER_INITIAL_IDLE_TIMEOUT_SECONDS";
 const TASK_SERVER_DEFAULT_INITIAL_IDLE_SECONDS: u64 = 900;
+// Keep in sync with MAX_IDLE_TIMEOUT in asb_task_server.py.
+const TASK_SERVER_MAX_IDLE_SECONDS: u64 = 3 * 24 * 60 * 60;
 
-fn task_server_initial_idle_seconds(preparation_seconds: u64) -> u64 {
-    preparation_seconds.max(TASK_SERVER_DEFAULT_INITIAL_IDLE_SECONDS)
+fn task_server_initial_idle_seconds(preparation_seconds: u64) -> Result<u64, String> {
+    let seconds = preparation_seconds.max(TASK_SERVER_DEFAULT_INITIAL_IDLE_SECONDS);
+    if seconds > TASK_SERVER_MAX_IDLE_SECONDS {
+        return Err("workload preparation exceeds the task server idle timeout limit".into());
+    }
+    Ok(seconds)
+}
+
+/// Reserve both independently bounded settlement barriers and the maximum
+/// permitted collector stop budget: a collector may attach after dispatch.
+/// Adapter hooks and proxy shutdown can still exceed this conservative lease;
+/// the guest's idle deadline remains bounded if that happens.
+fn task_server_settlement_idle_seconds(
+    preparation_seconds: u64,
+    agent_timeout: Duration,
+) -> Result<u64, String> {
+    let initial = task_server_initial_idle_seconds(preparation_seconds)?;
+    let execution = agent_timeout
+        .as_secs()
+        .checked_add(u64::from(agent_timeout.subsec_nanos() != 0))
+        .ok_or("agent timeout exceeds the task server idle timeout limit")?;
+    let barrier = crate::planning::BatchAdmissionPolicy::current()
+        .launch_timeout()
+        .as_secs();
+    let seconds = preparation_seconds
+        .checked_add(execution)
+        .and_then(|seconds| seconds.checked_add(barrier.checked_mul(2)?))
+        .and_then(|seconds| {
+            seconds.checked_add(crate::measurements::MAX_PROCESS_STOP_BUDGET.as_secs())
+        })
+        .and_then(|seconds| seconds.checked_add(COHORT_IDLE_ALLOWANCE.as_secs()))
+        .filter(|seconds| *seconds <= TASK_SERVER_MAX_IDLE_SECONDS)
+        .ok_or("workload settlement exceeds the task server idle timeout limit")?;
+    Ok(seconds.max(initial))
 }
 
 const GUEST_ENVIRONMENT_VARS: &[&str] = &[
@@ -1082,7 +1116,7 @@ fn launch_inner(
     let mut command = controller_command(tool.join("venv/bin/python"))?;
     command.env(
         TASK_SERVER_INITIAL_IDLE_TIMEOUT_ENV,
-        task_server_initial_idle_seconds(preparation_seconds).to_string(),
+        task_server_initial_idle_seconds(preparation_seconds)?.to_string(),
     );
     if let Some(cpus) = context.cpu_allocation {
         let mask = crate::runtime::affinity::AffinityMask::new(cpus)?;
@@ -1482,10 +1516,10 @@ impl Session {
                 .map(|launch| launch.remaining().map(|remaining| remaining.as_secs_f64()))
                 .transpose()?,
             timeout: self.agent_timeout.as_secs_f64(),
-            idle_timeout_seconds: self
-                .preparation_seconds
-                .saturating_add(self.agent_timeout.as_secs())
-                .saturating_add(COHORT_IDLE_ALLOWANCE.as_secs()),
+            idle_timeout_seconds: task_server_settlement_idle_seconds(
+                self.preparation_seconds,
+                self.agent_timeout,
+            )?,
             tools_root: &tools_root,
             bootstrap: &bootstrap,
             measure_target: context.measurements.is_some(),
@@ -2597,8 +2631,38 @@ mod tests {
 
     #[test]
     fn task_server_initial_idle_covers_bounded_cohort_preparation() {
-        assert_eq!(super::task_server_initial_idle_seconds(120), 900);
-        assert_eq!(super::task_server_initial_idle_seconds(7_320), 7_320);
+        assert_eq!(super::task_server_initial_idle_seconds(120).unwrap(), 900);
+        assert_eq!(
+            super::task_server_initial_idle_seconds(7_320).unwrap(),
+            7_320
+        );
+        assert_eq!(
+            super::task_server_initial_idle_seconds(86_400).unwrap(),
+            86_400
+        );
+        assert!(super::task_server_initial_idle_seconds(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn task_server_idle_reserves_collector_and_both_cohort_barriers() {
+        use std::time::Duration;
+        let calculate = super::task_server_settlement_idle_seconds;
+        let barrier = crate::planning::BatchAdmissionPolicy::current()
+            .launch_timeout()
+            .as_secs();
+        let collector = crate::measurements::MAX_PROCESS_STOP_BUDGET.as_secs();
+        assert_eq!(collector, 930);
+        assert_eq!(
+            calculate(1, Duration::from_millis(1)).unwrap(),
+            1 + 1 + 2 * barrier + collector + 120
+        );
+        assert_eq!(
+            calculate(86_400, Duration::from_secs(86_400)).unwrap(),
+            172_800 + 2 * barrier + collector + 120
+        );
+        assert!(calculate(u64::MAX, Duration::from_secs(1)).is_err());
+        assert!(calculate(1, Duration::from_secs(u64::MAX)).is_err());
+        assert!(calculate(86_400, Duration::from_secs(200_000)).is_err());
     }
 
     #[test]
