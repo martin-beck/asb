@@ -4041,6 +4041,44 @@ mod tests {
             counts.observe(Some(context));
         }
         assert_eq!(counts.allocated_turns.get(&1), Some(&1));
+        execution["scope"] = serde_json::json!("verified-native-agent-principal-lifetime");
+        execution["root"] = serde_json::json!({"pid":1,"start_time_ticks":1});
+        execution["live_observations"] = serde_json::json!(2);
+        execution["release_bound_ns"] = serde_json::json!(91);
+        execution["start_bound_ns"] = serde_json::json!(92);
+        execution["end_bound_ns"] = serde_json::json!(208);
+        execution["exit_bound_ns"] = serde_json::json!(209);
+        execution["controller_phase"] = serde_json::json!({"schema_version":1,
+            "scope":"controller-observed-execution-phase","clock":"CLOCK_MONOTONIC",
+            "start_ns":90,"end_ns":210});
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        let native = AppArmorPhaseWindows::from_evidence(&root).unwrap();
+        let before = native.timeline.classify(&native.raw.clock_domain, 90, 95);
+        let after = native.timeline.classify(&native.raw.clock_domain, 201, 205);
+        assert_eq!((before.phase, before.allocated_turn), ("startup", Some(1)));
+        assert_eq!((after.phase, after.allocated_turn), ("teardown", Some(1)));
+        assert_eq!(native.raw.turns[0].start_ns, 100);
+        for (field, invalid) in [
+            ("release_bound_ns", 89),
+            ("start_bound_ns", 90),
+            ("end_bound_ns", 92),
+            ("exit_bound_ns", 207),
+            ("exit_bound_ns", 211),
+        ] {
+            let mut contradictory = execution.clone();
+            contradictory[field] = serde_json::json!(invalid);
+            fs::write(
+                root.join("execution-window.json"),
+                contradictory.to_string(),
+            )
+            .unwrap();
+            let partial = AppArmorPhaseWindows::from_evidence(&root).unwrap();
+            let before = partial.timeline.classify(&partial.raw.clock_domain, 90, 95);
+            assert_eq!(
+                (before.phase, before.allocated_turn),
+                ("before-first-turn", None)
+            );
+        }
         execution["scope"] = serde_json::json!("controller-observed-execution-phase");
         execution["phase_clock_end"]["offset_seconds"] = serde_json::json!(1);
         fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();

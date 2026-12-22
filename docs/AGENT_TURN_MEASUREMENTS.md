@@ -76,6 +76,12 @@ of the adjacent turn. Explicit, validated operation-context evidence would be
 required to establish causality. OpenCode child-session activity is not yet
 assigned its own semantic turns.
 
+New native execution receipts retain the controller-observed execution phase
+separately from the sampled native principal lifetime. This is an accounting
+interval around ASB's execution lifecycle, not proof that all descendants have
+exited or that an event was caused by the adjacent turn. Historical native
+receipts without the separate interval retain partial edge allocation.
+
 Historical controller-only execution receipts can begin after an isolated
 agent was resumed, so regenerated shared context does not use them to qualify
 execution edges. A separately validated adapter envelope remains eligible.

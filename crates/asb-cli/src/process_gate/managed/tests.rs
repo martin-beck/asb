@@ -47,6 +47,58 @@ fn measured_resume_rejects_a_pid_outside_the_owned_principal() {
     scope.wait_finished();
 }
 
+#[test]
+fn measured_native_gate_records_controller_phase_and_invalidates_failed_wait() {
+    use crate::collectors::LifecycleEvent;
+    use crate::measurements::{ProcessIdentity, Session};
+
+    let scope = test_support::Scope::new();
+    let directory = root();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(&binary, "/bin/sleep", &["0.4".into()]);
+    let mut gate = Admission::with_measured_principal(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let pid = gate.start_measured_principal().unwrap();
+    let principal = ProcessIdentity::read(pid).unwrap();
+    let guardian = ProcessIdentity::read(gate.id()).unwrap();
+    let mut session = Session::start_with_collectors(&directory, &[], None).unwrap();
+    session
+        .attach_native_principal(principal, guardian)
+        .unwrap();
+    session.event(LifecycleEvent::AgentExecuteBegin).unwrap();
+    let mut sampler = session.native_execution_sampler().unwrap();
+    let mut exit = sampler.exit_observer();
+    gate.resume_measured_principal(pid).unwrap();
+    sampler.observe();
+    std::thread::sleep(Duration::from_millis(150));
+    sampler.observe();
+    assert!(gate.wait().unwrap().success());
+    exit.observe();
+    drop(sampler);
+    session.event(LifecycleEvent::AgentExecuteEnd).unwrap();
+    let document = session.execution_window_document();
+    assert_eq!(document["status"], "observed");
+    assert!(document["controller_phase"]["start_ns"].as_u64().is_some());
+    session.event(LifecycleEvent::AgentWaitFailed).unwrap();
+    assert!(
+        session
+            .execution_window_document()
+            .get("controller_phase")
+            .is_none()
+    );
+    drop(gate);
+    scope.wait_finished();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 fn command(gate: &Path, program: &str, args: &[String]) -> (Command, crate::launch::CommandRoute) {
     let mut launch = crate::launch::ProcessLaunch::new(program);
     for arg in args {
