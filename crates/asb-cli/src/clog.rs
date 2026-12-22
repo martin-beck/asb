@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const HELP: &str = "Usage: clog check [--project-dir DIR] [--apparmor-complain]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... [--apparmor-complain] -- PROGRAM [ARG]...\n\nRuns use available Landlock and AppArmor collectors by default. AppArmor observes the existing profile unless --apparmor-complain explicitly requests a transition. The selected ASB project must have collector tools installed.\n";
+const HELP: &str = "Usage: clog check [--project-dir DIR] [--apparmor-complain]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... [--apparmor-complain] -- PROGRAM [ARG]...\n       clog attach [--project-dir DIR] [--output DIR] [--collector NAME]... PID...\n\nRuns use available Landlock and AppArmor collectors by default. AppArmor observes the existing profile unless --apparmor-complain explicitly requests a transition. The selected ASB project must have collector tools installed.\n";
 
 struct Options {
     project: PathBuf,
@@ -20,25 +20,33 @@ enum Request {
     Help,
     Check(PathBuf, crate::collectors::StandaloneOptions),
     Run(Options),
+    Attach(Options, Vec<u32>),
 }
 
 fn parse(args: Vec<OsString>) -> Result<Request, String> {
     let mut args = args.into_iter();
-    let check = match args.next().as_deref().and_then(|value| value.to_str()) {
+    let mode = match args.next().as_deref().and_then(|value| value.to_str()) {
         Some("--help" | "-h") | None => return Ok(Request::Help),
-        Some("run") => false,
-        Some("check") => true,
-        _ => return Err("expected `check`, `run` or `--help`".into()),
+        Some("run") => "run",
+        Some("check") => "check",
+        Some("attach") => "attach",
+        _ => return Err("expected `check`, `run`, `attach` or `--help`".into()),
     };
+    let check = mode == "check";
+    let attach = mode == "attach";
     let mut project = std::env::current_dir().map_err(|error| error.to_string())?;
     let mut output = PathBuf::from("clog-results");
     let mut collectors = Vec::new();
     let mut command = None;
-    let mut collector_options = crate::collectors::StandaloneOptions::default();
+    let mut pids = Vec::new();
+    let mut collector_options = crate::collectors::StandaloneOptions {
+        attach,
+        ..Default::default()
+    };
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Request::Help),
-            Some("--") if !check => {
+            Some("--") if !check && !attach => {
                 command = Some(args.collect::<Vec<_>>());
                 break;
             }
@@ -48,7 +56,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
                     .ok_or("--project-dir requires a directory")?
                     .into();
             }
-            Some("--apparmor-complain") => {
+            Some("--apparmor-complain") if !attach => {
                 if collector_options.apparmor_complain {
                     return Err("duplicate --apparmor-complain".into());
                 }
@@ -70,11 +78,33 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
                 }
                 collectors.push(name.to_owned());
             }
+            Some(value) if attach && !value.starts_with('-') => {
+                let pid: u32 = value.parse().map_err(|_| format!("invalid PID: {value}"))?;
+                if pid == 0 || pids.contains(&pid) {
+                    return Err(format!("invalid or duplicate PID: {pid}"));
+                }
+                pids.push(pid);
+            }
             _ => return Err(format!("unexpected option: {}", arg.to_string_lossy())),
         }
     }
     if check {
         return Ok(Request::Check(project, collector_options));
+    }
+    if attach {
+        if pids.is_empty() {
+            return Err("attach requires at least one PID".into());
+        }
+        return Ok(Request::Attach(
+            Options {
+                project,
+                output,
+                collectors,
+                command: Vec::new(),
+                collector_options,
+            },
+            pids,
+        ));
     }
     let command = command
         .filter(|command| !command.is_empty())
@@ -99,6 +129,13 @@ pub(super) fn entry(args: Vec<OsString>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Request::Run(options)) => match run(options) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("clog: {error}");
+                ExitCode::from(1)
+            }
+        },
+        Ok(Request::Attach(options, pids)) => match attach(options, pids) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("clog: {error}");
@@ -179,6 +216,11 @@ fn check(project: &Path, options: &crate::collectors::StandaloneOptions) {
 
 #[cfg(not(target_os = "linux"))]
 fn run(_: Options) -> Result<u8, String> {
+    Err("clog requires Linux".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn attach(_: Options, _: Vec<u32>) -> Result<u8, String> {
     Err("clog requires Linux".into())
 }
 
@@ -485,6 +527,279 @@ fn run(mut options: Options) -> Result<u8, String> {
     })
 }
 
+#[cfg(target_os = "linux")]
+struct AttachedRoot {
+    identity: crate::measurements::ProcessIdentity,
+    fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+impl AttachedRoot {
+    #[allow(unsafe_code)] // pidfd_open returns a new descriptor owned by this process.
+    fn open(pid: u32) -> Result<Self, String> {
+        use std::os::fd::FromRawFd;
+        let identity = crate::measurements::ProcessIdentity::read(pid)
+            .ok_or_else(|| format!("PID {pid} is not a live process"))?;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err(format!(
+                "cannot open a process descriptor for PID {pid} (a process leader and Linux pidfd support are required): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+        if !identity.matches() {
+            return Err(format!("PID {pid} exited or changed during attachment"));
+        }
+        Ok(Self { identity, fd })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)] // poll borrows the initialized descriptor array for this call.
+fn attached_roots_alive(roots: &[AttachedRoot]) -> Result<bool, String> {
+    use std::os::fd::AsRawFd;
+    let mut descriptors = roots
+        .iter()
+        .map(|root| libc::pollfd {
+            fd: root.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect::<Vec<_>>();
+    let result = unsafe {
+        libc::poll(
+            descriptors.as_mut_ptr(),
+            descriptors.len() as libc::nfds_t,
+            0,
+        )
+    };
+    if result < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(true);
+        }
+        return Err(format!(
+            "cannot check attached process descriptors: {error}"
+        ));
+    }
+    if descriptors
+        .iter()
+        .any(|fd| fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0)
+    {
+        return Err("attached process descriptor became invalid".into());
+    }
+    Ok(descriptors
+        .iter()
+        .any(|fd| fd.revents & (libc::POLLIN | libc::POLLHUP) == 0))
+}
+
+#[cfg(target_os = "linux")]
+fn attach(mut options: Options, pids: Vec<u32>) -> Result<u8, String> {
+    use crate::collectors::LifecycleEvent;
+    use crate::measurements::ProcessIdentity;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let _interruption = crate::interruption::Guard::install();
+    let roots = pids
+        .into_iter()
+        .map(AttachedRoot::open)
+        .collect::<Result<Vec<_>, _>>()?;
+    let identities = roots
+        .iter()
+        .map(|root| root.identity)
+        .collect::<Vec<ProcessIdentity>>();
+    for root in &identities {
+        let mut ancestor = root.parent();
+        while let Some(parent) = ancestor {
+            if identities.contains(&parent) {
+                return Err(format!(
+                    "PID {} is already a descendant of requested PID {}; omit the descendant to avoid duplicate observations",
+                    root.pid, parent.pid
+                ));
+            }
+            ancestor = parent.parent();
+        }
+    }
+    let available = capabilities(&options.project, &options.collector_options);
+    if options.collectors.is_empty() {
+        options.collectors = available
+            .iter()
+            .filter(|item| item.ready)
+            .map(|item| item.name.to_owned())
+            .collect();
+    }
+    if options.collectors.is_empty() {
+        return Err("no collector prerequisites are available; run `clog check`".into());
+    }
+    for name in &options.collectors {
+        let capability = available
+            .iter()
+            .find(|item| item.name == name)
+            .expect("validated collector");
+        if !capability.ready {
+            return Err(format!("{name} unavailable: {}", capability.explanation));
+        }
+    }
+    let (project, config) =
+        crate::project::load(&options.project).map_err(|error| error.to_string())?;
+    let tools = crate::project::resolve(&project, &config.tools_dir);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&options.output)
+        .map_err(|error| {
+            format!(
+                "cannot create output directory {}: {error}",
+                options.output.display()
+            )
+        })?;
+    let output = fs::canonicalize(&options.output).map_err(|error| error.to_string())?;
+    let mut sessions = Vec::new();
+    let startup = (|| -> Result<(), String> {
+        for (root, pinned) in identities.iter().zip(&roots) {
+            if crate::interruption::requested() {
+                return Err("attachment interrupted during startup".into());
+            }
+            if !attached_roots_alive(std::slice::from_ref(pinned))? {
+                return Err(format!("PID {} exited during attachment", root.pid));
+            }
+            if !root.matches() {
+                return Err(format!("PID {} exited during attachment", root.pid));
+            }
+            let directory = output.join(format!("pid-{}", root.pid));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .map_err(|error| error.to_string())?;
+            let measurements = directory.join("measurements");
+            let mut session =
+                crate::measurements::Session::start_with_resolved_collectors_and_parent(
+                    &project,
+                    &measurements,
+                    &options.collectors,
+                    &options.collectors,
+                    Some(&tools),
+                    None,
+                    false,
+                    true,
+                    options.collector_options,
+                )?;
+            session.event(LifecycleEvent::RunStarted)?;
+            session.event(LifecycleEvent::MeasurementsReady)?;
+            session.event(LifecycleEvent::AgentSpawn)?;
+            sessions.push((directory, measurements, session));
+            let session = &mut sessions.last_mut().expect("session just inserted").2;
+            crate::measurements::write_json(&session.dir.join("measurement-target.json"), root)?;
+            crate::measurements::write_json(
+                &session.dir.join("live-attach.json"),
+                &serde_json::json!({"schema_version":1,"root":root,"complete":false}),
+            )?;
+            session.verify_apparmor_existing(root.pid)?;
+            session.event(LifecycleEvent::AgentStarted)?;
+            session.attach_existing(*root)?;
+            if !attached_roots_alive(std::slice::from_ref(pinned))? {
+                return Err(format!(
+                    "PID {} exited during collector startup; capture cannot be tied to the pinned process",
+                    root.pid
+                ));
+            }
+            session.event(LifecycleEvent::AgentExecuteBegin)?;
+        }
+        Ok(())
+    })();
+    if startup.is_ok() {
+        eprintln!(
+            "clog: attached to {} process roots; existing process trees are sampled at attachment and may race with process creation",
+            identities.len()
+        );
+    }
+    let mut failure = startup.err();
+    while failure.is_none() && !crate::interruption::requested() {
+        match attached_roots_alive(&roots) {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+        for (_, _, session) in &mut sessions {
+            if let Err(error) = session.check_collector_health() {
+                failure = Some(error);
+                break;
+            }
+        }
+        if failure.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let interrupted = crate::interruption::requested();
+    let mut errors = Vec::new();
+    for (index, (directory, measurements, mut session)) in sessions.into_iter().enumerate() {
+        let stop_reason = if interrupted {
+            "interrupted"
+        } else if failure.is_some() {
+            "error"
+        } else {
+            "last-requested-root-exited"
+        };
+        let errors_before = errors.len();
+        for event in [
+            LifecycleEvent::AgentExecuteEnd,
+            LifecycleEvent::AgentExited,
+            LifecycleEvent::RunFinishing,
+        ] {
+            if let Err(error) = session.event(event) {
+                errors.push(error);
+            }
+        }
+        if let Err(error) = session.finish_standalone() {
+            errors.push(error);
+        }
+        for collector in &options.collectors {
+            if let Err(error) = render_report(
+                &measurements,
+                &directory,
+                collector,
+                Some(
+                    "Attached to an already-running process; activity before attachment and processes racing the initial snapshot may be missing. Unmatched hook returns are not counted in live-attach mode, so zero unmatched entries does not establish correlation integrity.",
+                ),
+            ) {
+                errors.push(format!("{collector} report: {error}"));
+            }
+        }
+        if let Err(error) = crate::measurements::write_json(
+            &directory.join("attach-session.json"),
+            &serde_json::json!({
+                "schema_version": 1,
+                "root": identities[index],
+                "stop_reason": stop_reason,
+                "error": failure,
+                "settlement_status": if errors.len() == errors_before { "completed" } else { "failed" },
+                "settlement_errors": &errors[errors_before..],
+                "initial_tree_snapshot_complete": false,
+                "unmatched_hook_return_accounting_qualified": false,
+                "targets_signalled": false
+            }),
+        ) {
+            errors.push(format!("cannot write attach session metadata: {error}"));
+        }
+    }
+    eprintln!("clog: reports written to {}", output.display());
+    if let Some(error) = failure {
+        errors.push(error);
+    }
+    if !errors.is_empty() {
+        return Err(format!(
+            "{}; evidence retained in {}",
+            errors.join("; "),
+            output.display()
+        ));
+    }
+    Ok(if interrupted { 130 } else { 0 })
+}
+
 fn visit_events(
     measurements: &Path,
     collector: &str,
@@ -695,7 +1010,43 @@ mod tests {
     }
 
     #[test]
-    fn report_groups_threads_sorts_events_and_escapes_details() {
+    fn attach_parser_requires_distinct_positive_pids() {
+        let args = |items: &[&str]| items.iter().map(OsString::from).collect();
+        assert!(parse(args(&["attach"])).is_err());
+        assert!(parse(args(&["attach", "0"])).is_err());
+        assert!(parse(args(&["attach", "17", "17"])).is_err());
+        assert!(parse(args(&["attach", "--apparmor-complain", "17"])).is_err());
+        assert!(
+            matches!(parse(args(&["attach", "17", "18"])), Ok(Request::Attach(_, pids)) if pids == [17, 18])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_waits_for_the_last_pinned_root() {
+        let mut first = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut second = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let roots = [
+            AttachedRoot::open(first.id()).unwrap(),
+            AttachedRoot::open(second.id()).unwrap(),
+        ];
+        assert!(attached_roots_alive(&roots).unwrap());
+        first.kill().unwrap();
+        first.wait().unwrap();
+        assert!(attached_roots_alive(&roots).unwrap());
+        second.kill().unwrap();
+        second.wait().unwrap();
+        assert!(!attached_roots_alive(&roots).unwrap());
+    }
+
+    #[test]
+    fn report_rejects_pages_without_matching_raw_evidence() {
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-report-").unwrap();
         let measurements = root.join("measurements");
@@ -728,21 +1079,15 @@ mod tests {
             serde_json::to_vec(&analysis).unwrap(),
         )
         .unwrap();
-        render_report(
-            &measurements,
-            &output,
-            "apparmor",
-            Some("test <incomplete>"),
-        )
-        .unwrap();
-        let html = fs::read_to_string(output.join("apparmor.html")).unwrap();
-        assert_eq!(html.matches("Process 7, start boottime").count(), 2);
-        assert!(html.contains("2 captured events"));
-        assert!(html.contains("&lt;hook&gt;"));
-        assert!(html.find("<td>20</td>").unwrap() < html.find("<td>30</td>").unwrap());
-        assert!(html.contains("unproven"));
-        assert!(html.contains("INCOMPLETE EXECUTION"));
-        assert!(html.contains("test &lt;incomplete&gt;"));
+        assert!(
+            render_report(
+                &measurements,
+                &output,
+                "apparmor",
+                Some("test <incomplete>"),
+            )
+            .is_err()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

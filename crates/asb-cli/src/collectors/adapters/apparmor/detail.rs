@@ -265,7 +265,33 @@ pub(super) fn verify_report_with_analysis(
     let mut counts = [0u64; 4];
     let mut audit_counts = [0u64; 4];
     let mut retained_audits = 0usize;
-    let stream = protocol::decode_reader_events(raw, |event| {
+    let allow_losses = analysis.is_some_and(|value| {
+        value["status"] == "incomplete-live-attach-observations"
+            && value["coverage"]["admission_precedes_execution"] == false
+            && value["coverage"]["live_attach_unmatched_return_accounting_qualified"] == false
+            && value["live_attach_root"]["pid"]
+                .as_u64()
+                .is_some_and(|pid| pid != 0)
+            && value["live_attach_root"]["start_time_ticks"]
+                .as_u64()
+                .is_some_and(|ticks| ticks != 0)
+    });
+    if allow_losses {
+        let marker = std::fs::read(directory.join("live-attach.json"))
+            .map_err(|error| format!("cannot read live-attach identity: {error}"))?;
+        let marker: Value = serde_json::from_slice(&marker).map_err(|error| error.to_string())?;
+        let target = std::fs::read(directory.join("measurement-target.json"))
+            .map_err(|error| format!("cannot read measurement identity: {error}"))?;
+        let target: Value = serde_json::from_slice(&target).map_err(|error| error.to_string())?;
+        if marker["schema_version"] != 1
+            || marker["complete"] != false
+            || marker["root"] != target
+            || analysis.unwrap()["live_attach_root"] != target
+        {
+            return Err("AppArmor live-attach identity receipts disagree".into());
+        }
+    }
+    let stream = protocol::decode_reader_events_with_losses(raw, allow_losses, |event| {
         if event.id == 0 {
             retained_audits += 1;
         }
@@ -392,6 +418,9 @@ pub(super) fn verify_report_with_analysis(
         Ok(())
     })?;
     if let Some(analysis) = analysis {
+        if allow_losses && analysis["coverage"]["transport_losses"] != json!(stream.losses) {
+            return Err("AppArmor live-attach loss counters differ from the raw capture".into());
+        }
         match (
             analysis["coverage"].get("terminal_ring_poll_zero"),
             stream.terminal_ring_poll_zero,
@@ -583,7 +612,8 @@ pub(super) fn publish(
         page.clear();
         Ok(())
     };
-    let stream = protocol::decode_reader_events(reader, |event| {
+    let allow_losses = directory.join("live-attach.json").is_file();
+    let stream = protocol::decode_reader_events_with_losses(reader, allow_losses, |event| {
         if event.sequence <= previous_sequence {
             return Err("AppArmor event sequence is duplicated or out of order".into());
         }

@@ -163,6 +163,7 @@ pub(super) fn decode_reader(reader: impl Read) -> Result<Stream, String> {
     decode_reader_with(reader, |_, _, _| Ok(()))
 }
 
+#[cfg(test)]
 pub(super) fn decode_reader_with(
     mut reader: impl Read,
     mut observe: impl FnMut(u16, u64, u64) -> Result<(), String>,
@@ -172,8 +173,27 @@ pub(super) fn decode_reader_with(
     })
 }
 
+pub(super) fn decode_reader_with_losses(
+    reader: impl Read,
+    allow_losses: bool,
+    mut observe: impl FnMut(u16, u64, u64) -> Result<(), String>,
+) -> Result<Stream, String> {
+    decode_reader_events_with_losses(reader, allow_losses, |event| {
+        observe(event.id, event.entry_ns, event.exit_ns)
+    })
+}
+
+#[cfg(test)]
 pub(super) fn decode_reader_events(
     reader: impl Read,
+    observe: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Stream, String> {
+    decode_reader_events_with_losses(reader, false, observe)
+}
+
+pub(super) fn decode_reader_events_with_losses(
+    reader: impl Read,
+    allow_losses: bool,
     mut observe: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Stream, String> {
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, reader);
@@ -211,7 +231,7 @@ pub(super) fn decode_reader_events(
                 (kind, length),
                 (1, 32) | (2, 120) | (2, 672) | (3, 80) | (4, 40) | (5, 88)
             ),
-            6 | 7 | 8 => matches!(
+            6..=8 => matches!(
                 (kind, length),
                 (1, 32) | (2, 128) | (2, 680) | (3, 80) | (4, 40) | (5, 88)
             ),
@@ -270,7 +290,7 @@ pub(super) fn decode_reader_events(
                     || (id == 0
                         && length
                             != match frame_version {
-                                6 | 7 | 8 => 680,
+                                6..=8 => 680,
                                 5 => 672,
                                 _ => 664,
                             })
@@ -411,7 +431,7 @@ pub(super) fn decode_reader_events(
                     _ => return Err("invalid AppArmor terminal ring poll receipt".into()),
                 };
                 let counters: [u64; 5] = std::array::from_fn(|i| number(body, i * 8, 8));
-                if counters.iter().any(|value| *value != 0) {
+                if !allow_losses && counters.iter().any(|value| *value != 0) {
                     return Err(format!(
                         "AppArmor transport or lifecycle losses: {counters:?}"
                     ));
@@ -939,6 +959,8 @@ mod tests {
         let end = bytes.len() - 48;
         bytes[end] = 1;
         assert!(decode(&bytes).is_err());
+        let incomplete = decode_reader_events_with_losses(&bytes[..], true, |_| Ok(())).unwrap();
+        assert_eq!(incomplete.losses[0], 1);
         bytes[end] = 0;
         bytes[16] = 2;
         assert!(decode(&bytes).is_err());

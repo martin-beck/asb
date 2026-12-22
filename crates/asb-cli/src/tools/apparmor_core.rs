@@ -30,6 +30,7 @@ pub(super) static ADAPTER: StaticTool = StaticTool::new(
 const INVENTORY: &str = include_str!("../collectors/adapters/apparmor/inventory.json");
 const BPF_SOURCE: &str = include_str!("../collectors/adapters/apparmor/core/apparmor_core.bpf.c");
 const HELPER_SOURCE: &str = include_str!("../collectors/adapters/apparmor/core/apparmor_core.c");
+const LIVE_ATTACH_SOURCE: &str = include_str!("../collectors/adapters/live_attach.h");
 const PROFILE: &str =
     include_str!("../collectors/adapters/apparmor/core/asb-observe-complain.profile");
 const BTF_HEADER_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
@@ -47,7 +48,13 @@ struct BuildReceipt {
 
 fn source_digest(header: &str) -> String {
     let mut digest = Sha256::new();
-    for source in [BPF_SOURCE, HELPER_SOURCE, INVENTORY, header] {
+    for source in [
+        BPF_SOURCE,
+        HELPER_SOURCE,
+        LIVE_ATTACH_SOURCE,
+        INVENTORY,
+        header,
+    ] {
         digest.update((source.len() as u64).to_le_bytes());
         digest.update(source.as_bytes());
     }
@@ -106,6 +113,7 @@ pub(crate) fn require_current_sources(root: &Path) -> Result<(), String> {
     for (name, expected) in [
         ("source/apparmor_core.bpf.c", BPF_SOURCE),
         ("source/apparmor_core.c", HELPER_SOURCE),
+        ("source/live_attach.h", LIVE_ATTACH_SOURCE),
         ("apparmor_hooks.h", expected_header.as_str()),
     ] {
         let path = Path::new(name);
@@ -244,6 +252,7 @@ fn install(
     fs::write(root.join("asb-observe-complain.profile"), PROFILE).map_err(crate::io_error)?;
     fs::write(root.join("source/apparmor_core.bpf.c"), BPF_SOURCE).map_err(crate::io_error)?;
     fs::write(root.join("source/apparmor_core.c"), HELPER_SOURCE).map_err(crate::io_error)?;
+    fs::write(root.join("source/live_attach.h"), LIVE_ATTACH_SOURCE).map_err(crate::io_error)?;
     fs::write(root.join("apparmor_hooks.h"), header).map_err(crate::io_error)?;
     let owner = ProducerDirectory::open(root)?;
     let mut scope = owner.scope(context);
@@ -344,6 +353,7 @@ fn install(
     for (name, label) in [
         ("source/apparmor_core.bpf.c", "AppArmor BPF source"),
         ("source/apparmor_core.c", "AppArmor helper source"),
+        ("source/live_attach.h", "shared live-attach source"),
         ("apparmor_hooks.h", "AppArmor hook header"),
         ("asb-observe-complain.profile", "AppArmor profile"),
         ("vmlinux.h", "AppArmor kernel header"),
@@ -392,6 +402,7 @@ mod tests {
         );
         fs::write(root.join("source/apparmor_core.bpf.c"), BPF_SOURCE).unwrap();
         fs::write(root.join("source/apparmor_core.c"), HELPER_SOURCE).unwrap();
+        fs::write(root.join("source/live_attach.h"), LIVE_ATTACH_SOURCE).unwrap();
         fs::write(
             root.join("apparmor_hooks.h"),
             hook_header(INVENTORY).unwrap(),
@@ -497,6 +508,8 @@ mod tests {
             .args(["-O2", "-Wall", "-Wextra", "-Werror"])
             .arg("-I")
             .arg(&dir)
+            .arg("-I")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/collectors/adapters"))
             .arg(source)
             .args(["-lbpf", "-lelf", "-lz", "-o"])
             .arg(&binary)

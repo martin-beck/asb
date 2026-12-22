@@ -321,32 +321,55 @@ pub(crate) fn verify_report_details_and_qualification(
     let mut unavailable_operation = false;
     let historical_classification =
         analysis["coverage"]["integrity"]["classification_complete"] == true;
-    let stream = core_protocol::visit(BufReader::new(&mut raw), |event| {
-        classification_complete &= !event.classification_unqualified(&inventory);
-        unavailable_operation |= event.candidate_classification_unavailable();
-        if let Some(cursor) = hooks.as_mut()
-            && !compatible_evidence(cursor.next()?, event.captured_detail(&inventory)?)
+    let live_attach = analysis["coverage"]["live_attach_unmatched_return_accounting_qualified"]
+        == false
+        && analysis["coverage"]["integrity"]["admission_precedes_execution"] == false;
+    if live_attach {
+        let marker: Value = serde_json::from_slice(
+            &std::fs::read(directory.join("live-attach.json"))
+                .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let target: Value = serde_json::from_slice(
+            &std::fs::read(directory.join("measurement-target.json"))
+                .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        if marker["schema_version"] != 1
+            || marker["complete"] != false
+            || marker["root"] != target
+            || analysis["live_attach_root"] != target
         {
-            return Err("Landlock captured hook details differ from raw capture".into());
+            return Err("Landlock live-attach identity receipts disagree".into());
         }
-        let usage = if historical_classification {
-            event.historical_usage(&inventory)?
-        } else {
-            event.usage(&inventory)?
-        };
-        if let Some(usage) = usage {
-            usage.validate(&inventory)?;
-            derived_event_count += 1;
-            let actual = match pages.as_mut() {
-                Some(cursor) => cursor.next()?,
-                None => inline.next().cloned(),
-            };
-            if !compatible_evidence(actual, super::candidate_event(event.sequence, &usage)) {
-                return Err("Landlock candidate events differ from raw capture".into());
+    }
+    let stream =
+        core_protocol::visit_with_losses(BufReader::new(&mut raw), live_attach, |event| {
+            classification_complete &= !event.classification_unqualified(&inventory);
+            unavailable_operation |= event.candidate_classification_unavailable();
+            if let Some(cursor) = hooks.as_mut()
+                && !compatible_evidence(cursor.next()?, event.captured_detail(&inventory)?)
+            {
+                return Err("Landlock captured hook details differ from raw capture".into());
             }
-        }
-        Ok(())
-    })?;
+            let usage = if historical_classification {
+                event.historical_usage(&inventory)?
+            } else {
+                event.usage(&inventory)?
+            };
+            if let Some(usage) = usage {
+                usage.validate(&inventory)?;
+                derived_event_count += 1;
+                let actual = match pages.as_mut() {
+                    Some(cursor) => cursor.next()?,
+                    None => inline.next().cloned(),
+                };
+                if !compatible_evidence(actual, super::candidate_event(event.sequence, &usage)) {
+                    return Err("Landlock candidate events differ from raw capture".into());
+                }
+            }
+            Ok(())
+        })?;
     if let Some(cursor) = hooks.as_mut()
         && cursor.next()?.is_some()
     {
@@ -431,15 +454,18 @@ pub(crate) fn verify_report_details_and_qualification(
         return Err("Landlock unavailable hook list differs from capture receipts".into());
     }
     let integrity = &analysis["coverage"]["integrity"];
-    for field in [
-        "ring_buffer_drops",
-        "correlation_overflows",
-        "unmatched_entries",
-        "lifecycle_gaps",
-        "reader_truncations",
+    for (field, expected) in [
+        ("ring_buffer_drops", stream.integrity.ring_buffer_drops),
+        (
+            "correlation_overflows",
+            stream.integrity.correlation_overflows,
+        ),
+        ("unmatched_entries", stream.integrity.unmatched_entries),
+        ("lifecycle_gaps", stream.integrity.lifecycle_gaps),
+        ("reader_truncations", stream.integrity.reader_truncations),
     ] {
-        if integrity[field].as_u64() != Some(0) {
-            return Err("Landlock integrity evidence differs from loss-free raw receipt".into());
+        if integrity[field].as_u64() != Some(expected) {
+            return Err("Landlock integrity evidence differs from raw receipt".into());
         }
     }
     let declared = inventory.declared_hooks();

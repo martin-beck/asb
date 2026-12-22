@@ -107,6 +107,7 @@ pub(crate) struct PreflightContext<'a> {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct StandaloneOptions {
     pub apparmor_complain: bool,
+    pub attach: bool,
 }
 
 /// A side-effect-free admission result: the adapter has not spawned a

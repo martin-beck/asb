@@ -137,6 +137,7 @@ struct boundary_marker { __u64 kind; __u64 sequence; };
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 20); } events SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct task_lifetime); } root_task SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct time_base); } time_base SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } live_attach SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct mmap_minimum); } mmap_minimum SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u32); __type(value, struct task_lifetime); } admitted_tasks SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 32768); __type(key, struct depth_key); __type(value, __u8); } depths SEC(".maps");
@@ -294,7 +295,9 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
     depth = bpf_map_lookup_elem(&depths, &depth_key);
     if (!depth || !*depth) {
         struct integrity *stats = receipt();
-        if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+        __u32 zero = 0;
+        __u64 *live = bpf_map_lookup_elem(&live_attach, &zero);
+        if (stats && (!live || !*live)) __sync_fetch_and_add(&stats->unmatched_entries, 1);
         return 0;
     }
     key.tid = depth_key.tid;
@@ -562,6 +565,11 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
                 __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MISSING_START);
             }
         } else if (bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_NOEXIST)) {
+            __u32 zero = 0;
+            __u64 *live = bpf_map_lookup_elem(&live_attach, &zero);
+            struct task_lifetime *existing = bpf_map_lookup_elem(&admitted_tasks, &child_tid);
+            if (live && *live && existing && existing->tgid == child_identity.tgid &&
+                existing->start_ticks == child_identity.start_ticks) return 0;
             struct integrity *stats = receipt();
             if (stats) {
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);

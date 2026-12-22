@@ -31,6 +31,8 @@
  * All events are monotonic entry/return pairs; no audit text timestamps.
  */
 #include <errno.h>
+#include <dirent.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -64,6 +66,7 @@ _Static_assert(sizeof(struct header) == 32 && sizeof(struct event) == 648, "wire
 _Static_assert(sizeof(struct fork_event) == 56, "wire fork ABI");
 _Static_assert(sizeof(struct final) == 48 && sizeof(struct receipt) == 8, "wire receipt ABI");
 static volatile sig_atomic_t stopping;
+static bool live_attach_mode;
 static uint64_t sequence, reader_errors;
 static unsigned libbpf_lines, attach_error_reports;
 static uint16_t wire_version = 7;
@@ -309,6 +312,7 @@ static int map_update(struct instance *in, const char *name, const void *key, co
     }
     return 0;
 }
+#include "live_attach.h"
 static int load(const char *path, const char *pid, const struct lifetime *root, uint64_t hz,
                 uint8_t status[APPARMOR_HOOK_COUNT + 1], struct instance *in,
                 struct reader *reader, bool boundary_enabled)
@@ -357,9 +361,11 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         mark(status, 1, 3); return -1;
     }
     uint64_t unqualified = !reviewed;
+    uint64_t live_attach = live_attach_mode;
     if (map_update(in, "root_task", &zero, root) || map_update(in, "clock_hz", &zero, &hz)
         || map_update(in, "apparmor_audit_pre", &zero, &audit_pre)
         || map_update(in, "unqualified_returns", &zero, &unqualified)
+        || map_update(in, "live_attach", &zero, &live_attach)
         || map_update(in, "admitted_tasks", &root->tgid, root)) {
         mark(status, 1, 3); return -1;
     }
@@ -367,6 +373,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         || attach_trace(in, "apparmor_task_exit")) {
         mark(status, 1, 3); return -1;
     }
+    if (live_attach_mode && seed_live_tasks(in->obj, root->tgid, root->start_ticks)) { mark(status, 1, 3); return -1; }
     if (reviewed && (attach_symbol(in, "apparmor_audit", "common_lsm_audit", 0, false)
         || attach_symbol(in, "apparmor_audit_exit", "common_lsm_audit", 0, true))) status[0] = 3;
     for (size_t i = 0; i < APPARMOR_HOOK_COUNT; i++) {
@@ -514,7 +521,7 @@ static struct final settle(struct instance *in)
         uint64_t root_observations = 0;
         struct bpf_map *root_seen = bpf_object__find_map_by_name(in->obj, "root_seen");
         if (!root_seen || bpf_map_lookup_elem(bpf_map__fd(root_seen), &zero, &root_observations)) reader_errors++;
-        else if (!root_observations) {
+        else if (!root_observations && !live_attach_mode) {
             fprintf(stderr, "apparmor-core: admitted root was never observed with the expected kernel task identity\n");
             total.lifecycle_gaps++;
         }
@@ -649,7 +656,16 @@ int main(int argc, char **argv)
     }
     bool unchanged_profile = argc >= 4 && !strcmp(argv[3], "--unchanged-profile");
     int boundary_at = unchanged_profile ? 4 : 3;
-    if (argc != boundary_at && argc != boundary_at + 2) { fprintf(stderr, "usage: apparmor-core OBJECT ROOT_TGID [--unchanged-profile] [--boundary-fd FD]\n"); return 2; }
+    uint64_t expected_ticks = 0;
+    if (argc > boundary_at && !strcmp(argv[boundary_at], "--attach-existing")) {
+        live_attach_mode = true;
+        if (argc <= boundary_at + 1) return 2;
+        char *end = NULL;
+        expected_ticks = strtoull(argv[boundary_at + 1], &end, 10);
+        if (!expected_ticks || !end || *end) return 2;
+        boundary_at += 2;
+    }
+    if (argc != boundary_at && argc != boundary_at + 2) { fprintf(stderr, "usage: apparmor-core OBJECT ROOT_TGID [--unchanged-profile] [--attach-existing] [--boundary-fd FD]\n"); return 2; }
     struct boundary_channel boundary = { .fd = -1, .next = 1, .turn = 1 };
     if (argc == boundary_at + 2 && (strcmp(argv[boundary_at], "--boundary-fd") || (boundary.fd = boundary_fd(argv[boundary_at + 1])) < 0)) {
         fprintf(stderr, "apparmor-core: boundary channel must be a connected Unix stream descriptor\n"); return 2;
@@ -667,7 +683,7 @@ int main(int argc, char **argv)
     long hz = sysconf(_SC_CLK_TCK);
     struct lifetime root = { .tgid = parsed };
     if (!argv[2][0] || !end || *end || !parsed || parsed > UINT32_MAX || hz <= 0
-        || start_ticks(argv[2], &root.start_ticks)) {
+        || start_ticks(argv[2], &root.start_ticks) || (live_attach_mode && root.start_ticks != expected_ticks)) {
         fprintf(stderr, "cannot seed root PID/start-tick identity\n"); return 2;
     }
     uint8_t status[APPARMOR_HOOK_COUNT + 1];

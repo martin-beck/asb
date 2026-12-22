@@ -1,5 +1,6 @@
 /* Project-local libbpf reader for ASB's bounded Landlock frame protocol. */
 #include <errno.h>
+#include <dirent.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -288,17 +289,22 @@ static int configure_autoload(struct bpf_object *object, const struct hook_state
   }
   return 0;
 }
+static bool live_attach_mode;
+#include "live_attach.h"
 static int seed(struct bpf_object *object, const struct task_lifetime *root, const struct time_base *base,
   const struct mmap_minimum *minimum) {
   struct bpf_map *target = bpf_object__find_map_by_name(object, "root_task");
   struct bpf_map *admitted = bpf_object__find_map_by_name(object, "admitted_tasks");
   struct bpf_map *clock = bpf_object__find_map_by_name(object, "time_base");
   struct bpf_map *mmap = bpf_object__find_map_by_name(object, "mmap_minimum");
+  struct bpf_map *live = bpf_object__find_map_by_name(object, "live_attach");
+  uint64_t live_value = live_attach_mode;
   uint32_t index = ROOT_SLOT;
-  return !target || !admitted || !clock || !mmap ||
+  return !target || !admitted || !clock || !mmap || !live ||
     bpf_map_update_elem(bpf_map__fd(target), &index, root, BPF_ANY) ||
     bpf_map_update_elem(bpf_map__fd(admitted), &root->tgid, root, BPF_ANY) ||
     bpf_map_update_elem(bpf_map__fd(clock), &index, base, BPF_ANY) ||
+    bpf_map_update_elem(bpf_map__fd(live), &index, &live_value, BPF_ANY) ||
     bpf_map_update_elem(bpf_map__fd(mmap), &index, minimum, BPF_ANY);
 }
 static void release_links(struct instance *instance) {
@@ -391,6 +397,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle[index]))) {
       mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1;
     }
+  if (live_attach_mode && seed_live_tasks(instance->object, root->tgid, root->start_ticks)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
   if (owner_tracking) {
     size_t before = instance->links_count;
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_register")) ||
@@ -635,9 +642,19 @@ static void collect_events(struct instance *instance, struct reader *reader, str
   }
 }
 int main(int argc, char **argv) {
-  if (argc != 3 && argc != 5) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID [--boundary-fd FD]\n"); return 2; }
+  int boundary_at = 3;
+  uint64_t expected_ticks = 0;
+  if (argc > boundary_at && !strcmp(argv[boundary_at], "--attach-existing")) {
+    live_attach_mode = true;
+    if (argc <= boundary_at + 1) return 2;
+    char *end = NULL;
+    expected_ticks = strtoull(argv[boundary_at + 1], &end, 10);
+    if (!expected_ticks || !end || *end) return 2;
+    boundary_at += 2;
+  }
+  if (argc != boundary_at && argc != boundary_at + 2) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID [--attach-existing] [--boundary-fd FD]\n"); return 2; }
   struct boundary_channel boundary = { .fd = -1, .next = 1, .turn = 1 };
-  if (argc == 5 && (strcmp(argv[3], "--boundary-fd") || (boundary.fd = boundary_fd(argv[4])) < 0)) {
+  if (argc == boundary_at + 2 && (strcmp(argv[boundary_at], "--boundary-fd") || (boundary.fd = boundary_fd(argv[boundary_at + 1])) < 0)) {
     fprintf(stderr, "landlock-core: boundary channel must be a connected Unix stream descriptor\n"); return 2;
   }
   /* This catches prequeued input but cannot prove when later bytes were sent. */
@@ -661,7 +678,7 @@ int main(int argc, char **argv) {
     }
     fclose(mmap_file);
   }
-  if (!argv[2][0] || !end || *end || !parsed || parsed > UINT32_MAX || !base.ticks_per_second || read_start_ticks(argv[2], &root.start_ticks)) {
+  if (!argv[2][0] || !end || *end || !parsed || parsed > UINT32_MAX || !base.ticks_per_second || read_start_ticks(argv[2], &root.start_ticks) || (live_attach_mode && root.start_ticks != expected_ticks)) {
     fprintf(stderr, "cannot seed immutable root task lifetime\n"); return 2;
   }
   struct reader reader = {0};

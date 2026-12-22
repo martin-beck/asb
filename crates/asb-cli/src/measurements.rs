@@ -1620,6 +1620,19 @@ impl Session {
         self.attach_collectors(pid)
     }
 
+    pub(crate) fn attach_existing(&mut self, root: ProcessIdentity) -> Result<(), String> {
+        if !root.matches() {
+            return Err("attached process identity changed before collection".into());
+        }
+        self.measurement_guardian = None;
+        self.process_identity = Some(root);
+        self.attach_collectors(root.pid)?;
+        if !root.matches() {
+            return Err("attached process identity changed during collection startup".into());
+        }
+        Ok(())
+    }
+
     /// Native collectors observe the actual stopped agent under our owned
     /// guardian, not the ASB guardian's accounting/capture/cleanup activity.
     pub(crate) fn attach_native_principal(

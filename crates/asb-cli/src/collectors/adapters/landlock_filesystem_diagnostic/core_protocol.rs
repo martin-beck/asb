@@ -583,7 +583,7 @@ pub(super) struct Integrity {
 }
 
 impl Integrity {
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, allow_losses: bool) -> Result<(), String> {
         const DIAGNOSTIC_V1: u64 = 1 << 63;
         const CAUSE_MASK: u64 = 511;
         if self.lifecycle_diagnostics != 0
@@ -599,6 +599,9 @@ impl Integrity {
         }
         if self.terminal_ring_poll_zero == Some(false) {
             return Err("Landlock terminal ring poll did not complete".into());
+        }
+        if allow_losses {
+            return Ok(());
         }
         if self.ring_buffer_drops == 0
             && self.correlation_overflows == 0
@@ -666,7 +669,15 @@ pub(super) struct StreamSummary {
 /// treat visited events as provisional until this function returns successfully:
 /// the final receipt can still invalidate the entire stream.
 pub(super) fn visit<R: Read>(
+    reader: R,
+    event: impl FnMut(Event) -> Result<(), String>,
+) -> Result<StreamSummary, String> {
+    visit_with_losses(reader, false, event)
+}
+
+pub(super) fn visit_with_losses<R: Read>(
     mut reader: R,
+    allow_losses: bool,
     mut event: impl FnMut(Event) -> Result<(), String>,
 ) -> Result<StreamSummary, String> {
     let mut consumed = 0usize;
@@ -819,7 +830,7 @@ pub(super) fn visit<R: Read>(
     }
     let integrity = final_receipt
         .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".to_string())?;
-    integrity.validate()?;
+    integrity.validate(allow_losses)?;
     Ok(StreamSummary {
         event_count,
         sha256: digest.finalize().into(),
@@ -962,7 +973,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     }
     let integrity = final_receipt
         .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".to_string())?;
-    integrity.validate()?;
+    integrity.validate(false)?;
     for event in &events {
         if (event.hook_id == 38) != (event.operation == OPERATION_NAMESPACE_COPY) {
             return Err("Landlock namespace-copy probe payload does not match source".into());

@@ -207,6 +207,7 @@ struct CoreState {
     enabled: bool,
     object: Option<std::path::PathBuf>,
     attached: bool,
+    attach: bool,
     clock: Option<turns::KernelMonotonicClock>,
     turn_clock: Option<turns::KernelMonotonicClock>,
     events: Vec<(u64, events::Usage)>,
@@ -245,6 +246,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         analysis: &serde_json::Value,
         visit: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
     ) -> Result<(), String> {
+        report::verify_report_details_and_qualification(directory, analysis, None)?;
         detail::for_each_page(
             directory,
             &analysis["captured_hook_event_pages"],
@@ -345,6 +347,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         let mut state = CoreState {
             prepared: true,
             enabled,
+            attach: context.standalone && context.standalone_options.attach,
             ..Default::default()
         };
         if !enabled {
@@ -397,25 +400,31 @@ impl CollectorAdapter for LandlockCoreCollector {
         }
         let inventory = inventory::Inventory::bundled()?;
         let capture = context.retain_stdout()?;
+        let live_attach = session.state::<CoreState>().borrow().attach;
         let mut events = Vec::new();
         let mut count = 0usize;
         let mut classification_complete = true;
         let mut network = network_observation::NetworkObservation::default();
-        let stream = core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
-            classification_complete &= !event.classification_unqualified(&inventory);
-            if let Some(usage) = event.usage(&inventory)? {
-                usage.validate(&inventory)?;
-                network.observe(&usage);
-                count += 1;
-                if count <= 1024 {
-                    events.push((event.sequence, usage));
+        let stream = core_protocol::visit_with_losses(
+            std::io::BufReader::new(capture.reader()?),
+            live_attach,
+            |event| {
+                classification_complete &= !event.classification_unqualified(&inventory);
+                if let Some(usage) = event.usage(&inventory)? {
+                    usage.validate(&inventory)?;
+                    network.observe(&usage);
+                    count += 1;
+                    if count <= 1024 {
+                        events.push((event.sequence, usage));
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         capture.verify_stopped()?;
         let coverage = core_coverage(session, &inventory, &stream, classification_complete)?;
-        if !coverage.integrity.admission_precedes_execution
+        if (!coverage.integrity.admission_precedes_execution
+            && !session.state::<CoreState>().borrow().attach)
             || !coverage.integrity.root_clock_proven
             || coverage.hooks.iter().any(|hook| {
                 matches!(
@@ -453,6 +462,11 @@ impl CollectorAdapter for LandlockCoreCollector {
         );
         document["coverage"]["terminal_ring_poll_zero"] =
             serde_json::json!(stream.integrity.terminal_ring_poll_zero);
+        if live_attach {
+            document["live_attach_root"] = serde_json::json!(session.measurement_target());
+            document["coverage"]["live_attach_unmatched_return_accounting_qualified"] =
+                serde_json::json!(false);
+        }
         document["network_observation"] = network.receipt(&coverage);
         let should_page = many_events
             || match crate::evidence::json_bytes(&document) {
@@ -462,14 +476,17 @@ impl CollectorAdapter for LandlockCoreCollector {
             };
         if should_page {
             let mut writer = detail::PageWriter::candidates(&session.dir)?;
-            let replayed =
-                core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
+            let replayed = core_protocol::visit_with_losses(
+                std::io::BufReader::new(capture.reader()?),
+                live_attach,
+                |event| {
                     if let Some(usage) = event.usage(&inventory)? {
                         usage.validate(&inventory)?;
                         writer.push(candidate_event(event.sequence, &usage))?;
                     }
                     Ok(())
-                })?;
+                },
+            )?;
             capture.verify_stopped()?;
             if replayed != stream {
                 return Err("Landlock capture changed between validation passes".into());
@@ -478,9 +495,11 @@ impl CollectorAdapter for LandlockCoreCollector {
             document["candidate_interface_events"] = serde_json::json!([]);
         }
         let mut hooks = detail::PageWriter::hooks(&session.dir)?;
-        let replayed = core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
-            hooks.push(event.captured_detail(&inventory)?)
-        })?;
+        let replayed = core_protocol::visit_with_losses(
+            std::io::BufReader::new(capture.reader()?),
+            live_attach,
+            |event| hooks.push(event.captured_detail(&inventory)?),
+        )?;
         capture.verify_stopped()?;
         if replayed != stream {
             return Err("Landlock capture changed while publishing hook details".into());
@@ -539,6 +558,7 @@ impl CollectorAdapter for LandlockCoreCollector {
             return Ok(None);
         };
         let inventory = inventory::Inventory::bundled()?;
+        let live_attach = state.attach;
         let capture = state.capture.as_ref().expect("checked capture");
         let mut pages = detail::PageWriter::turns(&session.dir)?;
         let mut operations = detail::PageWriter::operations(&session.dir)?;
@@ -548,8 +568,10 @@ impl CollectorAdapter for LandlockCoreCollector {
         let mut observed_turns = std::collections::BTreeSet::new();
         let mut first_summary = None;
         for is_assigned in [true, false] {
-            let summary =
-                core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
+            let summary = core_protocol::visit_with_losses(
+                std::io::BufReader::new(capture.reader()?),
+                live_attach,
+                |event| {
                     let Some(usage) = event.usage(&inventory)? else {
                         return Ok(());
                     };
@@ -584,7 +606,8 @@ impl CollectorAdapter for LandlockCoreCollector {
                         pages.push(serde_json::json!({"partition":"retained","event":value}))?;
                     }
                     Ok(())
-                })?;
+                },
+            )?;
             capture.verify_stopped()?;
             if state.capture_summary.as_ref() != Some(&summary) {
                 return Err("Landlock raw capture changed after collection".into());
@@ -1075,6 +1098,11 @@ impl measurements::Session {
         #[cfg(not(target_os = "linux"))]
         let (mut command, route) = self.collector_command("landlock-core")?;
         command.arg(&object).arg(pid.to_string());
+        if self.state::<CoreState>().borrow().attach {
+            command
+                .arg("--attach-existing")
+                .arg(target.start_time_ticks.to_string());
+        }
         let captures = [
             crate::evidence::Capture::create(&self.dir.join("landlock.stdout"))?,
             crate::evidence::Capture::create(&self.dir.join("landlock.stderr"))?,
@@ -1238,7 +1266,7 @@ fn core_coverage(
             unmatched_entries: Some(stream.integrity.unmatched_entries),
             lifecycle_gaps: Some(stream.integrity.lifecycle_gaps),
             reader_truncations: Some(stream.integrity.reader_truncations),
-            admission_precedes_execution: state.attached,
+            admission_precedes_execution: state.attached && !state.attach,
             root_clock_proven: state.clock.is_some(),
             reader_drained: false,
             classification_complete,

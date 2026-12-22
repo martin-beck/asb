@@ -39,6 +39,7 @@ struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, _
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } clock_hz SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } apparmor_audit_pre SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } unqualified_returns SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } live_attach SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } root_seen SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u32); __type(value, struct lifetime); } admitted_tasks SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 32768); __type(key, struct depth_key); __type(value, __u32); } depths SEC(".maps");
@@ -117,7 +118,12 @@ static __always_inline int leave(__u16 id, __s64 result, __u16 flags)
     if (!custody(&actor)) return 0;
     struct depth_key key = { .tid = (__u32)bpf_get_current_pid_tgid(), .start_ticks = actor.start_ticks, .id = id };
     __u32 *depth = bpf_map_lookup_elem(&depths, &key);
-    if (!depth || !*depth) { LOSS(unmatched_entries); return 0; }
+    if (!depth || !*depth) {
+        __u32 zero = 0;
+        __u64 *live = bpf_map_lookup_elem(&live_attach, &zero);
+        if (!live || !*live) LOSS(unmatched_entries);
+        return 0;
+    }
     __u32 current = *depth;
     if (current <= MAX_DEPTH) {
         struct pending_key pair = { .task = key, .depth = current };
@@ -272,7 +278,12 @@ SEC("tp_btf/sched_process_fork") int BPF_PROG(apparmor_fork, struct task_struct 
     if (!event) { LOSS(ring_drops); return 0; }
     __u64 fork_ns = bpf_ktime_get_ns();
     if (bpf_map_update_elem(&admitted_tasks, &child_tid, &next, BPF_NOEXIST)) {
-        LOSS(lifecycle_gaps); bpf_ringbuf_discard(event, 0); return 0;
+        __u32 zero = 0;
+        __u64 *live = bpf_map_lookup_elem(&live_attach, &zero);
+        struct lifetime *existing = bpf_map_lookup_elem(&admitted_tasks, &child_tid);
+        if (!live || !*live || !existing || existing->tgid != next.tgid || existing->start_ticks != next.start_ticks) {
+            LOSS(lifecycle_gaps); bpf_ringbuf_discard(event, 0); return 0;
+        }
     }
     event->parent_tgid = previous.tgid;
     event->parent_tid = parent_tid;
