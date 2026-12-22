@@ -833,6 +833,7 @@ pub struct Session {
     execution_window: Rc<RefCell<execution_window::Window>>,
     incomplete_collectors: BTreeMap<String, String>,
     unconfirmed_collector_invalidation: bool,
+    unconfirmed_boundary_capture_custody: bool,
     startup_ignored: Vec<String>,
     ignore_collector_failures: bool,
     clock_ticks_per_second: Option<u64>,
@@ -1186,6 +1187,7 @@ impl Session {
             execution_window: Rc::new(RefCell::new(execution_window::Window::default())),
             incomplete_collectors: BTreeMap::new(),
             unconfirmed_collector_invalidation: false,
+            unconfirmed_boundary_capture_custody: false,
             startup_ignored: unavailable
                 .into_iter()
                 .map(|(name, failure)| {
@@ -1859,7 +1861,7 @@ impl Session {
             crate::workloads::summary::update_summary(&self.dir, record)?;
             return Err(custody_error);
         }
-        if boundary_publication_failed {
+        if boundary_publication_failed || self.unconfirmed_boundary_capture_custody {
             let record = serde_json::to_value(&measurement).map_err(|error| error.to_string())?;
             write_json(&self.dir.join("run.json"), &record)?;
             crate::workloads::summary::update_summary(&self.dir, record)?;
@@ -2013,12 +2015,14 @@ impl Session {
                 || !completion.capture_complete
                 || completion.guardian_cleanup_confirmed == Some(false);
             let mut read_failed = producer_incomplete;
+            let mut boundary_custody_failed = false;
             // An unfinished worker can still own these exact writer handles.
             // Neither freeze nor parse that evidence as a stopped capture.
-            if !producer_incomplete {
+            if !producer_incomplete || boundary_incomplete {
                 for capture in captures.iter_mut() {
                     if let Err(error) = capture.freeze() {
                         read_failed = true;
+                        boundary_custody_failed |= boundary_incomplete;
                         errors.push(error);
                     }
                 }
@@ -2079,11 +2083,26 @@ impl Session {
                     }
                 }
             };
-            for capture in captures.iter().filter(|_| !boundary_incomplete) {
-                if let Err(error) = capture.verify_stopped() {
+            for capture in captures
+                .iter()
+                .filter(|_| !producer_incomplete || boundary_incomplete)
+            {
+                let verification = if boundary_incomplete {
+                    capture.verify_retained_path()
+                } else {
+                    capture.verify_stopped()
+                };
+                if let Err(error) = verification {
                     read_failed = true;
+                    boundary_custody_failed |= boundary_incomplete;
                     errors.push(error);
                 }
+            }
+            if boundary_custody_failed {
+                self.unconfirmed_boundary_capture_custody = true;
+                stderr = bounded(format!(
+                    "retained raw capture custody cannot be confirmed; inspect the finalization errors and preserve all remaining evidence\n{stderr}"
+                ).as_bytes());
             }
             if processing_attempted
                 && (!processed || read_failed)
@@ -2096,7 +2115,7 @@ impl Session {
                 ));
             }
             read_failed |= failed_termination;
-            if read_failed && !boundary_incomplete {
+            if read_failed && (!boundary_incomplete || boundary_custody_failed) {
                 data.status = "failed".into();
             }
             if read_failed {
@@ -3890,6 +3909,71 @@ mod tests {
                 let _ = fs::remove_dir_all(boundary_dir);
             }
             for ignore_failures in [false, true] {
+                for replace in [false, true] {
+                    use super::boundary_coordinator::session::tests::{
+                        ADAPTER, APPARMOR, channel_collector, time_out_handshake,
+                    };
+                    let boundary_dir = crate::fixture_namespace::allocate(
+                        &std::env::temp_dir(),
+                        "asb-boundary-capture-custody-",
+                    )
+                    .unwrap();
+                    let mut session =
+                        Session::start_with_collectors(&boundary_dir, &[], None).unwrap();
+                    session.boundary_channels_requested = true;
+                    session.boundary_handshake_incomplete = true;
+                    session.set_test_adapters(vec![&ADAPTER, &APPARMOR]);
+                    session
+                        .collectors
+                        .push(channel_collector(&boundary_dir, &ADAPTER));
+                    session
+                        .collectors
+                        .push(channel_collector(&boundary_dir, &APPARMOR));
+                    time_out_handshake(&mut session);
+                    session.stop_collector_processes(false).unwrap();
+                    let capture = boundary_dir.join("apparmor.stdout");
+                    let saved = boundary_dir.join("apparmor.saved");
+                    if replace {
+                        fs::rename(&capture, &saved).unwrap();
+                        fs::write(&capture, b"foreign evidence").unwrap();
+                    } else {
+                        fs::remove_file(&capture).unwrap();
+                    }
+                    let error = if ignore_failures {
+                        session
+                            .finish_ignoring_collector_failures(run.clone())
+                            .unwrap_err()
+                    } else {
+                        session.finish(run.clone()).unwrap_err()
+                    };
+                    assert!(
+                        error.contains("retained raw capture custody cannot be confirmed"),
+                        "{error}"
+                    );
+                    let record: serde_json::Value =
+                        serde_json::from_slice(&fs::read(boundary_dir.join("run.json")).unwrap())
+                            .unwrap();
+                    assert_eq!(record["workload_success"], run.workload_success.unwrap());
+                    assert_eq!(record["success"], run.success);
+                    let collector: serde_json::Value = serde_json::from_slice(
+                        &fs::read(boundary_dir.join("apparmor.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(collector["status"], "failed");
+                    assert!(
+                        collector["stderr"]
+                            .as_str()
+                            .unwrap()
+                            .contains("custody cannot be confirmed")
+                    );
+                    if replace {
+                        assert_eq!(fs::read(&capture).unwrap(), b"foreign evidence");
+                        assert!(fs::read(&saved).unwrap().starts_with(b"READY\n"));
+                    } else {
+                        assert!(!capture.exists());
+                    }
+                    fs::remove_dir_all(boundary_dir).unwrap();
+                }
                 let boundary_dir = crate::fixture_namespace::allocate(
                     &std::env::temp_dir(),
                     "asb-boundary-publication-failure-",

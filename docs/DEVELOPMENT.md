@@ -93,7 +93,13 @@ unless the handshake completes and both channel EOFs are observed. Boundary
 failure publishes `collector-boundary.json` as unavailable without changing
 the benchmark outcome; failure to publish this status is a finalization error
 and the original benchmark result is retained. Independently unconfirmed
-collector cleanup or evidence invalidation remains fatal. Handshake and EOF
+collector cleanup or evidence invalidation remains fatal. After a boundary
+failure, stopped raw captures are checked against their admitted file identities
+before their paths are retained. A missing, replaced, or changed capture is a
+finalization error even when collector failures are otherwise ignored, while the
+original benchmark result remains unchanged. This check is point-in-time; it
+cannot guarantee subsequent path custody or detect changes before the stopped
+snapshot. Handshake and EOF
 waits have deadlines and a timeout is unavailable evidence, not an acknowledgement.
 The handshake deadline is fixed at request admission and is not extended by
 partial frames; callers may shorten it but cannot extend it.
