@@ -1,5 +1,8 @@
 //! Individual collector adapters.
 
+#[cfg(test)]
+mod lifecycle_regression_tests;
+
 use super::CollectorAdapter;
 
 mod agent_memory;

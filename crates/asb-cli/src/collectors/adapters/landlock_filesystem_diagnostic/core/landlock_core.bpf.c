@@ -500,12 +500,12 @@ static __always_inline void release_task(struct task_struct *task)
         return;
     start_ticks = task_start_ticks(task);
     if (!start_ticks || identity->tgid != tgid || identity->start_ticks != start_ticks) {
+        /* The slot identity differs; leave it untouched and invalidate capture. */
         stats = receipt();
         if (stats) {
             __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
             __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_IDENTITY_MISMATCH);
         }
-        bpf_map_delete_elem(&admitted_tasks, &tid);
         return;
     }
     /* Bounded cleanup makes task exit a settlement boundary, not a map leak. */
@@ -554,7 +554,7 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
                 __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MISSING_START);
             }
-        } else if (bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_ANY)) {
+        } else if (bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_NOEXIST)) {
             struct integrity *stats = receipt();
             if (stats) {
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);

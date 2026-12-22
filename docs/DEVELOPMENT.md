@@ -217,8 +217,23 @@ buffering, immediate readiness, and output failure. Wire v5 records the
 kernel task `start_boottime` in nanoseconds for each actor and both fork
 participants; v4 remains readable without that generation field. Existing
 root admission remains tick-based. A generation or a fork is not proof of
-causal turn ownership. On a disposable supported
-Linux 7.3.8 host with AppArmor and the project-local helper installed, run
+causal turn ownership.
+
+Both collector exit handlers leave an admission slot untouched when its tick
+identity does not match the exiting task, while recording a fatal lifecycle
+gap. Both forks use insert-only admission: an existing slot invalidates the
+capture rather than being overwritten. AppArmor reserves its fork record
+before child admission and timestamps that reservation before the map update;
+reservation or insertion failure remains fatal. The map lookup, comparison
+and delete are not atomic; same-tick reuse and exit/insert races are not
+proven impossible. These changes do not establish causal ownership.
+`cargo test -p asb-cli --lib
+bpf_lifecycle_handlers_preserve_mismatched_admissions_and_order_forks` runs a
+deterministic host fixture against the actual handler bodies; it is not a BPF
+verifier or kernel concurrency test. Kernel testing remains necessary.
+
+On a disposable supported Linux 7.3.8 host with AppArmor and the project-local
+helper installed, run
 `sudo python3 crates/asb-cli/tests/fixtures/apparmor/burst_qualification.py
 --helper <helper> --object <object> --output <new-project-local-directory>`
 to attach before a profiled file-access burst and verify the full wire stream
