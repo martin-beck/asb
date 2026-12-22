@@ -35,8 +35,9 @@ def optional_completed_frame(message):
 DEFAULT_IDLE_TIMEOUT = 900
 # Includes the maximum configurable preparation and execution windows, both
 # bounded cohort settlement barriers, collector shutdown, and protocol slack.
-# This is an idle lease, not an extension of the agent's execution timeout.
-MAX_IDLE_TIMEOUT = 3 * 24 * 60 * 60
+# Also covers 512 replicas in bounded eight-wide preparation waves and the
+# subsequent deferred boundaries. It does not extend agent execution time.
+MAX_IDLE_TIMEOUT = 7 * 24 * 60 * 60
 ATTACHMENT_TIMEOUT = 60
 REQUEST_POLL_INTERVAL = 0.05
 REQUEST_QUEUE_TIMEOUT = 1
@@ -75,10 +76,12 @@ class Event(str, Enum):
 
 def idle_timeout_seconds(request, fallback):
     """Validate the controller's bounded post-agent cohort wait window."""
-    value = request.get("idle_timeout_seconds", fallback)
+    if "idle_timeout_seconds" not in request:
+        return fallback
+    value = request["idle_timeout_seconds"]
     if isinstance(value, bool) or not isinstance(value, int):
         raise ExecutionError("workload controller supplied an invalid idle timeout")
-    if value < fallback or value > MAX_IDLE_TIMEOUT:
+    if value < DEFAULT_IDLE_TIMEOUT or value > MAX_IDLE_TIMEOUT:
         raise ExecutionError("workload controller supplied an out-of-range idle timeout")
     return value
 

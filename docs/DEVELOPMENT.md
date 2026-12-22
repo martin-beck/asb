@@ -2322,9 +2322,13 @@ perf resolves symbols; ordinary CI does not run it.
 Official workload task servers use a bounded post-execution idle lease. The
 controller reserves its preparation and execution windows, both current
 cohort settlement deadlines, the maximum permitted process-collector stop
-budget, and protocol slack. The guest accepts at most three days and rejects
+budget, and protocol slack. Initial admission also reserves the remaining
+material-gate deadline and deferred launch and collector gate windows. The
+guest accepts at most seven days and rejects
 larger values; the execution timeout itself is unchanged. Controller EOF or
 cancellation still interrupts the guest independently of that lease. Adapter
 hooks, proxy shutdown, and post-barrier artifact collection do not have a
 single aggregate deadline, so this reservation cannot guarantee survival of
 arbitrarily stalled settlement or artifact collection.
+An explicit post-agent lease may be shorter than the initial admission lease;
+an omitted post-agent lease retains the existing fallback value.

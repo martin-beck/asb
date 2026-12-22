@@ -654,6 +654,22 @@ impl<'a> ReadyAttempt<'a> {
                     verify_initial_material: options.preparation_gate.is_some()
                         || options.verify_initial_material,
                     budgets: policy.budgets,
+                    admission_idle_deadline: arrival
+                        .as_ref()
+                        .map(|arrival| {
+                            let deadline = arrival.deadline()?;
+                            [options.launch_gate, options.collector_gate]
+                                .into_iter()
+                                .flatten()
+                                .try_fold(deadline, |deadline, gate| {
+                                    deadline.checked_add(gate.timeout()).ok_or_else(|| {
+                                        Error::Run(
+                                            "workload admission idle timeout overflows".into(),
+                                        )
+                                    })
+                                })
+                        })
+                        .transpose()?,
                     on_allocation: Some(&allocation),
                     workload: &config.workload,
                     trial: config.trial.as_deref(),

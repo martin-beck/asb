@@ -510,7 +510,7 @@ fn rust_request_and_python_producer_event_spellings_match_the_original_wire() {
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&idle_timeout.stdout).unwrap(),
-        json!([43440, 86400, 259200, "rejected", "rejected", "rejected"])
+        json!([43440, 86400, 604800, "rejected", "rejected", "rejected"])
     );
     for name in events {
         let value = json!({"event":name});

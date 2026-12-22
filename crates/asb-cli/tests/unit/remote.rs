@@ -311,6 +311,7 @@ fn launch_validates_preparation_before_exposing_a_session_and_preserves_on_failu
         native_snapshot_replay: false,
         tool_mode: None,
         verify_initial_material: false,
+        admission_idle_deadline: None,
         budgets: Default::default(),
         on_allocation: None,
         workload: "swe-bench-lite",
