@@ -6,6 +6,9 @@ unversioned graphs use their original broader bounded rules. Historical call
 identity digests are removed from the in-memory report view, not the retained
 artifact. These checks do not authenticate either artifact or detect a
 substitution that remains valid under the applicable profile.
+This historical semantic compatibility does not extend to all collector
+validation: captures with more than 64 tool calls in a turn can still fail
+whole-report generation when AppArmor or Landlock evidence is validated.
 Report inventories omit the standard raw `operation-events.json` path and
 same-file aliases observed during inventory because older files may contain
 call digests. The original remains on disk; this is not a privacy boundary
