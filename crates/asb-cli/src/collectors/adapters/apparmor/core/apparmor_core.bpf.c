@@ -255,24 +255,25 @@ SEC("tp_btf/sched_process_fork") int BPF_PROG(apparmor_fork, struct task_struct 
     if (known->tgid != BPF_CORE_READ(parent, tgid) || known->start_ticks != ticks(parent)) { LOSS(lifecycle_gaps); return 0; }
     struct lifetime previous = *known;
     struct lifetime next = { .tgid = BPF_CORE_READ(child, tgid), .start_ticks = ticks(child) };
-    if (!next.start_ticks || bpf_map_update_elem(&admitted_tasks, &child_tid, &next, BPF_ANY)) {
-        LOSS(lifecycle_gaps);
-        return 0;
-    }
+    __u64 parent_start = BPF_CORE_READ(parent, start_boottime);
+    __u64 child_start = BPF_CORE_READ(child, start_boottime);
+    if (!next.start_ticks || !parent_start || !child_start) { LOSS(lifecycle_gaps); return 0; }
+    /* Reserve before admission so later child records cannot precede this fork. */
     struct fork_event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
     if (!event) { LOSS(ring_drops); return 0; }
+    __u64 fork_ns = bpf_ktime_get_ns();
+    if (bpf_map_update_elem(&admitted_tasks, &child_tid, &next, BPF_NOEXIST)) {
+        LOSS(lifecycle_gaps); bpf_ringbuf_discard(event, 0); return 0;
+    }
     event->parent_tgid = previous.tgid;
     event->parent_tid = parent_tid;
     event->child_tgid = next.tgid;
     event->child_tid = child_tid;
     event->parent_start_ticks = previous.start_ticks;
     event->child_start_ticks = next.start_ticks;
-    event->fork_ns = bpf_ktime_get_ns();
-    event->parent_start_boottime_ns = BPF_CORE_READ(parent, start_boottime);
-    event->child_start_boottime_ns = BPF_CORE_READ(child, start_boottime);
-    if (!event->parent_start_boottime_ns || !event->child_start_boottime_ns) {
-        LOSS(lifecycle_gaps); bpf_ringbuf_discard(event, 0); return 0;
-    }
+    event->fork_ns = fork_ns;
+    event->parent_start_boottime_ns = parent_start;
+    event->child_start_boottime_ns = child_start;
     bpf_ringbuf_submit(event, 0);
     return 0;
 }
@@ -283,8 +284,12 @@ SEC("tp_btf/sched_process_exit") int BPF_PROG(apparmor_task_exit, struct task_st
     __u32 zero = 0;
     struct lifetime *root = bpf_map_lookup_elem(&root_task, &zero);
     if (known) {
-        if (known->tgid != BPF_CORE_READ(task, tgid) || known->start_ticks != ticks(task)) LOSS(lifecycle_gaps);
-        else if (root && tid == root->tgid && known->tgid == root->tgid && known->start_ticks == root->start_ticks) {
+        if (known->tgid != BPF_CORE_READ(task, tgid) || known->start_ticks != ticks(task)) {
+            /* The slot identity differs; leave it untouched and invalidate capture. */
+            LOSS(lifecycle_gaps);
+            return 0;
+        }
+        if (root && tid == root->tgid && known->tgid == root->tgid && known->start_ticks == root->start_ticks) {
             __u64 *seen = bpf_map_lookup_elem(&root_seen, &zero);
             if (seen) __sync_fetch_and_add(seen, 1); else LOSS(lifecycle_gaps);
         }
