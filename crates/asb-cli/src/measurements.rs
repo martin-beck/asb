@@ -407,13 +407,68 @@ pub(crate) struct Collector {
     pub(crate) started: Instant,
     pub(crate) captures: [crate::evidence::Capture; 2],
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) fn reserve_collector_captures(
+    captures: &mut [crate::evidence::Capture; 2],
+    quota: u64,
+) -> Result<(), String> {
+    for index in 0..captures.len() {
+        if let Err(error) = captures[index].reserve_empty(quota) {
+            let rollback = captures[..index]
+                .iter_mut()
+                .filter_map(|capture| capture.release_reservation().err())
+                .collect::<Vec<_>>();
+            return if rollback.is_empty() {
+                Err(error)
+            } else {
+                Err(format!(
+                    "{error}; unused capture reservation rollback failed: {}; preserve owned files",
+                    rollback.join("; ")
+                ))
+            };
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn release_confirmed_capture_reservations(
+    captures: &mut [crate::evidence::Capture; 2],
+    completion: &ProducerCompletion,
+) -> Vec<String> {
+    if completion.guardian_cleanup_confirmed != Some(true) {
+        return Vec::new();
+    }
+    captures
+        .iter_mut()
+        .filter_map(|capture| capture.release_reservation().err())
+        .collect()
+}
 impl Collector {
+    fn stop_before_with_owner(
+        &mut self,
+        deadline: Instant,
+        owner: std::sync::Arc<crate::output_lock::OutputLock>,
+    ) -> ProducerCompletion {
+        let mut completion = self.producer.stop_before_with_owner(deadline, Some(owner));
+        #[cfg(target_os = "linux")]
+        for error in release_confirmed_capture_reservations(&mut self.captures, &completion) {
+            completion.capture_complete = false;
+            completion.error = Some(match completion.error {
+                Some(existing) => format!("{existing}; {error}"),
+                None => error,
+            });
+        }
+        completion
+    }
+
     pub(crate) fn stop_optional_before(
         &mut self,
         deadline: Instant,
         owner: std::sync::Arc<crate::output_lock::OutputLock>,
     ) -> ProducerCompletion {
-        self.producer.stop_before_with_owner(deadline, Some(owner))
+        self.stop_before_with_owner(deadline, owner)
     }
     pub(crate) fn spawn(
         name: &str,
@@ -470,6 +525,59 @@ impl Collector {
             captures,
         })
     }
+
+    /// Reserve the exact admitted raw files only after both writer clones are
+    /// ready. An error after producer admission preserves the reservations,
+    /// because the asynchronous guardian may still own the writers.
+    pub(crate) fn spawn_with_startup_timeout_and_policy_reserved(
+        name: &str,
+        adapter: &'static dyn collectors::CollectorAdapter,
+        mut command: Command,
+        route: crate::launch::CommandRoute,
+        mut captures: [crate::evidence::Capture; 2],
+        startup_timeout: Duration,
+        policy: ProducerPolicy,
+    ) -> Result<Self, String> {
+        let files = [captures[0].writer()?, captures[1].writer()?];
+        #[cfg(target_os = "linux")]
+        reserve_collector_captures(&mut captures, policy.stream_bytes)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (
+                name,
+                adapter,
+                command,
+                route,
+                captures,
+                startup_timeout,
+                policy,
+                files,
+            );
+            return Err("AppArmor capture reservation requires Linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let producer = Producer::spawn_with_dependency_and_startup_timeout(
+                &mut command,
+                route,
+                policy,
+                files,
+                None,
+                Some(startup_timeout),
+            )
+            .map_err(|error| format!(
+                "{error}; raw captures and reservations retained at {} and {}; producer startup did not establish quiescence",
+                captures[0].path().display(), captures[1].path().display()
+            ))?;
+            Ok(Self {
+                name: name.into(),
+                adapter,
+                producer,
+                started: Instant::now(),
+                captures,
+            })
+        }
+    }
     pub(crate) fn spawn_with_dependency(
         name: &str,
         adapter: &'static dyn collectors::CollectorAdapter,
@@ -500,16 +608,17 @@ impl Collector {
         owner: std::sync::Arc<crate::output_lock::OutputLock>,
     ) -> String {
         let deadline = Instant::now() + self.producer.stop_budget();
-        let completion = self.producer.stop_before_with_owner(deadline, Some(owner));
+        let completion = self.stop_before_with_owner(deadline, owner);
         let raw = format!(
             "raw captures retained at {} and {}",
             self.captures[0].path().display(),
             self.captures[1].path().display()
         );
-        match completion.error {
+        let result = match completion.error {
             Some(cleanup) => format!("{reason}; {cleanup}; {raw}"),
             None => format!("{reason}; {raw}"),
-        }
+        };
+        result
     }
     /// Optional collectors can fail after their process and capture worker have
     /// been admitted but before they observe the measured target. Treat that
@@ -684,9 +793,7 @@ impl Drop for Session {
             collector.producer.request_stop();
         }
         for collector in &mut self.collectors {
-            let _ = collector
-                .producer
-                .stop_before_with_owner(deadline, Some(self._directory_owner.clone()));
+            let _ = collector.stop_before_with_owner(deadline, self._directory_owner.clone());
         }
         self.collectors.clear();
         if let Some(mut observer) = self.replay_observer.take() {
@@ -1682,9 +1789,8 @@ impl Session {
             collector.producer.request_stop();
         }
         for mut collector in collectors {
-            let mut completion = collector
-                .producer
-                .stop_before_with_owner(deadline, Some(self._directory_owner.clone()));
+            let mut completion =
+                collector.stop_before_with_owner(deadline, self._directory_owner.clone());
             if (execution_only || self.run_started)
                 && completion.capture_complete
                 && collector.adapter.must_run_during_execution(&collector.name)
@@ -2269,6 +2375,120 @@ fn clock_ticks_per_second() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reservation_release_requires_confirmed_custody_even_after_capture_failure() {
+        use std::os::unix::fs::MetadataExt;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-collector-reservation-custody-",
+        )
+        .unwrap();
+        let mut captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        reserve_collector_captures(&mut captures, 1024 * 1024).unwrap();
+        let mut failure = ProducerCompletion::test_failed("quota failure");
+        assert!(release_confirmed_capture_reservations(&mut captures, &failure).is_empty());
+        assert!(std::fs::metadata(root.join("stdout")).unwrap().blocks() * 512 >= 1024 * 1024);
+        failure.guardian_cleanup_confirmed = Some(false);
+        assert!(release_confirmed_capture_reservations(&mut captures, &failure).is_empty());
+        assert!(std::fs::metadata(root.join("stderr")).unwrap().blocks() * 512 >= 1024 * 1024);
+        failure.guardian_cleanup_confirmed = Some(true);
+        assert!(release_confirmed_capture_reservations(&mut captures, &failure).is_empty());
+        assert_eq!(std::fs::metadata(root.join("stdout")).unwrap().blocks(), 0);
+        assert_eq!(std::fs::metadata(root.join("stderr")).unwrap().blocks(), 0);
+        drop(captures);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_drop_releases_only_confirmed_reservations_and_preserves_capture_bytes() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "reservation-fixture"
+            }
+        }
+        static ADAPTER: Fixture = Fixture;
+
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-collector-drop-reservation-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        for (name, custody) in [
+            ("confirmed", Some(true)),
+            ("unknown", None),
+            ("unconfirmed", Some(false)),
+        ] {
+            let mut captures = [
+                crate::evidence::Capture::create(&root.join(format!("{name}.stdout"))).unwrap(),
+                crate::evidence::Capture::create(&root.join(format!("{name}.stderr"))).unwrap(),
+            ];
+            reserve_collector_captures(&mut captures, 1024 * 1024).unwrap();
+            captures[0]
+                .writer()
+                .unwrap()
+                .write_all(b"preserved evidence")
+                .unwrap();
+            let mut completion = ProducerCompletion::test_failed("capture failed");
+            completion.guardian_cleanup_confirmed = custody;
+            session.collectors.push(Collector {
+                name: name.into(),
+                adapter: &ADAPTER,
+                producer: Producer::observed(completion),
+                started: Instant::now(),
+                captures,
+            });
+        }
+        drop(session);
+
+        for name in ["confirmed", "unknown", "unconfirmed"] {
+            assert_eq!(
+                fs::read(root.join(format!("{name}.stdout"))).unwrap(),
+                b"preserved evidence"
+            );
+            assert_eq!(
+                fs::metadata(root.join(format!("{name}.stderr")))
+                    .unwrap()
+                    .len(),
+                0
+            );
+        }
+        assert!(
+            fs::metadata(root.join("confirmed.stdout"))
+                .unwrap()
+                .blocks()
+                * 512
+                < 1024 * 1024
+        );
+        assert_eq!(
+            fs::metadata(root.join("confirmed.stderr"))
+                .unwrap()
+                .blocks(),
+            0
+        );
+        for name in ["unknown", "unconfirmed"] {
+            for stream in ["stdout", "stderr"] {
+                assert!(
+                    fs::metadata(root.join(format!("{name}.{stream}")))
+                        .unwrap()
+                        .blocks()
+                        * 512
+                        >= 1024 * 1024
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
