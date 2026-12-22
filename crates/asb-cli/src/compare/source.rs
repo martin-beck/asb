@@ -1705,6 +1705,7 @@ fn validate_recorded_semantic_operations(
     };
     let mut operations: Vec<SemanticOperation> = serde_json::from_value(value.clone())
         .map_err(|error| Error::Input(format!("invalid recorded semantic operations: {error}")))?;
+    validate_recorded_proxy_links(document, &operations)?;
     if operations.is_empty() {
         return Ok(());
     }
@@ -1746,6 +1747,58 @@ fn validate_recorded_semantic_operations(
                 "recorded semantic operation validation failed: {error}"
             ))
         })
+}
+
+fn validate_recorded_proxy_links(
+    document: &Value,
+    operations: &[crate::measurements::turns::SemanticOperation],
+) -> Result<(), Error> {
+    let Some(links) = document.get("assigned_proxy_observations") else {
+        return Ok(());
+    };
+    let links = links
+        .as_array()
+        .ok_or_else(|| Error::Input("invalid assigned provider links".into()))?;
+    if links.len() > 65_536 {
+        return Err(Error::Input(
+            "assigned provider links exceed the record limit".into(),
+        ));
+    }
+    let operations_by_id: BTreeMap<_, _> = operations
+        .iter()
+        .map(|operation| (operation.id.as_str(), operation))
+        .collect();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut targets = std::collections::BTreeSet::new();
+    for link in links {
+        let id = link["id"]
+            .as_str()
+            .ok_or_else(|| Error::Input("assigned provider link id is missing".into()))?;
+        let ordinal = id
+            .strip_prefix("proxy-")
+            .and_then(|value| value.parse::<u64>().ok());
+        let target = link["semantic_operation"]
+            .as_str()
+            .ok_or_else(|| Error::Input("assigned provider link target is missing".into()))?;
+        let operation = operations_by_id.get(target);
+        if ordinal.is_none_or(|value| value == 0 || id != format!("proxy-{value}"))
+            || !ids.insert(id)
+            || !targets.insert(target)
+            || link["kind"] != "tool.call"
+            || link["source"] != "provider-proxy"
+            || link["evidence"] != "observed"
+            || link["attribution"] != "unique-tool-result-call-id-hmac"
+            || operation.is_none_or(|operation| {
+                link["turn"].as_u64() != Some(operation.turn)
+                    || matches!(operation.kind.as_str(), "agent.turn" | "model.response")
+            })
+        {
+            return Err(Error::Input(
+                "invalid or inconsistent assigned provider link".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_historical_semantic_operations(
@@ -2455,6 +2508,42 @@ mod semantic_operation_tests {
             ("agent-turns".to_owned(), old_boundaries),
         ]);
         assert!(validate_recorded_semantic_operations(&mut documents).is_ok());
+    }
+
+    #[test]
+    fn provider_links_require_unique_consistent_tool_references() {
+        let link = json!({"id":"proxy-1","kind":"tool.call","source":"provider-proxy",
+            "evidence":"observed","turn":1,"semantic_operation":"turn-1-tool-1",
+            "attribution":"unique-tool-result-call-id-hmac"});
+        let mut document = operation_document();
+        document["assigned_proxy_observations"] = json!([link]);
+        let mut documents = BTreeMap::from([
+            ("operation-events".to_owned(), document.clone()),
+            ("agent-turns".to_owned(), boundaries()),
+        ]);
+        assert!(validate_recorded_semantic_operations(&mut documents).is_ok());
+        for (field, value) in [
+            ("turn", json!(2)),
+            ("semantic_operation", json!("turn-1-model")),
+            ("semantic_operation", json!("missing")),
+            ("id", json!("proxy-01")),
+            ("attribution", json!("forged")),
+        ] {
+            let mut changed = document.clone();
+            changed["assigned_proxy_observations"][0][field] = value;
+            documents.insert("operation-events".into(), changed);
+            assert!(
+                validate_recorded_semantic_operations(&mut documents).is_err(),
+                "accepted {field}"
+            );
+        }
+        let mut duplicate = document.clone();
+        duplicate["assigned_proxy_observations"]
+            .as_array_mut()
+            .unwrap()
+            .push(link.clone());
+        documents.insert("operation-events".into(), duplicate);
+        assert!(validate_recorded_semantic_operations(&mut documents).is_err());
     }
 }
 
