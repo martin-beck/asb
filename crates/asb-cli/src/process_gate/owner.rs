@@ -640,6 +640,10 @@ impl Owner {
             );
         }
     }
+
+    pub(super) fn watcher_id(&self) -> u32 {
+        self.watcher as u32
+    }
 }
 
 impl Drop for Owner {

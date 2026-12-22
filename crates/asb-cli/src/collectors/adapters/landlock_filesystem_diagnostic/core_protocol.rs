@@ -17,6 +17,7 @@ use super::inventory::{Inventory, Subsystem};
 const MAGIC: u32 = 0x4153_4c4c; // "ASLL"
 const VERSION: u16 = 1;
 const GENERATION_VERSION: u16 = 2;
+const PROCESS_GENERATION_VERSION: u16 = 3;
 const HEADER_BYTES: usize = 32;
 // Keep decoded event storage bounded independently of the 64 MiB wire limit.
 // This accommodates paged evidence beyond the former 65,536-event limit.
@@ -24,6 +25,7 @@ const MAX_EVENTS: usize = 100_000;
 pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
 const EVENT_BYTES: usize = 80;
 const GENERATION_EVENT_BYTES: usize = 88;
+const PROCESS_GENERATION_EVENT_BYTES: usize = 96;
 const FINAL_BYTES: usize = 48;
 const HOOK_RECEIPT_BYTES: usize = 8;
 const EXPECTED_HOOK_RECEIPTS: usize = 33;
@@ -100,6 +102,7 @@ pub(super) struct Event {
     pub tid: u32,
     pub start_ticks: u64,
     pub start_boottime_ns: Option<u64>,
+    pub process_start_boottime_ns: Option<u64>,
     pub entry_ns: u64,
     pub exit_ns: u64,
     pub operation: u16,
@@ -128,6 +131,9 @@ impl Event {
             serde_json::json!({"pid":self.pid,"tid":self.tid,"start_ticks":self.start_ticks});
         if let Some(generation) = self.start_boottime_ns {
             actor["start_boottime_ns"] = serde_json::json!(generation);
+        }
+        if let Some(generation) = self.process_start_boottime_ns {
+            actor["process_start_boottime_ns"] = serde_json::json!(generation);
         }
         Ok(serde_json::json!({
             "id":self.sequence,"hook_id":self.hook_id,"dispatcher":dispatcher(self.hook_id)?,
@@ -512,7 +518,10 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
             .get(offset..offset + HEADER_BYTES)
             .ok_or("truncated Landlock CO-RE startup frame")?;
         if u32_at(header, 0)? != MAGIC
-            || !matches!(version, VERSION | GENERATION_VERSION)
+            || !matches!(
+                version,
+                VERSION | GENERATION_VERSION | PROCESS_GENERATION_VERSION
+            )
             || u16_at(header, 4)? != version
             || u32_at(header, 12)? != 0
         {
@@ -673,21 +682,17 @@ pub(super) fn visit<R: Read>(
             .ok_or("Landlock CO-RE stream exceeds the 64 MiB evidence bound")?;
         let kind = frame_kind(u16_at(&header, 6)?)?;
         let frame_version = u16_at(&header, 4)?;
-        if !matches!(frame_version, VERSION | GENERATION_VERSION)
-            || version.is_some_and(|value| value != frame_version)
+        if !matches!(
+            frame_version,
+            VERSION | GENERATION_VERSION | PROCESS_GENERATION_VERSION
+        ) || version.is_some_and(|value| value != frame_version)
         {
             return Err("unknown or mixed Landlock CO-RE version".into());
         }
         version = Some(frame_version);
         let expected = match kind {
             FrameKind::Ready => 0,
-            FrameKind::Event => {
-                if frame_version == GENERATION_VERSION {
-                    GENERATION_EVENT_BYTES
-                } else {
-                    EVENT_BYTES
-                }
-            }
+            FrameKind::Event => event_bytes(frame_version),
             FrameKind::Final => FINAL_BYTES,
             FrameKind::HookReceipt => HOOK_RECEIPT_BYTES,
         };
@@ -701,7 +706,7 @@ pub(super) fn visit<R: Read>(
             return Err("Landlock CO-RE reader-stream sequence is missing or duplicated".into());
         }
         sequence = current_sequence;
-        let mut buffer = [0u8; GENERATION_EVENT_BYTES];
+        let mut buffer = [0u8; PROCESS_GENERATION_EVENT_BYTES];
         reader
             .read_exact(&mut buffer[..expected])
             .map_err(|_| "truncated Landlock CO-RE frame body")?;
@@ -767,6 +772,7 @@ pub(super) fn visit<R: Read>(
                     tid: u32_at(body, 8)?,
                     start_ticks: u64_at(body, 16)?,
                     start_boottime_ns: generation,
+                    process_start_boottime_ns: process_generation(frame_version, body)?,
                     entry_ns,
                     exit_ns,
                     operation: u16_at(body, 40)?,
@@ -841,7 +847,10 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
         let current_sequence = u64_at(header, 16)?;
         let monotonic_ns = u64_at(header, 24)?;
         if magic != MAGIC
-            || !matches!(version, VERSION | GENERATION_VERSION)
+            || !matches!(
+                version,
+                VERSION | GENERATION_VERSION | PROCESS_GENERATION_VERSION
+            )
             || stream_version.is_some_and(|value| value != version)
             || !(HEADER_BYTES..=MAX_BYTES).contains(&length)
         {
@@ -878,12 +887,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                 if ready
                     && final_receipt.is_none()
                     && hooks.len() == EXPECTED_HOOK_RECEIPTS
-                    && body.len()
-                        == if version == GENERATION_VERSION {
-                            GENERATION_EVENT_BYTES
-                        } else {
-                            EVENT_BYTES
-                        } =>
+                    && body.len() == event_bytes(version) =>
             {
                 if events.len() == MAX_EVENTS {
                     return Err(format!(
@@ -906,6 +910,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     tid: u32_at(body, 8)?,
                     start_ticks: u64_at(body, 16)?,
                     start_boottime_ns: generation,
+                    process_start_boottime_ns: process_generation(version, body)?,
                     entry_ns,
                     exit_ns,
                     operation: u16_at(body, 40)?,
@@ -976,8 +981,27 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     })
 }
 
+fn event_bytes(version: u16) -> usize {
+    match version {
+        PROCESS_GENERATION_VERSION => PROCESS_GENERATION_EVENT_BYTES,
+        GENERATION_VERSION => GENERATION_EVENT_BYTES,
+        _ => EVENT_BYTES,
+    }
+}
+
+fn process_generation(version: u16, body: &[u8]) -> Result<Option<u64>, String> {
+    if version != PROCESS_GENERATION_VERSION {
+        return Ok(None);
+    }
+    let generation = u64_at(body, 88)?;
+    if generation == 0 {
+        return Err("Landlock CO-RE process generation is unavailable".into());
+    }
+    Ok(Some(generation))
+}
+
 fn task_generation(version: u16, body: &[u8]) -> Result<Option<u64>, String> {
-    if version != GENERATION_VERSION {
+    if version == VERSION {
         return Ok(None);
     }
     if u32_at(body, 12)? != 0 || u16_at(body, 42)? != 0 || u32_at(body, 44)? != 0 {
@@ -1060,6 +1084,7 @@ mod tests {
             tid: 11,
             start_ticks: 12,
             start_boottime_ns: None,
+            process_start_boottime_ns: None,
             entry_ns: 20,
             exit_ns: 30,
             operation: OPERATION_OPEN,
@@ -1105,6 +1130,7 @@ mod tests {
             tid: 11,
             start_ticks: 12,
             start_boottime_ns: None,
+            process_start_boottime_ns: None,
             entry_ns: 20,
             exit_ns: 30,
             operation: OPERATION_ASYNC_SIGNAL,
@@ -1212,6 +1238,50 @@ mod tests {
             offset += length;
         }
         bytes
+    }
+
+    #[test]
+    fn process_generation_wire_round_trips() {
+        for owner in [false, true] {
+            let mut bytes = frame(1, 0, 1, 1, &[]);
+            let mut sequence = 1;
+            bytes.extend(matrix(&mut sequence));
+            sequence += 1;
+            let mut body = event();
+            if owner {
+                body[0..2].copy_from_slice(&22u16.to_le_bytes());
+                body[40..42].copy_from_slice(&OPERATION_ASYNC_SIGNAL.to_le_bytes());
+                body[56..64].copy_from_slice(&19u64.to_le_bytes());
+            }
+            body.extend(123u64.to_le_bytes());
+            body.extend(100u64.to_le_bytes());
+            bytes.extend(frame(2, 0, sequence, 30, &body));
+            sequence += 1;
+            bytes.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let length =
+                    u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+                bytes[offset + 4..offset + 6]
+                    .copy_from_slice(&PROCESS_GENERATION_VERSION.to_le_bytes());
+                offset += length;
+            }
+            assert!(startup_ready(&bytes).unwrap());
+            let decoded = decode(&bytes).unwrap();
+            let mut visited = Vec::new();
+            visit(bytes.as_slice(), |event| {
+                visited.push(event);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(decoded.events, visited);
+            assert_eq!(visited[0].start_boottime_ns, Some(123));
+            assert_eq!(visited[0].process_start_boottime_ns, Some(100));
+            let detail = visited[0]
+                .captured_detail(&Inventory::bundled().unwrap())
+                .unwrap();
+            assert_eq!(detail["actor"]["process_start_boottime_ns"], 100);
+        }
     }
 
     #[test]
@@ -1645,6 +1715,7 @@ mod tests {
             tid: 4,
             start_ticks: 5,
             start_boottime_ns: None,
+            process_start_boottime_ns: None,
             entry_ns: 6,
             exit_ns: 7,
             operation: OPERATION_NETWORK_CONNECT,
@@ -1684,6 +1755,7 @@ mod tests {
             tid: 4,
             start_ticks: 5,
             start_boottime_ns: None,
+            process_start_boottime_ns: None,
             entry_ns: 6,
             exit_ns: 7,
             operation: OPERATION_MAKE,
@@ -1838,6 +1910,7 @@ mod tests {
             tid: 4,
             start_ticks: 5,
             start_boottime_ns: None,
+            process_start_boottime_ns: None,
             entry_ns: 6,
             exit_ns: 7,
             operation: OPERATION_NETWORK_CONNECT,

@@ -9,7 +9,7 @@ struct lifetime { __u32 tgid, pad; __u64 start_ticks; };
 struct depth_key { __u32 tid, pad; __u64 start_ticks; __u16 id, reserved; __u32 zero; };
 struct pending_key { struct depth_key task; __u32 depth, pad; };
 struct pending {
-    __u64 entry_ns; __u32 pid, tid; __u64 start_ticks, start_boottime_ns;
+    __u64 entry_ns; __u32 pid, tid; __u64 start_ticks, start_boottime_ns, process_start_boottime_ns;
     __u16 operation, flags; __u32 pad; __u64 values[4];
     char audit_op[32], audit_name[256];
     __u32 profile_status, profile_mode;
@@ -23,6 +23,7 @@ struct event {
     __u32 profile_status, profile_mode;
     char profile_name[128], profile_namespace[128];
     __u64 start_boottime_ns;
+    __u64 process_start_boottime_ns;
 };
 struct fork_event {
     __u32 parent_tgid, parent_tid, child_tgid, child_tid;
@@ -105,7 +106,8 @@ static __always_inline int enter(__u16 id)
     value->tid = key.tid;
     value->start_ticks = actor.start_ticks;
     value->start_boottime_ns = BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime);
-    if (!value->start_boottime_ns) { LOSS(lifecycle_gaps); bpf_map_delete_elem(&inflight, &pair); return 0; }
+    value->process_start_boottime_ns = BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), group_leader, start_boottime);
+    if (!value->start_boottime_ns || !value->process_start_boottime_ns) { LOSS(lifecycle_gaps); bpf_map_delete_elem(&inflight, &pair); return 0; }
     return 0;
 }
 static __always_inline int leave(__u16 id, __s64 result, __u16 flags)
@@ -130,6 +132,7 @@ static __always_inline int leave(__u16 id, __s64 result, __u16 flags)
                 e->flags = flags | value->flags;
                 e->pid = value->pid; e->tid = value->tid; e->start_ticks = value->start_ticks;
                 e->start_boottime_ns = value->start_boottime_ns;
+                e->process_start_boottime_ns = value->process_start_boottime_ns;
                 e->entry_ns = value->entry_ns; e->exit_ns = bpf_ktime_get_ns();
                 if (id) {
                     e->values[0] = result;

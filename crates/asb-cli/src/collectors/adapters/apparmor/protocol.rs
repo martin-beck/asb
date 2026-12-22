@@ -18,6 +18,7 @@ pub(super) struct Event {
     pub tid: u32,
     pub start_ticks: u64,
     pub start_boottime_ns: Option<u64>,
+    pub process_start_boottime_ns: Option<u64>,
     pub entry_ns: u64,
     pub exit_ns: u64,
     pub operation: u16,
@@ -108,7 +109,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     }
     let version = number(prefix, 4, 2);
     if number(prefix, 0, 4) != 0x4153_4c4c
-        || !matches!(version, 4 | 5)
+        || !matches!(version, 4 | 5 | 6)
         || number(prefix, 6, 2) != 1
         || number(prefix, 8, 4) != HEADER as u64
         || number(prefix, 12, 4) != 0
@@ -198,6 +199,10 @@ pub(super) fn decode_reader_events(
                 (kind, length),
                 (1, 32) | (2, 120) | (2, 672) | (3, 80) | (4, 40) | (5, 88)
             ),
+            6 => matches!(
+                (kind, length),
+                (1, 32) | (2, 128) | (2, 680) | (3, 80) | (4, 40) | (5, 88)
+            ),
             _ => false,
         };
         if version.is_none() {
@@ -218,7 +223,7 @@ pub(super) fn decode_reader_events(
         if consumed > MAX_BYTES {
             return Err("AppArmor capture exceeds the 4 GiB supported producer bound".into());
         }
-        let mut payload = [0u8; 640];
+        let mut payload = [0u8; 648];
         reader
             .read_exact(&mut payload[..length - HEADER])
             .map_err(|_| "truncated AppArmor frame body")?;
@@ -245,8 +250,15 @@ pub(super) fn decode_reader_events(
                 let entry_ns = number(body, 24, 8);
                 let exit_ns = number(body, 32, 8);
                 if id > HOOKS
-                    || (id == 0 && length != if frame_version == 5 { 672 } else { 664 })
+                    || (id == 0
+                        && length
+                            != match frame_version {
+                                6 => 680,
+                                5 => 672,
+                                _ => 664,
+                            })
                     || (id != 0 && frame_version == 5 && length != 120)
+                    || (id != 0 && frame_version == 6 && length != 128)
                     || !receipts.contains_key(&id)
                     || operation != u16::from(id == 0)
                     || flags & !63 != 0
@@ -261,7 +273,13 @@ pub(super) fn decode_reader_events(
                     || number(body, 8, 4) == 0
                     || number(body, 12, 4) != 0
                     || number(body, 16, 8) == 0
-                    || (frame_version == 5 && number(body, body.len() - 8, 8) == 0)
+                    || (frame_version >= 5
+                        && number(
+                            body,
+                            body.len() - if frame_version == 6 { 16 } else { 8 },
+                            8,
+                        ) == 0)
+                    || (frame_version == 6 && number(body, body.len() - 8, 8) == 0)
                     || entry_ns == 0
                     || exit_ns < entry_ns
                     || number(body, 44, 4) != 0
@@ -309,7 +327,14 @@ pub(super) fn decode_reader_events(
                     pid: number(body, 4, 4) as u32,
                     tid: number(body, 8, 4) as u32,
                     start_ticks: number(body, 16, 8),
-                    start_boottime_ns: (frame_version == 5)
+                    start_boottime_ns: (frame_version >= 5).then(|| {
+                        number(
+                            body,
+                            body.len() - if frame_version == 6 { 16 } else { 8 },
+                            8,
+                        )
+                    }),
+                    process_start_boottime_ns: (frame_version == 6)
                         .then(|| number(body, body.len() - 8, 8)),
                     entry_ns,
                     exit_ns,
@@ -340,8 +365,8 @@ pub(super) fn decode_reader_events(
                     child_tid: number(body, 12, 4) as u32,
                     parent_start_ticks: number(body, 16, 8),
                     child_start_ticks: number(body, 24, 8),
-                    parent_start_boottime_ns: (frame_version == 5).then(|| number(body, 40, 8)),
-                    child_start_boottime_ns: (frame_version == 5).then(|| number(body, 48, 8)),
+                    parent_start_boottime_ns: (frame_version >= 5).then(|| number(body, 40, 8)),
+                    child_start_boottime_ns: (frame_version >= 5).then(|| number(body, 48, 8)),
                     fork_ns: number(body, 32, 8),
                 };
                 if fork.parent_tgid == 0
@@ -479,6 +504,34 @@ mod tests {
     #[test]
     fn complete_empty_stream() {
         assert_eq!(decode(&complete()).unwrap().receipts.len(), 82);
+    }
+
+    #[test]
+    fn v6_preserves_process_and_thread_generations() {
+        let mut bytes = complete_version(6);
+        bytes.truncate(bytes.len() - 80);
+        let mut hook = [0u8; 96];
+        hook[0..2].copy_from_slice(&1u16.to_le_bytes());
+        hook[4..8].copy_from_slice(&12u32.to_le_bytes());
+        hook[8..12].copy_from_slice(&13u32.to_le_bytes());
+        hook[16..24].copy_from_slice(&3u64.to_le_bytes());
+        hook[24..32].copy_from_slice(&10u64.to_le_bytes());
+        hook[32..40].copy_from_slice(&11u64.to_le_bytes());
+        hook[80..88].copy_from_slice(&123u64.to_le_bytes());
+        hook[88..96].copy_from_slice(&100u64.to_le_bytes());
+        bytes.extend(versioned_frame(6, 2, 84, &hook));
+        bytes.extend(versioned_frame(6, 3, 85, &[0; 48]));
+        let mut observed = Vec::new();
+        decode_reader_events(bytes.as_slice(), |event| {
+            observed.push(event.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(observed[0].start_boottime_ns, Some(123));
+        assert_eq!(observed[0].process_start_boottime_ns, Some(100));
+        let offset = bytes.len() - 80 - 8;
+        bytes[offset..offset + 8].fill(0);
+        assert!(decode(&bytes).is_err());
     }
 
     #[test]

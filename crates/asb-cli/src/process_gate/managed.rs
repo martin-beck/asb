@@ -70,6 +70,15 @@ impl<'a> Admission<'a> {
         Ok(admission)
     }
 
+    /// Observe the complete descendant lifetime without terminating live children.
+    pub(crate) fn with_natural_descendants(
+        validated: crate::launch::ValidatedGate<'a>,
+    ) -> io::Result<Self> {
+        let admission = Self::with_measured_principal_control(validated)?;
+        admission.command.env(super::NATURAL_DESCENDANTS, "1");
+        Ok(admission)
+    }
+
     pub(crate) fn with_principal_observation(
         validated: crate::launch::ValidatedGate<'a>,
     ) -> io::Result<Self> {
@@ -96,6 +105,7 @@ impl<'a> Admission<'a> {
         let (command, diagnostic_program) = validated.into_parts();
         command.env_remove(super::MEASURE_PRINCIPAL);
         command.env_remove(super::WORKLOAD_CLEANUP);
+        command.env_remove(super::NATURAL_DESCENDANTS);
         let keeper = OwnedReaper::new("asb-gate-custody").map_err(io::Error::other)?;
         let (receiver, writer) = Receiver::pair()?;
         let fd = writer.as_raw_fd();
