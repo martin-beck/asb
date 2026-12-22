@@ -46,6 +46,17 @@ struct Receipt<'a> {
     limitations: &'static str,
     phase_clock_begin: &'a Option<super::turns::MonotonicClockEvidence>,
     phase_clock_end: &'a Option<super::turns::MonotonicClockEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    controller_phase: Option<ControllerPhase>,
+}
+
+#[derive(Serialize)]
+struct ControllerPhase {
+    schema_version: u32,
+    scope: &'static str,
+    clock: &'static str,
+    start_ns: u64,
+    end_ns: u64,
 }
 
 #[derive(Serialize)]
@@ -90,9 +101,8 @@ impl Window {
         }
     }
 
-    /// Records the host-side execution lifecycle only. This is deliberately
-    /// separate from native-principal sampling: remote/container workloads do
-    /// not expose an agent PID that ASB can generation-verify on the host.
+    /// Records the host-side execution lifecycle separately from native
+    /// principal sampling; neither observation proves process-tree lifetime.
     pub(super) fn begin_execution_phase(&mut self) {
         if self.phase_begin.is_some() || self.invalid {
             self.invalid = true;
@@ -148,6 +158,36 @@ impl Window {
                 .phase_begin
                 .zip(self.phase_end)
                 .is_some_and(|(begin, end)| end > begin);
+        // Keep the controller lifecycle separate from the sampled principal
+        // lifetime. It is an accounting interval, not a process-tree boundary.
+        let controller_phase = (!self.invalid
+            && self.completed
+            && native_observed
+            && self.phase_domain == self.domain
+            && self.phase_domain.is_some()
+            && self.phase_clock_begin.is_some()
+            && self.phase_clock_begin == self.phase_clock_end)
+            .then(|| {
+                Some((
+                    self.phase_begin?,
+                    self.release_before?,
+                    self.first_after?,
+                    self.last_before?,
+                    self.exit_after?,
+                    self.phase_end?,
+                ))
+            })
+            .flatten()
+            .filter(|(start, release, first, last, exit, end)| {
+                start <= release && release <= first && first < last && last <= exit && exit <= end
+            })
+            .map(|(start_ns, _, _, _, _, end_ns)| ControllerPhase {
+                schema_version: 1,
+                scope: "controller-observed-execution-phase",
+                clock: "CLOCK_MONOTONIC",
+                start_ns,
+                end_ns,
+            });
         let observed = native_observed || phase_observed;
         Receipt {
             schema_version: 1,
@@ -184,6 +224,7 @@ impl Window {
             limitations: if native_observed || !phase_observed { "Conservative interior of a generation-verified live native principal lifetime, not CPU execution/residency or the full process-tree duration. Includes sleeping and stopped time between observations. Unsampled launch/exit tails and descendants after principal exit are excluded. Only identical boot/time-namespace clock domains are comparable. Missing, short, failed or unsupported observations remain unavailable." } else { "Controller-observed host execution lifecycle for a verified owned-container measurement scope. It is not a generation-verified agent principal, CPU residency, process-tree lifetime, or proof of container-internal PID identity. Only identical boot/time-namespace clock domains are comparable." },
             phase_clock_begin: &self.phase_clock_begin,
             phase_clock_end: &self.phase_clock_end,
+            controller_phase,
         }
     }
 
@@ -392,6 +433,96 @@ mod tests {
         assert_eq!(receipt.live_observations, 0);
         assert_eq!(receipt.start_bound_ns, Some(10));
         assert_eq!(receipt.end_bound_ns, Some(20));
+        assert!(w.document().get("controller_phase").is_none());
+    }
+
+    #[test]
+    fn native_principal_and_controller_phase_are_distinct_observations() {
+        let evidence = super::super::turns::MonotonicClockEvidence {
+            boot_domain: "a".repeat(64),
+            offset_seconds: 0,
+            offset_nanos: 0,
+        };
+        let mut w = window();
+        w.record(10, 15);
+        w.record(100, 110);
+        w.phase_domain = w.domain.clone();
+        w.phase_begin = Some(0);
+        w.phase_end = Some(250);
+        w.phase_clock_begin = Some(evidence.clone());
+        w.phase_clock_end = Some(evidence);
+        w.completed = true;
+        let document = w.document();
+        assert_eq!(
+            document["scope"],
+            "verified-native-agent-principal-lifetime"
+        );
+        assert_eq!(document["release_bound_ns"], 1);
+        assert_eq!(document["exit_bound_ns"], 200);
+        assert_eq!(document["controller_phase"]["start_ns"], 0);
+        assert_eq!(document["controller_phase"]["end_ns"], 250);
+        assert_eq!(
+            document["controller_phase"]["scope"],
+            "controller-observed-execution-phase"
+        );
+
+        w.phase_clock_end.as_mut().unwrap().offset_nanos = 1;
+        assert!(w.document().get("controller_phase").is_none());
+        w.phase_clock_end = w.phase_clock_begin.clone();
+        w.phase_end = Some(0);
+        assert!(w.document().get("controller_phase").is_none());
+        w.phase_end = Some(250);
+        w.phase_begin = Some(2);
+        assert!(w.document().get("controller_phase").is_none());
+        w.phase_begin = Some(0);
+        w.phase_domain = Some("another-domain".into());
+        assert!(w.document().get("controller_phase").is_none());
+        w.phase_domain = w.domain.clone();
+        w.invalidate();
+        assert!(w.document().get("controller_phase").is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn session_lifecycle_preserves_native_controller_phase_only_after_completion() {
+        use crate::collectors::LifecycleEvent;
+        let directory =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "native-controller-phase-")
+                .unwrap();
+        let mut session =
+            super::super::Session::start_with_collectors(&directory, &[], None).unwrap();
+        session.event(LifecycleEvent::AgentExecuteBegin).unwrap();
+        {
+            let mut w = session.execution_window.borrow_mut();
+            w.root = Some(ProcessIdentity {
+                pid: 42,
+                start_time_ticks: 1,
+            });
+            w.domain = w.phase_domain.clone();
+            w.release_before = w.phase_begin;
+            let start = w.phase_begin.unwrap();
+            w.record(start + 1, start + 2);
+            w.record(start + 3, start + 4);
+            w.exit_after = Some(start + 5);
+        }
+        assert!(
+            session
+                .execution_window_document()
+                .get("controller_phase")
+                .is_none()
+        );
+        session.event(LifecycleEvent::AgentExecuteEnd).unwrap();
+        let document = session.execution_window_document();
+        assert_eq!(document["status"], "observed");
+        assert!(document["controller_phase"]["start_ns"].as_u64().is_some());
+        session.event(LifecycleEvent::AgentWaitFailed).unwrap();
+        assert!(
+            session
+                .execution_window_document()
+                .get("controller_phase")
+                .is_none()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
