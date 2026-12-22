@@ -57,8 +57,16 @@ pub(crate) fn read_apparmor_evidence(
     name: &str,
     limit: u64,
 ) -> Result<Vec<u8>, String> {
+    read_collector_evidence(directory, name, limit)
+}
+
+pub(crate) fn read_collector_evidence(
+    directory: &Path,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
     let text =
-        read_text_limit_with_policy(&directory.join(name), "AppArmor turn evidence", limit, true)
+        read_text_limit_with_policy(&directory.join(name), "collector evidence", limit, true)
             .map_err(|error| error.to_string())?;
     Ok(text.into_bytes())
 }

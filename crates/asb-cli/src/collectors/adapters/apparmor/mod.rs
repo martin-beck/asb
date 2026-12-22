@@ -353,6 +353,38 @@ fn require_complain_profile(executable: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map_err(|error| format!("cannot qualify AppArmor kernel release: {error}"))?;
+    let active = std::fs::read_to_string("/sys/kernel/security/lsm")
+        .map_err(|error| format!("cannot qualify active LSMs: {error}; mount securityfs"))?;
+    if !supported_release(release.trim()) || !active.trim().split(',').any(|lsm| lsm == "apparmor")
+    {
+        return Err(
+            "AppArmor collector requires the reviewed Linux 7.3.8 kernel with AppArmor active"
+                .into(),
+        );
+    }
+    if !Path::new("/sys/kernel/btf/vmlinux").is_file() {
+        return Err("enable kernel BTF and mount sysfs".into());
+    }
+    let tools = tools.ok_or("initialize an ASB project with `asb init`")?;
+    let executable = measurements::resolve_executable(Some(tools), "apparmor-core");
+    let object = tools.join("apparmor-core/apparmor_core.bpf.o");
+    if !executable.is_file() || !object.is_file() {
+        return Err("AppArmor collection requires the project-local helper and object. Run `asb tool install apparmor-core` and retry.".into());
+    }
+    crate::tools::apparmor_core::require_current_sources(&tools.join("apparmor-core"))?;
+    if !measurements::passwordless_sudo_available() {
+        return Err(measurements::passwordless_sudo_error(
+            "apparmor-core",
+            &executable,
+        ));
+    }
+    require_complain_profile(&executable)?;
+    Ok(object)
+}
+
 fn hooks() -> Result<Vec<String>, String> {
     let inventory: serde_json::Value =
         serde_json::from_str(include_str!("inventory.json")).map_err(|error| error.to_string())?;
@@ -377,6 +409,60 @@ fn hooks() -> Result<Vec<String>, String> {
 }
 
 impl CollectorAdapter for AppArmorCollector {
+    fn supports_standalone(&self) -> bool {
+        true
+    }
+    fn standalone_prepare_launch(&self, command: &mut std::process::Command) -> Result<(), String> {
+        command.env(crate::process_gate::APPARMOR_PROFILE_REQUEST, "1");
+        Ok(())
+    }
+    fn standalone_verify_launch(
+        &self,
+        session: &mut measurements::Session,
+        pid: u32,
+    ) -> Result<(), String> {
+        session.verify_apparmor_launch(pid)
+    }
+    fn standalone_events(
+        &self,
+        directory: &Path,
+        analysis: &serde_json::Value,
+        visit: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
+    ) -> Result<(), String> {
+        detail::visit_pages(directory, &analysis["complete_event_details"], |events| {
+            for event in events {
+                visit(event)?;
+            }
+            Ok(())
+        })
+    }
+    fn standalone_labels<'a>(&self, event: &'a serde_json::Value) -> (&'a str, &'a str) {
+        (
+            event["hook"].as_str().unwrap_or("unavailable"),
+            if event["hook_id"] == 0 {
+                "audit attempt"
+            } else {
+                "hook call"
+            },
+        )
+    }
+    fn standalone_check(&self, tools: Option<&Path>) -> Option<Result<(), String>> {
+        Some((|| {
+            if !cfg!(target_os = "linux") {
+                return Err("use a supported Linux host".into());
+            }
+            core_prerequisites(tools)?;
+            let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
+                .map_err(|error| format!("cannot inspect current AppArmor label: {error}"))?;
+            if !matches!(
+                label.trim(),
+                "unconfined" | "unconfined (unconfined)" | "asb-observe-complain (complain)"
+            ) {
+                return Err("use an unconfined disposable environment; Clog refuses to replace an existing AppArmor profile".into());
+            }
+            Ok(())
+        })())
+    }
     fn must_run_during_execution(&self, _: &str) -> bool {
         true
     }
@@ -460,35 +546,7 @@ impl CollectorAdapter for AppArmorCollector {
                 ));
             }
             hooks()?;
-            let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                .map_err(|error| format!("cannot qualify AppArmor kernel release: {error}"))?;
-            let active = std::fs::read_to_string("/sys/kernel/security/lsm")
-                .map_err(|error| format!("cannot qualify active LSMs: {error}"))?;
-            if !supported_release(release.trim())
-                || !active.trim().split(',').any(|lsm| lsm == "apparmor")
-            {
-                return Err("AppArmor collector requires the reviewed Linux 7.3.8 kernel with AppArmor active".into());
-            }
-            let executable = measurements::resolve_executable(context.tool_dir, "apparmor-core");
-            let object = context
-                .tool_dir
-                .map(|dir| dir.join("apparmor-core/apparmor_core.bpf.o"))
-                .ok_or("AppArmor collection requires a project tools directory")?;
-            if !executable.is_file() || !object.is_file() {
-                return Err("AppArmor collection requires the project-local helper and object. Run asb tool install apparmor-core and retry.".into());
-            }
-            crate::tools::apparmor_core::require_current_sources(
-                object
-                    .parent()
-                    .ok_or("AppArmor collector directory missing")?,
-            )?;
-            if !measurements::passwordless_sudo_available() {
-                return Err(measurements::passwordless_sudo_error(
-                    "apparmor-core",
-                    &executable,
-                ));
-            }
-            require_complain_profile(&executable)?;
+            let object = core_prerequisites(context.tool_dir)?;
             context.sudo_collectors.insert("apparmor-core".into());
             state.object = Some(object);
         }
@@ -959,6 +1017,9 @@ fn actor_identity(event: &protocol::Event) -> serde_json::Value {
     if let Some(generation) = event.start_boottime_ns {
         actor["start_boottime_ns"] = serde_json::json!(generation);
     }
+    if let Some(generation) = event.process_start_boottime_ns {
+        actor["process_start_boottime_ns"] = serde_json::json!(generation);
+    }
     actor
 }
 
@@ -1347,6 +1408,7 @@ mod tests {
             tid: 7,
             start_ticks: 1,
             start_boottime_ns: None,
+            process_start_boottime_ns: None,
             entry_ns: 10,
             exit_ns: 11,
             operation: 1,

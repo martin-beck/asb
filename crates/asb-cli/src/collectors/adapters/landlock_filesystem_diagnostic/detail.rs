@@ -546,6 +546,7 @@ mod tests {
             tid: u32::MAX,
             start_ticks: u64::MAX,
             start_boottime_ns: Some(u64::MAX),
+            process_start_boottime_ns: None,
             entry_ns: u64::MAX - 2,
             exit_ns: u64::MAX - 1,
             operation: 11,

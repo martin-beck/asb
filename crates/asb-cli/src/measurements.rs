@@ -1665,6 +1665,33 @@ impl Session {
         }
     }
 
+    /// Settle collectors without creating benchmark or agent-turn records.
+    pub(crate) fn finish_standalone(mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Err(error) = self.stop_collector_processes(false) {
+            errors.push(error);
+        }
+        if let Err(error) = self.process_stopped_collectors() {
+            errors.push(error);
+        }
+        for adapter in self.adapters.clone() {
+            if let Err(error) = adapter.finish(&mut self) {
+                errors.push(error);
+            }
+        }
+        if self.run_started
+            && let Err(error) = write_json(&self.dir.join("lifecycle.json"), &self.lifecycle)
+        {
+            errors.push(error);
+        }
+        self.run_finishing = true;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
     /// Finish optional collectors, retaining their failures in durable run
     /// evidence. Publication failures and unconfirmed producer cleanup remain
     /// fatal: an ignored measurement cannot imply safe ownership or a record.

@@ -814,6 +814,12 @@ fn startup_poll_error_transfers_real_child_custody_without_resuming_it() {
         "{error}"
     );
     assert!(gate.child.is_none());
+    assert!(
+        gate.refresh_principal_exit()
+            .unwrap_err()
+            .to_string()
+            .contains("wait-only custody")
+    );
     drop(gate);
     scope.wait_finished();
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
@@ -1303,6 +1309,149 @@ fn traced_principal_completion_quiesces_live_adopted_descendant() {
     );
     drop(gate);
     scope.wait_finished();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn natural_gate_rejects_old_capability_before_resume() {
+    let root = root();
+    let launcher = root.join("old-natural.py");
+    let marker = root.join("must-not-run");
+    let reaped = root.join("watchdog-reaped");
+    crate::write_test_file(&root, &launcher, format!("#!/usr/bin/python3\nimport os,signal,socket,struct,time\ns=socket.socket(fileno=int(os.environ['ASB_GATE_RECEIPT_FD']))\nc=socket.socket(fileno=int(os.environ['ASB_GATE_CONTROL_FD']))\nwatcher=os.fork()\nif not watcher:\n while True: time.sleep(1)\ncancelled=False\ndef cancel(*args):\n global cancelled\n cancelled=True\nsignal.signal(signal.SIGTERM,cancel)\ns.sendall(b'ASBGATE2'+bytes([1,0,0,0])+struct.pack('<I',os.getpid()))\nc.sendall(b'ASBCTRL1'+bytes([1,0,0,0])+struct.pack('<I',os.getpid()))\nos.kill(os.getpid(),signal.SIGSTOP)\nif not cancelled: open({:?},'w').write('resumed')\nos.kill(watcher,signal.SIGKILL)\nos.waitpid(watcher,0)\nopen({:?},'w').write('reaped')\ns.sendall(b'ASBGATE2'+bytes([2,0,0,0])+struct.pack('<I',os.getpid()))\n", marker.to_str().unwrap(), reaped.to_str().unwrap())).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut command, route) = command(&launcher, "/bin/true", &[]);
+    let mut gate = Admission::with_natural_descendants(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    assert!(
+        gate.start_measured_principal()
+            .unwrap_err()
+            .to_string()
+            .contains("does not support")
+    );
+    assert!(!marker.exists());
+    gate.stop().unwrap();
+    assert!(!marker.exists());
+    assert!(reaped.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn measured_principal_release_can_be_cancelled_after_validation() {
+    let root = root();
+    let marker = root.join("must-not-run");
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(
+        &binary,
+        "/bin/sh",
+        &["-c".into(), "printf unsafe > must-not-run".into()],
+    );
+    command.current_dir(&root);
+    let mut gate = Admission::with_natural_descendants(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let pid = gate.start_measured_principal().unwrap();
+    assert!(!gate.resume_measured_principal_when(pid, || false).unwrap());
+    gate.request_cancel().unwrap();
+    gate.stop().unwrap();
+    assert!(!marker.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn natural_principal_inherits_blocked_sigterm() {
+    let root = root();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(
+        &binary,
+        "/usr/bin/python3",
+        &["-c".into(), "import signal; print(int(signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, [])))".into()],
+    );
+    let mut signals = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    let mut old = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    unsafe {
+        libc::sigemptyset(&mut signals);
+        libc::sigaddset(&mut signals, libc::SIGTERM);
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_BLOCK, &signals, &mut old),
+            0
+        );
+    }
+    let admission = Admission::with_natural_descendants(route.validate_gate(&mut command).unwrap());
+    let result = admission.unwrap().spawn();
+    unsafe {
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()),
+            0
+        )
+    };
+    let mut gate = result.unwrap();
+    let pid = gate.start_measured_principal().unwrap();
+    gate.resume_measured_principal(pid).unwrap();
+    assert!(gate.wait().unwrap().success());
+    let mut output = String::new();
+    gate.take_stdout()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert_eq!(output.trim(), "1");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn natural_descendants_finish_before_guardian_returns() {
+    let root = root();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(
+        &binary,
+        "/bin/sh",
+        &[
+            "-c".into(),
+            "(sleep 0.2; printf done > child-finished) & exit 0".into(),
+        ],
+    );
+    command.current_dir(&root);
+    let mut gate = Admission::with_natural_descendants(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let principal = gate.start_measured_principal().unwrap();
+    gate.resume_measured_principal(principal).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = gate.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success());
+    assert!(!gate.guardian_failed());
+    assert_eq!(
+        std::fs::read_to_string(root.join("child-finished")).unwrap(),
+        "done"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

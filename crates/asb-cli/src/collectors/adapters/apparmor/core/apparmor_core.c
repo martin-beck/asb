@@ -1,10 +1,10 @@
 /*
- * AppArmor binary protocol v5, little-endian (Linux host endianness required).
- * Header, 32 bytes: magic u32=0x41534c4c, version u16=5, kind u16,
+ * AppArmor binary protocol v6, little-endian (Linux host endianness required).
+ * Header, 32 bytes: magic u32=0x41534c4c, version u16=6, kind u16,
  * total length u32, stream u32=0, sequence u64, CLOCK_MONOTONIC ns u64.
- * Kinds: 1 READY (no body), 2 EVENT (88 hook / 640 audit), 3 FINAL (48), 4 RECEIPT (8), 5 FORK (56).
- * Event bodies append the kernel task start_boottime in nanoseconds after the
- * v4 payload; forks append parent and child start_boottime values after fork_ns.
+ * Kinds: 1 READY (no body), 2 EVENT (96 hook / 648 audit), 3 FINAL (48), 4 RECEIPT (8), 5 FORK (56).
+ * Event bodies append task and process-leader start_boottime in nanoseconds after
+ * the v4 payload; forks append parent and child start_boottime values after fork_ns.
  * Event offsets: 0 hook_id u16 (0=AppArmor common audit, 1..81=inventory order),
  * 2 outcome i16, 4 pid u32, 8 tid u32, 12 zero u32, 16 start_ticks u64,
  * 24 entry_ns u64, 32 exit_ns u64, 40 operation u16 (0=hook, 1=audit
@@ -47,7 +47,7 @@
 #include "apparmor_hooks.h"
 #define MAX_LINKS (APPARMOR_HOOK_COUNT * 2 + 4)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
-struct event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; char audit_op[32], audit_name[256]; uint32_t profile_status, profile_mode; char profile_name[128], profile_namespace[128]; uint64_t start_boottime_ns; };
+struct event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; char audit_op[32], audit_name[256]; uint32_t profile_status, profile_mode; char profile_name[128], profile_namespace[128]; uint64_t start_boottime_ns, process_start_boottime_ns; };
 struct fork_event { uint32_t parent_tgid, parent_tid, child_tgid, child_tid; uint64_t parent_start_ticks, child_start_ticks, fork_ns, parent_start_boottime_ns, child_start_boottime_ns; };
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; };
 struct boundary_marker { uint64_t kind, sequence; };
@@ -55,7 +55,7 @@ struct reader { uint64_t expected_marker; bool marker_seen; };
 struct receipt { uint16_t id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
 struct lifetime { uint32_t tgid, pad; uint64_t start_ticks; };
 struct instance { struct bpf_object *obj; struct bpf_link *links[MAX_LINKS]; size_t count; struct ring_buffer *ring; };
-_Static_assert(sizeof(struct header) == 32 && sizeof(struct event) == 640, "wire event ABI");
+_Static_assert(sizeof(struct header) == 32 && sizeof(struct event) == 648, "wire event ABI");
 _Static_assert(sizeof(struct fork_event) == 56, "wire fork ABI");
 _Static_assert(sizeof(struct final) == 48 && sizeof(struct receipt) == 8, "wire receipt ABI");
 static volatile sig_atomic_t stopping;
@@ -86,7 +86,7 @@ static int emit_to(FILE *output, uint16_t kind, const void *body, uint32_t size)
 {
     uint64_t stamp = now();
     if (!stamp) return -1;
-    struct header h = { 0x41534c4cU, 5, kind, sizeof(h) + size, 0, ++sequence, stamp };
+    struct header h = { 0x41534c4cU, 6, kind, sizeof(h) + size, 0, ++sequence, stamp };
     return fwrite(&h, sizeof(h), 1, output) == 1 && (!size || fwrite(body, size, 1, output) == 1)
         && !ferror(output)
         ? 0 : -1;
@@ -117,9 +117,10 @@ static int receive(void *context, void *data, size_t size)
     if (event->id == 0) {
         if (emit(2, data, sizeof(*event))) { reader_errors++; return -1; }
     } else {
-        unsigned char wire[88];
+        unsigned char wire[96];
         memcpy(wire, event, 80);
         memcpy(wire + 80, &event->start_boottime_ns, sizeof(event->start_boottime_ns));
+        memcpy(wire + 88, &event->process_start_boottime_ns, sizeof(event->process_start_boottime_ns));
         if (emit(2, wire, sizeof(wire))) { reader_errors++; return -1; }
     }
     return 0;

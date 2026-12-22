@@ -222,7 +222,9 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         document = CORE.read_text()
         registration = document.split("SEC(\"fentry/hook_file_set_fowner\")", 1)[1].split("SEC(\"fexit/hook_file_set_fowner\")", 1)[0]
         self.assertIn("if (!owner && !admitted) return 0;", registration)
-        self.assertIn("owner->pid = admitted && generation ? identity.tgid : 0;", registration)
+        self.assertIn("owner->pid = admitted && generation && process_generation ? identity.tgid : 0;", registration)
+        self.assertIn("owner->process_start_boottime_ns = process_generation;", registration)
+        self.assertIn("if (admitted && (!generation || !process_generation)) lifecycle_failure", registration)
         self.assertIn("owner->active++", registration)
         self.assertIn("owner->sequence++", registration)
         self.assertIn("ambiguous = owner->active", registration)
@@ -232,6 +234,7 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
         self.assertIn("owner->active--", complete)
         delivery = document.split("static __always_inline int enter_async_signal", 1)[1].split("static __always_inline void release_task", 1)[0]
         self.assertIn("pending.owner_sequence = owner->sequence", delivery)
+        self.assertIn("pending.actor_process_start_boottime_ns = owner->process_start_boottime_ns", delivery)
         self.assertIn("owner->delivery_high_water_ns = delivery_ns", delivery)
         self.assertIn("delivery_ns <= owner->registered_ns", delivery)
         self.assertIn("owner->active || owner->sequence != pending->owner_sequence", delivery)

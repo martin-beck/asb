@@ -69,7 +69,7 @@ def start(control=True):
             raise RuntimeError("collector did not produce startup receipts")
         header = exact(process.stdout, 32)
         magic, version, kind, size, _, _, _ = struct.unpack("=IHHIIQQ", header)
-        assert magic == 0x41534C4C and version == 2 and size >= 32
+        assert magic == 0x41534C4C and version == 3 and size >= 32
         exact(process.stdout, size - 32)
         assert kind == (1 if index == 0 else 4)
     return parent, process
@@ -86,7 +86,7 @@ def stop(sock, process):
     while stdout:
         assert len(stdout) >= 32
         magic, version, kind, size, _, _, _ = struct.unpack("=IHHIIQQ", stdout[:32])
-        assert magic == 0x41534C4C and version == 2 and 32 <= size <= len(stdout)
+        assert magic == 0x41534C4C and version == 3 and 32 <= size <= len(stdout)
         frames.append((kind, stdout[32:size]))
         stdout = stdout[size:]
     assert frames and frames[-1][0] == 3, stderr.decode(errors="replace")

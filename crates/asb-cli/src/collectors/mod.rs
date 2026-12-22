@@ -401,6 +401,36 @@ pub(crate) struct ReportCommand {
 }
 
 pub(crate) trait CollectorAdapter: Sync {
+    fn supports_standalone(&self) -> bool {
+        false
+    }
+    fn standalone_prepare_launch(&self, _: &mut std::process::Command) -> Result<(), String> {
+        Ok(())
+    }
+    fn standalone_verify_launch(
+        &self,
+        _: &mut crate::measurements::Session,
+        _: u32,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Host prerequisites for standalone process capture, if supported.
+    fn standalone_check(&self, _: Option<&Path>) -> Option<Result<(), String>> {
+        None
+    }
+    /// Visit validated, complete captured-event pages for standalone reports.
+    fn standalone_events(
+        &self,
+        _: &Path,
+        _: &serde_json::Value,
+        _: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
+    ) -> Result<(), String> {
+        Err("collector does not support standalone event reports".into())
+    }
+    /// Collector-owned event kind and classification used in standalone reports.
+    fn standalone_labels<'a>(&self, _: &'a serde_json::Value) -> (&'a str, &'a str) {
+        ("unavailable", "unavailable")
+    }
     /// Opt in only when this collector proves an admitted agent-process-tree
     /// scope and can safely treat the controller's execution phase as the
     /// outer edges of the first and final logical agent turns.

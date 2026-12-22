@@ -21,7 +21,7 @@
 #endif
 
 #define MAGIC 0x41534c4cU
-#define VERSION 2U
+#define VERSION 3U
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
 #define FALLBACK_COUNT 5U
@@ -47,8 +47,8 @@ static unsigned fallback_next(unsigned available, unsigned mask, unsigned *size)
 #ifndef ASB_FALLBACK_SELECTION_TEST
 
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
-struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; uint64_t start_boottime_ns; } __attribute__((packed));
-_Static_assert(sizeof(struct event) == 88, "Landlock v2 event ABI");
+struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; uint64_t start_boottime_ns, process_start_boottime_ns; } __attribute__((packed));
+_Static_assert(sizeof(struct event) == 96, "Landlock v3 event ABI");
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; } __attribute__((packed));
 struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes; };
 #define LIFECYCLE_DIAGNOSTIC_V1 (1ULL << 63)
