@@ -82,6 +82,11 @@ counts, plus percentages of eligible retained events. The excluded-unqualified
 count covers only records excluded from the retained candidate stream; it is
 not a count of all unqualified raw SIGIO observations. Current classifiers
 omit unqualified SIGIO before publishing the candidate stream.
+Landlock report verification reconciles the accepted event count, the number
+of turns with assigned events, and the decoded, retained and crossing event
+counts against the verified raw event partition. Historical reports may omit
+the latter counts; legacy one-edge crossing labels retain their recorded
+crossing count without changing the reconstructed event classification.
 Those percentages are not capture completeness or causal attribution. Empty
 denominators have no percentage; missing clock evidence is unavailable, not
 zero. Landlock capture binding, independent clock reconciliation, and SIGIO
