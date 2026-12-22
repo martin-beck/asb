@@ -1675,7 +1675,7 @@ fn provenance_source_requires_verification(
     Ok(assigned || clock_available || capture_exists)
 }
 
-fn validate_recorded_semantic_operations(
+pub(super) fn validate_recorded_semantic_operations(
     documents: &mut BTreeMap<String, Value>,
 ) -> Result<(), Error> {
     use crate::measurements::turns::{Boundaries, SemanticOperation, validate_semantic_operations};
@@ -1695,6 +1695,7 @@ fn validate_recorded_semantic_operations(
     // Historical records and unavailable publications need not contain the
     // optional semantic stream. Versioned records must contain their stream.
     let Some(value) = document.get("semantic_operations") else {
+        validate_recorded_proxy_links(document, &[], strict)?;
         return if strict {
             Err(Error::Input(
                 "versioned semantic operation stream is missing".into(),
@@ -1705,7 +1706,7 @@ fn validate_recorded_semantic_operations(
     };
     let mut operations: Vec<SemanticOperation> = serde_json::from_value(value.clone())
         .map_err(|error| Error::Input(format!("invalid recorded semantic operations: {error}")))?;
-    validate_recorded_proxy_links(document, &operations)?;
+    validate_recorded_proxy_links(document, &operations, strict)?;
     if operations.is_empty() {
         return Ok(());
     }
@@ -1752,6 +1753,7 @@ fn validate_recorded_semantic_operations(
 fn validate_recorded_proxy_links(
     document: &Value,
     operations: &[crate::measurements::turns::SemanticOperation],
+    strict: bool,
 ) -> Result<(), Error> {
     let Some(links) = document.get("assigned_proxy_observations") else {
         return Ok(());
@@ -1787,7 +1789,8 @@ fn validate_recorded_proxy_links(
             || link["kind"] != "tool.call"
             || link["source"] != "provider-proxy"
             || link["evidence"] != "observed"
-            || link["attribution"] != "unique-tool-result-call-id-hmac"
+            || !(link["attribution"] == "unique-tool-result-call-id-hmac"
+                || !strict && link["attribution"] == "unique-tool-result-call-id-digest")
             || operation.is_none_or(|operation| {
                 link["turn"].as_u64() != Some(operation.turn)
                     || matches!(operation.kind.as_str(), "agent.turn" | "model.response")
@@ -2543,6 +2546,36 @@ mod semantic_operation_tests {
             .unwrap()
             .push(link.clone());
         documents.insert("operation-events".into(), duplicate);
+        assert!(validate_recorded_semantic_operations(&mut documents).is_err());
+    }
+
+    #[test]
+    fn historical_digest_link_is_accepted_only_without_validation_version() {
+        let mut document = operation_document();
+        document
+            .as_object_mut()
+            .unwrap()
+            .remove("semantic_validation_version");
+        document["semantic_operations"][2]["proxy_call_id_sha256"] = json!("a".repeat(64));
+        document["assigned_proxy_observations"] = json!([{"id":"proxy-1","kind":"tool.call",
+            "source":"provider-proxy","evidence":"observed","turn":1,
+            "semantic_operation":"turn-1-tool-1","attribution":"unique-tool-result-call-id-digest"}]);
+        let mut documents = BTreeMap::from([
+            ("operation-events".to_owned(), document.clone()),
+            ("agent-turns".to_owned(), boundaries()),
+        ]);
+        assert!(validate_recorded_semantic_operations(&mut documents).is_ok());
+        assert!(
+            documents["operation-events"]["semantic_operations"][2]
+                .get("proxy_call_id_sha256")
+                .is_none()
+        );
+        document["semantic_validation_version"] = json!(1);
+        document["semantic_operations"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("proxy_call_id_sha256");
+        documents.insert("operation-events".into(), document);
         assert!(validate_recorded_semantic_operations(&mut documents).is_err());
     }
 }

@@ -4249,6 +4249,26 @@ mod tests {
     }
 
     #[test]
+    fn missing_semantics_cannot_reach_report_with_assigned_provider_links() {
+        let link = json!({"id":"proxy-1","kind":"tool.call","source":"provider-proxy",
+            "evidence":"observed","turn":1,"semantic_operation":"turn-1-tool-1",
+            "attribution":"unique-tool-result-call-id-digest"});
+        let mut documents = BTreeMap::from([(
+            "operation-events".to_owned(),
+            json!({
+                "status":"partial","assigned_proxy_observations":[link],
+                "unassigned_proxy_observations":[]
+            }),
+        )]);
+        assert!(source::validate_recorded_semantic_operations(&mut documents).is_err());
+        // The rejected document must not be handed to the report renderer.
+        let html = render_landlock_turn_section(None, None, None, None, None);
+        assert!(!html.contains("1 linked"));
+        documents.get_mut("operation-events").unwrap()["assigned_proxy_observations"] = json!([]);
+        assert!(source::validate_recorded_semantic_operations(&mut documents).is_ok());
+    }
+
+    #[test]
     fn landlock_turn_summaries_join_semantics_with_observed_interfaces_only() {
         let events = vec![
             serde_json::json!({
