@@ -648,9 +648,8 @@ pub(crate) fn verify_report_details_and_qualification(
         );
     }
     let controller = turns::controller_execution_envelope_from_document(&execution, &boundaries);
-    let envelope = controller
-        .clone()
-        .or_else(|| boundaries.edge_attribution_envelope.clone());
+    let envelope =
+        turns::recorded_attribution_envelope(&execution, &boundaries, controller.clone());
     let phase = boundaries.with_edge_attribution_envelope(envelope.clone());
     phase.validate(Some(boundaries.total_turns))?;
     let phase_collectors = document["phase_enrichment_applies_to"]
@@ -2302,6 +2301,41 @@ mod tests {
         .unwrap();
         assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
         fs::write(root.join("landlock.stdout"), &bytes[..bytes.len() - 1]).unwrap();
+        assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn post_resume_receipts_reject_adapter_fallback_but_legacy_receipts_reconcile() {
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-post-ack-")
+            .unwrap();
+        let (bytes, analysis, mut boundaries, mut execution, mut document) = fixture();
+        let adapter = json!({"source":"pi-extension-active-phase-v1","start_ns":5,"end_ns":105});
+        boundaries["edge_attribution_envelope"] = adapter.clone();
+        document["adapter_edge_attribution_envelope"] = adapter.clone();
+        document["phase_enrichment_applies_to"] = json!([]);
+        document["landlock_turn_attribution"] = json!("raw-logical-v1");
+        execution["scope"] = json!("controller-post-resume-observation-v1");
+        fs::write(root.join("landlock.stdout"), &bytes).unwrap();
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&document)).unwrap(),
+            "legacy-unbound"
+        );
+
+        let mut incorrectly_promoted = document.clone();
+        incorrectly_promoted["attribution_edge_envelope"] = adapter.clone();
+        incorrectly_promoted["phase_enriched_turns"][0]["start_ns"] = json!(5);
+        incorrectly_promoted["phase_enriched_turns"][0]["end_ns"] = json!(105);
+        assert!(verify_report_details(&root, &analysis, Some(&incorrectly_promoted)).is_err());
+
+        execution["scope"] = json!("controller-observed-execution-phase");
+        fs::write(root.join("execution-window.json"), execution.to_string()).unwrap();
+        assert_eq!(
+            verify_report_details(&root, &analysis, Some(&incorrectly_promoted)).unwrap(),
+            "legacy-unbound"
+        );
         assert!(verify_report_details(&root, &analysis, Some(&document)).is_err());
         fs::remove_dir_all(root).unwrap();
     }
