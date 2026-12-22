@@ -2330,6 +2330,5 @@ cancellation still interrupts the guest independently of that lease. Adapter
 hooks, proxy shutdown, and post-barrier artifact collection do not have a
 single aggregate deadline, so this reservation cannot guarantee survival of
 arbitrarily stalled settlement or artifact collection.
-The post-agent lease cannot be shorter than the initial admission lease under
-the existing guest protocol, so a large cohort can retain a quiet guest for
-several days if its controller remains connected but stops progressing.
+An explicit post-agent lease may be shorter than the initial admission lease;
+an omitted post-agent lease retains the existing fallback value.

@@ -76,10 +76,12 @@ class Event(str, Enum):
 
 def idle_timeout_seconds(request, fallback):
     """Validate the controller's bounded post-agent cohort wait window."""
-    value = request.get("idle_timeout_seconds", fallback)
+    if "idle_timeout_seconds" not in request:
+        return fallback
+    value = request["idle_timeout_seconds"]
     if isinstance(value, bool) or not isinstance(value, int):
         raise ExecutionError("workload controller supplied an invalid idle timeout")
-    if value < fallback or value > MAX_IDLE_TIMEOUT:
+    if value < DEFAULT_IDLE_TIMEOUT or value > MAX_IDLE_TIMEOUT:
         raise ExecutionError("workload controller supplied an out-of-range idle timeout")
     return value
 

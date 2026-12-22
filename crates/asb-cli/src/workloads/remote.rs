@@ -280,12 +280,8 @@ fn task_server_admission_idle_seconds(
 fn task_server_settlement_idle_seconds(
     preparation_seconds: u64,
     agent_timeout: Duration,
-    initial_idle_seconds: u64,
 ) -> Result<u64, String> {
-    let initial = task_server_initial_idle_seconds(preparation_seconds)?.max(initial_idle_seconds);
-    if initial > TASK_SERVER_MAX_IDLE_SECONDS {
-        return Err("workload admission exceeds the task server idle timeout limit".into());
-    }
+    let initial = task_server_initial_idle_seconds(preparation_seconds)?;
     let execution = agent_timeout
         .as_secs()
         .checked_add(u64::from(agent_timeout.subsec_nanos() != 0))
@@ -941,7 +937,6 @@ struct Session {
     snapshot: bool,
     evaluation_seconds: u64,
     preparation_seconds: u64,
-    initial_idle_seconds: u64,
     task_default_execution_seconds: f64,
     process_lifetime: super::session::ProcessLifetime,
     controller: Controller,
@@ -1267,7 +1262,6 @@ fn launch_inner(
             .evaluation_seconds
             .unwrap_or(EVALUATION_TIMEOUT_SECONDS),
         preparation_seconds,
-        initial_idle_seconds,
         task_default_execution_seconds: agent_timeout,
         process_lifetime: super::adapters::find(workload)
             .ok_or("workload adapter disappeared before execution")?
@@ -1553,7 +1547,6 @@ impl Session {
             idle_timeout_seconds: task_server_settlement_idle_seconds(
                 self.preparation_seconds,
                 self.agent_timeout,
-                self.initial_idle_seconds,
             )?,
             tools_root: &tools_root,
             bootstrap: &bootstrap,
@@ -2688,21 +2681,16 @@ mod tests {
         let collector = crate::measurements::MAX_PROCESS_STOP_BUDGET.as_secs();
         assert_eq!(collector, 930);
         assert_eq!(
-            calculate(1, Duration::from_millis(1), 900).unwrap(),
+            calculate(1, Duration::from_millis(1)).unwrap(),
             1 + 1 + 2 * barrier + collector + 120
         );
         assert_eq!(
-            calculate(86_400, Duration::from_secs(86_400), 86_400).unwrap(),
+            calculate(86_400, Duration::from_secs(86_400)).unwrap(),
             172_800 + 2 * barrier + collector + 120
         );
-        assert!(calculate(u64::MAX, Duration::from_secs(1), 900).is_err());
-        assert!(calculate(1, Duration::from_secs(u64::MAX), 900).is_err());
-        assert!(calculate(86_400, Duration::from_secs(u64::MAX - 1), 900).is_err());
-        assert_eq!(
-            calculate(1, Duration::from_secs(1), 500_000).unwrap(),
-            500_000
-        );
-        assert!(calculate(1, Duration::from_secs(1), 604_801).is_err());
+        assert!(calculate(u64::MAX, Duration::from_secs(1)).is_err());
+        assert!(calculate(1, Duration::from_secs(u64::MAX)).is_err());
+        assert!(calculate(86_400, Duration::from_secs(u64::MAX - 1)).is_err());
     }
 
     #[test]
@@ -3339,7 +3327,6 @@ sys.stdout.write(result['project_configuration'])
             initial_material: Err("fixture has no captured initial material".into()),
             evaluation_seconds: EVALUATION_TIMEOUT_SECONDS,
             preparation_seconds: WORKLOAD_READY_TIMEOUT.as_secs(),
-            initial_idle_seconds: 900,
             task_default_execution_seconds: 1.0,
             process_lifetime: super::super::session::ProcessLifetime::Quiesce,
             controller,

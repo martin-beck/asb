@@ -190,7 +190,6 @@ closed()
             snapshot: false,
             evaluation_seconds: EVALUATION_TIMEOUT_SECONDS,
             preparation_seconds: WORKLOAD_READY_TIMEOUT.as_secs(),
-            initial_idle_seconds: 900,
             task_default_execution_seconds: 1.0,
             process_lifetime: super::super::session::ProcessLifetime::Quiesce,
             controller,

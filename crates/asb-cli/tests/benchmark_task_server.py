@@ -183,9 +183,36 @@ class ProtocolTests(unittest.TestCase):
                          ["ready", "completed", "closed"])
         self.assertFalse(task.interrupted)
 
-    def test_long_initial_lease_rejects_shorter_post_agent_lease(self):
-        with self.assertRaisesRegex(subject.ExecutionError, "out-of-range idle timeout"):
-            subject.idle_timeout_seconds({"idle_timeout_seconds": 900}, 475320)
+    def test_explicit_post_agent_lease_can_shorten_initial_lease(self):
+        self.assertEqual(subject.idle_timeout_seconds({"idle_timeout_seconds": 900}, 475320), 900)
+        self.assertEqual(subject.idle_timeout_seconds({}, 475320), 475320)
+        self.assertEqual(subject.idle_timeout_seconds({"idle_timeout_seconds": subject.MAX_IDLE_TIMEOUT}, 475320), subject.MAX_IDLE_TIMEOUT)
+        for value in [899, subject.MAX_IDLE_TIMEOUT + 1, True, None, "900"]:
+            with self.subTest(value=value), self.assertRaises(subject.ExecutionError):
+                subject.idle_timeout_seconds({"idle_timeout_seconds": value}, 475320)
+
+    def test_short_post_agent_lease_expires_despite_long_initial_lease(self):
+        now = [0.0]
+        class IdleQueue:
+            first = True
+            def get(self, timeout):
+                if self.first:
+                    self.first = False
+                    return {"op": "agent", "idle_timeout_seconds": 900}
+                now[0] += 900
+                raise subject.queue.Empty
+        def execute(_task, _request, _attach, *_args, **_kwargs):
+            return dict(stdout=b"", stderr=b"", exit_code=0)
+        with patch.object(subject, "time", SimpleNamespace(monotonic=lambda: now[0])), \
+             patch.object(subject.queue, "Queue", return_value=IdleQueue()), \
+             patch.object(subject.threading, "Thread"), \
+             patch("asb_guest.execute_agent", side_effect=execute):
+            output, task = io.StringIO(), Task()
+            self.assertEqual(serve(task, io.StringIO(""), output, idle_timeout=475320), 1)
+        self.assertEqual(now[0], 900)
+        self.assertTrue(task.interrupted)
+        self.assertEqual([json.loads(line)["event"] for line in output.getvalue().splitlines()],
+                         ["ready", "completed", "error", "closed"])
 
     def test_controller_eof_cancels_even_with_long_idle_lease(self):
         task = Task()
