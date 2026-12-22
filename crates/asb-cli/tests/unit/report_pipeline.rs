@@ -138,8 +138,11 @@ fn turn_report_compares_all_phases_without_inventing_missing_measurements() {
     let root = fixture.0.join("results/sweep-comparison");
     let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
     assert!(html.contains("Agent turn measurements"));
-    assert!(html.contains("Phase-edge attribution"));
-    assert!(html.contains("Only these collector scopes may use the validated outer edge envelope: <code>landlock</code>"));
+    assert!(html.contains("Recorded phase-edge attribution"));
+    assert!(html.contains(
+        "These recorded collector scopes used an outer edge envelope: <code>landlock</code>"
+    ));
+    assert!(html.contains("not the current shared temporal-context view"));
     assert!(html.contains("asb-controller-execution-phase-v1"));
     assert!(html.contains("pi-extension-active-phase-v1"));
     assert!(html.contains("<td>1</td><td>3"));
@@ -157,6 +160,31 @@ fn turn_report_compares_all_phases_without_inventing_missing_measurements() {
     assert!(svg.contains("ms"));
     let main = fs::read_to_string(root.join("report.html")).unwrap();
     assert!(main.contains("href=\"agent-turn-report.html\""));
+}
+
+#[test]
+fn turn_report_keeps_legacy_apparmor_out_of_raw_turn_tables_and_charts() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.security_clock_witness(0);
+    fixture.write(
+        "sweep-results/000-0/measurements/turn-measurements.json",
+        json!({
+            "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20}],
+            "phase_enrichment_applies_to":["apparmor"],
+            "collectors":{"apparmor":{"status":"partial","source_evidence":{"scope":"fixture"},
+                "observations":[{"turn":1,"metric":"fixture_count","start_ns":1,"end_ns":12,"value":987654,"unit":"count","semantics":"delta"}],
+                "events":[{"id":1,"turn":1,"start_ns":1,"end_ns":12,"name":"fixture_event","fields":{}}],"unattributed_events":[]}}
+        }).to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let root = fixture.0.join("results/sweep-comparison");
+    let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+    assert!(html.contains("Historical phase-enriched AppArmor evidence"));
+    assert!(html.contains("987654"));
+    assert!(!html.contains("<td>1</td><td>987654</td>"));
+    assert!(!root.join("agent-turn-0.svg").exists());
 }
 
 #[test]

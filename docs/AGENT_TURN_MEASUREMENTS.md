@@ -68,13 +68,20 @@ accounting allocation assigns startup to the first turn, inter-turn activity
 to the preceding turn, and teardown to the last turn. This policy allows
 overhead-inclusive comparisons while preserving the original raw-turn counts.
 Startup and teardown are allocated only with an independently witnessed
-controller execution envelope; otherwise allocation is partial and
+execution envelope; otherwise allocation is partial and
 before-first/after-last events remain unallocated. This is not evidence that
 an agent turn or tool call caused an event. In
 particular, startup and concurrent background work are not necessarily part
 of the adjacent turn. Explicit, validated operation-context evidence would be
 required to establish causality. OpenCode child-session activity is not yet
 assigned its own semantic turns.
+
+Historical controller-only execution receipts can begin after an isolated
+agent was resumed, so regenerated shared context does not use them to qualify
+execution edges. A separately validated adapter envelope remains eligible.
+Previously recorded phase-enriched assignments and their original bounds are
+preserved for historical verification and identified as recorded evidence;
+they do not establish complete startup or process-tree coverage.
 
 The detailed collector reports link versioned JSON accounting files containing
 the event denominator, phase counts, raw turn counts, allocated turn counts,
