@@ -1,11 +1,30 @@
 # Development
 
+New semantic-operation documents identify their validation profile. Compare
+rechecks their operation graph against retained raw turn boundaries; legacy
+unversioned graphs use their original broader bounded rules. Historical call
+identity digests are removed from the in-memory report view, not the retained
+artifact. These checks do not authenticate either artifact or detect a
+substitution that remains valid under the applicable profile.
+This historical semantic compatibility does not extend to all collector
+validation: captures with more than 64 tool calls in a turn can still fail
+whole-report generation when AppArmor or Landlock evidence is validated.
+Report inventories omit the standard raw `operation-events.json` path and
+same-file aliases observed during inventory because older files may contain
+call digests. The original remains on disk; this is not a privacy boundary
+against arbitrary copies or files changed after inventory.
+
 New observed operation records include `observed_source_version: 1` and a
 collector ID plus capture-local event ID. The same link is present in inline
 and paged records; reports reconcile links against turn events and, where
 available, the independently retained collector capture. Historical records
 without source fields retain unknown provenance. AppArmor turn operations use
 only its bounded retained audit sample, not the full hook-detail stream.
+Its optional spawn-turn hint uses an observed full root generation matched to
+the measured root PID and start ticks, but is not independently verified and
+cannot exclude same-tick PID reuse. Root worker-thread launches and ambiguous
+or legacy generations remain unknown. Bad lineage evidence does not suppress
+independently timed turn observations. No operation ownership is inferred.
 Matching a source establishes evidence correspondence only: it does not prove
 causal ownership, complete capture, or task success. Existing per-collector
 classification and shutdown qualifications still apply.
@@ -84,10 +103,34 @@ and monotonic epoch must match exactly, and unknown or failed outcomes cannot
 become ASEP acknowledgements. A matching frame remains a peer assertion, not
 proof of same-ring provenance, agent settlement, kernel quiescence, or causal
 ownership. Neither the bridge nor the socket driver is a production path.
-An additional test-only session negotiation fixture checks that the requested
-channel names match the session's negotiated adapter and producer records.
-Those records alone do not prove a producer is live, ready, or owns a channel;
-session negotiation is not yet connected to the supervised producer path.
+The dormant session-owned route can opt in before attachment to launch the
+normal Landlock and AppArmor helpers with control channels, retain their usual
+readiness checks and borrow those existing supervised producers for negotiation.
+The session retains their process, capture and output-lock ownership; the driver
+does not stop them. A session-owned guard marks both collector results incomplete
+unless the handshake completes and both channel EOFs are observed. Boundary
+failure publishes `collector-boundary.json` as unavailable without changing
+the benchmark outcome; failure to publish this status is a finalization error
+and the original benchmark result is retained. Independently unconfirmed
+collector cleanup or evidence invalidation remains fatal. After a boundary
+failure, stopped raw captures are checked against their admitted file identities
+before their paths are retained. A missing, replaced, or changed capture is a
+finalization error even when collector failures are otherwise ignored. The run
+is marked failed while its independently measured workload grade is preserved.
+This check is point-in-time; it
+cannot guarantee subsequent path custody or detect changes before the stopped
+snapshot. Handshake and EOF
+waits have deadlines and a timeout is unavailable evidence, not an acknowledgement.
+The handshake deadline is fixed at request admission and is not extended by
+partial frames; callers may shorten it but cannot extend it. Idle polling after
+an acknowledgement is nonfatal, while any unsolicited bytes remain invalid.
+Boundary status publication is attempted only once, including when its commit
+outcome or durability is unconfirmed; later stops retain the original failure.
+Synthetic tests cover readiness, custody, invalid selection and abandoned or
+failed handshakes. This route is not selected by benchmark execution and does
+not yet join agent boundaries, establish kernel quiescence, or provide turn
+attribution. Real-helper session integration and independent guest qualification
+remain required before activation.
 The test-only driver can also own supervised producer channels and exercise
 ordered requests, partial replies, half-close, EOF and producer settlement.
 Run the ignored `managed_real_landlock_coordinator_handshake` test only in a
@@ -119,6 +162,24 @@ no key, provider ID, join digest, prompt, or tool input. These counters diagnose
 the available inputs, not causation or delivery during replay. Exercise the
 privacy and duplicate cases with `cargo test -p asb-cli --lib publisher_links_unique_proxy_ids` and
 `cargo test -p asb-cli --lib pi_join_diagnostics`.
+
+For snapshot native replay with Pi or OpenCode, an optional bounded private
+broker receipt can match a replay dispatch ordinal to one completed semantic
+tool operation by an attempt-local keyed call-ID digest. Only one-to-one
+matches from a complete, non-overflowed receipt are published. Missing IDs,
+duplicate IDs, unavailable receipts, and overflow remain unassigned. Neither
+the call ID, digest, nor key is published in operation events. This link is
+identity correspondence only; it does not attribute kernel collector events
+to a process, tool call, or turn. Persisted relationships are checked against
+the retained semantic operations but cannot reauthenticate the discarded keyed
+comparison. The broker receives the key in its startup environment and deletes
+it on startup; same-user process inspection or inherited startup hooks may see
+it before deletion. The receipt is best effort and is omitted for
+controller-custody snapshots. Run `node crates/asb-cli/tests/native_replay_observation.mjs`,
+`node crates/asb-cli/tests/opencode_native_plugin.mjs`, and
+`cargo test -p asb-cli --lib optional_real_native_replay_service` for offline
+fixtures. They do not establish coverage for installed agent versions or real
+workloads.
 
 The Pi summary extension records an optional bounded semantic marker stream
 from Pi lifecycle callbacks. `agents::adapters::pi::tests::pi_semantic_markers`
@@ -219,6 +280,15 @@ participants; v4 remains readable without that generation field. Existing
 root admission remains tick-based. A generation or a fork is not proof of
 causal turn ownership.
 
+Both security helpers limit their final nonblocking ring-poll loop to 120
+seconds, leaving time within their 300-second graceful-stop budget to inspect
+maps and publish a terminal receipt. The limit is checked between poll calls;
+one stuck libbpf call or blocked output write can still exceed it. Timeout or
+clock failure retains the unsuccessful drain outcome and a reader truncation,
+so capture completeness remains unproven. A zero poll does not establish
+callback quiescence. The native helper fixtures exercise these outcomes without
+running a collector or requiring an attached BPF program.
+
 Both collector exit handlers leave an admission slot untouched when its tick
 identity does not match the exiting task, while recording a fatal lifecycle
 gap. Both forks use insert-only admission: an existing slot invalidates the
@@ -227,10 +297,24 @@ before child admission and timestamps that reservation before the map update;
 reservation or insertion failure remains fatal. The map lookup, comparison
 and delete are not atomic; same-tick reuse and exit/insert races are not
 proven impossible. These changes do not establish causal ownership.
+AppArmor also observes `sched_prepare_exec`: an admitted non-leader that
+reaches the kernel's exec point of no return records a lifecycle gap before
+its TID and start time can change. Admission slots are not migrated. A
+missing admission is not evidence that a task was outside the workload, and
+the observer does not repair other PID reuse or lookup/delete races. If the
+required tracepoint cannot attach, the collector remains unavailable.
 `cargo test -p asb-cli --lib
 bpf_lifecycle_handlers_preserve_mismatched_admissions_and_order_forks` runs a
 deterministic host fixture against the actual handler bodies; it is not a BPF
 verifier or kernel concurrency test. Kernel testing remains necessary.
+
+For an opt-in real-kernel check, compile
+`crates/asb-cli/tests/fixtures/apparmor/exec_lifetime_kvm.c` with libbpf and
+run it against the newly compiled AppArmor BPF object on a disposable BPF-capable
+host. The fixture attaches only the pre-exec program and tests seeded leader,
+seeded non-leader and unrelated non-leader exec. It does not qualify the full
+collector, task admission, callback quiescence or turn attribution; repeat it
+on the supported production kernel and architecture.
 
 On a disposable supported Linux 7.3.8 host with AppArmor and the project-local
 helper installed, run
@@ -692,6 +776,12 @@ to the maximum possible under the smallest valid wire-event frame. Report
 rendering holds one page and its HTML at a time, plus bounded page-name and
 index metadata; staging and atomic report replacement still require disk
 space for the new generation in addition to retained evidence and any old one.
+AppArmor admission reserves the configured quota for each of its two raw
+producer streams on the owned files, without extending their logical lengths.
+Capture reservation does not cover materialized detail pages or report stages;
+those may fail independently while the raw evidence is retained. The separate
+benchmark-wide warning estimates detail and report expansion, but does not
+reserve that capacity or guarantee enough space for other concurrent writers.
 
 Use the pinned Rust toolchain and run:
 
@@ -2228,3 +2318,17 @@ cleanup; it does not qualify benchmark correctness or task resolution. Set
 validate each sampled CPU and report label, and generate both SVG flamegraphs.
 That option requires local system-wide perf permission and can be slow while
 perf resolves symbols; ordinary CI does not run it.
+
+Official workload task servers use a bounded post-execution idle lease. The
+controller reserves its preparation and execution windows, both current
+cohort settlement deadlines, the maximum permitted process-collector stop
+budget, and protocol slack. Initial admission also reserves the remaining
+material-gate deadline and deferred launch and collector gate windows. The
+guest accepts at most seven days and rejects
+larger values; the execution timeout itself is unchanged. Controller EOF or
+cancellation still interrupts the guest independently of that lease. Adapter
+hooks, proxy shutdown, and post-barrier artifact collection do not have a
+single aggregate deadline, so this reservation cannot guarantee survival of
+arbitrarily stalled settlement or artifact collection.
+An explicit post-agent lease may be shorter than the initial admission lease;
+an omitted post-agent lease retains the existing fallback value.

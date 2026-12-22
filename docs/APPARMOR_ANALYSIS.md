@@ -102,15 +102,29 @@ timestamps for observed callbacks; separate audit-log records are not a
 complete source or a substitute for that clock evidence.
 
 Raw capture defaults to a 768 MiB quota. Set `ASB_APPARMOR_CAPTURE_MIB` to an
-integer from 1 through 4096 to select a different quota for a run. Before
-starting, ASB checks a conservative page-derived budget for raw capture, two
-bounded JSON detail trees, and two report generations on the measurement
-filesystem. A filesystem probe does not reserve capacity: concurrent writers,
-other collectors, and reports on another filesystem need additional space.
-The bound is deliberately pessimistic for compact hook frames; the 768 MiB
-default can require hundreds of GiB free even when typical captures expand
-much less. Choose a lower quota only when it can contain the complete capture.
-Filesystem exhaustion still fails collection and preserves partial evidence.
+integer from 1 through 4096 to select a different quota for a run. Both stdout
+and stderr have this independent quota. Before collector startup ASB reserves
+space for both on their owned capture files using Linux preallocation without
+changing the files' logical lengths. A filesystem that cannot honor the
+reservation causes startup to fail. The preliminary capacity check is not a
+reservation; the later preallocation is. Once the producer is confirmed stopped,
+unused preallocated blocks are released without changing the captured length.
+If startup fails without proving producer quiescence, the owned files and
+their reserved space remain in place for inspection.
+Other collectors, workspace writes,
+and filesystem failures can still prevent collection. Choose a lower quota
+only when it can contain the complete capture.
+
+Detail pages and HTML reports are separate, potentially much larger stages;
+their space is not reserved by capture preflight. They can fail for lack of
+space after the run, retaining the raw capture and any partial evidence; ASB
+does not currently promise an automatic retry of failed detail publication.
+Automatic comparison and later report regeneration therefore need additional
+space on their respective filesystems. ASB does not claim that successful
+capture reservation guarantees complete collection or report publication.
+Preallocation is subject to filesystem, quota, copy-on-write, and underlying
+storage semantics; it cannot protect against later I/O errors or storage
+reconfiguration.
 During isolated execution, a failed producer cancels the workload promptly and
 publishes `collector-failure.json` with the cause while preserving raw data.
 The 4 GiB ceiling is not a completeness guarantee: fork, report-document,

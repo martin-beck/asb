@@ -138,8 +138,11 @@ fn turn_report_compares_all_phases_without_inventing_missing_measurements() {
     let root = fixture.0.join("results/sweep-comparison");
     let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
     assert!(html.contains("Agent turn measurements"));
-    assert!(html.contains("Phase-edge attribution"));
-    assert!(html.contains("Only these collector scopes may use the validated outer edge envelope: <code>landlock</code>"));
+    assert!(html.contains("Recorded phase-edge attribution"));
+    assert!(html.contains(
+        "These recorded collector scopes used an outer edge envelope: <code>landlock</code>"
+    ));
+    assert!(html.contains("not the current shared temporal-context view"));
     assert!(html.contains("asb-controller-execution-phase-v1"));
     assert!(html.contains("pi-extension-active-phase-v1"));
     assert!(html.contains("<td>1</td><td>3"));
@@ -157,6 +160,55 @@ fn turn_report_compares_all_phases_without_inventing_missing_measurements() {
     assert!(svg.contains("ms"));
     let main = fs::read_to_string(root.join("report.html")).unwrap();
     assert!(main.contains("href=\"agent-turn-report.html\""));
+}
+
+#[test]
+fn turn_report_keeps_legacy_apparmor_out_of_raw_turn_tables_and_charts() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.security_clock_witness(0);
+    fixture.write(
+        "sweep-results/000-0/measurements/turn-measurements.json",
+        json!({
+            "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20}],
+            "phase_enrichment_applies_to":["apparmor"],
+            "collectors":{"apparmor":{"status":"partial","source_evidence":{"scope":"fixture"},
+                "observations":[{"turn":1,"metric":"fixture_count","start_ns":1,"end_ns":12,"value":987654,"unit":"count","semantics":"delta"}],
+                "events":[{"id":1,"turn":1,"start_ns":1,"end_ns":12,"name":"fixture_event","fields":{}}],"unattributed_events":[]}}
+        }).to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let root = fixture.0.join("results/sweep-comparison");
+    let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+    assert!(html.contains("Historical phase-enriched AppArmor evidence"));
+    assert!(html.contains("lineage_spawn_turn hint is not independently verified"));
+    assert!(html.contains("987654"));
+    assert!(!html.contains("<td>1</td><td>987654</td>"));
+    assert!(!root.join("agent-turn-0.svg").exists());
+}
+
+#[test]
+fn unknown_apparmor_scope_retains_warning_without_a_raw_chart() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.security_clock_witness(0);
+    fixture.write(
+        "sweep-results/000-0/measurements/turn-measurements.json",
+        json!({
+            "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20}],
+            "collectors":{"apparmor":{"status":"partial","source_evidence":{"scope":"fixture"},
+                "observations":[{"turn":1,"metric":"fixture_count","value":987654,"unit":"count","semantics":"delta"}],
+                "events":[{"id":1,"turn":1,"start_ns":1,"end_ns":12,"name":"fixture_event","fields":{"lineage_spawn_turn":1}}],"unattributed_events":[]}}
+        }).to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let root = fixture.0.join("results/sweep-comparison");
+    let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+    assert!(html.contains("Unknown-scope AppArmor evidence"));
+    assert!(html.contains("lineage_spawn_turn hint is not independently verified"));
+    assert!(!root.join("agent-turn-0.svg").exists());
 }
 
 #[test]
@@ -758,6 +810,7 @@ fn turn_graph_excludes_failed_collector_attempts() {
         fixture.write(&format!("sweep-results/{index:03}-{index}/measurements/turn-measurements.json"), json!({
             "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
             "turns":[{"index":1,"start_ns":1,"end_ns":20}],
+            "phase_enrichment_applies_to":[],
             "collectors":{"apparmor":{"status":"observed","source_evidence":{"scope":"agent"},"observations":[
                 {"turn":1,"metric":"test_events","value":value,"unit":"count","semantics":"delta"}]}}
         }).to_string());
@@ -899,8 +952,18 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
     fixture.write(
         "sweep-results/000-0/measurements/operation-events.json",
         json!({"status":"observed","semantic_operations":[
-            {"turn":1,"kind":"filesystem.read"},{"turn":2,"kind":"filesystem.write"}
+            {"id":"turn-1-tool-1","turn":1,"kind":"filesystem.read","source":"pi-extension-turn-end-v1"},
+            {"id":"turn-2-tool-1","turn":2,"kind":"filesystem.write","source":"pi-extension-turn-end-v1"}
         ]})
+        .to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/agent-turns.json",
+        json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":2,"total_turns":2,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20},{"index":2,"start_ns":20,"end_ns":40}],
+            "kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":0,
+            "kernel_monotonic_offset_nanos":0})
         .to_string(),
     );
     fixture.write(
@@ -908,6 +971,7 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
         json!({
             "schema_version":1,"status":"observed","turn_end_events":2,"total_turns":2,
             "turns":[{"index":1,"start_ns":1,"end_ns":20},{"index":2,"start_ns":20,"end_ns":40}],
+            "phase_enrichment_applies_to":[],
             "collectors":{"apparmor":{"status":"partial","events":[
                 {"turn":1,"fields":{"hook":"file_open<script>","operation":"open","class":"file",
                     "requested_mask":"r","object":{"path":"/tmp/<private>"},"actor":{"pid":11},
@@ -1279,8 +1343,16 @@ fn unavailable_apparmor_turns_do_not_claim_zero_usage() {
     let manifest = fixture.seed("", 1);
     fixture.write(
         "sweep-results/000-0/measurements/operation-events.json",
-        json!({"status":"observed","semantic_operations":[{"turn":1,"kind":"filesystem.read"}]})
-            .to_string(),
+        json!({"status":"observed","semantic_operations":[{"id":"turn-1-tool-1","turn":1,
+            "kind":"filesystem.read","source":"pi-extension-turn-end-v1"}]})
+        .to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/agent-turns.json",
+        json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}]})
+        .to_string(),
     );
     fixture.write(
         "sweep-results/000-0/measurements/turn-measurements.json",
@@ -1297,6 +1369,102 @@ fn unavailable_apparmor_turns_do_not_claim_zero_usage() {
     )
     .unwrap();
     assert!(html.contains("<td>1</td><td><code>filesystem.read</code></td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td>"));
+}
+
+#[test]
+fn report_rejects_malformed_persisted_native_replay_identity() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    let directory = "sweep-results/000-0/measurements";
+    fixture.write(
+        &format!("{directory}/agent-turns.json"),
+        json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200,"tool_calls":1}]})
+        .to_string(),
+    );
+    let operations = json!({"schema_version":1,"status":"partial","semantic_validation_version":1,
+        "semantic_operations":[
+            {"id":"turn-1","turn":1,"kind":"agent.turn","source":"pi-extension-turn-end-v1"},
+            {"id":"turn-1-model","turn":1,"parent":"turn-1","kind":"model.response","source":"pi-extension-turn-end-v1"},
+            {"id":"turn-1-tool-1","turn":1,"parent":"turn-1","kind":"filesystem.read","source":"pi-extension-turn-end-v1"}
+        ],
+        "native_replay_observation":{"schema_version":1,"agent":"pi","completed_exchanges":1,
+            "overflow":false,"assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-1","turn":1}],
+            "unassigned_count":0}});
+    let path = format!("{directory}/operation-events.json");
+    fixture.write(&path, operations.to_string());
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+
+    for (field, value) in [
+        ("ordinal", json!(1)),
+        ("semantic_operation", json!("missing-operation")),
+        ("turn", json!(2)),
+    ] {
+        let mut tampered = operations.clone();
+        tampered["native_replay_observation"]["assigned"][0][field] = value;
+        fixture.write(&path, tampered.to_string());
+        assert!(
+            run(manifest.to_str().unwrap(), &mut Vec::new()).is_err(),
+            "accepted altered {field}"
+        );
+    }
+    let mut tampered = operations.clone();
+    tampered["native_replay_observation"]["agent"] = json!("opencode");
+    fixture.write(&path, tampered.to_string());
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+    tampered = operations;
+    tampered["native_replay_observation"]["digest"] = json!("private");
+    fixture.write(&path, tampered.to_string());
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+}
+
+#[test]
+fn report_accepts_historical_large_tool_count_but_rejects_versioned_or_invalid() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    let directory = "sweep-results/000-0/measurements";
+    let mut boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+        "completed":true,"turn_end_events":1,"total_turns":1,
+        "turns":[{"index":1,"start_ns":1,"end_ns":20,"tool_calls":70}]});
+    let mut operations = json!({"status":"observed","semantic_operations":[
+        {"id":"historical-tool","turn":1,"kind":"filesystem.read","source":"legacy"}
+    ]});
+    fixture.write(
+        &format!("{directory}/agent-turns.json"),
+        boundaries.to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        operations.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    assert!(
+        fixture
+            .0
+            .join("results/sweep-comparison/report.html")
+            .is_file()
+    );
+    operations["semantic_validation_version"] = json!(1);
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        operations.to_string(),
+    );
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+    operations
+        .as_object_mut()
+        .unwrap()
+        .remove("semantic_validation_version");
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        operations.to_string(),
+    );
+    boundaries["turns"][0]["end_ns"] = json!(1);
+    fixture.write(
+        &format!("{directory}/agent-turns.json"),
+        boundaries.to_string(),
+    );
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
 }
 
 #[test]

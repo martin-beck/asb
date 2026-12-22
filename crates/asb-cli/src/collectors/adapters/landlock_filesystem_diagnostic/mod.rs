@@ -451,6 +451,8 @@ impl CollectorAdapter for LandlockCoreCollector {
             stream.event_count,
             if many_events { &[] } else { &state.events },
         );
+        document["coverage"]["terminal_ring_poll_zero"] =
+            serde_json::json!(stream.integrity.terminal_ring_poll_zero);
         document["network_observation"] = network.receipt(&coverage);
         let should_page = many_events
             || match crate::evidence::json_bytes(&document) {
@@ -1062,12 +1064,43 @@ impl measurements::Session {
         {
             return Err("Landlock collector helper changed after preflight; reinstall landlock-core and retry".into());
         }
+        #[cfg(target_os = "linux")]
+        let channel = self.boundary_channels_requested;
+        #[cfg(target_os = "linux")]
+        let (mut command, route) = if channel {
+            self.boundary_collector_command("landlock-core")?
+        } else {
+            self.collector_command("landlock-core")?
+        };
+        #[cfg(not(target_os = "linux"))]
         let (mut command, route) = self.collector_command("landlock-core")?;
-        command.arg(object).arg(pid.to_string());
+        command.arg(&object).arg(pid.to_string());
         let captures = [
             crate::evidence::Capture::create(&self.dir.join("landlock.stdout"))?,
             crate::evidence::Capture::create(&self.dir.join("landlock.stderr"))?,
         ];
+        #[cfg(target_os = "linux")]
+        let mut collector = if channel {
+            measurements::Collector::spawn_with_boundary_channel(
+                CORE_ADAPTER.id(),
+                &CORE_ADAPTER,
+                command,
+                route,
+                captures,
+                std::time::Duration::from_secs(15),
+                CORE_ADAPTER.producer_policy(CORE_ADAPTER.id()),
+            )?
+        } else {
+            measurements::Collector::spawn_with_startup_timeout(
+                CORE_ADAPTER.id(),
+                &CORE_ADAPTER,
+                command,
+                route,
+                captures,
+                std::time::Duration::from_secs(15),
+            )?
+        };
+        #[cfg(not(target_os = "linux"))]
         let mut collector = measurements::Collector::spawn_with_startup_timeout(
             CORE_ADAPTER.id(),
             &CORE_ADAPTER,

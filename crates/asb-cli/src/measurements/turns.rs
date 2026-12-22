@@ -397,6 +397,19 @@ impl Boundaries {
     }
 
     pub(crate) fn validate(&self, reported_turns: Option<u64>) -> Result<(), String> {
+        self.validate_with_tool_limit(reported_turns, true)
+    }
+
+    /// Old semantic reports were published before the per-turn tool cap.
+    pub(crate) fn validate_historical(&self, reported_turns: Option<u64>) -> Result<(), String> {
+        self.validate_with_tool_limit(reported_turns, false)
+    }
+
+    fn validate_with_tool_limit(
+        &self,
+        reported_turns: Option<u64>,
+        enforce_tool_limit: bool,
+    ) -> Result<(), String> {
         if self.schema_version != 1 || self.clock != "CLOCK_MONOTONIC" {
             return Err("unsupported agent turn clock or schema".into());
         }
@@ -426,9 +439,10 @@ impl Boundaries {
                 || turn.start_ns == 0
                 || turn.end_ns <= turn.start_ns
                 || turn.start_ns < previous_end
-                || turn
-                    .tool_calls
-                    .is_some_and(|count| count > MAX_TOOLS_PER_TURN)
+                || (enforce_tool_limit
+                    && turn
+                        .tool_calls
+                        .is_some_and(|count| count > MAX_TOOLS_PER_TURN))
             {
                 return Err(
                     "agent turns must be ordered, nonoverlapping completed intervals".into(),
@@ -1167,6 +1181,104 @@ pub(crate) struct State {
     pub operations: Vec<SemanticOperation>,
     pub semantic_markers: Option<SemanticMarkers>,
     pub proxy_call_key: Option<[u8; 32]>,
+    pub replay_observation: Option<NativeReplayIdentity>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeReplayIdentity {
+    schema_version: u8,
+    agent: String,
+    completed_exchanges: u64,
+    overflow: bool,
+    assigned: Vec<NativeReplayAssignment>,
+    unassigned_count: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NativeReplayAssignment {
+    ordinal: u64,
+    semantic_operation: String,
+    turn: u64,
+}
+
+impl NativeReplayIdentity {
+    pub(crate) fn valid(&self) -> bool {
+        self.schema_version == 1
+            && matches!(self.agent.as_str(), "pi" | "opencode")
+            && self.completed_exchanges <= 65_536
+            && self.assigned.len() <= 64
+            && (!self.overflow || self.assigned.is_empty())
+            && self.unassigned_count
+                == self
+                    .completed_exchanges
+                    .saturating_sub(self.assigned.len() as u64)
+            && self.assigned.iter().all(|item| {
+                item.ordinal < self.completed_exchanges
+                    && item.turn > 0
+                    && !item.semantic_operation.is_empty()
+                    && item.semantic_operation.len() <= 128
+                    && item
+                        .semantic_operation
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+            && self
+                .assigned
+                .iter()
+                .map(|item| item.ordinal)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == self.assigned.len()
+            && self
+                .assigned
+                .iter()
+                .map(|item| &item.semantic_operation)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == self.assigned.len()
+    }
+}
+
+pub(crate) fn validate_native_replay_identity_document(
+    document: &serde_json::Value,
+) -> Result<(), String> {
+    let Some(value) = document.get("native_replay_observation") else {
+        return Ok(());
+    };
+    let identity: NativeReplayIdentity =
+        serde_json::from_value(value.clone()).map_err(|_| "malformed replay identity")?;
+    if !identity.valid() {
+        return Err("invalid replay identity bounds or duplicates".into());
+    }
+    let operations = document
+        .get("semantic_operations")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("replay identity lacks semantic operations")?;
+    for item in &identity.assigned {
+        let expected_source = match identity.agent.as_str() {
+            "pi" => PI_OPERATION_SOURCE,
+            "opencode" => OPENCODE_OPERATION_SOURCE,
+            _ => return Err("unknown replay identity agent".into()),
+        };
+        let matched = operations
+            .iter()
+            .filter(|operation| {
+                operation["id"] == item.semantic_operation
+                    && operation["turn"] == item.turn
+                    && operation["source"] == expected_source
+                    && !matches!(
+                        operation["kind"].as_str(),
+                        Some("agent.turn" | "model.response")
+                    )
+            })
+            .count();
+        if matched != 1 {
+            return Err("replay identity does not uniquely reference semantic operation".into());
+        }
+    }
+    Ok(())
 }
 
 /// Bounded adapter callback order. This does not synchronize kernel events.
@@ -1395,6 +1507,7 @@ pub(crate) fn publish(
     let semantic_operations = state.operations.clone();
     let semantic_markers = state.semantic_markers.clone();
     let proxy_call_key = state.proxy_call_key;
+    let replay_observation = state.replay_observation.clone();
     drop(state);
     let boundary_validation = raw_boundaries
         .as_ref()
@@ -1440,10 +1553,14 @@ pub(crate) fn publish(
         eprintln!("ASB: optional session timeline is invalid or could not be published");
     }
     validate_semantic_operations(&semantic_operations, &raw_boundaries)?;
-    let controller_execution_envelope = controller_execution_envelope(session, &raw_boundaries);
-    let attribution_envelope = controller_execution_envelope
-        .clone()
-        .or_else(|| raw_boundaries.edge_attribution_envelope.clone());
+    let execution = session.execution_window_document();
+    let controller_execution_envelope =
+        controller_execution_envelope_from_document(&execution, &raw_boundaries);
+    let attribution_envelope = recorded_attribution_envelope(
+        &execution,
+        &raw_boundaries,
+        controller_execution_envelope.clone(),
+    );
     let phase_boundaries =
         raw_boundaries.with_edge_attribution_envelope(attribution_envelope.clone());
     phase_boundaries.validate(reported)?;
@@ -1676,6 +1793,19 @@ pub(crate) fn publish(
                 assigned_proxy_observations.len(),
             )
         });
+    let replay_identity = replay_observation.as_ref().filter(|observation| {
+        observation.valid()
+            && observation.assigned.iter().all(|item| {
+                semantic_operations.iter().any(|operation| {
+                    operation.id == item.semantic_operation
+                        && operation.turn == item.turn
+                        && matches!(
+                            (observation.agent.as_str(), operation.source.as_str()),
+                            ("pi", PI_OPERATION_SOURCE) | ("opencode", OPENCODE_OPERATION_SOURCE)
+                        )
+                })
+            })
+    });
     let mut public_semantic_operations = semantic_operations.clone();
     for operation in &mut public_semantic_operations {
         operation.proxy_call_id_sha256 = None;
@@ -1688,24 +1818,132 @@ pub(crate) fn publish(
             .saturating_add(assigned_proxy_observations.len()),
     )
     .is_ok();
+    let mut document = serde_json::json!({
+        "schema_version":1,
+        "status":"partial",
+        "semantic_validation_version":1,
+        "semantic_operations":public_semantic_operations,
+        "observed_operations":observed_operations,
+        "observed_operation_pages":operation_pages,
+        "observed_source_version":1,
+        "observed_collector_order":collector_order,
+        "observed_source_classification":observed_source_classification,
+        "assigned_proxy_observations":assigned_proxy_observations,
+        "unassigned_proxy_observations":proxy_observations,
+        "proxy_join_diagnostics":proxy_join_diagnostics,
+        "limitations":"Semantic operations are emitted only by an adapter. A provider-cassette observation is linked to a current-turn tool result only by a unique matching keyed call-ID digest on both sides; ambiguous or absent identities remain unassigned. This establishes identity correspondence, not that replay-time provider delivery caused the tool result: native replay may supply it independently. Observed operation records identify their collector event within this capture; the link does not establish causal ownership, capture completeness, or correctness of every source field. Source classification applies to the overall source subset. This document does not establish intent, completeness, isolation, or task correctness.",
+    });
+    attach_optional_replay_identity(
+        &mut document,
+        replay_identity,
+        semantic_operations
+            .len()
+            .saturating_add(observed_operations.len())
+            .saturating_add(proxy_observations.len())
+            .saturating_add(assigned_proxy_observations.len()),
+    );
     publish_operation_document(
         &session.dir.join("operation-events.json"),
         within_record_limit,
-        &serde_json::json!({
-            "schema_version":1,
-            "status":"partial",
-            "semantic_operations":public_semantic_operations,
-            "observed_operations":observed_operations,
-            "observed_operation_pages":operation_pages,
-            "observed_source_version":1,
-            "observed_collector_order":collector_order,
-            "observed_source_classification":observed_source_classification,
-            "assigned_proxy_observations":assigned_proxy_observations,
-            "unassigned_proxy_observations":proxy_observations,
-            "proxy_join_diagnostics":proxy_join_diagnostics,
-            "limitations":"Semantic operations are emitted only by an adapter. A provider-cassette observation is linked to a current-turn tool result only by a unique matching keyed call-ID digest on both sides; ambiguous or absent identities remain unassigned. This establishes identity correspondence, not that replay-time provider delivery caused the tool result: native replay may supply it independently. Observed operation records identify their collector event within this capture; the link does not establish causal ownership, capture completeness, or correctness of every source field. Source classification applies to the overall source subset. This document does not establish intent, completeness, isolation, or task correctness.",
-        }),
+        &document,
     )
+}
+
+fn attach_optional_replay_identity(
+    document: &mut serde_json::Value,
+    identity: Option<&NativeReplayIdentity>,
+    existing_records: usize,
+) {
+    let Some(identity) = identity else {
+        return;
+    };
+    if existing_records.saturating_add(identity.assigned.len()) > MAX_OPERATION_DOCUMENT_RECORDS {
+        return;
+    }
+    let Ok(value) = serde_json::to_value(identity) else {
+        return;
+    };
+    let Some(object) = document.as_object_mut() else {
+        return;
+    };
+    object.insert("native_replay_observation".into(), value);
+    if crate::evidence::json_bytes(document)
+        .map_or(true, |bytes| bytes.len() > MAX_OPERATION_DOCUMENT_BYTES)
+    {
+        document
+            .as_object_mut()
+            .expect("operation document")
+            .remove("native_replay_observation");
+    }
+}
+
+pub(crate) fn correlate_native_replay_operations(
+    semantic: &[SemanticOperation],
+    observation: &crate::agents::auxiliary::ReplayObservation,
+    key_available: bool,
+) -> NativeReplayIdentity {
+    let source = match observation.agent.as_str() {
+        "pi" => PI_OPERATION_SOURCE,
+        "opencode" => OPENCODE_OPERATION_SOURCE,
+        _ => "",
+    };
+    let mut semantic_by_digest = std::collections::BTreeMap::<&str, Vec<&SemanticOperation>>::new();
+    let semantic_missing = semantic.iter().any(|operation| {
+        operation.source == source
+            && !matches!(operation.kind.as_str(), "agent.turn" | "model.response")
+            && operation.proxy_call_id_sha256.is_none()
+    });
+    for operation in semantic
+        .iter()
+        .filter(|operation| operation.source == source)
+    {
+        if let Some(digest) = operation.proxy_call_id_sha256.as_deref() {
+            semantic_by_digest
+                .entry(digest)
+                .or_default()
+                .push(operation);
+        }
+    }
+    let mut receipt_counts = std::collections::BTreeMap::<&str, usize>::new();
+    for entry in &observation.entries {
+        if let Some(digest) = entry.digest.as_deref() {
+            *receipt_counts.entry(digest).or_default() += 1;
+        }
+    }
+    let assigned = observation
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let digest = entry.digest.as_deref()?;
+            if !key_available
+                || observation.overflow
+                || semantic_missing
+                || observation
+                    .entries
+                    .iter()
+                    .any(|entry| entry.digest.is_none())
+                || receipt_counts.get(digest) != Some(&1)
+            {
+                return None;
+            }
+            let operations = semantic_by_digest.get(digest)?;
+            (operations.len() == 1).then(|| NativeReplayAssignment {
+                ordinal: entry.ordinal,
+                semantic_operation: operations[0].id.clone(),
+                turn: operations[0].turn,
+            })
+        })
+        .collect::<Vec<_>>();
+    NativeReplayIdentity {
+        schema_version: 1,
+        agent: observation.agent.clone(),
+        completed_exchanges: observation.completed_exchanges,
+        overflow: observation.overflow,
+        unassigned_count: observation
+            .completed_exchanges
+            .saturating_sub(assigned.len() as u64),
+        assigned,
+    }
 }
 
 #[derive(Serialize)]
@@ -2028,16 +2266,18 @@ fn validate_event_partition(
     Ok(())
 }
 
-/// The controller records this exact owned-agent phase before spawning the
-/// command and immediately after capture completes, before collector teardown.
-/// Its clock is the host kernel monotonic clock, so normalize it into the
-/// adapter's proven time namespace before using it for attribution.
-fn controller_execution_envelope(
-    session: &super::Session,
+/// Preserve historical adapter fallback while excluding narrower Pi activity
+/// from new isolated receipts that do not establish full execution edges.
+pub(crate) fn recorded_attribution_envelope(
+    execution: &serde_json::Value,
     boundaries: &Boundaries,
+    controller: Option<EdgeAttributionEnvelope>,
 ) -> Option<EdgeAttributionEnvelope> {
-    let document = session.execution_window_document();
-    controller_execution_envelope_from_document(&document, boundaries)
+    if execution["scope"] == "controller-post-resume-observation-v1" {
+        controller
+    } else {
+        controller.or_else(|| boundaries.edge_attribution_envelope.clone())
+    }
 }
 
 pub(crate) fn controller_execution_envelope_from_document(
@@ -2078,17 +2318,48 @@ pub(crate) fn controller_execution_envelope_from_document(
 fn controller_execution_bounds(
     document: &serde_json::Value,
 ) -> Option<(u64, u64, MonotonicClockEvidence)> {
-    let field = |name| document.get(name).and_then(serde_json::Value::as_u64);
     if document.get("schema_version")?.as_u64() != Some(1)
-        || document.get("status")?.as_str() != Some("observed")
-        || document.get("scope")?.as_str() != Some("controller-observed-execution-phase")
         || document.get("clock")?.as_str() != Some("CLOCK_MONOTONIC")
-        || !document.get("root")?.is_null()
-        || document.get("live_observations")?.as_u64()? != 0
     {
         return None;
     }
-    let (start, end) = (field("release_bound_ns")?, field("exit_bound_ns")?);
+    let (start, end) = if let Some(phase) = document.get("controller_phase") {
+        if document.get("status")?.as_str() != Some("observed")
+            || document.get("scope")?.as_str() != Some("verified-native-agent-principal-lifetime")
+            || document.get("root")?.get("pid")?.as_u64()? == 0
+            || document.get("root")?.get("start_time_ticks")?.as_u64()? == 0
+            || document.get("live_observations")?.as_u64()? < 2
+            || phase.get("schema_version")?.as_u64() != Some(1)
+            || phase.get("scope")?.as_str() != Some("controller-observed-execution-phase")
+            || phase.get("clock")?.as_str() != Some("CLOCK_MONOTONIC")
+        {
+            return None;
+        }
+        let start = phase.get("start_ns")?.as_u64()?;
+        let end = phase.get("end_ns")?.as_u64()?;
+        let release = document.get("release_bound_ns")?.as_u64()?;
+        let first = document.get("start_bound_ns")?.as_u64()?;
+        let last = document.get("end_bound_ns")?.as_u64()?;
+        let exit = document.get("exit_bound_ns")?.as_u64()?;
+        if !(start <= release && release <= first && first < last && last <= exit && exit <= end) {
+            return None;
+        }
+        (start, end)
+    } else {
+        // Historical container receipts carried the controller phase as their
+        // primary window. Native principal bounds are not equivalent.
+        if document.get("status")?.as_str() != Some("observed")
+            || document.get("scope")?.as_str() != Some("controller-observed-execution-phase")
+            || !document.get("root")?.is_null()
+            || document.get("live_observations")?.as_u64()? != 0
+        {
+            return None;
+        }
+        (
+            document.get("release_bound_ns")?.as_u64()?,
+            document.get("exit_bound_ns")?.as_u64()?,
+        )
+    };
     let begin = serde_json::from_value(document.get("phase_clock_begin")?.clone()).ok()?;
     let finish = serde_json::from_value(document.get("phase_clock_end")?.clone()).ok()?;
     (end > start && begin == finish).then_some((start, end, begin))
@@ -2101,6 +2372,184 @@ fn offset_ns(evidence: &MonotonicClockEvidence) -> Option<i128> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn optional_replay_identity_never_displaces_operation_document_limits() {
+        use super::*;
+        let identity = NativeReplayIdentity {
+            schema_version: 1,
+            agent: "pi".into(),
+            completed_exchanges: 1,
+            overflow: false,
+            assigned: vec![NativeReplayAssignment {
+                ordinal: 0,
+                semantic_operation: "turn-1-tool-1".into(),
+                turn: 1,
+            }],
+            unassigned_count: 0,
+        };
+        let mut record_limit = serde_json::json!({"status":"partial"});
+        let expected = record_limit.clone();
+        attach_optional_replay_identity(
+            &mut record_limit,
+            Some(&identity),
+            MAX_OPERATION_DOCUMENT_RECORDS,
+        );
+        assert_eq!(record_limit, expected);
+        let mut byte_limit = serde_json::json!({"status":"partial","payload":"x".repeat(MAX_OPERATION_DOCUMENT_BYTES - 64)});
+        let expected = byte_limit.clone();
+        assert!(
+            crate::evidence::json_bytes(&byte_limit).unwrap().len() <= MAX_OPERATION_DOCUMENT_BYTES
+        );
+        attach_optional_replay_identity(&mut byte_limit, Some(&identity), 0);
+        assert_eq!(byte_limit, expected);
+        let mut room = serde_json::json!({"status":"partial"});
+        attach_optional_replay_identity(&mut room, Some(&identity), 0);
+        assert_eq!(room["native_replay_observation"]["assigned"][0]["turn"], 1);
+    }
+
+    #[test]
+    fn replay_identity_rejects_tampered_persisted_relationships() {
+        use super::*;
+        let valid = serde_json::json!({"semantic_operations":[{"id":"turn-1-tool-1","turn":1,"source":PI_OPERATION_SOURCE,"kind":"tool.call"}],
+            "native_replay_observation":{"schema_version":1,"agent":"pi","completed_exchanges":1,"overflow":false,"assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-1","turn":1}],"unassigned_count":0}});
+        assert!(validate_native_replay_identity_document(&valid).is_ok());
+        let mut legacy = valid.clone();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("native_replay_observation");
+        assert!(validate_native_replay_identity_document(&legacy).is_ok());
+        for (field, replacement) in [
+            ("ordinal", serde_json::json!(1)),
+            ("turn", serde_json::json!(2)),
+            ("semantic_operation", serde_json::json!("other")),
+        ] {
+            let mut bad = valid.clone();
+            bad["native_replay_observation"]["assigned"][0][field] = replacement;
+            assert!(validate_native_replay_identity_document(&bad).is_err());
+        }
+        let mut wrong_agent = valid.clone();
+        wrong_agent["native_replay_observation"]["agent"] = serde_json::json!("opencode");
+        assert!(validate_native_replay_identity_document(&wrong_agent).is_err());
+        let mut duplicate = valid.clone();
+        duplicate["semantic_operations"]
+            .as_array_mut()
+            .unwrap()
+            .push(valid["semantic_operations"][0].clone());
+        assert!(validate_native_replay_identity_document(&duplicate).is_err());
+        let mut raw = valid.clone();
+        raw["native_replay_observation"]["digest"] = serde_json::json!("secret");
+        assert!(validate_native_replay_identity_document(&raw).is_err());
+    }
+    #[test]
+    fn replay_identity_is_unique_attempt_local_and_private_for_both_adapters() {
+        use super::{
+            OPENCODE_OPERATION_SOURCE, PI_OPERATION_SOURCE, SemanticOperation,
+            correlate_native_replay_operations,
+        };
+        use crate::agents::auxiliary::{ReplayExchange, ReplayObservation};
+        for (agent, source) in [
+            ("pi", PI_OPERATION_SOURCE),
+            ("opencode", OPENCODE_OPERATION_SOURCE),
+        ] {
+            let digest = "ab".repeat(32);
+            let operation = SemanticOperation {
+                id: "turn-1-tool-1".into(),
+                turn: 1,
+                parent: Some("turn-1".into()),
+                kind: "tool.call".into(),
+                source: source.into(),
+                proxy_call_id_sha256: Some(digest.clone()),
+            };
+            let mut receipt = ReplayObservation {
+                schema_version: 2,
+                agent: agent.into(),
+                completed_exchanges: 1,
+                overflow: false,
+                entries: vec![ReplayExchange {
+                    ordinal: 0,
+                    digest: Some(digest.clone()),
+                }],
+            };
+            let joined = correlate_native_replay_operations(
+                std::slice::from_ref(&operation),
+                &receipt,
+                true,
+            );
+            assert_eq!(joined.assigned.len(), 1);
+            assert_eq!(joined.unassigned_count, 0);
+            assert!(!serde_json::to_string(&joined).unwrap().contains(&digest));
+            assert!(
+                correlate_native_replay_operations(
+                    std::slice::from_ref(&operation),
+                    &receipt,
+                    false
+                )
+                .assigned
+                .is_empty()
+            );
+            assert!(
+                correlate_native_replay_operations(
+                    &[operation.clone(), operation.clone()],
+                    &receipt,
+                    true
+                )
+                .assigned
+                .is_empty()
+            );
+            receipt.completed_exchanges = 2;
+            receipt.entries.push(ReplayExchange {
+                ordinal: 1,
+                digest: Some(digest.clone()),
+            });
+            assert!(
+                correlate_native_replay_operations(
+                    std::slice::from_ref(&operation),
+                    &receipt,
+                    true
+                )
+                .assigned
+                .is_empty()
+            );
+            receipt.entries[1].digest = None;
+            assert!(
+                correlate_native_replay_operations(
+                    std::slice::from_ref(&operation),
+                    &receipt,
+                    true
+                )
+                .assigned
+                .is_empty()
+            );
+            receipt.entries.pop();
+            receipt.completed_exchanges = 1;
+            let mut missing = operation.clone();
+            missing.id = "turn-1-tool-2".into();
+            missing.proxy_call_id_sha256 = None;
+            assert!(
+                correlate_native_replay_operations(&[operation.clone(), missing], &receipt, true)
+                    .assigned
+                    .is_empty()
+            );
+            receipt.overflow = true;
+            assert!(
+                correlate_native_replay_operations(
+                    std::slice::from_ref(&operation),
+                    &receipt,
+                    true
+                )
+                .assigned
+                .is_empty()
+            );
+            receipt.overflow = false;
+            receipt.entries[0].digest = Some("cd".repeat(32));
+            assert!(
+                correlate_native_replay_operations(&[operation], &receipt, true)
+                    .assigned
+                    .is_empty()
+            );
+        }
+    }
     #[test]
     fn optional_marker_publication_failure_does_not_fail_turn_reporting() {
         use super::*;
@@ -2502,6 +2951,49 @@ mod tests {
     }
 
     #[test]
+    fn publisher_does_not_promote_pi_envelope_for_unavailable_isolated_phase() {
+        use crate::collectors::LifecycleEvent;
+        for failed in [false, true] {
+            let dir = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-isolated-pi-publication-",
+            )
+            .unwrap();
+            let mut session =
+                super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+            session.mark_isolated_post_resume();
+            if failed {
+                session.event(LifecycleEvent::AgentExecuteBegin).unwrap();
+                session.event(LifecycleEvent::AgentWaitFailed).unwrap();
+            }
+            let mut turns = boundaries();
+            turns.edge_attribution_envelope = Some(EdgeAttributionEnvelope {
+                source: "pi-extension-active-phase-v1".into(),
+                start_ns: 5,
+                end_ns: 35,
+            });
+            session.state::<State>().borrow_mut().boundaries = Some(turns);
+            let execution = session.execution_window_document();
+            assert_eq!(execution["status"], "unavailable");
+            assert_eq!(execution["scope"], "controller-post-resume-observation-v1");
+            publish(&mut session, Some(2), &[]).unwrap();
+            let published: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("turn-measurements.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                published["adapter_edge_attribution_envelope"]["source"],
+                "pi-extension-active-phase-v1"
+            );
+            assert!(published["controller_execution_envelope"].is_null());
+            assert!(published["attribution_edge_envelope"].is_null());
+            assert_eq!(published["phase_enriched_turns"][0]["start_ns"], 10);
+            assert_eq!(published["phase_enriched_turns"][1]["end_ns"], 30);
+            drop(session);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn observed_sources_accept_empty_collectors_without_inventing_events() {
         let operations = serde_json::json!({"observed_source_version":1,"observed_collector_order":["empty"],"observed_operations":[],"observed_operation_pages":null});
         let turns =
@@ -2630,6 +3122,128 @@ mod tests {
         assert!(!text.contains(&"2a".repeat(32)));
         assert!(!text.contains("private-call-alpha"));
         assert!(!text.contains("private-call-beta"));
+    }
+
+    #[test]
+    fn replay_receipt_guest_json_to_published_operation_document_is_private() {
+        use crate::agents::auxiliary::{ReplayExchange, ReplayObservation};
+        for (agent, source) in [
+            ("pi", PI_OPERATION_SOURCE),
+            ("opencode", OPENCODE_OPERATION_SOURCE),
+        ] {
+            let dir = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-replay-identity-publish-",
+            )
+            .unwrap();
+            let mut session =
+                super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+            let key = [42; 32];
+            let call_id = "private-replay-call";
+            let digest = proxy_call_hmac(&key, call_id.as_bytes());
+            let receipt = ReplayObservation {
+                schema_version: 2,
+                agent: agent.into(),
+                completed_exchanges: 1,
+                overflow: false,
+                entries: vec![ReplayExchange {
+                    ordinal: 0,
+                    digest: Some(digest.clone()),
+                }],
+            };
+            #[derive(serde::Deserialize)]
+            struct GuestEnvelope {
+                #[serde(
+                    default,
+                    deserialize_with = "crate::agents::driver::optional_replay_observation"
+                )]
+                replay_observation: Option<NativeReplayIdentity>,
+            }
+            let semantic = vec![SemanticOperation {
+                id: "turn-1-tool-1".into(),
+                turn: 1,
+                parent: Some("turn-1".into()),
+                kind: "tool.call".into(),
+                source: source.into(),
+                proxy_call_id_sha256: Some(digest.clone()),
+            }];
+            let identity = correlate_native_replay_operations(&semantic, &receipt, true);
+            let guest: GuestEnvelope = serde_json::from_slice(
+                &serde_json::to_vec(&serde_json::json!({"replay_observation":identity})).unwrap(),
+            )
+            .unwrap();
+            {
+                let state = session.state::<State>();
+                let mut state = state.borrow_mut();
+                let mut raw = boundaries();
+                raw.turns[0].tool_calls = Some(1);
+                raw.turns[1].tool_calls = Some(0);
+                state.boundaries = Some(raw);
+                state.operations = vec![
+                    SemanticOperation {
+                        id: "turn-1".into(),
+                        turn: 1,
+                        parent: None,
+                        kind: "agent.turn".into(),
+                        source: source.into(),
+                        proxy_call_id_sha256: None,
+                    },
+                    SemanticOperation {
+                        id: "turn-1-model".into(),
+                        turn: 1,
+                        parent: Some("turn-1".into()),
+                        kind: "model.response".into(),
+                        source: source.into(),
+                        proxy_call_id_sha256: None,
+                    },
+                    SemanticOperation {
+                        id: "turn-1-tool-1".into(),
+                        turn: 1,
+                        parent: Some("turn-1".into()),
+                        kind: "tool.call".into(),
+                        source: source.into(),
+                        proxy_call_id_sha256: Some(digest.clone()),
+                    },
+                    SemanticOperation {
+                        id: "turn-2".into(),
+                        turn: 2,
+                        parent: None,
+                        kind: "agent.turn".into(),
+                        source: source.into(),
+                        proxy_call_id_sha256: None,
+                    },
+                    SemanticOperation {
+                        id: "turn-2-model".into(),
+                        turn: 2,
+                        parent: Some("turn-2".into()),
+                        kind: "model.response".into(),
+                        source: source.into(),
+                        proxy_call_id_sha256: None,
+                    },
+                ];
+                state.proxy_call_key = Some(key);
+                state.replay_observation = guest.replay_observation;
+            }
+            publish(&mut session, Some(2), &[]).unwrap();
+            let text = std::fs::read_to_string(dir.join("operation-events.json")).unwrap();
+            let output: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                output["native_replay_observation"]["assigned"][0]["ordinal"],
+                0
+            );
+            assert_eq!(
+                output["native_replay_observation"]["assigned"][0]["semantic_operation"],
+                "turn-1-tool-1"
+            );
+            assert_eq!(
+                output["native_replay_observation"]["assigned"][0]["turn"],
+                1
+            );
+            assert!(!text.contains(call_id));
+            assert!(!text.contains(&digest));
+            assert!(!text.contains(&"2a".repeat(32)));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -3131,6 +3745,29 @@ mod tests {
         let receipt = controller_receipt(5, 35, &controller);
         assert!(controller_execution_envelope_from_document(&receipt, &value).is_some());
 
+        // A post-resume observation is not a release-to-exit envelope, even
+        // if its times happen to enclose all recorded logical turns.
+        let mut partial = receipt.clone();
+        partial["scope"] = serde_json::json!("controller-post-resume-observation-v1");
+        partial["start_bound_ns"] = serde_json::json!(5);
+        partial["end_bound_ns"] = serde_json::json!(35);
+        partial["release_bound_ns"] = serde_json::Value::Null;
+        assert!(controller_execution_envelope_from_document(&partial, &value).is_none());
+        partial["release_bound_ns"] = serde_json::json!(5);
+        assert!(controller_execution_envelope_from_document(&partial, &value).is_none());
+
+        value.edge_attribution_envelope = Some(EdgeAttributionEnvelope {
+            source: "pi-extension-active-phase-v1".into(),
+            start_ns: 5,
+            end_ns: 35,
+        });
+        assert!(recorded_attribution_envelope(&partial, &value, None).is_none());
+        assert_eq!(
+            recorded_attribution_envelope(&receipt, &value, None),
+            value.edge_attribution_envelope
+        );
+        value.edge_attribution_envelope = None;
+
         value.edge_attribution_envelope = Some(EdgeAttributionEnvelope {
             source: "pi-extension-active-phase-v1".into(),
             start_ns: 4,
@@ -3166,6 +3803,88 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn native_controller_phase_is_distinct_and_optional() {
+        let boot = boot_domain_from("12345678-1234-1234-1234-123456789abc").unwrap();
+        let witness = MonotonicClockEvidence {
+            boot_domain: boot.clone(),
+            offset_seconds: 0,
+            offset_nanos: 0,
+        };
+        let mut turns = boundaries();
+        turns.kernel_monotonic_boot_domain = Some(boot);
+        turns.kernel_monotonic_offset_seconds = Some(0);
+        turns.kernel_monotonic_offset_nanos = Some(0);
+        let mut native = controller_receipt(1, 100, &witness);
+        native["scope"] = serde_json::json!("verified-native-agent-principal-lifetime");
+        native["root"] = serde_json::json!({"pid":1,"start_time_ticks":1});
+        native["live_observations"] = serde_json::json!(2);
+        native["release_bound_ns"] = serde_json::json!(6);
+        native["start_bound_ns"] = serde_json::json!(7);
+        native["end_bound_ns"] = serde_json::json!(32);
+        native["exit_bound_ns"] = serde_json::json!(34);
+        // Historical native-principal bounds do not establish controller phase.
+        assert!(controller_execution_envelope_from_document(&native, &turns).is_none());
+        native["controller_phase"] = serde_json::json!({
+            "schema_version":1,"scope":"controller-observed-execution-phase",
+            "clock":"CLOCK_MONOTONIC","start_ns":5,"end_ns":35
+        });
+        let envelope = controller_execution_envelope_from_document(&native, &turns).unwrap();
+        assert_eq!((envelope.start_ns, envelope.end_ns), (5, 35));
+        let timeline = ContextTimeline::new(&turns, Some(envelope)).unwrap();
+        assert_eq!(
+            timeline.classify(&turns.clock_domain, 6, 9).phase,
+            "startup"
+        );
+        assert_eq!(
+            timeline.classify(&turns.clock_domain, 31, 34).phase,
+            "teardown"
+        );
+        assert_eq!(
+            timeline.classify(&turns.clock_domain, 36, 37).phase,
+            "outside-execution"
+        );
+
+        for (field, value) in [
+            ("schema_version", serde_json::json!(2)),
+            (
+                "scope",
+                serde_json::json!("verified-native-agent-principal-lifetime"),
+            ),
+            ("clock", serde_json::json!("CLOCK_REALTIME")),
+            ("start_ns", serde_json::json!(11)),
+            ("end_ns", serde_json::json!(29)),
+        ] {
+            let mut invalid = native.clone();
+            invalid["controller_phase"][field] = value;
+            assert!(controller_execution_envelope_from_document(&invalid, &turns).is_none());
+        }
+        for (field, value) in [
+            ("release_bound_ns", serde_json::json!(4)),
+            ("start_bound_ns", serde_json::json!(5)),
+            ("end_bound_ns", serde_json::json!(7)),
+            ("exit_bound_ns", serde_json::json!(31)),
+            ("exit_bound_ns", serde_json::json!(36)),
+        ] {
+            let mut invalid = native.clone();
+            invalid[field] = value;
+            assert!(controller_execution_envelope_from_document(&invalid, &turns).is_none());
+        }
+        let mut mismatch = native;
+        mismatch["phase_clock_end"]["offset_nanos"] = serde_json::json!(1);
+        assert!(controller_execution_envelope_from_document(&mismatch, &turns).is_none());
+        mismatch["phase_clock_end"] = serde_json::json!(witness);
+        for (field, value) in [
+            ("status", serde_json::json!("unavailable")),
+            ("root", serde_json::Value::Null),
+            ("live_observations", serde_json::json!(1)),
+        ] {
+            let mut invalid = mismatch.clone();
+            invalid[field] = value;
+            assert!(controller_execution_envelope_from_document(&invalid, &turns).is_none());
+        }
     }
 
     #[test]

@@ -68,6 +68,7 @@ pub(super) struct Stream {
     pub forks: Vec<Fork>,
     pub receipts: BTreeMap<u16, u8>,
     pub losses: [u64; 5],
+    pub terminal_ring_poll_zero: Option<bool>,
     pub total_events: u64,
     pub hook_counts: BTreeMap<u16, u64>,
 }
@@ -111,7 +112,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     }
     let version = number(prefix, 4, 2);
     if number(prefix, 0, 4) != 0x4153_4c4c
-        || !matches!(version, 4..=7)
+        || !matches!(version, 4..=8)
         || number(prefix, 6, 2) != 1
         || number(prefix, 8, 4) != HEADER as u64
         || number(prefix, 12, 4) != 0
@@ -135,18 +136,18 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
             || number(frame, 16, 8) != (i + 2) as u64
             || number(frame, 24, 8) == 0
             || number(frame, HEADER, 2) != i as u64
-            || if version == 7 {
+            || if version == 8 {
                 !matches!(frame[HEADER + 2], 1..=3)
             } else {
                 frame[HEADER + 2] != 1
             }
-            || (version == 7 && i == 0 && frame[HEADER + 2] != 2)
+            || (version == 8 && i == 0 && frame[HEADER + 2] != 2)
             || frame[HEADER + 3..HEADER + 8] != [0; 5]
         {
             return Err(format!("AppArmor hook/audit receipt {i} is not attached"));
         }
     }
-    if version == 7 && !(1..82).any(|i| prefix[HEADER + i * (HEADER + 8) + HEADER + 2] == 1) {
+    if version == 8 && !(1..82).any(|i| prefix[HEADER + i * (HEADER + 8) + HEADER + 2] == 1) {
         return Err("no compatible AppArmor hooks were attached".into());
     }
     Ok(true)
@@ -183,6 +184,7 @@ pub(super) fn decode_reader_events(
     let mut events = Vec::new();
     let mut forks = Vec::new();
     let mut losses = None;
+    let mut terminal_ring_poll_zero = None;
     let mut total_events = 0u64;
     let mut hook_counts = BTreeMap::<u16, u64>::new();
     loop {
@@ -209,7 +211,7 @@ pub(super) fn decode_reader_events(
                 (kind, length),
                 (1, 32) | (2, 120) | (2, 672) | (3, 80) | (4, 40) | (5, 88)
             ),
-            6 | 7 => matches!(
+            6 | 7 | 8 => matches!(
                 (kind, length),
                 (1, 32) | (2, 128) | (2, 680) | (3, 80) | (4, 40) | (5, 88)
             ),
@@ -244,12 +246,12 @@ pub(super) fn decode_reader_events(
                 let id = number(body, 0, 2) as u16;
                 if id > HOOKS
                     || id as u64 != sequence - 2
-                    || if frame_version == 7 {
+                    || if frame_version == 8 {
                         !matches!(body[2], 1..=3)
                     } else {
                         body[2] != 1
                     }
-                    || (frame_version == 7 && id == 0 && body[2] != 2)
+                    || (frame_version == 8 && id == 0 && body[2] != 2)
                     || body[3..8] != [0; 5]
                     || receipts.insert(id, body[2]).is_some()
                 {
@@ -268,14 +270,14 @@ pub(super) fn decode_reader_events(
                     || (id == 0
                         && length
                             != match frame_version {
-                                6 | 7 => 680,
+                                6 | 7 | 8 => 680,
                                 5 => 672,
                                 _ => 664,
                             })
                     || (id != 0 && frame_version == 5 && length != 120)
                     || (id != 0 && frame_version >= 6 && length != 128)
                     || receipts.get(&id) != Some(&1)
-                    || (frame_version == 7 && (id == 0 || flags & 4 == 0))
+                    || (frame_version == 8 && (id == 0 || flags & 4 == 0))
                     || operation != u16::from(id == 0)
                     || flags & !63 != 0
                     || (id != 0 && flags & 51 != 0)
@@ -356,7 +358,7 @@ pub(super) fn decode_reader_events(
                     exit_ns,
                     operation,
                     flags,
-                    unqualified_return: frame_version == 7,
+                    unqualified_return: frame_version == 8,
                     values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
                     audit_op,
                     audit_name,
@@ -402,14 +404,20 @@ pub(super) fn decode_reader_events(
                 forks.push(fork);
             }
             3 if sequence > 83 && losses.is_none() => {
-                if number(body, 40, 8) != 0 {
-                    return Err("reserved AppArmor loss counter is nonzero".into());
-                }
+                terminal_ring_poll_zero = match (frame_version, number(body, 40, 8)) {
+                    (4..=6, 0) => None,
+                    (7 | 8, 1) => Some(true),
+                    (7 | 8, 2) => Some(false),
+                    _ => return Err("invalid AppArmor terminal ring poll receipt".into()),
+                };
                 let counters: [u64; 5] = std::array::from_fn(|i| number(body, i * 8, 8));
                 if counters.iter().any(|value| *value != 0) {
                     return Err(format!(
                         "AppArmor transport or lifecycle losses: {counters:?}"
                     ));
+                }
+                if terminal_ring_poll_zero == Some(false) {
+                    return Err("AppArmor terminal ring poll did not complete".into());
                 }
                 losses = Some(counters);
             }
@@ -422,7 +430,7 @@ pub(super) fn decode_reader_events(
     }
     if receipts.len() != 82
         || losses.is_none()
-        || (version == Some(7) && !receipts.iter().any(|(id, status)| *id != 0 && *status == 1))
+        || (version == Some(8) && !receipts.iter().any(|(id, status)| *id != 0 && *status == 1))
     {
         return Err("AppArmor stream lacks complete receipts/final integrity".into());
     }
@@ -432,6 +440,7 @@ pub(super) fn decode_reader_events(
         forks,
         receipts,
         losses: losses.unwrap(),
+        terminal_ring_poll_zero,
         total_events,
         hook_counts,
     })
@@ -529,7 +538,9 @@ mod tests {
 
     #[test]
     fn partial_receipts_require_attached_hooks_and_qualified_events() {
-        let mut bytes = complete_version(7);
+        let mut bytes = complete_version(8);
+        let outcome = bytes.len() - 8;
+        bytes[outcome] = 1;
         for id in 0..82 {
             bytes[HEADER + id * (HEADER + 8) + HEADER + 2] = 2;
         }
@@ -553,14 +564,46 @@ mod tests {
         event[42..44].copy_from_slice(&4u16.to_le_bytes());
         event[80..88].copy_from_slice(&123u64.to_le_bytes());
         event[88..96].copy_from_slice(&100u64.to_le_bytes());
-        bytes.extend(versioned_frame(7, 2, 84, &event));
-        bytes.extend(versioned_frame(7, 3, 85, &[0; 48]));
+        bytes.extend(versioned_frame(8, 2, 84, &event));
+        let mut final_body = [0; 48];
+        final_body[40] = 1;
+        bytes.extend(versioned_frame(8, 3, 85, &final_body));
         assert_eq!(decode(&bytes).unwrap().total_events, 1);
         let event_start = bytes.len() - 80 - 128;
         bytes[event_start + HEADER] = 2;
         assert!(decode(&bytes).is_err());
         bytes[event_start + HEADER] = 1;
         bytes[event_start + HEADER + 42] = 0;
+        assert!(decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn terminal_ring_poll_is_versioned_and_never_accepts_failure_as_empty() {
+        for version in 4..=6 {
+            assert_eq!(
+                decode(&complete_version(version))
+                    .unwrap()
+                    .terminal_ring_poll_zero,
+                None
+            );
+        }
+        let mut bytes = complete_version(7);
+        let outcome = bytes.len() - 8;
+        assert!(decode(&bytes).is_err());
+        bytes[outcome] = 1;
+        assert_eq!(decode(&bytes).unwrap().terminal_ring_poll_zero, Some(true));
+        assert!(ready(&bytes).unwrap());
+        bytes.extend(versioned_frame(7, 3, 85, &[0; 48]));
+        assert!(decode(&bytes).is_err());
+        bytes.truncate(bytes.len() - 80);
+        bytes[outcome] = 2;
+        assert!(decode(&bytes).is_err());
+        bytes[outcome] = 3;
+        assert!(decode(&bytes).is_err());
+        bytes[outcome] = 1;
+        bytes[outcome - 8] = 1;
+        assert!(decode(&bytes).is_err());
+        bytes.truncate(bytes.len() - 1);
         assert!(decode(&bytes).is_err());
     }
 

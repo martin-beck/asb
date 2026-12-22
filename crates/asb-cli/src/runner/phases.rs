@@ -403,6 +403,18 @@ impl SettledAttempt {
                 .semantic_markers = markers;
         }
     }
+
+    pub fn retain_replay_observation(
+        &mut self,
+        observation: Option<crate::measurements::turns::NativeReplayIdentity>,
+    ) {
+        if let Some(session) = self.prepared.measurements.as_mut() {
+            session
+                .state::<measurements::turns::State>()
+                .borrow_mut()
+                .replay_observation = observation;
+        }
+    }
     /// Finalize the requested native capsule before evaluator and workload
     /// cleanup can alter the agent's workspace. Capture publishes immutable
     /// effects; replay applies only the recorded declared effects.

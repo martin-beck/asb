@@ -360,6 +360,7 @@ mod tests {
                 tool_mode: None,
                 native_snapshot_replay: false,
                 verify_initial_material: false,
+                admission_idle_deadline: None,
                 budgets: Default::default(),
                 on_allocation: Some(&refused),
                 workload: &fixture.reference.workload,

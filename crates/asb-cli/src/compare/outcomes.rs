@@ -790,6 +790,46 @@ mod tests {
     }
 
     #[test]
+    fn collector_failure_keeps_workload_grade_consistent_with_summary_and_compare() {
+        let fixture = Fixture::new("swe-bench", 2);
+        let summary_dir = fixture.root.join("workload-summary");
+        fs::create_dir(&summary_dir).unwrap();
+        for (slot, grade) in [(1, true), (2, false)] {
+            let mut record = fixture.record(slot, json!(grade), true, true);
+            record["summary"]["status"] = json!("failed");
+            record["summary"]["success"] = json!(false);
+            record["summary"]["failure_kind"] = json!("collector_error");
+            record["summary"]["failure_reason"] =
+                json!("collector boundary handshake is incomplete or failed");
+            record["summary"]["success_rate"] = Value::Null;
+            crate::workloads::summary::update_summary(&summary_dir, record["summary"].clone())
+                .unwrap();
+            fixture.publish(slot, &record);
+        }
+        let summary: Value =
+            serde_json::from_slice(&fs::read(summary_dir.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(summary["success_count"], 1);
+        assert_eq!(summary["failure_count"], 1);
+        assert_eq!(summary["success_rate"], 0.5);
+        assert_eq!(summary["runs"][0]["status"], "failed");
+        assert_eq!(summary["runs"][0]["workload_success"], true);
+        assert_eq!(summary["runs"][1]["workload_success"], false);
+
+        let report = fixture.compare().unwrap();
+        let rows = report["benchmarks"].as_array().unwrap();
+        assert_eq!(rows[0]["metrics"]["success_rate"], 1.0);
+        assert_eq!(rows[1]["metrics"]["success_rate"], 0.0);
+        for row in rows {
+            assert!(
+                row["status"]
+                    .as_str()
+                    .unwrap()
+                    .contains("collector boundary handshake is incomplete or failed")
+            );
+        }
+    }
+
+    #[test]
     fn concurrent_report_shows_each_observed_replica_and_missing_counts() {
         let fixture = Fixture::new("swe-bench", 3);
         fixture.publish(1, &fixture.record(1, json!(true), true, true));

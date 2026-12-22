@@ -44,6 +44,19 @@ fn activated_response_deadline(now: Instant, agent_timeout: Duration) -> Instant
     now + agent_timeout + AGENT_COMPLETION_ALLOWANCE
 }
 
+fn post_settlement_response_deadline(now: Instant) -> Instant {
+    #[cfg(test)]
+    if let Some(allowance) = TEST_POST_SETTLEMENT_ALLOWANCE.with(std::cell::Cell::get) {
+        return now + allowance;
+    }
+    now + AGENT_COMPLETION_ALLOWANCE
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_POST_SETTLEMENT_ALLOWANCE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
 /// Keep checks for one short-lived Docker target ordered without forcing
 /// independently owned targets through a bounded shard queue. Weak entries
 /// are discarded as soon as no verification still owns their lock.
@@ -232,9 +245,60 @@ fn controller_command(program: impl AsRef<std::ffi::OsStr>) -> Result<Controller
 
 const TASK_SERVER_INITIAL_IDLE_TIMEOUT_ENV: &str = "ASB_TASK_SERVER_INITIAL_IDLE_TIMEOUT_SECONDS";
 const TASK_SERVER_DEFAULT_INITIAL_IDLE_SECONDS: u64 = 900;
+// Keep in sync with MAX_IDLE_TIMEOUT in asb_task_server.py.
+const TASK_SERVER_MAX_IDLE_SECONDS: u64 = 7 * 24 * 60 * 60;
 
-fn task_server_initial_idle_seconds(preparation_seconds: u64) -> u64 {
-    preparation_seconds.max(TASK_SERVER_DEFAULT_INITIAL_IDLE_SECONDS)
+fn task_server_initial_idle_seconds(preparation_seconds: u64) -> Result<u64, String> {
+    let seconds = preparation_seconds.max(TASK_SERVER_DEFAULT_INITIAL_IDLE_SECONDS);
+    if seconds > TASK_SERVER_MAX_IDLE_SECONDS {
+        return Err("workload preparation exceeds the task server idle timeout limit".into());
+    }
+    Ok(seconds)
+}
+
+fn task_server_admission_idle_seconds(
+    preparation_seconds: u64,
+    admission_idle: Option<Duration>,
+) -> Result<u64, String> {
+    let initial = task_server_initial_idle_seconds(preparation_seconds)?;
+    let Some(admission) = admission_idle else {
+        return Ok(initial);
+    };
+    let seconds = admission
+        .as_secs()
+        .checked_add(u64::from(admission.subsec_nanos() != 0))
+        .and_then(|seconds| seconds.checked_add(COHORT_IDLE_ALLOWANCE.as_secs()))
+        .filter(|seconds| *seconds <= TASK_SERVER_MAX_IDLE_SECONDS)
+        .ok_or("workload admission exceeds the task server idle timeout limit")?;
+    Ok(initial.max(seconds))
+}
+
+/// Reserve both independently bounded settlement barriers and the maximum
+/// permitted collector stop budget: a collector may attach after dispatch.
+/// Adapter hooks and proxy shutdown can still exceed this conservative lease;
+/// the guest's idle deadline remains bounded if that happens.
+fn task_server_settlement_idle_seconds(
+    preparation_seconds: u64,
+    agent_timeout: Duration,
+) -> Result<u64, String> {
+    let initial = task_server_initial_idle_seconds(preparation_seconds)?;
+    let execution = agent_timeout
+        .as_secs()
+        .checked_add(u64::from(agent_timeout.subsec_nanos() != 0))
+        .ok_or("agent timeout exceeds the task server idle timeout limit")?;
+    let barrier = crate::planning::BatchAdmissionPolicy::current()
+        .launch_timeout()
+        .as_secs();
+    let seconds = preparation_seconds
+        .checked_add(execution)
+        .and_then(|seconds| seconds.checked_add(barrier.checked_mul(2)?))
+        .and_then(|seconds| {
+            seconds.checked_add(crate::measurements::MAX_PROCESS_STOP_BUDGET.as_secs())
+        })
+        .and_then(|seconds| seconds.checked_add(COHORT_IDLE_ALLOWANCE.as_secs()))
+        .filter(|seconds| *seconds <= TASK_SERVER_MAX_IDLE_SECONDS)
+        .ok_or("workload settlement exceeds the task server idle timeout limit")?;
+    Ok(seconds.max(initial))
 }
 
 const GUEST_ENVIRONMENT_VARS: &[&str] = &[
@@ -1067,9 +1131,20 @@ fn launch_inner(
     let preparation_seconds =
         preparation_seconds(workload, context.budgets.environment_preparation_seconds);
     let mut command = controller_command(tool.join("venv/bin/python"))?;
+    let admission_idle = context
+        .admission_idle_deadline
+        .map(|deadline| {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or("workload admission deadline exceeded")
+        })
+        .transpose()?;
+    let initial_idle_seconds =
+        task_server_admission_idle_seconds(preparation_seconds, admission_idle)?;
     command.env(
         TASK_SERVER_INITIAL_IDLE_TIMEOUT_ENV,
-        task_server_initial_idle_seconds(preparation_seconds).to_string(),
+        initial_idle_seconds.to_string(),
     );
     if let Some(cpus) = context.cpu_allocation {
         let mask = crate::runtime::affinity::AffinityMask::new(cpus)?;
@@ -1322,6 +1397,11 @@ impl Session {
         context: &mut ExecutionContext<'_>,
         output: &mut dyn std::io::Write,
     ) -> Result<ExecutionResult, String> {
+        // Record isolated provenance before any preparation or acknowledgement
+        // can fail; an absent phase must not become a native execution bound.
+        if let Some(session) = context.measurements.as_deref() {
+            session.mark_isolated_post_resume();
+        }
         let connection = context
             .connection
             .ok_or("isolated execution needs a negotiated API connection")?;
@@ -1464,10 +1544,10 @@ impl Session {
                 .map(|launch| launch.remaining().map(|remaining| remaining.as_secs_f64()))
                 .transpose()?,
             timeout: self.agent_timeout.as_secs_f64(),
-            idle_timeout_seconds: self
-                .preparation_seconds
-                .saturating_add(self.agent_timeout.as_secs())
-                .saturating_add(COHORT_IDLE_ALLOWANCE.as_secs()),
+            idle_timeout_seconds: task_server_settlement_idle_seconds(
+                self.preparation_seconds,
+                self.agent_timeout,
+            )?,
             tools_root: &tools_root,
             bootstrap: &bootstrap,
             measure_target: context.measurements.is_some(),
@@ -1515,6 +1595,7 @@ impl Session {
         let mut output_error = None;
         let mut launched = false;
         let mut preparation_failed = false;
+        let mut execution_ended = false;
         let mut progress_stdout = Vec::new();
         loop {
             if self.measurement_active
@@ -1553,6 +1634,14 @@ impl Session {
                 }
                 continue;
             };
+            if execution_ended
+                && !matches!(
+                    EventKind::of(&event),
+                    Some(EventKind::Output | EventKind::Completed)
+                )
+            {
+                return Err("isolated execution returned an event after execution ended".into());
+            }
             match EventKind::of(&event) {
                 Some(EventKind::Paused) => {
                     if launched {
@@ -1606,6 +1695,7 @@ impl Session {
                 }
                 Some(EventKind::ExecutionEnded) => {
                     self.require_resume_acknowledged()?;
+                    execution_ended = true;
                     if let Some(session) = context.measurements.as_deref_mut() {
                         if !self.measurement_active {
                             return Err(
@@ -1622,6 +1712,10 @@ impl Session {
                         }
                         self.measurement_active = false;
                     }
+                    // The agent has ended. Collector settlement is separate
+                    // from the guest execution budget and may take minutes;
+                    // allow bounded result transport after it completes.
+                    deadline = post_settlement_response_deadline(Instant::now());
                 }
                 Some(EventKind::Completed) => {
                     self.require_resume_acknowledged()?;
@@ -1878,6 +1972,7 @@ impl Session {
         // inner application gate after host collectors were armed.
         if let Some(session) = context.measurements.as_deref_mut() {
             use crate::collectors::LifecycleEvent as Event;
+            session.mark_isolated_post_resume();
             session.event(Event::AgentExecuteBegin)?;
             self.measurement_active = true;
             session.event(Event::AgentStarted)?;
@@ -2564,8 +2659,62 @@ mod tests {
 
     #[test]
     fn task_server_initial_idle_covers_bounded_cohort_preparation() {
-        assert_eq!(super::task_server_initial_idle_seconds(120), 900);
-        assert_eq!(super::task_server_initial_idle_seconds(7_320), 7_320);
+        assert_eq!(super::task_server_initial_idle_seconds(120).unwrap(), 900);
+        assert_eq!(
+            super::task_server_initial_idle_seconds(7_320).unwrap(),
+            7_320
+        );
+        assert_eq!(
+            super::task_server_initial_idle_seconds(86_400).unwrap(),
+            86_400
+        );
+        assert!(super::task_server_initial_idle_seconds(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn task_server_idle_reserves_collector_and_both_cohort_barriers() {
+        use std::time::Duration;
+        let calculate = super::task_server_settlement_idle_seconds;
+        let barrier = crate::planning::BatchAdmissionPolicy::current()
+            .launch_timeout()
+            .as_secs();
+        let collector = crate::measurements::MAX_PROCESS_STOP_BUDGET.as_secs();
+        assert_eq!(collector, 930);
+        assert_eq!(
+            calculate(1, Duration::from_millis(1)).unwrap(),
+            1 + 1 + 2 * barrier + collector + 120
+        );
+        assert_eq!(
+            calculate(86_400, Duration::from_secs(86_400)).unwrap(),
+            172_800 + 2 * barrier + collector + 120
+        );
+        assert!(calculate(u64::MAX, Duration::from_secs(1)).is_err());
+        assert!(calculate(1, Duration::from_secs(u64::MAX)).is_err());
+        assert!(calculate(86_400, Duration::from_secs(u64::MAX - 1)).is_err());
+    }
+
+    #[test]
+    fn task_server_initial_idle_covers_maximum_admission_and_rejects_overflow() {
+        use std::time::Duration;
+        let policy = crate::planning::BatchAdmissionPolicy::current();
+        let material = policy
+            .material_timeout_for(crate::benchmark::MAX_CONCURRENCY)
+            .unwrap();
+        let admission = material + policy.launch_timeout() + policy.collector_timeout();
+        let lease = super::task_server_admission_idle_seconds(900, Some(admission)).unwrap();
+        assert_eq!(lease, 64 * 7200 + 2 * 7200 + 120);
+        assert_eq!(
+            super::task_server_admission_idle_seconds(900, None).unwrap(),
+            900
+        );
+        assert!(
+            super::task_server_admission_idle_seconds(900, Some(Duration::from_secs(u64::MAX)))
+                .is_err()
+        );
+        assert!(
+            super::task_server_admission_idle_seconds(900, Some(Duration::from_secs(604_800)))
+                .is_err()
+        );
     }
 
     #[test]

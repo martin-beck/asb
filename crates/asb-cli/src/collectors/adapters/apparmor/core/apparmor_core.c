@@ -1,6 +1,6 @@
 /*
- * AppArmor binary protocol v6, little-endian (Linux host endianness required).
- * Header, 32 bytes: magic u32=0x41534c4c, version u16=6, kind u16,
+ * AppArmor binary protocol v7, little-endian (Linux host endianness required).
+ * Header, 32 bytes: magic u32=0x41534c4c, version u16=7, kind u16,
  * total length u32, stream u32=0, sequence u64, CLOCK_MONOTONIC ns u64.
  * Kinds: 1 READY (no body), 2 EVENT (96 hook / 648 audit), 3 FINAL (48), 4 RECEIPT (8), 5 FORK (56).
  * Event bodies append task and process-leader start_boottime in nanoseconds after
@@ -20,11 +20,14 @@
  * Hashes are only candidate identifiers, NOT literal rule text or proof of
  * complete rule generation. Audit attempts are NOT mediation verdicts.
  * FINAL: six u64 at offsets 0,8,16,24,32,40: ring drops, correlation
- * overflows, unmatched entries, lifecycle gaps, reader truncations, zero.
+ * overflows, unmatched entries, lifecycle gaps, reader truncations, drain
+ * outcome (1=final nonblocking ring poll consumed no records; 2=unavailable or
+ * failed). This is not a callback-quiescence or capture-completeness proof.
  * RECEIPT: hook_id u16, status u8 (1 attached, 2 missing, 3 attach failed,
  * 4 load rejected), five zero bytes. Exactly 82 receipts follow READY.
- * Version 7 permits missing or failed receipts for partial hook observations;
- * any nonzero final integrity invalidates evidence.
+ * Version 8 permits missing or failed receipts for partial observations;
+ * nonzero first-five integrity counters invalidate evidence, and the drain
+ * outcome is checked separately.
  * All events are monotonic entry/return pairs; no audit text timestamps.
  */
 #include <errno.h>
@@ -46,7 +49,8 @@
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include "apparmor_hooks.h"
-#define MAX_LINKS (APPARMOR_HOOK_COUNT * 2 + 4)
+#define MAX_LINKS (APPARMOR_HOOK_COUNT * 2 + 5)
+#define DRAIN_BUDGET_NS (120ULL * 1000000000ULL)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; char audit_op[32], audit_name[256]; uint32_t profile_status, profile_mode; char profile_name[128], profile_namespace[128]; uint64_t start_boottime_ns, process_start_boottime_ns; };
 struct fork_event { uint32_t parent_tgid, parent_tid, child_tgid, child_tid; uint64_t parent_start_ticks, child_start_ticks, fork_ns, parent_start_boottime_ns, child_start_boottime_ns; };
@@ -62,7 +66,7 @@ _Static_assert(sizeof(struct final) == 48 && sizeof(struct receipt) == 8, "wire 
 static volatile sig_atomic_t stopping;
 static uint64_t sequence, reader_errors;
 static unsigned libbpf_lines, attach_error_reports;
-static uint16_t wire_version = 6;
+static uint16_t wire_version = 7;
 /* Keep event framing buffered to avoid a write syscall per ring callback. */
 static unsigned char output_buffer[256 * 1024];
 static int libbpf_message(enum libbpf_print_level level, const char *format, va_list args)
@@ -310,7 +314,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
                 struct reader *reader, bool boundary_enabled)
 {
     bool reviewed = supported_release();
-    if (!reviewed) wire_version = 7;
+    if (!reviewed) wire_version = 8;
     if (!apparmor_active()) { fprintf(stderr, "apparmor-core: AppArmor is not listed in active LSMs\n"); return -1; }
     struct btf *btf = btf__parse("/sys/kernel/btf/vmlinux", NULL);
     if (!btf || libbpf_get_error(btf)) {
@@ -359,7 +363,8 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         || map_update(in, "admitted_tasks", &root->tgid, root)) {
         mark(status, 1, 3); return -1;
     }
-    if (attach_trace(in, "apparmor_fork") || attach_trace(in, "apparmor_task_exit")) {
+    if (attach_trace(in, "apparmor_fork") || attach_trace(in, "apparmor_prepare_exec")
+        || attach_trace(in, "apparmor_task_exit")) {
         mark(status, 1, 3); return -1;
     }
     if (reviewed && (attach_symbol(in, "apparmor_audit", "common_lsm_audit", 0, false)
@@ -459,12 +464,23 @@ static uint64_t admitted_remainder(struct instance *in)
     }
     return error == -ENOENT ? gaps : UINT64_MAX;
 }
-static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buffer *, int))
+static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buffer *, int),
+                      uint64_t (*clock_ns)(void))
 {
     int polled;
     unsigned interruptions = 0;
+    uint64_t start = clock_ns(), previous = start;
+    if (!start) return -EIO;
     for (;;) {
+        uint64_t current = clock_ns();
+        if (!current || current < previous) return -EIO;
+        if (current - start >= DRAIN_BUDGET_NS) return -ETIMEDOUT;
+        previous = current;
         polled = poll_ring(ring, 0);
+        current = clock_ns();
+        if (!current || current < previous) return -EIO;
+        if (current - start >= DRAIN_BUDGET_NS) return -ETIMEDOUT;
+        previous = current;
         if (polled > 0) { interruptions = 0; continue; }
         if (polled == -EINTR && ++interruptions <= 3) continue;
         return polled;
@@ -473,15 +489,19 @@ static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buf
 static struct final settle(struct instance *in)
 {
     struct final total = {};
+    total.reserved = 2;
     detach(in);
     if (in->ring) {
-        int polled = drain_ring(in->ring, ring_buffer__poll);
+        int polled = drain_ring(in->ring, ring_buffer__poll, now);
         if (polled < 0) { failure("final ring drain", polled); reader_errors++; }
+        else if (polled == 0) total.reserved = 1;
     }
     if (in->obj) {
         uint32_t zero = 0;
         struct bpf_map *map = bpf_object__find_map_by_name(in->obj, "integrity");
+        uint64_t drain_outcome = total.reserved;
         if (!map || bpf_map_lookup_elem(bpf_map__fd(map), &zero, &total)) reader_errors++;
+        total.reserved = drain_outcome;
         const char *names[] = { "inflight", "depths", "admitted_tasks" };
         for (size_t i = 0; i < 3; i++) {
             uint64_t remaining = i == 2 ? admitted_remainder(in)

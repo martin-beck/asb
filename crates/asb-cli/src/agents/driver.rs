@@ -299,6 +299,13 @@ pub(crate) struct GuestResult {
     /// This does not attest coverage of arbitrary guest effects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_replay_consumed: Option<bool>,
+    /// Optional private broker identity receipt; never collector attribution.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_replay_observation"
+    )]
+    pub replay_observation: Option<crate::measurements::turns::NativeReplayIdentity>,
     #[serde(flatten)]
     pub observation: crate::process_termination::Observation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +370,17 @@ pub(crate) struct GuestResult {
     pub transcript_truncated: bool,
     #[serde(default)]
     pub namespace_collectors: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+pub(crate) fn optional_replay_observation<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::measurements::turns::NativeReplayIdentity>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(
+        serde_json::from_value::<crate::measurements::turns::NativeReplayIdentity>(value)
+            .ok()
+            .filter(crate::measurements::turns::NativeReplayIdentity::valid),
+    )
 }
 
 /// Remove enclosing host/guest orchestration state from a benchmark client.
@@ -1060,7 +1078,28 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
             ));
         }
     }
+    let observe_replay = request.tool_replay
+        && request.native_tool_launch.is_some()
+        && request.snapshot_private_mount
+        && !request.snapshot_controller_custody
+        && super::find(&request.config.agent)
+            .is_some_and(|adapter| adapter.supports_replay_identity())
+        && request.observation_key.is_some();
     let mut auxiliary = auxiliary_plan
+        .map(|plan| {
+            if observe_replay {
+                plan.observe_replay(
+                    request.observation_key.as_deref().unwrap_or_default(),
+                    if request.connection.interface == crate::endpoint::Interface::OpenAiResponses {
+                        "responses"
+                    } else {
+                        "exact"
+                    },
+                )
+            } else {
+                plan
+            }
+        })
         .map(|plan| plan.start_with_diagnostic(&request.run_dir.join("auxiliary-error.log")))
         .transpose()?;
     #[cfg(target_os = "linux")]
@@ -1205,6 +1244,10 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
         }
         Err(error) => return Err(error),
     };
+    let replay_observation = native_replay_consumed
+        .filter(|consumed| *consumed)
+        .and(auxiliary.as_mut())
+        .and_then(super::auxiliary::AuxiliaryService::take_replay_observation);
     let namespace_collectors = capture
         .as_mut()
         .map(|session| session.export_execution_namespace_state())
@@ -1215,6 +1258,15 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let adapter = super::find(&request.config.agent).expect("validated agent");
     let frozen = artifact_owner.freeze();
+    let replay_observation = replay_observation.and_then(|observation| {
+        let operations = adapter.replay_semantic_operations(&frozen)?;
+        let identity = crate::measurements::turns::correlate_native_replay_operations(
+            &operations,
+            &observation,
+            request.observation_key.is_some(),
+        );
+        identity.valid().then_some(identity)
+    });
     if snapshot_replay && native_replay_consumed.is_none() {
         native_replay_consumed = adapter.snapshot_replay_consumed(&frozen)?;
     }
@@ -1250,6 +1302,7 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
     // retains raw artifacts. This interim record never asserts settlement.
     let mut result = GuestResult {
         native_replay_consumed,
+        replay_observation,
         observation,
         artifact_error: Some(
             "agent scratch settlement pending; source or custody may remain".into(),
@@ -1306,6 +1359,12 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
         namespace_collectors,
     };
     result.exported_artifacts = export_sealed_artifacts(&request.run_dir, &sealed)?;
+    // The optional receipt must not make an otherwise valid controller frame too large.
+    if result.replay_observation.is_some()
+        && serde_json::to_vec(&result).map_or(true, |bytes| bytes.len() > 1024 * 1024 - 16 * 1024)
+    {
+        result.replay_observation = None;
+    }
     publish_artifacts(&mut result, artifact_owner, frozen.diagnostic(), |result| {
         publish_result(&request.run_dir, result)
     })?;
@@ -1746,6 +1805,7 @@ mod artifact_publication_tests {
             let frozen = owner.freeze();
             let mut result = GuestResult {
                 native_replay_consumed: None,
+                replay_observation: serde_json::from_value(serde_json::json!({"schema_version":1,"agent":"pi","completed_exchanges":1,"overflow":false,"assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-1","turn":1}],"unassigned_count":0})).ok(),
                 observation: Default::default(),
                 owned_instrumentation: None,
                 execution_workspace: None,
@@ -1807,6 +1867,11 @@ mod artifact_publication_tests {
                 assert_eq!(writes, 2);
                 let durable: GuestResult =
                     serde_json::from_slice(&fs::read(&destination).unwrap()).unwrap();
+                let durable_text = fs::read_to_string(&destination).unwrap();
+                assert!(durable.replay_observation.is_some());
+                assert!(!durable_text.contains("digest"));
+                assert!(!durable_text.contains("call_id"));
+                assert!(!durable_text.contains(&"2a".repeat(32)));
                 assert!(durable.artifact_error.unwrap().contains("pending"));
                 assert_eq!(durable.final_response.as_deref(), Some("submission"));
                 assert_eq!(durable.steps, Some(4));

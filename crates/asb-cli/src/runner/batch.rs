@@ -76,6 +76,7 @@ enum GatePhase {
 // execution concurrency: prepared replicas still wait at the launch gate and
 // start their agent execution together.
 const DEFAULT_PREPARATION_PARALLELISM: usize = 8;
+const INTERRUPTION_REASON: &str = "ASB interruption requested; cancelling cohort admission";
 
 struct PreparationSlots {
     active: Mutex<usize>,
@@ -95,6 +96,11 @@ impl PreparationSlots {
     fn acquire(&self, gate: &Gate) -> Result<PreparationPermit<'_>, Error> {
         let mut active = self.active.lock().map_err(|_| unavailable())?;
         loop {
+            if crate::interruption::requested() {
+                drop(active);
+                gate.abort(INTERRUPTION_REASON);
+                return Err(Error::Run(INTERRUPTION_REASON.into()));
+            }
             if let Some(reason) = gate.abort_reason()? {
                 return Err(Error::Run(reason));
             }
@@ -456,6 +462,16 @@ impl SettlementBarrier {
 
     pub(crate) fn arrive(&self, replica: Identity) -> Result<(), Error> {
         let mut state = self.state.lock().map_err(|_| unavailable())?;
+        if crate::interruption::requested() {
+            state
+                .aborted
+                .get_or_insert_with(|| INTERRUPTION_REASON.into());
+            self.changed.notify_all();
+            return Err(Error::Run(INTERRUPTION_REASON.into()));
+        }
+        if let Some(reason) = &state.aborted {
+            return Err(Error::Run(reason.clone()));
+        }
         if !replica.valid()
             || replica.total != state.arrived.len()
             || !state.participants[replica.index - 1]
@@ -484,10 +500,22 @@ impl SettlementBarrier {
             .zip(&state.participants)
             .all(|(arrived, selected)| !selected || *arrived)
         {
+            if crate::interruption::requested() {
+                state
+                    .aborted
+                    .get_or_insert_with(|| INTERRUPTION_REASON.into());
+                self.changed.notify_all();
+                return Err(Error::Run(INTERRUPTION_REASON.into()));
+            }
             state.released = true;
             self.changed.notify_all();
         }
         loop {
+            if crate::interruption::requested() {
+                drop(state);
+                self.abort(INTERRUPTION_REASON);
+                return Err(Error::Run(INTERRUPTION_REASON.into()));
+            }
             if let Some(reason) = &state.aborted {
                 return Err(Error::Run(reason.clone()));
             }
@@ -540,6 +568,11 @@ pub(crate) struct Arrival<'a> {
 }
 
 impl Gate {
+    /// Full budget for a deferred boundary that has not necessarily armed yet.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     fn abort_reason(&self) -> Result<Option<String>, Error> {
         Ok(self
             .state
@@ -557,6 +590,11 @@ impl Gate {
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         if let Some(reason) = &state.aborted {
             return Err(Error::Run(reason.clone()));
+        }
+        if crate::interruption::requested() {
+            drop(state);
+            self.abort(INTERRUPTION_REASON);
+            return Err(Error::Run(INTERRUPTION_REASON.into()));
         }
         if state.released {
             return Err(Error::Run(
@@ -779,6 +817,12 @@ impl Gate {
         if let Some(reason) = &state.aborted {
             return Err(Error::Run(reason.clone()));
         }
+        if crate::interruption::requested() {
+            drop(state);
+            drop(preparation_permit);
+            self.abort(INTERRUPTION_REASON);
+            return Err(Error::Run(INTERRUPTION_REASON.into()));
+        }
         if !replica.valid()
             || replica.total != state.registered.len()
             || !state.participants[replica.index - 1]
@@ -821,6 +865,18 @@ impl Gate {
 }
 
 impl Arrival<'_> {
+    /// Absolute material deadline, shared by every admitted replica.
+    pub(crate) fn deadline(&self) -> Result<Instant, Error> {
+        let state = self.gate.state.lock().map_err(|_| unavailable())?;
+        if let Some(reason) = &state.aborted {
+            return Err(Error::Run(reason.clone()));
+        }
+        state
+            .deadline
+            .filter(|deadline| *deadline > Instant::now())
+            .ok_or_else(|| Error::Run("batch preparation deadline exceeded".into()))
+    }
+
     pub(crate) fn abort(&mut self, reason: &str) {
         self.gate.abort(reason);
     }
@@ -837,6 +893,10 @@ impl Arrival<'_> {
         // Preparation is complete at the material rendezvous. Release the
         // bounded setup slot before waiting for every peer at the launch gate.
         self.preparation_permit.take();
+        if crate::interruption::requested() {
+            self.gate.abort(INTERRUPTION_REASON);
+            return Err(Error::Run(INTERRUPTION_REASON.into()));
+        }
         let mut state = self.gate.state.lock().map_err(|_| unavailable())?;
         if let (Some(expected), Some(legacy)) = (&state.identity, legacy_material)
             && expected != &identity
@@ -849,6 +909,11 @@ impl Arrival<'_> {
         }
         if let Some(reason) = &state.aborted {
             return Err(Error::Run(reason.clone()));
+        }
+        if crate::interruption::requested() {
+            drop(state);
+            self.gate.abort(INTERRUPTION_REASON);
+            return Err(Error::Run(INTERRUPTION_REASON.into()));
         }
         let deadline = state.deadline.ok_or_else(unavailable)?;
         if Instant::now() >= deadline && !state.released {
@@ -885,7 +950,9 @@ impl Arrival<'_> {
                     .map_or(Ok(()), |observe| observe(&identity));
                 state = self.gate.state.lock().map_err(|_| unavailable())?;
                 if state.aborted.is_none() {
-                    if let Err(error) = published {
+                    if crate::interruption::requested() {
+                        state.aborted = Some(INTERRUPTION_REASON.into());
+                    } else if let Err(error) = published {
                         state.aborted =
                             Some(format!("cannot publish prepared batch identity: {error}"));
                     } else if Instant::now() >= deadline {
@@ -898,6 +965,11 @@ impl Arrival<'_> {
         }
         self.gate.changed.notify_all();
         loop {
+            if crate::interruption::requested() {
+                drop(state);
+                self.gate.abort(INTERRUPTION_REASON);
+                return Err(Error::Run(INTERRUPTION_REASON.into()));
+            }
             if let Some(reason) = &state.aborted {
                 return Err(Error::Run(reason.clone()));
             }
@@ -1097,6 +1169,173 @@ mod tests {
         );
     }
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_prepared_workload_cancels_and_wakes_stalled_sibling() {
+        struct Prepared(std::sync::mpsc::Sender<()>);
+        impl crate::workloads::WorkloadSession for Prepared {
+            fn invocation(&self) -> &crate::workloads::session::TaskInvocation {
+                unreachable!()
+            }
+            fn evaluation_kind(&self) -> crate::workloads::KnownEvaluationKind {
+                crate::workloads::KnownEvaluationKind::Ungraded
+            }
+            fn baseline_passed(&self) -> Option<bool> {
+                None
+            }
+            fn evaluate(&mut self, _: &str) -> Result<crate::workloads::Evaluation, String> {
+                unreachable!()
+            }
+            fn cancel_prepared(&mut self) -> Result<(), String> {
+                self.0.send(()).unwrap();
+                Ok(())
+            }
+        }
+        let gate = Gate::selected_with_preparation_limit(
+            4,
+            &[1, 2, 3, 4],
+            None,
+            Duration::from_secs(30),
+            2,
+        )
+        .unwrap();
+        let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = mpsc::channel();
+        let (peer_tx, peer_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let stalled = gate.register(Identity { index: 2, total: 4 }).unwrap();
+            let prepared_gate = &gate;
+            let prepared_interrupt = Arc::clone(&interrupt);
+            let prepared = scope.spawn(move || {
+                let mut arrival = Some(
+                    prepared_gate
+                        .register(Identity { index: 1, total: 4 })
+                        .unwrap(),
+                );
+                crate::interruption::request_from_for_test(prepared_interrupt);
+                let error = arrival.as_mut().unwrap().ready(material()).unwrap_err();
+                let _ = super::super::attempt::cancel_prepared(
+                    error,
+                    &mut arrival,
+                    &mut Prepared(cancel_tx),
+                );
+                crate::interruption::clear_for_test();
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !gate.state.lock().unwrap().registered[0] {
+                assert!(
+                    Instant::now() < deadline,
+                    "prepared replica did not register"
+                );
+                std::thread::yield_now();
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !gate.state.lock().unwrap().ready[0] {
+                assert!(
+                    Instant::now() < deadline,
+                    "prepared replica did not enter the gate wait"
+                );
+                std::thread::yield_now();
+            }
+            let stalled_second = gate.register(Identity { index: 3, total: 4 }).unwrap();
+            let peer = scope.spawn(|| {
+                peer_tx
+                    .send(gate.register(Identity { index: 4, total: 4 }).is_err())
+                    .unwrap();
+            });
+            interrupt.store(true, std::sync::atomic::Ordering::Release);
+            cancel_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(peer_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            drop(stalled_second);
+            drop(stalled);
+            prepared.join().unwrap();
+            peer.join().unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_final_settlement_arrival_never_releases_waiters() {
+        let barrier = SettlementBarrier::for_test(2, Duration::from_secs(30)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                done_tx
+                    .send(barrier.arrive(Identity { index: 1, total: 2 }))
+                    .unwrap();
+            });
+            assert!(barrier.wait_for_arrivals(1, Duration::from_secs(2)));
+            let interrupting = scope.spawn(|| {
+                crate::interruption::request_for_test();
+                let result = barrier.arrive(Identity { index: 2, total: 2 });
+                crate::interruption::clear_for_test();
+                result
+            });
+            assert!(interrupting.join().unwrap().is_err());
+            assert!(
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .is_err()
+            );
+            peer.join().unwrap();
+            assert!(!barrier.state.lock().unwrap().released);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_permit_wait_aborts_ready_peer() {
+        let gate =
+            Gate::selected_with_preparation_limit(2, &[1, 2], None, Duration::from_secs(30), 1)
+                .unwrap();
+        let held = gate.register(Identity { index: 1, total: 2 }).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                crate::interruption::request_for_test();
+                let result = gate.register(Identity { index: 2, total: 2 });
+                crate::interruption::clear_for_test();
+                result.is_err()
+            });
+            assert!(waiter.join().unwrap());
+            assert!(
+                gate.abort_reason()
+                    .unwrap()
+                    .unwrap()
+                    .contains("interruption")
+            );
+        });
+        drop(held);
+    }
+
+    #[test]
+    fn admission_deadline_is_existing_bounded_gate_and_rejects_abort_or_expiry() {
+        let gate = Gate::selected(1, &[1], None, Duration::from_secs(30)).unwrap();
+        let mut arrival = gate.register(Identity { index: 1, total: 1 }).unwrap();
+        let deadline = arrival.deadline().unwrap();
+        assert!(deadline > Instant::now());
+        assert_eq!(deadline, arrival.deadline().unwrap());
+        arrival.abort("fixture admission cancelled");
+        assert!(
+            arrival
+                .deadline()
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+
+        let gate = Gate::selected(1, &[1], None, Duration::from_secs(30)).unwrap();
+        let arrival = gate.register(Identity { index: 1, total: 1 }).unwrap();
+        gate.state.lock().unwrap().deadline = Some(Instant::now());
+        assert!(
+            arrival
+                .deadline()
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+    }
+
     #[test]
     fn swe_client_environment_changes_only_swe_replay_identity() {
         let policy = crate::workloads::outcome::MetricPolicy::default();

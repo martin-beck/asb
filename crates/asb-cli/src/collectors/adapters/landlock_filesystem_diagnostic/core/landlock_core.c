@@ -21,11 +21,12 @@
 #endif
 
 #define MAGIC 0x41534c4cU
-#define VERSION 3U
+#define VERSION 4U
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
 #define FALLBACK_COUNT 5U
 #define MAX_LINKS (6U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
+#define DRAIN_BUDGET_NS (120ULL * 1000000000ULL)
 
 /* Try every available subset in descending size, at most 32 object loads. */
 static unsigned fallback_candidates(unsigned available, unsigned size, unsigned previous) {
@@ -49,7 +50,9 @@ static unsigned fallback_next(unsigned available, unsigned mask, unsigned *size)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; uint64_t start_boottime_ns, process_start_boottime_ns; } __attribute__((packed));
 _Static_assert(sizeof(struct event) == 96, "Landlock v3 event ABI");
-struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; } __attribute__((packed));
+/* Version 4 appends the nonblocking final poll outcome; it is not a proof of
+ * callback quiescence. 1 means poll consumed no records, 2 means unavailable/error. */
+struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved, drain_outcome; } __attribute__((packed));
 struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes; };
 #define LIFECYCLE_DIAGNOSTIC_V1 (1ULL << 63)
 #define LIFECYCLE_RESIDUAL_DEPTH (1ULL << 3)
@@ -430,10 +433,21 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   if (!instance->ring) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
   return 0;
 }
-static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buffer *, int)) {
+static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buffer *, int),
+                      uint64_t (*clock_ns)(void)) {
   unsigned interruptions = 0;
+  uint64_t start = clock_ns(), previous = start;
+  if (!start) return -EIO;
   for (;;) {
+    uint64_t current = clock_ns();
+    if (!current || current < previous) return -EIO;
+    if (current - start >= DRAIN_BUDGET_NS) return -ETIMEDOUT;
+    previous = current;
     int result = poll_ring(ring, 0);
+    current = clock_ns();
+    if (!current || current < previous) return -EIO;
+    if (current - start >= DRAIN_BUDGET_NS) return -ETIMEDOUT;
+    previous = current;
     if (result > 0) { interruptions = 0; continue; }
     if (result == -EINTR && ++interruptions <= 3) continue;
     return result;
@@ -441,16 +455,17 @@ static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buf
 }
 static void drain_and_receipt(struct instance *instance, struct final *total, struct reader *reader) {
   uint32_t index = ROOT_SLOT;
+  total->drain_outcome = 2;
   release_links(instance);
   if (!instance->ring) {
     reader->truncations++;
     return;
   }
-  int drained = drain_ring(instance->ring, ring_buffer__poll);
+  int drained = drain_ring(instance->ring, ring_buffer__poll, monotonic_ns);
   if (drained < 0) {
     fprintf(stderr, "landlock-core: final ring drain failed: %s\n", strerror(-drained));
     reader->truncations++;
-  }
+  } else if (drained == 0) total->drain_outcome = 1;
   struct bpf_map *integrity = bpf_object__find_map_by_name(instance->object, "integrity");
   struct bpf_map *inflight = bpf_object__find_map_by_name(instance->object, "inflight");
   struct bpf_map *depths = bpf_object__find_map_by_name(instance->object, "depths");
@@ -601,6 +616,24 @@ static bool boundary_incomplete(const struct boundary_channel *channel, bool sto
   return !stopped || channel->pending || !(channel->next & 1) || channel->used || !channel->closed;
 }
 #ifndef ASB_BOUNDARY_TEST
+static void collect_events(struct instance *instance, struct reader *reader, struct boundary_channel *boundary) {
+  while (!stop && instance->ring) {
+    if (boundary->fd >= 0 && !boundary->closed && boundary_read(boundary, instance, reader)) {
+      fprintf(stderr, "landlock-core: boundary channel failed; attribution unavailable\n");
+      reader->truncations++; break;
+    }
+    int result = ring_buffer__poll(instance->ring, 100);
+    if (result < 0 && result != -EINTR) {
+      fprintf(stderr, "landlock-core: ring poll failed: %s\n", strerror(-result));
+      reader->truncations++; break;
+    }
+    if (boundary->fd >= 0 && (reader->truncations || (!boundary->closed && boundary_read(boundary, instance, reader)) ||
+        boundary_ack(boundary, instance, reader))) {
+      fprintf(stderr, "landlock-core: boundary observation failed; attribution unavailable\n");
+      reader->truncations++; break;
+    }
+  }
+}
 int main(int argc, char **argv) {
   if (argc != 3 && argc != 5) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID [--boundary-fd FD]\n"); return 2; }
   struct boundary_channel boundary = { .fd = -1, .next = 1, .turn = 1 };
@@ -646,21 +679,9 @@ int main(int argc, char **argv) {
     if (emit(4, &receipt, sizeof(receipt))) goto fail;
   }
   signal(SIGINT, halt); signal(SIGTERM, halt);
-  while (!stop && instance.ring) {
-    if (boundary.fd >= 0 && !boundary.closed && boundary_read(&boundary, &instance, &reader)) {
-      fprintf(stderr, "landlock-core: boundary channel failed; attribution unavailable\n");
-      reader.truncations++; break;
-    }
-    int poll = ring_buffer__poll(instance.ring, 100);
-    if (poll < 0 && poll != -EINTR) reader.truncations++;
-    if (boundary.fd >= 0 && (reader.truncations || (!boundary.closed && boundary_read(&boundary, &instance, &reader)) ||
-        boundary_ack(&boundary, &instance, &reader))) {
-      fprintf(stderr, "landlock-core: boundary observation failed; attribution unavailable\n");
-      reader.truncations++; break;
-    }
-  }
+  collect_events(&instance, &reader, &boundary);
   if (boundary.fd >= 0 && boundary_incomplete(&boundary, stop)) reader.truncations++;
-  struct final total = {0};
+  struct final total = {.drain_outcome = 2};
   if (instance.object) drain_and_receipt(&instance, &total, &reader);
   total.reader_truncations += reader.truncations;
   if (emit(3, &total, sizeof(total))) goto fail;

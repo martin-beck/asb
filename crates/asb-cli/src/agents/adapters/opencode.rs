@@ -79,6 +79,7 @@ pub(super) static ADAPTER: StaticAdapter = StaticAdapter::new(
 )
 .with_estimated_disk_mib(1024)
 .with_observation_key()
+.with_replay_semantic_operations(replay_semantic_operations)
 .with_tape_wire_extension(TAPE_WIRE_EXTENSION)
 .with_tool_replay(prepare_tool_replay)
 .with_approximate_local_tool_replay()
@@ -916,6 +917,14 @@ fn turn_summary(
     }
     crate::measurements::turns::validate_semantic_operations(&operations, &boundaries)?;
     Ok((boundaries, operations))
+}
+
+pub(crate) fn replay_semantic_operations(
+    frozen: &super::super::FrozenArtifacts,
+) -> Option<Vec<crate::measurements::turns::SemanticOperation>> {
+    turn_summary(frozen.document("opencode-turns.json")?)
+        .ok()
+        .map(|(_, operations)| operations)
 }
 
 fn tool_replay(context: &PreparationContext<'_>) -> Result<Option<Vec<String>>, Error> {

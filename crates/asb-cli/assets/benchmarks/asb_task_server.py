@@ -18,10 +18,26 @@ from enum import Enum
 from asb_execution import ExecutionError
 
 MAX_REQUEST = 1024 * 1024
+
+
+def optional_completed_frame(message):
+    """Keep optional replay observations inside the existing controller bound."""
+    encoded = json.dumps(message)
+    if len(encoded.encode()) < MAX_REQUEST:
+        return encoded
+    result = message.get("result")
+    metadata = result.get("metadata") if isinstance(result, dict) else None
+    if isinstance(metadata, dict) and "replay_observation" in metadata:
+        result = dict(result, metadata=dict(metadata))
+        result["metadata"].pop("replay_observation", None)
+        return json.dumps(dict(message, result=result))
+    return encoded
 DEFAULT_IDLE_TIMEOUT = 900
-# Covers the documented 10-hour execution budget, the largest official
-# environment-preparation default (2h2m), and the bounded cohort allowance.
-MAX_IDLE_TIMEOUT = 12 * 60 * 60 + 5 * 60
+# Includes the maximum configurable preparation and execution windows, both
+# bounded cohort settlement barriers, collector shutdown, and protocol slack.
+# Also covers 512 replicas in bounded eight-wide preparation waves and the
+# subsequent deferred boundaries. It does not extend agent execution time.
+MAX_IDLE_TIMEOUT = 7 * 24 * 60 * 60
 ATTACHMENT_TIMEOUT = 60
 REQUEST_POLL_INTERVAL = 0.05
 REQUEST_QUEUE_TIMEOUT = 1
@@ -60,10 +76,12 @@ class Event(str, Enum):
 
 def idle_timeout_seconds(request, fallback):
     """Validate the controller's bounded post-agent cohort wait window."""
-    value = request.get("idle_timeout_seconds", fallback)
+    if "idle_timeout_seconds" not in request:
+        return fallback
+    value = request["idle_timeout_seconds"]
     if isinstance(value, bool) or not isinstance(value, int):
         raise ExecutionError("workload controller supplied an invalid idle timeout")
-    if value < fallback or value > MAX_IDLE_TIMEOUT:
+    if value < DEFAULT_IDLE_TIMEOUT or value > MAX_IDLE_TIMEOUT:
         raise ExecutionError("workload controller supplied an out-of-range idle timeout")
     return value
 
@@ -95,7 +113,9 @@ def serve(task, source, destination, idle_timeout=None):
     emission_lock = threading.Lock()
     def emit(event, **fields):
         with emission_lock:
-            destination.write(json.dumps({"event": event.value, **fields}) + "\n")
+            message = {"event": event.value, **fields}
+            encoded = optional_completed_frame(message) if event == Event.COMPLETED else json.dumps(message)
+            destination.write(encoded + "\n")
             destination.flush()
 
     def reader():
@@ -186,7 +206,7 @@ def serve(task, source, destination, idle_timeout=None):
                             # cohort may deliberately defer capture/grading
                             # until every selected peer has settled execution.
                             # Retain this task only for the explicitly bounded
-                            # preparation-plus-execution window it supplied.
+                            # settlement window it supplied.
                             idle_timeout = idle_timeout_seconds(request, idle_timeout)
                             from asb_guest import execute_agent, PreparationBudget
                             seconds = request.get("preparation_seconds")

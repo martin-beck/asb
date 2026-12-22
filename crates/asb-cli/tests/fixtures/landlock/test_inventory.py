@@ -392,7 +392,8 @@ int main(void) {
         self.assertIn("count_entries(depths)", reader)
         self.assertIn("admitted_remainder(admitted, &live_admitted)", reader)
         self.assertIn("return error == -ENOENT ? count : UINT64_MAX;", reader)
-        self.assertIn("poll < 0 && poll != -EINTR", reader)
+        collection = reader[reader.index("static void collect_events"):reader.index("int main(")]
+        self.assertRegex(collection, r"if\s*\(\s*(\w+)\s*<\s*0\s*&&\s*\1\s*!=\s*-EINTR\s*\)\s*\{[^}]*reader->truncations\+\+\s*;\s*break\s*;")
         self.assertIn("uint32_t length, stream", reader)
         self.assertIn('"/proc/sys/vm/mmap_min_addr"', reader)
         self.assertIn("mmap_minimum", program)

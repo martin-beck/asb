@@ -18,6 +18,7 @@ static REQUESTED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 #[cfg(all(test, unix))]
 thread_local! {
     static TEST_REQUESTED: Cell<bool> = const { Cell::new(false) };
+    static TEST_DEFERRED: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Internal ASB helpers have their own protocol and lifecycle signals.  Only
@@ -62,7 +63,14 @@ impl Guard {
 
 pub(crate) fn requested() -> bool {
     #[cfg(all(test, unix))]
-    if TEST_REQUESTED.with(Cell::get) {
+    if TEST_REQUESTED.with(Cell::get)
+        || TEST_DEFERRED.with(|deferred| {
+            deferred
+                .borrow()
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        })
+    {
         return true;
     }
     #[cfg(unix)]
@@ -89,6 +97,17 @@ pub(crate) fn check() -> Result<(), crate::Error> {
 #[cfg(all(test, unix))]
 pub(crate) fn request_for_test() {
     TEST_REQUESTED.with(|requested| requested.set(true));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn clear_for_test() {
+    TEST_REQUESTED.with(|requested| requested.set(false));
+    TEST_DEFERRED.with(|deferred| *deferred.borrow_mut() = None);
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn request_from_for_test(flag: Arc<AtomicBool>) {
+    TEST_DEFERRED.with(|deferred| *deferred.borrow_mut() = Some(flag));
 }
 
 impl Drop for Guard {

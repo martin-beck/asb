@@ -18,6 +18,7 @@ const MAGIC: u32 = 0x4153_4c4c; // "ASLL"
 const VERSION: u16 = 1;
 const GENERATION_VERSION: u16 = 2;
 const PROCESS_GENERATION_VERSION: u16 = 3;
+const DRAIN_OUTCOME_VERSION: u16 = 4;
 const HEADER_BYTES: usize = 32;
 // Keep decoded event storage bounded independently of the 64 MiB wire limit.
 // This accommodates paged evidence beyond the former 65,536-event limit.
@@ -405,6 +406,7 @@ impl Event {
                     tid: self.tid,
                     start_ticks: self.start_ticks,
                     start_boottime_ns: self.start_boottime_ns,
+                    process_start_boottime_ns: self.process_start_boottime_ns,
                 },
                 registered_kernel_ns: self.values[1],
             }
@@ -427,6 +429,7 @@ impl Event {
                 tid: self.tid,
                 start_ticks: self.start_ticks,
                 start_boottime_ns: self.start_boottime_ns,
+                process_start_boottime_ns: self.process_start_boottime_ns,
             },
             source_context,
             entry_kernel_ns: self.entry_ns,
@@ -527,7 +530,7 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
         if u32_at(header, 0)? != MAGIC
             || !matches!(
                 version,
-                VERSION | GENERATION_VERSION | PROCESS_GENERATION_VERSION
+                VERSION | GENERATION_VERSION | PROCESS_GENERATION_VERSION | DRAIN_OUTCOME_VERSION
             )
             || u16_at(header, 4)? != version
             || u32_at(header, 12)? != 0
@@ -576,6 +579,7 @@ pub(super) struct Integrity {
     pub lifecycle_gaps: u64,
     pub reader_truncations: u64,
     pub lifecycle_diagnostics: u64,
+    pub terminal_ring_poll_zero: Option<bool>,
 }
 
 impl Integrity {
@@ -593,6 +597,9 @@ impl Integrity {
         if self.lifecycle_diagnostics & CAUSE_MASK != 0 && self.lifecycle_gaps == 0 {
             return Err("Landlock lifecycle diagnostic causes conflict with zero lifecycle gaps; preserve raw capture".into());
         }
+        if self.terminal_ring_poll_zero == Some(false) {
+            return Err("Landlock terminal ring poll did not complete".into());
+        }
         if self.ring_buffer_drops == 0
             && self.correlation_overflows == 0
             && self.unmatched_entries == 0
@@ -605,7 +612,7 @@ impl Integrity {
             0 => "unavailable (legacy receipt)".to_owned(),
             flags if flags & (1 << 63) != 0 && flags & !(1 << 63 | 511) == 0 => {
                 let names = [
-                    (1, "exit_identity_mismatch"),
+                    (1, "admission_or_exit_identity_mismatch"),
                     (2, "fork_missing_start"),
                     (4, "fork_map_update"),
                     (8, "residual_depth"),
@@ -691,7 +698,7 @@ pub(super) fn visit<R: Read>(
         let frame_version = u16_at(&header, 4)?;
         if !matches!(
             frame_version,
-            VERSION | GENERATION_VERSION | PROCESS_GENERATION_VERSION
+            VERSION | GENERATION_VERSION | PROCESS_GENERATION_VERSION | DRAIN_OUTCOME_VERSION
         ) || version.is_some_and(|value| value != frame_version)
         {
             return Err("unknown or mixed Landlock CO-RE version".into());
@@ -700,7 +707,7 @@ pub(super) fn visit<R: Read>(
         let expected = match kind {
             FrameKind::Ready => 0,
             FrameKind::Event => event_bytes(frame_version),
-            FrameKind::Final => FINAL_BYTES,
+            FrameKind::Final => final_bytes(frame_version),
             FrameKind::HookReceipt => HOOK_RECEIPT_BYTES,
         };
         if u32_at(&header, 0)? != MAGIC || length != HEADER_BYTES + expected {
@@ -801,6 +808,7 @@ pub(super) fn visit<R: Read>(
                     lifecycle_gaps: u64_at(body, 24)?,
                     reader_truncations: u64_at(body, 32)?,
                     lifecycle_diagnostics: u64_at(body, 40)?,
+                    terminal_ring_poll_zero: terminal_ring_poll(frame_version, body)?,
                 });
             }
             _ => return Err("invalid Landlock CO-RE frame order or payload length".into()),
@@ -856,7 +864,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
         if magic != MAGIC
             || !matches!(
                 version,
-                VERSION | GENERATION_VERSION | PROCESS_GENERATION_VERSION
+                VERSION | GENERATION_VERSION | PROCESS_GENERATION_VERSION | DRAIN_OUTCOME_VERSION
             )
             || stream_version.is_some_and(|value| value != version)
             || !(HEADER_BYTES..=MAX_BYTES).contains(&length)
@@ -933,7 +941,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                 if ready
                     && final_receipt.is_none()
                     && hooks.len() == EXPECTED_HOOK_RECEIPTS
-                    && body.len() == FINAL_BYTES =>
+                    && body.len() == final_bytes(version) =>
             {
                 final_receipt = Some(Integrity {
                     ring_buffer_drops: u64_at(body, 0)?,
@@ -942,6 +950,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     lifecycle_gaps: u64_at(body, 24)?,
                     reader_truncations: u64_at(body, 32)?,
                     lifecycle_diagnostics: u64_at(body, 40)?,
+                    terminal_ring_poll_zero: terminal_ring_poll(version, body)?,
                 });
             }
             _ => return Err("invalid Landlock CO-RE frame order or payload length".into()),
@@ -990,14 +999,14 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
 
 fn event_bytes(version: u16) -> usize {
     match version {
-        PROCESS_GENERATION_VERSION => PROCESS_GENERATION_EVENT_BYTES,
+        PROCESS_GENERATION_VERSION | DRAIN_OUTCOME_VERSION => PROCESS_GENERATION_EVENT_BYTES,
         GENERATION_VERSION => GENERATION_EVENT_BYTES,
         _ => EVENT_BYTES,
     }
 }
 
 fn process_generation(version: u16, body: &[u8]) -> Result<Option<u64>, String> {
-    if version != PROCESS_GENERATION_VERSION {
+    if version != PROCESS_GENERATION_VERSION && version != DRAIN_OUTCOME_VERSION {
         return Ok(None);
     }
     let generation = u64_at(body, 88)?;
@@ -1005,6 +1014,21 @@ fn process_generation(version: u16, body: &[u8]) -> Result<Option<u64>, String> 
         return Err("Landlock CO-RE process generation is unavailable".into());
     }
     Ok(Some(generation))
+}
+
+fn final_bytes(version: u16) -> usize {
+    FINAL_BYTES + usize::from(version == DRAIN_OUTCOME_VERSION) * 8
+}
+
+fn terminal_ring_poll(version: u16, body: &[u8]) -> Result<Option<bool>, String> {
+    if version != DRAIN_OUTCOME_VERSION {
+        return Ok(None);
+    }
+    match u64_at(body, FINAL_BYTES)? {
+        1 => Ok(Some(true)),
+        2 => Ok(Some(false)),
+        _ => Err("invalid Landlock terminal ring poll receipt".into()),
+    }
 }
 
 fn task_generation(version: u16, body: &[u8]) -> Result<Option<u64>, String> {
@@ -1254,6 +1278,70 @@ mod tests {
     }
 
     #[test]
+    fn terminal_ring_poll_receipt_round_trips_in_both_decoders() {
+        let mut bytes = generation_stream(123, false);
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let length =
+                u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            let kind = u16::from_le_bytes(bytes[offset + 6..offset + 8].try_into().unwrap());
+            bytes[offset + 4..offset + 6].copy_from_slice(&DRAIN_OUTCOME_VERSION.to_le_bytes());
+            if kind == 2 {
+                bytes.splice(offset + length..offset + length, 100u64.to_le_bytes());
+                bytes[offset + 8..offset + 12]
+                    .copy_from_slice(&((length + 8) as u32).to_le_bytes());
+                offset += length + 8;
+            } else if kind == 3 {
+                bytes.extend(1u64.to_le_bytes());
+                bytes[offset + 8..offset + 12]
+                    .copy_from_slice(&((length + 8) as u32).to_le_bytes());
+                break;
+            } else {
+                offset += length;
+            }
+        }
+        assert!(startup_ready(&bytes).unwrap());
+        assert_eq!(
+            decode(&bytes).unwrap().integrity.terminal_ring_poll_zero,
+            Some(true)
+        );
+        assert_eq!(
+            visit(bytes.as_slice(), |_| Ok(()))
+                .unwrap()
+                .integrity
+                .terminal_ring_poll_zero,
+            Some(true)
+        );
+        let outcome = bytes.len() - 8;
+        let terminal = bytes[bytes.len() - 88..].to_vec();
+        bytes.extend(terminal);
+        assert!(decode(&bytes).is_err());
+        assert!(visit(bytes.as_slice(), |_| Ok(())).is_err());
+        bytes.truncate(bytes.len() - 88);
+        let event_generation = 32 + 33 * 40 + 32 + 88;
+        bytes[event_generation] = 0;
+        assert!(decode(&bytes).is_err());
+        assert!(visit(bytes.as_slice(), |_| Ok(())).is_err());
+        bytes[event_generation] = 100;
+        for value in [0, 2, 3] {
+            bytes[outcome] = value;
+            assert!(decode(&bytes).is_err());
+            assert!(visit(bytes.as_slice(), |_| Ok(())).is_err());
+        }
+        bytes[outcome] = 1;
+        bytes[outcome - 16] = 1;
+        assert!(decode(&bytes).is_err());
+        assert!(visit(bytes.as_slice(), |_| Ok(())).is_err());
+        assert_eq!(
+            decode(&generation_stream(123, false))
+                .unwrap()
+                .integrity
+                .terminal_ring_poll_zero,
+            None
+        );
+    }
+
+    #[test]
     fn process_generation_wire_round_trips() {
         for owner in [false, true] {
             let mut bytes = frame(1, 0, 1, 1, &[]);
@@ -1261,9 +1349,11 @@ mod tests {
             bytes.extend(matrix(&mut sequence));
             sequence += 1;
             let mut body = event();
+            body[0..2].copy_from_slice(&28u16.to_le_bytes());
             if owner {
                 body[0..2].copy_from_slice(&22u16.to_le_bytes());
                 body[40..42].copy_from_slice(&OPERATION_ASYNC_SIGNAL.to_le_bytes());
+                body[48..56].copy_from_slice(&0u64.to_le_bytes());
                 body[56..64].copy_from_slice(&19u64.to_le_bytes());
             }
             body.extend(123u64.to_le_bytes());
@@ -1294,6 +1384,23 @@ mod tests {
                 .captured_detail(&Inventory::bundled().unwrap())
                 .unwrap();
             assert_eq!(detail["actor"]["process_start_boottime_ns"], 100);
+            let usage = visited[0]
+                .historical_usage(&Inventory::bundled().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(usage.actor.process_start_boottime_ns, Some(100));
+            if owner {
+                assert!(matches!(
+                    usage.source_context,
+                    SourceContext::FileOwnerSetter {
+                        setter: TaskLifetime {
+                            process_start_boottime_ns: Some(100),
+                            ..
+                        },
+                        ..
+                    }
+                ));
+            }
         }
     }
 
@@ -1396,7 +1503,7 @@ mod tests {
     fn lifecycle_cause_bitmap_is_bounded_and_never_weakens_failure() {
         for (flags, expected) in [
             (0, "unavailable (legacy receipt)"),
-            ((1u64 << 63) | 1, "exit_identity_mismatch"),
+            ((1u64 << 63) | 1, "admission_or_exit_identity_mismatch"),
             ((1u64 << 63) | 2, "fork_missing_start"),
             ((1u64 << 63) | 4, "fork_map_update"),
             ((1u64 << 63) | 8, "residual_depth"),
@@ -1407,7 +1514,7 @@ mod tests {
             ((1u64 << 63) | 256, "owner_registration_race"),
             (
                 (1u64 << 63) | 17,
-                "exit_identity_mismatch,residual_admitted",
+                "admission_or_exit_identity_mismatch,residual_admitted",
             ),
             (
                 (1u64 << 63) | 512,

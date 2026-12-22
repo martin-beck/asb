@@ -33,6 +33,7 @@ export class NativeToolBroker {
     this.sealing = false;
     this.nextToken = 0;
     this.snapshotSequences = new Map();
+    this.observeReplay = typeof options.observeReplay === 'function' ? options.observeReplay : undefined;
     this.server = createServer(socket => {
       this.connections.add(socket);
       socket.once('close', () => this.connections.delete(socket));
@@ -44,10 +45,14 @@ export class NativeToolBroker {
       const message = await frame(socket);
       if (this.sealing) throw new Error('Native tool broker is sealing its recording');
       if (this.mode === 'replay' && message.op === 'invoke') {
-        try { reply(socket, { ok: true, value: await this.session.invoke(message.request) }); }
+        let observe;
+        try { observe = this.observeReplay?.(message); } catch { /* Optional evidence is best effort. */ }
+        try { reply(socket, { ok: true, value: await this.session.invoke(message.request, observe) }); }
         catch (error) { reply(socket, error instanceof Error ? { ok: false, name: error.name, message: error.message } : { ok: false, thrown: encodeThrown(error) }); }
       } else if (this.mode === 'replay' && message.op === 'reserve') {
-        const reservation = this.session.reserve(message.request);
+        let observe;
+        try { observe = this.observeReplay?.(message); } catch { /* Optional evidence is best effort. */ }
+        const reservation = this.session.reserve(message.request, observe);
         // A failure may occur before the later completion hook connects.
         reservation.outcome.catch(() => {});
         const token = this.nextToken++;

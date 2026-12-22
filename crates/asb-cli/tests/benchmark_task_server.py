@@ -40,10 +40,24 @@ class Task:
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_optional_observation_is_dropped_before_controller_frame_overflow(self):
+        small = {"event":"completed", "result":{"metadata":{"replay_observation":{"schema_version":1,"completed_exchanges":4}}, "stdout":""}}
+        self.assertIn("replay_observation", subject.optional_completed_frame(small))
+        base = {"event":"completed", "result":{"metadata":{}, "stdout":"x" * (subject.MAX_REQUEST - 110)}}
+        self.assertLess(len(json.dumps(base).encode()), subject.MAX_REQUEST)
+        large = {"event":"completed", "result":{"metadata":{"replay_observation":{"schema_version":1,"completed_exchanges":4}}, "stdout":base["result"]["stdout"]}}
+        self.assertGreaterEqual(len(json.dumps(large).encode()), subject.MAX_REQUEST)
+        encoded = subject.optional_completed_frame(large)
+        self.assertLess(len(encoded.encode()), subject.MAX_REQUEST)
+        self.assertNotIn("replay_observation", encoded)
+        self.assertIn("replay_observation", large["result"]["metadata"])
+
     def test_initial_idle_timeout_uses_only_a_bounded_controller_value(self):
         with patch.dict(os.environ, {subject.INITIAL_IDLE_TIMEOUT_ENV: "7320"}, clear=False):
             self.assertEqual(subject.initial_idle_timeout_seconds(), 7320)
-        for value in ["899", "43501", "not-a-number", "+900", ""]:
+        with patch.dict(os.environ, {subject.INITIAL_IDLE_TIMEOUT_ENV: "86400"}, clear=False):
+            self.assertEqual(subject.initial_idle_timeout_seconds(), 86400)
+        for value in ["899", str(subject.MAX_IDLE_TIMEOUT + 1), "not-a-number", "+900", ""]:
             with self.subTest(value=value), patch.dict(
                 os.environ, {subject.INITIAL_IDLE_TIMEOUT_ENV: value}, clear=False
             ):
@@ -116,6 +130,96 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(serve(task, io.StringIO(""), output, idle_timeout=0.1), 1)
         self.assertTrue(task.interrupted)
         self.assertIn("protocol deadline", json.loads(output.getvalue().splitlines()[-2])["reason"])
+
+    def test_completed_agent_waits_for_slow_settlement_and_both_cohorts(self):
+        now = [0.0]
+        requests = [
+            {"op": "agent", "idle_timeout_seconds": 15452},
+            {"op": "close"},
+        ]
+        class SettlementQueue:
+            def get(self, timeout):
+                request = requests.pop(0)
+                if request["op"] == "close":
+                    # 930s collector plus two independent 7200s barriers.
+                    now[0] += 15330
+                return request
+        def execute(_task, _request, _attach, *_args, **_kwargs):
+            return dict(stdout=b"", stderr=b"", exit_code=0)
+        with patch.object(subject, "time", SimpleNamespace(monotonic=lambda: now[0])), \
+             patch.object(subject.queue, "Queue", return_value=SettlementQueue()), \
+             patch.object(subject.threading, "Thread"), \
+             patch("asb_guest.execute_agent", side_effect=execute):
+            output, task = io.StringIO(), Task()
+            self.assertEqual(serve(task, io.StringIO(""), output, idle_timeout=900), 0)
+        self.assertEqual([json.loads(line)["event"] for line in output.getvalue().splitlines()],
+                         ["ready", "completed", "closed"])
+        self.assertFalse(task.interrupted)
+
+    def test_guest_survives_multiple_preparation_waves_before_first_agent(self):
+        now = [0.0]
+        requests = [
+            {"op": "agent", "idle_timeout_seconds": 475320},
+            {"op": "close"},
+        ]
+        class MultiWaveQueue:
+            def get(self, timeout):
+                request = requests.pop(0)
+                if request["op"] == "agent":
+                    # The first ready guest waits through 63 later waves and
+                    # the deferred launch and collector gate windows.
+                    now[0] += 63 * 7200 + 2 * 7200
+                return request
+        def execute(_task, _request, _attach, *_args, **_kwargs):
+            return dict(stdout=b"", stderr=b"", exit_code=0)
+        with patch.dict(os.environ, {subject.INITIAL_IDLE_TIMEOUT_ENV: "475320"}, clear=False), \
+             patch.object(subject, "time", SimpleNamespace(monotonic=lambda: now[0])), \
+             patch.object(subject.queue, "Queue", return_value=MultiWaveQueue()), \
+             patch.object(subject.threading, "Thread"), \
+             patch("asb_guest.execute_agent", side_effect=execute):
+            output, task = io.StringIO(), Task()
+            self.assertEqual(serve(task, io.StringIO(""), output), 0)
+        self.assertEqual([json.loads(line)["event"] for line in output.getvalue().splitlines()],
+                         ["ready", "completed", "closed"])
+        self.assertFalse(task.interrupted)
+
+    def test_explicit_post_agent_lease_can_shorten_initial_lease(self):
+        self.assertEqual(subject.idle_timeout_seconds({"idle_timeout_seconds": 900}, 475320), 900)
+        self.assertEqual(subject.idle_timeout_seconds({}, 475320), 475320)
+        self.assertEqual(subject.idle_timeout_seconds({"idle_timeout_seconds": subject.MAX_IDLE_TIMEOUT}, 475320), subject.MAX_IDLE_TIMEOUT)
+        for value in [899, subject.MAX_IDLE_TIMEOUT + 1, True, None, "900"]:
+            with self.subTest(value=value), self.assertRaises(subject.ExecutionError):
+                subject.idle_timeout_seconds({"idle_timeout_seconds": value}, 475320)
+
+    def test_short_post_agent_lease_expires_despite_long_initial_lease(self):
+        now = [0.0]
+        class IdleQueue:
+            first = True
+            def get(self, timeout):
+                if self.first:
+                    self.first = False
+                    return {"op": "agent", "idle_timeout_seconds": 900}
+                now[0] += 900
+                raise subject.queue.Empty
+        def execute(_task, _request, _attach, *_args, **_kwargs):
+            return dict(stdout=b"", stderr=b"", exit_code=0)
+        with patch.object(subject, "time", SimpleNamespace(monotonic=lambda: now[0])), \
+             patch.object(subject.queue, "Queue", return_value=IdleQueue()), \
+             patch.object(subject.threading, "Thread"), \
+             patch("asb_guest.execute_agent", side_effect=execute):
+            output, task = io.StringIO(), Task()
+            self.assertEqual(serve(task, io.StringIO(""), output, idle_timeout=475320), 1)
+        self.assertEqual(now[0], 900)
+        self.assertTrue(task.interrupted)
+        self.assertEqual([json.loads(line)["event"] for line in output.getvalue().splitlines()],
+                         ["ready", "completed", "error", "closed"])
+
+    def test_controller_eof_cancels_even_with_long_idle_lease(self):
+        task = Task()
+        output = io.StringIO()
+        self.assertEqual(serve(task, io.StringIO(""), output, idle_timeout=subject.MAX_IDLE_TIMEOUT), 1)
+        self.assertTrue(task.interrupted)
+        self.assertIn("controller disconnected", output.getvalue())
 
     def test_typed_identifiers_preserve_wire_and_reject_unknown_operation_types(self):
         self.assertEqual([item.value for item in Operation],

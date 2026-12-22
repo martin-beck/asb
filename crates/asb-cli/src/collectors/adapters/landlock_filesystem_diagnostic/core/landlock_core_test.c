@@ -1,23 +1,211 @@
 /* Compile with the same libbpf headers and library as the collector. */
 #define main collector_main
+#include <time.h>
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+static int test_clock_gettime(clockid_t, struct timespec *);
+#define clock_gettime test_clock_gettime
+static int test_ring_buffer__poll(struct ring_buffer *, int);
+static struct bpf_map *test_find_map(const struct bpf_object *, const char *);
+static int test_map_fd(const struct bpf_map *);
+static __u32 test_key_size(const struct bpf_map *);
+static __u32 test_value_size(const struct bpf_map *);
+static int test_lookup(int, const void *, void *);
+static int test_next_key(int, const void *, void *);
+#define ring_buffer__poll test_ring_buffer__poll
+#define bpf_object__find_map_by_name test_find_map
+#define bpf_map__fd test_map_fd
+#define bpf_map__key_size test_key_size
+#define bpf_map__value_size test_value_size
+#define bpf_map_lookup_elem test_lookup
+#define bpf_map_get_next_key test_next_key
 #include "landlock_core.c"
+#undef clock_gettime
 #undef main
+#undef ring_buffer__poll
+#undef bpf_object__find_map_by_name
+#undef bpf_map__fd
+#undef bpf_map__key_size
+#undef bpf_map__value_size
+#undef bpf_map_lookup_elem
+#undef bpf_map_get_next_key
 #include <assert.h>
 #include <sys/wait.h>
 
 static int results[8];
 static size_t count, cursor;
+static uint64_t clock_values[32];
+static size_t clock_count, clock_index;
+static bool fake_clock_enabled;
+static uint64_t fake_clock(void) {
+  assert(clock_index < clock_count);
+  return clock_values[clock_index++];
+}
+static int test_clock_gettime(clockid_t clock, struct timespec *value) {
+  if (!fake_clock_enabled) return clock_gettime(clock, value);
+  uint64_t stamp = fake_clock();
+  if (!stamp) { errno = EIO; return -1; }
+  value->tv_sec = (time_t)(stamp / 1000000000ULL);
+  value->tv_nsec = (long)(stamp % 1000000000ULL);
+  return 0;
+}
+static bool stop_after_polls;
+static int fake_map, fake_admitted;
+static struct bpf_map *test_find_map(const struct bpf_object *obj, const char *name) {
+  (void)obj;
+  return (struct bpf_map *)(!strcmp(name, "admitted_tasks") ? &fake_admitted : &fake_map);
+}
+static int test_map_fd(const struct bpf_map *map) { (void)map; return 1; }
+static __u32 test_key_size(const struct bpf_map *map) { (void)map; return sizeof(uint32_t); }
+static __u32 test_value_size(const struct bpf_map *map) {
+  return map == (struct bpf_map *)&fake_admitted ? sizeof(struct task_lifetime) : sizeof(struct bpf_integrity);
+}
+static int test_lookup(int fd, const void *key, void *value) {
+  (void)fd; (void)key;
+  *(struct bpf_integrity *)value = (struct bpf_integrity){.ring_drops = 7};
+  return 0;
+}
+static int test_next_key(int fd, const void *key, void *next) {
+  (void)fd; (void)key; (void)next;
+  return -ENOENT;
+}
 static int fake_poll(struct ring_buffer *ring, int timeout) {
   (void)ring;
   assert(timeout == 0 && cursor < count);
   return results[cursor++];
+}
+static int test_ring_buffer__poll(struct ring_buffer *ring, int timeout) {
+  if (timeout == 100) {
+    (void)ring;
+    assert(cursor < count);
+    int result = results[cursor++];
+    if (stop_after_polls && cursor == count) stop = 1;
+    return result;
+  }
+  return fake_poll(ring, timeout);
 }
 static void check_drain(const int *values, size_t length, int expected) {
   assert(length <= sizeof(results) / sizeof(results[0]));
   memcpy(results, values, length * sizeof(*values));
   count = length;
   cursor = 0;
-  assert(drain_ring(NULL, fake_poll) == expected && cursor == length);
+  assert(drain_ring(NULL, fake_poll, monotonic_ns) == expected && cursor == length);
+}
+static void check_deadline(const int *values, size_t length, const uint64_t *times,
+                           size_t time_count, int expected, size_t polls) {
+  assert(length <= sizeof(results) / sizeof(results[0]));
+  assert(time_count <= sizeof(clock_values) / sizeof(clock_values[0]));
+  memcpy(results, values, length * sizeof(*values));
+  memcpy(clock_values, times, time_count * sizeof(*times));
+  count = length; cursor = 0;
+  clock_count = time_count; clock_index = 0;
+  assert(drain_ring(NULL, fake_poll, fake_clock) == expected);
+  assert(cursor == polls && clock_index == time_count);
+}
+static void check_settlement_timeout(void) {
+  struct instance instance = {
+    .object = (struct bpf_object *)&fake_map,
+    .ring = (struct ring_buffer *)&fake_map,
+  };
+  const uint64_t times[] = {1, 2, DRAIN_BUDGET_NS + 1};
+  memcpy(clock_values, times, sizeof(times));
+  clock_count = 3; clock_index = 0;
+  results[0] = 4; count = 1; cursor = 0;
+  struct final receipt = {};
+  struct reader reader = {};
+  fake_clock_enabled = true;
+  drain_and_receipt(&instance, &receipt, &reader);
+  fake_clock_enabled = false;
+  receipt.reader_truncations += reader.truncations;
+  assert(clock_index == 3 && cursor == 1);
+  assert(receipt.drain_outcome == 2 && receipt.ring_drops == 7 && receipt.reader_truncations >= 1);
+  FILE *stream = tmpfile();
+  assert(stream);
+  int saved = dup(STDOUT_FILENO);
+  assert(saved >= 0 && fflush(stdout) == 0 && dup2(fileno(stream), STDOUT_FILENO) >= 0);
+  assert(emit(3, &receipt, sizeof(receipt)) == 0);
+  assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+  assert(fseek(stream, sizeof(struct header), SEEK_SET) == 0);
+  struct final emitted;
+  assert(fread(&emitted, sizeof(emitted), 1, stream) == 1);
+  assert(emitted.drain_outcome == 2 && emitted.ring_drops == 7 && emitted.reader_truncations >= 1);
+  assert(fclose(stream) == 0);
+}
+static void check_terminal_receipt(int result, bool has_ring, uint64_t expected) {
+  struct instance instance = {
+    .object = (struct bpf_object *)&fake_map,
+    .ring = has_ring ? (struct ring_buffer *)&fake_map : NULL,
+  };
+  struct final receipt = {};
+  struct reader reader = {};
+  results[0] = result;
+  count = has_ring ? 1 : 0;
+  cursor = 0;
+  drain_and_receipt(&instance, &receipt, &reader);
+  assert(cursor == count && receipt.drain_outcome == expected);
+  assert(reader.truncations == (!has_ring || result < 0 ? 1U : 0U));
+  if (has_ring) assert(receipt.ring_drops == 7);
+  receipt.reader_truncations += reader.truncations;
+  FILE *stream = tmpfile();
+  assert(stream);
+  int saved = dup(STDOUT_FILENO);
+  assert(saved >= 0 && fflush(stdout) == 0 && dup2(fileno(stream), STDOUT_FILENO) >= 0);
+  assert(emit(3, &receipt, sizeof(receipt)) == 0);
+  assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+  assert(fseek(stream, sizeof(struct header), SEEK_SET) == 0);
+  struct final emitted;
+  assert(fread(&emitted, sizeof(emitted), 1, stream) == 1);
+  assert(emitted.drain_outcome == expected && emitted.reader_truncations == receipt.reader_truncations);
+  assert(fclose(stream) == 0);
+}
+static void check_collection(const int *values, size_t length, bool stop_at_end, bool with_boundary, int final_poll, uint64_t truncations) {
+  assert(length <= sizeof(results) / sizeof(results[0]));
+  memcpy(results, values, length * sizeof(*values));
+  count = length;
+  cursor = 0;
+  stop = 0;
+  stop_after_polls = stop_at_end;
+  struct instance instance = {
+    .object = (struct bpf_object *)&fake_map,
+    .ring = (struct ring_buffer *)&fake_map,
+  };
+  struct reader reader = {};
+  struct boundary_channel boundary = {.fd = -1};
+  int sockets[2] = {-1, -1};
+  if (with_boundary) {
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+    boundary.fd = sockets[0];
+  }
+  collect_events(&instance, &reader, &boundary);
+  assert(cursor == length && reader.truncations == truncations);
+  if (with_boundary) {
+    if (truncations) assert(boundary_incomplete(&boundary, stop));
+    assert(close(sockets[0]) == 0 && close(sockets[1]) == 0);
+  }
+
+  /* The normal final drain still preserves its receipt and the earlier error. */
+  results[0] = final_poll;
+  count = 1;
+  cursor = 0;
+  struct final receipt = {};
+  drain_and_receipt(&instance, &receipt, &reader);
+  receipt.reader_truncations += reader.truncations;
+  uint64_t expected_truncations = truncations + (final_poll < 0 ? 1U : 0U);
+  assert(cursor == 1 && receipt.drain_outcome == (final_poll < 0 ? 2U : 1U) && receipt.ring_drops == 7);
+  assert(receipt.reader_truncations == expected_truncations);
+  FILE *stream = tmpfile();
+  assert(stream);
+  int saved = dup(STDOUT_FILENO);
+  assert(saved >= 0 && fflush(stdout) == 0 && dup2(fileno(stream), STDOUT_FILENO) >= 0);
+  assert(emit(3, &receipt, sizeof(receipt)) == 0);
+  assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+  assert(fseek(stream, sizeof(struct header), SEEK_SET) == 0);
+  struct final emitted;
+  assert(fread(&emitted, sizeof(emitted), 1, stream) == 1);
+  assert(emitted.reader_truncations == expected_truncations && emitted.ring_drops == 7);
+  assert(fclose(stream) == 0);
+  stop = 0;
+  stop_after_polls = false;
 }
 int main(void) {
   const int success[] = {4, -EINTR, 2, 0};
@@ -26,6 +214,35 @@ int main(void) {
   check_drain(success, 4, 0);
   check_drain(interrupted, 4, -EINTR);
   check_drain(failed, 2, -EIO);
+  const int busy[] = {1, -EINTR, 1};
+  const uint64_t timeout[] = {1, 2, 3, 4, 5, 6, DRAIN_BUDGET_NS + 1};
+  check_deadline(busy, 3, timeout, 7, -ETIMEDOUT, 3);
+  const int empty[] = {0};
+  const uint64_t just_in_time[] = {1, 2, DRAIN_BUDGET_NS};
+  check_deadline(empty, 1, just_in_time, 3, 0, 1);
+  const uint64_t late_zero[] = {1, 2, DRAIN_BUDGET_NS + 1};
+  check_deadline(empty, 1, late_zero, 3, -ETIMEDOUT, 1);
+  const uint64_t deadline_before_poll[] = {1, DRAIN_BUDGET_NS + 1};
+  check_deadline(empty, 1, deadline_before_poll, 2, -ETIMEDOUT, 0);
+  const uint64_t clock_start_failure[] = {0};
+  check_deadline(empty, 1, clock_start_failure, 1, -EIO, 0);
+  const uint64_t clock_failure[] = {1, 2, 0};
+  check_deadline(empty, 1, clock_failure, 3, -EIO, 1);
+  const uint64_t clock_reverse[] = {2, 1};
+  check_deadline(empty, 1, clock_reverse, 2, -EIO, 0);
+  check_settlement_timeout();
+  check_terminal_receipt(0, true, 1);
+  check_terminal_receipt(-EIO, true, 2);
+  check_terminal_receipt(0, false, 2);
+  const int fatal_poll[] = {-EIO};
+  const int interrupted_poll[] = {-EINTR, 2, 0};
+  check_collection(fatal_poll, 1, false, false, 0, 1);
+  check_collection(fatal_poll, 1, false, true, 0, 1);
+  check_collection(fatal_poll, 1, false, false, -EIO, 1);
+  check_collection(interrupted_poll, 3, true, false, 0, 0);
+  check_collection(interrupted_poll, 3, true, true, 0, 0);
+  struct final terminal = { .drain_outcome = 1 };
+  assert(sizeof(terminal) == 56 && terminal.drain_outcome == 1);
   int channel[2];
   assert(pipe(channel) == 0);
   pid_t child = fork();

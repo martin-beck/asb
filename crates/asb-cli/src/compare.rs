@@ -443,6 +443,17 @@ fn benchmark_identity_text(
 
 fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut files = Vec::new();
+    // Older operation documents may retain private call identity digests.
+    // Keep the original evidence in place but never link it from a report.
+    let private_operation_document = measurement_dir.join("operation-events.json");
+    let private_operation_identity = private_operation_document.canonicalize().ok();
+    #[cfg(unix)]
+    let private_operation_inode = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&private_operation_document)
+            .ok()
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    };
     // Measurement artifacts are the primary evidence for a comparison. Add
     // them before the bounded recursive inventory so a large external
     // workload workspace cannot crowd collector artifacts out of the
@@ -468,8 +479,23 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
     files
         .into_iter()
         .filter(|path| path.file_name().and_then(|name| name.to_str()) != Some("run.json"))
+        .filter(|path| path != &private_operation_document)
         .filter_map(|path| {
             let physical = path.canonicalize().ok()?;
+            if private_operation_identity.as_ref() == Some(&physical) {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if private_operation_inode.is_some_and(|identity| {
+                    fs::metadata(&physical)
+                        .ok()
+                        .is_some_and(|metadata| (metadata.dev(), metadata.ino()) == identity)
+                }) {
+                    return None;
+                }
+            }
             let relative = relative_artifact(sweep_parent, &physical)?;
             Some((
                 format!("../../{}", relative.to_string_lossy().replace('\\', "/")),
