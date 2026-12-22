@@ -6,6 +6,11 @@ and paged records; reports reconcile links against turn events and, where
 available, the independently retained collector capture. Historical records
 without source fields retain unknown provenance. AppArmor turn operations use
 only its bounded retained audit sample, not the full hook-detail stream.
+Its optional spawn-turn hint uses an observed full root generation matched to
+the measured root PID and start ticks, but is not independently verified and
+cannot exclude same-tick PID reuse. Root worker-thread launches and ambiguous
+or legacy generations remain unknown. Bad lineage evidence does not suppress
+independently timed turn observations. No operation ownership is inferred.
 Matching a source establishes evidence correspondence only: it does not prove
 causal ownership, complete capture, or task success. Existing per-collector
 classification and shutdown qualifications still apply.
