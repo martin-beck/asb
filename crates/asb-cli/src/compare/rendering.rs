@@ -2075,7 +2075,7 @@ fn render_landlock_turn_section(
         return "<p>Per-turn semantic and interface attribution is unavailable: this run did not retain completed turn operation or attributed event evidence.</p>".into();
     }
     let mut html = String::from(
-        "<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories; Landlock elements and AppArmor events are independently observed. Audit attempts include the captured process tree and are counted in the completed turn containing the entire observation. The association does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p>",
+        "<h3>Per-turn semantic operations and Landlock-restrictable elements</h3><p>Semantic operations are adapter-declared categories, structurally checked against retained turn boundaries but not independently authenticated; Landlock elements and AppArmor events are independently observed. Audit attempts include the captured process tree and are counted in the completed turn containing the entire observation. The association does not establish intent, causation, policy enforcement, syscall success, or complete tool coverage.</p>",
     );
     if let Some(document) = operation_document {
         let assigned = document["assigned_proxy_observations"]
@@ -2085,7 +2085,7 @@ fn render_landlock_turn_section(
             .as_array()
             .map(Vec::len);
         if let (Some(assigned), Some(unassigned)) = (assigned, unassigned) {
-            html.push_str(&format!("<p>Provider cassette call identity links: {assigned} linked to adapter tool-result turns, {unassigned} unassigned. A matching identity does not establish replay-time provider delivery or causation; native replay may supply the tool result independently.</p>"));
+            html.push_str(&format!("<p>Provider cassette call identity links: {assigned} linked to adapter tool-result turns, {unassigned} unassigned. Link references are structurally checked, but the original identity match cannot be reauthenticated from retained evidence. A matching identity does not establish replay-time provider delivery or causation; native replay may supply the tool result independently.</p>"));
         }
     }
     html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Provider cassette identity links</th><th>Landlock events</th><th>Landlock-restrictable elements</th><th>AppArmor audit attempts (time window)</th><th>AppArmor retained events</th><th>AppArmor rule candidates</th></tr></thead><tbody>");
@@ -4246,6 +4246,26 @@ mod tests {
             vec!["socket_bind", "socket_connect"]
         );
         assert!(landlock_unavailable_hooks(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn missing_semantics_cannot_reach_report_with_assigned_provider_links() {
+        let link = json!({"id":"proxy-1","kind":"tool.call","source":"provider-proxy",
+            "evidence":"observed","turn":1,"semantic_operation":"turn-1-tool-1",
+            "attribution":"unique-tool-result-call-id-digest"});
+        let mut documents = BTreeMap::from([(
+            "operation-events".to_owned(),
+            json!({
+                "status":"partial","assigned_proxy_observations":[link],
+                "unassigned_proxy_observations":[]
+            }),
+        )]);
+        assert!(source::validate_recorded_semantic_operations(&mut documents).is_err());
+        // The rejected document must not be handed to the report renderer.
+        let html = render_landlock_turn_section(None, None, None, None, None);
+        assert!(!html.contains("1 linked"));
+        documents.get_mut("operation-events").unwrap()["assigned_proxy_observations"] = json!([]);
+        assert!(source::validate_recorded_semantic_operations(&mut documents).is_ok());
     }
 
     #[test]

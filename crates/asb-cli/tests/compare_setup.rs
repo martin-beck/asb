@@ -456,6 +456,64 @@ fn invalid_matrix_does_not_publish_partial_files() {
 }
 
 #[test]
+fn report_does_not_link_historical_private_operation_digests() {
+    let project = Project::new();
+    project.benchmark(1, true);
+    let current = Project::summary(1, 1, "current");
+    project.write("configs/logs/attempt.log", &format!("{current}\n"));
+    project.write("captures/profile/run.json", &current.to_string());
+    let boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+        "completed":true,"turn_end_events":1,"total_turns":1,
+        "turns":[{"index":1,"start_ns":100,"end_ns":200,"tool_calls":1}]});
+    project.write("captures/profile/agent-turns.json", &boundaries.to_string());
+    let mut operations = json!({"schema_version":1,"status":"partial","semantic_operations":[
+        {"id":"turn-1","turn":1,"kind":"agent.turn","source":"pi-extension-turn-end-v1"},
+        {"id":"turn-1-model","turn":1,"parent":"turn-1","kind":"model.response","source":"pi-extension-turn-end-v1"},
+        {"id":"turn-1-tool-1","turn":1,"parent":"turn-1","kind":"filesystem.read","source":"pi-extension-turn-end-v1","proxy_call_id_sha256":"b".repeat(64)}
+    ],"assigned_proxy_observations":[{"id":"proxy-1","kind":"tool.call","source":"provider-proxy",
+        "evidence":"observed","turn":1,"semantic_operation":"turn-1-tool-1",
+        "attribution":"unique-tool-result-call-id-digest"}],"unassigned_proxy_observations":[]});
+    let path = "captures/profile/operation-events.json";
+    let original = operations.to_string();
+    project.write(path, &original);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        "operation-events.json",
+        project.0.join("captures/profile/alias.json"),
+    )
+    .unwrap();
+    std::fs::hard_link(
+        project.0.join(path),
+        project.0.join("captures/profile/hardlink.json"),
+    )
+    .unwrap();
+    success(project.command(&["compare", "configs/benchmark.toml"]));
+    let report_dir = project.0.join("configs/results/benchmark-comparison");
+    let html = std::fs::read_to_string(report_dir.join("report.html")).unwrap();
+    let comparison = std::fs::read_to_string(report_dir.join("comparison.json")).unwrap();
+    assert!(!html.contains("operation-events.json"));
+    assert!(!comparison.contains("operation-events.json"));
+    #[cfg(unix)]
+    assert!(!comparison.contains("alias.json"));
+    #[cfg(unix)]
+    assert!(!comparison.contains("hardlink.json"));
+    assert!(!html.contains(&"b".repeat(64)));
+    assert_eq!(
+        std::fs::read_to_string(project.0.join(path)).unwrap(),
+        original
+    );
+
+    operations["semantic_operations"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("proxy_call_id_sha256");
+    project.write(path, &operations.to_string());
+    success(project.command(&["compare", "configs/benchmark.toml"]));
+    let html = std::fs::read_to_string(report_dir.join("report.html")).unwrap();
+    assert!(!html.contains("operation-events.json"));
+}
+
+#[test]
 fn single_report_uses_custom_measurements_and_latest_log_without_transcripts() {
     let project = Project::new();
     project.benchmark(1, true);
