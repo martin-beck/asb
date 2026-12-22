@@ -337,6 +337,93 @@ fn apparmor_event_turns(event: &Value) -> std::collections::BTreeSet<u64> {
         .collect()
 }
 
+fn context_accounting_totals(value: &Value) -> Option<(u64, u64, u64, u64)> {
+    let events = value["events"].as_u64()?;
+    let count = |key: &str| -> Option<u64> {
+        value[key]
+            .as_object()?
+            .values()
+            .try_fold(0u64, |sum, value| sum.checked_add(value.as_u64()?))
+    };
+    let (raw, allocated) = (count("raw_turns")?, count("allocated_turns")?);
+    if raw > allocated || allocated > events {
+        return None;
+    }
+    let raw_turns = value["raw_turns"].as_object()?;
+    let allocated_turns = value["allocated_turns"].as_object()?;
+    for (turn, raw) in raw_turns {
+        let index = turn.parse::<u64>().ok()?;
+        if index == 0
+            || turn != &index.to_string()
+            || raw.as_u64()?
+                > allocated_turns
+                    .get(turn)
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+        {
+            return None;
+        }
+    }
+    for turn in allocated_turns.keys() {
+        let index = turn.parse::<u64>().ok()?;
+        if index == 0 || turn != &index.to_string() {
+            return None;
+        }
+    }
+    let phases = value["phases"].as_object()?;
+    let allowed = [
+        "turn",
+        "inter-turn",
+        "startup",
+        "teardown",
+        "boundary-crossing",
+        "execution-boundary-crossing",
+        "outside-execution",
+        "before-first-turn",
+        "after-last-turn",
+        "unclassified",
+        "clock-unavailable",
+        "clock-or-context-unavailable",
+    ];
+    if phases.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return None;
+    }
+    let phase_total = phases
+        .values()
+        .try_fold(0u64, |sum, value| sum.checked_add(value.as_u64()?))?;
+    if phase_total != events {
+        return None;
+    }
+    let phase = |name: &str| phases.get(name).and_then(Value::as_u64).unwrap_or(0);
+    if raw != phase("turn") {
+        return None;
+    }
+    let expected_allocated = raw
+        .checked_add(phase("inter-turn"))?
+        .checked_add(phase("startup"))?
+        .checked_add(phase("teardown"))?;
+    if allocated != expected_allocated {
+        return None;
+    }
+    let envelope = value["execution_envelope_available"].as_bool()?;
+    if (!envelope
+        && (phase("startup") != 0
+            || phase("teardown") != 0
+            || phase("outside-execution") != 0
+            || phase("execution-boundary-crossing") != 0))
+        || (envelope && (phase("before-first-turn") != 0 || phase("after-last-turn") != 0))
+    {
+        return None;
+    }
+    let unknown = ["clock-or-context-unavailable", "clock-unavailable"]
+        .iter()
+        .try_fold(0u64, |sum, key| match phases.get(*key) {
+            Some(value) => sum.checked_add(value.as_u64()?),
+            None => Some(sum),
+        })?;
+    (unknown <= events - allocated).then_some((events, raw, allocated, unknown))
+}
+
 fn context_accounting_summary(label: &str, value: Option<&Value>) -> String {
     let Some(value) = value else {
         return format!("<p>{}: unavailable.</p>", escape(label));
@@ -360,31 +447,9 @@ fn context_accounting_summary(label: &str, value: Option<&Value>) -> String {
             escape(label)
         );
     }
-    let count = |key: &str| -> Option<u64> {
-        value[key]
-            .as_object()?
-            .values()
-            .try_fold(0u64, |sum, value| sum.checked_add(value.as_u64()?))
-    };
-    let (Some(raw), Some(allocated)) = (count("raw_turns"), count("allocated_turns")) else {
+    let Some((_, raw, allocated, unknown)) = context_accounting_totals(value) else {
         return format!(
-            "<p>{}: unavailable (accounting incomplete).</p>",
-            escape(label)
-        );
-    };
-    if raw > allocated || allocated > events {
-        return format!(
-            "<p>{}: unavailable (inconsistent accounting).</p>",
-            escape(label)
-        );
-    }
-    let unknown = ["clock-or-context-unavailable", "clock-unavailable"]
-        .iter()
-        .filter_map(|key| value["phases"][*key].as_u64())
-        .try_fold(0u64, u64::checked_add);
-    let Some(unknown) = unknown.filter(|unknown| *unknown <= events - allocated) else {
-        return format!(
-            "<p>{}: retained eligible {events}; unqualified records excluded from the retained input stream {excluded}; unavailable (inconsistent unknown-event accounting).</p>",
+            "<p>{}: unavailable (accounting incomplete or inconsistent).</p>",
             escape(label)
         );
     };
@@ -435,11 +500,8 @@ fn render_context_comparison(apparmor: Option<&Value>, landlock: Option<&Value>)
 
     fn counts(value: Option<&Value>) -> Option<ContextCounts<'_>> {
         let value = value?;
-        if value["context_available"] != true
-            || value["source_qualified"] == false
-            || ["clock-or-context-unavailable", "clock-unavailable"]
-                .iter()
-                .any(|key| value["phases"][*key].as_u64().unwrap_or(0) != 0)
+        let (_, _, _, unknown) = context_accounting_totals(value)?;
+        if value["context_available"] != true || value["source_qualified"] == false || unknown != 0
         {
             return None;
         }
@@ -3201,8 +3263,8 @@ mod tests {
 
     #[test]
     fn shared_context_comparison_labels_allocation_and_missing_evidence() {
-        let apparmor = json!({"context_available":true,"execution_envelope_available":false,"phases":{},"raw_turns":{"1":4,"2":3},"allocated_turns":{"1":10,"2":5}});
-        let landlock = json!({"context_available":true,"execution_envelope_available":true,"phases":{},"raw_turns":{"1":2},"allocated_turns":{"1":7}});
+        let apparmor = json!({"events":15,"context_available":true,"execution_envelope_available":false,"phases":{"turn":7,"inter-turn":8},"raw_turns":{"1":4,"2":3},"allocated_turns":{"1":10,"2":5}});
+        let landlock = json!({"events":7,"context_available":true,"execution_envelope_available":true,"phases":{"turn":2,"inter-turn":5},"raw_turns":{"1":2},"allocated_turns":{"1":7}});
         let html = render_context_comparison(Some(&apparmor), Some(&landlock));
         assert!(html.contains("<td>1</td><td>4</td><td>10</td><td>2</td><td>7</td>"));
         assert!(html.contains("<td>2</td><td>3</td><td>5</td><td>0</td><td>0</td>"));
@@ -3225,8 +3287,7 @@ mod tests {
             render_context_comparison(Some(&wrong_clock), Some(&landlock))
                 .contains("<td>Unavailable</td><td>Unavailable</td>")
         );
-        let empty_verified =
-            json!({"context_available":true,"phases":{},"raw_turns":{},"allocated_turns":{}});
+        let empty_verified = json!({"events":0,"context_available":true,"execution_envelope_available":false,"phases":{},"raw_turns":{},"allocated_turns":{}});
         assert!(
             render_context_comparison(Some(&apparmor), Some(&empty_verified))
                 .contains("<td>1</td><td>4</td><td>10</td><td>0</td><td>0</td>")
@@ -3239,6 +3300,70 @@ mod tests {
             )
         );
         assert!(html.contains("different observation surfaces"));
+    }
+
+    #[test]
+    fn inconsistent_context_accounting_never_populates_turn_table() {
+        let good = json!({"events":3,"context_available":true,"execution_envelope_available":true,"phases":{"turn":1,"inter-turn":1,"outside-execution":1},
+            "raw_turns":{"1":1},"allocated_turns":{"1":2}});
+        for bad in [
+            json!({"events":1,"context_available":true,"phases":{"turn":1},"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
+            json!({"events":3,"context_available":true,"phases":{"turn":3},"raw_turns":{"1":2},"allocated_turns":{"1":1}}),
+            json!({"events":3,"context_available":true,"phases":{"turn":3},"raw_turns":{"1":"invalid"},"allocated_turns":{"1":1}}),
+            json!({"events":3,"context_available":true,"phases":{"turn":1,"clock-unavailable":2},"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
+            json!({"events":3,"context_available":true,"phases":{"turn":3},"raw_turns":{"1":1},"allocated_turns":{"2":2}}),
+            json!({"events":3,"context_available":true,"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
+            json!({"events":3,"context_available":true,"phases":null,"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
+            json!({"events":3,"context_available":true,"phases":{"turn":3,"clock-unavailable":"bad"},"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
+            json!({"events":3,"context_available":true,"phases":{"turn":2},"raw_turns":{"1":1},"allocated_turns":{"1":2}}),
+        ] {
+            let html = render_context_comparison(Some(&bad), Some(&good));
+            assert!(html.contains("accounting incomplete or inconsistent"));
+            assert!(html.contains(
+                "<td>1</td><td>Unavailable</td><td>Unavailable</td><td>1</td><td>2</td>"
+            ));
+        }
+    }
+
+    #[test]
+    fn phase_allocation_matches_classifier_and_envelope() {
+        let accounting = |phases: Value, raw: u64, allocated: u64, envelope: bool| {
+            let events = phases
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|value| value.as_u64().unwrap())
+                .sum::<u64>();
+            json!({"events":events,"context_available":true,"execution_envelope_available":envelope,
+                "phases":phases,"raw_turns":{"1":raw},"allocated_turns":{"1":allocated}})
+        };
+        for value in [
+            accounting(
+                json!({"turn":1,"inter-turn":1,"startup":1,"teardown":1,"boundary-crossing":1,"execution-boundary-crossing":1,"outside-execution":1}),
+                1,
+                4,
+                true,
+            ),
+            accounting(
+                json!({"turn":1,"inter-turn":1,"before-first-turn":1,"after-last-turn":1,"boundary-crossing":1}),
+                1,
+                2,
+                false,
+            ),
+        ] {
+            assert!(context_accounting_totals(&value).is_some());
+        }
+        for value in [
+            accounting(json!({"outside-execution":1}), 1, 1, true),
+            accounting(json!({"turn":1}), 0, 0, true),
+            accounting(json!({"future-unknown":1}), 0, 0, true),
+            accounting(json!({"startup":1}), 0, 1, false),
+            accounting(json!({"teardown":1}), 0, 1, false),
+            accounting(json!({"before-first-turn":1}), 0, 0, true),
+            accounting(json!({"boundary-crossing":1}), 0, 1, true),
+        ] {
+            assert!(context_accounting_totals(&value).is_none(), "{value}");
+        }
     }
 
     #[test]
@@ -3256,7 +3381,7 @@ mod tests {
         assert!(html.contains("including unknown clock or context 1 (10.0%"));
         assert!(html.contains("Attribution is incomplete"));
         assert!(html.contains("clock-unavailable: 1"));
-        let empty = json!({"events":0,"context_available":true,"raw_turns":{},"allocated_turns":{},"phases":{}});
+        let empty = json!({"events":0,"context_available":true,"execution_envelope_available":false,"raw_turns":{},"allocated_turns":{},"phases":{}});
         let html = render_context_comparison(Some(&empty), None);
         assert!(html.contains("percentage unavailable: no eligible retained observations"));
         assert!(html.contains("No per-turn counts are available"));
