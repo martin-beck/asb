@@ -1318,6 +1318,54 @@ fn unavailable_apparmor_turns_do_not_claim_zero_usage() {
 }
 
 #[test]
+fn report_accepts_historical_large_tool_count_but_rejects_versioned_or_invalid() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    let directory = "sweep-results/000-0/measurements";
+    let mut boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+        "completed":true,"turn_end_events":1,"total_turns":1,
+        "turns":[{"index":1,"start_ns":1,"end_ns":20,"tool_calls":70}]});
+    let mut operations = json!({"status":"observed","semantic_operations":[
+        {"id":"historical-tool","turn":1,"kind":"filesystem.read","source":"legacy"}
+    ]});
+    fixture.write(
+        &format!("{directory}/agent-turns.json"),
+        boundaries.to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        operations.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    assert!(
+        fixture
+            .0
+            .join("results/sweep-comparison/report.html")
+            .is_file()
+    );
+    operations["semantic_validation_version"] = json!(1);
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        operations.to_string(),
+    );
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+    operations
+        .as_object_mut()
+        .unwrap()
+        .remove("semantic_validation_version");
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        operations.to_string(),
+    );
+    boundaries["turns"][0]["end_ns"] = json!(1);
+    fixture.write(
+        &format!("{directory}/agent-turns.json"),
+        boundaries.to_string(),
+    );
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+}
+
+#[test]
 fn turn_report_uses_gauge_maximum_and_keeps_scope_units_and_semantics_separate() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 2);
