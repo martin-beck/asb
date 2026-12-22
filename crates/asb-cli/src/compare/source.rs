@@ -2469,6 +2469,23 @@ mod semantic_operation_tests {
     }
 
     #[test]
+    fn historical_semantics_do_not_invent_missing_identity_or_source() {
+        for operation in [
+            json!({"turn":1,"kind":"filesystem.read","source":"pi-extension-turn-end-v1"}),
+            json!({"id":"turn-1-tool-1","turn":1,"kind":"filesystem.read"}),
+        ] {
+            let mut documents = BTreeMap::from([
+                (
+                    "operation-events".to_owned(),
+                    json!({"semantic_operations":[operation]}),
+                ),
+                ("agent-turns".to_owned(), boundaries()),
+            ]);
+            assert!(validate_recorded_semantic_operations(&mut documents).is_err());
+        }
+    }
+
+    #[test]
     fn historical_semantics_keep_broader_graphs_but_quarantine_private_digests() {
         let mut old = operation_document();
         old.as_object_mut()

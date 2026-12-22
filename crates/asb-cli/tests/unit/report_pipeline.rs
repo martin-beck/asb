@@ -899,8 +899,18 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
     fixture.write(
         "sweep-results/000-0/measurements/operation-events.json",
         json!({"status":"observed","semantic_operations":[
-            {"turn":1,"kind":"filesystem.read"},{"turn":2,"kind":"filesystem.write"}
+            {"id":"turn-1-tool-1","turn":1,"kind":"filesystem.read","source":"pi-extension-turn-end-v1"},
+            {"id":"turn-2-tool-1","turn":2,"kind":"filesystem.write","source":"pi-extension-turn-end-v1"}
         ]})
+        .to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/agent-turns.json",
+        json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":2,"total_turns":2,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20},{"index":2,"start_ns":20,"end_ns":40}],
+            "kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":0,
+            "kernel_monotonic_offset_nanos":0})
         .to_string(),
     );
     fixture.write(
@@ -1279,8 +1289,16 @@ fn unavailable_apparmor_turns_do_not_claim_zero_usage() {
     let manifest = fixture.seed("", 1);
     fixture.write(
         "sweep-results/000-0/measurements/operation-events.json",
-        json!({"status":"observed","semantic_operations":[{"turn":1,"kind":"filesystem.read"}]})
-            .to_string(),
+        json!({"status":"observed","semantic_operations":[{"id":"turn-1-tool-1","turn":1,
+            "kind":"filesystem.read","source":"pi-extension-turn-end-v1"}]})
+        .to_string(),
+    );
+    fixture.write(
+        "sweep-results/000-0/measurements/agent-turns.json",
+        json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}]})
+        .to_string(),
     );
     fixture.write(
         "sweep-results/000-0/measurements/turn-measurements.json",
