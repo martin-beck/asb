@@ -444,6 +444,10 @@ pub(crate) fn verify_report_details_and_qualification(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    verify_terminal_ring_poll(
+        &analysis["coverage"],
+        stream.integrity.terminal_ring_poll_zero,
+    )?;
     let qualification = coverage::Coverage::new(
         declared,
         qualified_hooks,
@@ -869,6 +873,14 @@ pub(crate) fn verify_report_details_and_qualification(
     })
 }
 
+fn verify_terminal_ring_poll(coverage: &Value, outcome: Option<bool>) -> Result<(), String> {
+    match (coverage.get("terminal_ring_poll_zero"), outcome) {
+        (None, None) => Ok(()),
+        (Some(value), outcome) if *value == json!(outcome) => Ok(()),
+        _ => Err("Landlock terminal ring poll outcome differs from the raw capture".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -949,6 +961,21 @@ mod tests {
         bytes.extend(sequence.to_le_bytes());
         bytes.extend(body);
         bytes
+    }
+
+    #[test]
+    fn terminal_ring_poll_report_requires_matching_wire_receipt() {
+        assert!(verify_terminal_ring_poll(&json!({}), None).is_ok());
+        assert!(verify_terminal_ring_poll(&json!({"terminal_ring_poll_zero":null}), None).is_ok());
+        assert!(
+            verify_terminal_ring_poll(&json!({"terminal_ring_poll_zero":true}), Some(true)).is_ok()
+        );
+        assert!(verify_terminal_ring_poll(&json!({}), Some(true)).is_err());
+        assert!(
+            verify_terminal_ring_poll(&json!({"terminal_ring_poll_zero":false}), Some(true))
+                .is_err()
+        );
+        assert!(verify_terminal_ring_poll(&json!({"terminal_ring_poll_zero":true}), None).is_err());
     }
 
     fn fixture() -> (Vec<u8>, Value, Value, Value, Value) {

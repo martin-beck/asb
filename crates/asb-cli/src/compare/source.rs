@@ -1884,10 +1884,14 @@ pub(super) fn load_collectors(
             ));
         }
         let clock_verified =
-            crate::collectors::adapters::apparmor::verify_report_details(measurement_dir, manifest)
-                .map_err(|reason| {
-                    Error::Input(format!("AppArmor report validation failed: {reason}"))
-                })?;
+            crate::collectors::adapters::apparmor::verify_report_details_with_analysis(
+                measurement_dir,
+                manifest,
+                &collector,
+            )
+            .map_err(|reason| {
+                Error::Input(format!("AppArmor report validation failed: {reason}"))
+            })?;
         documents.insert(
             "apparmor-complete-event-details".into(),
             serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir,
