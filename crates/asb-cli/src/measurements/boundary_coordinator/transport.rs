@@ -447,6 +447,7 @@ impl<'a> Driver<'a> {
                     }
                     Ok(_) => return self.coordinator.fail(Unavailable::UnexpectedReceipt),
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => return self.coordinator.fail(Unavailable::CollectorFailed),
                 }
             }
@@ -588,10 +589,18 @@ impl<'a> Driver<'a> {
         for ((name, peer), descriptor) in self.peers.iter_mut().zip(&descriptors[1..]) {
             if descriptor.revents & libc::POLLIN != 0 {
                 loop {
+                    if Instant::now() >= deadline {
+                        return self.coordinator.fail(Unavailable::TimedOut);
+                    }
                     match peer.endpoint.read(&mut peer.incoming[peer.incoming_len..]) {
                         Ok(0) => return self.coordinator.fail(Unavailable::MissingReceipt),
                         Ok(count) => peer.incoming_len += count,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                            if Instant::now() >= deadline {
+                                return self.coordinator.fail(Unavailable::TimedOut);
+                            }
+                            continue;
+                        }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                         Err(_) => return self.coordinator.fail(Unavailable::CollectorFailed),
                     }
@@ -624,10 +633,18 @@ impl<'a> Driver<'a> {
             }
             if descriptor.revents & libc::POLLOUT != 0 {
                 while let Some((bytes, offset)) = &mut peer.outgoing {
+                    if Instant::now() >= deadline {
+                        return self.coordinator.fail(Unavailable::TimedOut);
+                    }
                     match peer.endpoint.write(&bytes[*offset..]) {
                         Ok(0) => return self.coordinator.fail(Unavailable::CollectorFailed),
                         Ok(count) => *offset += count,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                            if Instant::now() >= deadline {
+                                return self.coordinator.fail(Unavailable::TimedOut);
+                            }
+                            continue;
+                        }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                         Err(_) => return self.coordinator.fail(Unavailable::CollectorFailed),
                     }

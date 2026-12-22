@@ -211,10 +211,21 @@ pub(in crate::measurements) mod tests {
         root: &std::path::Path,
         adapter: &'static dyn CollectorAdapter,
     ) -> Collector {
+        channel_collector_with_exit(root, adapter, 0)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::measurements) fn channel_collector_with_exit(
+        root: &std::path::Path,
+        adapter: &'static dyn CollectorAdapter,
+        exit_code: u8,
+    ) -> Collector {
         let name = adapter.id();
         let runtime = crate::measurements::snapshot::runtime().unwrap();
         let python = crate::tools::host_executable(std::path::Path::new("python3")).unwrap();
-        let script = "import os,sys,signal\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(0))\nf=int(sys.argv[-1]);print('READY',flush=True)\nwhile True:\n b=b''\n while len(b)<40:\n  p=os.read(f,40-len(b))\n  if not p: os.close(f); signal.pause()\n  b+=p\n b=bytearray(b); b[5]=2; os.write(f,b)";
+        let script = format!(
+            "import os,sys,signal\nsignal.signal(signal.SIGINT,lambda *_:sys.exit({exit_code}))\nf=int(sys.argv[-1]);print('READY',flush=True)\nwhile True:\n b=b''\n while len(b)<40:\n  p=os.read(f,40-len(b))\n  if not p: os.close(f); signal.pause()\n  b+=p\n b=bytearray(b); b[5]=2; os.write(f,b)"
+        );
         let mut launch = crate::launch::ProcessLaunch::new(runtime);
         launch
             .arg("__asb-collector-channel")

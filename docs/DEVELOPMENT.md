@@ -96,8 +96,9 @@ and the original benchmark result is retained. Independently unconfirmed
 collector cleanup or evidence invalidation remains fatal. After a boundary
 failure, stopped raw captures are checked against their admitted file identities
 before their paths are retained. A missing, replaced, or changed capture is a
-finalization error even when collector failures are otherwise ignored, while the
-original benchmark result remains unchanged. This check is point-in-time; it
+finalization error even when collector failures are otherwise ignored. The run
+is marked failed while its independently measured workload grade is preserved.
+This check is point-in-time; it
 cannot guarantee subsequent path custody or detect changes before the stopped
 snapshot. Handshake and EOF
 waits have deadlines and a timeout is unavailable evidence, not an acknowledgement.
