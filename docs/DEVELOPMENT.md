@@ -6,6 +6,10 @@ unversioned graphs use their original broader bounded rules. Historical call
 identity digests are removed from the in-memory report view, not the retained
 artifact. These checks do not authenticate either artifact or detect a
 substitution that remains valid under the applicable profile.
+Report inventories omit the standard raw `operation-events.json` path and
+same-file aliases observed during inventory because older files may contain
+call digests. The original remains on disk; this is not a privacy boundary
+against arbitrary copies or files changed after inventory.
 
 New observed operation records include `observed_source_version: 1` and a
 collector ID plus capture-local event ID. The same link is present in inline
