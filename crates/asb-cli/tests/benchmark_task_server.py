@@ -40,6 +40,18 @@ class Task:
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_optional_observation_is_dropped_before_controller_frame_overflow(self):
+        small = {"event":"completed", "result":{"metadata":{"replay_observation":{"schema_version":1,"completed_exchanges":4}}, "stdout":""}}
+        self.assertIn("replay_observation", subject.optional_completed_frame(small))
+        base = {"event":"completed", "result":{"metadata":{}, "stdout":"x" * (subject.MAX_REQUEST - 110)}}
+        self.assertLess(len(json.dumps(base).encode()), subject.MAX_REQUEST)
+        large = {"event":"completed", "result":{"metadata":{"replay_observation":{"schema_version":1,"completed_exchanges":4}}, "stdout":base["result"]["stdout"]}}
+        self.assertGreaterEqual(len(json.dumps(large).encode()), subject.MAX_REQUEST)
+        encoded = subject.optional_completed_frame(large)
+        self.assertLess(len(encoded.encode()), subject.MAX_REQUEST)
+        self.assertNotIn("replay_observation", encoded)
+        self.assertIn("replay_observation", large["result"]["metadata"])
+
     def test_initial_idle_timeout_uses_only_a_bounded_controller_value(self):
         with patch.dict(os.environ, {subject.INITIAL_IDLE_TIMEOUT_ENV: "7320"}, clear=False):
             self.assertEqual(subject.initial_idle_timeout_seconds(), 7320)

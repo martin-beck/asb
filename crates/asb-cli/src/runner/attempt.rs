@@ -1639,6 +1639,12 @@ impl<'a> CompletedAttempt<'a> {
         settled.retain_turns(adapter_artifacts.turns.clone());
         settled.retain_sessions(adapter_artifacts.sessions.clone());
         settled.retain_semantic_markers(adapter_artifacts.semantic_markers.clone());
+        let replay_observation = settled
+            .evidence
+            .guest
+            .as_mut()
+            .and_then(|guest| guest.replay_observation.take());
+        settled.retain_replay_observation(replay_observation);
         settled.retain_operations(
             adapter_artifacts.operations.clone(),
             context.observation_key,

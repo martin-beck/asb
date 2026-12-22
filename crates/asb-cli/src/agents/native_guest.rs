@@ -66,6 +66,10 @@ pub(super) fn broker(
             include_str!("../../assets/scripts/native-tool-service.mjs"),
         ),
         (
+            "native-replay-observation.mjs",
+            include_str!("../../assets/scripts/native-replay-observation.mjs"),
+        ),
+        (
             "native-tool-broker.mjs",
             include_str!("../../assets/scripts/native-tool-broker.mjs"),
         ),

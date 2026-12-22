@@ -22,11 +22,11 @@ export async function sealBroker(broker, { programSha256, workspaceEffectSha256 
   return broker.finish(events => encodeSidecar(events, programSha256, workspaceEffectSha256));
 }
 
-export function replayBroker(sidecar, { programSha256, workspaceEffectSha256, applyEffects, agent = 'continue' }) {
+export function replayBroker(sidecar, { programSha256, workspaceEffectSha256, applyEffects, agent = 'continue', observeReplay }) {
   const decoded = decodeSidecar(sidecar, agent);
   if (decoded.programSha256 !== programSha256 || decoded.workspaceEffectSha256 !== workspaceEffectSha256) {
     throw new Error('Native tool sidecar does not match the selected program and workspace effects');
   }
   if (typeof applyEffects !== 'function') throw new TypeError('Native tool replay requires workspace-effect application');
-  return new NativeToolBroker('replay', decoded.exchanges, applyEffects, {agent});
+  return new NativeToolBroker('replay', decoded.exchanges, applyEffects, {agent, observeReplay});
 }

@@ -18,6 +18,20 @@ from enum import Enum
 from asb_execution import ExecutionError
 
 MAX_REQUEST = 1024 * 1024
+
+
+def optional_completed_frame(message):
+    """Keep optional replay observations inside the existing controller bound."""
+    encoded = json.dumps(message)
+    if len(encoded.encode()) < MAX_REQUEST:
+        return encoded
+    result = message.get("result")
+    metadata = result.get("metadata") if isinstance(result, dict) else None
+    if isinstance(metadata, dict) and "replay_observation" in metadata:
+        result = dict(result, metadata=dict(metadata))
+        result["metadata"].pop("replay_observation", None)
+        return json.dumps(dict(message, result=result))
+    return encoded
 DEFAULT_IDLE_TIMEOUT = 900
 # Covers the documented 10-hour execution budget, the largest official
 # environment-preparation default (2h2m), and the bounded cohort allowance.
@@ -95,7 +109,9 @@ def serve(task, source, destination, idle_timeout=None):
     emission_lock = threading.Lock()
     def emit(event, **fields):
         with emission_lock:
-            destination.write(json.dumps({"event": event.value, **fields}) + "\n")
+            message = {"event": event.value, **fields}
+            encoded = optional_completed_frame(message) if event == Event.COMPLETED else json.dumps(message)
+            destination.write(encoded + "\n")
             destination.flush()
 
     def reader():

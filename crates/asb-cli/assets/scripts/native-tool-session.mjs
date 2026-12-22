@@ -100,7 +100,7 @@ export class ReplaySession {
   }
   // Reserve dispatch order now, but apply recorded effects only when the
   // adapter signals that its corresponding native completion hook has fired.
-  reserve(request) {
+  reserve(request, observeAssignment) {
     if (this.closed) throw new Error('Native tool replay session is closed');
     let key;
     try {
@@ -133,7 +133,7 @@ export class ReplaySession {
     assignment.catch(() => {});
     identity.catch(() => {});
     const outcome = new Promise((resolve, reject) => {
-      item = { key, resolve, reject, assign, rejectAssignment, identify, rejectIdentity, released: false, applied: false };
+      item = { key, resolve, reject, assign, rejectAssignment, identify, rejectIdentity, observeAssignment, released: false, applied: false };
       this.pending.push(item);
     });
     this.drain().catch(error => this.abort(error));
@@ -144,8 +144,8 @@ export class ReplaySession {
       return outcome;
     }};
   }
-  invoke(request) {
-    try { return this.reserve(request).release(); }
+  invoke(request, observeAssignment) {
+    try { return this.reserve(request, observeAssignment).release(); }
     catch (error) { return Promise.reject(error); }
   }
   async drain() {
@@ -160,6 +160,7 @@ export class ReplaySession {
           const item = this.pending.splice(index, 1)[0];
           this.assigned.set(expected.ordinal, item);
           this.nextDispatch++;
+          try { item.observeAssignment?.(expected.ordinal); } catch { /* Optional evidence cannot interrupt replay. */ }
           item.assign(clone(expected.outcome));
           item.identify(expected.ordinal);
         }

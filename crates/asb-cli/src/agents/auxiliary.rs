@@ -5,18 +5,140 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+const OBSERVATION_LIMIT: usize = 8192;
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReplayObservation {
+    pub(crate) schema_version: u8,
+    pub(crate) agent: String,
+    pub(crate) completed_exchanges: u64,
+    pub(crate) overflow: bool,
+    pub(crate) entries: Vec<ReplayExchange>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReplayExchange {
+    pub(crate) ordinal: u64,
+    pub(crate) digest: Option<String>,
+}
+
+impl ReplayObservation {
+    pub(super) fn valid(&self) -> bool {
+        self.schema_version == 2
+            && matches!(self.agent.as_str(), "pi" | "opencode")
+            && self.completed_exchanges <= 65_536
+            && self.entries.len() <= 64
+            && (self.overflow || self.entries.len() as u64 == self.completed_exchanges)
+            && self.entries.iter().enumerate().all(|(index, entry)| {
+                entry.ordinal == index as u64
+                    && entry.ordinal < self.completed_exchanges
+                    && entry.digest.as_ref().is_none_or(|digest| {
+                        digest.len() == 64
+                            && digest
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    })
+            })
+    }
+}
+
+impl ReplayObservation {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > OBSERVATION_LIMIT
+            || !bytes.ends_with(b"\n")
+            || bytes.iter().filter(|byte| **byte == b'\n').count() != 1
+        {
+            return None;
+        }
+        let value: Self = serde_json::from_slice(bytes).ok()?;
+        value.valid().then_some(value)
+    }
+}
+
+#[cfg(unix)]
+struct ObservationChannel {
+    reader: std::os::unix::net::UnixStream,
+    bytes: Vec<u8>,
+    invalid: bool,
+    eof: bool,
+}
+
+#[cfg(unix)]
+impl ObservationChannel {
+    fn pair() -> std::io::Result<(Self, std::os::unix::net::UnixStream)> {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        writer.set_nonblocking(true)?;
+        Ok((
+            Self {
+                reader,
+                bytes: Vec::new(),
+                invalid: false,
+                eof: false,
+            },
+            writer,
+        ))
+    }
+
+    fn drain(&mut self) {
+        let mut bytes = [0; 1024];
+        loop {
+            if self.invalid {
+                break;
+            }
+            match self.reader.read(&mut bytes) {
+                Ok(0) => {
+                    self.eof = true;
+                    break;
+                }
+                Ok(count) if self.bytes.len().saturating_add(count) <= OBSERVATION_LIMIT => {
+                    self.bytes.extend_from_slice(&bytes[..count]);
+                }
+                Ok(_) => {
+                    self.invalid = true;
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    self.invalid = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> Option<ReplayObservation> {
+        self.drain();
+        (!self.invalid && self.eof)
+            .then(|| ReplayObservation::decode(&self.bytes))
+            .flatten()
+    }
+}
+
 pub(crate) struct AuxiliaryService {
     child: Child,
     diagnostics: std::sync::mpsc::Receiver<Vec<u8>>,
     diagnostic_path: Option<PathBuf>,
+    #[cfg(unix)]
+    observation: Option<ObservationChannel>,
 }
 
 /// Validated adapter service command, held until collectors are attached.
-pub(crate) struct AuxiliaryPlan(Command);
+pub(crate) struct AuxiliaryPlan(Command, bool);
 
 impl AuxiliaryPlan {
     pub(crate) fn new(command: Command) -> Self {
-        Self(command)
+        Self(command, false)
+    }
+
+    pub(crate) fn observe_replay(mut self, key: &str, format: &str) -> Self {
+        self.0.env("ASB_NATIVE_REPLAY_OBSERVATION_KEY", key);
+        self.0.env("ASB_NATIVE_REPLAY_OBSERVATION_FORMAT", format);
+        self.1 = true;
+        self
     }
 
     #[cfg(test)]
@@ -28,7 +150,7 @@ impl AuxiliaryPlan {
         mut self,
         diagnostic_path: &Path,
     ) -> Result<AuxiliaryService, Error> {
-        AuxiliaryService::start_with_diagnostic(&mut self.0, Some(diagnostic_path.to_path_buf()))
+        AuxiliaryService::start_inner(&mut self.0, Some(diagnostic_path.to_path_buf()), self.1)
     }
 }
 
@@ -38,16 +160,79 @@ impl AuxiliaryService {
         Self::start_with_diagnostic(command, None)
     }
 
+    #[cfg(test)]
     fn start_with_diagnostic(
         command: &mut Command,
         diagnostic_path: Option<PathBuf>,
     ) -> Result<Self, Error> {
+        Self::start_inner(command, diagnostic_path, false)
+    }
+
+    fn start_inner(
+        command: &mut Command,
+        diagnostic_path: Option<PathBuf>,
+        observe_replay: bool,
+    ) -> Result<Self, Error> {
+        command.env_remove("ASB_NATIVE_REPLAY_OBSERVATION_FD");
+        command.env_remove("ASB_NATIVE_REPLAY_OBSERVATION_DEV");
+        command.env_remove("ASB_NATIVE_REPLAY_OBSERVATION_INO");
+        command.env_remove("ASB_GUEST_AGENT_REQUEST");
+        if !observe_replay {
+            command.env_remove("ASB_NATIVE_REPLAY_OBSERVATION_KEY");
+            command.env_remove("ASB_NATIVE_REPLAY_OBSERVATION_FORMAT");
+        }
+        #[cfg(unix)]
+        let (observation, writer) = if observe_replay {
+            ObservationChannel::pair().map_or((None, None), |(reader, writer)| {
+                use std::os::fd::AsRawFd;
+                use std::os::unix::process::CommandExt;
+                let fd = writer.as_raw_fd();
+                use std::os::unix::fs::MetadataExt;
+                let identity = writer.try_clone().ok().and_then(|file| {
+                    std::fs::File::from(std::os::fd::OwnedFd::from(file))
+                        .metadata()
+                        .ok()
+                });
+                let Some(identity) = identity else {
+                    return (None, None);
+                };
+                command
+                    .env("ASB_NATIVE_REPLAY_OBSERVATION_FD", fd.to_string())
+                    .env(
+                        "ASB_NATIVE_REPLAY_OBSERVATION_DEV",
+                        identity.dev().to_string(),
+                    )
+                    .env(
+                        "ASB_NATIVE_REPLAY_OBSERVATION_INO",
+                        identity.ino().to_string(),
+                    );
+                // This flag change occurs only in the forked service child.
+                // A failed optional handoff must not prevent service startup.
+                #[allow(unsafe_code)]
+                unsafe {
+                    command.pre_exec(move || {
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags >= 0 {
+                            libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                        }
+                        Ok(())
+                    });
+                }
+                (Some(reader), Some(writer))
+            })
+        } else {
+            (None, None)
+        };
+        #[cfg(not(unix))]
+        let _ = observe_replay;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| Error::Run("cannot start adapter auxiliary service".into()))?;
+        #[cfg(unix)]
+        drop(writer);
         let stdout = child.stdout.take().expect("piped service stdout");
         let stderr = child.stderr.take().expect("piped service stderr");
         let (diagnostics_send, diagnostics) = std::sync::mpsc::sync_channel(1);
@@ -81,6 +266,8 @@ impl AuxiliaryService {
                 child,
                 diagnostics,
                 diagnostic_path,
+                #[cfg(unix)]
+                observation,
             }),
             result => {
                 let timed_out = matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
@@ -136,6 +323,10 @@ impl AuxiliaryService {
         }
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
+            #[cfg(unix)]
+            if let Some(observation) = &mut self.observation {
+                observation.drain();
+            }
             if let Some(status) = self.child.try_wait().map_err(crate::io_error)? {
                 return if status.success() {
                     Ok(())
@@ -153,6 +344,17 @@ impl AuxiliaryService {
                 ));
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub(crate) fn take_replay_observation(&mut self) -> Option<ReplayObservation> {
+        #[cfg(unix)]
+        {
+            self.observation.take().and_then(ObservationChannel::finish)
+        }
+        #[cfg(not(unix))]
+        {
+            None
         }
     }
 
@@ -274,6 +476,146 @@ impl Drop for AuxiliaryService {
 #[cfg(all(test, unix))]
 mod tests {
     use super::AuxiliaryService;
+
+    #[test]
+    fn optional_replay_channel_survives_only_service_exec() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::process::{Command, Stdio};
+        let (mut owner, writer) = super::ObservationChannel::pair().unwrap();
+        let fd = writer.as_raw_fd();
+        let probe = format!("test -e /proc/self/fd/{fd}");
+        assert!(
+            !Command::new("/bin/sh")
+                .args(["-c", &probe])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut service = Command::new("/bin/sh");
+        service.args(["-c", "printf 'READY\\n'; read ignored; python3 -c 'import os,json; os.write(int(os.environ[\"ASB_NATIVE_REPLAY_OBSERVATION_FD\"]), (json.dumps({\"schema_version\":2,\"agent\":\"pi\",\"completed_exchanges\":3,\"overflow\":False,\"entries\":[{\"ordinal\":i,\"digest\":None} for i in range(3)]})+\"\\n\").encode())'"]);
+        service.stdout(Stdio::piped());
+        let mut service = super::AuxiliaryPlan::new(service)
+            .observe_replay(&"2a".repeat(32), "exact")
+            .start_with_diagnostic(std::path::Path::new("/dev/null"))
+            .unwrap();
+        service.settle().unwrap();
+        assert_eq!(
+            service
+                .take_replay_observation()
+                .unwrap()
+                .completed_exchanges,
+            3
+        );
+        drop(writer);
+        let mut data = [0; 1];
+        assert_eq!(owner.reader.read(&mut data).unwrap(), 0);
+    }
+
+    #[test]
+    fn optional_replay_channel_rejects_partial_duplicate_and_oversized_frames() {
+        use std::io::Write;
+        for bytes in [
+            b"{\"schema_version\":1,\"completed_exchanges\":1}".to_vec(),
+            b"{\"schema_version\":1,\"completed_exchanges\":1}\n{}\n".to_vec(),
+            vec![b'x'; super::OBSERVATION_LIMIT + 1],
+            b"{\"schema_version\":1,\"completed_exchanges\":65537}\n".to_vec(),
+            b"{\"schema_version\":1,\"completed_exchanges\":1,\"raw_id\":\"secret\"}\n".to_vec(),
+        ] {
+            let (mut owner, mut writer) = super::ObservationChannel::pair().unwrap();
+            writer.write_all(&bytes).unwrap();
+            drop(writer);
+            owner.drain();
+            assert!(owner.finish().is_none());
+        }
+    }
+
+    #[test]
+    fn optional_replay_channel_never_blocks_on_saturation_or_closed_reader() {
+        use std::io::Write;
+        let (reader, mut writer) = super::ObservationChannel::pair().unwrap();
+        let bytes = [0; 4096];
+        let mut saturated = false;
+        for _ in 0..4096 {
+            match writer.write(&bytes) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    saturated = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected channel error: {error}"),
+            }
+        }
+        assert!(saturated);
+        drop(reader);
+        drop(writer);
+        let (reader, mut writer) = super::ObservationChannel::pair().unwrap();
+        drop(reader);
+        assert_eq!(
+            writer.write(b"x").unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn optional_replay_channel_failure_does_not_change_service_settlement() {
+        use std::process::Command;
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf 'READY\\n'; read ignored; python3 -c 'import os;\ntry: os.write(int(os.environ[\"ASB_NATIVE_REPLAY_OBSERVATION_FD\"]),b\"x\")\nexcept OSError: pass'; exit 0"]);
+        let mut service = super::AuxiliaryPlan::new(command)
+            .observe_replay(&"2a".repeat(32), "exact")
+            .start_with_diagnostic(std::path::Path::new("/dev/null"))
+            .unwrap();
+        service.observation.take();
+        assert!(service.settle().is_ok());
+        assert!(service.take_replay_observation().is_none());
+    }
+
+    #[test]
+    fn optional_real_native_replay_service_emits_private_identity_receipt() {
+        use std::process::Command;
+        let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let test = project.join("tests/native_replay_receipt_service.mjs");
+        let mut command = Command::new("node");
+        command.arg(test).env("ASB_NATIVE_TOOL_AGENT", "opencode");
+        let mut service = super::AuxiliaryPlan::new(command)
+            .observe_replay(&"2a".repeat(32), "exact")
+            .start_with_diagnostic(std::path::Path::new("/dev/null"))
+            .unwrap();
+        service.settle().unwrap();
+        let receipt = service.take_replay_observation().unwrap();
+        assert_eq!(receipt.agent, "opencode");
+        assert_eq!(receipt.completed_exchanges, 1);
+        assert_eq!(receipt.entries[0].ordinal, 0);
+        assert_eq!(
+            receipt.entries[0].digest.as_deref(),
+            Some("476e566e92fbae2a0a2a96b2703e99b8d7dd1c1a39b61c97b66223bbca7605e1")
+        );
+    }
+
+    #[test]
+    fn optional_observation_malformed_json_value_does_not_invalidate_guest_result() {
+        #[derive(serde::Deserialize)]
+        struct Record {
+            #[serde(
+                default,
+                deserialize_with = "super::super::driver::optional_replay_observation"
+            )]
+            observation: Option<crate::measurements::turns::NativeReplayIdentity>,
+            result: u8,
+        }
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!("bad"),
+            serde_json::json!({"schema_version":1,"completed_exchanges":"bad"}),
+        ] {
+            let record: Record =
+                serde_json::from_value(serde_json::json!({"observation":value,"result":7}))
+                    .unwrap();
+            assert!(record.observation.is_none());
+            assert_eq!(record.result, 7);
+        }
+    }
     #[test]
     fn early_service_exit_reports_classification_without_private_output() {
         let mut command = std::process::Command::new("/bin/sh");

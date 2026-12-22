@@ -2113,6 +2113,8 @@ pub(super) fn load_collectors(
         }));
     }
     if let Some(operations) = documents.get("operation-events") {
+        crate::measurements::turns::validate_native_replay_identity_document(operations)
+            .map_err(|error| Error::Input(format!("replay identity validation failed: {error}")))?;
         let provenance = crate::measurements::turns::observed_provenance_version(operations)
             .map_err(|error| {
                 Error::Input(format!("observed operation validation failed: {error}"))

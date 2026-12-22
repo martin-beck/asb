@@ -54,6 +54,7 @@ pub(super) static ADAPTER: StaticAdapter = StaticAdapter::new(
 .with_native_snapshot_check(snapshot::verify)
 .with_collection(collect)
 .with_observation_key()
+.with_replay_semantic_operations(replay_semantic_operations)
 .with_artifact_specs(&[
     super::super::ArtifactSpec {
         namespace: "pi",
@@ -218,6 +219,19 @@ struct SummaryArtifacts {
     token_usage: Option<crate::measurements::TokenUsage>,
     steps: Option<u64>,
     operations: Vec<crate::measurements::turns::SemanticOperation>,
+}
+
+pub(crate) fn replay_semantic_operations(
+    frozen: &super::super::FrozenArtifacts,
+) -> Option<Vec<crate::measurements::turns::SemanticOperation>> {
+    let document = frozen.document("pi-summary.json")?;
+    let summary = summary_artifacts(document).ok()?;
+    let boundaries: crate::measurements::turns::Boundaries =
+        serde_json::from_value(document.get("turn_boundaries")?.clone()).ok()?;
+    boundaries.validate(summary.steps).ok()?;
+    crate::measurements::turns::validate_semantic_operations(&summary.operations, &boundaries)
+        .ok()?;
+    Some(summary.operations)
 }
 
 /// Pi's JSON output includes complete tool-result payloads.  The adapter
