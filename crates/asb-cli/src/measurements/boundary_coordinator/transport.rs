@@ -12,9 +12,35 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 pub(super) const FRAME_BYTES: usize = 40;
 const MAGIC: [u8; 4] = *b"ASBC";
+
+fn poll_before(fds: &mut [libc::pollfd], deadline: Instant) -> io::Result<bool> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        let millis = remaining
+            .as_millis()
+            .saturating_add(1)
+            .min(i32::MAX as u128) as i32;
+        // SAFETY: the slice contains initialized pollfd values for the call.
+        let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+        if result > 0 {
+            return Ok(true);
+        }
+        if result == 0 {
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Message {
@@ -178,6 +204,7 @@ pub(super) struct Driver<'a> {
     cancel: UnixStream,
     closing: bool,
     eof_observed: bool,
+    pending_deadline: Option<Instant>,
 }
 
 impl<'a> Driver<'a> {
@@ -214,6 +241,7 @@ impl<'a> Driver<'a> {
             cancel,
             closing: false,
             eof_observed: false,
+            pending_deadline: None,
         })
     }
 
@@ -279,6 +307,7 @@ impl<'a> Driver<'a> {
             cancel,
             closing: false,
             eof_observed: false,
+            pending_deadline: None,
         }
     }
 
@@ -315,6 +344,7 @@ impl<'a> Driver<'a> {
             cancel,
             closing: false,
             eof_observed: false,
+            pending_deadline: None,
         })
     }
 
@@ -354,6 +384,11 @@ impl<'a> Driver<'a> {
 
     #[cfg(target_os = "linux")]
     pub(super) fn await_producer_eof(&mut self) -> Status {
+        self.await_producer_eof_before(Instant::now() + Duration::from_secs(30))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn await_producer_eof_before(&mut self, deadline: Instant) -> Status {
         if !self.closing || self.coordinator.status() != Status::Finished {
             return self.coordinator.fail(Unavailable::MissingReceipt);
         }
@@ -386,12 +421,10 @@ impl<'a> Driver<'a> {
                     revents: 0,
                 });
             }
-            let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-            if result < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return self.coordinator.fail(Unavailable::CollectorFailed);
+            match poll_before(&mut fds, deadline) {
+                Ok(true) => {}
+                Ok(false) => return self.coordinator.fail(Unavailable::TimedOut),
+                Err(_) => return self.coordinator.fail(Unavailable::CollectorFailed),
             }
             if fds[0].revents != 0 {
                 return self.coordinator.cancel();
@@ -495,6 +528,7 @@ impl<'a> Driver<'a> {
     pub(super) fn request(&mut self, boundary: Boundary) -> Status {
         let status = self.coordinator.request(boundary);
         if matches!(status, Status::Pending { .. }) {
+            self.pending_deadline = Some(Instant::now() + Duration::from_secs(30));
             for peer in self.peers.values_mut() {
                 peer.outgoing = Some((encode(boundary, Message::Request), 0));
             }
@@ -502,10 +536,17 @@ impl<'a> Driver<'a> {
         status
     }
 
-    /// Blocks on readiness, not a clock. Cancellation is a byte or closure of
+    /// Blocks on readiness up to a deadline. Cancellation is a byte or closure of
     /// the cancellation socket; a peer EOF is a missing receipt. A caller
     /// must keep driving after an acknowledgement to observe late messages.
     pub(super) fn drive(&mut self) -> Status {
+        self.drive_before(
+            self.pending_deadline
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(30)),
+        )
+    }
+
+    pub(super) fn drive_before(&mut self, deadline: Instant) -> Status {
         let state = self.coordinator.status();
         if matches!(state, Status::Unavailable(_) | Status::Finished) {
             return state;
@@ -532,21 +573,14 @@ impl<'a> Driver<'a> {
                 revents: 0,
             });
         }
-        loop {
-            // SAFETY: descriptors points to initialized pollfd values for the call.
-            let result = unsafe {
-                libc::poll(
-                    descriptors.as_mut_ptr(),
-                    descriptors.len() as libc::nfds_t,
-                    -1,
-                )
-            };
-            if result >= 0 {
-                break;
-            }
-            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                return self.coordinator.fail(Unavailable::CollectorFailed);
-            }
+        let deadline = self
+            .pending_deadline
+            .map_or(deadline, |stored| stored.min(deadline));
+        self.pending_deadline = Some(deadline);
+        match poll_before(&mut descriptors, deadline) {
+            Ok(true) => {}
+            Ok(false) => return self.coordinator.fail(Unavailable::TimedOut),
+            Err(_) => return self.coordinator.fail(Unavailable::CollectorFailed),
         }
         if descriptors[0].revents != 0 {
             return self.coordinator.cancel();
@@ -867,6 +901,66 @@ pub(super) mod tests {
         )
         .unwrap();
         (driver, landlock_peer, apparmor_peer, cancel_peer)
+    }
+
+    #[test]
+    fn silent_peer_times_out_without_cancellation() {
+        let (mut driver, _landlock, _apparmor, _cancel) = setup();
+        let boundary = Boundary {
+            nonce: NONCE,
+            sequence: 1,
+            turn: 1,
+            kind: BoundaryKind::Begin,
+        };
+        assert!(matches!(driver.request(boundary), Status::Pending { .. }));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while matches!(driver.drive_before(deadline), Status::Pending { .. }) {}
+        assert_eq!(
+            driver.coordinator.status(),
+            Status::Unavailable(Unavailable::TimedOut)
+        );
+    }
+
+    #[test]
+    fn trickled_partial_receipt_cannot_extend_pending_deadline() {
+        let (mut driver, mut landlock, _apparmor, _cancel) = setup();
+        let boundary = Boundary {
+            nonce: NONCE,
+            sequence: 1,
+            turn: 1,
+            kind: BoundaryKind::Begin,
+        };
+        assert!(matches!(driver.request(boundary), Status::Pending { .. }));
+        let start = Instant::now();
+        driver.pending_deadline = Some(start + Duration::from_millis(150));
+        let sender = std::thread::spawn(move || {
+            for byte in encode(boundary, Message::Observed) {
+                if landlock.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        while matches!(driver.drive(), Status::Pending { .. }) {}
+        assert_eq!(
+            driver.coordinator.status(),
+            Status::Unavailable(Unavailable::TimedOut)
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(driver);
+        sender.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn silent_peer_times_out_during_eof_settlement() {
+        let (mut driver, _landlock, _apparmor, _cancel) = setup();
+        driver.coordinator.finished = true;
+        driver.closing = true;
+        assert_eq!(
+            driver.await_producer_eof_before(Instant::now() + Duration::from_millis(100)),
+            Status::Unavailable(Unavailable::TimedOut)
+        );
     }
 
     fn request(

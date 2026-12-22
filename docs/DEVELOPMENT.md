@@ -89,8 +89,14 @@ normal Landlock and AppArmor helpers with control channels, retain their usual
 readiness checks and borrow those existing supervised producers for negotiation.
 The session retains their process, capture and output-lock ownership; the driver
 does not stop them. A session-owned guard marks both collector results incomplete
-unless the handshake completes and both channel EOFs are observed; ignored
-collector failures cannot convert that condition into a successful run.
+unless the handshake completes and both channel EOFs are observed. Boundary
+failure publishes `collector-boundary.json` as unavailable without changing
+the benchmark outcome; failure to publish this status is a finalization error
+and the original benchmark result is retained. Independently unconfirmed
+collector cleanup or evidence invalidation remains fatal. Handshake and EOF
+waits have deadlines and a timeout is unavailable evidence, not an acknowledgement.
+The handshake deadline is fixed at request admission and is not extended by
+partial frames; callers may shorten it but cannot extend it.
 Synthetic tests cover readiness, custody, invalid selection and abandoned or
 failed handshakes. This route is not selected by benchmark execution and does
 not yet join agent boundaries, establish kernel quiescence, or provide turn

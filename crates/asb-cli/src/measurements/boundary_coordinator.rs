@@ -20,7 +20,7 @@ mod pi_integration;
     dead_code,
     reason = "session-owned channel integration is not yet activated"
 )]
-mod session;
+pub(super) mod session;
 #[cfg(unix)]
 mod transport;
 
@@ -55,6 +55,7 @@ enum Unavailable {
     UnknownReceipt,
     CollectorFailed,
     MissingReceipt,
+    TimedOut,
     Cancelled,
 }
 

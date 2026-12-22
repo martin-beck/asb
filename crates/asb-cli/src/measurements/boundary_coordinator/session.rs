@@ -14,6 +14,17 @@ struct SessionBoundary<'a> {
 }
 
 #[cfg(target_os = "linux")]
+impl SessionBoundary<'_> {
+    fn drive(&mut self, deadline: std::time::Instant) -> super::Status {
+        self.driver.drive_before(deadline)
+    }
+
+    fn await_producer_eof(&mut self, deadline: std::time::Instant) -> super::Status {
+        self.driver.await_producer_eof_before(deadline)
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl<'a> std::ops::Deref for SessionBoundary<'a> {
     type Target = Driver<'a>;
     fn deref(&self) -> &Self::Target {
@@ -165,7 +176,7 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::measurements) mod tests {
     use super::super::{Boundary, BoundaryKind, Status, Unavailable, transport};
     use super::*;
     use crate::collectors::CollectorAdapter;
@@ -176,16 +187,16 @@ mod tests {
 
     const NONCE: [u8; 16] = [3; 16];
 
-    struct Adapter;
+    pub(in crate::measurements) struct Adapter;
     impl CollectorAdapter for Adapter {
         fn id(&self) -> &'static str {
             "landlock"
         }
     }
-    static ADAPTER: Adapter = Adapter;
+    pub(in crate::measurements) static ADAPTER: Adapter = Adapter;
 
     #[cfg(target_os = "linux")]
-    struct AppArmor;
+    pub(in crate::measurements) struct AppArmor;
     #[cfg(target_os = "linux")]
     impl CollectorAdapter for AppArmor {
         fn id(&self) -> &'static str {
@@ -193,10 +204,10 @@ mod tests {
         }
     }
     #[cfg(target_os = "linux")]
-    static APPARMOR: AppArmor = AppArmor;
+    pub(in crate::measurements) static APPARMOR: AppArmor = AppArmor;
 
     #[cfg(target_os = "linux")]
-    fn channel_collector(
+    pub(in crate::measurements) fn channel_collector(
         root: &std::path::Path,
         adapter: &'static dyn CollectorAdapter,
     ) -> Collector {
@@ -285,7 +296,7 @@ mod tests {
                     Status::Pending { .. }
                 ));
                 loop {
-                    match driver.drive() {
+                    match driver.drive(Instant::now() + std::time::Duration::from_secs(10)) {
                         Status::Pending { .. } => {}
                         Status::Ready => break,
                         status => panic!("unexpected boundary status: {status:?}"),
@@ -293,7 +304,10 @@ mod tests {
                 }
             }
             assert_eq!(driver.close_producer_writes(), Status::Finished);
-            assert_eq!(driver.await_producer_eof(), Status::Finished);
+            assert_eq!(
+                driver.await_producer_eof(Instant::now() + std::time::Duration::from_secs(10)),
+                Status::Finished
+            );
         }
         assert!(!session.boundary_handshake_incomplete);
         assert_eq!(
@@ -365,8 +379,7 @@ mod tests {
                 .boundary_driver(NONCE, &["landlock", "apparmor"], cancel)
                 .is_err()
         );
-        let error = session.stop_collector_processes(false).unwrap_err();
-        assert!(error.contains("boundary handshake is incomplete"));
+        session.stop_collector_processes(false).unwrap();
         assert!(session.incomplete_collectors.contains_key("landlock"));
         assert!(session.incomplete_collectors.contains_key("apparmor"));
         assert_eq!(session.stopped_collectors.len(), 2);
@@ -397,7 +410,7 @@ mod tests {
                 .boundary_driver(NONCE, &["landlock", "apparmor"], cancel)
                 .is_err()
         );
-        assert!(session.stop_collector_processes(false).is_err());
+        session.stop_collector_processes(false).unwrap();
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
 
@@ -418,7 +431,7 @@ mod tests {
         }));
         assert!(unwind.is_err());
         assert!(session.boundary_handshake_incomplete);
-        assert!(session.stop_collector_processes(false).is_err());
+        session.stop_collector_processes(false).unwrap();
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
     }
