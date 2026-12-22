@@ -692,6 +692,12 @@ to the maximum possible under the smallest valid wire-event frame. Report
 rendering holds one page and its HTML at a time, plus bounded page-name and
 index metadata; staging and atomic report replacement still require disk
 space for the new generation in addition to retained evidence and any old one.
+AppArmor admission reserves the configured quota for each of its two raw
+producer streams on the owned files, without extending their logical lengths.
+Capture reservation does not cover materialized detail pages or report stages;
+those may fail independently while the raw evidence is retained. The separate
+benchmark-wide warning estimates detail and report expansion, but does not
+reserve that capacity or guarantee enough space for other concurrent writers.
 
 Use the pinned Rust toolchain and run:
 
