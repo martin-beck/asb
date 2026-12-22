@@ -23,7 +23,10 @@ to that profile; explicit denies may still apply. Use an appropriately
 isolated host and follow the profile ownership and installation guidance in
 `APPARMOR_ANALYSIS.md`. Both collectors need kernel BTF and noninteractive
 privilege for their helpers. `clog check` reports the first missing prerequisite
-and an actionable next step for each collector.
+and an actionable next step for each collector. The current ASB privilege route
+requires `sudo -n true`; it does not support helper-only sudo policies or a
+sudo-free root/capability route. Check results do not prove that the helper's
+actual argument-bearing invocation is authorized.
 
 Clog waits for the principal and its descendants to finish. It writes one HTML
 report per collector, grouping events by PID and kernel process-leader start

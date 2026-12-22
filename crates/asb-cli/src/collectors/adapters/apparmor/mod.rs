@@ -389,7 +389,7 @@ fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String
         return Err("AppArmor collection requires the project-local helper and object. Run `asb tool install apparmor-core` and retry.".into());
     }
     crate::tools::apparmor_core::require_current_sources(&tools.join("apparmor-core"))?;
-    if !measurements::sudo_allows_command(&executable) {
+    if !measurements::passwordless_sudo_available() {
         return Err(measurements::passwordless_sudo_error(
             "apparmor-core",
             &executable,

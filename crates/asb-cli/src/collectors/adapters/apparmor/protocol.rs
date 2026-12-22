@@ -109,7 +109,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     }
     let version = number(prefix, 4, 2);
     if number(prefix, 0, 4) != 0x4153_4c4c
-        || !matches!(version, 4 | 5 | 6)
+        || !matches!(version, 4..=6)
         || number(prefix, 6, 2) != 1
         || number(prefix, 8, 4) != HEADER as u64
         || number(prefix, 12, 4) != 0

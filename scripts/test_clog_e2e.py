@@ -94,18 +94,25 @@ def main():
         ("find", ["/usr/bin/find", "/etc", "-maxdepth", "1", "-name", "passwd"], 1),
         ("sort", ["/usr/bin/sort", "/etc/passwd"], 1),
         ("pipeline", ["/bin/sh", "-c", "grep root /etc/passwd | cut -d: -f1 | sort"], 4),
-        ("background", ["/bin/sh", "-c", "sleep 1 & exit 0"], 2),
+        ("background", ["/bin/sh", "-c", f"(sleep 1; printf completed > '{args.output / 'child-completed'}') & exit 0"], 2),
         ("threads", [sys.executable, "-c", "import threading; t=threading.Thread(target=lambda: open('/etc/hostname').read()); t.start(); t.join(); open('/etc/passwd').read()"], 1),
     ]
     for name, command, expected in tests:
         run(args.clog, args.project_dir, args.output, name, command, expected)
+    if (args.output / "child-completed").read_text() != "completed":
+        raise RuntimeError("background descendant did not complete naturally")
     interrupted = args.output / "interrupted"
     process = subprocess.Popen([args.clog, "run", "--project-dir", str(args.project_dir),
                                 "--output", str(interrupted), "--", "/bin/sleep", "30"])
-    time.sleep(3)
-    process.send_signal(signal.SIGINT)
-    if process.wait(timeout=30) != 130:
-        raise RuntimeError("interrupted run did not return 130")
+    try:
+        time.sleep(3)
+        process.send_signal(signal.SIGINT)
+        if process.wait(timeout=30) != 130:
+            raise RuntimeError("interrupted run did not return 130")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
     for collector in ("apparmor", "landlock"):
         if not (interrupted / f"{collector}.html").is_file():
             raise RuntimeError(f"interrupted run did not finish {collector} report")

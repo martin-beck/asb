@@ -226,7 +226,7 @@ fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String
         return Err("Landlock collection requires the project-local helper and object. Run `asb tool install landlock-core` and retry.".into());
     }
     crate::tools::landlock_core::require_current_sources(&tools.join("landlock-core"))?;
-    if !measurements::sudo_allows_command(&executable) {
+    if !measurements::passwordless_sudo_available() {
         return Err(measurements::passwordless_sudo_error(
             "landlock-core",
             &executable,

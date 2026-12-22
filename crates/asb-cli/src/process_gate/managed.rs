@@ -74,7 +74,8 @@ impl<'a> Admission<'a> {
     pub(crate) fn with_natural_descendants(
         validated: crate::launch::ValidatedGate<'a>,
     ) -> io::Result<Self> {
-        let admission = Self::with_measured_principal_control(validated)?;
+        let mut admission = Self::with_measured_principal_control(validated)?;
+        admission.role = "natural-descendants";
         admission.command.env(super::NATURAL_DESCENDANTS, "1");
         Ok(admission)
     }
@@ -246,6 +247,11 @@ impl ManagedGate {
     /// before exec. The caller may attach collectors and externally resume it.
     pub(crate) fn start_measured_principal(&mut self) -> io::Result<u32> {
         self.resume()?;
+        if self.role == "natural-descendants" && !self.receiver.natural_supported {
+            return Err(io::Error::other(
+                "runtime gate does not support natural descendant observation",
+            ));
+        }
         let deadline = Instant::now() + MEASURED_PRINCIPAL_STARTUP;
         loop {
             let gate = self.id();

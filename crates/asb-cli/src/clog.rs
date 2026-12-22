@@ -123,7 +123,7 @@ fn capabilities(project: &Path) -> Vec<Capability> {
                         name: adapter.id(),
                         ready: true,
                         explanation:
-                            "prerequisites found; actual hook attachment is verified at run time"
+                            "basic prerequisites found; helper authorization and hook attachment are verified at run time"
                                 .into(),
                     },
                     Err(explanation) => Capability {
@@ -177,7 +177,13 @@ fn run(_: Options) -> Result<u8, String> {
 fn run(mut options: Options) -> Result<u8, String> {
     use crate::collectors::LifecycleEvent;
     let _interruption = crate::interruption::Guard::install();
+    if crate::interruption::requested() {
+        return Ok(130);
+    }
     let available = capabilities(&options.project);
+    if crate::interruption::requested() {
+        return Ok(130);
+    }
     if options.collectors.is_empty() {
         for capability in &available {
             if capability.ready {
@@ -231,6 +237,10 @@ fn run(mut options: Options) -> Result<u8, String> {
         false,
     )?;
     session.event(LifecycleEvent::RunStarted)?;
+    if crate::interruption::requested() {
+        session.finish_standalone()?;
+        return Ok(130);
+    }
     let mut launch = crate::launch::ProcessLaunch::new(&options.command[0]);
     for arg in &options.command[1..] {
         launch.arg(arg);
@@ -270,22 +280,40 @@ fn run(mut options: Options) -> Result<u8, String> {
     session.event(LifecycleEvent::AgentStarted)?;
     session.attach_native_principal(root, guardian)?;
     session.event(LifecycleEvent::AgentExecuteBegin)?;
-    gate.resume_measured_principal(pid)
-        .map_err(|error| error.to_string())?;
-    let mut interrupted = false;
+    let mut interrupted = crate::interruption::requested();
     let mut execution_error = None;
+    if interrupted {
+        if let Err(error) = gate.request_cancel() {
+            execution_error = Some(format!("cannot cancel process gate: {error}"));
+        }
+    } else {
+        gate.resume_measured_principal(pid)
+            .map_err(|error| error.to_string())?;
+    }
     let status = loop {
-        if let Some(status) = gate.try_wait().map_err(|error| error.to_string())? {
-            break status;
+        match gate.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(error) => {
+                execution_error
+                    .get_or_insert_with(|| format!("process gate observation failed: {error}"));
+                break gate.stop().ok();
+            }
         }
         if !interrupted {
             if let Err(error) = session.check_collector_health() {
                 execution_error = Some(error);
                 interrupted = true;
-                gate.request_cancel().map_err(|error| error.to_string())?;
+                if let Err(error) = gate.request_cancel() {
+                    execution_error
+                        .get_or_insert_with(|| format!("cannot cancel process gate: {error}"));
+                }
             } else if crate::interruption::requested() {
                 interrupted = true;
-                gate.request_cancel().map_err(|error| error.to_string())?;
+                if let Err(error) = gate.request_cancel() {
+                    execution_error
+                        .get_or_insert_with(|| format!("cannot cancel process gate: {error}"));
+                }
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -345,7 +373,7 @@ fn run(mut options: Options) -> Result<u8, String> {
         crate::process_termination::ProcessTermination::Code(code) => code.clamp(0, 255),
         crate::process_termination::ProcessTermination::Signal(_) => 1,
     };
-    if status.code() != Some(expected_gate_code) {
+    if status.and_then(|status| status.code()) != Some(expected_gate_code) {
         return Err("process gate failed after the principal exited; reports retained".into());
     }
     Ok(match termination {
@@ -400,7 +428,7 @@ fn render_report(measurements: &Path, output: &Path, collector: &str) -> Result<
     {
         return Err(format!("{collector} analysis is unavailable"));
     }
-    let mut counts = BTreeMap::<Option<(u64, u64)>, Counts>::new();
+    let mut counts = BTreeMap::<(u64, u64), Counts>::new();
     let unsorted = output.join(format!(".{collector}-events.unsorted"));
     let sorted = output.join(format!(".{collector}-events.sorted"));
     let mut spool = BufWriter::new(
@@ -412,8 +440,7 @@ fn render_report(measurements: &Path, output: &Path, collector: &str) -> Result<
     );
     let mut previous_id = 0;
     visit_events(measurements, collector, &analysis, |event| {
-        let process =
-            Some(actor(event).ok_or("process generation unavailable in collector event")?);
+        let process = actor(event).ok_or("process generation unavailable in collector event")?;
         let id = event["id"].as_u64().ok_or("event sequence unavailable")?;
         if id <= previous_id {
             return Err("event sequence is duplicated or out of order".into());
@@ -427,7 +454,7 @@ fn render_report(measurements: &Path, output: &Path, collector: &str) -> Result<
         let (kind, class) = adapter.standalone_labels(event);
         *count.kinds.entry(kind.into()).or_default() += 1;
         *count.classes.entry(class.into()).or_default() += 1;
-        let (pid, start) = process.unwrap_or((0, 0));
+        let (pid, start) = process;
         let encoded = serde_json::to_string(event).map_err(|error| error.to_string())?;
         writeln!(
             spool,
@@ -468,10 +495,8 @@ fn render_report(measurements: &Path, output: &Path, collector: &str) -> Result<
     let mut lines =
         BufReader::new(std::fs::File::open(&sorted).map_err(|error| error.to_string())?).lines();
     for (process, count) in counts {
-        let label = match process {
-            Some((pid, start)) => format!("Process {pid}, start boottime {start} ns"),
-            None => "Process identity unavailable".into(),
-        };
+        let (pid, start) = process;
+        let label = format!("Process {pid}, start boottime {start} ns");
         write!(
             file,
             "<section><h2>{label}</h2><p>{} captured events</p><h3>Event types</h3><ul>",
@@ -496,7 +521,7 @@ fn render_report(measurements: &Path, output: &Path, collector: &str) -> Result<
             let encoded = line.splitn(5, '\t').nth(4).ok_or("invalid sorted event")?;
             let event: serde_json::Value =
                 serde_json::from_str(encoded).map_err(|error| error.to_string())?;
-            if actor(&event) != process {
+            if actor(&event) != Some(process) {
                 return Err("sorted event process identity mismatch".into());
             }
             let detail = serde_json::to_string(&event).map_err(|error| error.to_string())?;

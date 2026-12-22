@@ -426,7 +426,11 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
     }
     #[cfg(target_os = "linux")]
     if let Some(receipt) = receipt.as_mut()
-        && let Err(error) = receipt.hello()
+        && let Err(error) = if natural_descendants {
+            receipt.hello_natural()
+        } else {
+            receipt.hello()
+        }
     {
         eprintln!("asb process gate admission receipt failed: {error}");
         return std::process::ExitCode::from(2);
