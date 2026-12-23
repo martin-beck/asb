@@ -454,39 +454,6 @@ fn run(mut options: Options) -> Result<u8, String> {
         .refresh_principal_exit()
         .map_err(|error| error.to_string());
     let mut errors = Vec::new();
-    let incomplete_reason = if status.is_none() {
-        Some(
-            "Workload quiescence was not confirmed; the process tree may still be running and these observations are incomplete.",
-        )
-    } else if gate.guardian_failed() && interrupted {
-        Some(
-            "The workload was interrupted before natural completion; these observations are incomplete.",
-        )
-    } else if gate.guardian_failed() {
-        Some(
-            "The process gate failed before natural workload completion; these observations are incomplete.",
-        )
-    } else {
-        None
-    };
-    if let Some(reason) = incomplete_reason {
-        let marker = serde_json::json!({"complete": false, "reason": reason});
-        match serde_json::to_vec_pretty(&marker) {
-            Ok(data) => {
-                let result = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(output.join("execution-incomplete.json"))
-                    .and_then(|mut file| file.write_all(&data));
-                if let Err(error) = result {
-                    errors.push(format!("cannot write incomplete execution marker: {error}"));
-                }
-            }
-            Err(error) => errors.push(format!(
-                "cannot encode incomplete execution marker: {error}"
-            )),
-        }
-    }
     for event in [
         LifecycleEvent::AgentExecuteEnd,
         LifecycleEvent::AgentExited,
@@ -499,12 +466,6 @@ fn run(mut options: Options) -> Result<u8, String> {
     if let Err(error) = session.finish_standalone() {
         errors.push(error);
     }
-    for collector in &options.collectors {
-        if let Err(error) = render_report(&measurements, &output, collector, incomplete_reason) {
-            errors.push(format!("{collector} report: {error}"));
-        }
-    }
-    eprintln!("clog: reports written to {}", output.display());
     if let Some(error) = execution_error {
         errors.push(error);
     }
@@ -520,6 +481,31 @@ fn run(mut options: Options) -> Result<u8, String> {
             None
         }
     };
+    if let Some(error) = gate_termination_error(
+        interrupted,
+        gate.guardian_failed(),
+        status.and_then(|status| status.code()),
+        termination,
+    ) {
+        errors.push(error.into());
+    }
+    let incomplete_reason = incomplete_execution_reason(
+        status.is_some(),
+        interrupted,
+        !errors.is_empty(),
+        gate.guardian_failed(),
+    );
+    if let Some(reason) = incomplete_reason
+        && let Err(error) = write_incomplete_marker(&output, reason)
+    {
+        errors.push(error);
+    }
+    for collector in &options.collectors {
+        if let Err(error) = render_report(&measurements, &output, collector, incomplete_reason) {
+            errors.push(format!("{collector} report: {error}"));
+        }
+    }
+    eprintln!("clog: reports written to {}", output.display());
     if !errors.is_empty() {
         return Err(format!(
             "{}; evidence retained in {}",
@@ -534,19 +520,68 @@ fn run(mut options: Options) -> Result<u8, String> {
         return Err("process gate failed after the principal exited; reports retained".into());
     }
     let termination = termination.expect("missing termination recorded as an error");
-    let expected_gate_code = match termination {
-        crate::process_termination::ProcessTermination::Code(code) => code.clamp(0, 255),
-        crate::process_termination::ProcessTermination::Signal(_) => 1,
-    };
-    if status.and_then(|status| status.code()) != Some(expected_gate_code) {
-        return Err("process gate failed after the principal exited; reports retained".into());
-    }
     Ok(match termination {
         crate::process_termination::ProcessTermination::Code(code) => code.clamp(0, 255) as u8,
         crate::process_termination::ProcessTermination::Signal(signal) => {
             (128 + signal).min(255) as u8
         }
     })
+}
+
+fn gate_termination_error(
+    interrupted: bool,
+    guardian_failed: bool,
+    gate_code: Option<i32>,
+    termination: Option<crate::process_termination::ProcessTermination>,
+) -> Option<&'static str> {
+    if interrupted || guardian_failed {
+        return None;
+    }
+    let expected = match termination? {
+        crate::process_termination::ProcessTermination::Code(code) => code.clamp(0, 255),
+        crate::process_termination::ProcessTermination::Signal(_) => 1,
+    };
+    (gate_code != Some(expected))
+        .then_some("process gate exit did not match the principal termination")
+}
+
+fn write_incomplete_marker(output: &Path, reason: &str) -> Result<(), String> {
+    let marker = serde_json::json!({"complete": false, "reason": reason});
+    let data = serde_json::to_vec_pretty(&marker)
+        .map_err(|error| format!("cannot encode incomplete execution marker: {error}"))?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output.join("execution-incomplete.json"))
+        .and_then(|mut file| file.write_all(&data))
+        .map_err(|error| format!("cannot write incomplete execution marker: {error}"))
+}
+
+fn incomplete_execution_reason(
+    quiescence_confirmed: bool,
+    interrupted: bool,
+    execution_failed: bool,
+    guardian_failed: bool,
+) -> Option<&'static str> {
+    if !quiescence_confirmed {
+        Some(
+            "Workload quiescence was not confirmed; the process tree may still be running and these observations are incomplete.",
+        )
+    } else if execution_failed {
+        Some(
+            "Collection, processing, or process-gate observation failed; these observations are incomplete.",
+        )
+    } else if interrupted {
+        Some(
+            "An interruption was requested; the workload may not have completed naturally and these observations are incomplete.",
+        )
+    } else if guardian_failed {
+        Some(
+            "The process gate failed; natural workload completion was not confirmed and these observations are incomplete.",
+        )
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1121,6 +1156,52 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn incomplete_execution_reports_interruption_and_failures_after_quiescence() {
+        assert_eq!(incomplete_execution_reason(true, false, false, false), None);
+        assert!(
+            incomplete_execution_reason(true, true, false, false)
+                .unwrap()
+                .contains("interruption")
+        );
+        assert!(
+            incomplete_execution_reason(true, true, true, false)
+                .unwrap()
+                .contains("failed")
+        );
+        assert!(
+            incomplete_execution_reason(true, false, false, true)
+                .unwrap()
+                .contains("gate failed")
+        );
+        assert!(
+            incomplete_execution_reason(false, true, true, true)
+                .unwrap()
+                .contains("quiescence")
+        );
+    }
+
+    #[test]
+    fn gate_exit_mismatch_is_a_failure_but_nonzero_exit_is_not() {
+        use crate::process_termination::ProcessTermination;
+        assert_eq!(
+            gate_termination_error(false, false, Some(7), Some(ProcessTermination::Code(7))),
+            None
+        );
+        assert!(
+            gate_termination_error(false, false, Some(0), Some(ProcessTermination::Code(7)))
+                .is_some()
+        );
+        assert!(
+            gate_termination_error(false, false, None, Some(ProcessTermination::Signal(9)))
+                .is_some()
+        );
+        assert_eq!(
+            gate_termination_error(true, false, Some(0), Some(ProcessTermination::Code(7))),
+            None
+        );
+    }
+
+    #[test]
     fn parser_rejects_unknown_and_duplicate_collectors() {
         let args = |items: &[&str]| items.iter().map(OsString::from).collect();
         assert!(parse(args(&["run", "--collector", "unknown", "--", "true"])).is_err());
@@ -1281,6 +1362,23 @@ mod tests {
         assert!(html.contains("unproven"));
         assert!(html.contains("INCOMPLETE EXECUTION"));
         assert!(html.contains("test &lt;incomplete&gt;"));
+
+        let failed_output = root.join("failed-output");
+        fs::create_dir(&failed_output).unwrap();
+        let reason = incomplete_execution_reason(true, false, true, false).unwrap();
+        write_incomplete_marker(&failed_output, reason).unwrap();
+        render_report(&measurements, &failed_output, "apparmor", Some(reason)).unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &fs::read(failed_output.join("execution-incomplete.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["complete"], false);
+        assert_eq!(receipt["reason"], reason);
+        assert!(
+            fs::read_to_string(failed_output.join("apparmor.html"))
+                .unwrap()
+                .contains("INCOMPLETE EXECUTION")
+        );
 
         let replacement_output = root.join("replacement-output");
         fs::create_dir(&replacement_output).unwrap();

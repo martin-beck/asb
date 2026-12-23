@@ -110,13 +110,32 @@ def main():
         run(args.clog, args.project_dir, args.output, name, command, expected, collectors, mode)
     if (args.output / "child-completed").read_text() != "completed":
         raise RuntimeError("background descendant did not complete naturally")
+    nonzero = args.output / "nonzero"
+    result = subprocess.run([args.clog, "run", "--project-dir", str(args.project_dir),
+                             "--output", str(nonzero), *mode,
+                             *sum((["--collector", collector] for collector in collectors), []),
+                             "--", "/bin/sh", "-c", "exit 7"], timeout=120, check=False)
+    if result.returncode != 7 or (nonzero / "execution-incomplete.json").exists():
+        raise RuntimeError("naturally completed nonzero workload was misclassified")
+    for collector in collectors:
+        if "INCOMPLETE EXECUTION" in (nonzero / f"{collector}.html").read_text():
+            raise RuntimeError(f"nonzero workload incorrectly marked {collector} report incomplete")
     interrupted = args.output / "interrupted"
+    ready = args.output / "interrupted-workload-ready"
     process = subprocess.Popen([args.clog, "run", "--project-dir", str(args.project_dir),
                                 "--output", str(interrupted), *mode,
                                 *sum((["--collector", collector] for collector in collectors), []),
-                                "--", "/bin/sleep", "30"])
+                                "--", sys.executable, "-c",
+                                "import pathlib,sys,time; pathlib.Path(sys.argv[1]).touch(); time.sleep(120)",
+                                str(ready)])
     try:
-        time.sleep(3)
+        deadline = time.monotonic() + 60
+        while not ready.exists():
+            if process.poll() is not None:
+                raise RuntimeError("interrupted workload exited before becoming ready")
+            if time.monotonic() >= deadline:
+                raise RuntimeError("interrupted workload did not become ready")
+            time.sleep(.05)
         process.send_signal(signal.SIGINT)
         if process.wait(timeout=30) != 130:
             raise RuntimeError("interrupted run did not return 130")
@@ -124,9 +143,15 @@ def main():
         if process.poll() is None:
             process.kill()
             process.wait()
+    marker = json.loads((interrupted / "execution-incomplete.json").read_text())
+    if marker.get("complete") is not False or "interrupt" not in marker.get("reason", ""):
+        raise RuntimeError("interrupted run did not record its incomplete execution")
     for collector in collectors:
-        if not (interrupted / f"{collector}.html").is_file():
+        report = interrupted / f"{collector}.html"
+        if not report.is_file():
             raise RuntimeError(f"interrupted run did not finish {collector} report")
+        if "INCOMPLETE EXECUTION" not in report.read_text():
+            raise RuntimeError(f"interrupted run did not mark {collector} report incomplete")
     print(f"Evidence retained in {args.output}")
 
 
