@@ -183,6 +183,11 @@ static __always_inline __u64 task_start_ticks(struct task_struct *task)
         + (BPF_CORE_READ(task, start_boottime) % 1000000000ULL) * base->ticks_per_second / 1000000000ULL;
 }
 
+#define ASB_LIVE_IDENTITY task_lifetime
+#define ASB_LIVE_TICKS(task) task_start_ticks(task)
+#define ASB_LIVE_FAILURE() lifecycle_failure(LIFECYCLE_IDENTITY_MISMATCH)
+#include "live_thread.bpf.h"
+
 static __always_inline int current_identity(struct task_lifetime *identity)
 {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
@@ -204,6 +209,8 @@ static __always_inline int admitted_current(struct task_lifetime *identity)
     struct task_lifetime *root;
     struct task_lifetime *admitted;
     admitted = bpf_map_lookup_elem(&admitted_tasks, &tid);
+    if (!admitted && promote_live_thread((void *)bpf_get_current_task_btf()))
+        admitted = bpf_map_lookup_elem(&admitted_tasks, &tid);
     if (!admitted)
         return 0;
     if (!current_identity(identity)) {
@@ -544,6 +551,7 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
     __u32 parent_tid = BPF_CORE_READ(parent, pid);
     __u32 child_tid = BPF_CORE_READ(child, pid);
     struct task_lifetime *identity = bpf_map_lookup_elem(&admitted_tasks, &parent_tid);
+    if (!identity && promote_live_thread(parent)) identity = bpf_map_lookup_elem(&admitted_tasks, &parent_tid);
     if (identity && child_tid) {
         if (identity->tgid != BPF_CORE_READ(parent, tgid) ||
             identity->start_ticks != task_start_ticks(parent)) {

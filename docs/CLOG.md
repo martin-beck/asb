@@ -23,14 +23,20 @@ its own `pid-PID` directory containing per-collector reports and raw evidence;
 roots that are already ancestors and descendants at startup are rejected.
 Lineage can change during collection, so separate root reports may overlap.
 Existing threads and descendants are sampled from `/proc`, and forks from
-already-admitted tasks are followed by the collectors. Forks from tasks not
-yet admitted during the initial snapshot can be missed permanently. This live snapshot races process creation,
-exit, and reparenting, and activity before attachment is unavailable. Reports
+already-admitted tasks are followed by the collectors. An unseeded thread can
+also be admitted on a hook or fork when its live thread-group leader is already
+admitted and its identity matches. This does not recover activity before the
+thread is admitted, or an unseeded process whose leader has not been admitted or
+has exited. Forks from tasks not yet admitted during the initial snapshot can
+be missed permanently. The identity checks use start ticks, which do not rule
+out same-tick PID reuse. This live snapshot races process creation,
+exit, and reparenting; a task can exit between snapshot validation and
+admission, leaving a stale admission. Activity before attachment is unavailable. Reports
 therefore mark capture as incomplete. In live-attach mode unmatched hook
 returns are not counted, so a zero unmatched count does not establish
 correlation integrity. Each root's `attach-session.json` records its identity,
-stop reason, and these limitations. Process leaders and Linux pidfds are
-required. Processes may keep running after an interrupted capture or after the
+stop reason, and generic snapshot and unmatched-return qualifications. Process
+leaders and Linux pidfds are required. Processes may keep running after an interrupted capture or after the
 last requested root exits. Collector failure stops capture early and is reported
 as an error with the retained evidence path. Recorded integrity losses produce
 a nonzero exit status, even when incomplete reports can be retained.
@@ -100,6 +106,17 @@ with `--apparmor-complain` and a different output directory to compare modes.
 Hook calls are eBPF observations, but exact counts can differ across executions;
 profile-dependent decisions, audit records, and workload behavior can also
 differ. Matching counts do not establish equivalent policy or full coverage.
+
+For a privileged kernel-backed check of live-thread promotion using freshly
+installed project helpers, compile `live_thread_test.c` with
+`-D_GNU_SOURCE -DASB_LIVE_THREAD_KERNEL_TEST -lbpf -lelf -lz -pthread` and run
+the resulting executable with the installed BPF object path followed by
+`apparmor` or `landlock`. The fixture seeds only its own process leader, then
+checks hook-triggered thread admission and fork-triggered child admission. Run
+each invocation in a new private directory; it retains length-prefixed raw BPF
+ring records in `live-thread-events.bin`. The fixture does not exercise a hook
+after the exit tracepoint. It does not establish complete initial-tree coverage
+or qualify other kernels.
 
 Standalone collectors opt in through `CollectorAdapter`; each adapter owns its
 readiness checks, launch preparation, event page traversal, and report labels.

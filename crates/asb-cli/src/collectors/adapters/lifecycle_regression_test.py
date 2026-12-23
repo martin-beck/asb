@@ -120,6 +120,8 @@ static void bpf_ringbuf_discard(struct fork_event *event, int flags) {
 }
 static __u64 bpf_ktime_get_ns(void) { return ++clock_value; }
 static __u64 bpf_get_current_pid_tgid(void) { return ((__u64)current.tgid << 32) | 9; }
+static void *bpf_get_current_task_btf(void) { return 0; }
+static int promote_live_thread(struct task_struct *task) { (void)task; return 0; }
 static int current_identity(struct task_lifetime *identity) { *identity = current; return identity_available; }
 static void lifecycle_failure(__u64 cause) { integrity.lifecycle_gaps++; integrity.lifecycle_causes |= cause; }
 #define ring_drops drops

@@ -77,12 +77,18 @@ static __always_inline __u64 ticks(struct task_struct *task)
     __u64 ns = BPF_CORE_READ(task, start_boottime);
     return ns / 1000000000ULL * *hz + ns % 1000000000ULL * *hz / 1000000000ULL;
 }
+#define ASB_LIVE_IDENTITY lifetime
+#define ASB_LIVE_TICKS(task) ticks(task)
+#define ASB_LIVE_FAILURE() LOSS(lifecycle_gaps)
+#include "live_thread.bpf.h"
 static __always_inline int custody(struct lifetime *actor)
 {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 tid = (__u32)pid_tgid, zero = 0;
     struct lifetime *root = bpf_map_lookup_elem(&root_task, &zero);
     struct lifetime *known = bpf_map_lookup_elem(&admitted_tasks, &tid);
+    if (!known && promote_live_thread((void *)bpf_get_current_task_btf()))
+        known = bpf_map_lookup_elem(&admitted_tasks, &tid);
     if (!root || !known) return 0;
     actor->tgid = pid_tgid >> 32;
     actor->start_ticks = ticks((void *)bpf_get_current_task_btf());
@@ -298,6 +304,7 @@ SEC("tp_btf/sched_process_fork") int BPF_PROG(apparmor_fork, struct task_struct 
 {
     __u32 parent_tid = BPF_CORE_READ(parent, pid), child_tid = BPF_CORE_READ(child, pid);
     struct lifetime *known = bpf_map_lookup_elem(&admitted_tasks, &parent_tid);
+    if (!known && promote_live_thread(parent)) known = bpf_map_lookup_elem(&admitted_tasks, &parent_tid);
     if (!known || !child_tid) return 0;
     if (known->tgid != BPF_CORE_READ(parent, tgid) || known->start_ticks != ticks(parent)) { LOSS(lifecycle_gaps); return 0; }
     struct lifetime previous = *known;
