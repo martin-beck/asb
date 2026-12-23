@@ -60,6 +60,26 @@ pub(crate) fn read_apparmor_evidence(
     read_collector_evidence(directory, name, limit)
 }
 
+pub(crate) fn read_evidence_snapshots(
+    directory: &Path,
+    files: &[(&str, u64)],
+) -> Result<BTreeMap<String, Value>, String> {
+    let mut documents = BTreeMap::new();
+    for (name, limit) in files {
+        let filename = format!("{name}.json");
+        match fs::symlink_metadata(directory.join(&filename)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("cannot inspect {name} evidence: {error}")),
+            Ok(_) => {}
+        }
+        let bytes = read_collector_evidence(directory, &filename, *limit)?;
+        let document = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("invalid {name} evidence: {error}"))?;
+        documents.insert((*name).to_owned(), document);
+    }
+    Ok(documents)
+}
+
 pub(crate) fn read_collector_evidence(
     directory: &Path,
     name: &str,
@@ -348,6 +368,33 @@ pub(super) fn validate_external_svg(path: &Path, artifact: &str) -> Result<(), E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_evidence_snapshots_reject_symlinks_and_oversized_targets() {
+        use std::os::unix::fs::symlink;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-snapshot-target-")
+                .unwrap();
+        fs::write(root.join("source.json"), "{}").unwrap();
+        for name in [
+            "measurement-target",
+            "execution-target",
+            "agent-turns",
+            "execution-window",
+            "operation-events",
+        ] {
+            let path = root.join(format!("{name}.json"));
+            symlink("source.json", &path).unwrap();
+            assert!(read_evidence_snapshots(&root, &[(name, 1024 * 1024)]).is_err());
+            assert!(load_collectors(&root, true, &mut BTreeMap::new()).is_err());
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
+            assert!(read_evidence_snapshots(&root, &[(name, 1024 * 1024)]).is_err());
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1871,6 +1918,15 @@ pub(super) fn load_collectors(
     measured: bool,
     metrics: &mut BTreeMap<String, f64>,
 ) -> Result<CollectorRecords, Error> {
+    load_collectors_with_hook(measurement_dir, measured, metrics, || {})
+}
+
+pub(super) fn load_collectors_with_hook(
+    measurement_dir: &Path,
+    measured: bool,
+    metrics: &mut BTreeMap<String, f64>,
+    after_load: impl FnOnce(),
+) -> Result<CollectorRecords, Error> {
     let mut series = BTreeMap::new();
     let mut host_metadata = None;
     let mut components = None;
@@ -1881,20 +1937,61 @@ pub(super) fn load_collectors(
         None
     };
     let mut pending_apparmor_analysis = None;
+    let mut apparmor_metrics = BTreeMap::new();
+    let mut landlock_metrics = BTreeMap::new();
+    let mut snapshot_sizes = BTreeMap::new();
     for entry in collector_files.into_iter().flatten() {
         let file = entry
             .map_err(|error| Error::Input(error.to_string()))?
             .path();
         if file.extension().and_then(|value| value.to_str()) != Some("json")
-            || file.file_name().and_then(|value| value.to_str()) == Some("run.json")
+            || matches!(
+                file.file_name().and_then(|value| value.to_str()),
+                Some(
+                    "run.json"
+                        | "apparmor-complete-event-details.json"
+                        | "landlock-raw-verification.json"
+                        | "landlock-effective-qualification.json"
+                        | "landlock-page-directory.json"
+                        | "landlock-candidate-events.json"
+                )
+            )
         {
             continue;
         }
-        let collector = read_json(&file)?;
         let name = file
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or("collector");
+        let collector = if matches!(
+            name,
+            "agent-turns"
+                | "execution-window"
+                | "operation-events"
+                | "turn-measurements"
+                | "live-attach"
+                | "measurement-target"
+                | "execution-target"
+        ) {
+            let limit = if matches!(name, "live-attach" | "measurement-target") {
+                1024 * 1024
+            } else {
+                MAX_BYTES
+            };
+            let text = read_text_limit_with_policy(&file, "measurement file", limit, true)?;
+            snapshot_sizes.insert(name.to_owned(), text.len());
+            let value = serde_json::from_str(&text).map_err(|error| {
+                Error::Input(format!(
+                    "invalid measurement JSON {}: {error}",
+                    file.display()
+                ))
+            })?;
+            crate::process_termination::recorded(&value)
+                .map_err(|error| Error::Input(error.into()))?;
+            value
+        } else {
+            read_json(&file)?
+        };
         documents.insert(name.to_owned(), collector.clone());
         if name == "apparmor-analysis" {
             pending_apparmor_analysis = Some(collector.clone());
@@ -1910,9 +2007,30 @@ pub(super) fn load_collectors(
             }
         }
         if let Some(collector_metrics) = collector.get("metrics") {
-            flatten_numbers(&path_key(name), collector_metrics, metrics)?;
+            if name.starts_with("landlock.") {
+                continue;
+            }
+            let destination = if matches!(name, "apparmor" | "apparmor-analysis") {
+                &mut apparmor_metrics
+            } else if name == "landlock" {
+                &mut landlock_metrics
+            } else if name == "landlock-analysis" {
+                continue;
+            } else {
+                &mut *metrics
+            };
+            flatten_numbers(&path_key(name), collector_metrics, destination)?;
         }
         if let Some(collector_series) = collector.get("series") {
+            if matches!(
+                name,
+                "apparmor" | "apparmor-analysis" | "landlock" | "landlock-analysis"
+            ) || name.starts_with("apparmor.")
+                || name.starts_with("landlock.")
+                || name.starts_with("landlock\\.")
+            {
+                continue;
+            }
             let unit =
                 crate::collectors::time_unit::resolve(name, collector.get("series_timestamp_unit"))
                     .map_err(|reason| {
@@ -1931,6 +2049,14 @@ pub(super) fn load_collectors(
                     )));
                 }
                 for (metric, raw_values) in series_map {
+                    if metric == "apparmor"
+                        || metric.starts_with("apparmor.")
+                        || metric == "landlock"
+                        || metric.starts_with("landlock.")
+                        || metric.starts_with("landlock\\.")
+                    {
+                        continue;
+                    }
                     insert_unique(
                         &mut series,
                         metric.clone(),
@@ -1952,7 +2078,9 @@ pub(super) fn load_collectors(
             }
         }
     }
+    after_load();
     validate_recorded_semantic_operations(&mut documents)?;
+    let mut apparmor_details_verified = false;
     if let Some(collector) = pending_apparmor_analysis
         && !matches!(collector["status"].as_str(), Some("failed" | "unavailable"))
         && !documents.get("apparmor").is_some_and(|receipt| {
@@ -1960,6 +2088,19 @@ pub(super) fn load_collectors(
         })
         && let Some(manifest) = collector.get("complete_event_details")
     {
+        for (name, limit) in [
+            ("agent-turns", 1024 * 1024),
+            ("execution-window", 1024 * 1024),
+            ("operation-events", 8 * 1024 * 1024),
+            ("measurement-target", 1024 * 1024),
+            ("execution-target", 1024 * 1024),
+        ] {
+            if snapshot_sizes.get(name).is_some_and(|size| *size > limit) {
+                return Err(Error::Input(format!(
+                    "AppArmor {name} evidence exceeds its size bound"
+                )));
+            }
+        }
         let pages = manifest["pages"]
             .as_array()
             .ok_or_else(|| Error::Input("invalid AppArmor detail page manifest".into()))?;
@@ -2080,6 +2221,7 @@ pub(super) fn load_collectors(
                 measurement_dir,
                 manifest,
                 &collector,
+                &documents,
             )
             .map_err(|reason| {
                 Error::Input(format!("AppArmor report validation failed: {reason}"))
@@ -2087,8 +2229,27 @@ pub(super) fn load_collectors(
         documents.insert(
             "apparmor-complete-event-details".into(),
             serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir,
-                "clock_verified":clock_verified}),
+                "clock_verified":clock_verified,
+                "phase_windows":{"agent_turns":documents.get("agent-turns"),
+                    "execution_window":documents.get("execution-window")}}),
         );
+        apparmor_details_verified = true;
+    }
+    let mut unverified_current_apparmor = false;
+    if !apparmor_details_verified {
+        let analysis = documents.get("apparmor-analysis");
+        let current_receipt = analysis.is_some_and(|value| {
+            value["coverage"].get("lineage_receipt_version").is_some()
+                || value["coverage"].get("lineage_root_identity_v1").is_some()
+                || value["coverage"].get("hook_receipts").is_some()
+                || value["coverage"].get("portability_scope").is_some()
+                || value.get("audit_availability").is_some()
+        });
+        let failed = [documents.get("apparmor"), analysis]
+            .into_iter()
+            .flatten()
+            .any(|value| matches!(value["status"].as_str(), Some("failed" | "unavailable")));
+        unverified_current_apparmor = current_receipt && !failed;
     }
     let witness_available = independent_turn_witness_available(&documents);
     if !witness_available {
@@ -2137,7 +2298,7 @@ pub(super) fn load_collectors(
                 "apparmor",
                 witness_available,
                 fs::symlink_metadata(measurement_dir.join("apparmor.stdout")).is_ok(),
-            )? && !documents.contains_key("apparmor-complete-event-details")
+            )? && !apparmor_details_verified
             {
                 return Err(Error::Input(
                     "AppArmor observed operation sources require retained raw verification".into(),
@@ -2151,9 +2312,20 @@ pub(super) fn load_collectors(
                 fs::symlink_metadata(measurement_dir.join("landlock-filesystem-diagnostic.stdout"))
                     .is_ok(),
             )? {
+                for name in ["agent-turns", "execution-window"] {
+                    if snapshot_sizes
+                        .get(name)
+                        .is_some_and(|size| *size > 1024 * 1024)
+                    {
+                        return Err(Error::Input(format!(
+                            "diagnostic {name} evidence exceeds its size bound"
+                        )));
+                    }
+                }
                 crate::collectors::adapters::landlock::implementation::verify_diagnostic_sources(
                     measurement_dir,
                     turns,
+                    &documents,
                 )
                 .map_err(|error| {
                     Error::Input(format!(
@@ -2186,6 +2358,93 @@ pub(super) fn load_collectors(
             .map_err(Error::Input)?;
         }
     }
+    if unverified_current_apparmor {
+        return Err(Error::Input(
+            "AppArmor analysis requires retained raw verification".into(),
+        ));
+    }
+    metrics.retain(|key, _| {
+        !key.starts_with("apparmor.")
+            && !key.starts_with("apparmor\\.")
+            && !key.starts_with("apparmor-analysis.")
+    });
+    if apparmor_details_verified {
+        let key = format!("apparmor.{}", path_key("apparmor.hook_events"));
+        if let Some(value) = documents
+            .get("apparmor")
+            .and_then(|document| document.get("metrics"))
+            .and_then(|values| values.get("apparmor.hook_events"))
+        {
+            let count = documents["apparmor-complete-event-details"]["manifest"]["events"]
+                .as_u64()
+                .ok_or_else(|| Error::Input("AppArmor verified event count is missing".into()))?;
+            if value.as_f64() != Some(count as f64)
+                || apparmor_metrics.get(&key).copied() != Some(count as f64)
+            {
+                return Err(Error::Input(
+                    "AppArmor hook event scalar differs from retained raw capture".into(),
+                ));
+            }
+            insert_unique(metrics, key, count as f64)?;
+        }
+    } else {
+        let failed_status = [
+            documents.get("apparmor"),
+            documents.get("apparmor-analysis"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|value| {
+            value["status"]
+                .as_str()
+                .filter(|status| matches!(*status, "failed" | "unavailable"))
+        })
+        .map(str::to_owned);
+        for name in ["apparmor", "apparmor-analysis"] {
+            if let Some(document) = documents.get_mut(name) {
+                let status = document["status"]
+                    .as_str()
+                    .filter(|status| matches!(*status, "failed" | "unavailable"))
+                    .or(failed_status.as_deref())
+                    .unwrap_or("unavailable");
+                *document = serde_json::json!({"status":status,
+                    "reason":"AppArmor evidence is unavailable without retained raw verification"});
+            }
+        }
+    }
+    if !apparmor_details_verified
+        && let Some(collector) = documents
+            .get_mut("turn-measurements")
+            .and_then(|turns| turns.get_mut("collectors"))
+            .and_then(|collectors| collectors.get_mut("apparmor"))
+            .and_then(Value::as_object_mut)
+    {
+        collector.insert("status".into(), serde_json::json!("unavailable"));
+        collector.insert(
+            "reason".into(),
+            serde_json::json!(
+                "AppArmor turn data is unavailable without retained raw verification"
+            ),
+        );
+        for key in [
+            "observations",
+            "events",
+            "unattributed_events",
+            "event_pages",
+        ] {
+            collector.remove(key);
+        }
+    }
+    if let Some(collector) = documents
+        .get_mut("turn-measurements")
+        .and_then(|turns| turns.get_mut("collectors"))
+        .and_then(|collectors| collectors.get_mut("apparmor"))
+        .and_then(Value::as_object_mut)
+    {
+        // These receipt fields are not reconciled against the raw stream.
+        collector.remove("source_evidence");
+        collector.remove("coverage");
+    }
     let landlock_failure = documents
         .get("landlock")
         .into_iter()
@@ -2212,29 +2471,89 @@ pub(super) fn load_collectors(
         false
     };
     let mut landlock_verified = false;
+    let mut verified_landlock_scalars = BTreeMap::new();
+    metrics.retain(|key, _| {
+        !key.starts_with("landlock.")
+            && !key.starts_with("landlock\\.")
+            && !key.starts_with("landlock-analysis.")
+    });
     if let Some(status) = &landlock_failure {
         documents.insert(
             "landlock-effective-qualification".into(),
             serde_json::json!({
-                "status":status,"reason":"collector receipt or analysis reports failure or unavailability"
+                "status":status,"reason":"collector receipt or analysis reports failure or unavailability",
+                "classification_complete":false,"raw_capture_bound":null,
+                "integrity_losses":null,"count_scope":"unknown"
             }),
+        );
+    } else if documents.contains_key("landlock") && !documents.contains_key("landlock-analysis") {
+        documents.insert(
+            "landlock-effective-qualification".into(),
+            serde_json::json!({"status":"unavailable",
+                "reason":"Landlock analysis is missing; recorded turn evidence is unverified",
+                "raw_capture_bound":null,
+                "integrity_losses":null,"count_scope":"unknown"}),
         );
     }
     if let Some(analysis) = documents.get("landlock-analysis").cloned()
         && !matches!(analysis["status"].as_str(), Some("failed" | "unavailable"))
         && landlock_failure.is_none()
     {
+        for (name, limit) in [
+            ("agent-turns", 1024 * 1024),
+            ("execution-window", 1024 * 1024),
+            ("operation-events", 8 * 1024 * 1024),
+        ] {
+            if snapshot_sizes.get(name).is_some_and(|size| *size > limit) {
+                return Err(Error::Input(format!(
+                    "Landlock {name} evidence exceeds its size bound"
+                )));
+            }
+        }
         let verification =
             crate::collectors::adapters::landlock::verify_report_details_and_qualification(
                 measurement_dir,
                 &analysis,
                 documents.get("turn-measurements"),
+                &documents,
             )
             .map_err(|error| Error::Input(format!("Landlock report validation failed: {error}")))?;
         let status = verification.status;
+        let has_losses = verification
+            .integrity_losses
+            .is_some_and(|losses| losses.has_losses());
         landlock_verified = verification.raw_capture_bound
             && verification.turn_clock_reconciled
             && verification.classification_reconciled;
+        if verification.raw_capture_bound {
+            for (name, expected) in [
+                ("landlock.captured_events", verification.captured_events),
+                (
+                    "landlock.candidate_events",
+                    verification
+                        .candidate_events
+                        .filter(|_| verification.classification_complete),
+                ),
+            ] {
+                if let Some(expected) = expected
+                    && let Some(value) = documents
+                        .get("landlock")
+                        .and_then(|document| document.get("metrics"))
+                        .and_then(|values| values.get(name))
+                {
+                    let key = format!("landlock.{}", path_key(name));
+                    if value.as_f64() != Some(expected as f64)
+                        || landlock_metrics.get(&key).copied() != Some(expected as f64)
+                    {
+                        return Err(Error::Input(format!(
+                            "Landlock {name} scalar differs from retained raw capture"
+                        )));
+                    }
+                    insert_unique(metrics, key, expected as f64)?;
+                    verified_landlock_scalars.insert(name.to_owned(), serde_json::json!(expected));
+                }
+            }
+        }
         if !verification.classification_complete {
             metrics.retain(|name, _| {
                 !(name.contains("landlock") && name.contains("candidate_events"))
@@ -2248,13 +2567,16 @@ pub(super) fn load_collectors(
             "landlock-raw-verification".into(),
             serde_json::json!({"status":status,"classification_complete":verification.classification_complete,
                 "classification_reconciled":verification.classification_reconciled,
-                "raw_capture_bound":verification.raw_capture_bound,"turn_clock_reconciled":verification.turn_clock_reconciled}),
+                "raw_capture_bound":verification.raw_capture_bound,"turn_clock_reconciled":verification.turn_clock_reconciled,
+                "integrity_losses":verification.integrity_losses}),
         );
         documents.insert(
             "landlock-effective-qualification".into(),
             serde_json::json!({"status":if status == "raw-capture-unavailable" {"unavailable"} else {"observed-incomplete"},
-                "reason":if status == "raw-capture-unavailable" {"retained raw capture is unavailable for reconciliation"} else if !verification.classification_complete {"some captured operations are unclassified or unqualified; shutdown callback quiescence is also unproven"} else {"shutdown callback quiescence has no independently verifiable witness"},
+                "reason":if status == "raw-capture-unavailable" {"retained raw capture is unavailable for reconciliation"} else if has_losses && !verification.classification_complete {"raw capture recorded integrity losses; some captured operations are unclassified or unqualified; shutdown callback quiescence is unproven"} else if has_losses {"raw capture recorded integrity losses; retained events are incomplete and shutdown callback quiescence is unproven"} else if !verification.classification_complete {"some captured operations are unclassified or unqualified; shutdown callback quiescence is also unproven"} else {"shutdown callback quiescence has no independently verifiable witness"},
                 "classification_complete":verification.classification_complete,
+                "raw_capture_bound":if status == "raw-capture-unavailable" {None} else {Some(verification.raw_capture_bound)},
+                "integrity_losses":verification.integrity_losses,
                 "count_scope":if status == "raw-capture-unavailable" || !verification.classification_complete {"unknown"} else {"classified-candidate-subset"},
                 "recorded_status":analysis["coverage"]["status"],
                 "retained_capture_reconciliation":status}),
@@ -2265,7 +2587,112 @@ pub(super) fn load_collectors(
             "Landlock observed operation sources require retained raw and independent turn verification".into(),
         ));
     }
+    for name in ["landlock", "landlock-analysis"] {
+        if let Some(document) = documents.get_mut(name).and_then(Value::as_object_mut) {
+            document.remove("series");
+            document.remove("series_timestamps");
+            if name == "landlock" {
+                let recorded = document
+                    .get("metrics")
+                    .and_then(|value| value.get("landlock.captured_events"))
+                    .and_then(Value::as_f64);
+                let display_metrics = verified_landlock_scalars.clone();
+                document.remove("recorded_unverified_captured_events");
+                if !display_metrics.contains_key("landlock.captured_events")
+                    && landlock_failure.is_none()
+                    && let Some(recorded) = recorded
+                {
+                    document.insert(
+                        "recorded_unverified_captured_events".into(),
+                        serde_json::json!(recorded),
+                    );
+                }
+                document.insert("metrics".into(), serde_json::json!(display_metrics));
+            } else {
+                document.remove("metrics");
+            }
+        }
+    }
     Ok((series, host_metadata, components, documents))
+}
+
+#[cfg(test)]
+mod landlock_qualification_tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_failed_landlock_never_exports_scalars_or_series() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "landlock-unverified-metrics-",
+        )
+        .unwrap();
+        fs::write(
+            root.join("other.json"),
+            serde_json::json!({"series":{"landlock.injected":[993],"landlock\\.captured_events":[995],"cpu.valid":[2]}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("landlock\\.candidate_events.json"),
+            r#"{"series":[996]}"#,
+        )
+        .unwrap();
+        for status in ["completed", "failed", "unavailable"] {
+            fs::write(root.join("landlock.json"), serde_json::json!({"status":status,"metrics":{"landlock.captured_events":991,"forged":992},"series":{"landlock.fake":[994]}}).to_string()).unwrap();
+            let mut metrics = BTreeMap::new();
+            let (series, _, _, _) = load_collectors(&root, true, &mut metrics).unwrap();
+            assert!(metrics.is_empty());
+            assert_eq!(series.len(), 1);
+            assert!(series.contains_key("cpu.valid"));
+        }
+        fs::write(root.join("landlock-analysis.json"), serde_json::json!({"status":"failed","metrics":{"landlock.fake":111},"series":{"other.fake":[112]}}).to_string()).unwrap();
+        let mut metrics = BTreeMap::new();
+        let (series, _, _, documents) = load_collectors(&root, true, &mut metrics).unwrap();
+        assert!(metrics.is_empty());
+        assert_eq!(series.len(), 1);
+        assert_eq!(documents["landlock"]["metrics"], serde_json::json!({}));
+        assert!(documents["landlock-analysis"].get("metrics").is_none());
+        assert!(documents["landlock-analysis"].get("series").is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generated_landlock_documents_cannot_be_forged_and_missing_analysis_is_unavailable() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-forged-documents-")
+                .unwrap();
+        fs::write(
+            root.join("landlock.json"),
+            r#"{"status":"observed-complete"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("landlock-raw-verification.json"), r#"{"status":"verified","raw_capture_bound":true,"metrics":{"forged":1},"series":{"forged":[1]}}"#).unwrap();
+        fs::write(
+            root.join("landlock-effective-qualification.json"),
+            r#"{"classification_complete":true}"#,
+        )
+        .unwrap();
+        fs::write(root.join("landlock-page-directory.json"), b"not valid JSON").unwrap();
+        fs::write(
+            root.join("landlock-candidate-events.json"),
+            b"not valid JSON",
+        )
+        .unwrap();
+        let mut metrics = BTreeMap::new();
+        let (series, _, _, documents) = load_collectors(&root, true, &mut metrics).unwrap();
+        assert!(series.is_empty());
+        assert!(metrics.is_empty());
+        assert!(!documents.contains_key("landlock-raw-verification"));
+        assert!(!documents.contains_key("landlock-page-directory"));
+        assert!(!documents.contains_key("landlock-candidate-events"));
+        assert_eq!(
+            documents["landlock-effective-qualification"]["status"],
+            "unavailable"
+        );
+        assert!(documents["landlock-effective-qualification"]["classification_complete"].is_null());
+        assert!(documents["landlock-effective-qualification"]["raw_capture_bound"].is_null());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(test)]

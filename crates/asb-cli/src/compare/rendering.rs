@@ -139,6 +139,7 @@ fn landlock_detail_files(prepared: &PreparedReport) -> Vec<String> {
     files
 }
 
+#[cfg(test)]
 fn write_landlock_detail_pages(
     stage: &Path,
     row_index: usize,
@@ -147,16 +148,45 @@ fn write_landlock_detail_pages(
     manifest: &Value,
     verification: Option<&Value>,
 ) -> Result<(), Error> {
+    write_landlock_detail_pages_with_snapshots(
+        stage,
+        row_index,
+        kind,
+        directory,
+        manifest,
+        verification,
+        None,
+    )
+}
+
+fn write_landlock_detail_pages_with_snapshots(
+    stage: &Path,
+    row_index: usize,
+    kind: &str,
+    directory: &Path,
+    manifest: &Value,
+    verification: Option<&Value>,
+    snapshots: Option<&BTreeMap<String, Value>>,
+) -> Result<(), Error> {
     let mut page_index = 0usize;
     let timeline = landlock_clock_qualified(verification)
-        .then(|| AppArmorPhaseWindows::from_evidence(directory))
+        .then(|| match snapshots {
+            Some(documents) => AppArmorPhaseWindows::from_documents(
+                documents.get("agent-turns")?,
+                documents.get("execution-window")?,
+            ),
+            None => AppArmorPhaseWindows::from_evidence(directory),
+        })
         .flatten();
     let mut contexts = ContextAccounting::for_windows(timeline.as_ref());
     contexts.source_qualified = landlock_source_qualified(verification);
+    let qualification = landlock_artifact_qualification(verification);
     crate::collectors::adapters::landlock::implementation::visit_pages(directory, manifest, |events| {
         let mut html = String::from(HTML_HEAD);
         let mut event_contexts = Vec::with_capacity(events.len());
-        html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Shutdown completeness is unproven; retained records do not establish absent activity. Recorded turn assignments can use historical phase-enriched windows and are not necessarily raw logical turns. Shared temporal context uses raw windows where available. Temporal association and adjacent-turn overhead allocation do not establish causality. Inter-turn activity is allocated to the previous turn; startup and teardown are allocated only with a validated execution envelope. Without one, allocation is partial. Crossing and outside events remain unallocated.</p><p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Partition</th><th>Recorded turn</th><th>Shared temporal context</th><th>Event evidence</th></tr></thead><tbody>");
+        html.push_str("<main class=\"shell\"><h1>Landlock event details</h1><p>Shutdown completeness is unproven; retained records do not establish absent activity. Recorded turn assignments can use historical phase-enriched windows and are not necessarily raw logical turns. Shared temporal context uses raw windows where available. Temporal association and adjacent-turn overhead allocation do not establish causality. Inter-turn activity is allocated to the previous turn; startup and teardown are allocated only with a validated execution envelope. Without one, allocation is partial. Crossing and outside events remain unallocated.</p>");
+        html.push_str(&landlock_artifact_qualification_html(verification));
+        html.push_str("<p><a href=\"landlock-analysis-report.html\">Back to analysis</a></p><table><thead><tr><th>Partition</th><th>Recorded turn</th><th>Shared temporal context</th><th>Event evidence</th></tr></thead><tbody>");
         for entry in events {
             let mut display_event = entry.get("event").unwrap_or(entry).clone();
             let unqualified_sigio = landlock_unqualified_sigio(&display_event);
@@ -173,13 +203,14 @@ fn write_landlock_detail_pages(
         if page_index + 1 < manifest["pages"].as_array().map_or(0, Vec::len) { html.push_str(&format!("<a href=\"landlock-{kind}-{row_index}-{}.html\">Next page</a>", page_index + 1)); }
         html.push_str("</nav></main></body></html>");
         fs::write(stage.join(format!("landlock-{kind}-{row_index}-{page_index}.html")), html).map_err(|error| error.to_string())?;
-        fs::write(stage.join(format!("landlock-{kind}-{row_index}-{page_index}-attribution.json")), serde_json::to_vec(&json!({"schema_version":1,"collector":"landlock","partition":kind,"page":page_index,"events":event_contexts})).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
+        fs::write(stage.join(format!("landlock-{kind}-{row_index}-{page_index}-attribution.json")), serde_json::to_vec(&json!({"schema_version":1,"collector":"landlock","partition":kind,"page":page_index,"events":event_contexts,"verification":qualification})).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
         page_index += 1;
         Ok(())
     }).map_err(Error::Input)?;
     fs::write(
         stage.join(format!("landlock-{kind}-{row_index}-attribution.json")),
-        serde_json::to_vec(&contexts).map_err(|error| Error::Input(error.to_string()))?,
+        serde_json::to_vec(&landlock_accounting_value(&contexts, verification)?)
+            .map_err(|error| Error::Input(error.to_string()))?,
     )
     .map_err(crate::io_error)
 }
@@ -580,19 +611,24 @@ struct AppArmorPhaseWindows {
 
 impl AppArmorPhaseWindows {
     fn from_evidence(directory: &Path) -> Option<Self> {
-        use crate::measurements::turns::{Boundaries, controller_execution_envelope_from_document};
         let boundaries =
             source::read_apparmor_evidence(directory, "agent-turns.json", 1024 * 1024).ok()?;
-        let raw: Boundaries = serde_json::from_slice(&boundaries).ok()?;
+        let boundaries: Value = serde_json::from_slice(&boundaries).ok()?;
+        let execution =
+            source::read_apparmor_evidence(directory, "execution-window.json", 1024 * 1024).ok()?;
+        let execution: Value = serde_json::from_slice(&execution).ok()?;
+        Self::from_documents(&boundaries, &execution)
+    }
+
+    fn from_documents(boundaries: &Value, execution: &Value) -> Option<Self> {
+        use crate::measurements::turns::{Boundaries, controller_execution_envelope_from_document};
+        let raw: Boundaries = serde_json::from_value(boundaries.clone()).ok()?;
         raw.validate(Some(raw.total_turns)).ok()?;
         crate::measurements::turns::KernelMonotonicClock::from_recorded_domain(
             raw.clock_domain.clone(),
             raw.kernel_monotonic_offset_seconds?,
             raw.kernel_monotonic_offset_nanos?,
         )?;
-        let execution =
-            source::read_apparmor_evidence(directory, "execution-window.json", 1024 * 1024).ok()?;
-        let execution: Value = serde_json::from_slice(&execution).ok()?;
         let witness = serde_json::json!({
             "boot_domain": raw.kernel_monotonic_boot_domain,
             "offset_seconds": raw.kernel_monotonic_offset_seconds,
@@ -610,7 +646,7 @@ impl AppArmorPhaseWindows {
         let controller = if execution["scope"] == "controller-observed-execution-phase" {
             None
         } else {
-            controller_execution_envelope_from_document(&execution, &raw)
+            controller_execution_envelope_from_document(execution, &raw)
         };
         // Adapter activity is narrower than the complete execution lifecycle;
         // do not infer that observations outside it were outside execution.
@@ -723,9 +759,77 @@ fn landlock_source_qualified(verification: Option<&Value>) -> bool {
     verification.is_some_and(|value| value["raw_capture_bound"] == true)
 }
 
+fn landlock_artifact_qualification(verification: Option<&Value>) -> Value {
+    let status = verification
+        .and_then(|value| value["status"].as_str())
+        .unwrap_or("unavailable");
+    json!({
+        "status": status,
+        "raw_capture_bound": if status == "raw-capture-unavailable" { None } else {
+            verification.and_then(|value| value["raw_capture_bound"].as_bool())
+        },
+        "turn_clock_reconciled": verification.and_then(|value| value["turn_clock_reconciled"].as_bool()),
+        "classification_complete": verification.and_then(|value| value["classification_complete"].as_bool()),
+        "integrity_losses": verification.and_then(|value| value.get("integrity_losses")).cloned().unwrap_or(Value::Null),
+        "observation_completeness": "unproven"
+    })
+}
+
+fn landlock_capture_binding_explanation(verification: Option<&Value>) -> &'static str {
+    let qualification = landlock_artifact_qualification(verification);
+    match qualification["raw_capture_bound"].as_bool() {
+        Some(true) => {
+            "The retained raw capture matches the recorded collection-time digest; this does not prove complete observation or authenticity."
+        }
+        Some(false) => {
+            "No collection-time capture digest is available; original capture identity cannot be verified."
+        }
+        None => {
+            "Collection-time capture identity cannot be verified because raw capture binding is unavailable."
+        }
+    }
+}
+
+fn landlock_artifact_qualification_html(verification: Option<&Value>) -> String {
+    let qualification = landlock_artifact_qualification(verification);
+    let losses = if qualification["integrity_losses"].is_object() {
+        serde_json::to_string(&qualification["integrity_losses"]).unwrap_or_default()
+    } else {
+        "unavailable".into()
+    };
+    format!(
+        "<p><strong>Raw capture verification:</strong> {} <strong>Capture binding:</strong> {} <strong>Retained raw loss counters:</strong> {}. Observation completeness remains unproven.</p>",
+        escape(landlock_verification_explanation(
+            qualification["status"].as_str().unwrap_or("unavailable")
+        )),
+        escape(landlock_capture_binding_explanation(verification)),
+        escape(&losses),
+    )
+}
+
+fn landlock_accounting_value(
+    contexts: &ContextAccounting,
+    verification: Option<&Value>,
+) -> Result<Value, Error> {
+    let mut value =
+        serde_json::to_value(contexts).map_err(|error| Error::Input(error.to_string()))?;
+    value["verification"] = landlock_artifact_qualification(verification);
+    Ok(value)
+}
+
 fn landlock_clock_qualified(verification: Option<&Value>) -> bool {
     landlock_source_qualified(verification)
         && verification.is_some_and(|value| value["turn_clock_reconciled"] == true)
+}
+
+fn landlock_turn_partition_verified(verification: Option<&Value>) -> bool {
+    landlock_clock_qualified(verification)
+        && verification.is_some_and(|value| {
+            matches!(
+                value["status"].as_str(),
+                Some("verified" | "verified-retained-with-losses")
+            )
+        })
 }
 
 const APPARMOR_FILTER_CONTROLS: &str = "<label>Turn view <select id=\"window-filter\"><option value=\"raw\">Raw lifecycle windows</option><option value=\"phase\">Execution-phase context</option><option value=\"allocated\">Temporal allocation</option></select></label> <label>Filter by turn <input id=\"turn-filter\" type=\"number\" min=\"1\"></label> <label><input id=\"audit-filter\" type=\"checkbox\"> Audit events only</label> <label><input id=\"unassigned-filter\" type=\"checkbox\"> Unassigned in selected view only</label><p>Crossing intervals remain unassigned. Execution-phase context identifies startup and teardown but does not assign them to a turn. The separate temporal allocation view conventionally assigns startup to the first turn, inter-turn activity to the previous turn, and teardown to the last turn. These allocations do not establish causal ownership.</p>";
@@ -749,7 +853,12 @@ pub(super) fn write_apparmor_detail_pages(
     let clock_verified = document["clock_verified"] != false;
     let phase_windows = (clock_verified
         && manifest["attribution"]["clock_unavailable"].as_u64() == Some(0))
-    .then(|| AppArmorPhaseWindows::from_evidence(Path::new(directory)))
+    .then(|| {
+        AppArmorPhaseWindows::from_documents(
+            &document["phase_windows"]["agent_turns"],
+            &document["phase_windows"]["execution_window"],
+        )
+    })
     .flatten();
     if pages.is_empty() {
         let contexts = ContextAccounting {
@@ -1079,6 +1188,17 @@ fn turn_metric_keys(
                         })
                 })
                 .filter(|(name, data)| turn_collector_usable(&row.collector_documents, name, data))
+                .filter(|(name, _)| {
+                    *name != "landlock-filesystem-diagnostic"
+                        && (*name != "landlock"
+                            || row
+                                .collector_documents
+                                .get("landlock-effective-qualification")
+                                .is_some_and(|value| value["classification_complete"] == true)
+                                && landlock_turn_partition_verified(
+                                    row.collector_documents.get("landlock-raw-verification"),
+                                ))
+                })
         })
         .flat_map(|(name, data)| {
             data["observations"]
@@ -1383,6 +1503,13 @@ fn turn_collector_usable(
     collector: &str,
     data: &serde_json::Value,
 ) -> bool {
+    if matches!(collector, "landlock" | "landlock-filesystem-diagnostic")
+        && documents
+            .get("turn-measurements")
+            .is_none_or(|document| document["status"] != "observed")
+    {
+        return false;
+    }
     if matches!(
         collector,
         "apparmor" | "landlock" | "landlock-filesystem-diagnostic"
@@ -1403,7 +1530,7 @@ fn turn_collector_usable(
     if collector == "landlock"
         && documents
             .get("landlock-effective-qualification")
-            .is_some_and(|qualification| qualification["classification_complete"] != true)
+            .is_some_and(|qualification| qualification["classification_complete"] == false)
     {
         return false;
     }
@@ -1469,6 +1596,9 @@ fn landlock_verification_explanation(status: &str) -> &'static str {
     match status {
         "verified" => {
             "Retained candidate events and their turn partition match the capture and recorded clock witnesses; this does not prove complete observation at shutdown. Time-window membership does not establish causation."
+        }
+        "verified-retained-with-losses" => {
+            "Retained candidate events and their turn partition match the capture and recorded clock witnesses, but the raw capture recorded integrity losses. Observations are incomplete; time-window membership does not establish causation."
         }
         "legacy-unbound" => {
             "Legacy evidence matches the retained raw capture and independent clock witnesses, but has no collection-time capture digest. Its original capture identity cannot be verified; time-window membership does not establish causation."
@@ -1586,13 +1716,14 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     ),
                 ] {
                     if let Some(manifest) = manifest {
-                        write_landlock_detail_pages(
+                        write_landlock_detail_pages_with_snapshots(
                             stage,
                             row_index,
                             kind,
                             Path::new(directory),
                             manifest,
                             row.collector_documents.get("landlock-raw-verification"),
+                            Some(&row.collector_documents),
                         )?;
                         if manifest["pages"]
                             .as_array()
@@ -1615,11 +1746,40 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     "<p><strong>Raw capture verification:</strong> {}</p>",
                     escape(explanation)
                 ));
+                html.push_str(&format!(
+                    "<p><strong>Capture binding:</strong> {}</p>",
+                    escape(landlock_capture_binding_explanation(
+                        row.collector_documents.get("landlock-raw-verification")
+                    ))
+                ));
+                if !landlock_source_qualified(
+                    row.collector_documents.get("landlock-raw-verification"),
+                ) {
+                    html.push_str("<p>Landlock source unverified: displayed event counts, classifications, and turn evidence are recorded values, not verified observations.</p>");
+                }
+                if let Some(qualification) = row
+                    .collector_documents
+                    .get("landlock-effective-qualification")
+                    && qualification["integrity_losses"]
+                        .as_object()
+                        .is_some_and(|losses| {
+                            losses
+                                .values()
+                                .any(|value| value.as_u64().is_some_and(|count| count != 0))
+                        })
+                {
+                    html.push_str(&format!(
+                        "<p><strong>Raw capture integrity losses:</strong> {}. Retained observations are incomplete.</p>",
+                        escape(&serde_json::to_string(&qualification["integrity_losses"]).unwrap_or_default())
+                    ));
+                }
                 match turn_document.and_then(|turns| landlock_turn_scope(turns, "landlock")) {
                     Some(LandlockTurnScope::Legacy) => html.push_str("<p><strong>Legacy phase-enriched evidence:</strong> recorded turn assignments can include startup or teardown outside raw logical turns. Shared temporal context does not establish causal ownership.</p>"),
                     Some(LandlockTurnScope::Unknown) => html.push_str("<p><strong>Unknown Landlock turn scope:</strong> the recorded scope is missing, malformed, conflicting or unrecognized; recorded assignments are not raw-turn counts.</p>"),
                     _ => {}
                 }
+            } else if document["collector"] == "landlock-filesystem-diagnostic" {
+                html.push_str("<p>Diagnostic Landlock event and turn evidence is recorded, not independently verified against a retained raw capture.</p>");
             }
             let turn_collector = landlock_turn_collector(document);
             let failed = matches!(document["status"].as_str(), Some("failed" | "unavailable"));
@@ -1636,10 +1796,9 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             let typed_events = typed_collector
                 .filter(|collector| collector.get("event_pages").is_none())
                 .and_then(|collector| collector["events"].as_array());
-            let verified_clock = row
-                .collector_documents
-                .get("landlock-raw-verification")
-                .is_some_and(|value| value["status"] == "verified");
+            let verified_clock = landlock_turn_partition_verified(
+                row.collector_documents.get("landlock-raw-verification"),
+            );
             let directory = row
                 .collector_documents
                 .get("landlock-page-directory")
@@ -1651,7 +1810,10 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 });
             let windows = verified_clock
                 .then(|| {
-                    directory.and_then(|path| AppArmorPhaseWindows::from_evidence(Path::new(path)))
+                    AppArmorPhaseWindows::from_documents(
+                        row.collector_documents.get("agent-turns")?,
+                        row.collector_documents.get("execution-window")?,
+                    )
                 })
                 .flatten();
             let paged_turn_summary = match (
@@ -1674,15 +1836,14 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             // Older collector receipts contain a richer standalone event document.
             // Current core receipts publish the typed, per-turn event document instead.
             let events = (!failed)
-                .then(|| {
-                    legacy_events
-                        .filter(|events| !events.is_empty())
-                        .or_else(|| {
-                            row.collector_documents
-                                .get("landlock-candidate-events")
-                                .and_then(Value::as_array)
-                        })
-                        .or(typed_events)
+                .then(|| match legacy_events {
+                    Some(events)
+                        if !events.is_empty()
+                            || row.collector_documents.contains_key("landlock-analysis") =>
+                    {
+                        Some(events)
+                    }
+                    _ => typed_events,
                 })
                 .flatten();
             let captured_events = (!failed)
@@ -1690,12 +1851,13 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     document["captured_hook_events"]
                         .as_u64()
                         .or_else(|| report_count(&document["metrics"]["landlock.captured_events"]))
+                        .or_else(|| report_count(&document["recorded_unverified_captured_events"]))
                 })
                 .flatten();
             let unqualified_classification = row
                 .collector_documents
                 .get("landlock-effective-qualification")
-                .is_some_and(|qualification| qualification["classification_complete"] != true);
+                .is_some_and(|qualification| qualification["classification_complete"] == false);
             let candidate_events = (!failed && !unqualified_classification)
                 .then(|| {
                     document["candidate_event_pages"]["events"]
@@ -1708,6 +1870,27 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 captured_events.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
                 candidate_events.map_or_else(|| "Unavailable".into(), |value| value.to_string())
             ));
+            if candidate_events.is_some()
+                && document["collector"] == "landlock"
+                && !landlock_source_qualified(
+                    row.collector_documents.get("landlock-raw-verification"),
+                )
+            {
+                html.push_str("<p>Candidate interface event count is recorded, not independently verified.</p>");
+            }
+            if document["collector"] == "landlock"
+                && !landlock_source_qualified(
+                    row.collector_documents.get("landlock-raw-verification"),
+                )
+                && document.get("captured_hook_events").is_none()
+                && document
+                    .get("recorded_unverified_captured_events")
+                    .is_some()
+            {
+                html.push_str(
+                    "<p>The recorded captured-event scalar is not independently verified.</p>",
+                );
+            }
             if unqualified_classification {
                 html.push_str("<p>Historical SIGIO classifications and candidate totals are unqualified for this kernel; they are retained as evidence but excluded from qualified counts and turn graphs.</p>");
             }
@@ -1760,10 +1943,9 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     turn_document,
                     turn_collector,
                     document["collector"] == "landlock"
-                        && row
-                            .collector_documents
-                            .get("landlock-raw-verification")
-                            .is_some_and(|verification| verification["status"] == "verified"),
+                        && landlock_turn_partition_verified(
+                            row.collector_documents.get("landlock-raw-verification"),
+                        ),
                 ));
             }
             html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>ID</th><th>Dispatcher</th><th>Landlock-restrictable elements</th><th>Subsystem</th><th>Object</th><th>Actor</th><th>Source provenance</th><th>Entry (kernel ns)</th><th>Exit (kernel ns)</th><th>Dispatcher result</th></tr></thead><tbody>");
@@ -1903,16 +2085,21 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     .collector_documents
                     .get("landlock-raw-verification")
                     .filter(|value| landlock_clock_qualified(Some(value)))
-                    .and_then(|_| row.collector_documents.get("landlock-page-directory"))
-                    .and_then(Value::as_str)
-                    .and_then(|directory| {
-                        AppArmorPhaseWindows::from_evidence(Path::new(directory))
+                    .and_then(|_| {
+                        AppArmorPhaseWindows::from_documents(
+                            row.collector_documents.get("agent-turns")?,
+                            row.collector_documents.get("execution-window")?,
+                        )
                     });
                 let mut accounting = landlock_inline_accounting(events, windows.as_ref());
                 accounting.source_qualified = landlock_source_qualified(
                     row.collector_documents.get("landlock-raw-verification"),
                 );
-                serde_json::to_value(accounting).ok()
+                landlock_accounting_value(
+                    &accounting,
+                    row.collector_documents.get("landlock-raw-verification"),
+                )
+                .ok()
             });
         if let Some(context) = landlock_context.as_ref().filter(|_| {
             landlock.is_some_and(|analysis| analysis["candidate_event_pages"].is_null())
@@ -2457,7 +2644,7 @@ fn render_apparmor_section(
     }
     if let Some(coverage) = document.and_then(|value| value.get("coverage")) {
         html.push_str(&format!(
-            "<details><summary>AppArmor coverage</summary><pre>{}</pre></details>",
+            "<details><summary>AppArmor coverage: recorded, not independently verified</summary><pre>{}</pre></details>",
             escape(&serde_json::to_string_pretty(coverage).unwrap_or_default())
         ));
     }
@@ -2640,9 +2827,12 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
             .map(Vec::as_slice)
             .unwrap_or_default();
         html.push_str(&format!(
-            "<p>{} turns; turn_end events: {}</p>",
+            "<p>{} recorded turns; recorded turn_end events (unverified): {}</p>",
             turns.len(),
             document["turn_end_events"]
+                .as_u64()
+                .map(|count| count.to_string())
+                .unwrap_or_else(|| "unavailable".into())
         ));
         let phase_collectors = document["phase_enrichment_applies_to"]
             .as_array()
@@ -2696,21 +2886,45 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                     html.push_str("<p>Unavailable: the collector failed or did not produce usable turn evidence; stale data is not displayed.</p>");
                     continue;
                 }
+                if collector == "landlock"
+                    && !landlock_source_qualified(
+                        row.collector_documents.get("landlock-raw-verification"),
+                    )
+                {
+                    html.push_str("<p>Landlock source unverified: recorded turn data is not bound to a verified collection-time raw capture.</p>");
+                }
+                if collector == "landlock-filesystem-diagnostic" {
+                    html.push_str("<p>Diagnostic Landlock turn data is recorded, not independently verified against a retained raw capture.</p>");
+                }
                 let landlock_scope = landlock_turn_scope(document, collector);
                 let samples = data["observations"]
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or_default();
+                if collector == "landlock" && !samples.is_empty() {
+                    html.push_str("<p>Landlock scalar turn observations are recorded, not independently verified.</p>");
+                }
                 if data.get("event_pages").is_some() {
                     if matches!(landlock_scope, Some(LandlockTurnScope::Unknown)) {
                         html.push_str("<p>Recorded paged event evidence has unknown turn scope; validation and availability in the Landlock interface analysis report depend on the retained source evidence.</p>");
-                    } else {
+                    } else if collector != "landlock"
+                        || landlock_turn_partition_verified(
+                            row.collector_documents.get("landlock-raw-verification"),
+                        )
+                    {
                         html.push_str("<p>Complete validated event details are available as pages in the Landlock interface analysis report.</p>");
+                    } else {
+                        html.push_str("<p>Recorded paged event evidence is unverified; its availability in the Landlock interface analysis report depends on retained source evidence.</p>");
                     }
                 }
                 html.push_str(&format!(
-                    "<p>Status: {}. Source and coverage: {}</p>",
+                    "<p>Status: {}. {}: {}</p>",
                     escape(data["status"].as_str().unwrap_or("unavailable")),
+                    if collector == "landlock" {
+                        "Source and coverage (recorded, not independently verified)"
+                    } else {
+                        "Source and coverage"
+                    },
                     escape(
                         &serde_json::to_string(
                             &json!({"source":data["source_evidence"],"coverage":data["coverage"]})
@@ -2750,13 +2964,19 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                 {
                     html.push_str("<p>Exclusive per-turn attribution is unavailable; retained non-exclusive collector evidence is available below.</p>");
                 }
+                if collector == "apparmor"
+                    && ["events", "unattributed_events"].iter().any(|key| {
+                        data[*key]
+                            .as_array()
+                            .is_some_and(|events| !events.is_empty())
+                    })
+                {
+                    html.push_str("<p>AppArmor lineage verification: unverified for this capture. The lineage_spawn_turn hint may be checked only when suitable retained fork and root evidence is available; a tick-based root match cannot exclude same-tick reuse, and lineage does not establish causal ownership.</p>");
+                }
                 if let Some(events) = data["events"]
                     .as_array()
                     .filter(|events| !events.is_empty())
                 {
-                    if collector == "apparmor" {
-                        html.push_str("<p>The lineage_spawn_turn hint is not independently verified against the retained capture and does not establish causal ownership.</p>");
-                    }
                     if matches!(
                         landlock_scope,
                         Some(LandlockTurnScope::Legacy | LandlockTurnScope::Unknown)
@@ -2876,6 +3096,15 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
             if landlock_turn_scope(document, &collector)
                 .is_some_and(|scope| scope != LandlockTurnScope::Raw)
                 || !turn_collector_usable(&row.collector_documents, &collector, data)
+                || collector == "landlock-filesystem-diagnostic"
+                || (collector == "landlock"
+                    && (!row
+                        .collector_documents
+                        .get("landlock-effective-qualification")
+                        .is_some_and(|value| value["classification_complete"] == true)
+                        || !landlock_turn_partition_verified(
+                            row.collector_documents.get("landlock-raw-verification"),
+                        )))
             {
                 continue;
             }
@@ -2942,11 +3171,16 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
             collector: crate::collectors::find(&collector)
                 .map_or("Other collectors", |adapter| adapter.id()),
             description: format!(
-                "Scope: {scope}. Unit: {unit}. Aggregation: {}. Only attributed observations are included; unsampled portions remain unavailable.",
+                "Scope: {scope}. Unit: {unit}. Aggregation: {}. {} Only attributed observations are included; unsampled portions remain unavailable.",
                 if semantics == "gauge" {
                     "sampled maximum"
                 } else {
                     "attributed delta sum"
+                },
+                if collector == "landlock" {
+                    "Landlock scalar turn observations are recorded, not independently verified."
+                } else {
+                    ""
                 }
             ),
         };
@@ -3459,13 +3693,15 @@ mod tests {
             Some(&json!({"raw_capture_bound":true,"turn_clock_reconciled":true})),
         )
         .unwrap();
-        let paged: Value = serde_json::from_slice(
+        let mut paged: Value = serde_json::from_slice(
             &fs::read(root.join("landlock-candidate-0-attribution.json")).unwrap(),
         )
         .unwrap();
         let windows = AppArmorPhaseWindows::from_evidence(&root).unwrap();
         let inline =
             serde_json::to_value(landlock_inline_accounting(&events, Some(&windows))).unwrap();
+        assert_eq!(paged["verification"]["raw_capture_bound"], true);
+        paged.as_object_mut().unwrap().remove("verification");
         assert_eq!(inline, paged);
         assert_eq!(inline["events"], 6);
         assert_eq!(inline["excluded_events"], 1);
@@ -3483,6 +3719,16 @@ mod tests {
         assert!(landlock_clock_qualified(Some(&verified)));
         let legacy = json!({"status":"legacy-unbound","raw_capture_bound":false,"turn_clock_reconciled":true});
         assert!(!landlock_clock_qualified(Some(&legacy)));
+        assert!(!landlock_turn_partition_verified(Some(&legacy)));
+        for bound in [false, true] {
+            for clock in [false, true] {
+                let lossy = json!({"status":"verified-retained-with-losses","raw_capture_bound":bound,"turn_clock_reconciled":clock});
+                assert_eq!(
+                    landlock_turn_partition_verified(Some(&lossy)),
+                    bound && clock
+                );
+            }
+        }
         write_landlock_detail_pages(
             &root,
             1,
@@ -3553,6 +3799,8 @@ mod tests {
         for paged in [false, true] {
             for (bound, clock) in [(true, true), (true, false), (false, true)] {
                 let docs = &mut prepared.data.rows[0].collector_documents;
+                docs.insert("agent-turns".into(), boundaries.clone());
+                docs.insert("execution-window".into(), execution.clone());
                 let mut analysis = json!({"collector":"landlock","status":"observed-partial","candidate_interface_events":events});
                 if paged {
                     analysis["candidate_interface_events"] = json!([]);
@@ -3572,6 +3820,15 @@ mod tests {
                 assert_eq!(accounting["events"], 1);
                 assert_eq!(accounting["excluded_events"], 1);
                 assert_eq!(accounting["context_available"], bound && clock);
+                assert_eq!(accounting["verification"]["raw_capture_bound"], bound);
+                assert_eq!(
+                    accounting["verification"]["observation_completeness"],
+                    "unproven"
+                );
+                assert_eq!(
+                    html.contains("No collection-time capture digest is available"),
+                    !bound
+                );
                 assert!(html.contains("not all unqualified raw observations"));
                 if bound && clock {
                     assert!(html.contains("raw-turn 1 (100.0%"));
@@ -4118,7 +4375,7 @@ mod tests {
             fs::write(details.join(&name), &text).unwrap();
             pages.push(serde_json::json!({"file":name,"count":1,"sha256":format!("{:x}", Sha256::digest(text.as_bytes()))}));
         }
-        write_apparmor_detail_pages(&root, 0, &serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
+        write_apparmor_detail_pages(&root, 0, &serde_json::json!({"measurement_directory":root,"phase_windows":{"agent_turns":raw,"execution_window":execution},"manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
         let index = fs::read_to_string(root.join("apparmor-details-0-index.html")).unwrap();
         assert!(index.contains("data-turns=\"\" data-audit-turns=\"\" data-unassigned-turns=\"\""));
         let edge_index = index
@@ -4165,7 +4422,7 @@ mod tests {
             legacy_execution.to_string(),
         )
         .unwrap();
-        write_apparmor_detail_pages(&root, 1, &serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
+        write_apparmor_detail_pages(&root, 1, &serde_json::json!({"measurement_directory":root,"phase_windows":{"agent_turns":raw,"execution_window":legacy_execution},"manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
         let legacy: Value = serde_json::from_slice(
             &fs::read(root.join("apparmor-details-1-attribution.json")).unwrap(),
         )
@@ -4757,6 +5014,74 @@ mod tests {
         assert_eq!(display["fields"]["interfaces"], json!([]));
         assert!(display.get("turn").is_none());
         assert_eq!(display["turn_attribution"], "historical-unqualified");
+    }
+
+    #[test]
+    fn landlock_artifact_exports_binding_and_losses_for_all_statuses() {
+        use sha2::{Digest, Sha256};
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "landlock-export-qualification-",
+        )
+        .unwrap();
+        let details = root.join("landlock-candidate-details");
+        fs::create_dir(&details).unwrap();
+        let bytes = serde_json::to_vec(&json!({"schema_version":1,"events":[{"id":1,"entry_kernel_ns":10,"exit_kernel_ns":20}]})).unwrap();
+        fs::write(details.join("page-00001.json"), &bytes).unwrap();
+        let manifest = json!({"schema_version":1,"directory":"landlock-candidate-details","events":1,"detail_bytes":bytes.len(),"pages":[{"file":"page-00001.json","count":1,"sha256":format!("{:x}", Sha256::digest(&bytes))}]});
+        for (index, status, bound) in [
+            (0, "turn-evidence-unavailable", true),
+            (1, "turn-evidence-unavailable", false),
+            (2, "sigio-classifier-unverifiable", false),
+            (3, "operation-classifier-unverifiable", false),
+        ] {
+            let verification = json!({"status":status,"raw_capture_bound":bound,"turn_clock_reconciled":false,"classification_complete":false,"integrity_losses":{"ring_buffer_drops":1,"correlation_overflows":0,"unmatched_entries":0,"lifecycle_gaps":0,"reader_truncations":0}});
+            write_landlock_detail_pages(
+                &root,
+                index,
+                "candidate",
+                &root,
+                &manifest,
+                Some(&verification),
+            )
+            .unwrap();
+            let html = fs::read_to_string(root.join(format!("landlock-candidate-{index}-0.html")))
+                .unwrap();
+            assert!(html.contains("ring_buffer_drops"));
+            assert!(html.contains("Observation completeness remains unproven"));
+            assert_eq!(
+                html.contains("No collection-time capture digest is available"),
+                !bound
+            );
+            let page: Value = serde_json::from_slice(
+                &fs::read(root.join(format!("landlock-candidate-{index}-0-attribution.json")))
+                    .unwrap(),
+            )
+            .unwrap();
+            let aggregate: Value = serde_json::from_slice(
+                &fs::read(root.join(format!("landlock-candidate-{index}-attribution.json")))
+                    .unwrap(),
+            )
+            .unwrap();
+            for output in [&page, &aggregate] {
+                assert_eq!(output["verification"]["raw_capture_bound"], bound);
+                assert_eq!(
+                    output["verification"]["integrity_losses"]["ring_buffer_drops"],
+                    1
+                );
+                assert_eq!(
+                    output["verification"]["observation_completeness"],
+                    "unproven"
+                );
+            }
+        }
+        let unavailable = json!({"status":"raw-capture-unavailable","raw_capture_bound":false});
+        assert!(landlock_artifact_qualification(Some(&unavailable))["raw_capture_bound"].is_null());
+        assert!(
+            !landlock_capture_binding_explanation(Some(&unavailable))
+                .contains("No collection-time")
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

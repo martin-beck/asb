@@ -181,9 +181,8 @@ fn turn_report_keeps_legacy_apparmor_out_of_raw_turn_tables_and_charts() {
     run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
     let root = fixture.0.join("results/sweep-comparison");
     let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
-    assert!(html.contains("Historical phase-enriched AppArmor evidence"));
-    assert!(html.contains("lineage_spawn_turn hint is not independently verified"));
-    assert!(html.contains("987654"));
+    assert!(html.contains("stale data is not displayed"));
+    assert!(!html.contains("987654"));
     assert!(!html.contains("<td>1</td><td>987654</td>"));
     assert!(!root.join("agent-turn-0.svg").exists());
 }
@@ -206,9 +205,36 @@ fn unknown_apparmor_scope_retains_warning_without_a_raw_chart() {
     run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
     let root = fixture.0.join("results/sweep-comparison");
     let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
-    assert!(html.contains("Unknown-scope AppArmor evidence"));
-    assert!(html.contains("lineage_spawn_turn hint is not independently verified"));
+    assert!(html.contains("stale data is not displayed"));
+    assert!(!html.contains("987654"));
     assert!(!root.join("agent-turn-0.svg").exists());
+}
+
+#[test]
+fn apparmor_retained_only_events_show_lineage_warning() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    fixture.security_clock_witness(0);
+    fixture.write(
+        "sweep-results/000-0/measurements/turn-measurements.json",
+        json!({
+            "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20}],
+            "collectors":{"apparmor":{"status":"partial","source_evidence":{"scope":"fixture"},
+                "observations":[],"events":[],"unattributed_events":[{"id":1,"start_ns":1,"end_ns":2,
+                    "name":"fixture_event","reason":"outside-completed-turn","adjacent_turns":[],
+                    "fields":{"lineage_spawn_turn":1}}]}}
+        }).to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/agent-turn-report.html"),
+    )
+    .unwrap();
+    assert!(html.contains("stale data is not displayed"));
+    assert!(!html.contains("fixture_event"));
 }
 
 #[test]
@@ -240,10 +266,7 @@ fn turn_report_keeps_legacy_landlock_out_of_raw_turn_tables_and_charts() {
     assert!(html.contains("987654"));
     assert!(!html.contains("<td>1</td><td>987654</td>"));
     assert!(html.contains("<td>1</td><td>23</td>"));
-    let svg = fs::read_to_string(root.join("agent-turn-0.svg")).unwrap();
-    assert!(svg.contains("landlock.fixture_count"));
-    assert!(!svg.contains("987654"));
-    assert!(svg.contains("23"));
+    assert!(!root.join("agent-turn-0.svg").exists());
 }
 
 #[test]
@@ -639,7 +662,9 @@ fn failed_collector_takes_precedence_over_stale_analysis_in_summary() {
         );
         fixture.write(
             "sweep-results/000-0/measurements/apparmor.json",
-            json!({"collector":"apparmor","status":status}).to_string(),
+            json!({"collector":"apparmor","status":status,"captured_hook_events":887701,
+                "candidate_rules":["FORGED_FAILED_RULE"],"coverage":{"forged":"FORGED_FAILED_COVERAGE"},
+                "metrics":{"apparmor.hook_events":887702},"series":{"apparmor.forged":[887703]}}).to_string(),
         );
         fixture.write(
             "sweep-results/000-0/measurements/apparmor-analysis.json",
@@ -691,6 +716,11 @@ fn failed_collector_takes_precedence_over_stale_analysis_in_summary() {
         assert!(!report_dir.join("agent-turn-0.svg").exists());
         let landlock_report =
             fs::read_to_string(report_dir.join("landlock-analysis-report.html")).unwrap();
+        assert!(!landlock_report.contains("887701"));
+        assert!(!landlock_report.contains("FORGED_FAILED_RULE"));
+        assert!(!landlock_report.contains("FORGED_FAILED_COVERAGE"));
+        assert!(!summary.to_string().contains("887702"));
+        assert!(!summary.to_string().contains("887703"));
         assert!(landlock_report.contains(
             "Captured hook events: Unavailable. Candidate interface events: Unavailable."
         ));
@@ -748,7 +778,12 @@ fn invalidated_analysis_suppresses_stale_turn_data_after_successful_receipt() {
             );
             fixture.write(
                 &format!("sweep-results/000-0/measurements/{collector}-analysis.json"),
-                json!({"collector":collector,"status":status}).to_string(),
+                if collector == "apparmor" {
+                    json!({"collector":collector,"status":status,"captured_hook_events":887704,
+                        "candidate_rules":["FORGED_ANALYSIS_RULE"],"coverage":{"forged":"FORGED_ANALYSIS_COVERAGE"}})
+                } else {
+                    json!({"collector":collector,"status":status})
+                }.to_string(),
             );
         }
         fixture.write(
@@ -782,6 +817,9 @@ fn invalidated_analysis_suppresses_stale_turn_data_after_successful_receipt() {
                     "{name} contains stale evidence {stale}"
                 );
             }
+            assert!(!html.contains("887704"));
+            assert!(!html.contains("FORGED_ANALYSIS_RULE"));
+            assert!(!html.contains("FORGED_ANALYSIS_COVERAGE"));
         }
         assert!(!report_dir.join("agent-turn-0.svg").exists());
         let summary: serde_json::Value =
@@ -818,11 +856,10 @@ fn turn_graph_excludes_failed_collector_attempts() {
     run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
     let report_dir = fixture.0.join("results/sweep-comparison");
     let html = fs::read_to_string(report_dir.join("agent-turn-report.html")).unwrap();
-    let svg = fs::read_to_string(report_dir.join("agent-turn-0.svg")).unwrap();
     assert!(html.contains("stale data is not displayed"));
     assert!(!html.contains("12345"));
-    assert!(!svg.contains("12345"));
-    assert!(svg.contains(">7<"));
+    assert!(!html.contains("test_events"));
+    assert!(!report_dir.join("agent-turn-0.svg").exists());
 }
 
 #[test]
@@ -990,15 +1027,13 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
     let html = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
     assert!(html.contains("AppArmor observations"));
     assert!(html.contains(
-        "Captured hook events: 4. Candidate rules: 1. Attributed completed-turn events: 2."
+        "Captured hook events: Unavailable. Candidate rules: Unavailable. Attributed completed-turn events: Unavailable."
     ));
-    assert!(html.contains("hook &lt;gap&gt;"));
-    assert!(html.contains("agent&lt;one&gt;"));
-    assert!(html.contains("file_open&lt;script&gt;"));
-    assert!(html.contains("Retained without an exclusive turn: 1"));
-    assert!(html.contains("file_open&lt;boundary&gt;"));
-    assert!(html.contains("crosses-turn-boundary"));
-    assert!(html.contains("/tmp/&lt;private&gt;"));
+    assert!(!html.contains("hook &lt;gap&gt;"));
+    assert!(!html.contains("agent&lt;one&gt;"));
+    assert!(!html.contains("file_open&lt;script&gt;"));
+    assert!(!html.contains("file_open&lt;boundary&gt;"));
+    assert!(!html.contains("/tmp/&lt;private&gt;"));
     assert!(html.contains("<code>filesystem.read</code>"));
     assert!(html.contains("<code>filesystem.write</code>"));
     assert!(html.contains("<td>2</td><td><code>filesystem.write</code></td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td>"));
@@ -1011,7 +1046,525 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
     );
     let turns = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
     assert!(turns.contains("href=\"landlock-analysis-report.html\""));
-    assert!(turns.contains("lineage_spawn_turn hint is not independently verified"));
+    assert!(turns.contains("stale data is not displayed"));
+}
+
+#[test]
+fn reserved_apparmor_verification_artifact_never_contributes_to_report() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    let directory = "sweep-results/000-0/measurements";
+    let reserved = format!("{directory}/apparmor-complete-event-details.json");
+    fixture.write(
+        &reserved,
+        json!({
+            "clock_verified":true,
+            "metrics":{"forged_scalar":887711},
+            "series":{"ordinary.forged_series":[887712,887713]}
+        })
+        .to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/legitimate.json"),
+        json!({
+            "metrics":{"real_scalar":17},"series":{"ordinary.real_series":[2,3]}
+        })
+        .to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let output = fixture.0.join("results/sweep-comparison");
+    let summary: Value =
+        serde_json::from_slice(&fs::read(output.join("comparison.json")).unwrap()).unwrap();
+    let row = &summary["benchmarks"][0];
+    assert_eq!(row["metrics"]["legitimate.real_scalar"], 17.0);
+    assert_eq!(row["series"]["ordinary.real_series"], json!([2.0, 3.0]));
+    assert!(
+        row["metrics"]
+            .get("apparmor-complete-event-details.forged_scalar")
+            .is_none()
+    );
+    assert!(row["series"].get("ordinary.forged_series").is_none());
+    assert!(!summary.to_string().contains("887711"));
+    assert!(!summary.to_string().contains("887712"));
+    assert!(output.join("series-ordinary.real_series.svg").exists());
+    assert!(!output.join("series-ordinary.forged_series.svg").exists());
+    let report = fs::read_to_string(output.join("report.html")).unwrap();
+    assert!(!report.contains("ordinary.forged_series"));
+    assert!(!report.contains("forged_scalar"));
+
+    fixture.write(&reserved, b"not valid JSON");
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+}
+
+#[test]
+fn apparmor_turn_counts_require_raw_details_without_operation_provenance() {
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    let directory = "sweep-results/000-0/measurements";
+    let frame = |kind: u16, sequence: u64, body: &[u8]| {
+        let mut bytes = vec![0; 32 + body.len()];
+        bytes[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
+        bytes[4..6].copy_from_slice(&4u16.to_le_bytes());
+        bytes[6..8].copy_from_slice(&kind.to_le_bytes());
+        bytes[8..12].copy_from_slice(&((32 + body.len()) as u32).to_le_bytes());
+        bytes[16..24].copy_from_slice(&sequence.to_le_bytes());
+        bytes[24..32].copy_from_slice(&100u64.to_le_bytes());
+        bytes[32..].copy_from_slice(body);
+        bytes
+    };
+    let mut capture = frame(1, 1, &[]);
+    for id in 0..82u16 {
+        let mut receipt = [0; 8];
+        receipt[..2].copy_from_slice(&id.to_le_bytes());
+        receipt[2] = 1;
+        capture.extend(frame(4, u64::from(id) + 2, &receipt));
+    }
+    let mut event = [0u8; 80];
+    event[..2].copy_from_slice(&1u16.to_le_bytes());
+    event[4..8].copy_from_slice(&12u32.to_le_bytes());
+    event[8..12].copy_from_slice(&12u32.to_le_bytes());
+    event[16..24].copy_from_slice(&1u64.to_le_bytes());
+    event[24..32].copy_from_slice(&10u64.to_le_bytes());
+    event[32..40].copy_from_slice(&11u64.to_le_bytes());
+    capture.extend(frame(2, 84, &event));
+    capture.extend(frame(3, 85, &[0; 48]));
+    fixture.write(&format!("{directory}/apparmor.stdout"), capture);
+    let inventory: Value = serde_json::from_str(include_str!(
+        "../../src/collectors/adapters/apparmor/inventory.json"
+    ))
+    .unwrap();
+    let hook = inventory["hooks"][0]["hook"].as_str().unwrap();
+    let clock = "a".repeat(64);
+    let boot = "b".repeat(64);
+    let witness = json!({"boot_domain":boot,"offset_seconds":0,"offset_nanos":0});
+    fixture.write(
+        &format!("{directory}/agent-turns.json"),
+        json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock,
+            "kernel_monotonic_boot_domain":boot,"kernel_monotonic_offset_seconds":0,
+            "kernel_monotonic_offset_nanos":0,"completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}]
+        })
+        .to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/execution-window.json"),
+        json!({"phase_clock_begin":witness,"phase_clock_end":witness}).to_string(),
+    );
+    let mut turns = json!({"schema_version":1,"status":"observed","clock_domain":clock,
+    "turn_end_events":1,"total_turns":1,"phase_enrichment_applies_to":[],
+    "turns":[{"index":1,"start_ns":1,"end_ns":20}],"collectors":{"apparmor":{
+        "status":"partial","source_evidence":{"clock_domain":clock},
+        "observations":[{"turn":1,"metric":format!("apparmor.hook.{hook}"),"start_ns":1,
+            "end_ns":20,"value":1.0,"unit":"count","semantics":"delta"}],
+        "events":[],"unattributed_events":[]
+    }}});
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        turns.to_string(),
+    );
+    let page = json!({"schema_version":1,"events":[{
+        "id":84,"hook_id":1,"hook":hook,"actor":{"pid":12,"tid":12,"start_ticks":1},
+        "entry_kernel_ns":10,"exit_kernel_ns":11,"normalized_interval_ns":[10,11],
+        "turn":1,"attribution":"whole-interval-time-window","adjacent_turns":[1],"causal_ownership":"unknown",
+        "wire_operation":0,"flags":0,"observed_result":0,"audit_type_and_class":null,
+        "requested_and_denied_masks":null,"operation_hash":null,"name_hash":null,
+        "audit_operation":null,"audit_object":null,"subject_profile":null,"subject_namespace":null,
+        "configured_profile_mode":null,"rule_candidate":null
+    }]});
+    let text = serde_json::to_string_pretty(&page).unwrap();
+    let digest = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(text.as_bytes()))
+    };
+    fixture.write(
+        &format!("{directory}/apparmor-event-details/page-00001.json"),
+        &text,
+    );
+    let mut analysis = json!({"status":"attached-symbol-observations","captured_hook_events":1,
+        "coverage":{"lineage_receipt_version":1,"lineage_root_identity_v1":null,
+            "profile_scope":"FORGED_EXISTING_COVERAGE","extra_claim":"FORGED_ADDED_COVERAGE"},
+        "complete_event_details":{"schema_version":1,"lineage_receipt_required":1,
+            "status":"complete-captured-events","directory":"apparmor-event-details",
+            "events":1,"detail_bytes":text.len(),"pages":[{"file":"page-00001.json","count":1,"sha256":digest}],
+            "attribution":{"inside":1,"crossing":0,"outside":0,"clock_unavailable":0}}
+    });
+    fixture.write(
+        &format!("{directory}/apparmor.json"),
+        json!({"collector":"apparmor",
+        "status":"completed","metrics":{"apparmor.hook_events":1,"forged_metric":987660},
+        "series":{"apparmor.fixture_series":[987661],"unrelated-name":[987662]}})
+        .to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/custom.json"),
+        json!({"series":{
+        "apparmor.injected":[987663],"apparmor":[987664],"unrelated.series":[3]}})
+        .to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/apparmor-analysis.json"),
+        analysis.to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        json!({"status":"unavailable"}).to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    for changed in [
+        Value::Null,
+        json!([]),
+        json!([{"index":1,"start_ns":2,"end_ns":20}]),
+        json!([{"index":1,"start_ns":1,"end_ns":21}]),
+        json!([{"index":2,"start_ns":1,"end_ns":20}]),
+        json!([{"index":1,"start_ns":1,"end_ns":20}, {"index":1,"start_ns":1,"end_ns":20}]),
+    ] {
+        let mut altered = turns.clone();
+        if changed.is_null() {
+            altered.as_object_mut().unwrap().remove("turns");
+        } else {
+            altered["turns"] = changed;
+        }
+        fixture.write(
+            &format!("{directory}/turn-measurements.json"),
+            altered.to_string(),
+        );
+        let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
+        assert!(
+            error.to_string().contains("AppArmor turn windows differ"),
+            "{error}"
+        );
+    }
+    let mut altered = turns.clone();
+    altered["turn_end_events"] = json!(99);
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        altered.to_string(),
+    );
+    assert!(
+        run(manifest.to_str().unwrap(), &mut Vec::new())
+            .unwrap_err()
+            .to_string()
+            .contains("AppArmor turn end count differs")
+    );
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        turns.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let report = fixture
+        .0
+        .join("results/sweep-comparison/agent-turn-report.html");
+    assert!(
+        fs::read_to_string(&report)
+            .unwrap()
+            .contains("recorded turn_end events (unverified)")
+    );
+    let mut unavailable = turns.clone();
+    unavailable["collectors"]["apparmor"]["status"] = json!("unavailable");
+    unavailable["turn_end_events"] = json!(99);
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        unavailable.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    assert!(
+        fs::read_to_string(&report)
+            .unwrap()
+            .contains("recorded turn_end events (unverified): 99")
+    );
+    unavailable
+        .as_object_mut()
+        .unwrap()
+        .remove("turn_end_events");
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        unavailable.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    assert!(
+        fs::read_to_string(&report)
+            .unwrap()
+            .contains("recorded turn_end events (unverified): unavailable")
+    );
+    unavailable["turn_end_events"] = json!("<script>forged_count()</script>");
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        unavailable.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(&report).unwrap();
+    assert!(html.contains("recorded turn_end events (unverified): unavailable"));
+    assert!(!html.contains("<script>forged_count()</script>"));
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        turns.to_string(),
+    );
+    let stage = fixture.0.join("apparmor-snapshot-render");
+    fs::create_dir(&stage).unwrap();
+    let measurement_dir = fixture.0.join(directory);
+    let agent_snapshot = fs::read(measurement_dir.join("agent-turns.json")).unwrap();
+    let execution_snapshot = fs::read(measurement_dir.join("execution-window.json")).unwrap();
+    super::test_render_report_after_replacement(&manifest, &stage, || {
+        fs::write(measurement_dir.join("agent-turns.json"), b"{}").unwrap();
+        fs::write(measurement_dir.join("execution-window.json"), b"{}").unwrap();
+    })
+    .unwrap();
+    let attribution: Value = serde_json::from_slice(
+        &fs::read(stage.join("apparmor-details-0-attribution.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(attribution["context_available"], true);
+    assert_eq!(attribution["events"], 1);
+    assert_eq!(attribution["phases"]["turn"], 1);
+    assert!(
+        fs::read_to_string(stage.join("apparmor-details-0-0.html"))
+            .unwrap()
+            .contains("data-phase-turns=\"1\"")
+    );
+    fs::write(measurement_dir.join("agent-turns.json"), agent_snapshot).unwrap();
+    fs::write(
+        measurement_dir.join("execution-window.json"),
+        execution_snapshot,
+    )
+    .unwrap();
+    let coverage_report = fs::read_to_string(
+        fixture
+            .0
+            .join("results/sweep-comparison/landlock-analysis-report.html"),
+    )
+    .unwrap();
+    assert!(coverage_report.contains("AppArmor coverage: recorded, not independently verified"));
+    assert!(coverage_report.contains("FORGED_EXISTING_COVERAGE"));
+    assert!(coverage_report.contains("FORGED_ADDED_COVERAGE"));
+    let baseline: Value = serde_json::from_slice(
+        &fs::read(fixture.0.join("results/sweep-comparison/comparison.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        baseline["benchmarks"][0]["metrics"]["apparmor.apparmor\\.hook_events"],
+        1.0
+    );
+    assert_eq!(
+        baseline["benchmarks"][0]["series"]["unrelated.series"],
+        json!([3.0])
+    );
+    assert!(
+        baseline["benchmarks"][0]["series"]
+            .get("apparmor.fixture_series")
+            .is_none()
+    );
+    assert!(
+        baseline["benchmarks"][0]["series"]
+            .get("unrelated-name")
+            .is_none()
+    );
+    assert!(
+        baseline["benchmarks"][0]["series"]
+            .get("apparmor.injected")
+            .is_none()
+    );
+    assert!(
+        baseline["benchmarks"][0]["series"]
+            .get("apparmor")
+            .is_none()
+    );
+    assert!(
+        baseline["benchmarks"][0]["metrics"]
+            .get("apparmor.forged_metric")
+            .is_none()
+    );
+    let mut forged_turns = turns.clone();
+    forged_turns["collectors"]["apparmor"]["source_evidence"]["scope"] = json!("FORGED_TURN_SCOPE");
+    forged_turns["collectors"]["apparmor"]["source_evidence"]["source"] =
+        json!("FORGED_TURN_SOURCE");
+    forged_turns["collectors"]["apparmor"]["source_evidence"]["events_observed"] = json!(999998);
+    forged_turns["collectors"]["apparmor"]["coverage"] =
+        json!({"reason":"FORGED_TURN_COVERAGE","accepted_intervals":999999});
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        forged_turns.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let root = fixture.0.join("results/sweep-comparison");
+    let turn_report = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+    let security_report = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
+    let chart = fs::read_to_string(root.join("agent-turn-0.svg")).unwrap();
+    for text in [&turn_report, &security_report, &chart] {
+        assert!(!text.contains("FORGED_TURN_SCOPE"));
+        assert!(!text.contains("FORGED_TURN_SOURCE"));
+        assert!(!text.contains("FORGED_TURN_COVERAGE"));
+        assert!(!text.contains("999998"));
+        assert!(!text.contains("999999"));
+    }
+    assert!(
+        turn_report
+            .contains("Source and coverage: {&quot;coverage&quot;:null,&quot;source&quot;:null}")
+    );
+    assert!(turn_report.contains("Scope: unknown."));
+    assert!(chart.contains("apparmor.hook."));
+    fixture.write(&format!("{directory}/operation-events.json"), json!({"status":"observed",
+        "observed_source_version":1,"observed_collector_order":["apparmor"],"observed_operations":[]}).to_string());
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        turns.to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        json!({"status":"unavailable"}).to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/apparmor.json"),
+        json!({"collector":"apparmor",
+        "status":"completed","metrics":{"apparmor.hook_events":987659}})
+        .to_string(),
+    );
+    let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("AppArmor hook event scalar differs from retained raw capture")
+    );
+    fixture.write(
+        &format!("{directory}/apparmor.json"),
+        json!({"collector":"apparmor",
+        "status":"completed","metrics":{"apparmor.hook_events":"forged"}})
+        .to_string(),
+    );
+    let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("AppArmor hook event scalar differs from retained raw capture")
+    );
+    fixture.write(
+        &format!("{directory}/apparmor.json"),
+        json!({"collector":"apparmor",
+        "status":"completed","metrics":{"apparmor.hook_events":1}})
+        .to_string(),
+    );
+    analysis
+        .as_object_mut()
+        .unwrap()
+        .remove("complete_event_details");
+    analysis["captured_hook_events"] = json!(987655);
+    analysis["candidate_rules"] = json!(["/tampered/standalone rw,"]);
+    analysis["coverage"]["injected_coverage"] = json!(987656);
+    turns["collectors"]["apparmor"]["observations"][0]["value"] = json!(987654);
+    fixture.write(
+        &format!("{directory}/apparmor-analysis.json"),
+        analysis.to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        turns.to_string(),
+    );
+    let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("AppArmor analysis requires retained raw verification")
+    );
+    fixture.write(
+        &format!("{directory}/apparmor-complete-event-details.json"),
+        json!({
+            "manifest":{"pages":[]},"clock_verified":true
+        })
+        .to_string(),
+    );
+    let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("AppArmor analysis requires retained raw verification")
+    );
+
+    for collector in [
+        None,
+        Some(json!({})),
+        Some(json!({"status":"unavailable",
+        "observations":[],"events":[],"unattributed_events":[]})),
+    ] {
+        let mut altered = turns.clone();
+        if let Some(collector) = collector {
+            altered["collectors"]["apparmor"] = collector;
+        } else {
+            altered["collectors"]
+                .as_object_mut()
+                .unwrap()
+                .remove("apparmor");
+        }
+        fixture.write(
+            &format!("{directory}/turn-measurements.json"),
+            altered.to_string(),
+        );
+        let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("AppArmor analysis requires retained raw verification")
+        );
+    }
+    fs::remove_file(
+        fixture
+            .0
+            .join(format!("{directory}/turn-measurements.json")),
+    )
+    .unwrap();
+    let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("AppArmor analysis requires retained raw verification")
+    );
+
+    analysis["coverage"] = json!({"injected_coverage":987656});
+    fixture.write(
+        &format!("{directory}/apparmor-analysis.json"),
+        analysis.to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/apparmor.json"),
+        json!({"collector":"apparmor",
+        "status":"completed","metrics":{"apparmor.hook_events":987657},
+        "series":{"apparmor.fixture_series":[987658]}})
+        .to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        turns.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let root = fixture.0.join("results/sweep-comparison");
+    let report = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+    let security_report = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
+    assert!(report.contains("stale data is not displayed"));
+    assert!(!report.contains("987654"));
+    assert!(!security_report.contains("987654"));
+    assert!(!security_report.contains("987655"));
+    assert!(!security_report.contains("987656"));
+    assert!(!security_report.contains("/tampered/standalone"));
+    assert!(security_report.contains("Status:</strong> unavailable"));
+    assert!(!root.join("agent-turn-0.svg").exists());
+    let summary: Value =
+        serde_json::from_slice(&fs::read(root.join("comparison.json")).unwrap()).unwrap();
+    assert_eq!(
+        summary["benchmarks"][0]["apparmor_effective_qualification"]["status"],
+        "unavailable"
+    );
+    assert!(
+        summary["benchmarks"][0]["metrics"]
+            .get("apparmor.apparmor\\.hook_events")
+            .is_none()
+    );
+    assert!(
+        summary["benchmarks"][0]["series"]
+            .get("apparmor.fixture_series")
+            .is_none()
+    );
+    assert!(!summary.to_string().contains("987657"));
+    assert!(!summary.to_string().contains("987658"));
 }
 
 #[test]
@@ -1329,11 +1882,8 @@ fn typed_apparmor_without_standalone_keeps_missing_counts_unavailable() {
             .join("results/sweep-comparison/landlock-analysis-report.html"),
     )
     .unwrap();
-    assert!(html.contains("Captured hook events: Unavailable. Candidate rules: Unavailable. Attributed completed-turn events: 1."));
-    assert!(html.contains(
-        "<td>1</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td><td>1</td>"
-    ));
-    assert!(html.contains("<code>/tmp/* r,</code> (1)"));
+    assert!(!html.contains("/tmp/* r,"));
+    assert!(!html.contains("Attributed completed-turn events: 1"));
     assert!(html.contains("<h1>AppArmor interface usage</h1>"));
 }
 

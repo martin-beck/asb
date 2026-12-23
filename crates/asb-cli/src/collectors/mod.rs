@@ -503,7 +503,7 @@ pub(crate) trait CollectorAdapter: Sync {
         _: &Path,
         _: &serde_json::Value,
         _: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<serde_json::Value>, String> {
         Err("collector does not support standalone event reports".into())
     }
     /// Collector-owned event kind and classification used in standalone reports.

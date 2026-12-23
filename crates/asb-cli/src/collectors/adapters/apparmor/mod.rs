@@ -104,17 +104,26 @@ pub(crate) fn verify_report_details(
     detail::verify_report(directory, manifest, &hooks()?)
 }
 
+#[cfg(test)]
+pub(crate) fn publish_test_details(directory: &Path, raw: &[u8]) -> serde_json::Value {
+    detail::publish(directory, raw, &hooks().unwrap(), None, None)
+        .unwrap()
+        .manifest
+}
+
 pub(crate) fn verify_report_details_with_analysis(
     directory: &Path,
     manifest: &serde_json::Value,
     analysis: &serde_json::Value,
+    documents: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<bool, String> {
-    detail::verify_report_with_analysis(directory, manifest, &hooks()?, Some(analysis))
+    detail::verify_report_with_snapshots(directory, manifest, &hooks()?, Some(analysis), documents)
 }
 
 pub(crate) struct AppArmorCollector;
 pub(crate) static ADAPTER: AppArmorCollector = AppArmorCollector;
 const PROFILE: &str = "asb-observe-complain";
+const SHUTDOWN_SCOPE: &str = "Probes detach sequentially without a proven callback-quiescence barrier; observations at shutdown may be missing.";
 const QUOTA_ENV: &str = "ASB_APPARMOR_CAPTURE_MIB";
 const DEFAULT_QUOTA_MIB: u64 = 768;
 const MAX_QUOTA_MIB: u64 = 4096;
@@ -456,7 +465,7 @@ impl CollectorAdapter for AppArmorCollector {
         directory: &Path,
         analysis: &serde_json::Value,
         visit: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<serde_json::Value>, String> {
         detail::verify_report_with_analysis(
             directory,
             &analysis["complete_event_details"],
@@ -468,7 +477,8 @@ impl CollectorAdapter for AppArmorCollector {
                 visit(event)?;
             }
             Ok(())
-        })
+        })?;
+        Ok(None)
     }
     fn standalone_labels<'a>(&self, event: &'a serde_json::Value) -> (&'a str, &'a str) {
         (
@@ -860,6 +870,8 @@ impl CollectorAdapter for AppArmorCollector {
                 "raw_target":stream.target.map(|target| serde_json::json!({"pid":target.pid,"start_time_ticks":target.start_ticks,"attach":target.attach,"ticks_per_second":target.ticks_per_second})),
                 "scope":"calls executed by verified agent process tree","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
                 "coverage":{"linux_release":std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_owned()),"inventory_release":"7.3.8","inventory_hooks":inventory.len(),
+                    "lineage_receipt_version":1,
+                    "lineage_root_identity_v1":state.root_identity,
                     "attached_hook_and_audit_receipts":attached,"hook_receipts":hook_receipts,"transport_losses":stream.losses,
                     "portability_scope":if partial { "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable." } else { "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven." },
                     "terminal_ring_poll_zero":stream.terminal_ring_poll_zero,
@@ -867,7 +879,7 @@ impl CollectorAdapter for AppArmorCollector {
                     "correlation_causes":stream.correlation_causes,
                     "live_attach_unmatched_return_accounting_qualified":!state.attach,
                     "admission_precedes_execution":state.attached && !state.attach,"kernel_clock_proven":state.root_clock.is_some(),"reader_drained":false,
-                    "shutdown_scope":"Probes detach sequentially without a proven callback-quiescence barrier; observations at shutdown may be missing.",
+                    "shutdown_scope":SHUTDOWN_SCOPE,
                     "active_lsm":"apparmor", "coverage_scope":"calls in admitted task context only; asynchronous object cleanup is not proven",
                     "profile_scope":if state.attach { "existing root label sampled during attachment; Clog did not request a profile transition; later transitions are not continuously verified" } else if state.unchanged_profile { "launcher label matched caller before target execution; Clog did not request a profile transition; target exec and later transitions are not continuously verified" } else { "agent root verified at launch only; later transitions and profile replacement are not continuously verified" },
                     "profile_mode":if state.unchanged_profile { "unchanged" } else { "complain" }, "initial_profile_label":state.profile_label,

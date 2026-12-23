@@ -2,9 +2,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+use sha2::{Digest, Sha256};
 
 const HELP: &str = "Usage: clog check [--project-dir DIR] [--apparmor-complain]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... [--apparmor-complain] -- PROGRAM [ARG]...\n       clog attach [--project-dir DIR] [--output DIR] [--collector NAME]... PID...\n\nRuns use available Landlock and AppArmor collectors by default. AppArmor observes the existing profile unless --apparmor-complain explicitly requests a transition. The selected ASB project must have collector tools installed.\n";
 
@@ -834,7 +836,7 @@ fn visit_events(
     collector: &str,
     analysis: &serde_json::Value,
     mut visit: impl FnMut(&serde_json::Value) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<Option<serde_json::Value>, String> {
     crate::collectors::find(collector)
         .ok_or_else(|| format!("unsupported standalone collector: {collector}"))?
         .standalone_events(measurements, analysis, &mut visit)
@@ -855,11 +857,57 @@ fn actor(event: &serde_json::Value) -> Option<(u64, u64)> {
     Some((pid, start))
 }
 
+// Every protocol frame occupies at least 32 bytes, and event IDs are frame
+// sequence numbers. Keep the index bounded even if an adapter is changed.
+const MAX_STANDALONE_SEQUENCE: u64 = crate::measurements::MAX_PRODUCER_STREAM_BYTES / 32;
+
+fn anonymous_report_scratch(path: PathBuf) -> Result<fs::File, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| error.to_string())?;
+    fs::remove_file(path).map_err(|error| error.to_string())?;
+    Ok(file)
+}
+
+fn publish_report(mut report: impl Read, destination: &Path) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|error| format!("cannot create report {}: {error}", destination.display()))?;
+    std::io::copy(&mut report, &mut file).map_err(|error| {
+        format!(
+            "cannot write report {}; partial output may remain: {error}",
+            destination.display()
+        )
+    })?;
+    Ok(())
+}
+
 fn render_report(
     measurements: &Path,
     output: &Path,
     collector: &str,
     incomplete_reason: Option<&str>,
+) -> Result<(), String> {
+    render_report_inner(
+        measurements,
+        output,
+        collector,
+        incomplete_reason,
+        |_, _| Ok(()),
+    )
+}
+
+fn render_report_inner(
+    measurements: &Path,
+    output: &Path,
+    collector: &str,
+    incomplete_reason: Option<&str>,
+    after_sort: impl FnOnce(&Path, &mut fs::File) -> Result<(), String>,
 ) -> Result<(), String> {
     let adapter = crate::collectors::find(collector)
         .ok_or_else(|| format!("unsupported standalone collector: {collector}"))?;
@@ -881,19 +929,24 @@ fn render_report(
     let mut counts = BTreeMap::<(u64, u64), Counts>::new();
     let unsorted = output.join(format!(".{collector}-events.unsorted"));
     let sorted = output.join(format!(".{collector}-events.sorted"));
-    let mut spool = BufWriter::new(
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&unsorted)
-            .map_err(|error| error.to_string())?,
-    );
+    let unsorted_file = anonymous_report_scratch(unsorted)?;
+    let mut spool = BufWriter::new(unsorted_file);
+    // The digest file is unlinked immediately, so replacing a named spool
+    // cannot replace the verified reference for a sequence number.
+    let mut digests =
+        anonymous_report_scratch(output.join(format!(".{collector}-events.digests")))?;
+    let mut seen = Vec::<u64>::new();
+    let mut verified_events = 0u64;
+    let mut previous_sorted_line: Option<String> = None;
     let mut previous_id = 0;
-    visit_events(measurements, collector, &analysis, |event| {
+    let qualification = visit_events(measurements, collector, &analysis, |event| {
         let process = actor(event).ok_or("process generation unavailable in collector event")?;
         let id = event["id"].as_u64().ok_or("event sequence unavailable")?;
         if id <= previous_id {
             return Err("event sequence is duplicated or out of order".into());
+        }
+        if id > MAX_STANDALONE_SEQUENCE {
+            return Err("event sequence exceeds capture limit".into());
         }
         previous_id = id;
         let timestamp = event["entry_kernel_ns"]
@@ -906,37 +959,38 @@ fn render_report(
         *count.classes.entry(class.into()).or_default() += 1;
         let (pid, start) = process;
         let encoded = serde_json::to_string(event).map_err(|error| error.to_string())?;
-        writeln!(
-            spool,
-            "{pid:020}\t{start:020}\t{timestamp:020}\t{id:020}\t{encoded}"
-        )
-        .map_err(|error| error.to_string())?;
+        let line = format!("{pid:020}\t{start:020}\t{timestamp:020}\t{id:020}\t{encoded}");
+        writeln!(spool, "{line}").map_err(|error| error.to_string())?;
+        digests
+            .seek(std::io::SeekFrom::Start(id * 32))
+            .and_then(|_| digests.write_all(&Sha256::digest(line.as_bytes())))
+            .map_err(|error| error.to_string())?;
+        let word = usize::try_from(id / 64).map_err(|error| error.to_string())?;
+        if seen.len() <= word {
+            seen.resize(word + 1, 0);
+        }
+        verified_events += 1;
         Ok(())
     })?;
     spool.flush().map_err(|error| error.to_string())?;
-    drop(spool);
-    let sorted_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&sorted)
-        .map_err(|error| error.to_string())?;
+    let mut unsorted_file = spool.into_inner().map_err(|error| error.to_string())?;
+    unsorted_file.rewind().map_err(|error| error.to_string())?;
+    let sorted_file = anonymous_report_scratch(sorted.clone())?;
+    let mut sorted_reader = sorted_file.try_clone().map_err(|error| error.to_string())?;
     let status = std::process::Command::new("/usr/bin/sort")
         .env("LC_ALL", "C")
         .arg("--temporary-directory")
         .arg(output)
-        .arg(&unsorted)
+        .stdin(unsorted_file)
         .stdout(sorted_file)
         .status()
         .map_err(|error| format!("cannot sort captured events: {error}"))?;
     if !status.success() {
-        return Err("sorting captured events failed; intermediate evidence retained".into());
+        return Err("sorting captured events failed".into());
     }
+    after_sort(&sorted, &mut sorted_reader)?;
     let path = output.join(format!("{collector}.html"));
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|error| error.to_string())?;
+    let file = anonymous_report_scratch(output.join(format!(".{collector}-report.pending")))?;
     let mut file = BufWriter::new(file);
     let coverage =
         serde_json::to_string_pretty(&analysis["coverage"]).map_err(|error| error.to_string())?;
@@ -956,9 +1010,19 @@ fn render_report(
         )
         .map_err(|error| error.to_string())?;
     }
-    write!(file, "<p>Captured events only. Shutdown completeness is unproven; observations do not establish policy decisions or syscall outcomes.</p><h2>Coverage</h2><p>Analysis status: {}</p><pre>{}</pre>", crate::compare::escape(status), crate::compare::escape(&coverage)).map_err(|error| error.to_string())?;
-    let mut lines =
-        BufReader::new(std::fs::File::open(&sorted).map_err(|error| error.to_string())?).lines();
+    if let Some(qualification) = qualification {
+        let qualification =
+            serde_json::to_string_pretty(&qualification).map_err(|error| error.to_string())?;
+        write!(
+            file,
+            "<h2>Verified capture qualification</h2><pre>{}</pre>",
+            crate::compare::escape(&qualification)
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    write!(file, "<p>Captured events only. Shutdown completeness is unproven; observations do not establish policy decisions or syscall outcomes.</p><h2>Coverage: recorded, not independently verified</h2><p>Analysis status: {}</p><pre>{}</pre>", crate::compare::escape(status), crate::compare::escape(&coverage)).map_err(|error| error.to_string())?;
+    sorted_reader.rewind().map_err(|error| error.to_string())?;
+    let mut lines = BufReader::new(sorted_reader).lines();
     for (process, count) in counts {
         let (pid, start) = process;
         let label = format!("Process {pid}, start boottime {start} ns");
@@ -983,6 +1047,39 @@ fn render_report(
                 .next()
                 .ok_or("sorted events ended early")?
                 .map_err(|error| error.to_string())?;
+            if previous_sorted_line
+                .as_ref()
+                .is_some_and(|previous| previous > &line)
+            {
+                return Err("sorted events are out of order".into());
+            }
+            let id: u64 = line
+                .split('\t')
+                .nth(3)
+                .ok_or("invalid sorted event sequence")?
+                .parse()
+                .map_err(|_| "invalid sorted event sequence")?;
+            if id == 0 || id > previous_id || id > MAX_STANDALONE_SEQUENCE {
+                return Err("sorted event sequence is outside verified capture".into());
+            }
+            let word = usize::try_from(id / 64).map_err(|error| error.to_string())?;
+            let bit = 1u64 << (id % 64);
+            let entry = seen
+                .get_mut(word)
+                .ok_or("unverified sorted event sequence")?;
+            if *entry & bit != 0 {
+                return Err("duplicate sorted event sequence".into());
+            }
+            *entry |= bit;
+            let mut expected = [0u8; 32];
+            digests
+                .seek(std::io::SeekFrom::Start(id * 32))
+                .and_then(|_| digests.read_exact(&mut expected))
+                .map_err(|error| error.to_string())?;
+            if <[u8; 32]>::from(Sha256::digest(line.as_bytes())) != expected {
+                return Err("sorted event does not match verified capture".into());
+            }
+            verified_events -= 1;
             let encoded = line.splitn(5, '\t').nth(4).ok_or("invalid sorted event")?;
             let event: serde_json::Value =
                 serde_json::from_str(encoded).map_err(|error| error.to_string())?;
@@ -1000,16 +1097,21 @@ fn render_report(
                 crate::compare::escape(&detail)
             )
             .map_err(|error| error.to_string())?;
+            previous_sorted_line = Some(line);
         }
         write!(file, "</tbody></table></div></section>").map_err(|error| error.to_string())?;
     }
     if lines.next().is_some() {
         return Err("unexpected trailing sorted events".into());
     }
+    if verified_events != 0 {
+        return Err("sorted events do not match verified capture".into());
+    }
     write!(file, "</main></body></html>").map_err(|error| error.to_string())?;
     file.flush().map_err(|error| error.to_string())?;
-    fs::remove_file(unsorted).map_err(|error| error.to_string())?;
-    fs::remove_file(sorted).map_err(|error| error.to_string())?;
+    let mut file = file.into_inner().map_err(|error| error.to_string())?;
+    file.rewind().map_err(|error| error.to_string())?;
+    publish_report(file, &path)?;
     Ok(())
 }
 
@@ -1017,7 +1119,6 @@ fn render_report(
 mod tests {
     use super::*;
     use serde_json::json;
-    use sha2::{Digest, Sha256};
 
     #[test]
     fn parser_rejects_unknown_and_duplicate_collectors() {
@@ -1075,6 +1176,39 @@ mod tests {
     }
 
     #[test]
+    fn report_publication_preserves_existing_destination() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-publish-").unwrap();
+        let destination = root.join("report.html");
+        publish_report(&b"verified"[..], &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"verified");
+        assert!(publish_report(&b"replacement"[..], &destination).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"verified");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn report_publication_failure_never_removes_replacement() {
+        struct ReplaceThenFail(PathBuf);
+
+        impl Read for ReplaceThenFail {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                fs::remove_file(&self.0)?;
+                fs::write(&self.0, b"replacement")?;
+                Err(std::io::Error::other("injected read failure"))
+            }
+        }
+
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-publish-").unwrap();
+        let destination = root.join("report.html");
+        let error = publish_report(ReplaceThenFail(destination.clone()), &destination).unwrap_err();
+        assert!(error.contains("partial output may remain"), "{error}");
+        assert_eq!(fs::read(&destination).unwrap(), b"replacement");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn report_rejects_pages_without_matching_raw_evidence() {
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-report-").unwrap();
@@ -1082,41 +1216,162 @@ mod tests {
         let output = root.join("output");
         fs::create_dir(&measurements).unwrap();
         fs::create_dir(&output).unwrap();
-        let pages = measurements.join("apparmor-event-details");
-        fs::create_dir(&pages).unwrap();
-        let event = |id, pid, tid, process_start, timestamp, hook| {
-            json!({
-                "id": id, "hook_id": 1, "hook": hook,
-                "actor": {"pid": pid, "tid": tid, "process_start_boottime_ns": process_start},
-                "entry_kernel_ns": timestamp,
-            })
+        let frame = |kind: u16, sequence: u64, body: &[u8]| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&0x4153_4c4cu32.to_le_bytes());
+            bytes.extend_from_slice(&6u16.to_le_bytes());
+            bytes.extend_from_slice(&kind.to_le_bytes());
+            bytes.extend_from_slice(&(32u32 + body.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&sequence.to_le_bytes());
+            bytes.extend_from_slice(&1u64.to_le_bytes());
+            bytes.extend_from_slice(body);
+            bytes
         };
-        let document = json!({"schema_version":1,"events":[
-            event(1, 7, 7, 100, 30, "<hook>"),
-            event(2, 7, 8, 100, 20, "thread"),
-            event(3, 7, 7, 200, 10, "reused")
-        ]});
-        let text = serde_json::to_string(&document).unwrap();
-        fs::write(pages.join("page-00001.json"), &text).unwrap();
+        let mut raw = frame(1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            raw.extend(frame(4, u64::from(id) + 2, &receipt));
+        }
+        for (index, (tid, process_start, timestamp)) in
+            [(7u32, 100u64, 30u64), (8, 100, 20), (7, 200, 10)]
+                .into_iter()
+                .enumerate()
+        {
+            let mut body = [0u8; 96];
+            body[0..2].copy_from_slice(&1u16.to_le_bytes());
+            body[4..8].copy_from_slice(&7u32.to_le_bytes());
+            body[8..12].copy_from_slice(&tid.to_le_bytes());
+            body[16..24].copy_from_slice(&1u64.to_le_bytes());
+            body[24..32].copy_from_slice(&timestamp.to_le_bytes());
+            body[32..40].copy_from_slice(&(timestamp + 1).to_le_bytes());
+            body[80..88].copy_from_slice(&process_start.to_le_bytes());
+            body[88..96].copy_from_slice(&process_start.to_le_bytes());
+            raw.extend(frame(2, 84 + index as u64, &body));
+        }
+        raw.extend(frame(3, 87, &[0; 48]));
+        fs::write(measurements.join("apparmor.stdout"), &raw).unwrap();
+        let manifest =
+            crate::collectors::adapters::apparmor::publish_test_details(&measurements, &raw);
         let analysis = json!({"collector":"apparmor","status":"attached-symbol-observations",
-            "coverage":{"shutdown":"unproven"},
-            "complete_event_details":{"schema_version":1,"directory":"apparmor-event-details",
-                "pages":[{"file":"page-00001.json","count":3,"sha256":format!("{:x}", Sha256::digest(text.as_bytes()))}],
-                "events":3,"detail_bytes":text.len()}});
+            "coverage":{"shutdown":"<forged-shutdown>","profile_scope":"<forged-existing>","extra_claim":"<forged-added>","lineage_receipt_version":1,"lineage_root_identity_v1":null},
+            "complete_event_details":manifest});
         fs::write(
             measurements.join("apparmor-analysis.json"),
             serde_json::to_vec(&analysis).unwrap(),
         )
         .unwrap();
-        assert!(
-            render_report(
-                &measurements,
-                &output,
-                "apparmor",
-                Some("test <incomplete>"),
-            )
-            .is_err()
-        );
+        render_report(
+            &measurements,
+            &output,
+            "apparmor",
+            Some("test <incomplete>"),
+        )
+        .unwrap();
+        let html = fs::read_to_string(output.join("apparmor.html")).unwrap();
+        assert_eq!(html.matches("Process 7, start boottime").count(), 2);
+        assert!(html.contains("2 captured events"));
+        assert!(html.contains("Coverage: recorded, not independently verified"));
+        assert!(html.contains("&lt;forged-shutdown&gt;"));
+        assert!(html.contains("&lt;forged-existing&gt;"));
+        assert!(html.contains("&lt;forged-added&gt;"));
+        assert!(html.find("<td>20</td>").unwrap() < html.find("<td>30</td>").unwrap());
+        assert!(html.contains("unproven"));
+        assert!(html.contains("INCOMPLETE EXECUTION"));
+        assert!(html.contains("test &lt;incomplete&gt;"));
+
+        let replacement_output = root.join("replacement-output");
+        fs::create_dir(&replacement_output).unwrap();
+        render_report_inner(
+            &measurements,
+            &replacement_output,
+            "apparmor",
+            None,
+            |sorted, _| {
+                fs::write(sorted, b"forged replacement\n").map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        let replacement_html =
+            fs::read_to_string(replacement_output.join("apparmor.html")).unwrap();
+        assert!(replacement_html.contains("<td>20</td>"));
+        assert!(!replacement_html.contains("forged replacement"));
+
+        let mutation_output = root.join("mutation-output");
+        fs::create_dir(&mutation_output).unwrap();
+        let error = render_report_inner(
+            &measurements,
+            &mutation_output,
+            "apparmor",
+            None,
+            |_, sorted| {
+                sorted.rewind().unwrap();
+                let mut text = String::new();
+                sorted.read_to_string(&mut text).unwrap();
+                assert!(text.contains("\"entry_kernel_ns\":20"));
+                let forged = text.replacen("\"entry_kernel_ns\":20", "\"entry_kernel_ns\":21", 1);
+                sorted.rewind().unwrap();
+                sorted.write_all(forged.as_bytes()).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("does not match verified capture"), "{error}");
+        assert!(!mutation_output.join("apparmor.html").exists());
+        assert!(!mutation_output.join(".apparmor-report.pending").exists());
+
+        let duplicate_output = root.join("duplicate-output");
+        fs::create_dir(&duplicate_output).unwrap();
+        let error = render_report_inner(
+            &measurements,
+            &duplicate_output,
+            "apparmor",
+            None,
+            |_, sorted| {
+                sorted.rewind().unwrap();
+                let mut text = String::new();
+                sorted.read_to_string(&mut text).unwrap();
+                let rows = text.lines().collect::<Vec<_>>();
+                assert_eq!(rows.len(), 3);
+                let forged = format!("{}\n{}\n{}\n", rows[0], rows[0], rows[2]);
+                sorted.rewind().unwrap();
+                sorted.set_len(0).unwrap();
+                sorted.write_all(forged.as_bytes()).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("duplicate sorted event sequence"), "{error}");
+        assert!(!duplicate_output.join("apparmor.html").exists());
+
+        let reorder_output = root.join("reorder-output");
+        fs::create_dir(&reorder_output).unwrap();
+        let error = render_report_inner(
+            &measurements,
+            &reorder_output,
+            "apparmor",
+            None,
+            |_, sorted| {
+                sorted.rewind().unwrap();
+                let mut text = String::new();
+                sorted.read_to_string(&mut text).unwrap();
+                let rows = text.lines().collect::<Vec<_>>();
+                assert_eq!(rows.len(), 3);
+                let forged = format!("{}\n{}\n{}\n", rows[1], rows[0], rows[2]);
+                sorted.rewind().unwrap();
+                sorted.set_len(0).unwrap();
+                sorted.write_all(forged.as_bytes()).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("sorted events are out of order"), "{error}");
+        assert!(!reorder_output.join("apparmor.html").exists());
+
+        fs::write(measurements.join("apparmor.stdout"), b"corrupt").unwrap();
+        assert!(render_report(&measurements, &output, "apparmor", None).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

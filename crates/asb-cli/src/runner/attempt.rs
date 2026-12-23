@@ -1434,6 +1434,30 @@ fn turn_step_mismatch(observed: Option<u64>, boundary_count: u64) -> bool {
     observed.is_some_and(|count| count != boundary_count)
 }
 
+fn settlement_failure(error: Error, issues: &AttemptIssues) -> Error {
+    match &issues.run_error {
+        Some(execution_error) => Error::Run(format!("{execution_error}; {error}")),
+        None => error,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn settlement_failure_preserves_prior_execution_failure() {
+    let mut issues = AttemptIssues::default();
+    issues.run_error("agent shutdown was interrupted".into());
+    let error = settlement_failure(Error::Run("settlement cancelled".into()), &issues);
+    assert_eq!(
+        error.to_string(),
+        "agent shutdown was interrupted; settlement cancelled"
+    );
+    let error = settlement_failure(
+        Error::Run("settlement cancelled".into()),
+        &AttemptIssues::default(),
+    );
+    assert_eq!(error.to_string(), "settlement cancelled");
+}
+
 impl<'a> CompletedAttempt<'a> {
     fn finalize(
         self,
@@ -1452,7 +1476,9 @@ impl<'a> CompletedAttempt<'a> {
         // official grading, or later post-processing while another admitted
         // peer is still executing or measuring.
         if let Some(barrier) = context.options.settlement_barrier {
-            barrier.arrive(context.options.replica)?;
+            barrier
+                .arrive(context.options.replica)
+                .map_err(|error| settlement_failure(error, &settled.issues))?;
         }
         if let Some(barrier) = context.options.sweep_settlement {
             #[cfg(test)]
@@ -1460,7 +1486,9 @@ impl<'a> CompletedAttempt<'a> {
                 &context.project_root,
                 phases::entry_test_support::CampaignSettlementPhase::BeforeSweepBarrier,
             );
-            barrier.arrive(context.options.replica)?;
+            barrier
+                .arrive(context.options.replica)
+                .map_err(|error| settlement_failure(error, &settled.issues))?;
         }
         #[cfg(test)]
         phases::entry_test_support::observe_campaign_settlement(
