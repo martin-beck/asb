@@ -211,7 +211,7 @@ pub(super) fn decode_reader_events(
                 (kind, length),
                 (1, 32) | (2, 120) | (2, 672) | (3, 80) | (4, 40) | (5, 88)
             ),
-            6 | 7 | 8 => matches!(
+            6..=8 => matches!(
                 (kind, length),
                 (1, 32) | (2, 128) | (2, 680) | (3, 80) | (4, 40) | (5, 88)
             ),
@@ -270,7 +270,7 @@ pub(super) fn decode_reader_events(
                     || (id == 0
                         && length
                             != match frame_version {
-                                6 | 7 | 8 => 680,
+                                6..=8 => 680,
                                 5 => 672,
                                 _ => 664,
                             })
