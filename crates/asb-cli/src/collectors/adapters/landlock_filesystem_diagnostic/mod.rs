@@ -286,6 +286,40 @@ impl CollectorAdapter for LandlockCoreCollector {
             Ok(())
         })())
     }
+    fn standalone_features(
+        &self,
+        tools: Option<&Path>,
+        _: &crate::collectors::StandaloneOptions,
+    ) -> Vec<crate::collectors::StandaloneFeature> {
+        use crate::collectors::{self, StandaloneFeature};
+        vec![
+            StandaloneFeature {
+                name: "Landlock LSM",
+                result: collectors::standalone_lsm("landlock"),
+                description: "Active Landlock security module",
+            },
+            StandaloneFeature {
+                name: "Landlock BTF",
+                result: collectors::standalone_btf(),
+                description: "Kernel type information for CO-RE probes",
+            },
+            StandaloneFeature {
+                name: "Landlock helper",
+                result: collectors::standalone_tool(
+                    tools,
+                    "landlock-core",
+                    "landlock_core.bpf.o",
+                    crate::tools::landlock_core::require_current_sources,
+                ),
+                description: "Current project helper and BPF object",
+            },
+            StandaloneFeature {
+                name: "Landlock privilege",
+                result: collectors::standalone_privilege("landlock-core"),
+                description: "Non-interactive helper privilege prerequisite",
+            },
+        ]
+    }
     fn must_run_during_execution(&self, _: &str) -> bool {
         true
     }

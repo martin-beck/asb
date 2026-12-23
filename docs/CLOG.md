@@ -34,6 +34,10 @@ required. Processes may keep running after an interrupted capture or after the
 last requested root exits. Collector failure stops capture early and is reported
 as an error with the retained evidence path. Recorded integrity losses produce
 a nonzero exit status, even when incomplete reports can be retained.
+Clog requests all root sessions to stop before processing reports; individual
+collectors stop asynchronously, so this is not an exact shared capture cutoff.
+The common stop-request time is recorded in each `attach-session.json`;
+later lifecycle end timestamps include preceding session settlement overhead.
 AppArmor separately records hook entries still outstanding when live collection
 stops. These residuals may include boundary-crossing calls or earlier lost
 returns; until they can be distinguished, they count as integrity failures.

@@ -184,26 +184,46 @@ fn capabilities(project: &Path, options: &crate::collectors::StandaloneOptions) 
 
 fn check(project: &Path, options: &crate::collectors::StandaloneOptions) {
     println!(
-        "{:<24} {:<12} Description / enablement",
-        "Feature", "Host status"
+        "{:<24} {:<12} {:<12} Description / enablement",
+        "Feature", "App support", "Host status"
     );
     println!(
-        "{:<24} {:<12} Standalone command and descendant observation",
+        "{:<24} {:<12} {:<12} Standalone command and descendant observation",
         "Process capture",
+        "supported",
         if cfg!(target_os = "linux") {
-            "supported"
+            "available"
         } else {
             "unavailable"
         }
     );
     println!(
-        "{:<24} {:<12} Per-collector HTML and retained machine-readable captures",
-        "Reports", "supported"
+        "{:<24} {:<12} {:<12} Per-collector HTML and retained machine-readable captures",
+        "Reports", "supported", "available"
     );
+    let tools = crate::project::load(project)
+        .ok()
+        .map(|(root, config)| crate::project::resolve(&root, &config.tools_dir));
+    for adapter in crate::collectors::all() {
+        for feature in adapter.standalone_features(tools.as_deref(), options) {
+            let (status, explanation) = match feature.result {
+                Ok(()) => ("available", feature.description.to_owned()),
+                Err(reason) => (
+                    "unavailable",
+                    format!("{}: {}", feature.description, reason.replace('\n', " ")),
+                ),
+            };
+            println!(
+                "{:<24} {:<12} {:<12} {}",
+                feature.name, "supported", status, explanation
+            );
+        }
+    }
     for capability in capabilities(project, options) {
         println!(
-            "{:<24} {:<12} {}",
+            "{:<24} {:<12} {:<12} {}",
             capability.name,
+            "supported",
             if capability.ready {
                 "available"
             } else {
@@ -735,6 +755,13 @@ fn attach(mut options: Options, pids: Vec<u32>) -> Result<u8, String> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let interrupted = crate::interruption::requested();
+    let stop_request_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis());
+    for (_, _, session) in &sessions {
+        session.request_standalone_stop();
+    }
     let mut errors = Vec::new();
     for (index, (directory, measurements, mut session)) in sessions.into_iter().enumerate() {
         let stop_reason = if interrupted {
@@ -775,6 +802,8 @@ fn attach(mut options: Options, pids: Vec<u32>) -> Result<u8, String> {
                 "schema_version": 1,
                 "root": identities[index],
                 "stop_reason": stop_reason,
+                "stop_request_unix_ms": stop_request_unix_ms,
+                "stop_request_semantics": "before asynchronous per-collector stop requests; not a capture cutoff",
                 "error": failure,
                 "settlement_status": if errors.len() == errors_before { "completed" } else { "failed" },
                 "settlement_errors": &errors[errors_before..],

@@ -492,7 +492,11 @@ pub(super) fn decode_reader_events_with_losses(
                 };
                 let counters: [u64; 5] = std::array::from_fn(|i| number(body, i * 8, 8));
                 if frame_version >= 11 {
-                    shutdown_residuals = Some([number(body, 48, 8), number(body, 56, 8)]);
+                    let residuals = [number(body, 48, 8), number(body, 56, 8)];
+                    if residuals[0] > counters[2] || residuals[1] > counters[1] {
+                        return Err("AppArmor shutdown residuals exceed their loss counters".into());
+                    }
+                    shutdown_residuals = Some(residuals);
                 }
                 if frame_version >= 13 {
                     let causes: [u64; 5] = std::array::from_fn(|i| number(body, 64 + i * 8, 8));
@@ -500,8 +504,14 @@ pub(super) fn decode_reader_events_with_losses(
                         .iter()
                         .try_fold(0u64, |sum, value| sum.checked_add(*value))
                         .ok_or("AppArmor correlation cause count overflow")?;
-                    if sum > counters[1] {
-                        return Err("AppArmor correlation causes exceed the overflow count".into());
+                    if sum
+                        .checked_add(shutdown_residuals.unwrap()[1])
+                        .is_none_or(|total| total > counters[1])
+                    {
+                        return Err(
+                            "AppArmor correlation causes and residuals exceed the overflow count"
+                                .into(),
+                        );
                     }
                     correlation_causes = Some(causes);
                 }
@@ -607,6 +617,8 @@ mod tests {
             ];
             final_body[40..48].copy_from_slice(&1u64.to_le_bytes());
             if version >= 11 {
+                final_body[8..16].copy_from_slice(&4u64.to_le_bytes());
+                final_body[16..24].copy_from_slice(&3u64.to_le_bytes());
                 final_body[48..56].copy_from_slice(&3u64.to_le_bytes());
                 final_body[56..64].copy_from_slice(&4u64.to_le_bytes());
             }
@@ -618,15 +630,45 @@ mod tests {
                 ticks_per_second: 100,
             };
             assert_eq!(ready_target(&bytes).unwrap(), expected);
-            assert_eq!(decode(&bytes).unwrap().target, Some(expected));
+            let decoded = decode_reader_events_with_losses(&bytes[..], true, |_| Ok(())).unwrap();
+            assert_eq!(decoded.target, Some(expected));
             assert_eq!(
-                decode(&bytes).unwrap().shutdown_residuals,
+                decoded.shutdown_residuals,
                 (version >= 11).then_some([3, 4])
             );
             assert_eq!(
-                decode(&bytes).unwrap().correlation_causes,
+                decoded.correlation_causes,
                 (version >= 13).then_some([0; 5])
             );
+            if version >= 11 {
+                let final_offset = bytes.len() - final_body.len();
+                let mut invalid = bytes.clone();
+                invalid[final_offset + 16..final_offset + 24].fill(0);
+                assert!(decode_reader_events_with_losses(&invalid[..], true, |_| Ok(())).is_err());
+                let mut invalid = bytes.clone();
+                invalid[final_offset + 8..final_offset + 16].fill(0);
+                assert!(decode_reader_events_with_losses(&invalid[..], true, |_| Ok(())).is_err());
+                if version >= 13 {
+                    let mut invalid = bytes.clone();
+                    invalid[final_offset + 64..final_offset + 72]
+                        .copy_from_slice(&1u64.to_le_bytes());
+                    assert!(
+                        decode_reader_events_with_losses(&invalid[..], true, |_| Ok(())).is_err()
+                    );
+                    invalid[final_offset + 64..final_offset + 72]
+                        .copy_from_slice(&u64::MAX.to_le_bytes());
+                    assert!(
+                        decode_reader_events_with_losses(&invalid[..], true, |_| Ok(())).is_err()
+                    );
+                    invalid[final_offset + 8..final_offset + 16]
+                        .copy_from_slice(&5u64.to_le_bytes());
+                    invalid[final_offset + 64..final_offset + 72]
+                        .copy_from_slice(&1u64.to_le_bytes());
+                    assert!(
+                        decode_reader_events_with_losses(&invalid[..], true, |_| Ok(())).is_ok()
+                    );
+                }
+            }
             bytes[HEADER + 4] = 2;
             assert!(ready(&bytes).is_err());
             assert!(decode(&bytes).is_err());

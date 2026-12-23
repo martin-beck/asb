@@ -4,19 +4,35 @@ set -euo pipefail
 clog=${1:?clog binary required}
 project=${2:?ASB project required}
 output=${3:?new output directory required}
+if [[ ${CLOG_ATTACH_FIXTURE_SESSION:-} != 1 ]]; then
+    exec env CLOG_ATTACH_FIXTURE_SESSION=1 setsid --wait bash "$0" "$@"
+fi
 scratch=$(mktemp -d)
-first= second= child= collector=
+first= second= child= collector= first_group= second_group=
 cleanup() {
-    for pid in "$collector" "$first" "$second" "$child"; do
-        if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
+    trap - EXIT
+    for group in "$first_group" "$second_group"; do
+        if [[ -n "$group" ]]; then kill -- "-$group" 2>/dev/null || true; fi
     done
-    for pidfile in "$scratch"/dynamic-child "$scratch"/dynamic-grandchild; do
-        if [[ -s "$pidfile" ]]; then kill "$(<"$pidfile")" 2>/dev/null || true; fi
+    if [[ -n "$collector" ]]; then
+        kill -- "-$collector" 2>/dev/null || true
+        for _ in {1..100}; do
+            kill -0 "$collector" 2>/dev/null || break
+            sleep .05
+        done
+        kill -KILL -- "-$collector" 2>/dev/null || true
+        wait "$collector" 2>/dev/null || true
+    fi
+    for group in "$first_group" "$second_group"; do
+        if [[ -n "$group" ]]; then kill -KILL -- "-$group" 2>/dev/null || true; fi
     done
+    wait 2>/dev/null || true
 }
 trap cleanup EXIT
 
+set -m
 bash -c 'while :; do grep -q root /etc/passwd; sleep .5; done' & first=$!
+first_group=$first
 bash -c '
     bash -c '\''echo "$BASHPID" > "$1/child"; while :; do grep -q root /etc/passwd; sleep .5; done'\'' _ "$1" &
     while [[ ! -e "$1/spawn" ]]; do find /etc -maxdepth 1 -name passwd >/dev/null; sleep .5; done
@@ -27,6 +43,7 @@ bash -c '
     '\'' _ "$1" &
     while :; do find /etc -maxdepth 1 -name passwd >/dev/null; sleep .5; done
 ' _ "$scratch" & second=$!
+second_group=$second
 for _ in {1..100}; do [[ -s "$scratch/child" ]] && break; sleep .05; done
 child=$(<"$scratch/child")
 second_root=$second
@@ -45,12 +62,22 @@ sleep 1
 kill "$first"
 wait "$first" || true
 first=
+kill -- "-$first_group" 2>/dev/null || true
+first_group=
 sleep 1
 kill -0 "$collector"
 kill -0 "$second"
 kill "$second"
 wait "$second" || true
 second=
+for _ in {1..1200}; do
+    kill -0 "$collector" 2>/dev/null || break
+    sleep .05
+done
+if kill -0 "$collector" 2>/dev/null; then
+    printf 'collector did not stop within 60 seconds\n' >&2
+    exit 1
+fi
 wait "$collector" || { cat "$scratch/stderr"; exit 1; }
 collector=
 kill -0 "$child"
@@ -61,7 +88,19 @@ for session in "$output"/pid-*; do
     test -s "$session/measurements/apparmor.stdout"
     test -s "$session/measurements/landlock.stdout"
     grep -q 'last-requested-root-exited' "$session/attach-session.json"
+    grep -q 'stop_request_unix_ms' "$session/attach-session.json"
 done
+python3 - "$output" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+receipts = [json.loads(path.read_text()) for path in Path(sys.argv[1]).glob("pid-*/attach-session.json")]
+assert len(receipts) == 2
+assert isinstance(receipts[0]["stop_request_unix_ms"], int)
+assert receipts[0]["stop_request_unix_ms"] == receipts[1]["stop_request_unix_ms"]
+assert "not a capture cutoff" in receipts[0]["stop_request_semantics"]
+PY
 for pidfile in child dynamic-child dynamic-grandchild; do
     pid=$(<"$scratch/$pidfile")
     for report in "$output/pid-$second_root/apparmor.html" "$output/pid-$second_root/landlock.html"; do

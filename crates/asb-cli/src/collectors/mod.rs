@@ -110,6 +110,60 @@ pub(crate) struct StandaloneOptions {
     pub attach: bool,
 }
 
+/// A collector-owned check. Availability is a prerequisite observation, not
+/// proof that the kernel will accept the collector's probes at runtime.
+pub(crate) struct StandaloneFeature {
+    pub name: &'static str,
+    pub result: Result<(), String>,
+    pub description: &'static str,
+}
+
+pub(crate) fn standalone_lsm(name: &str) -> Result<(), String> {
+    let active = std::fs::read_to_string("/sys/kernel/security/lsm")
+        .map_err(|error| format!("cannot read active LSMs ({error}); mount securityfs"))?;
+    if active.trim().split(',').any(|lsm| lsm == name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "enable the {name} LSM in the kernel boot configuration"
+        ))
+    }
+}
+
+pub(crate) fn standalone_btf() -> Result<(), String> {
+    if Path::new("/sys/kernel/btf/vmlinux").is_file() {
+        Ok(())
+    } else {
+        Err("enable kernel BTF and mount sysfs".into())
+    }
+}
+
+pub(crate) fn standalone_tool(
+    tools: Option<&Path>,
+    name: &str,
+    object: &str,
+    require_current: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let tools = tools.ok_or("initialize an ASB project with `asb init`")?;
+    let executable = crate::measurements::resolve_executable(Some(tools), name);
+    if !executable.is_file() || !tools.join(name).join(object).is_file() {
+        return Err(format!(
+            "install the project helper with `asb tool install {name}`"
+        ));
+    }
+    require_current(&tools.join(name))
+}
+
+pub(crate) fn standalone_privilege(name: &str) -> Result<(), String> {
+    if crate::measurements::passwordless_sudo_available() {
+        Ok(())
+    } else {
+        Err(format!(
+            "non-interactive sudo is unavailable; ask an administrator about access to {name}; tracing helpers are privileged"
+        ))
+    }
+}
+
 /// A side-effect-free admission result: the adapter has not spawned a
 /// process or acquired any resources, so it can safely be omitted.
 #[derive(Clone)]
@@ -434,6 +488,14 @@ pub(crate) trait CollectorAdapter: Sync {
         _: &StandaloneOptions,
     ) -> Option<Result<(), String>> {
         None
+    }
+    /// Independent, collector-owned feature and host prerequisite checks.
+    fn standalone_features(
+        &self,
+        _: Option<&Path>,
+        _: &StandaloneOptions,
+    ) -> Vec<StandaloneFeature> {
+        Vec::new()
     }
     /// Visit validated, complete captured-event pages for standalone reports.
     fn standalone_events(
@@ -984,6 +1046,32 @@ pub(crate) fn selected_or_environment(id: &str, selected: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_diagnostics_are_collector_owned_and_independent() {
+        for name in ["apparmor", "landlock"] {
+            let collector = find(name).unwrap();
+            let features = collector.standalone_features(None, &StandaloneOptions::default());
+            assert_eq!(features.len(), 4);
+            assert!(
+                features
+                    .iter()
+                    .all(|feature| !feature.description.is_empty())
+            );
+            let helper = features
+                .iter()
+                .find(|feature| feature.name.ends_with("helper"))
+                .unwrap();
+            assert!(helper.result.as_ref().unwrap_err().contains("asb init"));
+            assert!(features.iter().any(|feature| feature.name.ends_with("LSM")));
+            assert!(features.iter().any(|feature| feature.name.ends_with("BTF")));
+            assert!(
+                features
+                    .iter()
+                    .any(|feature| feature.name.ends_with("privilege"))
+            );
+        }
+    }
 
     #[test]
     fn selected_agentsysperf_installs_its_own_runtime_and_perf_dependency() {

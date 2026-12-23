@@ -1810,6 +1810,13 @@ impl Session {
         }
     }
 
+    /// Ask all producers to stop without waiting for capture processing.
+    pub(crate) fn request_standalone_stop(&self) {
+        for collector in &self.collectors {
+            collector.producer.request_stop();
+        }
+    }
+
     /// Settle collectors without creating benchmark or agent-turn records.
     pub(crate) fn finish_standalone(mut self) -> Result<(), String> {
         let mut errors = Vec::new();
@@ -2857,6 +2864,48 @@ mod tests {
         );
         assert_eq!(evidence["producer_pipe_buffer_drain"], "unconfirmed");
         assert_eq!(evidence["kernel_callback_quiescence"], "unknown");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn standalone_stop_requests_all_sessions_before_settlement() {
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "stop-broadcast-fixture"
+            }
+        }
+        static ADAPTER: Fixture = Fixture;
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-stop-broadcast-")
+            .unwrap();
+        let mut sessions = Vec::new();
+        let mut handles = Vec::new();
+        for index in 0..2 {
+            let directory = root.join(index.to_string());
+            let mut session = Session::start_with_collectors(&directory, &[], None).unwrap();
+            let captures = [
+                crate::evidence::Capture::create(&directory.join("fixture.stdout")).unwrap(),
+                crate::evidence::Capture::create(&directory.join("fixture.stderr")).unwrap(),
+            ];
+            let mut launch = crate::launch::ProcessLaunch::new("/bin/sleep");
+            launch.arg("30");
+            let (command, route) = producer::command(&mut launch).unwrap();
+            let collector =
+                Collector::spawn("stop-broadcast-fixture", &ADAPTER, command, route, captures)
+                    .unwrap();
+            handles.push(collector.producer.stop_request_handle().unwrap());
+            session.collectors.push(collector);
+            sessions.push(session);
+        }
+        for session in &sessions {
+            session.request_standalone_stop();
+        }
+        assert!(handles.iter().all(|handle| handle.load(Ordering::Acquire)));
+        for session in sessions {
+            // These deliberately minimal fixtures do not promise a graceful flush.
+            let _ = session.finish_standalone();
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

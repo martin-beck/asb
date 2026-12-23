@@ -507,6 +507,66 @@ impl CollectorAdapter for AppArmorCollector {
             Ok(())
         })())
     }
+    fn standalone_features(
+        &self,
+        tools: Option<&Path>,
+        options: &crate::collectors::StandaloneOptions,
+    ) -> Vec<crate::collectors::StandaloneFeature> {
+        use crate::collectors::{self, StandaloneFeature};
+        let mut features = vec![
+            StandaloneFeature {
+                name: "AppArmor LSM",
+                result: collectors::standalone_lsm("apparmor"),
+                description: "Active AppArmor security module",
+            },
+            StandaloneFeature {
+                name: "AppArmor BTF",
+                result: collectors::standalone_btf(),
+                description: "Kernel type information for CO-RE probes",
+            },
+            StandaloneFeature {
+                name: "AppArmor helper",
+                result: collectors::standalone_tool(
+                    tools,
+                    "apparmor-core",
+                    "apparmor_core.bpf.o",
+                    crate::tools::apparmor_core::require_current_sources,
+                ),
+                description: "Current project helper and BPF object",
+            },
+            StandaloneFeature {
+                name: "AppArmor privilege",
+                result: collectors::standalone_privilege("apparmor-core"),
+                description: "Non-interactive helper privilege prerequisite",
+            },
+        ];
+        if options.apparmor_complain {
+            let result =
+                require_complain_profile(&measurements::resolve_executable(tools, "apparmor-core"))
+                    .and_then(|()| {
+                        let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
+                            .map_err(|error| {
+                                format!("cannot inspect current AppArmor label: {error}")
+                            })?;
+                        if matches!(
+                            label.trim(),
+                            "unconfined"
+                                | "unconfined (unconfined)"
+                                | "asb-observe-complain (complain)"
+                        ) {
+                            Ok(())
+                        } else {
+                            Err("refusing to replace an existing AppArmor profile".into())
+                        }
+                    });
+            features.push(StandaloneFeature {
+                name: "Complain profile",
+                result,
+                description: "Requested optional workload profile transition",
+            });
+        }
+        features
+    }
     fn must_run_during_execution(&self, _: &str) -> bool {
         true
     }
