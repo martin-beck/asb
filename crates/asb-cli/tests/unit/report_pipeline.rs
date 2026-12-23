@@ -1214,6 +1214,123 @@ fn apparmor_turn_counts_require_raw_details_without_operation_provenance() {
         json!({"status":"unavailable"}).to_string(),
     );
     run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    for changed in [
+        Value::Null,
+        json!([]),
+        json!([{"index":1,"start_ns":2,"end_ns":20}]),
+        json!([{"index":1,"start_ns":1,"end_ns":21}]),
+        json!([{"index":2,"start_ns":1,"end_ns":20}]),
+        json!([{"index":1,"start_ns":1,"end_ns":20}, {"index":1,"start_ns":1,"end_ns":20}]),
+    ] {
+        let mut altered = turns.clone();
+        if changed.is_null() {
+            altered.as_object_mut().unwrap().remove("turns");
+        } else {
+            altered["turns"] = changed;
+        }
+        fixture.write(
+            &format!("{directory}/turn-measurements.json"),
+            altered.to_string(),
+        );
+        let error = run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap_err();
+        assert!(
+            error.to_string().contains("AppArmor turn windows differ"),
+            "{error}"
+        );
+    }
+    let mut altered = turns.clone();
+    altered["turn_end_events"] = json!(99);
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        altered.to_string(),
+    );
+    assert!(
+        run(manifest.to_str().unwrap(), &mut Vec::new())
+            .unwrap_err()
+            .to_string()
+            .contains("AppArmor turn end count differs")
+    );
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        turns.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let report = fixture
+        .0
+        .join("results/sweep-comparison/agent-turn-report.html");
+    assert!(
+        fs::read_to_string(&report)
+            .unwrap()
+            .contains("recorded turn_end events (unverified)")
+    );
+    let mut unavailable = turns.clone();
+    unavailable["collectors"]["apparmor"]["status"] = json!("unavailable");
+    unavailable["turn_end_events"] = json!(99);
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        unavailable.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    assert!(
+        fs::read_to_string(&report)
+            .unwrap()
+            .contains("recorded turn_end events (unverified): 99")
+    );
+    unavailable
+        .as_object_mut()
+        .unwrap()
+        .remove("turn_end_events");
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        unavailable.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    assert!(
+        fs::read_to_string(&report)
+            .unwrap()
+            .contains("recorded turn_end events (unverified): unavailable")
+    );
+    unavailable["turn_end_events"] = json!("<script>forged_count()</script>");
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        unavailable.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(&report).unwrap();
+    assert!(html.contains("recorded turn_end events (unverified): unavailable"));
+    assert!(!html.contains("<script>forged_count()</script>"));
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        turns.to_string(),
+    );
+    let stage = fixture.0.join("apparmor-snapshot-render");
+    fs::create_dir(&stage).unwrap();
+    let measurement_dir = fixture.0.join(directory);
+    let agent_snapshot = fs::read(measurement_dir.join("agent-turns.json")).unwrap();
+    let execution_snapshot = fs::read(measurement_dir.join("execution-window.json")).unwrap();
+    super::test_render_report_after_replacement(&manifest, &stage, || {
+        fs::write(measurement_dir.join("agent-turns.json"), b"{}").unwrap();
+        fs::write(measurement_dir.join("execution-window.json"), b"{}").unwrap();
+    })
+    .unwrap();
+    let attribution: Value = serde_json::from_slice(
+        &fs::read(stage.join("apparmor-details-0-attribution.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(attribution["context_available"], true);
+    assert_eq!(attribution["events"], 1);
+    assert_eq!(attribution["phases"]["turn"], 1);
+    assert!(
+        fs::read_to_string(stage.join("apparmor-details-0-0.html"))
+            .unwrap()
+            .contains("data-phase-turns=\"1\"")
+    );
+    fs::write(measurement_dir.join("agent-turns.json"), agent_snapshot).unwrap();
+    fs::write(
+        measurement_dir.join("execution-window.json"),
+        execution_snapshot,
+    )
+    .unwrap();
     let coverage_report = fs::read_to_string(
         fixture
             .0

@@ -41,6 +41,46 @@ pub(crate) fn test_render_apparmor_details(
     Ok(true)
 }
 #[cfg(test)]
+pub(crate) fn test_render_apparmor_after_replacement(
+    path: &std::path::Path,
+    output: &std::path::Path,
+    after_load: impl FnOnce(),
+    before_render: impl FnOnce(),
+) -> Result<(), Error> {
+    let (_, _, _, documents) =
+        source::load_collectors_with_hook(path, true, &mut BTreeMap::new(), after_load)?;
+    before_render();
+    let document = documents
+        .get("apparmor-complete-event-details")
+        .ok_or_else(|| Error::Input("AppArmor details missing".into()))?;
+    rendering::write_apparmor_detail_pages(output, 0, document)
+}
+#[cfg(test)]
+pub(crate) fn test_load_collectors_after_replacement(
+    path: &std::path::Path,
+    after_load: impl FnOnce(),
+) -> Result<BTreeMap<String, Value>, Error> {
+    source::load_collectors_with_hook(path, true, &mut BTreeMap::new(), after_load)
+        .map(|(_, _, _, documents)| documents)
+}
+#[cfg(test)]
+pub(crate) fn test_render_report_after_replacement(
+    manifest: &Path,
+    stage: &Path,
+    after_load: impl FnOnce(),
+) -> Result<(), Error> {
+    let loaded = source::load_at(
+        manifest
+            .to_str()
+            .ok_or_else(|| Error::Input("invalid test path".into()))?,
+        None,
+        None,
+    )?;
+    after_load();
+    let prepared = PreparedReport::prepare(ValidatedReport::validate(loaded)?)?;
+    rendering::render(stage, &prepared)
+}
+#[cfg(test)]
 pub(crate) fn test_validate_collector_sources(path: &std::path::Path) -> Result<(), Error> {
     source::load_collectors(path, true, &mut BTreeMap::new()).map(|_| ())
 }
@@ -48,7 +88,7 @@ pub(crate) fn test_validate_collector_sources(path: &std::path::Path) -> Result<
 use source::read_json;
 pub(crate) use source::{
     open_apparmor_capture, open_landlock_capture, read_apparmor_detail_page,
-    read_apparmor_evidence, read_collector_evidence,
+    read_apparmor_evidence, read_collector_evidence, read_evidence_snapshots,
 };
 const PLOT_TOP: f64 = 70.0;
 const PLOT_BOTTOM: f64 = 390.0;

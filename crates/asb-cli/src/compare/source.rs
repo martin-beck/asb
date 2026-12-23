@@ -60,6 +60,26 @@ pub(crate) fn read_apparmor_evidence(
     read_collector_evidence(directory, name, limit)
 }
 
+pub(crate) fn read_evidence_snapshots(
+    directory: &Path,
+    files: &[(&str, u64)],
+) -> Result<BTreeMap<String, Value>, String> {
+    let mut documents = BTreeMap::new();
+    for (name, limit) in files {
+        let filename = format!("{name}.json");
+        match fs::symlink_metadata(directory.join(&filename)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("cannot inspect {name} evidence: {error}")),
+            Ok(_) => {}
+        }
+        let bytes = read_collector_evidence(directory, &filename, *limit)?;
+        let document = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("invalid {name} evidence: {error}"))?;
+        documents.insert((*name).to_owned(), document);
+    }
+    Ok(documents)
+}
+
 pub(crate) fn read_collector_evidence(
     directory: &Path,
     name: &str,
@@ -348,6 +368,33 @@ pub(super) fn validate_external_svg(path: &Path, artifact: &str) -> Result<(), E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_evidence_snapshots_reject_symlinks_and_oversized_targets() {
+        use std::os::unix::fs::symlink;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-snapshot-target-")
+                .unwrap();
+        fs::write(root.join("source.json"), "{}").unwrap();
+        for name in [
+            "measurement-target",
+            "execution-target",
+            "agent-turns",
+            "execution-window",
+            "operation-events",
+        ] {
+            let path = root.join(format!("{name}.json"));
+            symlink("source.json", &path).unwrap();
+            assert!(read_evidence_snapshots(&root, &[(name, 1024 * 1024)]).is_err());
+            assert!(load_collectors(&root, true, &mut BTreeMap::new()).is_err());
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
+            assert!(read_evidence_snapshots(&root, &[(name, 1024 * 1024)]).is_err());
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1871,6 +1918,15 @@ pub(super) fn load_collectors(
     measured: bool,
     metrics: &mut BTreeMap<String, f64>,
 ) -> Result<CollectorRecords, Error> {
+    load_collectors_with_hook(measurement_dir, measured, metrics, || {})
+}
+
+pub(super) fn load_collectors_with_hook(
+    measurement_dir: &Path,
+    measured: bool,
+    metrics: &mut BTreeMap<String, f64>,
+    after_load: impl FnOnce(),
+) -> Result<CollectorRecords, Error> {
     let mut series = BTreeMap::new();
     let mut host_metadata = None;
     let mut components = None;
@@ -1882,6 +1938,7 @@ pub(super) fn load_collectors(
     };
     let mut pending_apparmor_analysis = None;
     let mut apparmor_metrics = BTreeMap::new();
+    let mut snapshot_sizes = BTreeMap::new();
     for entry in collector_files.into_iter().flatten() {
         let file = entry
             .map_err(|error| Error::Input(error.to_string()))?
@@ -1894,11 +1951,33 @@ pub(super) fn load_collectors(
         {
             continue;
         }
-        let collector = read_json(&file)?;
         let name = file
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or("collector");
+        let collector = if matches!(
+            name,
+            "agent-turns"
+                | "execution-window"
+                | "operation-events"
+                | "turn-measurements"
+                | "measurement-target"
+                | "execution-target"
+        ) {
+            let text = read_text_limit_with_policy(&file, "measurement file", MAX_BYTES, true)?;
+            snapshot_sizes.insert(name.to_owned(), text.len());
+            let value = serde_json::from_str(&text).map_err(|error| {
+                Error::Input(format!(
+                    "invalid measurement JSON {}: {error}",
+                    file.display()
+                ))
+            })?;
+            crate::process_termination::recorded(&value)
+                .map_err(|error| Error::Input(error.into()))?;
+            value
+        } else {
+            read_json(&file)?
+        };
         documents.insert(name.to_owned(), collector.clone());
         if name == "apparmor-analysis" {
             pending_apparmor_analysis = Some(collector.clone());
@@ -1967,6 +2046,7 @@ pub(super) fn load_collectors(
             }
         }
     }
+    after_load();
     validate_recorded_semantic_operations(&mut documents)?;
     let mut apparmor_details_verified = false;
     if let Some(collector) = pending_apparmor_analysis
@@ -1976,6 +2056,19 @@ pub(super) fn load_collectors(
         })
         && let Some(manifest) = collector.get("complete_event_details")
     {
+        for (name, limit) in [
+            ("agent-turns", 1024 * 1024),
+            ("execution-window", 1024 * 1024),
+            ("operation-events", 8 * 1024 * 1024),
+            ("measurement-target", 1024 * 1024),
+            ("execution-target", 1024 * 1024),
+        ] {
+            if snapshot_sizes.get(name).is_some_and(|size| *size > limit) {
+                return Err(Error::Input(format!(
+                    "AppArmor {name} evidence exceeds its size bound"
+                )));
+            }
+        }
         let pages = manifest["pages"]
             .as_array()
             .ok_or_else(|| Error::Input("invalid AppArmor detail page manifest".into()))?;
@@ -2096,6 +2189,7 @@ pub(super) fn load_collectors(
                 measurement_dir,
                 manifest,
                 &collector,
+                &documents,
             )
             .map_err(|reason| {
                 Error::Input(format!("AppArmor report validation failed: {reason}"))
@@ -2103,7 +2197,9 @@ pub(super) fn load_collectors(
         documents.insert(
             "apparmor-complete-event-details".into(),
             serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir,
-                "clock_verified":clock_verified}),
+                "clock_verified":clock_verified,
+                "phase_windows":{"agent_turns":documents.get("agent-turns"),
+                    "execution_window":documents.get("execution-window")}}),
         );
         apparmor_details_verified = true;
     }
@@ -2184,9 +2280,20 @@ pub(super) fn load_collectors(
                 fs::symlink_metadata(measurement_dir.join("landlock-filesystem-diagnostic.stdout"))
                     .is_ok(),
             )? {
+                for name in ["agent-turns", "execution-window"] {
+                    if snapshot_sizes
+                        .get(name)
+                        .is_some_and(|size| *size > 1024 * 1024)
+                    {
+                        return Err(Error::Input(format!(
+                            "diagnostic {name} evidence exceeds its size bound"
+                        )));
+                    }
+                }
                 crate::collectors::adapters::landlock::implementation::verify_diagnostic_sources(
                     measurement_dir,
                     turns,
+                    &documents,
                 )
                 .map_err(|error| {
                     Error::Input(format!(
@@ -2344,11 +2451,23 @@ pub(super) fn load_collectors(
         && !matches!(analysis["status"].as_str(), Some("failed" | "unavailable"))
         && landlock_failure.is_none()
     {
+        for (name, limit) in [
+            ("agent-turns", 1024 * 1024),
+            ("execution-window", 1024 * 1024),
+            ("operation-events", 8 * 1024 * 1024),
+        ] {
+            if snapshot_sizes.get(name).is_some_and(|size| *size > limit) {
+                return Err(Error::Input(format!(
+                    "Landlock {name} evidence exceeds its size bound"
+                )));
+            }
+        }
         let verification =
             crate::collectors::adapters::landlock::verify_report_details_and_qualification(
                 measurement_dir,
                 &analysis,
                 documents.get("turn-measurements"),
+                &documents,
             )
             .map_err(|error| Error::Input(format!("Landlock report validation failed: {error}")))?;
         let status = verification.status;

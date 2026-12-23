@@ -115,8 +115,9 @@ pub(crate) fn verify_report_details_with_analysis(
     directory: &Path,
     manifest: &serde_json::Value,
     analysis: &serde_json::Value,
+    documents: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<bool, String> {
-    detail::verify_report_with_analysis(directory, manifest, &hooks()?, Some(analysis))
+    detail::verify_report_with_snapshots(directory, manifest, &hooks()?, Some(analysis), documents)
 }
 
 pub(crate) struct AppArmorCollector;
