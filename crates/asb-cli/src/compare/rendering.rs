@@ -139,6 +139,7 @@ fn landlock_detail_files(prepared: &PreparedReport) -> Vec<String> {
     files
 }
 
+#[cfg(test)]
 fn write_landlock_detail_pages(
     stage: &Path,
     row_index: usize,
@@ -147,9 +148,35 @@ fn write_landlock_detail_pages(
     manifest: &Value,
     verification: Option<&Value>,
 ) -> Result<(), Error> {
+    write_landlock_detail_pages_with_snapshots(
+        stage,
+        row_index,
+        kind,
+        directory,
+        manifest,
+        verification,
+        None,
+    )
+}
+
+fn write_landlock_detail_pages_with_snapshots(
+    stage: &Path,
+    row_index: usize,
+    kind: &str,
+    directory: &Path,
+    manifest: &Value,
+    verification: Option<&Value>,
+    snapshots: Option<&BTreeMap<String, Value>>,
+) -> Result<(), Error> {
     let mut page_index = 0usize;
     let timeline = landlock_clock_qualified(verification)
-        .then(|| AppArmorPhaseWindows::from_evidence(directory))
+        .then(|| match snapshots {
+            Some(documents) => AppArmorPhaseWindows::from_documents(
+                documents.get("agent-turns")?,
+                documents.get("execution-window")?,
+            ),
+            None => AppArmorPhaseWindows::from_evidence(directory),
+        })
         .flatten();
     let mut contexts = ContextAccounting::for_windows(timeline.as_ref());
     contexts.source_qualified = landlock_source_qualified(verification);
@@ -580,19 +607,24 @@ struct AppArmorPhaseWindows {
 
 impl AppArmorPhaseWindows {
     fn from_evidence(directory: &Path) -> Option<Self> {
-        use crate::measurements::turns::{Boundaries, controller_execution_envelope_from_document};
         let boundaries =
             source::read_apparmor_evidence(directory, "agent-turns.json", 1024 * 1024).ok()?;
-        let raw: Boundaries = serde_json::from_slice(&boundaries).ok()?;
+        let boundaries: Value = serde_json::from_slice(&boundaries).ok()?;
+        let execution =
+            source::read_apparmor_evidence(directory, "execution-window.json", 1024 * 1024).ok()?;
+        let execution: Value = serde_json::from_slice(&execution).ok()?;
+        Self::from_documents(&boundaries, &execution)
+    }
+
+    fn from_documents(boundaries: &Value, execution: &Value) -> Option<Self> {
+        use crate::measurements::turns::{Boundaries, controller_execution_envelope_from_document};
+        let raw: Boundaries = serde_json::from_value(boundaries.clone()).ok()?;
         raw.validate(Some(raw.total_turns)).ok()?;
         crate::measurements::turns::KernelMonotonicClock::from_recorded_domain(
             raw.clock_domain.clone(),
             raw.kernel_monotonic_offset_seconds?,
             raw.kernel_monotonic_offset_nanos?,
         )?;
-        let execution =
-            source::read_apparmor_evidence(directory, "execution-window.json", 1024 * 1024).ok()?;
-        let execution: Value = serde_json::from_slice(&execution).ok()?;
         let witness = serde_json::json!({
             "boot_domain": raw.kernel_monotonic_boot_domain,
             "offset_seconds": raw.kernel_monotonic_offset_seconds,
@@ -610,7 +642,7 @@ impl AppArmorPhaseWindows {
         let controller = if execution["scope"] == "controller-observed-execution-phase" {
             None
         } else {
-            controller_execution_envelope_from_document(&execution, &raw)
+            controller_execution_envelope_from_document(execution, &raw)
         };
         // Adapter activity is narrower than the complete execution lifecycle;
         // do not infer that observations outside it were outside execution.
@@ -749,7 +781,12 @@ pub(super) fn write_apparmor_detail_pages(
     let clock_verified = document["clock_verified"] != false;
     let phase_windows = (clock_verified
         && manifest["attribution"]["clock_unavailable"].as_u64() == Some(0))
-    .then(|| AppArmorPhaseWindows::from_evidence(Path::new(directory)))
+    .then(|| {
+        AppArmorPhaseWindows::from_documents(
+            &document["phase_windows"]["agent_turns"],
+            &document["phase_windows"]["execution_window"],
+        )
+    })
     .flatten();
     if pages.is_empty() {
         let contexts = ContextAccounting {
@@ -1586,13 +1623,14 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     ),
                 ] {
                     if let Some(manifest) = manifest {
-                        write_landlock_detail_pages(
+                        write_landlock_detail_pages_with_snapshots(
                             stage,
                             row_index,
                             kind,
                             Path::new(directory),
                             manifest,
                             row.collector_documents.get("landlock-raw-verification"),
+                            Some(&row.collector_documents),
                         )?;
                         if manifest["pages"]
                             .as_array()
@@ -1651,7 +1689,10 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 });
             let windows = verified_clock
                 .then(|| {
-                    directory.and_then(|path| AppArmorPhaseWindows::from_evidence(Path::new(path)))
+                    AppArmorPhaseWindows::from_documents(
+                        row.collector_documents.get("agent-turns")?,
+                        row.collector_documents.get("execution-window")?,
+                    )
                 })
                 .flatten();
             let paged_turn_summary = match (
@@ -1903,10 +1944,11 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     .collector_documents
                     .get("landlock-raw-verification")
                     .filter(|value| landlock_clock_qualified(Some(value)))
-                    .and_then(|_| row.collector_documents.get("landlock-page-directory"))
-                    .and_then(Value::as_str)
-                    .and_then(|directory| {
-                        AppArmorPhaseWindows::from_evidence(Path::new(directory))
+                    .and_then(|_| {
+                        AppArmorPhaseWindows::from_documents(
+                            row.collector_documents.get("agent-turns")?,
+                            row.collector_documents.get("execution-window")?,
+                        )
                     });
                 let mut accounting = landlock_inline_accounting(events, windows.as_ref());
                 accounting.source_qualified = landlock_source_qualified(
@@ -2457,7 +2499,7 @@ fn render_apparmor_section(
     }
     if let Some(coverage) = document.and_then(|value| value.get("coverage")) {
         html.push_str(&format!(
-            "<details><summary>AppArmor coverage</summary><pre>{}</pre></details>",
+            "<details><summary>AppArmor coverage: recorded, not independently verified</summary><pre>{}</pre></details>",
             escape(&serde_json::to_string_pretty(coverage).unwrap_or_default())
         ));
     }
@@ -2640,9 +2682,12 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
             .map(Vec::as_slice)
             .unwrap_or_default();
         html.push_str(&format!(
-            "<p>{} turns; turn_end events: {}</p>",
+            "<p>{} recorded turns; recorded turn_end events (unverified): {}</p>",
             turns.len(),
             document["turn_end_events"]
+                .as_u64()
+                .map(|count| count.to_string())
+                .unwrap_or_else(|| "unavailable".into())
         ));
         let phase_collectors = document["phase_enrichment_applies_to"]
             .as_array()
@@ -2757,7 +2802,7 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                             .is_some_and(|events| !events.is_empty())
                     })
                 {
-                    html.push_str("<p>The lineage_spawn_turn hint may be checked against retained fork evidence and a stored, unauthenticated root observation; older hints are unverified. A tick-based root match cannot exclude same-tick reuse, and lineage does not establish causal ownership.</p>");
+                    html.push_str("<p>AppArmor lineage verification: unverified for this capture. The lineage_spawn_turn hint may be checked only when suitable retained fork and root evidence is available; a tick-based root match cannot exclude same-tick reuse, and lineage does not establish causal ownership.</p>");
                 }
                 if let Some(events) = data["events"]
                     .as_array()
@@ -3559,6 +3604,8 @@ mod tests {
         for paged in [false, true] {
             for (bound, clock) in [(true, true), (true, false), (false, true)] {
                 let docs = &mut prepared.data.rows[0].collector_documents;
+                docs.insert("agent-turns".into(), boundaries.clone());
+                docs.insert("execution-window".into(), execution.clone());
                 let mut analysis = json!({"collector":"landlock","status":"observed-partial","candidate_interface_events":events});
                 if paged {
                     analysis["candidate_interface_events"] = json!([]);
@@ -4124,7 +4171,7 @@ mod tests {
             fs::write(details.join(&name), &text).unwrap();
             pages.push(serde_json::json!({"file":name,"count":1,"sha256":format!("{:x}", Sha256::digest(text.as_bytes()))}));
         }
-        write_apparmor_detail_pages(&root, 0, &serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
+        write_apparmor_detail_pages(&root, 0, &serde_json::json!({"measurement_directory":root,"phase_windows":{"agent_turns":raw,"execution_window":execution},"manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
         let index = fs::read_to_string(root.join("apparmor-details-0-index.html")).unwrap();
         assert!(index.contains("data-turns=\"\" data-audit-turns=\"\" data-unassigned-turns=\"\""));
         let edge_index = index
@@ -4171,7 +4218,7 @@ mod tests {
             legacy_execution.to_string(),
         )
         .unwrap();
-        write_apparmor_detail_pages(&root, 1, &serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
+        write_apparmor_detail_pages(&root, 1, &serde_json::json!({"measurement_directory":root,"phase_windows":{"agent_turns":raw,"execution_window":legacy_execution},"manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
         let legacy: Value = serde_json::from_slice(
             &fs::read(root.join("apparmor-details-1-attribution.json")).unwrap(),
         )

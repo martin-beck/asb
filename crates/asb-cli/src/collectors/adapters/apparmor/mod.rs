@@ -104,17 +104,26 @@ pub(crate) fn verify_report_details(
     detail::verify_report(directory, manifest, &hooks()?)
 }
 
+#[cfg(test)]
+pub(crate) fn publish_test_details(directory: &Path, raw: &[u8]) -> serde_json::Value {
+    detail::publish(directory, raw, &hooks().unwrap(), None, None)
+        .unwrap()
+        .manifest
+}
+
 pub(crate) fn verify_report_details_with_analysis(
     directory: &Path,
     manifest: &serde_json::Value,
     analysis: &serde_json::Value,
+    documents: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<bool, String> {
-    detail::verify_report_with_analysis(directory, manifest, &hooks()?, Some(analysis))
+    detail::verify_report_with_snapshots(directory, manifest, &hooks()?, Some(analysis), documents)
 }
 
 pub(crate) struct AppArmorCollector;
 pub(crate) static ADAPTER: AppArmorCollector = AppArmorCollector;
 const PROFILE: &str = "asb-observe-complain";
+const SHUTDOWN_SCOPE: &str = "Probes detach sequentially without a proven callback-quiescence barrier; observations at shutdown may be missing.";
 const QUOTA_ENV: &str = "ASB_APPARMOR_CAPTURE_MIB";
 const DEFAULT_QUOTA_MIB: u64 = 768;
 const MAX_QUOTA_MIB: u64 = 4096;
@@ -161,10 +170,20 @@ fn lock_installation(root: &Path) -> Result<Vec<crate::output_lock::OutputLock>,
         .collect()
 }
 
-fn supported_release(release: &str) -> bool {
+pub(crate) fn reviewed_release(release: &str) -> bool {
     release.strip_prefix("7.3.8").is_some_and(|suffix| {
         suffix.is_empty() || suffix.starts_with('-') || suffix.starts_with('+')
     })
+}
+
+fn read_apparmor_label(path: &str) -> Result<String, String> {
+    let label = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot inspect AppArmor label {path}: {error}"))?;
+    let label = label.trim();
+    if label.is_empty() || label.len() > 4096 {
+        return Err("AppArmor label is empty or oversized".into());
+    }
+    Ok(label.to_owned())
 }
 
 #[derive(Default)]
@@ -176,6 +195,9 @@ struct State {
     attached: bool,
     root_identity: Option<measurements::ProcessIdentity>,
     profile_verified: bool,
+    unchanged_profile: bool,
+    profile_label: Option<String>,
+    caller_profile_label: Option<String>,
     root_clock: Option<turns::KernelMonotonicClock>,
     turn_clock: Option<turns::KernelMonotonicClock>,
     events: Vec<protocol::Event>,
@@ -363,16 +385,10 @@ fn require_complain_profile(executable: &Path) -> Result<(), String> {
 }
 
 fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String> {
-    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map_err(|error| format!("cannot qualify AppArmor kernel release: {error}"))?;
     let active = std::fs::read_to_string("/sys/kernel/security/lsm")
         .map_err(|error| format!("cannot qualify active LSMs: {error}; mount securityfs"))?;
-    if !supported_release(release.trim()) || !active.trim().split(',').any(|lsm| lsm == "apparmor")
-    {
-        return Err(
-            "AppArmor collector requires the reviewed Linux 7.3.8 kernel with AppArmor active"
-                .into(),
-        );
+    if !active.trim().split(',').any(|lsm| lsm == "apparmor") {
+        return Err("enable the AppArmor LSM and mount securityfs".into());
     }
     if !Path::new("/sys/kernel/btf/vmlinux").is_file() {
         return Err("enable kernel BTF and mount sysfs".into());
@@ -390,7 +406,6 @@ fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String
             &executable,
         ));
     }
-    require_complain_profile(&executable)?;
     Ok(object)
 }
 
@@ -421,16 +436,27 @@ impl CollectorAdapter for AppArmorCollector {
     fn supports_standalone(&self) -> bool {
         true
     }
-    fn standalone_prepare_launch(&self, command: &mut std::process::Command) -> Result<(), String> {
-        command.env(crate::process_gate::APPARMOR_PROFILE_REQUEST, "1");
+    fn standalone_prepare_launch(
+        &self,
+        command: &mut std::process::Command,
+        options: &crate::collectors::StandaloneOptions,
+    ) -> Result<(), String> {
+        if options.apparmor_complain {
+            command.env(crate::process_gate::APPARMOR_PROFILE_REQUEST, "1");
+        }
         Ok(())
     }
     fn standalone_verify_launch(
         &self,
         session: &mut measurements::Session,
         pid: u32,
+        options: &crate::collectors::StandaloneOptions,
     ) -> Result<(), String> {
-        session.verify_apparmor_launch(pid)
+        if options.apparmor_complain {
+            session.verify_apparmor_launch(pid)
+        } else {
+            session.verify_apparmor_unchanged_launch(pid)
+        }
     }
     fn standalone_events(
         &self,
@@ -438,6 +464,12 @@ impl CollectorAdapter for AppArmorCollector {
         analysis: &serde_json::Value,
         visit: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
     ) -> Result<(), String> {
+        detail::verify_report_with_analysis(
+            directory,
+            &analysis["complete_event_details"],
+            &hooks()?,
+            Some(analysis),
+        )?;
         detail::visit_pages(directory, &analysis["complete_event_details"], |events| {
             for event in events {
                 visit(event)?;
@@ -455,19 +487,29 @@ impl CollectorAdapter for AppArmorCollector {
             },
         )
     }
-    fn standalone_check(&self, tools: Option<&Path>) -> Option<Result<(), String>> {
+    fn standalone_check(
+        &self,
+        tools: Option<&Path>,
+        options: &crate::collectors::StandaloneOptions,
+    ) -> Option<Result<(), String>> {
         Some((|| {
             if !cfg!(target_os = "linux") {
                 return Err("use a supported Linux host".into());
             }
             core_prerequisites(tools)?;
-            let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
-                .map_err(|error| format!("cannot inspect current AppArmor label: {error}"))?;
-            if !matches!(
-                label.trim(),
-                "unconfined" | "unconfined (unconfined)" | "asb-observe-complain (complain)"
-            ) {
-                return Err("use an unconfined disposable environment; Clog refuses to replace an existing AppArmor profile".into());
+            if options.apparmor_complain {
+                require_complain_profile(&measurements::resolve_executable(
+                    tools,
+                    "apparmor-core",
+                ))?;
+                let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
+                    .map_err(|error| format!("cannot inspect current AppArmor label: {error}"))?;
+                if !matches!(
+                    label.trim(),
+                    "unconfined" | "unconfined (unconfined)" | "asb-observe-complain (complain)"
+                ) {
+                    return Err("refusing to replace an existing AppArmor profile".into());
+                }
             }
             Ok(())
         })())
@@ -479,7 +521,7 @@ impl CollectorAdapter for AppArmorCollector {
         "apparmor"
     }
     fn description(&self) -> &'static str {
-        "AppArmor hook and audit-attempt observations (Linux 7.3.8)"
+        "AppArmor hook and qualified audit-attempt observations"
     }
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
@@ -556,6 +598,25 @@ impl CollectorAdapter for AppArmorCollector {
             }
             hooks()?;
             let object = core_prerequisites(context.tool_dir)?;
+            if !context.standalone {
+                let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                    .map_err(|error| format!("cannot qualify AppArmor kernel release: {error}"))?;
+                if !reviewed_release(release.trim()) {
+                    return Err(
+                        "AppArmor benchmark collection requires the reviewed Linux 7.3.8 kernel"
+                            .into(),
+                    );
+                }
+            } else if !context.standalone_options.apparmor_complain {
+                state.caller_profile_label =
+                    Some(read_apparmor_label("/proc/self/attr/apparmor/current")?);
+            }
+            if !context.standalone || context.standalone_options.apparmor_complain {
+                require_complain_profile(&measurements::resolve_executable(
+                    context.tool_dir,
+                    "apparmor-core",
+                ))?;
+            }
             context.sudo_collectors.insert("apparmor-core".into());
             state.object = Some(object);
         }
@@ -672,8 +733,18 @@ impl CollectorAdapter for AppArmorCollector {
                 )
             })
             .collect::<BTreeMap<_, _>>();
+        let hook_receipts = stream.receipts.iter().map(|(id, status)| {
+            let hook = if *id == 0 { "common_lsm_audit:apparmor".to_owned() } else { inventory[*id as usize - 1].clone() };
+            serde_json::json!({"hook":hook,"state":match status { 1 => "attached", 2 => "unavailable", 3 => "attach-failed", _ => "invalid" }})
+        }).collect::<Vec<_>>();
+        let attached = stream
+            .receipts
+            .values()
+            .filter(|status| **status == 1)
+            .count();
+        let partial = stream.version == 8;
         state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
-        if detail.manifest["audit_events"].as_u64() != Some(state.audit_events) {
+        if !partial && detail.manifest["audit_events"].as_u64() != Some(state.audit_events) {
             return Err(
                 "AppArmor audit pages do not cover the raw capture; preserve evidence".into(),
             );
@@ -696,7 +767,7 @@ impl CollectorAdapter for AppArmorCollector {
             let hook = if event.id == 0 { "common_lsm_audit:apparmor".to_owned() } else { inventory[event.id as usize - 1].clone() };
             serde_json::json!({"id":event.sequence,"hook":hook,"actor":actor_identity(event),
                 "entry_kernel_ns":event.entry_ns,"exit_kernel_ns":event.exit_ns,"operation":if event.id == 0 { "audit-attempt" } else { "hook-call" },
-                "result":if event.id == 0 { None } else { Some(event.result) }, "flags":event.flags,
+                "result":if event.id == 0 || event.unqualified_return { None } else { Some(event.result) }, "flags":event.flags,
                 "audit_type_and_class":if event.id == 0 { Some(event.values[0]) } else { None },
                 "requested_and_denied_masks":if event.id == 0 { Some(event.values[1]) } else { None },
                 "operation_hash":if event.id == 0 && event.flags & 1 == 0 { Some(format!("{:016x}",event.values[2])) } else { None },
@@ -708,27 +779,30 @@ impl CollectorAdapter for AppArmorCollector {
         measurements::write_json(
             &session.dir.join("apparmor-analysis.json"),
             &serde_json::json!({
-                "schema_version":1,"collector":"apparmor","status":if state.audit_events > stream.events.len() as u64 { "partial-audit-details" } else { "attached-symbol-observations" },
+                "schema_version":1,"collector":"apparmor","status":if partial { "partial-hook-observations" } else if state.audit_events > stream.events.len() as u64 { "partial-audit-details" } else { "attached-symbol-observations" },
                 "scope":"calls executed by verified agent process tree","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
-                "coverage":{"linux_release":"7.3.8","inventory_hooks":inventory.len(),
+                "coverage":{"linux_release":std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_owned()),"inventory_release":"7.3.8","inventory_hooks":inventory.len(),
                     "lineage_receipt_version":1,
                     "lineage_root_identity_v1":state.root_identity,
-                    "attached_hook_and_audit_receipts":stream.receipts.len(),"transport_losses":stream.losses,
+                    "attached_hook_and_audit_receipts":attached,"hook_receipts":hook_receipts,"transport_losses":stream.losses,
+                    "portability_scope":if partial { "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable." } else { "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven." },
                     "terminal_ring_poll_zero":stream.terminal_ring_poll_zero,
                     "admission_precedes_execution":state.attached,"kernel_clock_proven":state.root_clock.is_some(),"reader_drained":false,
-                    "shutdown_scope":"Probes detach sequentially without a proven callback-quiescence barrier; observations at shutdown may be missing.",
+                    "shutdown_scope":SHUTDOWN_SCOPE,
                     "active_lsm":"apparmor", "coverage_scope":"calls in admitted task context only; asynchronous object cleanup is not proven",
-                    "profile_scope":"agent root verified at launch only; later transitions and profile replacement are not continuously verified",
+                    "profile_scope":if state.unchanged_profile { "launcher label matched caller before target execution; Clog did not request a profile transition; target exec and later transitions are not continuously verified" } else { "agent root verified at launch only; later transitions and profile replacement are not continuously verified" },
+                    "profile_mode":if state.unchanged_profile { "unchanged" } else { "complain" }, "initial_profile_label":state.profile_label,
                     "audit_subject":"simple readable subject labels are captured per audit attempt; configured profile mode is not effective global mode",
                     "audit_field_scope":"prefixes are bounded kernel strings; read_error_or_full_buffer cannot distinguish a read error, exact fit, or truncation; empty_or_unavailable and invalid_utf8 are not complete values",
                     "rule_requirement_coverage":"unavailable: audit fields and hook returns cannot reconstruct a complete AppArmor policy"},
                 "captured_hook_events":stream.total_events,"hook_counts":hook_counts,
                 "complete_event_details":detail.manifest,
-                "audit_events":state.audit_events,"retained_audit_events":stream.events.len(),
-                "audit_details_truncated":state.audit_events > stream.events.len() as u64,
-                "audit_detail_scope":"inline observations are a bounded sample; complete captured audit records are in complete_event_details pages",
+                "audit_events":(!partial).then_some(state.audit_events),"retained_audit_events":(!partial).then_some(stream.events.len()),
+                "audit_availability":if partial { "unavailable-unqualified-kernel" } else { "attached" },
+                "audit_details_truncated":(!partial).then_some(state.audit_events > stream.events.len() as u64),
+                "audit_detail_scope":if partial { "audit probe unavailable on this kernel; zero captured records is not evidence that no audits occurred" } else { "inline observations are a bounded sample; complete captured audit records are in complete_event_details pages" },
                 "turn_timing_partition":state.timing_partition.as_ref().map(|p| serde_json::json!({"inside":p.inside,"crossing":p.crossing,"outside":p.outside})),
-                "candidate_rules":candidate_rules,"candidate_rule_scope":"partial literal file-permission suggestions from retained audit details only; not a complete profile or proof of effective policy",
+                "candidate_rules":(!partial).then_some(candidate_rules),"candidate_rule_scope":if partial { "unavailable: audit probe is not qualified for this kernel" } else { "partial literal file-permission suggestions from retained audit details only; not a complete profile or proof of effective policy" },
                 "observations":observations,
             }),
         )?;
@@ -908,6 +982,23 @@ impl measurements::Session {
         self.verify_apparmor_label(&label)
     }
 
+    pub(crate) fn verify_apparmor_unchanged_launch(&mut self, pid: u32) -> Result<(), String> {
+        if !self.state::<State>().borrow().enabled {
+            return Ok(());
+        }
+        let label = read_apparmor_label(&format!("/proc/{pid}/attr/apparmor/current"))?;
+        let state = self.state::<State>();
+        let mut state = state.borrow_mut();
+        state.profile_verified = false;
+        if state.caller_profile_label.as_deref() != Some(label.as_str()) {
+            return Err("AppArmor launcher label differs from caller; refusing an implicit profile transition".into());
+        }
+        state.profile_verified = true;
+        state.unchanged_profile = true;
+        state.profile_label = Some(label);
+        Ok(())
+    }
+
     pub(crate) fn verify_apparmor_label(&mut self, label: &str) -> Result<(), String> {
         if !self.state::<State>().borrow().enabled {
             return Ok(());
@@ -918,7 +1009,11 @@ impl measurements::Session {
                 "agent is not running under {PROFILE} in complain mode; refusing unqualified AppArmor measurements"
             ));
         }
-        self.state::<State>().borrow_mut().profile_verified = true;
+        let state = self.state::<State>();
+        let mut state = state.borrow_mut();
+        state.profile_verified = true;
+        state.unchanged_profile = false;
+        state.profile_label = Some(label.trim().to_owned());
         Ok(())
     }
 
@@ -968,6 +1063,9 @@ impl measurements::Session {
         #[cfg(not(target_os = "linux"))]
         let (mut command, route) = self.collector_command("apparmor-core")?;
         command.arg(&object).arg(pid.to_string());
+        if self.state::<State>().borrow().unchanged_profile {
+            command.arg("--unchanged-profile");
+        }
         let captures = [
             crate::evidence::Capture::create(&self.dir.join("apparmor.stdout"))?,
             crate::evidence::Capture::create(&self.dir.join("apparmor.stderr"))?,
@@ -1461,12 +1559,41 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_launcher_requires_callers_label() {
+        let label = match read_apparmor_label("/proc/self/attr/apparmor/current") {
+            Ok(label) => label,
+            Err(_) => return,
+        };
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-apparmor-label-")
+            .unwrap();
+        let mut session = measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+        {
+            let state = session.state::<State>();
+            let mut state = state.borrow_mut();
+            state.enabled = true;
+            state.caller_profile_label = Some(label);
+        }
+        session
+            .verify_apparmor_unchanged_launch(std::process::id())
+            .unwrap();
+        session.state::<State>().borrow_mut().caller_profile_label =
+            Some("different-profile".into());
+        assert!(
+            session
+                .verify_apparmor_unchanged_launch(std::process::id())
+                .is_err()
+        );
+        assert!(!session.state::<State>().borrow().profile_verified);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn supported_kernel_release_matches_helper_policy() {
         for release in ["7.3.8", "7.3.8-custom", "7.3.8+local"] {
-            assert!(supported_release(release), "{release}");
+            assert!(reviewed_release(release), "{release}");
         }
         for release in ["7.3.7", "7.3.80", "7.3.8rc1", "", "x7.3.8"] {
-            assert!(!supported_release(release), "{release}");
+            assert!(!reviewed_release(release), "{release}");
         }
     }
 
@@ -1484,6 +1611,7 @@ mod tests {
             exit_ns: 11,
             operation: 1,
             flags: 0,
+            unqualified_return: false,
             values: [2u64 << 32, 0x204, 0, 0],
             audit_op: Some("open".into()),
             audit_name: Some("/tmp/example file".into()),

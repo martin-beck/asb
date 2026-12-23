@@ -107,6 +107,8 @@ fn isolated_flamegraph_missing_inputs_pipeline_failures_and_owned_timeout() {
             selected: &selected,
             tool_dir: Some(&tools),
             sudo_collectors: &mut sudo,
+            standalone: false,
+            standalone_options: &crate::collectors::StandaloneOptions::default(),
         };
         let error = ADAPTER.preflight(&mut context).unwrap_err();
         assert!(error.contains("flamegraph scripts are required"));

@@ -257,6 +257,8 @@ else: raise AssertionError('unrecognized fixture role')
             tool_dir: Some(&tools),
             sudo_collectors: &mut sudo,
             states: &mut states,
+            standalone: false,
+            standalone_options: &crate::collectors::StandaloneOptions::default(),
         };
         let observer = Observer::new();
         let result = ADAPTER.preflight(&mut context);

@@ -25,8 +25,9 @@
  * failed). This is not a callback-quiescence or capture-completeness proof.
  * RECEIPT: hook_id u16, status u8 (1 attached, 2 missing, 3 attach failed,
  * 4 load rejected), five zero bytes. Exactly 82 receipts follow READY.
- * Any non-attached status or nonzero first-five final integrity counters
- * invalidates evidence; the drain outcome is checked separately.
+ * Version 8 permits missing or failed receipts for partial observations;
+ * nonzero first-five integrity counters invalidate evidence, and the drain
+ * outcome is checked separately.
  * All events are monotonic entry/return pairs; no audit text timestamps.
  */
 #include <errno.h>
@@ -65,6 +66,7 @@ _Static_assert(sizeof(struct final) == 48 && sizeof(struct receipt) == 8, "wire 
 static volatile sig_atomic_t stopping;
 static uint64_t sequence, reader_errors;
 static unsigned libbpf_lines, attach_error_reports;
+static uint16_t wire_version = 7;
 /* Keep event framing buffered to avoid a write syscall per ring callback. */
 static unsigned char output_buffer[256 * 1024];
 static int libbpf_message(enum libbpf_print_level level, const char *format, va_list args)
@@ -90,7 +92,7 @@ static int emit_to(FILE *output, uint16_t kind, const void *body, uint32_t size)
 {
     uint64_t stamp = now();
     if (!stamp) return -1;
-    struct header h = { 0x41534c4cU, 7, kind, sizeof(h) + size, 0, ++sequence, stamp };
+    struct header h = { 0x41534c4cU, wire_version, kind, sizeof(h) + size, 0, ++sequence, stamp };
     return fwrite(&h, sizeof(h), 1, output) == 1 && (!size || fwrite(body, size, 1, output) == 1)
         && !ferror(output)
         ? 0 : -1;
@@ -311,20 +313,21 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
                 uint8_t status[APPARMOR_HOOK_COUNT + 1], struct instance *in,
                 struct reader *reader, bool boundary_enabled)
 {
-    if (!supported_release()) { fprintf(stderr, "apparmor-core: running kernel is not Linux 7.3.8\n"); return -1; }
+    bool reviewed = supported_release();
+    if (!reviewed) wire_version = 8;
     if (!apparmor_active()) { fprintf(stderr, "apparmor-core: AppArmor is not listed in active LSMs\n"); return -1; }
     struct btf *btf = btf__parse("/sys/kernel/btf/vmlinux", NULL);
     if (!btf || libbpf_get_error(btf)) {
         failure("parse kernel BTF", btf ? libbpf_get_error(btf) : -errno);
         return -1;
     }
-    status[0] = btf__find_by_name_kind(btf, "common_lsm_audit", BTF_KIND_FUNC) >= 0 ? 1 : 2;
+    status[0] = reviewed && btf__find_by_name_kind(btf, "common_lsm_audit", BTF_KIND_FUNC) >= 0 ? 1 : 2;
     for (size_t i = 0; i < APPARMOR_HOOK_COUNT; i++)
         status[i + 1] = btf__find_by_name_kind(btf, apparmor_hooks[i].function, BTF_KIND_FUNC) >= 0 ? 1 : 2;
     btf__free(btf);
     bool missing = false;
     for (size_t i = 0; i <= APPARMOR_HOOK_COUNT; i++) if (status[i] != 1) missing = true;
-    if (missing) {
+    if (missing && reviewed) {
         fprintf(stderr, "apparmor-core: required AppArmor BTF functions are absent; inspect missing-symbol receipts\n");
         mark(status, 1, 3); return -1;
     }
@@ -334,6 +337,13 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         in->obj = NULL; mark(status, 1, 4); return -1;
     }
     struct bpf_program *boundary = bpf_object__find_program_by_name(in->obj, "apparmor_boundary_marker");
+    if (!reviewed) {
+        struct bpf_program *audit = bpf_object__find_program_by_name(in->obj, "apparmor_audit");
+        struct bpf_program *audit_exit = bpf_object__find_program_by_name(in->obj, "apparmor_audit_exit");
+        if ((audit && bpf_program__set_autoload(audit, false)) || (audit_exit && bpf_program__set_autoload(audit_exit, false))) {
+            mark(status, 1, 4); return -1;
+        }
+    }
     if ((boundary_enabled && !boundary) ||
         (boundary && bpf_program__set_autoload(boundary, boundary_enabled))) {
         mark(status, 1, 4); return -1;
@@ -342,12 +352,14 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
     if (error) { failure("load BPF object", error); mark(status, 1, 4); return -1; }
     uint32_t zero = 0;
     uint64_t audit_pre = 0;
-    if (find_kernel_symbol("/proc/kallsyms", "audit_pre", &audit_pre)) {
+    if (reviewed && find_kernel_symbol("/proc/kallsyms", "audit_pre", &audit_pre)) {
         fprintf(stderr, "apparmor-core: AppArmor audit callback address unavailable or ambiguous\n");
         mark(status, 1, 3); return -1;
     }
+    uint64_t unqualified = !reviewed;
     if (map_update(in, "root_task", &zero, root) || map_update(in, "clock_hz", &zero, &hz)
         || map_update(in, "apparmor_audit_pre", &zero, &audit_pre)
+        || map_update(in, "unqualified_returns", &zero, &unqualified)
         || map_update(in, "admitted_tasks", &root->tgid, root)) {
         mark(status, 1, 3); return -1;
     }
@@ -355,11 +367,16 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         || attach_trace(in, "apparmor_task_exit")) {
         mark(status, 1, 3); return -1;
     }
-    if (attach_symbol(in, "apparmor_audit", "common_lsm_audit", 0, false)
-        || attach_symbol(in, "apparmor_audit_exit", "common_lsm_audit", 0, true)) status[0] = 3;
+    if (reviewed && (attach_symbol(in, "apparmor_audit", "common_lsm_audit", 0, false)
+        || attach_symbol(in, "apparmor_audit_exit", "common_lsm_audit", 0, true))) status[0] = 3;
     for (size_t i = 0; i < APPARMOR_HOOK_COUNT; i++) {
+        if (status[i + 1] != 1) continue;
+        size_t before = in->count;
         if (attach_symbol(in, "apparmor_enter", apparmor_hooks[i].function, i + 1, false)
-            || attach_symbol(in, "apparmor_exit", apparmor_hooks[i].function, i + 1, true)) status[i + 1] = 3;
+            || attach_symbol(in, "apparmor_exit", apparmor_hooks[i].function, i + 1, true)) {
+            while (in->count > before) bpf_link__destroy(in->links[--in->count]);
+            status[i + 1] = 3;
+        }
     }
     uint64_t actual = 0;
     if (start_ticks(pid, &actual) || actual != root->start_ticks) {
@@ -376,9 +393,13 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
     }
     unsigned failed_hooks = 0;
     for (size_t i = 0; i <= APPARMOR_HOOK_COUNT; i++) failed_hooks += status[i] != 1;
-    if (failed_hooks) {
+    if (failed_hooks && reviewed) {
         fprintf(stderr, "apparmor-core: %u of %u hook/audit attach receipts failed\n",
                 failed_hooks, APPARMOR_HOOK_COUNT + 1);
+        return -1;
+    }
+    if (!reviewed && failed_hooks == APPARMOR_HOOK_COUNT + 1) {
+        fprintf(stderr, "apparmor-core: no compatible AppArmor hooks could be attached\n");
         return -1;
     }
     return 0;
@@ -626,15 +647,17 @@ int main(int argc, char **argv)
         fprintf(stderr, "apparmor-core: profile asb-observe-complain is missing or not in complain mode\n");
         return 1;
     }
-    if (argc != 3 && argc != 5) { fprintf(stderr, "usage: apparmor-core OBJECT ROOT_TGID [--boundary-fd FD]\n"); return 2; }
+    bool unchanged_profile = argc >= 4 && !strcmp(argv[3], "--unchanged-profile");
+    int boundary_at = unchanged_profile ? 4 : 3;
+    if (argc != boundary_at && argc != boundary_at + 2) { fprintf(stderr, "usage: apparmor-core OBJECT ROOT_TGID [--unchanged-profile] [--boundary-fd FD]\n"); return 2; }
     struct boundary_channel boundary = { .fd = -1, .next = 1, .turn = 1 };
-    if (argc == 5 && (strcmp(argv[3], "--boundary-fd") || (boundary.fd = boundary_fd(argv[4])) < 0)) {
+    if (argc == boundary_at + 2 && (strcmp(argv[boundary_at], "--boundary-fd") || (boundary.fd = boundary_fd(argv[boundary_at + 1])) < 0)) {
         fprintf(stderr, "apparmor-core: boundary channel must be a connected Unix stream descriptor\n"); return 2;
     }
     if (boundary.fd >= 0 && boundary_peer_quiet(boundary.fd)) {
         fprintf(stderr, "apparmor-core: premature boundary input\n"); return 2;
     }
-    if (!complain_profile_loaded()) { fprintf(stderr, "apparmor-core: required complain profile missing\n"); return 1; }
+    if (!unchanged_profile && !complain_profile_loaded()) { fprintf(stderr, "apparmor-core: required complain profile missing\n"); return 1; }
     if (!initial_proc_context()) {
         fprintf(stderr, "apparmor-core: run the collector from the host PID namespace with zero reader time offsets; nested PID or nonzero time namespaces cannot establish root identity\n");
         return 1;

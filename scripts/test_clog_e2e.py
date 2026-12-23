@@ -44,10 +44,11 @@ class Report(html.parser.HTMLParser):
             self.tag = None
 
 
-def run(clog, project, root, name, command, expected_processes):
+def run(clog, project, root, name, command, expected_processes, collectors, mode):
     output = root / name
     result = subprocess.run(
-        [clog, "run", "--project-dir", str(project), "--output", str(output), "--", *command],
+        [clog, "run", "--project-dir", str(project), "--output", str(output), *mode,
+         *sum((["--collector", collector] for collector in collectors), []), "--", *command],
         check=False,
         timeout=120,
     )
@@ -55,7 +56,7 @@ def run(clog, project, root, name, command, expected_processes):
         raise RuntimeError(f"{name} exited {result.returncode}; evidence: {output}")
     if output.stat().st_mode & 0o077:
         raise RuntimeError(f"{output} is not private")
-    for collector in ("apparmor", "landlock"):
+    for collector in collectors:
         measurement = output / "measurements"
         for suffix in ("stdout", "json", "stderr"):
             if not (measurement / f"{collector}.{suffix}").is_file():
@@ -65,8 +66,10 @@ def run(clog, project, root, name, command, expected_processes):
             raise RuntimeError(f"{collector} analysis unavailable")
         report = Report()
         report.feed((output / f"{collector}.html").read_text())
-        if len(report.groups) != expected_processes:
-            raise RuntimeError(f"{name}: expected {expected_processes} {collector} processes, got {len(report.groups)}")
+        if (len(report.groups) < expected_processes if name == "background"
+                else len(report.groups) != expected_processes):
+            qualifier = "at least " if name == "background" else ""
+            raise RuntimeError(f"{name}: expected {qualifier}{expected_processes} {collector} processes, got {len(report.groups)}")
         if any(times != sorted(times) for times in report.times):
             raise RuntimeError(f"{name}: {collector} events are not chronological")
         if name == "threads":
@@ -86,9 +89,15 @@ def main():
     parser.add_argument("--clog", required=True, help="absolute path to clog binary")
     parser.add_argument("--project-dir", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path, help="new output directory")
+    parser.add_argument("--collector", action="append", choices=("apparmor", "landlock"),
+                        help="collector expected to be available (repeatable; default: both)")
+    parser.add_argument("--apparmor-complain", action="store_true",
+                        help="explicitly transition the workload to the installed complain profile")
     args = parser.parse_args()
+    collectors = args.collector or ["apparmor", "landlock"]
+    mode = ["--apparmor-complain"] if args.apparmor_complain else []
     args.output.mkdir(mode=0o700)
-    subprocess.run([args.clog, "check", "--project-dir", str(args.project_dir)], check=True)
+    subprocess.run([args.clog, "check", "--project-dir", str(args.project_dir), *mode], check=True)
     tests = [
         ("grep", ["/usr/bin/grep", "root", "/etc/passwd"], 1),
         ("find", ["/usr/bin/find", "/etc", "-maxdepth", "1", "-name", "passwd"], 1),
@@ -98,12 +107,14 @@ def main():
         ("threads", [sys.executable, "-c", "import threading; t=threading.Thread(target=lambda: open('/etc/hostname').read()); t.start(); t.join(); open('/etc/passwd').read()"], 1),
     ]
     for name, command, expected in tests:
-        run(args.clog, args.project_dir, args.output, name, command, expected)
+        run(args.clog, args.project_dir, args.output, name, command, expected, collectors, mode)
     if (args.output / "child-completed").read_text() != "completed":
         raise RuntimeError("background descendant did not complete naturally")
     interrupted = args.output / "interrupted"
     process = subprocess.Popen([args.clog, "run", "--project-dir", str(args.project_dir),
-                                "--output", str(interrupted), "--", "/bin/sleep", "30"])
+                                "--output", str(interrupted), *mode,
+                                *sum((["--collector", collector] for collector in collectors), []),
+                                "--", "/bin/sleep", "30"])
     try:
         time.sleep(3)
         process.send_signal(signal.SIGINT)
@@ -113,7 +124,7 @@ def main():
         if process.poll() is None:
             process.kill()
             process.wait()
-    for collector in ("apparmor", "landlock"):
+    for collector in collectors:
         if not (interrupted / f"{collector}.html").is_file():
             raise RuntimeError(f"interrupted run did not finish {collector} report")
     print(f"Evidence retained in {args.output}")

@@ -2,8 +2,14 @@
 
 ## Claim and scope
 
-The AppArmor collector observes calls into AppArmor hook functions and bounded
-audit attempts on a kernel with the AppArmor LSM active. The agent runs under
+The AppArmor collector observes calls into AppArmor hook functions and, on a
+qualified kernel, bounded audit attempts with the AppArmor LSM active. Standalone
+Clog requests no profile change by default and checks that its launcher label
+matches its caller; ordinary host policy may still change the label at target
+exec. The Clog option
+`--apparmor-complain` explicitly requests the profile transition described
+below. ASB benchmark collection uses this profile transition by default.
+The agent runs under
 the separately loaded `asb-observe-complain` profile, which inherits across
 executable launches. The collector does not load or replace a system profile;
 an administrator must inspect and load the profile installed with
@@ -28,14 +34,22 @@ A hook call is not
 necessarily a permission check; a return is not the whole syscall result.
 Observed work cannot establish requirements for future unobserved agent actions.
 
-The supported kernel is pinned to Linux 7.3.8. The source-derived inventory
+The reviewed kernel is Linux 7.3.8. The source-derived inventory
 enumerates every AppArmor LSM registration in that release, including hooks
 which are administrative or do not make a permission decision. The collector
 requires every listed function probe to receipt as attached, or marks the capture
-incomplete. Runtime checks require release 7.3.8 and an active AppArmor LSM;
+incomplete on that release. Runtime checks require an active AppArmor LSM;
 this does not cryptographically attest the running kernel's source/build. A
 generic security dispatcher cannot substitute for an
 AppArmor-specific result: other LSMs can deny the same request.
+
+For standalone Clog on other kernels, the helper attempts only symbols present from the 7.3.8
+inventory and emits individual attachment receipts. The inventory and hook
+signatures are not qualified for those kernels: reports identify partial
+coverage and do not publish return values, audit details, or rule candidates.
+The helper still requires suitable BTF, BPF and tracing facilities; some older
+kernels cannot run it. An attached symbol is not proof of an active LSM hook.
+Benchmark collection remains restricted to the reviewed kernel.
 
 ## Capture and attribution
 
@@ -74,9 +88,10 @@ claim that the later turn caused their work.
 
 ## Completeness receipt
 
-The attached-symbol stream is accepted only when the active LSM, release,
-expected hook inventory, every attachment, root task and descendants, clock
-proof, and final drain are verified. A stronger claim of complete hook coverage
+On the reviewed release, the attached-symbol stream requires the expected
+inventory and every attachment. On other releases it records a partial set of
+successfully attached symbols. Neither mode proves a final callback-quiescence
+boundary. A stronger claim of complete hook coverage
 would additionally require proof of actual LSM registration and object-context
 provenance; this implementation does not supply that proof. Nonzero ring drops, missing entry/exit pairs,
 correlation overflow, task-lifecycle gaps, truncation or an unsupported hook

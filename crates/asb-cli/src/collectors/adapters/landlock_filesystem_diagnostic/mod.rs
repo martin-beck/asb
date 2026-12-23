@@ -96,20 +96,33 @@ pub(crate) fn visit_pages(
 }
 
 /// Reconcile diagnostic turn links with the separately retained text capture.
+#[cfg(test)]
+fn verify_diagnostic_sources_from_files(
+    directory: &Path,
+    document: &serde_json::Value,
+) -> Result<(), String> {
+    let documents = crate::compare::read_evidence_snapshots(
+        directory,
+        &[
+            ("agent-turns", 1024 * 1024),
+            ("execution-window", 1024 * 1024),
+            ("landlock-filesystem-diagnostic-analysis", 16 * 1024 * 1024),
+        ],
+    )?;
+    verify_diagnostic_sources(directory, document, &documents)
+}
+
 pub(crate) fn verify_diagnostic_sources(
     directory: &Path,
     document: &serde_json::Value,
+    documents: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<(), String> {
     let events = document["collectors"]["landlock-filesystem-diagnostic"]["events"]
         .as_array()
         .ok_or("diagnostic turn events missing")?;
-    let analysis: serde_json::Value =
-        serde_json::from_slice(&crate::compare::read_apparmor_evidence(
-            directory,
-            "landlock-filesystem-diagnostic-analysis.json",
-            16 * 1024 * 1024,
-        )?)
-        .map_err(|error| error.to_string())?;
+    let analysis = documents
+        .get("landlock-filesystem-diagnostic-analysis")
+        .ok_or("diagnostic analysis missing")?;
     let hooks = analysis["coverage"]["attached_hooks"]
         .as_array()
         .ok_or("diagnostic attached hooks missing")?;
@@ -147,15 +160,17 @@ pub(crate) fn verify_diagnostic_sources(
     let raw = std::str::from_utf8(&raw).map_err(|error| error.to_string())?;
     let parsed = decoder::parse(raw, &probes)?;
     let inventory = inventory::Inventory::bundled()?;
-    let boundaries: turns::Boundaries = serde_json::from_slice(
-        &crate::compare::read_apparmor_evidence(directory, "agent-turns.json", 1024 * 1024)?,
+    let boundaries: turns::Boundaries = serde_json::from_value(
+        documents
+            .get("agent-turns")
+            .ok_or("diagnostic turn boundaries missing")?
+            .clone(),
     )
     .map_err(|error| error.to_string())?;
     boundaries.validate(Some(boundaries.total_turns))?;
-    let execution: serde_json::Value = serde_json::from_slice(
-        &crate::compare::read_apparmor_evidence(directory, "execution-window.json", 1024 * 1024)?,
-    )
-    .map_err(|error| format!("invalid diagnostic independent clock witness: {error}"))?;
+    let execution = documents
+        .get("execution-window")
+        .ok_or("diagnostic independent clock witness missing")?;
     let expected = serde_json::json!({
         "boot_domain": boundaries.kernel_monotonic_boot_domain,
         "offset_seconds": boundaries.kernel_monotonic_offset_seconds,
@@ -262,7 +277,11 @@ impl CollectorAdapter for LandlockCoreCollector {
             event["classification"].as_str().unwrap_or("unavailable"),
         )
     }
-    fn standalone_check(&self, tools: Option<&Path>) -> Option<Result<(), String>> {
+    fn standalone_check(
+        &self,
+        tools: Option<&Path>,
+        _: &crate::collectors::StandaloneOptions,
+    ) -> Option<Result<(), String>> {
         Some((|| {
             if !cfg!(target_os = "linux") {
                 return Err("use a supported Linux host".into());
@@ -1694,7 +1713,27 @@ mod disabled_turn_tests {
             .unwrap()
             .unwrap();
         let mut document = serde_json::json!({"clock_domain":clock.domain,"collectors":{"landlock-filesystem-diagnostic":{"source_evidence":{"clock_domain":clock.domain},"events":[event]}}});
-        verify_diagnostic_sources(&root, &document).unwrap();
+        verify_diagnostic_sources_from_files(&root, &document).unwrap();
+        let snapshots = crate::compare::read_evidence_snapshots(
+            &root,
+            &[
+                ("agent-turns", 1024 * 1024),
+                ("execution-window", 1024 * 1024),
+                ("landlock-filesystem-diagnostic-analysis", 16 * 1024 * 1024),
+            ],
+        )
+        .unwrap();
+        for name in [
+            "agent-turns",
+            "execution-window",
+            "landlock-filesystem-diagnostic-analysis",
+        ] {
+            let path = root.join(format!("{name}.json"));
+            std::fs::write(&path, b"{}").unwrap();
+            verify_diagnostic_sources(&root, &document, &snapshots).unwrap();
+            assert!(verify_diagnostic_sources_from_files(&root, &document).is_err());
+            std::fs::write(&path, serde_json::to_vec(&snapshots[name]).unwrap()).unwrap();
+        }
         // Historical captures used the core collector name. New captures coexist
         // with core and the diagnostic source must win when both are present.
         let mut diagnostic =
@@ -1708,9 +1747,9 @@ mod disabled_turn_tests {
             .unwrap();
         diagnostic.freeze().unwrap();
         std::fs::write(root.join("landlock.stdout"), b"core binary capture\n").unwrap();
-        verify_diagnostic_sources(&root, &document).unwrap();
+        verify_diagnostic_sources_from_files(&root, &document).unwrap();
         std::fs::write(diagnostic.path(), b"invalid diagnostic\n").unwrap();
-        assert!(verify_diagnostic_sources(&root, &document).is_err());
+        assert!(verify_diagnostic_sources_from_files(&root, &document).is_err());
         std::fs::write(diagnostic.path(), raw).unwrap();
         // Production refuses more than MAX_INPUT_BYTES, even though its parser
         // alone can decode larger input. Verification enforces the same bound.
@@ -1720,7 +1759,7 @@ mod disabled_turn_tests {
             .unwrap()
             .set_len(crate::collectors::MAX_INPUT_BYTES + 1)
             .unwrap();
-        assert!(verify_diagnostic_sources(&root, &document).is_err());
+        assert!(verify_diagnostic_sources_from_files(&root, &document).is_err());
         let capture = crate::evidence::Capture::open(diagnostic.path()).unwrap();
         assert!(
             crate::collectors::read_complete_output(capture.reader().unwrap())
@@ -1733,7 +1772,7 @@ mod disabled_turn_tests {
             "phase_clock_begin": witness, "phase_clock_end": {"boot_domain":"b".repeat(64),"offset_seconds":1,"offset_nanos":0}
         })).unwrap()).unwrap();
         assert!(
-            verify_diagnostic_sources(&root, &document)
+            verify_diagnostic_sources_from_files(&root, &document)
                 .unwrap_err()
                 .contains("clock witness")
         );
@@ -1748,7 +1787,7 @@ mod disabled_turn_tests {
         let event = document["collectors"]["landlock-filesystem-diagnostic"]["events"][0].clone();
         document["collectors"]["landlock-filesystem-diagnostic"]["events"] = serde_json::json!([]);
         assert!(
-            verify_diagnostic_sources(&root, &document)
+            verify_diagnostic_sources_from_files(&root, &document)
                 .unwrap_err()
                 .contains("turn event missing")
         );
@@ -1756,7 +1795,7 @@ mod disabled_turn_tests {
             serde_json::json!([event]);
         document["collectors"]["landlock-filesystem-diagnostic"]["events"][0]["id"] =
             serde_json::json!(2);
-        assert!(verify_diagnostic_sources(&root, &document).is_err());
+        assert!(verify_diagnostic_sources_from_files(&root, &document).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

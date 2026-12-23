@@ -252,14 +252,32 @@ pub(crate) fn verify_report_details(
     analysis: &Value,
     turn_document: Option<&Value>,
 ) -> Result<&'static str, String> {
-    verify_report_details_and_qualification(directory, analysis, turn_document)
+    verify_report_details_and_qualification_from_files(directory, analysis, turn_document)
         .map(|result| result.status)
+}
+
+#[cfg(test)]
+fn verify_report_details_and_qualification_from_files(
+    directory: &Path,
+    analysis: &Value,
+    turn_document: Option<&Value>,
+) -> Result<ReportVerification, String> {
+    let documents = crate::compare::read_evidence_snapshots(
+        directory,
+        &[
+            ("agent-turns", 1024 * 1024),
+            ("execution-window", 1024 * 1024),
+            ("operation-events", 8 * 1024 * 1024),
+        ],
+    )?;
+    verify_report_details_and_qualification(directory, analysis, turn_document, &documents)
 }
 
 pub(crate) fn verify_report_details_and_qualification(
     directory: &Path,
     analysis: &Value,
     turn_document: Option<&Value>,
+    documents: &std::collections::BTreeMap<String, Value>,
 ) -> Result<ReportVerification, String> {
     let turn_document = turn_document.filter(|document| {
         document["status"] == "observed"
@@ -545,16 +563,8 @@ pub(crate) fn verify_report_details_and_qualification(
     {
         return Err("Landlock turn source classification differs from raw capture".into());
     }
-    let operation_path = directory.join("operation-events.json");
-    match std::fs::symlink_metadata(&operation_path) {
-        Ok(_) => {
-            let text = crate::compare::read_apparmor_evidence(
-                directory,
-                "operation-events.json",
-                8 * 1024 * 1024,
-            )?;
-            let operations: Value = serde_json::from_slice(&text)
-                .map_err(|error| format!("invalid operation evidence: {error}"))?;
+    match documents.get("operation-events") {
+        Some(operations) => {
             if let Some(map) = operations.get("observed_source_classification") {
                 let map = map
                     .as_object()
@@ -576,15 +586,9 @@ pub(crate) fn verify_report_details_and_qualification(
                 return Err("Landlock operation source classification is missing".into());
             }
         }
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound && turn_classification.is_none() => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        None if turn_classification.is_none() => {}
+        None => {
             return Err("Landlock operation source classification is missing".into());
-        }
-        Err(error) => {
-            return Err(format!(
-                "cannot inspect operation source classification: {error}"
-            ));
         }
     }
     let unavailable = || {
@@ -602,13 +606,10 @@ pub(crate) fn verify_report_details_and_qualification(
             turn_clock_reconciled: false,
         })
     };
-    match std::fs::symlink_metadata(directory.join("agent-turns.json")) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return unavailable(),
-        Err(error) => return Err(format!("cannot inspect Landlock turn boundaries: {error}")),
-        Ok(_) => {}
-    }
-    let text = crate::compare::read_apparmor_evidence(directory, "agent-turns.json", 1024 * 1024)?;
-    let boundaries: Boundaries = serde_json::from_slice(&text)
+    let Some(boundaries) = documents.get("agent-turns") else {
+        return unavailable();
+    };
+    let boundaries: Boundaries = serde_json::from_value(boundaries.clone())
         .map_err(|error| format!("invalid Landlock turn boundaries: {error}"))?;
     boundaries.validate(Some(boundaries.total_turns))?;
     let (Some(seconds), Some(nanos), Some(_)) = (
@@ -621,21 +622,9 @@ pub(crate) fn verify_report_details_and_qualification(
     let clock =
         KernelMonotonicClock::from_recorded_domain(boundaries.clock_domain.clone(), seconds, nanos)
             .ok_or("Landlock turn clock offset invalid")?;
-    match std::fs::symlink_metadata(directory.join("execution-window.json")) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return unavailable();
-        }
-        Err(error) => {
-            return Err(format!(
-                "cannot inspect Landlock execution clock witness: {error}"
-            ));
-        }
-        Ok(_) => {}
-    }
-    let text =
-        crate::compare::read_apparmor_evidence(directory, "execution-window.json", 1024 * 1024)?;
-    let execution: Value = serde_json::from_slice(&text)
-        .map_err(|error| format!("invalid Landlock independent clock witness: {error}"))?;
+    let Some(execution) = documents.get("execution-window") else {
+        return unavailable();
+    };
     let witness = json!({"boot_domain":boundaries.kernel_monotonic_boot_domain,
         "offset_seconds":boundaries.kernel_monotonic_offset_seconds,
         "offset_nanos":boundaries.kernel_monotonic_offset_nanos});
@@ -647,9 +636,8 @@ pub(crate) fn verify_report_details_and_qualification(
             "Landlock turn clock does not match independent execution clock witnesses".into(),
         );
     }
-    let controller = turns::controller_execution_envelope_from_document(&execution, &boundaries);
-    let envelope =
-        turns::recorded_attribution_envelope(&execution, &boundaries, controller.clone());
+    let controller = turns::controller_execution_envelope_from_document(execution, &boundaries);
+    let envelope = turns::recorded_attribution_envelope(execution, &boundaries, controller.clone());
     let phase = boundaries.with_edge_attribution_envelope(envelope.clone());
     phase.validate(Some(boundaries.total_turns))?;
     let phase_collectors = document["phase_enrichment_applies_to"]
@@ -806,20 +794,11 @@ pub(crate) fn verify_report_details_and_qualification(
     {
         return Err("Landlock event coverage differs from verified raw event partition".into());
     }
-    let operation_path = directory.join("operation-events.json");
-    let operation_present = match std::fs::symlink_metadata(&operation_path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(format!("cannot inspect operation evidence: {error}")),
-    };
-    if collector.get("event_pages").is_some() || operation_present {
-        let text = crate::compare::read_apparmor_evidence(
-            directory,
-            "operation-events.json",
-            8 * 1024 * 1024,
-        )?;
-        let operations: Value = serde_json::from_slice(&text).map_err(|error| error.to_string())?;
-        let provenance = turns::observed_provenance_version(&operations)?;
+    if collector.get("event_pages").is_some() || documents.contains_key("operation-events") {
+        let operations = documents
+            .get("operation-events")
+            .ok_or("Landlock operation evidence missing")?;
+        let provenance = turns::observed_provenance_version(operations)?;
         if !provenance
             && (collector.get("event_pages").is_none() || operations["status"] == "unavailable")
         {
@@ -1158,7 +1137,8 @@ mod tests {
         .unwrap();
 
         let historical =
-            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+            verify_report_details_and_qualification_from_files(&root, &analysis, Some(&document))
+                .unwrap();
         assert_eq!(historical.status, "operation-classifier-unverifiable");
         assert!(!historical.classification_complete);
         assert!(!historical.classification_reconciled);
@@ -1175,7 +1155,8 @@ mod tests {
         fs::write(root.join("operation-events.json"),
             json!({"status":"unavailable","observed_source_classification":{"landlock":incomplete}}).to_string()).unwrap();
         let current =
-            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+            verify_report_details_and_qualification_from_files(&root, &analysis, Some(&document))
+                .unwrap();
         assert_eq!(current.status, "operation-classifier-unverifiable");
         assert!(!current.classification_complete);
         assert!(current.classification_reconciled);
@@ -1761,13 +1742,15 @@ mod tests {
             .remove("process_start_boottime_ns");
         document["collectors"]["landlock"]["events"] = json!([turn.clone()]);
         let verified =
-            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+            verify_report_details_and_qualification_from_files(&root, &analysis, Some(&document))
+                .unwrap();
         assert_eq!(verified.status, "sigio-classifier-unverifiable");
         assert!(!verified.classification_complete);
         assert!(!verified.classification_reconciled);
         assert!(!verified.raw_capture_bound);
         assert!(verified.turn_clock_reconciled);
-        let no_turn = verify_report_details_and_qualification(&root, &analysis, None).unwrap();
+        let no_turn =
+            verify_report_details_and_qualification_from_files(&root, &analysis, None).unwrap();
         assert!(!no_turn.turn_clock_reconciled);
         analysis["schema_version"] = json!(2);
         analysis["raw_capture_sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
@@ -1775,7 +1758,8 @@ mod tests {
         no_witness["phase_clock_begin"] = Value::Null;
         fs::write(root.join("execution-window.json"), no_witness.to_string()).unwrap();
         let no_clock =
-            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+            verify_report_details_and_qualification_from_files(&root, &analysis, Some(&document))
+                .unwrap();
         assert!(
             no_clock.raw_capture_bound
                 && !no_clock.turn_clock_reconciled
@@ -1830,7 +1814,8 @@ mod tests {
         .unwrap();
         fs::write(root.join("operation-events.json"), json!({"observed_operation_pages":operations,"observed_collector_order":["landlock"],"observed_operations":[]}).to_string()).unwrap();
         let verified =
-            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+            verify_report_details_and_qualification_from_files(&root, &analysis, Some(&document))
+                .unwrap();
         assert_eq!(verified.status, "sigio-classifier-unverifiable");
         assert!(!verified.classification_complete);
         assert!(!verified.classification_reconciled);
@@ -1908,7 +1893,8 @@ mod tests {
         fs::write(root.join("operation-events.json"),
             json!({"schema_version":1,"status":"unavailable","reason":"operation evidence exceeds the document byte limit"}).to_string()).unwrap();
         let fallback =
-            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+            verify_report_details_and_qualification_from_files(&root, &analysis, Some(&document))
+                .unwrap();
         assert!(fallback.raw_capture_bound && fallback.turn_clock_reconciled);
         assert!(!fallback.classification_reconciled);
         fs::remove_dir_all(root).unwrap();
@@ -1924,6 +1910,7 @@ mod tests {
         .unwrap();
         let (bytes, mut analysis, boundaries, execution, mut document) = fixture();
         analysis["schema_version"] = json!(2);
+        analysis["collector"] = json!("landlock");
         analysis["raw_capture_sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
         document["landlock_turn_attribution"] = json!("raw-logical-v1");
         document["phase_enrichment_applies_to"] = json!([]);
@@ -1942,6 +1929,33 @@ mod tests {
         fs::write(root.join("landlock-analysis.json"), analysis.to_string()).unwrap();
         crate::compare::test_validate_collector_sources(&root).unwrap();
 
+        for (name, original) in [
+            ("agent-turns", &boundaries),
+            ("execution-window", &execution),
+            ("operation-events", &operations),
+        ] {
+            let path = root.join(format!("{name}.json"));
+            let documents = crate::compare::test_load_collectors_after_replacement(&root, || {
+                fs::write(&path, b"{}").unwrap();
+            })
+            .unwrap();
+            assert_eq!(documents[name], *original);
+            assert_eq!(
+                documents["landlock-raw-verification"]["turn_clock_reconciled"],
+                true
+            );
+            fs::write(&path, original.to_string()).unwrap();
+        }
+        let mut forged = operations.clone();
+        forged["observed_operations"][0]["source"]["event_id"] = json!(999);
+        fs::write(root.join("operation-events.json"), forged.to_string()).unwrap();
+        assert!(
+            crate::compare::test_load_collectors_after_replacement(&root, || {
+                fs::write(root.join("operation-events.json"), operations.to_string()).unwrap();
+            })
+            .is_err()
+        );
+
         let mut legacy = analysis.clone();
         legacy["schema_version"] = json!(1);
         legacy.as_object_mut().unwrap().remove("raw_capture_sha256");
@@ -1958,7 +1972,8 @@ mod tests {
         .unwrap();
         crate::compare::test_validate_collector_sources(&root).unwrap();
         let report =
-            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+            verify_report_details_and_qualification_from_files(&root, &analysis, Some(&document))
+                .unwrap();
         assert!(report.raw_capture_bound);
         assert!(!report.turn_clock_reconciled);
         fs::write(
@@ -1984,6 +1999,50 @@ mod tests {
         ] {
             fs::copy(root.join(name), measurement_dir.join(name)).unwrap();
         }
+        fs::write(
+            measurement_dir.join("execution-window.json"),
+            execution.to_string(),
+        )
+        .unwrap();
+        let stage = root.join("landlock-snapshot-render");
+        fs::create_dir(&stage).unwrap();
+        crate::compare::test_render_report_after_replacement(
+            &root.join("sweep.toml"),
+            &stage,
+            || {
+                fs::write(measurement_dir.join("agent-turns.json"), b"{}").unwrap();
+                fs::write(measurement_dir.join("execution-window.json"), b"{}").unwrap();
+                fs::write(measurement_dir.join("operation-events.json"), b"{}").unwrap();
+            },
+        )
+        .unwrap();
+        let attribution: Value = serde_json::from_slice(
+            &fs::read(stage.join("landlock-candidate-0-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(attribution["context_available"], true);
+        assert_eq!(attribution["events"], 1);
+        assert_eq!(attribution["phases"]["turn"], 1);
+        assert!(
+            fs::read_to_string(stage.join("landlock-analysis-report.html"))
+                .unwrap()
+                .contains("landlock")
+        );
+        fs::write(
+            measurement_dir.join("agent-turns.json"),
+            boundaries.to_string(),
+        )
+        .unwrap();
+        fs::write(
+            measurement_dir.join("execution-window.json"),
+            missing_clock.to_string(),
+        )
+        .unwrap();
+        fs::write(
+            measurement_dir.join("operation-events.json"),
+            operations.to_string(),
+        )
+        .unwrap();
         crate::compare::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
         let rendered =
             fs::read_to_string(root.join("results/sweep-comparison/agent-turn-report.html"))
@@ -2155,7 +2214,8 @@ mod tests {
         fs::write(root.join("landlock-analysis.json"), analysis.to_string()).unwrap();
         crate::compare::test_validate_collector_sources(&root).unwrap();
         let verification =
-            verify_report_details_and_qualification(&root, &analysis, Some(&document)).unwrap();
+            verify_report_details_and_qualification_from_files(&root, &analysis, Some(&document))
+                .unwrap();
         assert!(verification.raw_capture_bound && verification.turn_clock_reconciled);
         fs::write(
             root.join("0.toml"),
