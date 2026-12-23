@@ -95,6 +95,56 @@ static void failure(const char *stage, int error)
 }
 static void halt(int signum) { (void)signum; stopping = 1; }
 static uint64_t now(void) { struct timespec ts; return clock_gettime(CLOCK_MONOTONIC, &ts) ? 0 : (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec; }
+static void settlement_diagnostic(const char *format, ...)
+{
+    char message[512];
+    va_list args;
+    va_start(args, format);
+    int length = vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    if (length <= 0) return;
+    if ((size_t)length >= sizeof(message)) length = sizeof(message) - 1;
+    struct stat status;
+    if (fstat(STDERR_FILENO, &status)) return;
+    if (S_ISSOCK(status.st_mode)) {
+        (void)send(STDERR_FILENO, message, (size_t)length, MSG_DONTWAIT | MSG_NOSIGNAL);
+        return;
+    }
+    if (S_ISREG(status.st_mode)) {
+        /* Regular-file writes may block; SIGXFSZ must not replace the receipt. */
+        sigset_t blocked, previous, pending;
+        sigemptyset(&blocked); sigaddset(&blocked, SIGXFSZ);
+        if (sigprocmask(SIG_BLOCK, &blocked, &previous)) return;
+        bool was_pending = sigpending(&pending) == 0 && sigismember(&pending, SIGXFSZ) == 1;
+        ssize_t result = write(STDERR_FILENO, message, (size_t)length);
+        int write_error = errno;
+        if (result < 0 && write_error == EFBIG && !was_pending) {
+            struct timespec zero = {};
+            (void)sigtimedwait(&blocked, NULL, &zero);
+        }
+        (void)sigprocmask(SIG_SETMASK, &previous, NULL);
+        return;
+    }
+    /* Reopening arbitrary devices can create a different device instance. */
+    if (!S_ISFIFO(status.st_mode)) return;
+    char path[64];
+    if (snprintf(path, sizeof(path), "/proc/self/fd/%d", STDERR_FILENO) >= (int)sizeof(path)) return;
+    sigset_t blocked, previous, pending;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    if (sigprocmask(SIG_BLOCK, &blocked, &previous)) return;
+    int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) { (void)sigprocmask(SIG_SETMASK, &previous, NULL); return; }
+    bool was_pending = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1;
+    ssize_t result = write(fd, message, (size_t)length);
+    int write_error = errno;
+    if (result < 0 && write_error == EPIPE && !was_pending) {
+        struct timespec zero = {};
+        (void)sigtimedwait(&blocked, NULL, &zero);
+    }
+    (void)sigprocmask(SIG_SETMASK, &previous, NULL);
+    close(fd);
+}
 static int emit_to(FILE *output, uint16_t kind, const void *body, uint32_t size)
 {
     uint64_t stamp = now();
@@ -146,25 +196,32 @@ static int receive(void *context, void *data, size_t size)
 static int start_ticks(const char *pid, uint64_t *value)
 {
     char path[64], line[4096], *save = NULL;
-    if (snprintf(path, sizeof(path), "/proc/%s/stat", pid) >= (int)sizeof(path)) return -1;
+    if (snprintf(path, sizeof(path), "/proc/%s/stat", pid) >= (int)sizeof(path)) { errno = ENAMETOOLONG; return -1; }
     FILE *f = fopen(path, "re");
     if (!f) return -1;
+    errno = 0;
     size_t length = fread(line, 1, sizeof(line) - 1, f);
     bool complete = !ferror(f) && feof(f);
+    int saved_error = ferror(f) ? (errno ? errno : EIO) : (complete ? 0 : EOVERFLOW);
     fclose(f);
-    if (!complete) return -1;
+    if (!complete) { errno = saved_error; return -1; }
     line[length] = '\0';
     char *cursor = strrchr(line, ')');
-    if (!cursor) return -1;
+    if (!cursor) { errno = EINVAL; return -1; }
     for (unsigned field = 3; field <= 22; field++) {
         char *token = strtok_r(field == 3 ? cursor + 1 : NULL, " \t\n", &save);
-        if (!token) return -1;
+        if (!token) { errno = EINVAL; return -1; }
         if (field == 22) {
             char *end = NULL;
+            if (*token < '0' || *token > '9') { errno = EINVAL; return -1; }
+            errno = 0;
             *value = strtoull(token, &end, 10);
-            return *value && end && !*end ? 0 : -1;
+            if (!errno && *value && end && !*end) return 0;
+            if (!errno) errno = EINVAL;
+            return -1;
         }
     }
+    errno = EINVAL;
     return -1;
 }
 
@@ -439,30 +496,57 @@ static uint64_t count_entries(struct bpf_map *map)
     }
     return error == -ENOENT ? count : UINT64_MAX;
 }
-static bool live_admitted_task(uint32_t tid, const struct lifetime *admitted)
+struct admitted_observation {
+    const char *stage;
+    int error;
+    uint32_t observed_tid, observed_tgid;
+    uint64_t before_ticks, after_ticks;
+    char state;
+};
+static bool live_admitted_task(uint32_t tid, const struct lifetime *admitted,
+                               struct admitted_observation *detail)
 {
     char pid[16], path[64], line[256];
     uint64_t before = 0, after = 0;
     unsigned observed_tid = 0, observed_tgid = 0;
     bool have_tid = false, have_tgid = false, live = false;
+    *detail = (struct admitted_observation){ .stage = "stat-before" };
     snprintf(pid, sizeof(pid), "%u", tid);
-    if (start_ticks(pid, &before) || before != admitted->start_ticks) return false;
-    if (snprintf(path, sizeof(path), "/proc/%u/status", tid) >= (int)sizeof(path)) return false;
+    if (start_ticks(pid, &before)) { detail->error = errno; return false; }
+    detail->before_ticks = before;
+    if (before != admitted->start_ticks) { detail->stage = "start-mismatch"; return false; }
+    detail->stage = "status-path";
+    if (snprintf(path, sizeof(path), "/proc/%u/status", tid) >= (int)sizeof(path)) { detail->error = ENAMETOOLONG; return false; }
+    detail->stage = "status-open";
     FILE *f = fopen(path, "re");
-    if (!f) return false;
+    if (!f) { detail->error = errno; return false; }
+    errno = 0;
     while (fgets(line, sizeof(line), f)) {
         if (!strncmp(line, "Tgid:", 5)) have_tgid = sscanf(line + 5, "%u", &observed_tgid) == 1;
         else if (!strncmp(line, "Pid:", 4)) have_tid = sscanf(line + 4, "%u", &observed_tid) == 1;
         else if (!strncmp(line, "State:", 6)) {
             char state = 0;
-            if (sscanf(line + 6, " %c", &state) == 1) live = state != 'Z' && state != 'X' && state != 'x';
+            if (sscanf(line + 6, " %c", &state) == 1) {
+                detail->state = state;
+                live = state != 'Z' && state != 'X' && state != 'x';
+            }
         }
     }
     bool complete = !ferror(f);
+    int read_error = complete ? 0 : (errno ? errno : EIO);
     fclose(f);
-    return complete && have_tid && have_tgid && live && observed_tid == tid
-        && observed_tgid == admitted->tgid && !start_ticks(pid, &after)
-        && after == before;
+    detail->observed_tid = observed_tid; detail->observed_tgid = observed_tgid;
+    detail->stage = "status-read";
+    if (!complete) { detail->error = read_error; return false; }
+    detail->stage = "status-fields";
+    if (!have_tid || !have_tgid || !live) return false;
+    detail->stage = "identity";
+    if (observed_tid != tid || observed_tgid != admitted->tgid) return false;
+    detail->stage = "stat-after";
+    if (start_ticks(pid, &after)) { detail->error = errno; return false; }
+    detail->after_ticks = after;
+    detail->stage = "start-changed";
+    return after == before;
 }
 static uint64_t admitted_remainder(struct instance *in)
 {
@@ -471,17 +555,27 @@ static uint64_t admitted_remainder(struct instance *in)
     uint32_t previous = 0, next = 0;
     bool has_previous = false;
     uint64_t gaps = 0;
+    uint64_t diagnostics = 0;
     int error;
     while ((error = bpf_map_get_next_key(bpf_map__fd(map), has_previous ? &previous : NULL, &next)) == 0) {
         struct lifetime admitted = {};
-        if (bpf_map_lookup_elem(bpf_map__fd(map), &next, &admitted)
-            || !live_admitted_task(next, &admitted)) {
+        struct admitted_observation detail = { .stage = "map-lookup" };
+        int lookup = bpf_map_lookup_elem(bpf_map__fd(map), &next, &admitted);
+        int lookup_error = lookup ? errno : 0;
+        if (lookup || !live_admitted_task(next, &admitted, &detail)) {
             if (gaps == UINT64_MAX) return UINT64_MAX;
             gaps++;
+            if (diagnostics++ < 32) settlement_diagnostic(
+                "apparmor-core: residual_task tid=%u tgid=%u start_ticks=%llu stage=%s errno=%d observed_tid=%u observed_tgid=%u state=%u before_ticks=%llu after_ticks=%llu log_monotonic_ns=%llu\n",
+                next, admitted.tgid, (unsigned long long)admitted.start_ticks, detail.stage, lookup ? lookup_error : detail.error,
+                detail.observed_tid, detail.observed_tgid, (unsigned char)detail.state,
+                (unsigned long long)detail.before_ticks, (unsigned long long)detail.after_ticks,
+                (unsigned long long)now());
         }
         previous = next;
         has_previous = true;
     }
+    if (diagnostics > 32) settlement_diagnostic("apparmor-core: residual_task diagnostics_suppressed=%llu\n", (unsigned long long)(diagnostics - 32));
     return error == -ENOENT ? gaps : UINT64_MAX;
 }
 static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buffer *, int),
@@ -522,6 +616,7 @@ static struct final_v11 settle(struct instance *in)
         struct bpf_map *map = bpf_object__find_map_by_name(in->obj, "integrity");
         uint64_t drain_outcome = total.reserved;
         if (!map || bpf_map_lookup_elem(bpf_map__fd(map), &zero, &total)) reader_errors++;
+        else if (total.lifecycle_gaps) settlement_diagnostic("apparmor-core: bpf_lifecycle_gaps=%llu\n", (unsigned long long)total.lifecycle_gaps);
         map = bpf_object__find_map_by_name(in->obj, "correlation_causes");
         if (!map || bpf_map_lookup_elem(bpf_map__fd(map), &zero, &result.correlation_causes)) reader_errors++;
         map = bpf_object__find_map_by_name(in->obj, "depth_limit_hooks");
