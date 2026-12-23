@@ -130,12 +130,16 @@ static int read_start_ticks(const char *pid, uint64_t *value) {
   char path[64], line[4096], *cursor, *save = NULL;
   snprintf(path, sizeof(path), "/proc/%s/stat", pid);
   FILE *input = fopen(path, "re");
-  if (!input || !fgets(line, sizeof(line), input)) { if (input) fclose(input); return -1; }
+  if (!input) return -1;
+  size_t length = fread(line, 1, sizeof(line) - 1, input);
+  bool complete = !ferror(input) && feof(input);
   fclose(input);
+  if (!complete) return -1;
+  line[length] = '\0';
   cursor = strrchr(line, ')');
   if (!cursor || !*++cursor) return -1;
   for (unsigned field = 3; field <= 22; field++) {
-    char *token = strtok_r(field == 3 ? cursor : NULL, " ", &save);
+    char *token = strtok_r(field == 3 ? cursor : NULL, " \t\n", &save);
     if (!token) return -1;
     if (field == 22) {
       char *end = NULL;
@@ -345,6 +349,10 @@ static void mark_loaded_hooks(struct hook_state states[HOOK_COUNT], uint8_t stat
   for (size_t index = 0; index < HOOK_COUNT; index++)
     if (states[index].status == HOOK_ATTACHED) states[index].status = status;
 }
+static void mark_unattached_fallbacks(struct hook_state states[HOOK_COUNT]) {
+  for (size_t index = 0; index < FALLBACK_COUNT; index++)
+    if (states[27 + index].fallback == FALLBACK_ATTACHED) states[27 + index].fallback = FALLBACK_ATTACH_FAILED;
+}
 static int load(const char *path, const struct task_lifetime *root, const struct time_base *base,
   const struct mmap_minimum *minimum,
   struct reader *reader, struct hook_state states[HOOK_COUNT], struct instance *instance, bool boundary) {
@@ -378,27 +386,28 @@ static int load(const char *path, const struct task_lifetime *root, const struct
       if (available & (1U << index))
         states[27 + index].fallback = mask & (1U << index) ? FALLBACK_ATTACHED : FALLBACK_LOAD_FAILED;
     instance->object = bpf_object__open_file(path, NULL);
-    if (!instance->object || libbpf_get_error(instance->object)) { instance->object = NULL; mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1; }
+    if (!instance->object || libbpf_get_error(instance->object)) { instance->object = NULL; mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); mark_unattached_fallbacks(states); return -1; }
     struct bpf_map *integrity = bpf_object__find_map_by_name(instance->object, "integrity");
     if (!integrity || bpf_map__value_size(integrity) != sizeof(instance->receipt)) {
       fprintf(stderr, "landlock-core: incompatible integrity map; reinstall landlock-core\n");
       mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED);
+      mark_unattached_fallbacks(states);
       return -1;
     }
     if (!configure_autoload(instance->object, states, owner_tracking, boundary) && !bpf_object__load(instance->object)) break;
     bpf_object__close(instance->object);
     instance->object = NULL;
     unsigned next = fallback_next(available, mask, &size);
-    if (next == (1U << FALLBACK_COUNT)) { mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); return -1; }
+    if (next == (1U << FALLBACK_COUNT)) { mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); mark_unattached_fallbacks(states); return -1; }
     mask = next;
   }
-  if (seed(instance->object, root, base, minimum)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
+  if (seed(instance->object, root, base, minimum)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1; }
   const char *lifecycle[] = { "landlock_admit_fork", "landlock_admit_exec", "landlock_release_exit" };
   for (size_t index = 0; index < 3; index++)
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle[index]))) {
-      mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1;
+      mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1;
     }
-  if (live_attach_mode && seed_live_tasks(instance->object, root->tgid, root->start_ticks)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); return -1; }
+  if (live_attach_mode && seed_live_tasks(instance->object, root->tgid, root->start_ticks)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1; }
   if (owner_tracking) {
     size_t before = instance->links_count;
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_register")) ||

@@ -34,6 +34,7 @@ static int boundary_integrity_ok(struct instance *);
 #include <assert.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 
 static bool marker_fails, integrity_fails;
 static uint64_t requested_marker;
@@ -470,6 +471,12 @@ int main(void)
     snprintf(pid, sizeof(pid), "%u", (unsigned)child);
     struct lifetime admitted = { .tgid = (uint32_t)child };
     assert(start_ticks(pid, &admitted.start_ticks) == 0);
+    char old_name[16];
+    assert(prctl(PR_GET_NAME, old_name) == 0 && prctl(PR_SET_NAME, "asb\nfixture") == 0);
+    char self_pid[16]; uint64_t self_ticks = 0;
+    snprintf(self_pid, sizeof(self_pid), "%u", (unsigned)getpid());
+    assert(start_ticks(self_pid, &self_ticks) == 0 && self_ticks);
+    assert(prctl(PR_SET_NAME, old_name) == 0);
     assert(live_admitted_task((uint32_t)child, &admitted));
     struct lifetime stale = admitted;
     stale.start_ticks++;

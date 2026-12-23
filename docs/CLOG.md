@@ -29,10 +29,11 @@ admitted and its identity matches. This does not recover activity before the
 thread is admitted, or an unseeded process whose leader has not been admitted or
 has exited. Forks from tasks not yet admitted during the initial snapshot can
 be missed permanently. The identity checks use start ticks, which do not rule
-out same-tick PID reuse. This live snapshot races process creation,
-exit, and reparenting; a task can exit between snapshot validation and
-admission, leaving a stale admission. Activity before attachment is unavailable. Reports
-therefore mark capture as incomplete. In live-attach mode unmatched hook
+out same-tick PID reuse. Snapshot admission watches for exits and rejects
+ambiguous insertions, but relies on kernel exit flags and lifecycle probes;
+missed probes and PID reuse remain possible. The snapshot also races process
+creation and reparenting, and activity before attachment is unavailable.
+Reports therefore mark capture as incomplete. In live-attach mode unmatched hook
 returns are not counted, so a zero unmatched count does not establish
 correlation integrity. Each root's `attach-session.json` records its identity,
 stop reason, and generic snapshot and unmatched-return qualifications. Process

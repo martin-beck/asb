@@ -17,12 +17,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <dirent.h>
+
+#include "live_attach.h"
 
 struct lifetime { uint32_t tgid, pad; uint64_t ticks; };
 struct counts { uint64_t drops, correlation, unmatched, lifecycle, truncations, other; };
 static atomic_int ready, phase, first_done, second_done;
 static atomic_uint tid, child_pid;
+static atomic_uint watch_tid;
+static atomic_int watch_ready, watch_go;
 static int child_pipe[2];
+static uint64_t process_ticks(uint32_t pid);
 struct observations { FILE *raw; uint32_t parent, thread, child; uint64_t parent_ticks, thread_ticks, child_ticks, hz; uint16_t hook; unsigned thread_events, child_events, forks; };
 static uint64_t ns_ticks(uint64_t ns, uint64_t hz)
 {
@@ -98,6 +104,61 @@ static void *worker(void *unused)
     atomic_store(&second_done, 1);
     return NULL;
 }
+static void *watch_worker(void *unused)
+{
+    (void)unused;
+    atomic_store(&watch_tid, (unsigned)syscall(SYS_gettid));
+    atomic_store(&watch_ready, 1);
+    while (!atomic_load(&watch_go)) usleep(1000);
+    return NULL;
+}
+static int watch_exit_test(struct bpf_object *obj, uint32_t pid, uint64_t ticks)
+{
+    struct bpf_map *admitted = bpf_object__find_map_by_name(obj, "admitted_tasks");
+    struct bpf_map *watch = bpf_object__find_map_by_name(obj, "snapshot_watch");
+    (void)seed_live_tasks;
+    struct live_process process = { .pid = pid, .ticks = ticks };
+    for (int scenario = 0; scenario < 2; scenario++) {
+        atomic_store(&watch_ready, 0); atomic_store(&watch_go, 0); atomic_store(&watch_tid, 0);
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, watch_worker, NULL) || await(&watch_ready)) { fprintf(stderr, "watch: create %d\n", scenario); return -1; }
+        uint32_t tid = atomic_load(&watch_tid);
+        uint64_t thread_ticks = process_ticks(tid), state = 0;
+        struct lifetime identity = { .tgid = pid, .ticks = thread_ticks }, observed = {};
+        if (!thread_ticks || bpf_map_update_elem(bpf_map__fd(watch), &tid, &state, BPF_NOEXIST)) { fprintf(stderr, "watch: insert %d: %s\n", scenario, strerror(errno)); return -1; }
+        if (scenario && bpf_map_update_elem(bpf_map__fd(admitted), &tid, &identity, BPF_NOEXIST) &&
+            (errno != EEXIST || bpf_map_lookup_elem(bpf_map__fd(admitted), &tid, &observed) ||
+             observed.tgid != identity.tgid || observed.ticks != identity.ticks)) {
+            fprintf(stderr, "watch: admit %d: %s\n", scenario, strerror(errno)); return -1;
+        }
+        atomic_store(&watch_go, 1);
+        if (pthread_join(thread, NULL)) return -1;
+        if (bpf_map_lookup_elem(bpf_map__fd(watch), &tid, &state) || state != 1) { fprintf(stderr, "watch: state %d=%llu\n", scenario, (unsigned long long)state); return -1; }
+        if (!scenario && live_seed_candidate(admitted, watch, &process, tid, thread_ticks) != -1) return -1;
+        if (scenario && (!bpf_map_lookup_elem(bpf_map__fd(admitted), &tid, &observed) || errno != ENOENT)) { fprintf(stderr, "watch: cleanup %d: %s\n", scenario, strerror(errno)); return -1; }
+        if (!scenario && bpf_map_delete_elem(bpf_map__fd(admitted), &tid)) return -1;
+        if (bpf_map_delete_elem(bpf_map__fd(watch), &tid)) return -1;
+    }
+    atomic_store(&watch_ready, 0); atomic_store(&watch_go, 0); atomic_store(&watch_tid, 0);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, watch_worker, NULL) || await(&watch_ready)) return -1;
+    uint32_t tid = atomic_load(&watch_tid);
+    uint64_t thread_ticks = process_ticks(tid), state = 0;
+    if (!thread_ticks || bpf_map_update_elem(bpf_map__fd(watch), &tid, &state, BPF_NOEXIST)) return -1;
+    if (live_seed_candidate(admitted, watch, &process, tid, thread_ticks) != 1) return -1;
+    if (bpf_map_delete_elem(bpf_map__fd(admitted), &tid)) return -1;
+    state = 1;
+    if (bpf_map_update_elem(bpf_map__fd(watch), &tid, &state, BPF_EXIST)) return -1;
+    if (live_seed_candidate(admitted, watch, &process, tid, thread_ticks) != -1) return -1;
+    if (bpf_map_delete_elem(bpf_map__fd(admitted), &tid) || bpf_map_delete_elem(bpf_map__fd(watch), &tid)) return -1;
+    int seeded = live_seed_thread(admitted, watch, &process, tid);
+    if (seeded != 1) { fprintf(stderr, "watch: seed=%d: %s\n", seeded, strerror(errno)); return -1; }
+    atomic_store(&watch_go, 1);
+    if (pthread_join(thread, NULL)) return -1;
+    struct lifetime observed;
+    if (!bpf_map_lookup_elem(bpf_map__fd(admitted), &tid, &observed) || errno != ENOENT) return -1;
+    return 0;
+}
 static int mapfd(struct bpf_object *obj, const char *name)
 {
     struct bpf_map *map = bpf_object__find_map_by_name(obj, name);
@@ -146,7 +207,7 @@ int main(int argc, char **argv)
             const char *name = bpf_program__name(program);
             if (strcmp(name, "landlock_admit_fork") &&
                 strcmp(name, "landlock_hook_file_open_enter") &&
-                strcmp(name, "landlock_hook_file_open_exit") &&
+                strcmp(name, "landlock_hook_file_open_exit") && strcmp(name, "landlock_release_exit") &&
                 bpf_program__set_autoload(program, false)) return 4;
         }
     }
@@ -161,6 +222,10 @@ int main(int argc, char **argv)
         bpf_map_update_elem(mapfd(obj, "live_attach"), &zero, &live, BPF_ANY) ||
         bpf_map_update_elem(admitted, &pid, &identity, BPF_NOEXIST)) return 8;
     struct bpf_link *fork_link = NULL, *enter_link = NULL, *exit_link = NULL;
+    struct bpf_link *lifecycle_exit = NULL;
+    if (attach(obj, app ? "apparmor_task_exit" : "landlock_release_exit", &lifecycle_exit) ||
+        watch_exit_test(obj, pid, ticks)) return 9;
+    bpf_link__destroy(lifecycle_exit); lifecycle_exit = NULL;
     if (attach(obj, app ? "apparmor_fork" : "landlock_admit_fork", &fork_link)) return 9;
     if (app) {
         struct bpf_program *enter = bpf_object__find_program_by_name(obj, "apparmor_enter");
@@ -221,6 +286,10 @@ typedef uint64_t __u64;
 #define BPF_CORE_READ(task, field) ((task)->field)
 #define BPF_CORE_READ_INTO(out, task, field) (fail_read ? -1 : (*(out) = (task)->field, 0))
 #define BPF_NOEXIST 1
+#define BPF_MAP_TYPE_HASH 1
+#define SEC(name)
+#define __uint(name, value) int name
+#define __type(name, value) value *name
 struct task_struct { __u32 pid, tgid; __u64 start_boottime; struct task_struct *group_leader; __u32 flags; };
 struct lifetime { __u32 tgid, pad; __u64 start_ticks; };
 static int live_attach, admitted_tasks, root_task;

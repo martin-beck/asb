@@ -344,9 +344,23 @@ SEC("tp_btf/sched_prepare_exec") int BPF_PROG(apparmor_prepare_exec, struct task
     if (tid != tgid && bpf_map_lookup_elem(&admitted_tasks, &tid)) LOSS(lifecycle_gaps);
     return 0;
 }
+static __noinline void settle_task_hooks(__u32 tid, __u64 start_ticks)
+{
+    for (__u16 hook = 0; hook <= APPARMOR_HOOK_COUNT; hook++) {
+        struct depth_key key = { .tid = tid, .start_ticks = start_ticks, .id = hook };
+        __u32 *depth = bpf_map_lookup_elem(&depths, &key);
+        if (!depth) continue;
+        for (__u32 level = 1; level <= MAX_DEPTH; level++) {
+            struct pending_key pair = { .task = key, .depth = level };
+            if (!bpf_map_delete_elem(&inflight, &pair)) LOSS(unmatched_entries);
+        }
+        bpf_map_delete_elem(&depths, &key);
+    }
+}
 SEC("tp_btf/sched_process_exit") int BPF_PROG(apparmor_task_exit, struct task_struct *task)
 {
     __u32 tid = BPF_CORE_READ(task, pid);
+    mark_snapshot_exit(tid);
     struct lifetime *known = bpf_map_lookup_elem(&admitted_tasks, &tid);
     __u32 zero = 0;
     struct lifetime *root = bpf_map_lookup_elem(&root_task, &zero);
@@ -361,16 +375,7 @@ SEC("tp_btf/sched_process_exit") int BPF_PROG(apparmor_task_exit, struct task_st
             if (seen) __sync_fetch_and_add(seen, 1); else LOSS(lifecycle_gaps);
         }
         /* Task exit settles any correlations whose returns were not observed. */
-        for (__u16 hook = 0; hook <= APPARMOR_HOOK_COUNT; hook++) {
-            struct depth_key key = { .tid = tid, .start_ticks = known->start_ticks, .id = hook };
-            __u32 *depth = bpf_map_lookup_elem(&depths, &key);
-            if (!depth) continue;
-            for (__u32 level = 1; level <= MAX_DEPTH; level++) {
-                struct pending_key pair = { .task = key, .depth = level };
-                if (!bpf_map_delete_elem(&inflight, &pair)) LOSS(unmatched_entries);
-            }
-            bpf_map_delete_elem(&depths, &key);
-        }
+        settle_task_hooks(tid, known->start_ticks);
         bpf_map_delete_elem(&admitted_tasks, &tid);
     }
     return 0;

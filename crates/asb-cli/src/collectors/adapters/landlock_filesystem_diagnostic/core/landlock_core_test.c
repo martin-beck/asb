@@ -31,6 +31,7 @@ static int test_next_key(int, const void *, void *);
 #undef bpf_map_get_next_key
 #include <assert.h>
 #include <sys/wait.h>
+#include <sys/prctl.h>
 
 static int results[8];
 static size_t count, cursor;
@@ -208,6 +209,19 @@ static void check_collection(const int *values, size_t length, bool stop_at_end,
   stop_after_polls = false;
 }
 int main(void) {
+  char stat_ok[] = "123 (task\nname) S 42 1 1 1 1 8 0 0 0 0 0 0 0 0 0 0 0 0 12345";
+  char stat_exiting[] = "123 (task) S 42 1 1 1 1 12 0 0 0 0 0 0 0 0 0 0 0 0 12345";
+  char stat_bad[] = "123 (task) S 42 1 1 1 1 invalid";
+  uint32_t parent = 0;
+  uint64_t ticks = 0;
+  assert(live_parse_stat(stat_ok, &parent, &ticks) == 0 && parent == 42 && ticks == 12345);
+  assert(live_parse_stat(stat_exiting, &parent, &ticks) < 0);
+  assert(live_parse_stat(stat_bad, &parent, &ticks) < 0);
+  struct hook_state states[HOOK_COUNT] = {};
+  states[27].fallback = FALLBACK_ATTACHED;
+  states[28].fallback = FALLBACK_LOAD_FAILED;
+  mark_unattached_fallbacks(states);
+  assert(states[27].fallback == FALLBACK_ATTACH_FAILED && states[28].fallback == FALLBACK_LOAD_FAILED);
   const int success[] = {4, -EINTR, 2, 0};
   const int interrupted[] = {-EINTR, -EINTR, -EINTR, -EINTR};
   const int failed[] = {1, -EIO};
@@ -257,6 +271,12 @@ int main(void) {
   snprintf(pid, sizeof(pid), "%ld", (long)child);
   struct task_lifetime identity = {.tgid = (uint32_t)child};
   assert(read_start_ticks(pid, &identity.start_ticks) == 0);
+  char old_name[16];
+  assert(prctl(PR_GET_NAME, old_name) == 0 && prctl(PR_SET_NAME, "asb\nfixture") == 0);
+  char self_pid[16]; uint64_t self_ticks = 0;
+  snprintf(self_pid, sizeof(self_pid), "%u", (unsigned)getpid());
+  assert(read_start_ticks(self_pid, &self_ticks) == 0 && self_ticks);
+  assert(prctl(PR_SET_NAME, old_name) == 0);
   assert(observe_admitted_task((uint32_t)child, &identity) == TASK_OBSERVATION_MATCH);
   identity.start_ticks++;
   assert(observe_admitted_task((uint32_t)child, &identity) == TASK_OBSERVATION_IDENTITY_MISMATCH);

@@ -507,6 +507,7 @@ async_done:
 static __always_inline void release_task(struct task_struct *task)
 {
     __u32 tid = BPF_CORE_READ(task, pid);
+    mark_snapshot_exit(tid);
     __u32 tgid = BPF_CORE_READ(task, tgid);
     struct task_lifetime *identity = bpf_map_lookup_elem(&admitted_tasks, &tid);
     struct integrity *stats;

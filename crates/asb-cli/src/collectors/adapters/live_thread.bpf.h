@@ -1,6 +1,14 @@
 #ifndef ASB_LIVE_THREAD_BPF_H
 #define ASB_LIVE_THREAD_BPF_H
 
+struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } snapshot_watch SEC(".maps");
+
+static __always_inline void mark_snapshot_exit(__u32 tid)
+{
+    __u64 *exited = bpf_map_lookup_elem(&snapshot_watch, &tid);
+    if (exited) __sync_fetch_and_add(exited, 1);
+}
+
 /* Caller supplies ASB_LIVE_IDENTITY, ASB_LIVE_TICKS and ASB_LIVE_FAILURE. */
 static __always_inline int promote_live_thread(struct task_struct *task)
 {

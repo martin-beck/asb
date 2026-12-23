@@ -148,8 +148,12 @@ static int start_ticks(const char *pid, uint64_t *value)
     char path[64], line[4096], *save = NULL;
     if (snprintf(path, sizeof(path), "/proc/%s/stat", pid) >= (int)sizeof(path)) return -1;
     FILE *f = fopen(path, "re");
-    if (!f || !fgets(line, sizeof(line), f)) { if (f) fclose(f); return -1; }
+    if (!f) return -1;
+    size_t length = fread(line, 1, sizeof(line) - 1, f);
+    bool complete = !ferror(f) && feof(f);
     fclose(f);
+    if (!complete) return -1;
+    line[length] = '\0';
     char *cursor = strrchr(line, ')');
     if (!cursor) return -1;
     for (unsigned field = 3; field <= 22; field++) {
