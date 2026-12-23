@@ -1,4 +1,7 @@
 /* Compile with the same libbpf headers and library as the collector. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define main collector_main
 #include <time.h>
 #include <bpf/bpf.h>
@@ -33,6 +36,51 @@ static int test_next_key(int, const void *, void *);
 #include <sys/wait.h>
 #include <sys/prctl.h>
 
+static ssize_t failing_read(void *cookie, char *buffer, size_t size) {
+  (void)cookie; (void)buffer; (void)size;
+  errno = EIO;
+  return -1;
+}
+static int failing_close(void *cookie) {
+  (void)cookie;
+  errno = EBUSY;
+  return -1;
+}
+static ssize_t valid_read(void *cookie, char *buffer, size_t size) {
+  const char **remaining = cookie;
+  size_t length = strlen(*remaining);
+  if (length > size) length = size;
+  memcpy(buffer, *remaining, length);
+  *remaining += length;
+  return (ssize_t)length;
+}
+static void check_start_ticks_parser(void) {
+  char valid[] = "123 (task) S 42 1 1 1 1 8 0 0 0 0 0 0 0 0 0 0 0 0 12345";
+  char incomplete[] = "123 (task) S";
+  char overflow[] = "123 (task) S 42 1 1 1 1 8 0 0 0 0 0 0 0 0 0 0 0 0 18446744073709551616";
+  char negative[] = "123 (task) S 42 1 1 1 1 8 0 0 0 0 0 0 0 0 0 0 0 0 -1";
+  char too_long[4096];
+  memset(too_long, 'x', sizeof(too_long));
+  uint64_t ticks = 0;
+  FILE *input = fmemopen(valid, strlen(valid), "r");
+  assert(input && consume_start_ticks_stream(input, &ticks) == 0 && ticks == 12345);
+  input = fmemopen(incomplete, strlen(incomplete), "r");
+  assert(input && consume_start_ticks_stream(input, &ticks) == -1 && errno == EINVAL);
+  input = fmemopen(overflow, strlen(overflow), "r");
+  assert(input && consume_start_ticks_stream(input, &ticks) == -1 && errno == ERANGE);
+  input = fmemopen(negative, strlen(negative), "r");
+  assert(input && consume_start_ticks_stream(input, &ticks) == -1 && errno == EINVAL);
+  input = fmemopen(too_long, sizeof(too_long), "r");
+  assert(input && consume_start_ticks_stream(input, &ticks) == -1 && errno == EOVERFLOW);
+  cookie_io_functions_t io = {.read = failing_read, .close = failing_close};
+  input = fopencookie(NULL, "r", io);
+  assert(input && consume_start_ticks_stream(input, &ticks) == -1 && errno == EIO);
+  const char *remaining = valid;
+  io.read = valid_read;
+  input = fopencookie(&remaining, "r", io);
+  assert(input && consume_start_ticks_stream(input, &ticks) == 0 && ticks == 12345);
+}
+
 static int results[8];
 static size_t count, cursor;
 static uint64_t clock_values[32];
@@ -52,6 +100,11 @@ static int test_clock_gettime(clockid_t clock, struct timespec *value) {
 }
 static bool stop_after_polls;
 static int fake_map, fake_admitted;
+static bool fake_residual;
+static uint32_t fake_tid;
+static unsigned fake_residual_count;
+static bool fake_lookup_error;
+static struct task_lifetime fake_identity;
 static struct bpf_map *test_find_map(const struct bpf_object *obj, const char *name) {
   (void)obj;
   return (struct bpf_map *)(!strcmp(name, "admitted_tasks") ? &fake_admitted : &fake_map);
@@ -63,11 +116,19 @@ static __u32 test_value_size(const struct bpf_map *map) {
 }
 static int test_lookup(int fd, const void *key, void *value) {
   (void)fd; (void)key;
+  if (fake_residual) {
+    if (fake_lookup_error) { errno = EIO; return -1; }
+    *(struct task_lifetime *)value = fake_identity; return 0;
+  }
   *(struct bpf_integrity *)value = (struct bpf_integrity){.ring_drops = 7};
   return 0;
 }
 static int test_next_key(int fd, const void *key, void *next) {
-  (void)fd; (void)key; (void)next;
+  (void)fd;
+  if (fake_residual) {
+    uint32_t current = key ? *(const uint32_t *)key - fake_tid + 1 : 0;
+    if (current < fake_residual_count) { *(uint32_t *)next = fake_tid + current; return 0; }
+  }
   return -ENOENT;
 }
 static int fake_poll(struct ring_buffer *ring, int timeout) {
@@ -209,6 +270,7 @@ static void check_collection(const int *values, size_t length, bool stop_at_end,
   stop_after_polls = false;
 }
 int main(void) {
+  check_start_ticks_parser();
   char stat_ok[] = "123 (task\nname) S 42 1 1 1 1 8 0 0 0 0 0 0 0 0 0 0 0 0 12345";
   char stat_exiting[] = "123 (task) S 42 1 1 1 1 12 0 0 0 0 0 0 0 0 0 0 0 0 12345";
   char stat_bad[] = "123 (task) S 42 1 1 1 1 invalid";
@@ -270,6 +332,7 @@ int main(void) {
   char pid[32];
   snprintf(pid, sizeof(pid), "%ld", (long)child);
   struct task_lifetime identity = {.tgid = (uint32_t)child};
+  struct task_observation_detail detail;
   assert(read_start_ticks(pid, &identity.start_ticks) == 0);
   char old_name[16];
   assert(prctl(PR_GET_NAME, old_name) == 0 && prctl(PR_SET_NAME, "asb\nfixture") == 0);
@@ -277,20 +340,55 @@ int main(void) {
   snprintf(self_pid, sizeof(self_pid), "%u", (unsigned)getpid());
   assert(read_start_ticks(self_pid, &self_ticks) == 0 && self_ticks);
   assert(prctl(PR_SET_NAME, old_name) == 0);
-  assert(observe_admitted_task((uint32_t)child, &identity) == TASK_OBSERVATION_MATCH);
+  assert(observe_admitted_task((uint32_t)child, &identity, &detail) == TASK_OBSERVATION_MATCH);
+  assert(detail.observed_tid == (uint32_t)child && detail.observed_tgid == (uint32_t)child &&
+         detail.before_ticks == identity.start_ticks && detail.after_ticks == identity.start_ticks);
   identity.start_ticks++;
-  assert(observe_admitted_task((uint32_t)child, &identity) == TASK_OBSERVATION_IDENTITY_MISMATCH);
+  assert(observe_admitted_task((uint32_t)child, &identity, &detail) == TASK_OBSERVATION_IDENTITY_MISMATCH && !strcmp(detail.stage, "stat-before"));
+  assert(detail.before_ticks + 1 == identity.start_ticks && detail.after_ticks == 0);
   identity.start_ticks--;
   identity.tgid++;
-  assert(observe_admitted_task((uint32_t)child, &identity) == TASK_OBSERVATION_IDENTITY_MISMATCH);
+  assert(observe_admitted_task((uint32_t)child, &identity, &detail) == TASK_OBSERVATION_IDENTITY_MISMATCH && !strcmp(detail.stage, "identity"));
+  assert(detail.observed_tgid == (uint32_t)child && detail.observed_tgid != identity.tgid);
   identity.tgid--;
   assert(write(channel[1], "x", 1) == 1 && close(channel[1]) == 0);
   siginfo_t info = {};
   assert(waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT) == 0);
   assert(info.si_pid == child && info.si_code == CLD_EXITED);
-  assert(observe_admitted_task((uint32_t)child, &identity) == TASK_OBSERVATION_EXITED);
+  assert(observe_admitted_task((uint32_t)child, &identity, &detail) == TASK_OBSERVATION_EXITED);
   int status;
   assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-  assert(observe_admitted_task((uint32_t)child, &identity) == TASK_OBSERVATION_UNAVAILABLE);
+  assert(observe_admitted_task((uint32_t)child, &identity, &detail) == TASK_OBSERVATION_UNAVAILABLE && !strcmp(detail.stage, "stat-before") && detail.error == ENOENT);
+  fake_residual = true; fake_tid = (uint32_t)child; fake_identity = identity; fake_residual_count = 1;
+  FILE *diagnostic = tmpfile();
+  assert(diagnostic);
+  int saved_stderr = dup(STDERR_FILENO);
+  assert(saved_stderr >= 0 && fflush(stderr) == 0 && dup2(fileno(diagnostic), STDERR_FILENO) >= 0);
+  uint64_t live = 99;
+  assert(admitted_remainder((struct bpf_map *)&fake_admitted, &live) == 1 && live == 0);
+  assert(fflush(stderr) == 0 && dup2(saved_stderr, STDERR_FILENO) >= 0 && close(saved_stderr) == 0);
+  assert(fseek(diagnostic, 0, SEEK_SET) == 0);
+  char message[1024] = {};
+  assert(fread(message, 1, sizeof(message) - 1, diagnostic) > 0);
+  assert(strstr(message, "residual_task tid=") && strstr(message, "stage=stat-before errno=2") &&
+         strstr(message, "unavailable=1"));
+  assert(fclose(diagnostic) == 0);
+  diagnostic = tmpfile();
+  assert(diagnostic);
+  saved_stderr = dup(STDERR_FILENO);
+  assert(saved_stderr >= 0 && fflush(stderr) == 0 && dup2(fileno(diagnostic), STDERR_FILENO) >= 0);
+  fake_residual_count = 33; fake_lookup_error = true;
+  assert(admitted_remainder((struct bpf_map *)&fake_admitted, &live) == 33 && live == 0);
+  assert(fflush(stderr) == 0 && dup2(saved_stderr, STDERR_FILENO) >= 0 && close(saved_stderr) == 0);
+  assert(fseek(diagnostic, 0, SEEK_SET) == 0);
+  unsigned records = 0;
+  while (fgets(message, sizeof(message), diagnostic)) {
+    if (strstr(message, "residual_task tid=")) { records++; assert(strstr(message, "stage=map-lookup errno=5")); }
+    if (strstr(message, "diagnostics_suppressed=1")) break;
+  }
+  assert(records == 32 && strstr(message, "diagnostics_suppressed=1"));
+  assert(fclose(diagnostic) == 0);
+  fake_lookup_error = false;
+  fake_residual = false;
   return 0;
 }
