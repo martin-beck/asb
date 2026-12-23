@@ -19,6 +19,7 @@ const VERSION: u16 = 1;
 const GENERATION_VERSION: u16 = 2;
 const PROCESS_GENERATION_VERSION: u16 = 3;
 const DRAIN_OUTCOME_VERSION: u16 = 4;
+const TARGET_RECEIPT_VERSION: u16 = 5;
 const HEADER_BYTES: usize = 32;
 // Keep decoded event storage bounded independently of the 64 MiB wire limit.
 // This accommodates paged evidence beyond the former 65,536-event limit.
@@ -514,7 +515,16 @@ fn dispatcher(hook_id: u16) -> Result<&'static str, String> {
 /// Validate the bounded attachment prefix before releasing the benchmark
 /// process. The complete stream still receives full validation at teardown.
 pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
-    let required = HEADER_BYTES
+    if bytes.len() < HEADER_BYTES {
+        return Ok(false);
+    }
+    let version = u16_at(bytes, 4)?;
+    let ready_body = if version == TARGET_RECEIPT_VERSION {
+        24
+    } else {
+        0
+    };
+    let required = (HEADER_BYTES + ready_body)
         .checked_add(EXPECTED_HOOK_RECEIPTS.saturating_mul(HEADER_BYTES + HOOK_RECEIPT_BYTES))
         .ok_or("Landlock CO-RE startup receipt size overflow")?;
     if bytes.len() < required {
@@ -522,7 +532,6 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
     }
     let mut offset = 0usize;
     let mut sequence = 0u64;
-    let version = u16_at(bytes, 4)?;
     for frame_index in 0..=EXPECTED_HOOK_RECEIPTS {
         let header = bytes
             .get(offset..offset + HEADER_BYTES)
@@ -530,7 +539,11 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
         if u32_at(header, 0)? != MAGIC
             || !matches!(
                 version,
-                VERSION | GENERATION_VERSION | PROCESS_GENERATION_VERSION | DRAIN_OUTCOME_VERSION
+                VERSION
+                    | GENERATION_VERSION
+                    | PROCESS_GENERATION_VERSION
+                    | DRAIN_OUTCOME_VERSION
+                    | TARGET_RECEIPT_VERSION
             )
             || u16_at(header, 4)? != version
             || u32_at(header, 12)? != 0
@@ -542,7 +555,7 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
             return Err("invalid Landlock CO-RE startup frame sequence".into());
         }
         let (kind, body_bytes) = if frame_index == 0 {
-            (FrameKind::Ready, 0)
+            (FrameKind::Ready, ready_body)
         } else {
             (FrameKind::HookReceipt, HOOK_RECEIPT_BYTES)
         };
@@ -551,7 +564,9 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
         {
             return Err("invalid Landlock CO-RE startup frame kind or length".into());
         }
-        if body_bytes != 0 {
+        if frame_index == 0 && body_bytes != 0 {
+            target_receipt(&bytes[offset + HEADER_BYTES..offset + HEADER_BYTES + body_bytes])?;
+        } else if body_bytes != 0 {
             let body = bytes
                 .get(offset + HEADER_BYTES..offset + HEADER_BYTES + body_bytes)
                 .ok_or("truncated Landlock CO-RE startup receipt")?;
@@ -569,6 +584,13 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
             .ok_or("Landlock CO-RE startup offset overflow")?;
     }
     Ok(true)
+}
+
+pub(super) fn startup_target(bytes: &[u8]) -> Result<TargetReceipt, String> {
+    if !startup_ready(bytes)? || u16_at(bytes, 4)? != TARGET_RECEIPT_VERSION {
+        return Err("Landlock helper lacks a target identity receipt".into());
+    }
+    target_receipt(&bytes[HEADER_BYTES..HEADER_BYTES + 24])
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -651,6 +673,7 @@ impl Integrity {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Stream {
+    pub target: Option<TargetReceipt>,
     pub events: Vec<Event>,
     pub hooks: Vec<HookReceipt>,
     pub integrity: Integrity,
@@ -659,10 +682,36 @@ pub(super) struct Stream {
 /// Summary of a fully validated stream without retaining its event payloads.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct StreamSummary {
+    pub target: Option<TargetReceipt>,
     pub event_count: usize,
     pub hooks: Vec<HookReceipt>,
     pub integrity: Integrity,
     pub sha256: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TargetReceipt {
+    pub pid: u32,
+    pub attach: bool,
+    pub start_ticks: u64,
+    pub ticks_per_second: u64,
+}
+
+fn target_receipt(body: &[u8]) -> Result<TargetReceipt, String> {
+    if body.len() != 24
+        || u32_at(body, 0)? == 0
+        || u32_at(body, 4)? > 1
+        || u64_at(body, 8)? == 0
+        || u64_at(body, 16)? == 0
+    {
+        return Err("invalid Landlock target identity receipt".into());
+    }
+    Ok(TargetReceipt {
+        pid: u32_at(body, 0)?,
+        attach: u32_at(body, 4)? == 1,
+        start_ticks: u64_at(body, 8)?,
+        ticks_per_second: u64_at(body, 16)?,
+    })
 }
 
 /// Decode fixed-width frames with constant event-memory usage. Callers must
@@ -682,6 +731,7 @@ pub(super) fn visit_with_losses<R: Read>(
 ) -> Result<StreamSummary, String> {
     let mut consumed = 0usize;
     let mut ready = false;
+    let mut target = None;
     let mut version = None;
     let mut final_receipt = None;
     let mut event_count = 0usize;
@@ -709,14 +759,24 @@ pub(super) fn visit_with_losses<R: Read>(
         let frame_version = u16_at(&header, 4)?;
         if !matches!(
             frame_version,
-            VERSION | GENERATION_VERSION | PROCESS_GENERATION_VERSION | DRAIN_OUTCOME_VERSION
+            VERSION
+                | GENERATION_VERSION
+                | PROCESS_GENERATION_VERSION
+                | DRAIN_OUTCOME_VERSION
+                | TARGET_RECEIPT_VERSION
         ) || version.is_some_and(|value| value != frame_version)
         {
             return Err("unknown or mixed Landlock CO-RE version".into());
         }
         version = Some(frame_version);
         let expected = match kind {
-            FrameKind::Ready => 0,
+            FrameKind::Ready => {
+                if frame_version == TARGET_RECEIPT_VERSION {
+                    24
+                } else {
+                    0
+                }
+            }
             FrameKind::Event => event_bytes(frame_version),
             FrameKind::Final => final_bytes(frame_version),
             FrameKind::HookReceipt => HOOK_RECEIPT_BYTES,
@@ -738,7 +798,12 @@ pub(super) fn visit_with_losses<R: Read>(
         let body = &buffer[..expected];
         digest.update(body);
         match kind {
-            FrameKind::Ready if !ready && final_receipt.is_none() => ready = true,
+            FrameKind::Ready if !ready && final_receipt.is_none() => {
+                if frame_version == TARGET_RECEIPT_VERSION {
+                    target = Some(target_receipt(body)?);
+                }
+                ready = true;
+            }
             FrameKind::HookReceipt if ready && final_receipt.is_none() => {
                 let hook_id = u16_at(body, 0)?;
                 let status = hook_status(body[2])?;
@@ -832,6 +897,7 @@ pub(super) fn visit_with_losses<R: Read>(
         .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".to_string())?;
     integrity.validate(allow_losses)?;
     Ok(StreamSummary {
+        target,
         event_count,
         sha256: digest.finalize().into(),
         hooks: hooks
@@ -855,6 +921,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     }
     let mut offset = 0;
     let mut ready = false;
+    let mut target = None;
     let mut stream_version = None;
     let mut final_receipt = None;
     let mut events = Vec::new();
@@ -875,7 +942,11 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
         if magic != MAGIC
             || !matches!(
                 version,
-                VERSION | GENERATION_VERSION | PROCESS_GENERATION_VERSION | DRAIN_OUTCOME_VERSION
+                VERSION
+                    | GENERATION_VERSION
+                    | PROCESS_GENERATION_VERSION
+                    | DRAIN_OUTCOME_VERSION
+                    | TARGET_RECEIPT_VERSION
             )
             || stream_version.is_some_and(|value| value != version)
             || !(HEADER_BYTES..=MAX_BYTES).contains(&length)
@@ -893,7 +964,15 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
         sequence = current_sequence;
         let body = &bytes[offset + HEADER_BYTES..end];
         match frame_kind(kind)? {
-            FrameKind::Ready if !ready && body.is_empty() && final_receipt.is_none() => {
+            FrameKind::Ready
+                if !ready
+                    && final_receipt.is_none()
+                    && (body.is_empty() && version != TARGET_RECEIPT_VERSION
+                        || body.len() == 24 && version == TARGET_RECEIPT_VERSION) =>
+            {
+                if version == TARGET_RECEIPT_VERSION {
+                    target = Some(target_receipt(body)?);
+                }
                 ready = true
             }
             FrameKind::HookReceipt
@@ -995,6 +1074,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
         }
     }
     Ok(Stream {
+        target,
         events,
         hooks: hooks
             .into_iter()
@@ -1010,14 +1090,19 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
 
 fn event_bytes(version: u16) -> usize {
     match version {
-        PROCESS_GENERATION_VERSION | DRAIN_OUTCOME_VERSION => PROCESS_GENERATION_EVENT_BYTES,
+        PROCESS_GENERATION_VERSION | DRAIN_OUTCOME_VERSION | TARGET_RECEIPT_VERSION => {
+            PROCESS_GENERATION_EVENT_BYTES
+        }
         GENERATION_VERSION => GENERATION_EVENT_BYTES,
         _ => EVENT_BYTES,
     }
 }
 
 fn process_generation(version: u16, body: &[u8]) -> Result<Option<u64>, String> {
-    if version != PROCESS_GENERATION_VERSION && version != DRAIN_OUTCOME_VERSION {
+    if version != PROCESS_GENERATION_VERSION
+        && version != DRAIN_OUTCOME_VERSION
+        && version != TARGET_RECEIPT_VERSION
+    {
         return Ok(None);
     }
     let generation = u64_at(body, 88)?;
@@ -1028,11 +1113,12 @@ fn process_generation(version: u16, body: &[u8]) -> Result<Option<u64>, String> 
 }
 
 fn final_bytes(version: u16) -> usize {
-    FINAL_BYTES + usize::from(version == DRAIN_OUTCOME_VERSION) * 8
+    FINAL_BYTES
+        + usize::from(version == DRAIN_OUTCOME_VERSION || version == TARGET_RECEIPT_VERSION) * 8
 }
 
 fn terminal_ring_poll(version: u16, body: &[u8]) -> Result<Option<bool>, String> {
-    if version != DRAIN_OUTCOME_VERSION {
+    if version != DRAIN_OUTCOME_VERSION && version != TARGET_RECEIPT_VERSION {
         return Ok(None);
     }
     match u64_at(body, FINAL_BYTES)? {
@@ -1286,6 +1372,45 @@ mod tests {
             offset += length;
         }
         bytes
+    }
+
+    #[test]
+    fn target_receipt_is_required_and_round_trips() {
+        let mut identity = [0u8; 24];
+        identity[0..4].copy_from_slice(&42u32.to_le_bytes());
+        identity[4..8].copy_from_slice(&1u32.to_le_bytes());
+        identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+        identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut bytes = frame(1, 0, 1, 1, &identity);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        sequence += 1;
+        let mut final_body = [0u8; FINAL_BYTES + 8];
+        final_body[FINAL_BYTES..].copy_from_slice(&1u64.to_le_bytes());
+        bytes.extend(frame(3, 0, sequence, sequence, &final_body));
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let length =
+                u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            bytes[offset + 4..offset + 6].copy_from_slice(&TARGET_RECEIPT_VERSION.to_le_bytes());
+            offset += length;
+        }
+        let expected = TargetReceipt {
+            pid: 42,
+            attach: true,
+            start_ticks: 123,
+            ticks_per_second: 100,
+        };
+        assert_eq!(startup_target(&bytes).unwrap(), expected);
+        assert_eq!(decode(&bytes).unwrap().target, Some(expected));
+        assert_eq!(
+            visit(&bytes[..], |_| Ok(())).unwrap().target,
+            Some(expected)
+        );
+        bytes[HEADER_BYTES + 4] = 2;
+        assert!(startup_ready(&bytes).is_err());
+        assert!(decode(&bytes).is_err());
+        assert!(visit(&bytes[..], |_| Ok(())).is_err());
     }
 
     #[test]

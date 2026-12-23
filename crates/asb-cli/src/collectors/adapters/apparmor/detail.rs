@@ -98,6 +98,161 @@ struct AttributionIndex<'a> {
     turns: Vec<turns::Turn>,
 }
 
+fn verify_analysis_receipts(
+    analysis: &Value,
+    manifest: &Value,
+    inventory: &[String],
+    stream: &protocol::Stream,
+) -> Result<(), String> {
+    let partial = matches!(stream.version, 8 | 10 | 12 | 14);
+    let modern = partial
+        || ["portability_scope", "hook_receipts", "inventory_release"]
+            .iter()
+            .any(|field| analysis["coverage"].get(*field).is_some())
+        || analysis.get("audit_availability").is_some();
+    let hook_name = |id: u16| -> Result<&str, String> {
+        if id == 0 {
+            Ok("common_lsm_audit:apparmor")
+        } else {
+            inventory
+                .get(usize::from(id) - 1)
+                .map(String::as_str)
+                .ok_or_else(|| format!("AppArmor hook {id} is missing from inventory"))
+        }
+    };
+    let check = |object: &Value, key: &str, expected: Value, required: bool| match object.get(key) {
+        Some(actual) if *actual == expected => Ok(()),
+        None if !required => Ok(()),
+        _ => Err(format!("AppArmor {key} differs from raw capture")),
+    };
+
+    let receipts = if modern {
+        stream
+            .receipts
+            .iter()
+            .map(|(id, status)| {
+                Ok(json!({"hook":hook_name(*id)?,"state":match status {
+                    1 => "attached", 2 => "unavailable", 3 => "attach-failed", _ => "invalid"
+                }}))
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        Vec::new()
+    };
+    let counts = stream
+        .hook_counts
+        .iter()
+        .map(|(id, count)| Ok((hook_name(*id)?.to_owned(), *count)))
+        .collect::<Result<std::collections::BTreeMap<_, _>, String>>()?;
+    let coverage = &analysis["coverage"];
+    check(coverage, "hook_receipts", json!(receipts), modern)?;
+    check(
+        coverage,
+        "attached_hook_and_audit_receipts",
+        json!(
+            stream
+                .receipts
+                .values()
+                .filter(|status| **status == 1)
+                .count()
+        ),
+        modern,
+    )?;
+    check(coverage, "inventory_hooks", json!(inventory.len()), modern)?;
+    check(coverage, "transport_losses", json!(stream.losses), modern)?;
+    check(
+        analysis,
+        "captured_hook_events",
+        json!(stream.total_events),
+        modern,
+    )?;
+    check(analysis, "hook_counts", json!(counts), modern)?;
+
+    let portability = if partial {
+        "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable."
+    } else {
+        "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven."
+    };
+    check(coverage, "portability_scope", json!(portability), modern)?;
+    let audit_count = stream.hook_counts.get(&0).copied().unwrap_or(0);
+    let retained = stream.events.len();
+    let availability = if partial {
+        "unavailable-unqualified-kernel"
+    } else {
+        "attached"
+    };
+    check(analysis, "audit_availability", json!(availability), modern)?;
+    check(
+        analysis,
+        "audit_events",
+        if partial {
+            Value::Null
+        } else {
+            json!(audit_count)
+        },
+        modern,
+    )?;
+    check(
+        analysis,
+        "retained_audit_events",
+        if partial {
+            Value::Null
+        } else {
+            json!(retained)
+        },
+        modern,
+    )?;
+    check(
+        analysis,
+        "audit_details_truncated",
+        if partial {
+            Value::Null
+        } else {
+            json!(audit_count > retained as u64)
+        },
+        modern,
+    )?;
+    let audit_scope = if partial {
+        "audit probe unavailable on this kernel; zero captured records is not evidence that no audits occurred"
+    } else {
+        "inline observations are a bounded sample; complete captured audit records are in complete_event_details pages"
+    };
+    let candidate_scope = if partial {
+        "unavailable: audit probe is not qualified for this kernel"
+    } else {
+        "partial literal file-permission suggestions from retained audit details only; not a complete profile or proof of effective policy"
+    };
+    check(analysis, "audit_detail_scope", json!(audit_scope), modern)?;
+    check(
+        analysis,
+        "candidate_rule_scope",
+        json!(candidate_scope),
+        modern,
+    )?;
+    if partial {
+        check(manifest, "audit_availability", json!(availability), true)?;
+        if manifest.get("audit_events").is_some()
+            || manifest.get("audit_attribution").is_some()
+            || analysis.get("candidate_rules") != Some(&Value::Null)
+        {
+            return Err("AppArmor partial capture cannot claim audit observations or rules".into());
+        }
+    } else if manifest.get("audit_availability").is_some() {
+        return Err("AppArmor audit availability differs from raw capture".into());
+    }
+    let expected_status = if analysis["status"] == "incomplete-live-attach-observations" {
+        "incomplete-live-attach-observations"
+    } else if partial {
+        "partial-hook-observations"
+    } else if audit_count > retained as u64 {
+        "partial-audit-details"
+    } else {
+        "attached-symbol-observations"
+    };
+    check(analysis, "status", json!(expected_status), modern)?;
+    Ok(())
+}
+
 /// Verify pages against the retained wire stream and the recorded raw lifecycle
 /// windows. This establishes internal consistency, not a causal relationship.
 #[cfg(test)]
@@ -417,9 +572,40 @@ pub(super) fn verify_report_with_analysis(
         validated += 1;
         Ok(())
     })?;
+    if let Some(target) = stream.target {
+        let analysis = analysis.ok_or("AppArmor target receipt requires analysis")?;
+        if analysis["raw_target"]
+            != json!({"pid":target.pid,"start_time_ticks":target.start_ticks,"attach":target.attach,"ticks_per_second":target.ticks_per_second})
+            || target.attach != allow_losses
+        {
+            return Err(
+                "AppArmor raw target receipt differs from report identity or capture mode".into(),
+            );
+        }
+        if target.attach
+            && analysis["live_attach_root"]
+                != json!({"pid":target.pid,"start_time_ticks":target.start_ticks})
+        {
+            return Err("AppArmor live-attach root differs from raw target receipt".into());
+        }
+    } else if allow_losses {
+        return Err("AppArmor live-attach raw target receipt is unavailable".into());
+    }
     if let Some(analysis) = analysis {
+        verify_analysis_receipts(analysis, manifest, inventory, &stream)?;
         if allow_losses && analysis["coverage"]["transport_losses"] != json!(stream.losses) {
             return Err("AppArmor live-attach loss counters differ from the raw capture".into());
+        }
+        if let Some(residuals) = stream.shutdown_residuals
+            && analysis["coverage"]["shutdown_residuals"]
+                != json!({"inflight":residuals[0],"depths":residuals[1]})
+        {
+            return Err("AppArmor shutdown residuals differ from the raw capture".into());
+        }
+        if let Some(causes) = stream.correlation_causes
+            && analysis["coverage"]["correlation_causes"] != json!(causes)
+        {
+            return Err("AppArmor correlation causes differ from the raw capture".into());
         }
         match (
             analysis["coverage"].get("terminal_ring_poll_zero"),
@@ -650,7 +836,7 @@ pub(super) fn publish(
         "audit_attribution":{"inside":audit_counts[0],"crossing":audit_counts[1],"outside":audit_counts[2],"clock_unavailable":audit_counts[3]},
         "limitations":"Captured hook events only; temporal turn membership does not establish causal ownership, syscall outcomes, or complete policy requirements."
     });
-    if stream.version == 8 {
+    if matches!(stream.version, 8 | 10 | 12 | 14) {
         manifest.as_object_mut().unwrap().remove("audit_events");
         manifest
             .as_object_mut()
@@ -930,6 +1116,170 @@ mod tests {
         bytes[24..32].copy_from_slice(&100u64.to_le_bytes());
         bytes[32..].copy_from_slice(body);
         bytes
+    }
+
+    fn receipt_test_stream(version: u16) -> Vec<u8> {
+        let mut bytes = versioned_frame(version, 1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0u8; 8];
+            receipt[..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = if version == 8 && id == 2 {
+                3
+            } else if version == 8 && id != 1 {
+                2
+            } else {
+                1
+            };
+            bytes.extend(versioned_frame(version, 4, u64::from(id) + 2, &receipt));
+        }
+        let mut event = [0u8; 96];
+        event[..2].copy_from_slice(&1u16.to_le_bytes());
+        event[4..8].copy_from_slice(&12u32.to_le_bytes());
+        event[8..12].copy_from_slice(&12u32.to_le_bytes());
+        event[16..24].copy_from_slice(&3u64.to_le_bytes());
+        event[24..32].copy_from_slice(&10u64.to_le_bytes());
+        event[32..40].copy_from_slice(&11u64.to_le_bytes());
+        if version == 8 {
+            event[42..44].copy_from_slice(&4u16.to_le_bytes());
+        }
+        event[80..88].copy_from_slice(&123u64.to_le_bytes());
+        event[88..96].copy_from_slice(&100u64.to_le_bytes());
+        bytes.extend(versioned_frame(version, 2, 84, &event));
+        let mut terminal = [0u8; 48];
+        terminal[40] = 1;
+        bytes.extend(versioned_frame(version, 3, 85, &terminal));
+        bytes
+    }
+
+    fn receipt_test_analysis(version: u16, inventory: &[String]) -> Value {
+        let partial = version == 8;
+        let receipts: Vec<_> = (0..82usize)
+            .map(|id| {
+                json!({
+                    "hook": if id == 0 { "common_lsm_audit:apparmor" } else { &inventory[id - 1] },
+                "state": if partial && id == 2 { "attach-failed" }
+                    else if partial && id != 1 { "unavailable" } else { "attached" }
+                })
+            })
+            .collect();
+        let portability = if partial {
+            "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable."
+        } else {
+            "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven."
+        };
+        json!({
+            "status": if partial { "partial-hook-observations" } else { "attached-symbol-observations" },
+            "coverage": {
+                "hook_receipts": receipts,
+                "attached_hook_and_audit_receipts": if partial { 1 } else { 82 },
+                "inventory_hooks": inventory.len(),
+                "transport_losses": [0, 0, 0, 0, 0],
+                "terminal_ring_poll_zero": true,
+                "portability_scope": portability
+            },
+            "captured_hook_events": 1,
+            "hook_counts": {inventory[0].clone(): 1},
+            "audit_availability": if partial { "unavailable-unqualified-kernel" } else { "attached" },
+            "audit_events": if partial { Value::Null } else { json!(0) },
+            "retained_audit_events": if partial { Value::Null } else { json!(0) },
+            "audit_details_truncated": if partial { Value::Null } else { json!(false) },
+            "audit_detail_scope": if partial {
+                "audit probe unavailable on this kernel; zero captured records is not evidence that no audits occurred"
+            } else {
+                "inline observations are a bounded sample; complete captured audit records are in complete_event_details pages"
+            },
+            "candidate_rule_scope": if partial {
+                "unavailable: audit probe is not qualified for this kernel"
+            } else {
+                "partial literal file-permission suggestions from retained audit details only; not a complete profile or proof of effective policy"
+            },
+            "candidate_rules": if partial { Value::Null } else { json!([]) }
+        })
+    }
+
+    #[test]
+    fn report_reconciles_hook_receipts_and_qualifications() {
+        let inventory = super::super::hooks().unwrap();
+        for version in [7, 8] {
+            let root =
+                crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-receipts-")
+                    .unwrap();
+            let bytes = receipt_test_stream(version);
+            std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+            let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+            let analysis = receipt_test_analysis(version, &inventory);
+            let verify = |value: &Value, manifest: &Value| {
+                verify_report_with_analysis(&root, manifest, &inventory, Some(value))
+            };
+            verify(&analysis, &published.manifest).unwrap();
+
+            let mut tampered = Vec::new();
+            let mut value = analysis.clone();
+            value["coverage"]["hook_receipts"][1]["state"] = json!("unavailable");
+            tampered.push(value);
+            let mut value = analysis.clone();
+            value["coverage"]["hook_receipts"]
+                .as_array_mut()
+                .unwrap()
+                .swap(1, 2);
+            tampered.push(value);
+            for (field, replacement) in [
+                ("attached_hook_and_audit_receipts", json!(999)),
+                ("inventory_hooks", json!(1)),
+                ("transport_losses", json!([1, 0, 0, 0, 0])),
+                ("portability_scope", json!("reviewed and complete")),
+            ] {
+                let mut value = analysis.clone();
+                value["coverage"][field] = replacement;
+                tampered.push(value);
+            }
+            for (field, replacement) in [
+                ("captured_hook_events", json!(2)),
+                ("hook_counts", json!({})),
+                ("audit_availability", json!("wrong")),
+                ("audit_events", json!(123)),
+                ("retained_audit_events", json!(123)),
+                ("audit_details_truncated", json!("wrong")),
+                ("audit_detail_scope", json!("wrong")),
+                ("candidate_rule_scope", json!("wrong")),
+                ("status", json!("wrong")),
+            ] {
+                let mut value = analysis.clone();
+                value[field] = replacement;
+                tampered.push(value);
+            }
+            for value in tampered {
+                assert!(
+                    verify(&value, &published.manifest).is_err(),
+                    "accepted {value}"
+                );
+            }
+            let mut missing = analysis.clone();
+            missing["coverage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("hook_receipts");
+            assert!(verify(&missing, &published.manifest).is_err());
+            let mut missing = analysis.clone();
+            missing["coverage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("portability_scope");
+            assert!(verify(&missing, &published.manifest).is_err());
+            if version == 8 {
+                let mut value = analysis.clone();
+                value["candidate_rules"] = json!([]);
+                assert!(verify(&value, &published.manifest).is_err());
+                let mut manifest = published.manifest.clone();
+                manifest["audit_events"] = json!(0);
+                assert!(verify(&analysis, &manifest).is_err());
+            } else {
+                let legacy = json!({"coverage":{"terminal_ring_poll_zero":true},
+                    "captured_hook_events":1,"audit_events":0});
+                verify(&legacy, &published.manifest).unwrap();
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     fn event(start: u64, end: u64) -> protocol::Event {

@@ -153,17 +153,21 @@ static int test_clock_gettime(clockid_t clock, struct timespec *value)
     value->tv_nsec = (long)(stamp % 1000000000ULL);
     return 0;
 }
-static int map_integrity, map_root, map_other;
+static int map_integrity, map_root, map_other, map_causes, map_hook_causes;
 static struct bpf_map *test_find_map(const struct bpf_object *obj, const char *name)
 {
     (void)obj;
     return (struct bpf_map *)(!strcmp(name, "integrity") ? &map_integrity :
-        !strcmp(name, "root_seen") ? &map_root : &map_other);
+        !strcmp(name, "root_seen") ? &map_root :
+        !strcmp(name, "correlation_causes") ? &map_causes :
+        !strcmp(name, "depth_limit_hooks") ? &map_hook_causes : &map_other);
 }
 static int test_map_fd(const struct bpf_map *map)
 {
     return map == (struct bpf_map *)&map_integrity ? 1 :
-        map == (struct bpf_map *)&map_root ? 2 : 3;
+        map == (struct bpf_map *)&map_root ? 2 :
+        map == (struct bpf_map *)&map_causes ? 4 :
+        map == (struct bpf_map *)&map_hook_causes ? 5 : 3;
 }
 static __u32 test_key_size(const struct bpf_map *map)
 {
@@ -176,6 +180,10 @@ static int test_lookup(int fd, const void *key, void *value)
     if (fd == 1) {
         struct final *receipt = value;
         *receipt = (struct final){ .ring_drops = 7, .reserved = 99 };
+    } else if (fd == 4) {
+        memset(value, 0, 5 * sizeof(uint64_t));
+    } else if (fd == 5) {
+        *(uint64_t *)value = 0;
     } else {
         assert(fd == 2);
         *(uint64_t *)value = 1;
@@ -229,7 +237,8 @@ static void check_settlement_timeout(void)
     clock_count = 3; clock_index = 0;
     poll_results[0] = 4; poll_count = 1; poll_index = 0;
     reader_errors = 0; fake_clock_enabled = true;
-    struct final receipt = settle(&instance);
+    struct final_v11 settled = settle(&instance);
+    struct final receipt = settled.integrity;
     fake_clock_enabled = false;
     assert(clock_index == 3 && poll_index == 1);
     assert(receipt.reserved == 2 && receipt.ring_drops == 7);
@@ -253,7 +262,8 @@ static void check_terminal_receipt(int result, bool has_ring, uint64_t expected)
     poll_count = has_ring ? 1 : 0;
     poll_index = 0;
     reader_errors = 0;
-    struct final receipt = settle(&instance);
+    struct final_v11 settled = settle(&instance);
+    struct final receipt = settled.integrity;
     assert(poll_index == poll_count);
     assert(receipt.reserved == expected && receipt.ring_drops == 7);
     assert(receipt.reader_truncations >= (result < 0 && has_ring ? 1U : 0U));
@@ -300,10 +310,13 @@ static void check_buffered_burst(void)
     assert(fstat(fileno(capture), &visible) == 0);
     assert(visible.st_size == 32 + 82 * 40);
     struct event hook = { .id = 1, .start_boottime_ns = 0x123456789ULL, .process_start_boottime_ns = 0x123456780ULL };
+    struct compact_event compact = { .id = 1, .start_boottime_ns = 0x123456789ULL, .process_start_boottime_ns = 0x123456780ULL };
     struct event audit = { .id = 0, .start_boottime_ns = 0x123456789ULL, .process_start_boottime_ns = 0x123456780ULL };
     struct fork_event forked = { .parent_start_boottime_ns = 0x123456789ULL, .child_start_boottime_ns = 0x987654321ULL };
     for (unsigned i = 0; i < 100000; i++) {
-        assert(receive(NULL, i % 2 ? &audit : &hook, sizeof(hook)) == 0);
+        if (i % 2) assert(receive(NULL, &audit, sizeof(audit)) == 0);
+        else if (i % 4) assert(receive(NULL, &compact, sizeof(compact)) == 0);
+        else assert(receive(NULL, &hook, sizeof(hook)) == 0);
         if (i % 100 == 0) assert(receive(NULL, &forked, sizeof(forked)) == 0);
     }
     struct final final = { .reserved = 1 };

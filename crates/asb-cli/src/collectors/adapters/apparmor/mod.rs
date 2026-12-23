@@ -190,6 +190,7 @@ struct State {
     profile_label: Option<String>,
     caller_profile_label: Option<String>,
     attach: bool,
+    attach_integrity_losses: Option<[u64; 5]>,
     root_clock: Option<turns::KernelMonotonicClock>,
     turn_clock: Option<turns::KernelMonotonicClock>,
     events: Vec<protocol::Event>,
@@ -679,6 +680,21 @@ impl CollectorAdapter for AppArmorCollector {
         )?;
         let state = session.state::<State>();
         let mut state = state.borrow_mut();
+        if stream.target.is_none_or(|receipt| {
+            Some(measurements::ProcessIdentity {
+                pid: receipt.pid,
+                start_time_ticks: receipt.start_ticks,
+            }) != state.root_identity
+                || receipt.attach != state.attach
+        }) {
+            return Err(
+                "AppArmor raw target identity or capture mode differs from the requested target"
+                    .into(),
+            );
+        }
+        if state.attach && stream.losses.iter().any(|count| *count != 0) {
+            state.attach_integrity_losses = Some(stream.losses);
+        }
         if !state.attached || state.root_clock.is_none() || !state.profile_verified {
             return Err("AppArmor admission, reference clock, or running complain-mode profile was not established".into());
         }
@@ -742,7 +758,7 @@ impl CollectorAdapter for AppArmorCollector {
             .values()
             .filter(|status| **status == 1)
             .count();
-        let partial = stream.version == 8;
+        let partial = matches!(stream.version, 8 | 10 | 12 | 14);
         state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
         if !partial && detail.manifest["audit_events"].as_u64() != Some(state.audit_events) {
             return Err(
@@ -781,11 +797,14 @@ impl CollectorAdapter for AppArmorCollector {
             &serde_json::json!({
                 "schema_version":1,"collector":"apparmor","status":if state.attach { "incomplete-live-attach-observations" } else if partial { "partial-hook-observations" } else if state.audit_events > stream.events.len() as u64 { "partial-audit-details" } else { "attached-symbol-observations" },
                 "live_attach_root":if state.attach { state.root_identity } else { None },
+                "raw_target":stream.target.map(|target| serde_json::json!({"pid":target.pid,"start_time_ticks":target.start_ticks,"attach":target.attach,"ticks_per_second":target.ticks_per_second})),
                 "scope":"calls executed by verified agent process tree","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
                 "coverage":{"linux_release":std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_owned()),"inventory_release":"7.3.8","inventory_hooks":inventory.len(),
                     "attached_hook_and_audit_receipts":attached,"hook_receipts":hook_receipts,"transport_losses":stream.losses,
                     "portability_scope":if partial { "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable." } else { "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven." },
                     "terminal_ring_poll_zero":stream.terminal_ring_poll_zero,
+                    "shutdown_residuals":stream.shutdown_residuals.map(|values| serde_json::json!({"inflight":values[0],"depths":values[1]})),
+                    "correlation_causes":stream.correlation_causes,
                     "live_attach_unmatched_return_accounting_qualified":!state.attach,
                     "admission_precedes_execution":state.attached && !state.attach,"kernel_clock_proven":state.root_clock.is_some(),"reader_drained":false,
                     "shutdown_scope":"Probes detach sequentially without a proven callback-quiescence barrier; observations at shutdown may be missing.",
@@ -807,6 +826,14 @@ impl CollectorAdapter for AppArmorCollector {
             }),
         )?;
         Ok(data)
+    }
+    fn finish(&self, session: &mut measurements::Session) -> Result<(), String> {
+        match session.state::<State>().borrow().attach_integrity_losses {
+            Some(losses) => Err(format!(
+                "AppArmor live-attach capture recorded integrity losses {losses:?}; partial evidence retained"
+            )),
+            None => Ok(()),
+        }
     }
     fn invalidate_processed_capture(
         &self,
@@ -1152,7 +1179,19 @@ impl measurements::Session {
                 }
             };
             match protocol::ready(&prefix) {
-                Ok(true) => break,
+                Ok(true) => {
+                    let receipt = protocol::ready_target(&prefix)?;
+                    if receipt.pid != target.pid
+                        || receipt.start_ticks != target.start_time_ticks
+                        || receipt.attach != self.state::<State>().borrow().attach
+                    {
+                        return Err(collector.startup_failure(
+                            "AppArmor helper receipted a different target or capture mode".into(),
+                            self._directory_owner.clone(),
+                        ));
+                    }
+                    break;
+                }
                 Err(error) => {
                     return Err(collector.startup_failure(error, self._directory_owner.clone()));
                 }

@@ -208,6 +208,7 @@ struct CoreState {
     object: Option<std::path::PathBuf>,
     attached: bool,
     attach: bool,
+    attach_integrity_failure: bool,
     clock: Option<turns::KernelMonotonicClock>,
     turn_clock: Option<turns::KernelMonotonicClock>,
     events: Vec<(u64, events::Usage)>,
@@ -421,6 +422,19 @@ impl CollectorAdapter for LandlockCoreCollector {
                 Ok(())
             },
         )?;
+        let expected = session.measurement_target();
+        if stream.target.is_none_or(|receipt| {
+            Some(measurements::ProcessIdentity {
+                pid: receipt.pid,
+                start_time_ticks: receipt.start_ticks,
+            }) != expected
+                || receipt.attach != live_attach
+        }) {
+            return Err(
+                "Landlock raw target identity or capture mode differs from the requested target"
+                    .into(),
+            );
+        }
         capture.verify_stopped()?;
         let coverage = core_coverage(session, &inventory, &stream, classification_complete)?;
         if (!coverage.integrity.admission_precedes_execution
@@ -446,6 +460,12 @@ impl CollectorAdapter for LandlockCoreCollector {
             .insert("landlock.captured_events".into(), stream.event_count as f64);
         let state = session.state::<CoreState>();
         let mut state = state.borrow_mut();
+        state.attach_integrity_failure = live_attach
+            && (stream.integrity.ring_buffer_drops != 0
+                || stream.integrity.correlation_overflows != 0
+                || stream.integrity.unmatched_entries != 0
+                || stream.integrity.lifecycle_gaps != 0
+                || stream.integrity.reader_truncations != 0);
         state.events = events;
         state.candidate_count = count;
         state.classification_complete = Some(classification_complete);
@@ -462,6 +482,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         );
         document["coverage"]["terminal_ring_poll_zero"] =
             serde_json::json!(stream.integrity.terminal_ring_poll_zero);
+        document["raw_target"] = serde_json::json!(stream.target.map(|target| serde_json::json!({"pid":target.pid,"start_time_ticks":target.start_ticks,"attach":target.attach,"ticks_per_second":target.ticks_per_second})));
         if live_attach {
             document["live_attach_root"] = serde_json::json!(session.measurement_target());
             document["coverage"]["live_attach_unmatched_return_accounting_qualified"] =
@@ -513,6 +534,20 @@ impl CollectorAdapter for LandlockCoreCollector {
         state.capture_summary = Some(stream);
         measurements::write_json(&session.dir.join("landlock-analysis.json"), &document)?;
         Ok(data)
+    }
+    fn finish(&self, session: &mut measurements::Session) -> Result<(), String> {
+        if session
+            .state::<CoreState>()
+            .borrow()
+            .attach_integrity_failure
+        {
+            Err(
+                "Landlock live-attach capture recorded integrity losses; partial evidence retained"
+                    .into(),
+            )
+        } else {
+            Ok(())
+        }
     }
     fn invalidate_processed_capture(
         &self,
@@ -1142,6 +1177,8 @@ impl measurements::Session {
             &collector.captures[0],
             &collector.captures[1],
             std::time::Duration::from_secs(15),
+            target,
+            self.state::<CoreState>().borrow().attach,
         ) {
             return Err(collector.startup_failure(
                 format!("Landlock CO-RE collector did not become ready: {error}"),
@@ -1632,6 +1669,8 @@ fn wait_for_core_ready(
     stdout: &crate::evidence::Capture,
     stderr: &crate::evidence::Capture,
     timeout: std::time::Duration,
+    target: measurements::ProcessIdentity,
+    attach: bool,
 ) -> Result<(), String> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -1645,6 +1684,13 @@ fn wait_for_core_ready(
         }
         let prefix = stdout.startup_bytes(4096)?;
         if core_protocol::startup_ready(&prefix)? {
+            let receipt = core_protocol::startup_target(&prefix)?;
+            if receipt.pid != target.pid
+                || receipt.start_ticks != target.start_time_ticks
+                || receipt.attach != attach
+            {
+                return Err("Landlock helper receipted a different target or capture mode".into());
+            }
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {

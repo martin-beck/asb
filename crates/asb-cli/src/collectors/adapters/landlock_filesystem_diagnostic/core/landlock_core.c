@@ -22,7 +22,7 @@
 #endif
 
 #define MAGIC 0x41534c4cU
-#define VERSION 4U
+#define VERSION 5U
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
 #define FALLBACK_COUNT 5U
@@ -61,6 +61,7 @@ struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_ent
 struct hook_receipt { uint16_t hook_id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
 struct task_lifetime { uint32_t tgid; uint64_t start_ticks; };
 struct time_base { uint64_t ticks_per_second; };
+struct target_receipt { uint32_t pid, mode; uint64_t start_ticks, ticks_per_second; };
 struct mmap_minimum { uint64_t value, known; };
 struct hook_spec { uint16_t id; const char *name; };
 struct hook_state { struct hook_spec spec; uint8_t status; uint8_t fallback; };
@@ -417,8 +418,8 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     snprintf(enter, sizeof(enter), "landlock_hook_%s_enter", states[index].spec.name);
     snprintf(exit, sizeof(exit), "landlock_hook_%s_exit", states[index].spec.name);
     size_t before = instance->links_count;
-    if (attach_program(instance, bpf_object__find_program_by_name(instance->object, enter)) ||
-        attach_program(instance, bpf_object__find_program_by_name(instance->object, exit))) {
+    if (attach_program(instance, bpf_object__find_program_by_name(instance->object, exit)) ||
+        attach_program(instance, bpf_object__find_program_by_name(instance->object, enter))) {
       while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
       states[index].status = HOOK_ATTACH_FAILED;
     }
@@ -429,8 +430,8 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     snprintf(enter, sizeof(enter), "landlock_%s_enter", fallbacks[index]);
     snprintf(exit, sizeof(exit), "landlock_%s_exit", fallbacks[index]);
     size_t before = instance->links_count;
-    if (attach_program(instance, bpf_object__find_program_by_name(instance->object, enter)) ||
-        attach_program(instance, bpf_object__find_program_by_name(instance->object, exit))) {
+    if (attach_program(instance, bpf_object__find_program_by_name(instance->object, exit)) ||
+        attach_program(instance, bpf_object__find_program_by_name(instance->object, enter))) {
       while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
       states[27 + index].fallback = FALLBACK_ATTACH_FAILED;
     }
@@ -689,7 +690,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "landlock-core: boundary-capable collector failed to load\n");
     close_instance(&instance); close(boundary.fd); return 1;
   }
-  if (emit(1, NULL, 0)) goto fail;
+  struct target_receipt target = { root.tgid, live_attach_mode ? 1U : 0U, root.start_ticks, base.ticks_per_second };
+  if (emit(1, &target, sizeof(target))) goto fail;
   for (size_t index = 0; index < HOOK_COUNT; index++) {
     struct hook_receipt receipt = { .hook_id = states[index].spec.id, .status = states[index].status,
                                     .reserved = { states[index].fallback } };

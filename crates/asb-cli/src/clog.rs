@@ -763,7 +763,7 @@ fn attach(mut options: Options, pids: Vec<u32>) -> Result<u8, String> {
                 &directory,
                 collector,
                 Some(
-                    "Attached to an already-running process; activity before attachment and processes racing the initial snapshot may be missing. Unmatched hook returns are not counted in live-attach mode, so zero unmatched entries does not establish correlation integrity.",
+                    "Attached to an already-running process; activity before attachment and processes racing the initial snapshot may be missing, including later descendants of missed tasks. Unmatched hook returns are not counted in live-attach mode, so zero unmatched entries does not establish correlation integrity.",
                 ),
             ) {
                 errors.push(format!("{collector} report: {error}"));

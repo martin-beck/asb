@@ -22,8 +22,9 @@ It leaves target processes and their AppArmor profiles unchanged. Each root has
 its own `pid-PID` directory containing per-collector reports and raw evidence;
 roots that are already ancestors and descendants at startup are rejected.
 Lineage can change during collection, so separate root reports may overlap.
-Existing threads and descendants are sampled from `/proc`, and subsequent forks
-are followed by the collectors. This live snapshot races process creation,
+Existing threads and descendants are sampled from `/proc`, and forks from
+already-admitted tasks are followed by the collectors. Forks from tasks not
+yet admitted during the initial snapshot can be missed permanently. This live snapshot races process creation,
 exit, and reparenting, and activity before attachment is unavailable. Reports
 therefore mark capture as incomplete. In live-attach mode unmatched hook
 returns are not counted, so a zero unmatched count does not establish
@@ -31,7 +32,11 @@ correlation integrity. Each root's `attach-session.json` records its identity,
 stop reason, and these limitations. Process leaders and Linux pidfds are
 required. Processes may keep running after an interrupted capture or after the
 last requested root exits. Collector failure stops capture early and is reported
-as an error with the retained evidence path.
+as an error with the retained evidence path. Recorded integrity losses produce
+a nonzero exit status, even when incomplete reports can be retained.
+AppArmor separately records hook entries still outstanding when live collection
+stops. These residuals may include boundary-crossing calls or earlier lost
+returns; until they can be distinguished, they count as integrity failures.
 
 Install the project-local helpers with `asb tool install apparmor-core` and
 `asb tool install landlock-core`. By default, AppArmor hook observation does

@@ -370,6 +370,24 @@ pub(crate) fn verify_report_details_and_qualification(
             }
             Ok(())
         })?;
+    if let Some(target) = stream.target {
+        if analysis["raw_target"]
+            != json!({"pid":target.pid,"start_time_ticks":target.start_ticks,"attach":target.attach,"ticks_per_second":target.ticks_per_second})
+            || target.attach != live_attach
+        {
+            return Err(
+                "Landlock raw target receipt differs from report identity or capture mode".into(),
+            );
+        }
+        if live_attach
+            && analysis["live_attach_root"]
+                != json!({"pid":target.pid,"start_time_ticks":target.start_ticks})
+        {
+            return Err("Landlock live-attach root differs from raw target receipt".into());
+        }
+    } else if live_attach {
+        return Err("Landlock live-attach raw target receipt is unavailable".into());
+    }
     if let Some(cursor) = hooks.as_mut()
         && cursor.next()?.is_some()
     {
@@ -1153,6 +1171,37 @@ mod tests {
         )
     }
 
+    fn current_capture(bytes: &[u8], target: crate::measurements::ProcessIdentity) -> Vec<u8> {
+        let mut output = Vec::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let length =
+                u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            let kind = u16::from_le_bytes(bytes[offset + 6..offset + 8].try_into().unwrap());
+            let mut body = bytes[offset + 32..offset + length].to_vec();
+            match kind {
+                1 => {
+                    body.extend(target.pid.to_le_bytes());
+                    body.extend(0u32.to_le_bytes());
+                    body.extend(target.start_time_ticks.to_le_bytes());
+                    body.extend(100u64.to_le_bytes());
+                }
+                2 => {
+                    body.extend(1u64.to_le_bytes());
+                    body.extend(1u64.to_le_bytes());
+                }
+                3 => body.extend(1u64.to_le_bytes()),
+                _ => {}
+            }
+            let sequence = u64::from_le_bytes(bytes[offset + 16..offset + 24].try_into().unwrap());
+            let mut frame = frame(kind, sequence, &body);
+            frame[4..6].copy_from_slice(&5u16.to_le_bytes());
+            output.extend(frame);
+            offset += length;
+        }
+        output
+    }
+
     #[test]
     fn unavailable_operation_downgrades_legacy_and_new_candidate_receipts() {
         use sha2::{Digest, Sha256};
@@ -1227,6 +1276,8 @@ mod tests {
         let offset = 32 + 33 * 40 + 32;
         bytes[offset + 40..offset + 42].copy_from_slice(&0u16.to_le_bytes());
         let mut session = measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+        session.attach_pid(std::process::id()).unwrap();
+        let bytes = current_capture(&bytes, session.measurement_target().unwrap());
         {
             let state = session.state::<super::super::CoreState>();
             let mut state = state.borrow_mut();
@@ -1301,6 +1352,8 @@ mod tests {
         assert!(stream.events[0].usage(&inventory).unwrap().is_some());
         assert!(stream.events[1].classification_unqualified(&inventory));
         let mut session = measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+        session.attach_pid(std::process::id()).unwrap();
+        let bytes = current_capture(&bytes, session.measurement_target().unwrap());
         session.set_test_adapters(vec![&super::super::CORE_ADAPTER]);
         let boot = "12345678-1234-1234-1234-123456789abc";
         let _boot = crate::measurements::turns::TestBoundaryBoot::new(boot);

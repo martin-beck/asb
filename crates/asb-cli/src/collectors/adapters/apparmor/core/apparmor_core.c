@@ -55,14 +55,18 @@
 #define DRAIN_BUDGET_NS (120ULL * 1000000000ULL)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; char audit_op[32], audit_name[256]; uint32_t profile_status, profile_mode; char profile_name[128], profile_namespace[128]; uint64_t start_boottime_ns, process_start_boottime_ns; };
+struct compact_event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; uint64_t start_boottime_ns, process_start_boottime_ns; };
 struct fork_event { uint32_t parent_tgid, parent_tid, child_tgid, child_tid; uint64_t parent_start_ticks, child_start_ticks, fork_ns, parent_start_boottime_ns, child_start_boottime_ns; };
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; };
+struct final_v11 { struct final integrity; uint64_t residual_inflight, residual_depths; uint64_t correlation_causes[5]; };
 struct boundary_marker { uint64_t kind, sequence; };
 struct reader { uint64_t expected_marker; bool marker_seen; };
 struct receipt { uint16_t id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
 struct lifetime { uint32_t tgid, pad; uint64_t start_ticks; };
+struct target_receipt { uint32_t pid, mode; uint64_t start_ticks, ticks_per_second; };
 struct instance { struct bpf_object *obj; struct bpf_link *links[MAX_LINKS]; size_t count; struct ring_buffer *ring; };
 _Static_assert(sizeof(struct header) == 32 && sizeof(struct event) == 648, "wire event ABI");
+_Static_assert(sizeof(struct compact_event) == 96, "compact event ABI");
 _Static_assert(sizeof(struct fork_event) == 56, "wire fork ABI");
 _Static_assert(sizeof(struct final) == 48 && sizeof(struct receipt) == 8, "wire receipt ABI");
 static volatile sig_atomic_t stopping;
@@ -119,6 +123,11 @@ static int receive(void *context, void *data, size_t size)
     }
     if (size == sizeof(struct fork_event)) {
         if (emit(5, data, size)) { reader_errors++; return -1; }
+        return 0;
+    }
+    if (size == sizeof(struct compact_event)) {
+        const struct compact_event *event = data;
+        if (!event->id || emit(2, data, size)) { reader_errors++; return -1; }
         return 0;
     }
     if (size != sizeof(struct event)) { reader_errors++; return -1; }
@@ -318,7 +327,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
                 struct reader *reader, bool boundary_enabled)
 {
     bool reviewed = supported_release();
-    if (!reviewed) wire_version = 8;
+    wire_version = reviewed ? 13 : 14;
     if (!apparmor_active()) { fprintf(stderr, "apparmor-core: AppArmor is not listed in active LSMs\n"); return -1; }
     struct btf *btf = btf__parse("/sys/kernel/btf/vmlinux", NULL);
     if (!btf || libbpf_get_error(btf)) {
@@ -374,13 +383,13 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         mark(status, 1, 3); return -1;
     }
     if (live_attach_mode && seed_live_tasks(in->obj, root->tgid, root->start_ticks)) { mark(status, 1, 3); return -1; }
-    if (reviewed && (attach_symbol(in, "apparmor_audit", "common_lsm_audit", 0, false)
-        || attach_symbol(in, "apparmor_audit_exit", "common_lsm_audit", 0, true))) status[0] = 3;
+    if (reviewed && (attach_symbol(in, "apparmor_audit_exit", "common_lsm_audit", 0, true)
+        || attach_symbol(in, "apparmor_audit", "common_lsm_audit", 0, false))) status[0] = 3;
     for (size_t i = 0; i < APPARMOR_HOOK_COUNT; i++) {
         if (status[i + 1] != 1) continue;
         size_t before = in->count;
-        if (attach_symbol(in, "apparmor_enter", apparmor_hooks[i].function, i + 1, false)
-            || attach_symbol(in, "apparmor_exit", apparmor_hooks[i].function, i + 1, true)) {
+        if (attach_symbol(in, "apparmor_exit", apparmor_hooks[i].function, i + 1, true)
+            || attach_symbol(in, "apparmor_enter", apparmor_hooks[i].function, i + 1, false)) {
             while (in->count > before) bpf_link__destroy(in->links[--in->count]);
             status[i + 1] = 3;
         }
@@ -493,9 +502,10 @@ static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buf
         return polled;
     }
 }
-static struct final settle(struct instance *in)
+static struct final_v11 settle(struct instance *in)
 {
     struct final total = {};
+    struct final_v11 result = {};
     total.reserved = 2;
     detach(in);
     if (in->ring) {
@@ -508,14 +518,28 @@ static struct final settle(struct instance *in)
         struct bpf_map *map = bpf_object__find_map_by_name(in->obj, "integrity");
         uint64_t drain_outcome = total.reserved;
         if (!map || bpf_map_lookup_elem(bpf_map__fd(map), &zero, &total)) reader_errors++;
+        map = bpf_object__find_map_by_name(in->obj, "correlation_causes");
+        if (!map || bpf_map_lookup_elem(bpf_map__fd(map), &zero, &result.correlation_causes)) reader_errors++;
+        map = bpf_object__find_map_by_name(in->obj, "depth_limit_hooks");
+        if (!map) reader_errors++;
+        else for (uint32_t hook = 0; hook <= APPARMOR_HOOK_COUNT; hook++) {
+            uint64_t count = 0;
+            if (bpf_map_lookup_elem(bpf_map__fd(map), &hook, &count)) { reader_errors++; break; }
+            if (count) fprintf(stderr, "apparmor-core: depth-limit hook=%u count=%llu\n", hook, (unsigned long long)count);
+        }
         total.reserved = drain_outcome;
         const char *names[] = { "inflight", "depths", "admitted_tasks" };
         for (size_t i = 0; i < 3; i++) {
             uint64_t remaining = i == 2 ? admitted_remainder(in)
                 : count_entries(bpf_object__find_map_by_name(in->obj, names[i]));
             if (remaining == UINT64_MAX) reader_errors++;
-            else if (i == 0) total.unmatched_entries += remaining;
-            else if (i == 1) total.correlation_overflows += remaining;
+            else if (i == 0) {
+                result.residual_inflight = remaining;
+                total.unmatched_entries += remaining;
+            } else if (i == 1) {
+                result.residual_depths = remaining;
+                total.correlation_overflows += remaining;
+            }
             else total.lifecycle_gaps += remaining;
         }
         uint64_t root_observations = 0;
@@ -527,7 +551,8 @@ static struct final settle(struct instance *in)
         }
     }
     total.reader_truncations += reader_errors;
-    return total;
+    result.integrity = total;
+    return result;
 }
 
 /* A marker proves only that this reader consumed earlier ring reservations;
@@ -696,7 +721,8 @@ int main(int argc, char **argv)
         close_instance(&in); close(boundary.fd); return 1;
     }
     signal(SIGINT, halt); signal(SIGTERM, halt);
-    if (emit(1, NULL, 0)) goto io_failure;
+    struct target_receipt target = { root.tgid, live_attach_mode ? 1U : 0U, root.start_ticks, (uint64_t)hz };
+    if (emit(1, &target, sizeof(target))) goto io_failure;
     for (size_t i = 0; i <= APPARMOR_HOOK_COUNT; i++) {
         struct receipt item = { .id = i, .status = status[i] };
         if (emit(4, &item, sizeof(item))) goto io_failure;
@@ -719,9 +745,11 @@ int main(int argc, char **argv)
         }
     }
     if (boundary.fd >= 0 && boundary_incomplete(&boundary, stopping)) reader_errors++;
-    struct final total = settle(&in);
+    struct final_v11 settled = settle(&in);
+    struct final total = settled.integrity;
     if (failed) total.reader_truncations++;
-    if (emit(3, &total, sizeof(total)) || fflush(stdout)) goto io_failure;
+    settled.integrity = total;
+    if (emit(3, &settled, sizeof(settled)) || fflush(stdout)) goto io_failure;
     close_instance(&in);
     if (boundary.fd >= 0) close(boundary.fd);
     return failed || (boundary.fd >= 0 && (total.ring_drops || total.correlation_overflows ||

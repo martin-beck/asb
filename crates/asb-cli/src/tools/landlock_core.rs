@@ -309,7 +309,7 @@ mod tests {
         assert!(super::require_current_sources(&root).is_ok());
         fs::write(
             root.join("source/landlock_core.c"),
-            super::HELPER_SOURCE.replace("#define VERSION 4U", "#define VERSION 3U"),
+            super::HELPER_SOURCE.replace("#define VERSION 5U", "#define VERSION 4U"),
         )
         .unwrap();
         assert!(

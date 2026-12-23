@@ -64,13 +64,41 @@ pub(super) struct Fork {
 #[derive(Debug)]
 pub(super) struct Stream {
     pub version: u16,
+    pub target: Option<TargetReceipt>,
     pub events: Vec<Event>,
     pub forks: Vec<Fork>,
     pub receipts: BTreeMap<u16, u8>,
     pub losses: [u64; 5],
+    pub shutdown_residuals: Option<[u64; 2]>,
+    pub correlation_causes: Option<[u64; 5]>,
     pub terminal_ring_poll_zero: Option<bool>,
     pub total_events: u64,
     pub hook_counts: BTreeMap<u16, u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TargetReceipt {
+    pub pid: u32,
+    pub attach: bool,
+    pub start_ticks: u64,
+    pub ticks_per_second: u64,
+}
+
+fn target_receipt(body: &[u8]) -> Result<TargetReceipt, String> {
+    if body.len() != 24
+        || number(body, 0, 4) == 0
+        || number(body, 4, 4) > 1
+        || number(body, 8, 8) == 0
+        || number(body, 16, 8) == 0
+    {
+        return Err("invalid AppArmor target identity receipt".into());
+    }
+    Ok(TargetReceipt {
+        pid: number(body, 0, 4) as u32,
+        attach: number(body, 4, 4) == 1,
+        start_ticks: number(body, 8, 8),
+        ticks_per_second: number(body, 16, 8),
+    })
 }
 
 fn number(bytes: &[u8], offset: usize, len: usize) -> u64 {
@@ -112,21 +140,25 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     }
     let version = number(prefix, 4, 2);
     if number(prefix, 0, 4) != 0x4153_4c4c
-        || !matches!(version, 4..=8)
+        || !matches!(version, 4..=14)
         || number(prefix, 6, 2) != 1
-        || number(prefix, 8, 4) != HEADER as u64
+        || number(prefix, 8, 4) != (HEADER + if version >= 9 { 24 } else { 0 }) as u64
         || number(prefix, 12, 4) != 0
         || number(prefix, 16, 8) != 1
         || number(prefix, 24, 8) == 0
     {
         return Err("invalid AppArmor CO-RE ready frame".into());
     }
-    let required = HEADER + 82 * (HEADER + 8);
+    let ready_bytes = HEADER + if version >= 9 { 24 } else { 0 };
+    let required = ready_bytes + 82 * (HEADER + 8);
     if prefix.len() < required {
         return Ok(false);
     }
+    if version >= 9 {
+        target_receipt(&prefix[HEADER..ready_bytes])?;
+    }
     for i in 0..82 {
-        let at = HEADER + i * (HEADER + 8);
+        let at = ready_bytes + i * (HEADER + 8);
         let frame = &prefix[at..at + HEADER + 8];
         if number(frame, 0, 4) != 0x4153_4c4c
             || number(frame, 4, 2) != version
@@ -136,21 +168,30 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
             || number(frame, 16, 8) != (i + 2) as u64
             || number(frame, 24, 8) == 0
             || number(frame, HEADER, 2) != i as u64
-            || if version == 8 {
+            || if matches!(version, 8 | 10 | 12 | 14) {
                 !matches!(frame[HEADER + 2], 1..=3)
             } else {
                 frame[HEADER + 2] != 1
             }
-            || (version == 8 && i == 0 && frame[HEADER + 2] != 2)
+            || (matches!(version, 8 | 10 | 12 | 14) && i == 0 && frame[HEADER + 2] != 2)
             || frame[HEADER + 3..HEADER + 8] != [0; 5]
         {
             return Err(format!("AppArmor hook/audit receipt {i} is not attached"));
         }
     }
-    if version == 8 && !(1..82).any(|i| prefix[HEADER + i * (HEADER + 8) + HEADER + 2] == 1) {
+    if matches!(version, 8 | 10 | 12 | 14)
+        && !(1..82).any(|i| prefix[ready_bytes + i * (HEADER + 8) + HEADER + 2] == 1)
+    {
         return Err("no compatible AppArmor hooks were attached".into());
     }
     Ok(true)
+}
+
+pub(super) fn ready_target(prefix: &[u8]) -> Result<TargetReceipt, String> {
+    if !ready(prefix)? || number(prefix, 4, 2) < 9 {
+        return Err("AppArmor helper lacks a target identity receipt".into());
+    }
+    target_receipt(&prefix[HEADER..HEADER + 24])
 }
 
 #[cfg(test)]
@@ -200,10 +241,13 @@ pub(super) fn decode_reader_events_with_losses(
     let mut consumed = 0usize;
     let mut sequence = 0;
     let mut version = None;
+    let mut target = None;
     let mut receipts = BTreeMap::new();
     let mut events = Vec::new();
     let mut forks = Vec::new();
     let mut losses = None;
+    let mut shutdown_residuals = None;
+    let mut correlation_causes = None;
     let mut terminal_ring_poll_zero = None;
     let mut total_events = 0u64;
     let mut hook_counts = BTreeMap::<u16, u64>::new();
@@ -235,6 +279,18 @@ pub(super) fn decode_reader_events_with_losses(
                 (kind, length),
                 (1, 32) | (2, 128) | (2, 680) | (3, 80) | (4, 40) | (5, 88)
             ),
+            9..=10 => matches!(
+                (kind, length),
+                (1, 56) | (2, 128) | (2, 680) | (3, 80) | (4, 40) | (5, 88)
+            ),
+            11..=12 => matches!(
+                (kind, length),
+                (1, 56) | (2, 128) | (2, 680) | (3, 96) | (4, 40) | (5, 88)
+            ),
+            13..=14 => matches!(
+                (kind, length),
+                (1, 56) | (2, 128) | (2, 680) | (3, 136) | (4, 40) | (5, 88)
+            ),
             _ => false,
         };
         if version.is_none() {
@@ -261,17 +317,21 @@ pub(super) fn decode_reader_events_with_losses(
             .map_err(|_| "truncated AppArmor frame body")?;
         let body = &payload[..length - HEADER];
         match kind {
-            1 if sequence == 1 => {}
+            1 if sequence == 1 => {
+                if frame_version >= 9 {
+                    target = Some(target_receipt(body)?);
+                }
+            }
             4 if sequence <= 83 && losses.is_none() => {
                 let id = number(body, 0, 2) as u16;
                 if id > HOOKS
                     || id as u64 != sequence - 2
-                    || if frame_version == 8 {
+                    || if matches!(frame_version, 8 | 10 | 12 | 14) {
                         !matches!(body[2], 1..=3)
                     } else {
                         body[2] != 1
                     }
-                    || (frame_version == 8 && id == 0 && body[2] != 2)
+                    || (matches!(frame_version, 8 | 10 | 12 | 14) && id == 0 && body[2] != 2)
                     || body[3..8] != [0; 5]
                     || receipts.insert(id, body[2]).is_some()
                 {
@@ -290,14 +350,14 @@ pub(super) fn decode_reader_events_with_losses(
                     || (id == 0
                         && length
                             != match frame_version {
-                                6..=8 => 680,
+                                6..=14 => 680,
                                 5 => 672,
                                 _ => 664,
                             })
                     || (id != 0 && frame_version == 5 && length != 120)
                     || (id != 0 && frame_version >= 6 && length != 128)
                     || receipts.get(&id) != Some(&1)
-                    || (frame_version == 8 && (id == 0 || flags & 4 == 0))
+                    || (matches!(frame_version, 8 | 10 | 12 | 14) && (id == 0 || flags & 4 == 0))
                     || operation != u16::from(id == 0)
                     || flags & !63 != 0
                     || (id != 0 && flags & 51 != 0)
@@ -378,7 +438,7 @@ pub(super) fn decode_reader_events_with_losses(
                     exit_ns,
                     operation,
                     flags,
-                    unqualified_return: frame_version == 8,
+                    unqualified_return: matches!(frame_version, 8 | 10 | 12 | 14),
                     values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
                     audit_op,
                     audit_name,
@@ -426,11 +486,25 @@ pub(super) fn decode_reader_events_with_losses(
             3 if sequence > 83 && losses.is_none() => {
                 terminal_ring_poll_zero = match (frame_version, number(body, 40, 8)) {
                     (4..=6, 0) => None,
-                    (7 | 8, 1) => Some(true),
-                    (7 | 8, 2) => Some(false),
+                    (7..=14, 1) => Some(true),
+                    (7..=14, 2) => Some(false),
                     _ => return Err("invalid AppArmor terminal ring poll receipt".into()),
                 };
                 let counters: [u64; 5] = std::array::from_fn(|i| number(body, i * 8, 8));
+                if frame_version >= 11 {
+                    shutdown_residuals = Some([number(body, 48, 8), number(body, 56, 8)]);
+                }
+                if frame_version >= 13 {
+                    let causes: [u64; 5] = std::array::from_fn(|i| number(body, 64 + i * 8, 8));
+                    let sum = causes
+                        .iter()
+                        .try_fold(0u64, |sum, value| sum.checked_add(*value))
+                        .ok_or("AppArmor correlation cause count overflow")?;
+                    if sum > counters[1] {
+                        return Err("AppArmor correlation causes exceed the overflow count".into());
+                    }
+                    correlation_causes = Some(causes);
+                }
                 if !allow_losses && counters.iter().any(|value| *value != 0) {
                     return Err(format!(
                         "AppArmor transport or lifecycle losses: {counters:?}"
@@ -450,16 +524,20 @@ pub(super) fn decode_reader_events_with_losses(
     }
     if receipts.len() != 82
         || losses.is_none()
-        || (version == Some(8) && !receipts.iter().any(|(id, status)| *id != 0 && *status == 1))
+        || (matches!(version, Some(8 | 10 | 12 | 14))
+            && !receipts.iter().any(|(id, status)| *id != 0 && *status == 1))
     {
         return Err("AppArmor stream lacks complete receipts/final integrity".into());
     }
     Ok(Stream {
         version: version.unwrap() as u16,
+        target,
         events,
         forks,
         receipts,
         losses: losses.unwrap(),
+        shutdown_residuals,
+        correlation_causes,
         terminal_ring_poll_zero,
         total_events,
         hook_counts,
@@ -496,6 +574,63 @@ mod tests {
         }
         bytes.extend(versioned_frame(version, 3, 84, &[0; 48]));
         bytes
+    }
+
+    #[test]
+    fn target_receipt_is_required_and_round_trips() {
+        for version in [9, 10, 11, 12, 13, 14] {
+            let mut identity = [0u8; 24];
+            identity[0..4].copy_from_slice(&42u32.to_le_bytes());
+            identity[4..8].copy_from_slice(&1u32.to_le_bytes());
+            identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+            identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+            let mut bytes = versioned_frame(version, 1, 1, &identity);
+            for id in 0..82u16 {
+                let mut receipt = [0u8; 8];
+                receipt[0..2].copy_from_slice(&id.to_le_bytes());
+                receipt[2] = if matches!(version, 10 | 12 | 14) && id == 0 {
+                    2
+                } else {
+                    1
+                };
+                bytes.extend(versioned_frame(version, 4, u64::from(id) + 2, &receipt));
+            }
+            let mut final_body = vec![
+                0u8;
+                if version >= 13 {
+                    104
+                } else if version >= 11 {
+                    64
+                } else {
+                    48
+                }
+            ];
+            final_body[40..48].copy_from_slice(&1u64.to_le_bytes());
+            if version >= 11 {
+                final_body[48..56].copy_from_slice(&3u64.to_le_bytes());
+                final_body[56..64].copy_from_slice(&4u64.to_le_bytes());
+            }
+            bytes.extend(versioned_frame(version, 3, 84, &final_body));
+            let expected = TargetReceipt {
+                pid: 42,
+                attach: true,
+                start_ticks: 123,
+                ticks_per_second: 100,
+            };
+            assert_eq!(ready_target(&bytes).unwrap(), expected);
+            assert_eq!(decode(&bytes).unwrap().target, Some(expected));
+            assert_eq!(
+                decode(&bytes).unwrap().shutdown_residuals,
+                (version >= 11).then_some([3, 4])
+            );
+            assert_eq!(
+                decode(&bytes).unwrap().correlation_causes,
+                (version >= 13).then_some([0; 5])
+            );
+            bytes[HEADER + 4] = 2;
+            assert!(ready(&bytes).is_err());
+            assert!(decode(&bytes).is_err());
+        }
     }
 
     #[test]
