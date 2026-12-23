@@ -60,7 +60,8 @@ hook signatures are not qualified, and hook return values and audit details
 are unavailable. Kernels missing required BPF, BTF, or tracing facilities may
 not support the helper at all. Both collectors need kernel BTF and noninteractive
 privilege for their helpers. `clog check` reports the first missing prerequisite
-and an actionable next step for each collector. The current ASB privilege route
+in its collector summary as well as independent host prerequisite rows and
+enablement advice supplied by each collector. The current ASB privilege route
 requires `sudo -n true`; it does not support helper-only sudo policies or a
 sudo-free root/capability route. Check results do not prove that the helper's
 actual argument-bearing invocation is authorized.
