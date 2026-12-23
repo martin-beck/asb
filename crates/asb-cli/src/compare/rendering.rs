@@ -2457,7 +2457,7 @@ fn render_apparmor_section(
     }
     if let Some(coverage) = document.and_then(|value| value.get("coverage")) {
         html.push_str(&format!(
-            "<details><summary>AppArmor coverage</summary><pre>{}</pre></details>",
+            "<details><summary>AppArmor coverage: recorded, not independently verified</summary><pre>{}</pre></details>",
             escape(&serde_json::to_string_pretty(coverage).unwrap_or_default())
         ));
     }
@@ -2750,13 +2750,19 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
                 {
                     html.push_str("<p>Exclusive per-turn attribution is unavailable; retained non-exclusive collector evidence is available below.</p>");
                 }
+                if collector == "apparmor"
+                    && ["events", "unattributed_events"].iter().any(|key| {
+                        data[*key]
+                            .as_array()
+                            .is_some_and(|events| !events.is_empty())
+                    })
+                {
+                    html.push_str("<p>AppArmor lineage verification: unverified for this capture. The lineage_spawn_turn hint may be checked only when suitable retained fork and root evidence is available; a tick-based root match cannot exclude same-tick reuse, and lineage does not establish causal ownership.</p>");
+                }
                 if let Some(events) = data["events"]
                     .as_array()
                     .filter(|events| !events.is_empty())
                 {
-                    if collector == "apparmor" {
-                        html.push_str("<p>The lineage_spawn_turn hint is not independently verified against the retained capture and does not establish causal ownership.</p>");
-                    }
                     if matches!(
                         landlock_scope,
                         Some(LandlockTurnScope::Legacy | LandlockTurnScope::Unknown)

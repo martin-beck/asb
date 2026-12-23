@@ -1881,12 +1881,16 @@ pub(super) fn load_collectors(
         None
     };
     let mut pending_apparmor_analysis = None;
+    let mut apparmor_metrics = BTreeMap::new();
     for entry in collector_files.into_iter().flatten() {
         let file = entry
             .map_err(|error| Error::Input(error.to_string()))?
             .path();
         if file.extension().and_then(|value| value.to_str()) != Some("json")
-            || file.file_name().and_then(|value| value.to_str()) == Some("run.json")
+            || matches!(
+                file.file_name().and_then(|value| value.to_str()),
+                Some("run.json" | "apparmor-complete-event-details.json")
+            )
         {
             continue;
         }
@@ -1910,9 +1914,17 @@ pub(super) fn load_collectors(
             }
         }
         if let Some(collector_metrics) = collector.get("metrics") {
-            flatten_numbers(&path_key(name), collector_metrics, metrics)?;
+            let destination = if matches!(name, "apparmor" | "apparmor-analysis") {
+                &mut apparmor_metrics
+            } else {
+                &mut *metrics
+            };
+            flatten_numbers(&path_key(name), collector_metrics, destination)?;
         }
         if let Some(collector_series) = collector.get("series") {
+            if matches!(name, "apparmor" | "apparmor-analysis") || name.starts_with("apparmor.") {
+                continue;
+            }
             let unit =
                 crate::collectors::time_unit::resolve(name, collector.get("series_timestamp_unit"))
                     .map_err(|reason| {
@@ -1931,6 +1943,9 @@ pub(super) fn load_collectors(
                     )));
                 }
                 for (metric, raw_values) in series_map {
+                    if metric == "apparmor" || metric.starts_with("apparmor.") {
+                        continue;
+                    }
                     insert_unique(
                         &mut series,
                         metric.clone(),
@@ -1953,6 +1968,7 @@ pub(super) fn load_collectors(
         }
     }
     validate_recorded_semantic_operations(&mut documents)?;
+    let mut apparmor_details_verified = false;
     if let Some(collector) = pending_apparmor_analysis
         && !matches!(collector["status"].as_str(), Some("failed" | "unavailable"))
         && !documents.get("apparmor").is_some_and(|receipt| {
@@ -2089,6 +2105,23 @@ pub(super) fn load_collectors(
             serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir,
                 "clock_verified":clock_verified}),
         );
+        apparmor_details_verified = true;
+    }
+    let mut unverified_current_apparmor = false;
+    if !apparmor_details_verified {
+        let analysis = documents.get("apparmor-analysis");
+        let current_receipt = analysis.is_some_and(|value| {
+            value["coverage"].get("lineage_receipt_version").is_some()
+                || value["coverage"].get("lineage_root_identity_v1").is_some()
+                || value["coverage"].get("hook_receipts").is_some()
+                || value["coverage"].get("portability_scope").is_some()
+                || value.get("audit_availability").is_some()
+        });
+        let failed = [documents.get("apparmor"), analysis]
+            .into_iter()
+            .flatten()
+            .any(|value| matches!(value["status"].as_str(), Some("failed" | "unavailable")));
+        unverified_current_apparmor = current_receipt && !failed;
     }
     let witness_available = independent_turn_witness_available(&documents);
     if !witness_available {
@@ -2137,7 +2170,7 @@ pub(super) fn load_collectors(
                 "apparmor",
                 witness_available,
                 fs::symlink_metadata(measurement_dir.join("apparmor.stdout")).is_ok(),
-            )? && !documents.contains_key("apparmor-complete-event-details")
+            )? && !apparmor_details_verified
             {
                 return Err(Error::Input(
                     "AppArmor observed operation sources require retained raw verification".into(),
@@ -2185,6 +2218,93 @@ pub(super) fn load_collectors(
             )
             .map_err(Error::Input)?;
         }
+    }
+    if unverified_current_apparmor {
+        return Err(Error::Input(
+            "AppArmor analysis requires retained raw verification".into(),
+        ));
+    }
+    metrics.retain(|key, _| {
+        !key.starts_with("apparmor.")
+            && !key.starts_with("apparmor\\.")
+            && !key.starts_with("apparmor-analysis.")
+    });
+    if apparmor_details_verified {
+        let key = format!("apparmor.{}", path_key("apparmor.hook_events"));
+        if let Some(value) = documents
+            .get("apparmor")
+            .and_then(|document| document.get("metrics"))
+            .and_then(|values| values.get("apparmor.hook_events"))
+        {
+            let count = documents["apparmor-complete-event-details"]["manifest"]["events"]
+                .as_u64()
+                .ok_or_else(|| Error::Input("AppArmor verified event count is missing".into()))?;
+            if value.as_f64() != Some(count as f64)
+                || apparmor_metrics.get(&key).copied() != Some(count as f64)
+            {
+                return Err(Error::Input(
+                    "AppArmor hook event scalar differs from retained raw capture".into(),
+                ));
+            }
+            insert_unique(metrics, key, count as f64)?;
+        }
+    } else {
+        let failed_status = [
+            documents.get("apparmor"),
+            documents.get("apparmor-analysis"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|value| {
+            value["status"]
+                .as_str()
+                .filter(|status| matches!(*status, "failed" | "unavailable"))
+        })
+        .map(str::to_owned);
+        for name in ["apparmor", "apparmor-analysis"] {
+            if let Some(document) = documents.get_mut(name) {
+                let status = document["status"]
+                    .as_str()
+                    .filter(|status| matches!(*status, "failed" | "unavailable"))
+                    .or(failed_status.as_deref())
+                    .unwrap_or("unavailable");
+                *document = serde_json::json!({"status":status,
+                    "reason":"AppArmor evidence is unavailable without retained raw verification"});
+            }
+        }
+    }
+    if !apparmor_details_verified
+        && let Some(collector) = documents
+            .get_mut("turn-measurements")
+            .and_then(|turns| turns.get_mut("collectors"))
+            .and_then(|collectors| collectors.get_mut("apparmor"))
+            .and_then(Value::as_object_mut)
+    {
+        collector.insert("status".into(), serde_json::json!("unavailable"));
+        collector.insert(
+            "reason".into(),
+            serde_json::json!(
+                "AppArmor turn data is unavailable without retained raw verification"
+            ),
+        );
+        for key in [
+            "observations",
+            "events",
+            "unattributed_events",
+            "event_pages",
+        ] {
+            collector.remove(key);
+        }
+    }
+    if let Some(collector) = documents
+        .get_mut("turn-measurements")
+        .and_then(|turns| turns.get_mut("collectors"))
+        .and_then(|collectors| collectors.get_mut("apparmor"))
+        .and_then(Value::as_object_mut)
+    {
+        // These receipt fields are not reconciled against the raw stream.
+        collector.remove("source_evidence");
+        collector.remove("coverage");
     }
     let landlock_failure = documents
         .get("landlock")

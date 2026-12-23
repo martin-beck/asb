@@ -98,6 +98,173 @@ struct AttributionIndex<'a> {
     turns: Vec<turns::Turn>,
 }
 
+fn verify_analysis_receipts(
+    analysis: &Value,
+    manifest: &Value,
+    inventory: &[String],
+    stream: &protocol::Stream,
+) -> Result<(), String> {
+    let partial = stream.version == 8;
+    let modern = partial
+        || ["portability_scope", "hook_receipts", "inventory_release"]
+            .iter()
+            .any(|field| analysis["coverage"].get(*field).is_some())
+        || analysis.get("audit_availability").is_some();
+    let hook_name = |id: u16| -> Result<&str, String> {
+        if id == 0 {
+            Ok("common_lsm_audit:apparmor")
+        } else {
+            inventory
+                .get(usize::from(id) - 1)
+                .map(String::as_str)
+                .ok_or_else(|| format!("AppArmor hook {id} is missing from inventory"))
+        }
+    };
+    let check = |object: &Value, key: &str, expected: Value, required: bool| match object.get(key) {
+        Some(actual) if *actual == expected => Ok(()),
+        None if !required => Ok(()),
+        _ => Err(format!("AppArmor {key} differs from raw capture")),
+    };
+    let receipts = if modern {
+        stream
+            .receipts
+            .iter()
+            .map(|(id, status)| {
+                Ok(json!({"hook":hook_name(*id)?,"state":match status {
+                    1 => "attached", 2 => "unavailable", 3 => "attach-failed", _ => "invalid"
+                }}))
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        Vec::new()
+    };
+    let counts = stream
+        .hook_counts
+        .iter()
+        .map(|(id, count)| Ok((hook_name(*id)?.to_owned(), *count)))
+        .collect::<Result<std::collections::BTreeMap<_, _>, String>>()?;
+    let coverage = &analysis["coverage"];
+    check(coverage, "hook_receipts", json!(receipts), modern)?;
+    check(
+        coverage,
+        "attached_hook_and_audit_receipts",
+        json!(
+            stream
+                .receipts
+                .values()
+                .filter(|status| **status == 1)
+                .count()
+        ),
+        modern,
+    )?;
+    check(coverage, "inventory_hooks", json!(inventory.len()), modern)?;
+    check(coverage, "transport_losses", json!(stream.losses), modern)?;
+    check(coverage, "reader_drained", json!(false), modern)?;
+    check(
+        coverage,
+        "shutdown_scope",
+        json!(super::SHUTDOWN_SCOPE),
+        modern,
+    )?;
+    check(
+        analysis,
+        "captured_hook_events",
+        json!(stream.total_events),
+        modern,
+    )?;
+    check(analysis, "hook_counts", json!(counts), modern)?;
+
+    let portability = if partial {
+        "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable."
+    } else {
+        "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven."
+    };
+    check(coverage, "portability_scope", json!(portability), modern)?;
+    let audit_count = stream.hook_counts.get(&0).copied().unwrap_or(0);
+    let retained = stream.events.len();
+    let availability = if partial {
+        "unavailable-unqualified-kernel"
+    } else {
+        "attached"
+    };
+    check(analysis, "audit_availability", json!(availability), modern)?;
+    check(
+        analysis,
+        "audit_events",
+        if partial {
+            Value::Null
+        } else {
+            json!(audit_count)
+        },
+        modern,
+    )?;
+    check(
+        analysis,
+        "retained_audit_events",
+        if partial {
+            Value::Null
+        } else {
+            json!(retained)
+        },
+        modern,
+    )?;
+    check(
+        analysis,
+        "audit_details_truncated",
+        if partial {
+            Value::Null
+        } else {
+            json!(audit_count > retained as u64)
+        },
+        modern,
+    )?;
+    let audit_scope = if partial {
+        "audit probe unavailable on this kernel; zero captured records is not evidence that no audits occurred"
+    } else {
+        "inline observations are a bounded sample; complete captured audit records are in complete_event_details pages"
+    };
+    let candidate_scope = if partial {
+        "unavailable: audit probe is not qualified for this kernel"
+    } else {
+        "partial literal file-permission suggestions from retained audit details only; not a complete profile or proof of effective policy"
+    };
+    check(analysis, "audit_detail_scope", json!(audit_scope), modern)?;
+    check(
+        analysis,
+        "candidate_rule_scope",
+        json!(candidate_scope),
+        modern,
+    )?;
+    if !partial {
+        let candidate_rules = stream
+            .events
+            .iter()
+            .filter_map(super::file_rule_candidate)
+            .collect::<std::collections::BTreeSet<_>>();
+        check(analysis, "candidate_rules", json!(candidate_rules), modern)?;
+    }
+    if partial {
+        check(manifest, "audit_availability", json!(availability), true)?;
+        if manifest.get("audit_events").is_some()
+            || manifest.get("audit_attribution").is_some()
+            || analysis.get("candidate_rules") != Some(&Value::Null)
+        {
+            return Err("AppArmor partial capture cannot claim audit observations or rules".into());
+        }
+    } else if manifest.get("audit_availability").is_some() {
+        return Err("AppArmor audit availability differs from raw capture".into());
+    }
+    let expected_status = if partial {
+        "partial-hook-observations"
+    } else if audit_count > retained as u64 {
+        "partial-audit-details"
+    } else {
+        "attached-symbol-observations"
+    };
+    check(analysis, "status", json!(expected_status), modern)?;
+    Ok(())
+}
+
 /// Verify pages against the retained wire stream and the recorded raw lifecycle
 /// windows. This establishes internal consistency, not a causal relationship.
 #[cfg(test)]
@@ -134,20 +301,25 @@ pub(super) fn verify_report_with_analysis(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(error) => return Err(format!("cannot inspect AppArmor turn boundaries: {error}")),
     };
-    let boundaries = if boundaries_missing
-        || clock_unavailable
-            == manifest["events"]
-                .as_u64()
-                .ok_or("AppArmor event count missing")?
+    let event_count = manifest["events"]
+        .as_u64()
+        .ok_or("AppArmor event count missing")?;
+    let boundaries = if boundaries_missing || (event_count > 0 && clock_unavailable == event_count)
     {
         None
     } else {
         let text =
             crate::compare::read_apparmor_evidence(directory, "agent-turns.json", 1024 * 1024)?;
-        let boundaries: turns::Boundaries = serde_json::from_slice(&text)
+        let document: Value = serde_json::from_slice(&text)
             .map_err(|error| format!("invalid AppArmor raw turn boundaries: {error}"))?;
-        boundaries.validate(Some(boundaries.total_turns))?;
-        Some(boundaries)
+        if event_count == 0 && document["status"] == "unavailable" {
+            None
+        } else {
+            let boundaries: turns::Boundaries = serde_json::from_value(document)
+                .map_err(|error| format!("invalid AppArmor raw turn boundaries: {error}"))?;
+            boundaries.validate(Some(boundaries.total_turns))?;
+            Some(boundaries)
+        }
     };
     let clock = boundaries.as_ref().and_then(|value| {
         turns::KernelMonotonicClock::from_recorded_domain(
@@ -156,10 +328,73 @@ pub(super) fn verify_report_with_analysis(
             value.kernel_monotonic_offset_nanos?,
         )
     });
+    let (observations, turn_measurements_missing) =
+        match std::fs::symlink_metadata(directory.join("turn-measurements.json")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, true),
+            Err(error) => return Err(format!("cannot inspect AppArmor turn evidence: {error}")),
+            Ok(_) => {
+                let text = crate::compare::read_apparmor_evidence(
+                    directory,
+                    "turn-measurements.json",
+                    64 * 1024 * 1024,
+                )?;
+                let document: Value = serde_json::from_slice(&text).map_err(|error| {
+                    format!("invalid AppArmor turn measurement evidence: {error}")
+                })?;
+                let collector = document["collectors"].get("apparmor");
+                if collector.is_some_and(|value| !value.is_object()) {
+                    return Err("invalid AppArmor turn collector document".into());
+                }
+                let observations = match collector.and_then(|value| value.get("observations")) {
+                    None if collector.is_some()
+                        && (manifest.get("lineage_receipt_required").is_some()
+                            || analysis.is_some_and(|value| {
+                                value["coverage"].get("lineage_receipt_version").is_some()
+                            })
+                            || collector.and_then(|value| value.get("status")).is_some()) =>
+                    {
+                        return Err("AppArmor turn observations are missing".into());
+                    }
+                    None => None,
+                    Some(value) => {
+                        let values = value
+                            .as_array()
+                            .ok_or("invalid AppArmor turn observations")?;
+                        if values.len() > 65_536 {
+                            return Err("AppArmor turn observations exceed capture bound".into());
+                        }
+                        Some(values.clone())
+                    }
+                };
+                (observations, false)
+            }
+        };
+    let (boundaries, clock) = if event_count == 0 && turn_measurements_missing {
+        (None, None)
+    } else {
+        (boundaries, clock)
+    };
     if boundaries.is_some() && clock.is_none() {
         return Err("AppArmor recorded turn clock offset is unavailable".into());
     }
+    if boundaries.is_none()
+        && observations
+            .as_ref()
+            .is_some_and(|values| !values.is_empty())
+    {
+        return Err(
+            "AppArmor turn observations cannot be reconciled without a usable clock".into(),
+        );
+    }
+    let mut counter = match (clock.as_ref(), boundaries.as_ref()) {
+        (Some(clock), Some(boundaries)) if observations.is_some() => Some(
+            super::TurnCounter::new(clock.clone(), boundaries)
+                .ok_or("AppArmor turn observation clock or boundaries are invalid")?,
+        ),
+        _ => None,
+    };
     let mut source_events = std::collections::BTreeMap::new();
+    let mut retained_source_events = std::collections::BTreeMap::new();
     let operation_path = directory.join("operation-events.json");
     let source_version = match std::fs::symlink_metadata(&operation_path) {
         Ok(_) => {
@@ -175,6 +410,35 @@ pub(super) fn verify_report_with_analysis(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(format!("cannot inspect operation evidence: {error}")),
     };
+    let lineage_version = analysis
+        .and_then(|value| value["coverage"].get("lineage_receipt_version"))
+        .is_some();
+    let turn_samples = source_version || (lineage_version && boundaries.is_some());
+    if lineage_version && !turn_samples {
+        match std::fs::symlink_metadata(directory.join("turn-measurements.json")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot inspect AppArmor turn evidence: {error}")),
+            Ok(_) => {
+                let text = crate::compare::read_apparmor_evidence(
+                    directory,
+                    "turn-measurements.json",
+                    64 * 1024 * 1024,
+                )?;
+                let turns: Value = serde_json::from_slice(&text).map_err(|error| {
+                    format!("invalid AppArmor turn measurement evidence: {error}")
+                })?;
+                if ["events", "unattributed_events"].iter().any(|key| {
+                    turns["collectors"]["apparmor"][*key]
+                        .as_array()
+                        .is_some_and(|events| !events.is_empty())
+                }) {
+                    return Err(
+                        "AppArmor turn events cannot be reconciled without a usable clock".into(),
+                    );
+                }
+            }
+        }
+    }
     let mut independent_clock = false;
     if let Some(boundaries) = &boundaries {
         let expected = json!({
@@ -230,7 +494,7 @@ pub(super) fn verify_report_with_analysis(
         .zip(clock.as_ref())
         .map(|(boundaries, clock)| AttributionIndex::new(boundaries, clock))
         .transpose()?;
-    if source_version {
+    if turn_samples {
         let text = crate::compare::read_apparmor_evidence(
             directory,
             "turn-measurements.json",
@@ -241,6 +505,9 @@ pub(super) fn verify_report_with_analysis(
         let events = turns["collectors"]["apparmor"]["events"]
             .as_array()
             .ok_or("AppArmor inline turn events missing")?;
+        if events.len() > protocol::MAX_EVENT_DETAILS {
+            return Err("AppArmor inline turn event sample exceeds capture bound".into());
+        }
         if attribution.is_none() && !events.is_empty() {
             return Err(
                 "AppArmor source clock unavailable; assigned source events cannot be reconciled"
@@ -256,30 +523,72 @@ pub(super) fn verify_report_with_analysis(
                 return Err("duplicate AppArmor turn event ID".into());
             }
         }
+        if analysis.is_some_and(|value| value["coverage"].get("lineage_receipt_version").is_some())
+        {
+            let retained = turns["collectors"]["apparmor"]["unattributed_events"]
+                .as_array()
+                .ok_or("AppArmor retained turn events missing")?;
+            if events.len().saturating_add(retained.len()) > protocol::MAX_EVENT_DETAILS {
+                return Err("AppArmor turn event partitions exceed capture bound".into());
+            }
+            if attribution.is_none() && !retained.is_empty() {
+                return Err("AppArmor source clock unavailable; retained source events cannot be reconciled".into());
+            }
+            for event in retained {
+                let id = event["id"]
+                    .as_u64()
+                    .filter(|id| *id > 0)
+                    .ok_or("invalid AppArmor retained turn event ID")?;
+                if source_events.contains_key(&id)
+                    || retained_source_events.insert(id, event.clone()).is_some()
+                {
+                    return Err("duplicate AppArmor turn event ID".into());
+                }
+            }
+        }
     }
     let raw = crate::compare::open_apparmor_capture(directory)?;
     let mut page_index = 0usize;
     let mut position = 0usize;
     let mut entries = Vec::<Value>::new();
+    let mut lineage_events = Vec::new();
     let mut validated = 0u64;
     let mut counts = [0u64; 4];
     let mut audit_counts = [0u64; 4];
     let mut retained_audits = 0usize;
     let stream = protocol::decode_reader_events(raw, |event| {
+        if let Some(counter) = counter.as_mut() {
+            counter.observe(event.id, event.entry_ns, event.exit_ns)?;
+            if counter.counts.len() > 65_536 {
+                return Err("AppArmor turn observations exceed capture bound".into());
+            }
+        }
         if event.id == 0 {
             retained_audits += 1;
         }
-        let recorded = source_events.remove(&event.sequence);
-        if source_version
+        let recorded_assigned = source_events.remove(&event.sequence);
+        let recorded_retained = retained_source_events.remove(&event.sequence);
+        let recorded = recorded_assigned.as_ref().or(recorded_retained.as_ref());
+        if turn_samples
             && !boundaries_missing
             && event.id == 0
             && retained_audits <= protocol::MAX_EVENT_DETAILS
         {
             let (turn, _, _, _) =
                 classify_interval(event.entry_ns, event.exit_ns, attribution.as_ref())?;
-            if turn.is_some() && recorded.is_none() {
+            if turn.is_some() && recorded_assigned.is_none() {
                 return Err(
                     "AppArmor assigned retained audit event missing from turn sample".into(),
+                );
+            }
+            if turn.is_none()
+                && attribution.is_some()
+                && analysis
+                    .is_some_and(|value| value["coverage"].get("lineage_receipt_version").is_some())
+                && recorded_retained.is_none()
+            {
+                return Err(
+                    "AppArmor non-exclusive retained audit event missing from turn sample".into(),
                 );
             }
         }
@@ -287,10 +596,24 @@ pub(super) fn verify_report_with_analysis(
             let index = attribution
                 .as_ref()
                 .ok_or("AppArmor source clock unavailable")?;
-            let (turn, _, _, normalized) =
+            let (turn, _, adjacent, normalized) =
                 classify_interval(event.entry_ns, event.exit_ns, Some(index))?;
-            if turn.is_none() {
-                return Err("AppArmor source event is not assigned to a turn".into());
+            if recorded_assigned.is_some() != turn.is_some() {
+                return Err("AppArmor source event has incorrect turn partition".into());
+            }
+            if recorded_retained.is_some()
+                && (recorded.get("turn").is_some()
+                    || recorded["adjacent_turns"] != json!(adjacent)
+                    || recorded["reason"]
+                        != json!(if adjacent.is_empty() {
+                            "outside-completed-turn"
+                        } else {
+                            "crosses-turn-boundary"
+                        }))
+            {
+                return Err(
+                    "AppArmor retained event partition details differ from raw capture".into(),
+                );
             }
             let name = if event.id == 0 {
                 "common_lsm_audit:apparmor"
@@ -301,7 +624,7 @@ pub(super) fn verify_report_with_analysis(
             };
             if event.id != 0
                 || retained_audits > protocol::MAX_EVENT_DETAILS
-                || recorded["turn"] != json!(turn)
+                || (recorded_assigned.is_some() && recorded["turn"] != json!(turn))
                 || recorded["start_ns"] != json!(normalized.map(|value| value.0))
                 || recorded["end_ns"] != json!(normalized.map(|value| value.1))
                 || recorded["name"] != name
@@ -318,6 +641,12 @@ pub(super) fn verify_report_with_analysis(
             if !lineage.is_null() && lineage.as_u64().filter(|value| *value > 0).is_none() {
                 return Err("invalid AppArmor source lineage field".into());
             }
+            lineage_events.push((
+                event.tid,
+                event.start_ticks,
+                event.start_boottime_ns,
+                lineage,
+            ));
             let mut expected = super::event_fields(event, name, None);
             expected.remove("lineage_spawn_turn");
             reconcile_lineage_note(&fields, &mut expected);
@@ -391,7 +720,96 @@ pub(super) fn verify_report_with_analysis(
         validated += 1;
         Ok(())
     })?;
+    if let (Some(observed), Some(counter)) = (&observations, &counter) {
+        let expected = serde_json::to_value(counter.observations(inventory))
+            .map_err(|error| format!("cannot encode AppArmor turn observations: {error}"))?;
+        if expected.as_array() != Some(observed) {
+            return Err("AppArmor turn observations differ from raw capture".into());
+        }
+    }
+    let coverage = analysis.and_then(|value| value.get("coverage"));
+    if let Some(required) = manifest.get("lineage_receipt_required") {
+        if required != 1 {
+            return Err("unsupported AppArmor required lineage receipt version".into());
+        }
+        if analysis.is_some()
+            && coverage.and_then(|value| value.get("lineage_receipt_version")) != Some(&json!(1))
+        {
+            return Err("AppArmor required lineage receipt is missing or unsupported".into());
+        }
+    }
+    if let Some(version) = coverage.and_then(|value| value.get("lineage_receipt_version")) {
+        if version != 1 {
+            return Err("unsupported AppArmor lineage receipt version".into());
+        }
+        let identity = coverage
+            .and_then(|value| value.get("lineage_root_identity_v1"))
+            .ok_or("AppArmor lineage root receipt missing")?;
+        let root = if identity.is_null() {
+            None
+        } else {
+            let fields = identity
+                .as_object()
+                .filter(|fields| {
+                    fields.len() == 2
+                        && fields.contains_key("pid")
+                        && fields.contains_key("start_time_ticks")
+                })
+                .ok_or("invalid AppArmor lineage root identity")?;
+            Some(crate::measurements::ProcessIdentity {
+                pid: fields["pid"]
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|value| *value != 0)
+                    .ok_or("invalid AppArmor lineage root PID")?,
+                start_time_ticks: fields["start_time_ticks"]
+                    .as_u64()
+                    .filter(|value| *value != 0)
+                    .ok_or("invalid AppArmor lineage root generation")?,
+            })
+        };
+        for path in [
+            "measurement-target.json",
+            "execution-window.json",
+            "execution-target.json",
+        ] {
+            match std::fs::symlink_metadata(directory.join(path)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("cannot inspect AppArmor root witness: {error}")),
+                Ok(_) => {}
+            }
+            let text = crate::compare::read_apparmor_evidence(directory, path, 1024 * 1024)?;
+            let witness: Value = serde_json::from_slice(&text)
+                .map_err(|error| format!("invalid AppArmor root witness: {error}"))?;
+            let isolated;
+            let other = if path == "execution-target.json" {
+                isolated = json!({"pid":witness["host_pid"],"start_time_ticks":witness["start_time_ticks"]});
+                Some(&isolated)
+            } else {
+                witness.get("root").filter(|other| !other.is_null())
+            };
+            if let Some(other) = other
+                && other != identity
+            {
+                return Err("AppArmor lineage root differs from retained target witness".into());
+            }
+        }
+        let origins = boundaries
+            .as_ref()
+            .zip(clock.as_ref())
+            .and_then(|(boundaries, clock)| {
+                super::lineage_origins(&stream.forks, root, clock, boundaries)
+            })
+            .unwrap_or_default();
+        for (tid, ticks, generation, recorded) in lineage_events {
+            let expected = origins.get(&(tid, ticks, generation)).copied().flatten();
+            if recorded != json!(expected) {
+                return Err("AppArmor source lineage differs from retained fork evidence".into());
+            }
+        }
+    }
     if let Some(analysis) = analysis {
+        verify_analysis_receipts(analysis, manifest, inventory, &stream)?;
         match (
             analysis["coverage"].get("terminal_ring_poll_zero"),
             stream.terminal_ring_poll_zero,
@@ -405,7 +823,7 @@ pub(super) fn verify_report_with_analysis(
             }
         }
     }
-    if !source_events.is_empty() {
+    if !source_events.is_empty() || !retained_source_events.is_empty() {
         return Err("AppArmor turn source is missing from retained raw capture".into());
     }
     if page_index != pages.len()
@@ -613,7 +1031,7 @@ pub(super) fn publish(
         return Err("AppArmor event details failed the complete-stream partition check".into());
     }
     let mut manifest = json!({
-        "schema_version":1,"audit_field_detail_version":1,"status":"complete-captured-events","directory":DETAIL_DIR,
+        "schema_version":1,"audit_field_detail_version":1,"lineage_receipt_required":1,"status":"complete-captured-events","directory":DETAIL_DIR,
         "events":count,"page_events":PAGE_EVENTS,"pages":pages,"detail_bytes":total_bytes,
         "attribution":{"inside":counts[0],"crossing":counts[1],"outside":counts[2],"clock_unavailable":counts[3]},
         "audit_events":audit_total,
@@ -794,7 +1212,7 @@ mod tests {
             serde_json::to_vec(&boundaries).unwrap(),
         )
         .unwrap();
-        std::fs::write(root.join("turn-measurements.json"), serde_json::to_vec(&json!({"clock_domain":clock.domain,"collectors":{"apparmor":{"source_evidence":{"clock_domain":clock.domain}}}})).unwrap()).unwrap();
+        std::fs::write(root.join("turn-measurements.json"), serde_json::to_vec(&json!({"clock_domain":clock.domain,"collectors":{"apparmor":{"source_evidence":{"clock_domain":clock.domain},"observations":[{"turn":1,"metric":"apparmor.hook.file_open","start_ns":1,"end_ns":20,"value":1.0,"unit":"count","semantics":"delta"}]}}})).unwrap()).unwrap();
         std::fs::write(
             root.join("execution-window.json"),
             serde_json::to_vec(&json!({"phase_clock_begin":witness,"phase_clock_end":witness}))
@@ -900,6 +1318,694 @@ mod tests {
         bytes[24..32].copy_from_slice(&100u64.to_le_bytes());
         bytes[32..].copy_from_slice(body);
         bytes
+    }
+
+    fn receipt_test_stream(version: u16) -> Vec<u8> {
+        let mut bytes = versioned_frame(version, 1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0u8; 8];
+            receipt[..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = if version == 8 && id == 2 {
+                3
+            } else if version == 8 && id != 1 {
+                2
+            } else {
+                1
+            };
+            bytes.extend(versioned_frame(version, 4, u64::from(id) + 2, &receipt));
+        }
+        let mut event = [0u8; 96];
+        event[..2].copy_from_slice(&1u16.to_le_bytes());
+        event[4..8].copy_from_slice(&12u32.to_le_bytes());
+        event[8..12].copy_from_slice(&12u32.to_le_bytes());
+        event[16..24].copy_from_slice(&3u64.to_le_bytes());
+        event[24..32].copy_from_slice(&10u64.to_le_bytes());
+        event[32..40].copy_from_slice(&11u64.to_le_bytes());
+        if version == 8 {
+            event[42..44].copy_from_slice(&4u16.to_le_bytes());
+        }
+        event[80..88].copy_from_slice(&123u64.to_le_bytes());
+        event[88..96].copy_from_slice(&100u64.to_le_bytes());
+        bytes.extend(versioned_frame(version, 2, 84, &event));
+        let mut terminal = [0u8; 48];
+        terminal[40] = 1;
+        bytes.extend(versioned_frame(version, 3, 85, &terminal));
+        bytes
+    }
+
+    fn receipt_test_analysis(version: u16, inventory: &[String], manifest: &Value) -> Value {
+        let partial = version == 8;
+        let receipts: Vec<_> = (0..82usize)
+            .map(|id| {
+                json!({
+                    "hook": if id == 0 { "common_lsm_audit:apparmor" } else { &inventory[id - 1] },
+                    "state": if partial && id == 2 { "attach-failed" }
+                        else if partial && id != 1 { "unavailable" } else { "attached" }
+                })
+            })
+            .collect();
+        json!({
+            "status": if partial { "partial-hook-observations" } else { "attached-symbol-observations" },
+            "coverage": {
+                "lineage_receipt_version":1,
+                "lineage_root_identity_v1":null,
+                "hook_receipts":receipts,
+                "attached_hook_and_audit_receipts":if partial { 1 } else { 82 },
+                "inventory_hooks":inventory.len(),
+                "transport_losses":[0,0,0,0,0],
+                "reader_drained":false,
+                "shutdown_scope":super::super::SHUTDOWN_SCOPE,
+                "terminal_ring_poll_zero":true,
+                "portability_scope":if partial {
+                    "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable."
+                } else {
+                    "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven."
+                }
+            },
+            "complete_event_details":manifest,
+            "captured_hook_events":1,
+            "hook_counts":{inventory[0].clone():1},
+            "audit_availability":if partial { "unavailable-unqualified-kernel" } else { "attached" },
+            "audit_events":if partial { Value::Null } else { json!(0) },
+            "retained_audit_events":if partial { Value::Null } else { json!(0) },
+            "audit_details_truncated":if partial { Value::Null } else { json!(false) },
+            "audit_detail_scope":if partial {
+                "audit probe unavailable on this kernel; zero captured records is not evidence that no audits occurred"
+            } else {
+                "inline observations are a bounded sample; complete captured audit records are in complete_event_details pages"
+            },
+            "candidate_rule_scope":if partial {
+                "unavailable: audit probe is not qualified for this kernel"
+            } else {
+                "partial literal file-permission suggestions from retained audit details only; not a complete profile or proof of effective policy"
+            },
+            "candidate_rules":if partial { Value::Null } else { json!([]) }
+        })
+    }
+
+    #[test]
+    fn turn_observations_reconcile_full_raw_counts_and_unavailable_attribution() {
+        let inventory = super::super::hooks().unwrap();
+        let mut bytes = versioned_frame(7, 1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0u8; 8];
+            receipt[..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(7, 4, u64::from(id) + 2, &receipt));
+        }
+        let mut audit = [0u8; 648];
+        audit[4..8].copy_from_slice(&12u32.to_le_bytes());
+        audit[8..12].copy_from_slice(&12u32.to_le_bytes());
+        audit[16..24].copy_from_slice(&3u64.to_le_bytes());
+        audit[24..32].copy_from_slice(&10u64.to_le_bytes());
+        audit[32..40].copy_from_slice(&11u64.to_le_bytes());
+        audit[40..42].copy_from_slice(&1u16.to_le_bytes());
+        audit[632..640].copy_from_slice(&123u64.to_le_bytes());
+        audit[640..648].copy_from_slice(&100u64.to_le_bytes());
+        bytes.extend(versioned_frame(7, 2, 84, &audit));
+        bytes.extend(versioned_frame(7, 2, 85, &audit));
+        audit[24..32].copy_from_slice(&19u64.to_le_bytes());
+        audit[32..40].copy_from_slice(&22u64.to_le_bytes());
+        bytes.extend(versioned_frame(7, 2, 86, &audit));
+        audit[24..32].copy_from_slice(&20u64.to_le_bytes());
+        audit[32..40].copy_from_slice(&21u64.to_le_bytes());
+        bytes.extend(versioned_frame(7, 2, 87, &audit));
+        let mut hook = [0u8; 96];
+        hook[..2].copy_from_slice(&1u16.to_le_bytes());
+        hook[4..8].copy_from_slice(&12u32.to_le_bytes());
+        hook[8..12].copy_from_slice(&12u32.to_le_bytes());
+        hook[16..24].copy_from_slice(&3u64.to_le_bytes());
+        hook[24..32].copy_from_slice(&23u64.to_le_bytes());
+        hook[32..40].copy_from_slice(&24u64.to_le_bytes());
+        hook[80..88].copy_from_slice(&123u64.to_le_bytes());
+        hook[88..96].copy_from_slice(&100u64.to_le_bytes());
+        bytes.extend(versioned_frame(7, 2, 88, &hook));
+        let mut terminal = [0u8; 48];
+        terminal[40] = 1;
+        bytes.extend(versioned_frame(7, 3, 89, &terminal));
+
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-counts-").unwrap();
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "completed":true,"turn_end_events":2,"total_turns":2,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20},{"index":2,"start_ns":22,"end_ns":30}]
+        }))
+        .unwrap();
+        let unqualified = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+        let attributed =
+            attribute_existing(&root, &unqualified.manifest, &boundaries, &clock).unwrap();
+        std::fs::write(
+            root.join("agent-turns.json"),
+            serde_json::to_vec(&boundaries).unwrap(),
+        )
+        .unwrap();
+        let observations = json!([
+            {"turn":1,"metric":"apparmor.audit_attempts","start_ns":1,"end_ns":20,"value":2.0,"unit":"count","semantics":"delta"},
+            {"turn":2,"metric":format!("apparmor.hook.{}", inventory[0]),"start_ns":22,"end_ns":30,"value":1.0,"unit":"count","semantics":"delta"}
+        ]);
+        let mut document = json!({"clock_domain":clock.domain,"collectors":{"apparmor":{
+            "source_evidence":{"clock_domain":clock.domain},"observations":observations
+        }}});
+        let write_document = |document: &Value| {
+            std::fs::write(
+                root.join("turn-measurements.json"),
+                serde_json::to_vec(document).unwrap(),
+            )
+            .unwrap();
+        };
+        write_document(&document);
+        verify_report(&root, &attributed, &inventory).unwrap();
+        let stream = protocol::decode_reader(&bytes[..]).unwrap();
+        let fields = |index| {
+            super::super::event_fields(&stream.events[index], "common_lsm_audit:apparmor", None)
+        };
+        document["collectors"]["apparmor"]["events"] = json!([
+            {"id":84,"turn":1,"start_ns":10,"end_ns":11,"name":"common_lsm_audit:apparmor","fields":fields(0)},
+            {"id":85,"turn":1,"start_ns":10,"end_ns":11,"name":"common_lsm_audit:apparmor","fields":fields(1)}
+        ]);
+        document["collectors"]["apparmor"]["unattributed_events"] = json!([
+            {"id":86,"start_ns":19,"end_ns":22,"name":"common_lsm_audit:apparmor","fields":fields(2),"reason":"crosses-turn-boundary","adjacent_turns":[1]},
+            {"id":87,"start_ns":20,"end_ns":21,"name":"common_lsm_audit:apparmor","fields":fields(3),"reason":"outside-completed-turn","adjacent_turns":[]}
+        ]);
+        write_document(&document);
+        let report_analysis = json!({
+            "collector":"apparmor", "status":"attached-symbol-observations",
+            "coverage":{"lineage_receipt_version":1,"lineage_root_identity_v1":null,"terminal_ring_poll_zero":true},
+            "captured_hook_events":5,"audit_events":4,"complete_event_details":attributed
+        });
+        std::fs::write(
+            root.join("apparmor-analysis.json"),
+            serde_json::to_vec(&report_analysis).unwrap(),
+        )
+        .unwrap();
+        let report_dir = root.join("report");
+        std::fs::create_dir(&report_dir).unwrap();
+        assert!(crate::compare::test_render_apparmor_details(&root, &report_dir).unwrap());
+        for (index, field, value) in [
+            (0, "value", json!(3)),
+            (0, "turn", json!(2)),
+            (0, "start_ns", json!(2)),
+            (0, "unit", json!("bytes")),
+            (1, "metric", json!("apparmor.audit_attempts")),
+        ] {
+            let mut altered = document.clone();
+            altered["collectors"]["apparmor"]["observations"][index][field] = value;
+            write_document(&altered);
+            assert!(
+                verify_report(&root, &attributed, &inventory)
+                    .unwrap_err()
+                    .contains("turn observations")
+            );
+        }
+        let original = document["collectors"]["apparmor"]["observations"]
+            .as_array()
+            .unwrap()
+            .clone();
+        for altered in [
+            json!([original[0]]),
+            json!([original[0], original[1], original[1]]),
+            Value::Null,
+        ] {
+            document["collectors"]["apparmor"]["observations"] = altered;
+            write_document(&document);
+            assert!(verify_report(&root, &attributed, &inventory).is_err());
+        }
+        document["collectors"]["apparmor"]["status"] = json!("partial");
+        document["collectors"]["apparmor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("observations");
+        write_document(&document);
+        assert!(
+            verify_report(&root, &attributed, &inventory)
+                .unwrap_err()
+                .contains("observations are missing")
+        );
+        document["collectors"]["apparmor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("status");
+        write_document(&document);
+        assert!(
+            verify_report(&root, &attributed, &inventory)
+                .unwrap_err()
+                .contains("observations are missing")
+        );
+        assert!(
+            crate::compare::test_render_apparmor_details(&root, &report_dir)
+                .unwrap_err()
+                .to_string()
+                .contains("observations are missing")
+        );
+        let mut legacy_manifest = attributed.clone();
+        legacy_manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("lineage_receipt_required");
+        verify_report(&root, &legacy_manifest, &inventory).unwrap();
+        assert!(
+            verify_report_with_analysis(
+                &root,
+                &legacy_manifest,
+                &inventory,
+                Some(&report_analysis)
+            )
+            .unwrap_err()
+            .contains("observations are missing")
+        );
+        document["collectors"]["apparmor"]["observations"] = json!(original);
+        write_document(&document);
+        assert!(
+            verify_report(&root, &unqualified.manifest, &inventory)
+                .unwrap_err()
+                .contains("without a usable clock")
+        );
+        document["collectors"]["apparmor"]["observations"] = json!([]);
+        write_document(&document);
+        verify_report(&root, &unqualified.manifest, &inventory).unwrap();
+        document["collectors"] = json!({});
+        write_document(&document);
+        verify_report(&root, &unqualified.manifest, &inventory).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn qualified_candidate_rules_are_reconciled_with_retained_raw_audits() {
+        let inventory = super::super::hooks().unwrap();
+        let mut bytes = versioned_frame(7, 1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0u8; 8];
+            receipt[..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(7, 4, u64::from(id) + 2, &receipt));
+        }
+        let mut audit = [0u8; 648];
+        audit[4..8].copy_from_slice(&12u32.to_le_bytes());
+        audit[8..12].copy_from_slice(&12u32.to_le_bytes());
+        audit[16..24].copy_from_slice(&3u64.to_le_bytes());
+        audit[24..32].copy_from_slice(&10u64.to_le_bytes());
+        audit[32..40].copy_from_slice(&11u64.to_le_bytes());
+        audit[40..42].copy_from_slice(&1u16.to_le_bytes());
+        audit[48..56].copy_from_slice(&(2u64 << 32).to_le_bytes());
+        audit[56..64].copy_from_slice(&4u64.to_le_bytes());
+        audit[80..84].copy_from_slice(b"open");
+        audit[112..118].copy_from_slice(b"/tmp/b");
+        audit[368..372].copy_from_slice(&1u32.to_le_bytes());
+        audit[372..376].copy_from_slice(&1u32.to_le_bytes());
+        let profile = b"asb-observe-complain";
+        audit[376..376 + profile.len()].copy_from_slice(profile);
+        audit[504..508].copy_from_slice(b"root");
+        audit[632..640].copy_from_slice(&123u64.to_le_bytes());
+        audit[640..648].copy_from_slice(&100u64.to_le_bytes());
+        bytes.extend(versioned_frame(7, 2, 84, &audit));
+        bytes.extend(versioned_frame(7, 2, 85, &audit));
+        audit[112..118].copy_from_slice(b"/tmp/a");
+        bytes.extend(versioned_frame(7, 2, 86, &audit));
+        audit[112..118].copy_from_slice(b"/tmp/*");
+        bytes.extend(versioned_frame(7, 2, 87, &audit));
+        let mut terminal = [0u8; 48];
+        terminal[40] = 1;
+        bytes.extend(versioned_frame(7, 3, 88, &terminal));
+
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-rules-").unwrap();
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+        let mut analysis = receipt_test_analysis(7, &inventory, &published.manifest);
+        analysis["captured_hook_events"] = json!(4);
+        analysis["hook_counts"] = json!({"common_lsm_audit:apparmor":4});
+        analysis["audit_events"] = json!(4);
+        analysis["retained_audit_events"] = json!(4);
+        analysis["candidate_rules"] = json!(["\"/tmp/a\" r,", "\"/tmp/b\" r,"]);
+        let verify = |value: &Value| {
+            verify_report_with_analysis(&root, &published.manifest, &inventory, Some(value))
+        };
+        verify(&analysis).unwrap();
+        for forged in [
+            json!(["\"/tmp/a\" r,"]),
+            json!(["\"/tmp/a\" r,", "\"/tmp/b\" rw,"]),
+            json!(["\"/tmp/b\" r,", "\"/tmp/a\" r,"]),
+            json!(["\"/tmp/a\" r,", "\"/tmp/b\" r,", "\"/tmp/*\" r,"]),
+            Value::Null,
+        ] {
+            let mut value = analysis.clone();
+            value["candidate_rules"] = forged;
+            assert!(verify(&value).unwrap_err().contains("candidate_rules"));
+        }
+        let mut missing = analysis.clone();
+        missing.as_object_mut().unwrap().remove("candidate_rules");
+        assert!(verify(&missing).unwrap_err().contains("candidate_rules"));
+
+        let mut stream = protocol::decode_reader(&bytes[..]).unwrap();
+        stream.events.truncate(2);
+        analysis["retained_audit_events"] = json!(2);
+        analysis["audit_details_truncated"] = json!(true);
+        analysis["status"] = json!("partial-audit-details");
+        analysis["candidate_rules"] = json!(["\"/tmp/b\" r,"]);
+        verify_analysis_receipts(&analysis, &published.manifest, &inventory, &stream).unwrap();
+        analysis["candidate_rules"] = json!(["\"/tmp/a\" r,", "\"/tmp/b\" r,"]);
+        assert!(
+            verify_analysis_receipts(&analysis, &published.manifest, &inventory, &stream)
+                .unwrap_err()
+                .contains("candidate_rules")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn report_reconciles_hook_receipts_and_qualifications() {
+        let inventory = super::super::hooks().unwrap();
+        for version in [7, 8] {
+            let root =
+                crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-receipts-")
+                    .unwrap();
+            let bytes = receipt_test_stream(version);
+            std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+            let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+            let analysis = receipt_test_analysis(version, &inventory, &published.manifest);
+            let verify = |value: &Value, manifest: &Value| {
+                verify_report_with_analysis(&root, manifest, &inventory, Some(value))
+            };
+            verify(&analysis, &published.manifest).unwrap();
+
+            let mut tampered = Vec::new();
+            let mut value = analysis.clone();
+            value["coverage"]["hook_receipts"][1]["state"] = json!("unavailable");
+            tampered.push(value);
+            let mut value = analysis.clone();
+            value["coverage"]["hook_receipts"]
+                .as_array_mut()
+                .unwrap()
+                .swap(1, 2);
+            tampered.push(value);
+            for (field, replacement) in [
+                ("attached_hook_and_audit_receipts", json!(999)),
+                ("inventory_hooks", json!(1)),
+                ("transport_losses", json!([1, 0, 0, 0, 0])),
+                ("portability_scope", json!("reviewed and complete")),
+                ("reader_drained", json!(true)),
+                ("reader_drained", Value::Null),
+                ("shutdown_scope", json!("shutdown complete")),
+                ("shutdown_scope", Value::Null),
+            ] {
+                let mut value = analysis.clone();
+                value["coverage"][field] = replacement;
+                tampered.push(value);
+            }
+            for (field, replacement) in [
+                ("captured_hook_events", json!(2)),
+                ("hook_counts", json!({})),
+                ("audit_availability", json!("wrong")),
+                ("audit_events", json!(123)),
+                ("retained_audit_events", json!(123)),
+                ("audit_details_truncated", json!("wrong")),
+                ("audit_detail_scope", json!("wrong")),
+                ("candidate_rule_scope", json!("wrong")),
+                ("status", json!("wrong")),
+            ] {
+                let mut value = analysis.clone();
+                value[field] = replacement;
+                tampered.push(value);
+            }
+            for value in tampered {
+                assert!(
+                    verify(&value, &published.manifest).is_err(),
+                    "accepted {value}"
+                );
+            }
+            for field in [
+                "hook_receipts",
+                "portability_scope",
+                "reader_drained",
+                "shutdown_scope",
+                "lineage_receipt_version",
+            ] {
+                let mut missing = analysis.clone();
+                missing["coverage"].as_object_mut().unwrap().remove(field);
+                assert!(
+                    verify(&missing, &published.manifest).is_err(),
+                    "accepted missing {field}"
+                );
+            }
+            let mut manifest = published.manifest.clone();
+            manifest["lineage_receipt_required"] = json!(2);
+            assert!(verify(&analysis, &manifest).is_err());
+            assert!(verify_report(&root, &manifest, &inventory).is_err());
+            verify_report(&root, &published.manifest, &inventory).unwrap();
+            if version == 8 {
+                let mut value = analysis.clone();
+                value["candidate_rules"] = json!([]);
+                assert!(verify(&value, &published.manifest).is_err());
+                for field in ["audit_events", "audit_attribution"] {
+                    let mut manifest = published.manifest.clone();
+                    manifest[field] = json!(0);
+                    assert!(verify(&analysis, &manifest).is_err());
+                }
+            } else {
+                let mut manifest = published.manifest.clone();
+                manifest
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("lineage_receipt_required");
+                let legacy = json!({"coverage":{"terminal_ring_poll_zero":true},
+                    "captured_hook_events":1,"audit_events":0});
+                verify(&legacy, &manifest).unwrap();
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn standalone_events_verifies_raw_capture_and_analysis_before_visiting() {
+        use crate::collectors::CollectorAdapter;
+        let inventory = super::super::hooks().unwrap();
+        for version in [7, 8] {
+            let root = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "apparmor-standalone-receipts-",
+            )
+            .unwrap();
+            let bytes = receipt_test_stream(version);
+            std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+            let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+            let analysis = receipt_test_analysis(version, &inventory, &published.manifest);
+            let mut count = 0;
+            super::super::ADAPTER
+                .standalone_events(&root, &analysis, &mut |_| {
+                    count += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(count, 1);
+            let mut forged = analysis.clone();
+            forged["coverage"]["hook_receipts"][1]["state"] = json!("unavailable");
+            count = 0;
+            assert!(
+                super::super::ADAPTER
+                    .standalone_events(&root, &forged, &mut |_| {
+                        count += 1;
+                        Ok(())
+                    })
+                    .is_err()
+            );
+            assert_eq!(count, 0);
+            let mut changed = bytes.clone();
+            changed.truncate(changed.len() - 1);
+            std::fs::write(root.join("apparmor.stdout"), changed).unwrap();
+            assert!(
+                super::super::ADAPTER
+                    .standalone_events(&root, &analysis, &mut |_| Ok(()))
+                    .is_err()
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn zero_event_capture_checks_available_turn_clock_witnesses() {
+        let inventory = super::super::hooks().unwrap();
+        let mut bytes = versioned_frame(7, 1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0u8; 8];
+            receipt[..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(7, 4, u64::from(id) + 2, &receipt));
+        }
+        let mut terminal = [0u8; 48];
+        terminal[40] = 1;
+        bytes.extend(versioned_frame(7, 3, 84, &terminal));
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-empty-clock-")
+                .unwrap();
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "kernel_monotonic_boot_domain":"b".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}]
+        }))
+        .unwrap();
+        let published = publish(
+            &root,
+            &bytes[..],
+            &inventory,
+            Some(&boundaries),
+            Some(&clock),
+        )
+        .unwrap();
+        let mut analysis = receipt_test_analysis(7, &inventory, &published.manifest);
+        analysis["captured_hook_events"] = json!(0);
+        analysis["hook_counts"] = json!({});
+        std::fs::write(
+            root.join("agent-turns.json"),
+            serde_json::to_vec(&boundaries).unwrap(),
+        )
+        .unwrap();
+        let mut document = json!({"clock_domain":clock.domain,"collectors":{"apparmor":{
+            "source_evidence":{"clock_domain":clock.domain},"observations":[],"events":[],"unattributed_events":[]
+        }}});
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":0,"offset_nanos":0});
+        std::fs::write(
+            root.join("execution-window.json"),
+            serde_json::to_vec(&json!({"phase_clock_begin":witness,"phase_clock_end":witness}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            verify_report_with_analysis(&root, &published.manifest, &inventory, Some(&analysis))
+                .unwrap()
+        );
+        analysis["collector"] = json!("apparmor");
+        std::fs::write(
+            root.join("apparmor-analysis.json"),
+            serde_json::to_vec(&analysis).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(root.join("turn-measurements.json")).unwrap();
+        assert!(
+            !verify_report_with_analysis(&root, &published.manifest, &inventory, Some(&analysis))
+                .unwrap()
+        );
+        let report_dir = root.join("rendered");
+        std::fs::create_dir(&report_dir).unwrap();
+        assert!(crate::compare::test_render_apparmor_details(&root, &report_dir).unwrap());
+        let attribution: Value = serde_json::from_slice(
+            &std::fs::read(report_dir.join("apparmor-details-0-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(attribution["context_available"], false);
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        document["collectors"]["apparmor"]["source_evidence"]["clock_domain"] = json!("forged");
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            verify_report_with_analysis(&root, &published.manifest, &inventory, Some(&analysis))
+                .unwrap_err()
+                .contains("clock domains")
+        );
+        document["collectors"]["apparmor"]["source_evidence"]["clock_domain"] = json!(clock.domain);
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("execution-window.json"), serde_json::to_vec(&json!({"phase_clock_begin":witness,"phase_clock_end":{"boot_domain":"c".repeat(64),"offset_seconds":0,"offset_nanos":0}})).unwrap()).unwrap();
+        assert!(
+            verify_report_with_analysis(&root, &published.manifest, &inventory, Some(&analysis))
+                .unwrap_err()
+                .contains("independent execution clock witnesses")
+        );
+        std::fs::remove_file(root.join("execution-window.json")).unwrap();
+        assert!(
+            !verify_report_with_analysis(&root, &published.manifest, &inventory, Some(&analysis))
+                .unwrap()
+        );
+        std::fs::write(
+            root.join("agent-turns.json"),
+            br#"{"schema_version":1,"status":"unavailable"}"#,
+        )
+        .unwrap();
+        assert!(
+            !verify_report_with_analysis(&root, &published.manifest, &inventory, Some(&analysis))
+                .unwrap()
+        );
+        std::fs::remove_file(root.join("agent-turns.json")).unwrap();
+        assert!(
+            !verify_report_with_analysis(&root, &published.manifest, &inventory, Some(&analysis))
+                .unwrap()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn report_accepts_published_unavailable_turn_boundaries() {
+        let inventory = super::super::hooks().unwrap();
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "apparmor-unavailable-turn-report-",
+        )
+        .unwrap();
+        let bytes = receipt_test_stream(7);
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+        let mut analysis = receipt_test_analysis(7, &inventory, &published.manifest);
+        analysis["collector"] = json!("apparmor");
+        std::fs::write(
+            root.join("apparmor-analysis.json"),
+            serde_json::to_vec(&analysis).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("agent-turns.json"),
+            br#"{"schema_version":1,"status":"unavailable","reason":"no completed turn boundaries"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("operation-events.json"),
+            br#"{"schema_version":1,"status":"unavailable"}"#,
+        )
+        .unwrap();
+        let report_dir = root.join("rendered");
+        std::fs::create_dir(&report_dir).unwrap();
+        assert!(crate::compare::test_render_apparmor_details(&root, &report_dir).unwrap());
+        for partition in ["events", "unattributed_events"] {
+            let turns = json!({"collectors":{"apparmor":{"observations":[],partition:[{"id":1}]}}});
+            std::fs::write(
+                root.join("turn-measurements.json"),
+                serde_json::to_vec(&turns).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                verify_report_with_analysis(
+                    &root,
+                    &published.manifest,
+                    &inventory,
+                    Some(&analysis)
+                )
+                .is_err()
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn event(start: u64, end: u64) -> protocol::Event {
@@ -1029,10 +2135,272 @@ mod tests {
         .unwrap();
         assert_eq!(first["events"][0]["actor"]["start_boottime_ns"], 123456789);
         assert_eq!(first["events"][0]["causal_ownership"], "unknown");
-        measurements::write_json(&root.join("apparmor-analysis.json"), &json!({"captured_hook_events":published.total,"audit_events":published.manifest["audit_events"],"complete_event_details":published.manifest})).unwrap();
+        measurements::write_json(&root.join("apparmor-analysis.json"), &json!({"coverage":{"lineage_receipt_version":1,"lineage_root_identity_v1":null},"captured_hook_events":published.total,"audit_events":published.manifest["audit_events"],"complete_event_details":published.manifest})).unwrap();
         let report_dir = root.join("rendered");
         std::fs::create_dir(&report_dir).unwrap();
         assert!(crate::compare::test_render_apparmor_details(&root, &report_dir).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lineage_receipt_reconciles_real_fork_generations_and_preserves_legacy() {
+        let mut bytes = versioned_frame(5, 1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(5, 4, u64::from(id) + 2, &receipt));
+        }
+        let mut fork = [0u8; 56];
+        fork[0..4].copy_from_slice(&12u32.to_le_bytes());
+        fork[4..8].copy_from_slice(&12u32.to_le_bytes());
+        fork[8..12].copy_from_slice(&13u32.to_le_bytes());
+        fork[12..16].copy_from_slice(&13u32.to_le_bytes());
+        fork[16..24].copy_from_slice(&1u64.to_le_bytes());
+        fork[24..32].copy_from_slice(&2u64.to_le_bytes());
+        fork[32..40].copy_from_slice(&5u64.to_le_bytes());
+        fork[40..48].copy_from_slice(&100u64.to_le_bytes());
+        fork[48..56].copy_from_slice(&200u64.to_le_bytes());
+        bytes.extend(versioned_frame(5, 5, 84, &fork));
+        let mut audit = [0u8; 640];
+        audit[4..8].copy_from_slice(&13u32.to_le_bytes());
+        audit[8..12].copy_from_slice(&13u32.to_le_bytes());
+        audit[16..24].copy_from_slice(&2u64.to_le_bytes());
+        audit[24..32].copy_from_slice(&12u64.to_le_bytes());
+        audit[32..40].copy_from_slice(&13u64.to_le_bytes());
+        audit[40..42].copy_from_slice(&1u16.to_le_bytes());
+        audit[632..640].copy_from_slice(&200u64.to_le_bytes());
+        bytes.extend(versioned_frame(5, 2, 85, &audit));
+        bytes.extend(versioned_frame(5, 3, 86, &[0; 48]));
+        let stream = protocol::decode_reader(&bytes[..]).unwrap();
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-lineage-").unwrap();
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "kernel_monotonic_boot_domain":"b".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}]
+        }))
+        .unwrap();
+        let inventory = super::super::hooks().unwrap();
+        let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+        let attributed =
+            attribute_existing(&root, &published.manifest, &boundaries, &clock).unwrap();
+        std::fs::write(
+            root.join("agent-turns.json"),
+            serde_json::to_vec(&boundaries).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("operation-events.json"),
+            br#"{"observed_source_version":1}"#,
+        )
+        .unwrap();
+        let mut document = json!({"clock_domain":clock.domain,"collectors":{"apparmor":{
+            "source_evidence":{"clock_domain":clock.domain,"events_observed":1},
+            "observations":[{"turn":1,"metric":"apparmor.audit_attempts","start_ns":1,"end_ns":20,"value":1.0,"unit":"count","semantics":"delta"}],
+            "unattributed_events":[],
+            "events":[{"id":85,"turn":1,"start_ns":12,"end_ns":13,
+                "name":"common_lsm_audit:apparmor",
+                "fields":super::super::event_fields(&stream.events[0], "common_lsm_audit:apparmor", Some(1))}]
+        }}});
+        let write_document = |document: &Value| {
+            std::fs::write(
+                root.join("turn-measurements.json"),
+                serde_json::to_vec(document).unwrap(),
+            )
+            .unwrap()
+        };
+        write_document(&document);
+        let mut analysis = json!({"coverage":{"lineage_receipt_version":1,"lineage_root_identity_v1":{"pid":12,"start_time_ticks":1}}});
+        verify_report_with_analysis(&root, &attributed, &inventory, Some(&analysis)).unwrap();
+        std::fs::write(
+            root.join("operation-events.json"),
+            br#"{"status":"unavailable"}"#,
+        )
+        .unwrap();
+        verify_report_with_analysis(&root, &attributed, &inventory, Some(&analysis)).unwrap();
+        document["collectors"]["apparmor"]["events"][0]["fields"]["lineage_spawn_turn"] = json!(2);
+        write_document(&document);
+        assert!(
+            verify_report_with_analysis(&root, &attributed, &inventory, Some(&analysis)).is_err()
+        );
+        document["collectors"]["apparmor"]["events"][0]["fields"]["lineage_spawn_turn"] = json!(1);
+        write_document(&document);
+        std::fs::write(
+            root.join("operation-events.json"),
+            br#"{"observed_source_version":1}"#,
+        )
+        .unwrap();
+        let mut missing_receipt = analysis.clone();
+        missing_receipt["coverage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lineage_receipt_version");
+        assert!(
+            verify_report_with_analysis(&root, &attributed, &inventory, Some(&missing_receipt))
+                .is_err()
+        );
+        let mut legacy_manifest = attributed.clone();
+        legacy_manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("lineage_receipt_required");
+        missing_receipt["coverage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lineage_root_identity_v1");
+        verify_report_with_analysis(&root, &legacy_manifest, &inventory, Some(&missing_receipt))
+            .unwrap();
+        std::fs::write(
+            root.join("execution-target.json"),
+            br#"{"host_pid":13,"start_time_ticks":1}"#,
+        )
+        .unwrap();
+        assert!(
+            verify_report_with_analysis(&root, &attributed, &inventory, Some(&analysis))
+                .unwrap_err()
+                .contains("root differs")
+        );
+        std::fs::write(
+            root.join("execution-target.json"),
+            br#"{"host_pid":12,"start_time_ticks":1}"#,
+        )
+        .unwrap();
+        verify_report_with_analysis(&root, &attributed, &inventory, Some(&analysis)).unwrap();
+        for path in ["measurement-target.json", "execution-window.json"] {
+            std::fs::write(
+                root.join(path),
+                br#"{"root":{"pid":12,"start_time_ticks":1}}"#,
+            )
+            .unwrap();
+            verify_report_with_analysis(&root, &attributed, &inventory, Some(&analysis)).unwrap();
+            std::fs::write(
+                root.join(path),
+                br#"{"root":{"pid":12,"start_time_ticks":2}}"#,
+            )
+            .unwrap();
+            assert!(
+                verify_report_with_analysis(&root, &attributed, &inventory, Some(&analysis))
+                    .unwrap_err()
+                    .contains("root differs")
+            );
+            std::fs::remove_file(root.join(path)).unwrap();
+        }
+        std::fs::write(
+            root.join("measurement-target.json"),
+            br#"{"root":{"pid":12,"start_time_ticks":1}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("execution-window.json"),
+            br#"{"root":{"pid":13,"start_time_ticks":1}}"#,
+        )
+        .unwrap();
+        assert!(
+            verify_report_with_analysis(&root, &attributed, &inventory, Some(&analysis))
+                .unwrap_err()
+                .contains("root differs")
+        );
+        std::fs::remove_file(root.join("measurement-target.json")).unwrap();
+        std::fs::remove_file(root.join("execution-window.json")).unwrap();
+        document["collectors"]["apparmor"]["events"][0]["fields"]["lineage_spawn_turn"] = json!(2);
+        write_document(&document);
+        assert!(
+            verify_report_with_analysis(&root, &attributed, &inventory, Some(&analysis))
+                .unwrap_err()
+                .contains("lineage differs")
+        );
+        // Historical captures had no root receipt and keep their original, unverified hint.
+        verify_report(&root, &attributed, &inventory).unwrap();
+        std::fs::remove_file(root.join("execution-target.json")).unwrap();
+        document["collectors"]["apparmor"]["events"][0]["fields"]["lineage_spawn_turn"] = json!(1);
+        write_document(&document);
+        analysis["coverage"]["lineage_root_identity_v1"]["start_time_ticks"] = json!(2);
+        assert!(
+            verify_report_with_analysis(&root, &attributed, &inventory, Some(&analysis))
+                .unwrap_err()
+                .contains("lineage differs")
+        );
+        for invalid in [
+            json!("invalid"),
+            json!({"pid":0,"start_time_ticks":1}),
+            json!({"pid":12,"start_time_ticks":0}),
+            json!({"pid":12}),
+            json!({"pid":12,"start_time_ticks":1,"extra":true}),
+        ] {
+            analysis["coverage"]["lineage_root_identity_v1"] = invalid;
+            assert!(
+                verify_report_with_analysis(&root, &attributed, &inventory, Some(&analysis))
+                    .is_err()
+            );
+        }
+        analysis["coverage"] = json!({"lineage_receipt_version":1});
+        assert!(
+            verify_report_with_analysis(&root, &attributed, &inventory, Some(&analysis))
+                .unwrap_err()
+                .contains("receipt missing")
+        );
+
+        analysis["coverage"] = json!({"lineage_receipt_version":1,"lineage_root_identity_v1":{"pid":12,"start_time_ticks":1}});
+        let mut later = boundaries.clone();
+        later.turns[0].end_ns = 11;
+        std::fs::write(
+            root.join("agent-turns.json"),
+            serde_json::to_vec(&later).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root.join("apparmor-attributed-event-details")).unwrap();
+        let later_manifest =
+            attribute_existing(&root, &published.manifest, &later, &clock).unwrap();
+        let retained = json!({"id":85,"start_ns":12,"end_ns":13,"name":"common_lsm_audit:apparmor",
+            "fields":super::super::event_fields(&stream.events[0], "common_lsm_audit:apparmor", Some(1)),
+            "reason":"outside-completed-turn","adjacent_turns":[]});
+        document["collectors"]["apparmor"]["events"] = json!([]);
+        document["collectors"]["apparmor"]["unattributed_events"] = json!([retained.clone()]);
+        document["collectors"]["apparmor"]["observations"] = json!([]);
+        write_document(&document);
+        verify_report_with_analysis(&root, &later_manifest, &inventory, Some(&analysis)).unwrap();
+        document["collectors"]["apparmor"]["unattributed_events"][0]["fields"]["lineage_spawn_turn"] =
+            json!(2);
+        write_document(&document);
+        assert!(
+            verify_report_with_analysis(&root, &later_manifest, &inventory, Some(&analysis))
+                .unwrap_err()
+                .contains("lineage differs")
+        );
+        document["collectors"]["apparmor"]["unattributed_events"][0]["fields"]["lineage_spawn_turn"] =
+            json!(1);
+        document["collectors"]["apparmor"]["unattributed_events"][0]["reason"] =
+            json!("crosses-turn-boundary");
+        write_document(&document);
+        assert!(
+            verify_report_with_analysis(&root, &later_manifest, &inventory, Some(&analysis))
+                .unwrap_err()
+                .contains("partition details")
+        );
+        document["collectors"]["apparmor"]["unattributed_events"] = json!([]);
+        write_document(&document);
+        assert!(
+            verify_report_with_analysis(&root, &later_manifest, &inventory, Some(&analysis))
+                .unwrap_err()
+                .contains("missing from turn sample")
+        );
+        // A missing qualified collector clock publishes empty partitions even
+        // when the adapter supplied completed boundaries.
+        verify_report_with_analysis(&root, &published.manifest, &inventory, Some(&analysis))
+            .unwrap();
+        document["collectors"]["apparmor"]["unattributed_events"] = json!([retained]);
+        write_document(&document);
+        assert!(
+            verify_report_with_analysis(&root, &published.manifest, &inventory, Some(&analysis))
+                .unwrap_err()
+                .contains("source clock unavailable")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1053,9 +2421,18 @@ mod tests {
         std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
         let published = publish(&root, &bytes[..], &[], None, None).unwrap();
         for (analysis, expected) in [
-            (json!({"coverage":{"terminal_ring_poll_zero":true}}), true),
-            (json!({"coverage":{"terminal_ring_poll_zero":false}}), false),
-            (json!({"coverage":{}}), false),
+            (
+                json!({"coverage":{"lineage_receipt_version":1,"lineage_root_identity_v1":null,"terminal_ring_poll_zero":true}}),
+                true,
+            ),
+            (
+                json!({"coverage":{"lineage_receipt_version":1,"lineage_root_identity_v1":null,"terminal_ring_poll_zero":false}}),
+                false,
+            ),
+            (
+                json!({"coverage":{"lineage_receipt_version":1,"lineage_root_identity_v1":null}}),
+                false,
+            ),
         ] {
             assert_eq!(
                 verify_report_with_analysis(&root, &published.manifest, &[], Some(&analysis))
@@ -1302,7 +2679,7 @@ mod tests {
         assert_eq!(first["events"][0]["rule_candidate"], Value::Null);
         measurements::write_json(
             &root.join("apparmor-analysis.json"),
-            &json!({"captured_hook_events":published.total,"audit_events":published.manifest["audit_events"],"complete_event_details":published.manifest}),
+            &json!({"coverage":{"lineage_receipt_version":1,"lineage_root_identity_v1":null},"captured_hook_events":published.total,"audit_events":published.manifest["audit_events"],"complete_event_details":published.manifest}),
         )
         .unwrap();
         let report_dir = root.join("rendered");
@@ -1450,7 +2827,7 @@ mod tests {
             br#"{"observed_source_version":1}"#,
         )
         .unwrap();
-        let mut document = json!({"clock_domain":clock.domain,"collectors":{"apparmor":{"source_evidence":{"clock_domain":clock.domain,"events_observed":1},"events":[{"id":85,"turn":1,"start_ns":12,"end_ns":13,"name":"common_lsm_audit:apparmor","fields":super::super::event_fields(&stream.events[0], "common_lsm_audit:apparmor", None)}]}}});
+        let mut document = json!({"clock_domain":clock.domain,"collectors":{"apparmor":{"source_evidence":{"clock_domain":clock.domain,"events_observed":1},"observations":[],"events":[{"id":85,"turn":1,"start_ns":12,"end_ns":13,"name":"common_lsm_audit:apparmor","fields":super::super::event_fields(&stream.events[0], "common_lsm_audit:apparmor", None)}]}}});
         std::fs::write(
             root.join("turn-measurements.json"),
             serde_json::to_vec(&document).unwrap(),
@@ -1476,6 +2853,15 @@ mod tests {
                 .unwrap_err()
                 .contains("source clock unavailable")
         );
+        document["collectors"]["apparmor"]["observations"] = json!([
+            {"turn":1,"metric":"apparmor.audit_attempts","start_ns":1,"end_ns":20,"value":1.0,"unit":"count","semantics":"delta"},
+            {"turn":1,"metric":format!("apparmor.hook.{}", inventory[0]),"start_ns":1,"end_ns":20,"value":1.0,"unit":"count","semantics":"delta"}
+        ]);
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
         verify_report(&root, &attributed, &inventory).unwrap();
         document["collectors"]["apparmor"]["events"][0]["fields"]["lineage_note"] =
             json!(super::super::LEGACY_LINEAGE_NOTE);
@@ -1486,6 +2872,28 @@ mod tests {
         )
         .unwrap();
         verify_report(&root, &attributed, &inventory).unwrap();
+        document["collectors"]["apparmor"]["unattributed_events"] = json!([]);
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        let lineage_analysis =
+            json!({"coverage":{"lineage_receipt_version":1,"lineage_root_identity_v1":null}});
+        assert!(
+            verify_report_with_analysis(&root, &attributed, &inventory, Some(&lineage_analysis))
+                .unwrap_err()
+                .contains("lineage differs")
+        );
+        document["collectors"]["apparmor"]["events"][0]["fields"]["lineage_spawn_turn"] =
+            Value::Null;
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        verify_report_with_analysis(&root, &attributed, &inventory, Some(&lineage_analysis))
+            .unwrap();
         document["collectors"]["apparmor"]["events"][0]["fields"]["operation"] = json!("tampered");
         std::fs::write(
             root.join("turn-measurements.json"),
@@ -1508,7 +2916,7 @@ mod tests {
             serde_json::to_vec(&operations).unwrap(),
         )
         .unwrap();
-        let mut analysis = json!({"status":"attached-symbol-observations","captured_hook_events":published.total,"audit_events":attributed["audit_events"],"complete_event_details":attributed});
+        let mut analysis = json!({"coverage":{"lineage_receipt_version":1,"lineage_root_identity_v1":null},"status":"attached-symbol-observations","captured_hook_events":published.total,"audit_events":attributed["audit_events"],"complete_event_details":attributed});
         std::fs::write(
             root.join("apparmor-analysis.json"),
             serde_json::to_vec(&analysis).unwrap(),
@@ -1541,6 +2949,13 @@ mod tests {
             measurements.join("apparmor-analysis.json"),
             serde_json::to_vec(&json!({"status":"attached-symbol-observations","captured_hook_events":published.total,"audit_events":published.manifest["audit_events"],"complete_event_details":published.manifest})).unwrap(),
         ).unwrap();
+        let mut unqualified_document = document.clone();
+        unqualified_document["collectors"]["apparmor"]["observations"] = json!([]);
+        std::fs::write(
+            measurements.join("turn-measurements.json"),
+            serde_json::to_vec(&unqualified_document).unwrap(),
+        )
+        .unwrap();
         std::fs::create_dir(measurements.join("apparmor-event-details")).unwrap();
         std::fs::copy(
             root.join("apparmor-event-details/page-00001.json"),
@@ -1550,6 +2965,11 @@ mod tests {
         let error = crate::compare::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new())
             .unwrap_err();
         assert!(error.to_string().contains("source clock unavailable"));
+        std::fs::copy(
+            root.join("turn-measurements.json"),
+            measurements.join("turn-measurements.json"),
+        )
+        .unwrap();
         std::fs::copy(
             root.join("apparmor-analysis.json"),
             measurements.join("apparmor-analysis.json"),
@@ -1586,6 +3006,11 @@ mod tests {
         assert_eq!(context["raw_turns"], json!({}));
         assert_eq!(context["allocated_turns"], json!({}));
         std::fs::remove_file(measurements.join("agent-turns.json")).unwrap();
+        std::fs::write(
+            measurements.join("turn-measurements.json"),
+            serde_json::to_vec(&unqualified_document).unwrap(),
+        )
+        .unwrap();
         let error = crate::compare::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new())
             .unwrap_err();
         assert!(error.to_string().contains("source clock unavailable"));
@@ -1593,6 +3018,7 @@ mod tests {
         no_source_document["collectors"]["apparmor"]["events"] = json!([]);
         no_source_document["collectors"]["apparmor"]["source_evidence"]["events_observed"] =
             json!(0);
+        no_source_document["collectors"]["apparmor"]["observations"] = json!([]);
         std::fs::write(
             measurements.join("turn-measurements.json"),
             serde_json::to_vec(&no_source_document).unwrap(),
@@ -1727,7 +3153,12 @@ mod tests {
             serde_json::to_vec(&boundaries).unwrap(),
         )
         .unwrap();
-        std::fs::write(root.join("turn-measurements.json"), serde_json::to_vec(&json!({"clock_domain":clock.domain,"collectors":{"apparmor":{"source_evidence":{"clock_domain":clock.domain}}}})).unwrap()).unwrap();
+        let turn_document = json!({"clock_domain":clock.domain,"collectors":{"apparmor":{"source_evidence":{"clock_domain":clock.domain},"observations":[{"turn":1,"metric":"apparmor.hook.file_open","start_ns":1,"end_ns":20,"value":(PAGE_EVENTS + 1) as f64,"unit":"count","semantics":"delta"}]}}});
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&turn_document).unwrap(),
+        )
+        .unwrap();
         let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":0,"offset_nanos":0});
         std::fs::write(
             root.join("execution-window.json"),
@@ -1784,13 +3215,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(last["events"][0]["turn"], 1);
-        std::fs::write(root.join("turn-measurements.json"), br#"{"clock_domain":"wrong","collectors":{"apparmor":{"source_evidence":{"clock_domain":"wrong"}}}}"#).unwrap();
+        let mut wrong_clock = turn_document.clone();
+        wrong_clock["clock_domain"] = json!("wrong");
+        wrong_clock["collectors"]["apparmor"]["source_evidence"]["clock_domain"] = json!("wrong");
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&wrong_clock).unwrap(),
+        )
+        .unwrap();
         assert!(
             verify_report(&root, &attributed, &["file_open".into()])
                 .unwrap_err()
                 .contains("clock domains")
         );
-        std::fs::write(root.join("turn-measurements.json"), serde_json::to_vec(&json!({"clock_domain":clock.domain,"collectors":{"apparmor":{"source_evidence":{"clock_domain":clock.domain}}}})).unwrap()).unwrap();
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&turn_document).unwrap(),
+        )
+        .unwrap();
         let page_path = root.join("apparmor-attributed-event-details/page-00002.json");
         let mut altered = last;
         altered["events"][0]["turn"] = json!(9999);
@@ -1804,6 +3246,13 @@ mod tests {
                 .unwrap_err()
                 .contains("raw capture and raw turn windows")
         );
+        let mut unqualified_turn_document = turn_document.clone();
+        unqualified_turn_document["collectors"]["apparmor"]["observations"] = json!([]);
+        std::fs::write(
+            root.join("turn-measurements.json"),
+            serde_json::to_vec(&unqualified_turn_document).unwrap(),
+        )
+        .unwrap();
         std::fs::remove_file(root.join("apparmor.stdout")).unwrap();
         assert!(
             verify_report(&root, &published.manifest, &["file_open".into()])

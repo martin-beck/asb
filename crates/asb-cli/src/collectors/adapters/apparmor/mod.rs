@@ -104,6 +104,13 @@ pub(crate) fn verify_report_details(
     detail::verify_report(directory, manifest, &hooks()?)
 }
 
+#[cfg(test)]
+pub(crate) fn publish_test_details(directory: &Path, raw: &[u8]) -> serde_json::Value {
+    detail::publish(directory, raw, &hooks().unwrap(), None, None)
+        .unwrap()
+        .manifest
+}
+
 pub(crate) fn verify_report_details_with_analysis(
     directory: &Path,
     manifest: &serde_json::Value,
@@ -115,6 +122,7 @@ pub(crate) fn verify_report_details_with_analysis(
 pub(crate) struct AppArmorCollector;
 pub(crate) static ADAPTER: AppArmorCollector = AppArmorCollector;
 const PROFILE: &str = "asb-observe-complain";
+const SHUTDOWN_SCOPE: &str = "Probes detach sequentially without a proven callback-quiescence barrier; observations at shutdown may be missing.";
 const QUOTA_ENV: &str = "ASB_APPARMOR_CAPTURE_MIB";
 const DEFAULT_QUOTA_MIB: u64 = 768;
 const MAX_QUOTA_MIB: u64 = 4096;
@@ -455,6 +463,12 @@ impl CollectorAdapter for AppArmorCollector {
         analysis: &serde_json::Value,
         visit: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
     ) -> Result<(), String> {
+        detail::verify_report_with_analysis(
+            directory,
+            &analysis["complete_event_details"],
+            &hooks()?,
+            Some(analysis),
+        )?;
         detail::visit_pages(directory, &analysis["complete_event_details"], |events| {
             for event in events {
                 visit(event)?;
@@ -767,11 +781,13 @@ impl CollectorAdapter for AppArmorCollector {
                 "schema_version":1,"collector":"apparmor","status":if partial { "partial-hook-observations" } else if state.audit_events > stream.events.len() as u64 { "partial-audit-details" } else { "attached-symbol-observations" },
                 "scope":"calls executed by verified agent process tree","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
                 "coverage":{"linux_release":std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_owned()),"inventory_release":"7.3.8","inventory_hooks":inventory.len(),
+                    "lineage_receipt_version":1,
+                    "lineage_root_identity_v1":state.root_identity,
                     "attached_hook_and_audit_receipts":attached,"hook_receipts":hook_receipts,"transport_losses":stream.losses,
                     "portability_scope":if partial { "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable." } else { "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven." },
                     "terminal_ring_poll_zero":stream.terminal_ring_poll_zero,
                     "admission_precedes_execution":state.attached,"kernel_clock_proven":state.root_clock.is_some(),"reader_drained":false,
-                    "shutdown_scope":"Probes detach sequentially without a proven callback-quiescence barrier; observations at shutdown may be missing.",
+                    "shutdown_scope":SHUTDOWN_SCOPE,
                     "active_lsm":"apparmor", "coverage_scope":"calls in admitted task context only; asynchronous object cleanup is not proven",
                     "profile_scope":if state.unchanged_profile { "launcher label matched caller before target execution; Clog did not request a profile transition; target exec and later transitions are not continuously verified" } else { "agent root verified at launch only; later transitions and profile replacement are not continuously verified" },
                     "profile_mode":if state.unchanged_profile { "unchanged" } else { "complain" }, "initial_profile_label":state.profile_label,
