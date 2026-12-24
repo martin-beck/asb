@@ -10,8 +10,8 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
-ROOT = Path(__file__).resolve().parents[3]
-SOURCE = ROOT / 'crates/asb-cli/src/agents/adapters/openjiuwen/usage_compat.py'
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / 'src/agents/adapters/openjiuwen/usage_compat.py'
 SCRATCH = os.environ.get('ASB_SNAPSHOT_TEST_SCRATCH')
 module = ast.parse(SOURCE.read_text())
 helper = next(node for node in module.body if isinstance(node, ast.AsyncFunctionDef) and node.name == '_snapshot_boundary')

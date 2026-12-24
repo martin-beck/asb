@@ -12,8 +12,8 @@ from unittest.mock import MagicMock, patch
 
 from mini_swe_binary_replay import LocalEnvironment, transport
 
-ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / 'crates/asb-cli/assets/benchmarks'))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'assets/benchmarks'))
 from asb_snapshot_service import MarkerServer, SnapshotService
 
 SCRATCH = Path(os.environ.get('ASB_SNAPSHOT_TEST_SCRATCH', ROOT / 'target/mini-swe-snapshot-tests'))

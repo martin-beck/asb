@@ -19,8 +19,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-ROOT=Path(__file__).resolve().parents[3]
-sys.path.insert(0,str(ROOT/'crates/asb-cli/assets/benchmarks'))
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'assets/benchmarks'))
 from asb_snapshot_service import MarkerServer,SnapshotService,SnapshotReplay,SnapshotApplier,snapshot_sync_command
 import asb_snapshot_service
 import asb_snapshot_control
@@ -2198,7 +2198,7 @@ class SnapshotServiceTest(unittest.TestCase):
             root=Path(directory);workspace=root/'workspace';workspace.mkdir();(workspace/'value').write_bytes(b'base')
             fake=root/'fake_btrfs.py'
             fake.write_text('import shutil,sys\nshutil.copytree(sys.argv[-2],sys.argv[-1])\n')
-            service=ROOT/'crates/asb-cli/assets/benchmarks/asb_snapshot_service.py'
+            service=ROOT/'assets/benchmarks/asb_snapshot_service.py'
             path=root/'socket'
             process=subprocess.Popen([sys.executable,str(service),'--workspace',str(workspace),'--store',str(root/'store'),
                                       '--socket',str(path),'--',sys.executable,str(fake)],
