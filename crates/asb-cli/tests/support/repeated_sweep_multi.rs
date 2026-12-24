@@ -141,10 +141,22 @@ fn unchanged(frozen: &[(PathBuf, Vec<u8>)]) {
     }
 }
 
-fn held_batch(child: &mut Child, source: &Prelude, controls: &Path) {
+fn held_batch(child: &mut Child, source: &Prelude, controls: &Path, phase: &str) {
+    let started = std::time::Instant::now();
     while !(1..=2).all(|replica| controls.join(format!("barrier-1-{replica}")).exists()) {
-        if child.try_wait().unwrap().is_some() || std::time::Instant::now() >= source.deadline {
-            panic!("configuration clients did not reach their owned barrier");
+        let status = child.try_wait().unwrap();
+        if status.is_some() || std::time::Instant::now() >= source.deadline {
+            let markers = (1..=2)
+                .map(|replica| controls.join(format!("barrier-1-{replica}")).exists())
+                .collect::<Vec<_>>();
+            panic!(
+                "{phase}: configuration clients did not reach their owned barrier; \
+                 elapsed={:?}, child_status={status:?}, markers={markers:?}, \
+                 attempts={}, controls={}",
+                started.elapsed(),
+                attempts(controls),
+                controls.display()
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -207,7 +219,7 @@ fn recording_continuation_resolves_latest_applicable_generation_per_configuratio
     let mut source = Prelude::new(&mut initial);
     let event = source.try_event().unwrap();
     assert_eq!(event["type"], "execution-plan");
-    held_batch(&mut initial, &source, &project.0);
+    held_batch(&mut initial, &source, &project.0, "initial");
     interrupt(initial, source, &project.0);
     assert_eq!((attempts(&project.0), attempts(&second)), (2, 0));
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
@@ -252,7 +264,7 @@ fn recording_continuation_resolves_latest_applicable_generation_per_configuratio
             assert!(seen.insert(slot), "duplicate first-configuration summary");
         }
     }
-    held_batch(&mut resumed, &source, &second);
+    held_batch(&mut resumed, &source, &second, "resume");
     interrupt(resumed, source, &second);
     assert_eq!((attempts(&project.0), attempts(&second)), (4, 2));
     assert_eq!(provider.calls.load(Ordering::SeqCst), 6);
