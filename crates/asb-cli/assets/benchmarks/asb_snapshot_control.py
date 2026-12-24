@@ -21,6 +21,7 @@ from asb_execution import ExecutionError
 from asb_staging import upload
 
 SNAPSHOT_PYTHON = '/opt/asb-private/tools/python3/python3'
+SNAPSHOT_PATH = 'PATH=/usr/sbin:/usr/bin:/sbin:/bin'
 _DIFF_LINE_LIMIT = 16 * 1024
 _DIFF_RECORD_LIMIT = 100000
 _IDENTITY_OUTPUT_LIMIT = 64 * 1024**3
@@ -1185,8 +1186,8 @@ class IsolatedSnapshot:
                     if result.exit_code:raise ExecutionError('snapshot source allocation failed')
                     self._helper('--copy',str(self.initial[0]),str(self.side_initial[0]),path,
                                  f'/asb-snapshot-storage/source/{index}')
-            args=self.command+['exec','--user','0','-i',self.sidecar.id,'env','PYTHONDONTWRITEBYTECODE=1',
-                self.python,'/opt/asb-private/asb_snapshot_handoff.py','--role','isolated','--target',target,
+            args=self.command+['exec','--user','0','-i',self.sidecar.id,'env','-i',SNAPSHOT_PATH,
+                self.python,'-B','-S','/opt/asb-private/asb_snapshot_handoff.py','--role','isolated','--target',target,
                 '--root','/asb-snapshot-storage/snapshot','--source-root','/asb-snapshot-storage/source',
                 '--socket','/asb-snapshot-storage/snapshot.sock','--output','/asb-snapshot-storage/snapshot-streams',
                 '--freeze-socket','/asb-snapshot-storage/freeze-control.sock',
@@ -1264,7 +1265,7 @@ class IsolatedSnapshot:
         # A transport failure can hide a successful rename. Keep the known
         # backup identity on the owner until an exact restore is confirmed.
         self.task._asb_legacy_root_ambiguous=backup
-        result=container.exec_run([self.python,'-B','-S','/opt/asb-private/asb_snapshot_entry.py',
+        result=container.exec_run(['env','-i',self.python,'-B','-S','/opt/asb-private/asb_snapshot_entry.py',
                                    'prepare',backup,'-'],user='0')
         if result.exit_code:
             raise ExecutionError('legacy snapshot root could not be prepared; original entry retained')
@@ -1293,7 +1294,7 @@ class IsolatedSnapshot:
         self._check_task_generation()
         backup,receipt=self.legacy_root
         result=container.exec_run([
-            self.python,'-B','-S','/opt/asb-private/asb_snapshot_entry.py','restore',backup,
+            'env','-i',self.python,'-B','-S','/opt/asb-private/asb_snapshot_entry.py','restore',backup,
             json.dumps(receipt,separators=(',',':'))],user='0')
         if result.exit_code:
             raise ExecutionError('legacy snapshot root cleanup failed; preserve the task container and original entry')
@@ -1546,7 +1547,7 @@ class GuestSnapshot:
         container=task.workspace.container.id
         self.initial = container_generation(task.workspace.container)
         args=self.docker_command+['exec','--user','0','-i',container,
-            'env','PYTHONDONTWRITEBYTECODE=1',tools['python3'],
+            'env','-i',SNAPSHOT_PATH,tools['python3'],'-B','-S',
             '/opt/asb-private/asb_snapshot_guest.py','--target',target,
             '--root','/asb-snapshot-storage/snapshot','--socket','/opt/asb-private/snapshot.sock',
             '--output','/asb-snapshot-storage/snapshot-streams','--btrfs',tools['btrfs'],

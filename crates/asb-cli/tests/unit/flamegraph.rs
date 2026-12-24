@@ -1,4 +1,4 @@
-//! Synthetic post-processing only: immutable true/false tools, never host perf.
+//! Synthetic post-processing only: isolated fixture tools, never host perf.
 use super::*;
 use std::fs;
 use std::path::PathBuf;
@@ -6,7 +6,7 @@ use std::path::PathBuf;
 #[cfg(unix)]
 #[test]
 fn isolated_flamegraph_missing_inputs_pipeline_failures_and_owned_timeout() {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     const CASE: &str = "ASB_FLAMEGRAPH_FIXTURE_CASE";
     let Ok(case) = std::env::var(CASE) else {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -64,6 +64,9 @@ fn isolated_flamegraph_missing_inputs_pipeline_failures_and_owned_timeout() {
         return;
     }
     let tools = root.join("tools");
+    let folded_fixture = root.join("folded-fixture");
+    fs::write(&folded_fixture, "#!/bin/sh\nprintf 'fixture;frame 1\\n'\n").unwrap();
+    fs::set_permissions(&folded_fixture, fs::Permissions::from_mode(0o700)).unwrap();
     for (tool, name, failing) in [
         ("perf", "perf", case == "perf-failed"),
         (
@@ -81,13 +84,12 @@ fn isolated_flamegraph_missing_inputs_pipeline_failures_and_owned_timeout() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         if case != "missing-tools" || tool == "perf" {
             let target = if failing {
-                "/bin/false"
+                Path::new("/bin/false")
             } else if name == "stackcollapse-perf.pl" && case != "empty-folded" {
-                // Normal pipeline cases need an actual folded frame. The
-                // dedicated empty-folded case deliberately uses /bin/true.
-                "/bin/echo"
+                // Do not invoke a multicall binary under the script's name.
+                &folded_fixture
             } else {
-                "/bin/true"
+                Path::new("/bin/true")
             };
             symlink(target, path).unwrap();
         }
@@ -138,6 +140,12 @@ fn isolated_flamegraph_missing_inputs_pipeline_failures_and_owned_timeout() {
     let status: serde_json::Value =
         serde_json::from_slice(&fs::read(session.dir.join("flamegraph.json")).unwrap()).unwrap();
     assert_eq!(status["schema_version"], 1);
+    if matches!(case.as_str(), "render-failed" | "completed") {
+        assert_eq!(
+            fs::read_to_string(session.dir.join("flamegraph.folded")).unwrap(),
+            "fixture;frame 1\n"
+        );
+    }
     if case == "completed" {
         assert_eq!(status["status"], "completed");
         assert_eq!(status["artifact"], "flamegraph.svg");

@@ -16,7 +16,8 @@ import threading
 from asb_snapshot_guest import receive_archive, unmount_when_idle
 from asb_snapshot_service import (MarkerServer, SnapshotApplier, SnapshotReplay,
                                   SnapshotService, export_snapshot_streams,
-                                  load_replay_boundaries, snapshot_sync_command)
+                                  load_replay_boundaries, snapshot_python_command,
+                                  snapshot_sync_command)
 from asb_snapshot_workspace import (SnapshotWorkspace, replay_roots, write_typed_entry_layout,
                                     reconcile_isolated_replay_roots)
 
@@ -223,9 +224,9 @@ def custody(args):
                                check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=120)
                 evidence = Path(args.root).parent/'forensic-interrupted.btrfs'
                 with evidence.open('xb') as output:
-                    subprocess.run([sys.executable, str(Path(__file__).with_name('asb_snapshot_send.py')),
+                    subprocess.run([snapshot_python_command(), '-B', '-S', str(Path(__file__).with_name('asb_snapshot_send.py')),
                                     str(forensic)], check=True, stdin=subprocess.DEVNULL, stdout=output,
-                                   stderr=subprocess.DEVNULL, timeout=300)
+                                   stderr=subprocess.DEVNULL, timeout=300, env={})
                     output.flush()
                     os.fsync(output.fileno())
                 metadata = Path(args.root).parent/'forensic-interrupted.json'
