@@ -31,6 +31,7 @@ jobs:
           test -n "$package"
           archive=$(tar -tf "$package")
           for asset in \
+            assets/presets/harnesstax.toml \
             src/agents/adapters/openjiuwen/usage_compat.py \
             assets/scripts/cli2key-proxy.mjs \
             assets/scripts/llmtape.mjs \
@@ -67,3 +68,4 @@ jobs:
           test -n "$manifest"
           cargo install --locked --path "$(dirname "$manifest")" --root "$install_root"
           "$install_root/bin/asb" --help
+          "$install_root/bin/clog" --help

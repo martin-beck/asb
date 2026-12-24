@@ -558,7 +558,7 @@ workloads or bypass their trial-selection requirements. Paths (`--output`,
 
 ### Reproducible setup presets
 
-Repository-owned presets under `presets/` are compiled into ASB and expand a
+Repository-owned presets under `crates/asb-cli/assets/presets/` are compiled into ASB and expand a
 reviewed experiment matrix without downloading a catalog or accepting an
 arbitrary host path.  Run `asb setup --preset harnesstax.toml` from an
 initialized project to install the declared local requirements and write all
