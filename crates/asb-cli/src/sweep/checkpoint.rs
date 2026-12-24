@@ -158,6 +158,77 @@ fn encode_request(
     Ok(buffer.bytes)
 }
 
+fn fingerprint_operation(error: Error, operation: &'static str) -> Error {
+    match error {
+        Error::Run(message)
+            if message.starts_with("fingerprint input changed during verification") =>
+        {
+            Error::Run(format!("{message}; operation={operation}"))
+        }
+        other => other,
+    }
+}
+
+fn fingerprint_root_category(name: &str) -> &'static str {
+    if name == "asb-executable" {
+        "executable"
+    } else if name.starts_with("runtime-source-") {
+        "runtime"
+    } else if name.starts_with("project-") && name.ends_with("-python") {
+        "project-python"
+    } else if name.starts_with("project-") && name.ends_with("-tools") {
+        "project-tools"
+    } else if name.starts_with("project-") && name.ends_with("-workloads") {
+        "project-workloads"
+    } else if name.starts_with("project-") {
+        "project-other"
+    } else if name.starts_with("campaign-") {
+        "campaign"
+    } else if matches!(name, "outcome" | "start" | "prepared" | "allocation") {
+        "campaign-record"
+    } else if name.starts_with("generation-") {
+        "campaign-generation"
+    } else if name.starts_with("output-") {
+        "campaign-output"
+    } else if name.starts_with("evidence-") {
+        "campaign-evidence"
+    } else {
+        "other"
+    }
+}
+
+fn fingerprint_helper_error(bytes: &[u8], roots: &[Root]) -> Option<Error> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let object = value.as_object()?;
+    if object.get("schema_version") != Some(&json!(1)) {
+        return None;
+    }
+    let code = object.get("error_code")?.as_str()?;
+    if code == "input_changed" && object.len() == 4 {
+        let index = usize::try_from(object.get("root_index")?.as_u64()?).ok()?;
+        let root = roots.get(index)?;
+        let stage = object.get("stage")?.as_str()?;
+        if !matches!(stage, "observe" | "open" | "read" | "final_check") {
+            return None;
+        }
+        return Some(Error::Run(format!(
+            "fingerprint input changed during verification; root-index={index}; root-category={}; stage={stage}",
+            fingerprint_root_category(&root.name)
+        )));
+    }
+    if object.len() != 2 {
+        return None;
+    }
+    let reason = match code {
+        "resource_bound" => "fingerprint resource bound exceeded",
+        "input_changed" => "fingerprint input changed during verification",
+        "unsupported_input" => "fingerprint input type or symlink is unsupported",
+        "permission_denied" => "fingerprint input permission denied",
+        _ => "fingerprint verification failed",
+    };
+    Some(Error::Run(reason.into()))
+}
+
 impl Snapshotter {
     pub(super) fn open(directory: &Path, python: PathBuf) -> Result<Self, Error> {
         if let Ok(metadata) = std::fs::symlink_metadata(directory)
@@ -264,20 +335,8 @@ impl Snapshotter {
         })?;
         #[cfg(not(unix))]
         let bytes = self.legacy_exchange(&request, timeout)?;
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && let Some(object) = value.as_object()
-            && object.len() == 2
-            && object.get("schema_version") == Some(&serde_json::json!(1))
-            && let Some(code) = object.get("error_code").and_then(serde_json::Value::as_str)
-        {
-            let reason = match code {
-                "resource_bound" => "fingerprint resource bound exceeded",
-                "input_changed" => "fingerprint input changed during verification",
-                "unsupported_input" => "fingerprint input type or symlink is unsupported",
-                "permission_denied" => "fingerprint input permission denied",
-                _ => "fingerprint verification failed",
-            };
-            return Err(Error::Run(reason.into()));
+        if let Some(error) = fingerprint_helper_error(&bytes, roots) {
+            return Err(error);
         }
         let fingerprint: Fingerprint = serde_json::from_slice(&bytes)
             .map_err(|_| Error::Run("checkpoint helper returned an invalid digest".into()))?;
@@ -735,7 +794,9 @@ impl Inputs {
         // Credentials are re-admitted for every live attempt and must never
         // be retained as checkpoint material.
         let context = json!({"protocol":"asb-input-seal-v1","scope":"declared-project-inputs"});
-        let initial = snapshotter.fingerprint(&roots, &context, false, &[])?;
+        let initial = snapshotter
+            .fingerprint(&roots, &context, false, &[])
+            .map_err(|error| fingerprint_operation(error, "initial-input-seal"))?;
         planned_runtime.verify_disabled()?;
         let state = Self {
             directory,
@@ -797,6 +858,7 @@ impl Inputs {
         }
         self.snapshotter
             .fingerprint(&self.roots, &self.context, false, &[])
+            .map_err(|error| fingerprint_operation(error, "final-input-seal"))
     }
 
     fn publish(&self, status: &str, after: Option<&Fingerprint>) -> Result<(), Error> {
@@ -968,6 +1030,51 @@ fn fill_random(_: &mut [u8]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_change_diagnostics_are_bounded_and_do_not_echo_private_inputs() {
+        let roots = [
+            Root::path("runtime-source-SECRET", "/SECRET/path".into()),
+            Root::path("SECRET-name", "/SECRET/other".into()),
+        ];
+        let response = json!({
+            "schema_version": 1,
+            "error_code": "input_changed",
+            "root_index": 0,
+            "stage": "final_check",
+        });
+        let error = fingerprint_helper_error(&serde_json::to_vec(&response).unwrap(), &roots)
+            .unwrap()
+            .to_string();
+        assert!(error.contains("root-index=0; root-category=runtime; stage=final_check"));
+        assert!(!error.contains("SECRET"));
+        let error = fingerprint_operation(Error::Run(error), "initial-input-seal").to_string();
+        assert!(error.contains("operation=initial-input-seal"));
+
+        for invalid in [
+            json!({"schema_version":1,"error_code":"input_changed","root_index":2,"stage":"open"}),
+            json!({"schema_version":1,"error_code":"input_changed","root_index":-1,"stage":"open"}),
+            json!({"schema_version":1,"error_code":"input_changed","root_index":0,"stage":"SECRET"}),
+            json!({"schema_version":1,"error_code":"input_changed","root_index":0,"stage":"open","extra":"SECRET"}),
+            json!({"schema_version":1,"error_code":"resource_bound","root_index":0,"stage":"open"}),
+        ] {
+            assert!(
+                fingerprint_helper_error(&serde_json::to_vec(&invalid).unwrap(), &roots).is_none()
+            );
+        }
+        let legacy = json!({"schema_version":1,"error_code":"input_changed"});
+        assert!(
+            fingerprint_helper_error(&serde_json::to_vec(&legacy).unwrap(), &roots)
+                .unwrap()
+                .to_string()
+                .contains("fingerprint input changed")
+        );
+        assert_eq!(
+            fingerprint_root_category("project-9-python"),
+            "project-python"
+        );
+        assert_eq!(fingerprint_root_category("SECRET"), "other");
+    }
 
     #[test]
     fn executable_root_is_a_durable_path_not_a_process_lifetime_alias() {
