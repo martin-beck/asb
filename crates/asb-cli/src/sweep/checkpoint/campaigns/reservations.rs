@@ -115,9 +115,10 @@ impl Inputs {
         // Verify the exact bytes actually published before creating authority.
         self.check_reservation_manifests(&manifests)?;
         let roots = manifest_roots(&manifests);
-        let fingerprint =
-            self.snapshotter
-                .fingerprint(&roots, &self.reservation_context(plan), false, &[])?;
+        let fingerprint = self
+            .snapshotter
+            .fingerprint(&roots, &self.reservation_context(plan), false, &[])
+            .map_err(|error| super::super::fingerprint_operation(error, "campaign-reservation"))?;
         completed::publish(
             &self.admission_path(),
             &Admission {
@@ -173,12 +174,15 @@ impl Inputs {
             ));
         }
         self.check_reservation_manifests(&manifests)?;
-        let actual = self.snapshotter.fingerprint(
-            &manifest_roots(&manifests),
-            &self.reservation_context(plan),
-            false,
-            &[],
-        )?;
+        let actual = self
+            .snapshotter
+            .fingerprint(
+                &manifest_roots(&manifests),
+                &self.reservation_context(plan),
+                false,
+                &[],
+            )
+            .map_err(|error| super::super::fingerprint_operation(error, "campaign-reservation"))?;
         if actual != admission.fingerprint {
             return Err(resume_error("campaign reservation evidence changed"));
         }
