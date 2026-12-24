@@ -36,8 +36,66 @@ static int test_link_destroy(struct bpf_link *);
 #undef bpf_map_get_next_key
 #undef bpf_link__destroy
 #include <assert.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
+
+static void check_buffered_transport(void) {
+  FILE *capture = tmpfile();
+  assert(capture);
+  int saved = dup(STDOUT_FILENO);
+  assert(saved >= 0 && dup2(fileno(capture), STDOUT_FILENO) >= 0);
+  assert(setvbuf(stdout, (char *)output_buffer, _IOFBF, sizeof(output_buffer)) == 0);
+  sequence = 0;
+  assert(emit(1, NULL, 0) == 0);
+  for (unsigned i = 0; i < HOOK_COUNT; i++) {
+    struct hook_receipt receipt = {.hook_id = i + 1, .status = 1};
+    assert(emit(4, &receipt, sizeof(receipt)) == 0);
+  }
+  assert(fflush(stdout) == 0);
+  struct stat visible;
+  assert(fstat(fileno(capture), &visible) == 0 && visible.st_size == 32 + HOOK_COUNT * 40);
+  struct event event = {.hook_id = 1, .process_start_boottime_ns = 123};
+  struct reader reader = {};
+  for (unsigned i = 0; i < 100000; i++) assert(receive(&reader, &event, sizeof(event)) == 0);
+  struct final terminal = {.drain_outcome = 1};
+  assert(emit(3, &terminal, sizeof(terminal)) == 0 && fflush(stdout) == 0);
+  assert(fseek(capture, 0, SEEK_END) == 0);
+  long length = ftell(capture);
+  assert(length > 0);
+  const unsigned char *data = mmap(NULL, length, PROT_READ, MAP_PRIVATE, fileno(capture), 0);
+  assert(data != MAP_FAILED);
+  size_t position = 0;
+  uint64_t expected = 1;
+  while (position < (size_t)length) {
+    assert((size_t)length - position >= sizeof(struct header));
+    struct header header;
+    memcpy(&header, data + position, sizeof(header));
+    assert(header.magic == MAGIC && header.version == VERSION && header.sequence == expected++);
+    assert(header.length >= sizeof(header) && header.length <= (size_t)length - position);
+    if (header.kind == 2) {
+      struct event decoded;
+      assert(header.length == sizeof(header) + sizeof(decoded));
+      memcpy(&decoded, data + position + sizeof(header), sizeof(decoded));
+      assert(decoded.hook_id == 1 && decoded.process_start_boottime_ns == 123);
+    }
+    position += header.length;
+  }
+  assert(position == (size_t)length && expected == 100036);
+  assert(munmap((void *)data, length) == 0);
+  assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+  assert(fclose(capture) == 0);
+
+  FILE *full = fopen("/dev/full", "w");
+  assert(full);
+  saved = dup(STDOUT_FILENO);
+  assert(saved >= 0 && dup2(fileno(full), STDOUT_FILENO) >= 0);
+  clearerr(stdout);
+  assert(emit(1, NULL, 0) == 0 && fflush(stdout) != 0);
+  clearerr(stdout);
+  assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+  assert(fclose(full) == 0);
+}
 
 static ssize_t failing_read(void *cookie, char *buffer, size_t size) {
   (void)cookie; (void)buffer; (void)size;
@@ -150,6 +208,7 @@ static bool fake_residual;
 static uint32_t fake_tid;
 static unsigned fake_residual_count;
 static bool fake_lookup_error;
+static bool fake_integrity_clean;
 static struct task_lifetime fake_identity;
 static struct bpf_map *test_find_map(const struct bpf_object *obj, const char *name) {
   (void)obj;
@@ -166,7 +225,7 @@ static int test_lookup(int fd, const void *key, void *value) {
     if (fake_lookup_error) { errno = EIO; return -1; }
     *(struct task_lifetime *)value = fake_identity; return 0;
   }
-  *(struct bpf_integrity *)value = (struct bpf_integrity){.ring_drops = 7};
+  *(struct bpf_integrity *)value = (struct bpf_integrity){.ring_drops = fake_integrity_clean ? 0 : 7};
   return 0;
 }
 static int test_next_key(int fd, const void *key, void *next) {
@@ -191,6 +250,60 @@ static int test_ring_buffer__poll(struct ring_buffer *ring, int timeout) {
     return result;
   }
   return fake_poll(ring, timeout);
+}
+static void check_boundary_flush(void) {
+  int sockets[2];
+  assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+  struct instance instance = {.object = (struct bpf_object *)&fake_map};
+  struct reader reader = {.expected_marker = 1, .marker_seen = true};
+  struct boundary_channel channel = {.fd = sockets[0], .next = 1, .turn = 1, .pending = true};
+  channel.frame[6] = 1;
+  FILE *capture = tmpfile();
+  assert(capture);
+  int saved = dup(STDOUT_FILENO);
+  assert(saved >= 0 && dup2(fileno(capture), STDOUT_FILENO) >= 0);
+  fake_integrity_clean = true;
+  assert(emit(2, NULL, 0) == 0);
+  struct stat visible;
+  assert(fstat(fileno(capture), &visible) == 0 && visible.st_size == 0);
+  assert(boundary_ack(&channel, &instance, &reader) == 0);
+  assert(fstat(fileno(capture), &visible) == 0 && visible.st_size == sizeof(struct header));
+  unsigned char reply[40];
+  assert(recv(sockets[1], reply, sizeof(reply), 0) == sizeof(reply) && reply[5] == 2);
+  assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0 && fclose(capture) == 0);
+  close(sockets[0]); close(sockets[1]);
+
+  assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+  channel = (struct boundary_channel){.fd = sockets[0], .next = 1, .turn = 1, .pending = true};
+  reader = (struct reader){.expected_marker = 1, .marker_seen = true};
+  FILE *full = fopen("/dev/full", "w");
+  assert(full);
+  saved = dup(STDOUT_FILENO);
+  assert(saved >= 0 && dup2(fileno(full), STDOUT_FILENO) >= 0);
+  clearerr(stdout);
+  assert(emit(2, NULL, 0) == 0);
+  assert(boundary_ack(&channel, &instance, &reader) != 0 && channel.pending);
+  assert(recv(sockets[1], reply, sizeof(reply), 0) < 0 && errno == EAGAIN);
+  clearerr(stdout);
+  assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0 && fclose(full) == 0);
+  close(sockets[0]); close(sockets[1]);
+  fake_integrity_clean = false;
+}
+static void check_poll_flush_failure(void) {
+  FILE *full = fopen("/dev/full", "w");
+  assert(full);
+  int saved = dup(STDOUT_FILENO);
+  assert(saved >= 0 && dup2(fileno(full), STDOUT_FILENO) >= 0);
+  clearerr(stdout);
+  assert(emit(2, NULL, 0) == 0);
+  struct instance instance = {.ring = (struct ring_buffer *)&fake_map};
+  struct reader reader = {};
+  struct boundary_channel channel = {.fd = -1};
+  results[0] = 0; count = 1; cursor = 0; stop = 0; stop_after_polls = false;
+  collect_events(&instance, &reader, &channel);
+  assert(cursor == 1 && reader.truncations == 1);
+  clearerr(stdout);
+  assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0 && fclose(full) == 0);
 }
 static void check_drain(const int *values, size_t length, int expected) {
   assert(length <= sizeof(results) / sizeof(results[0]));
@@ -246,7 +359,7 @@ static void check_settlement_timeout(void) {
   assert(stream);
   int saved = dup(STDOUT_FILENO);
   assert(saved >= 0 && fflush(stdout) == 0 && dup2(fileno(stream), STDOUT_FILENO) >= 0);
-  assert(emit(3, &receipt, sizeof(receipt)) == 0);
+  assert(emit(3, &receipt, sizeof(receipt)) == 0 && fflush(stdout) == 0);
   assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
   assert(fseek(stream, sizeof(struct header), SEEK_SET) == 0);
   struct final emitted;
@@ -273,7 +386,7 @@ static void check_terminal_receipt(int result, bool has_ring, uint64_t expected)
   assert(stream);
   int saved = dup(STDOUT_FILENO);
   assert(saved >= 0 && fflush(stdout) == 0 && dup2(fileno(stream), STDOUT_FILENO) >= 0);
-  assert(emit(3, &receipt, sizeof(receipt)) == 0);
+  assert(emit(3, &receipt, sizeof(receipt)) == 0 && fflush(stdout) == 0);
   assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
   assert(fseek(stream, sizeof(struct header), SEEK_SET) == 0);
   struct final emitted;
@@ -320,7 +433,7 @@ static void check_collection(const int *values, size_t length, bool stop_at_end,
   assert(stream);
   int saved = dup(STDOUT_FILENO);
   assert(saved >= 0 && fflush(stdout) == 0 && dup2(fileno(stream), STDOUT_FILENO) >= 0);
-  assert(emit(3, &receipt, sizeof(receipt)) == 0);
+  assert(emit(3, &receipt, sizeof(receipt)) == 0 && fflush(stdout) == 0);
   assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
   assert(fseek(stream, sizeof(struct header), SEEK_SET) == 0);
   struct final emitted;
@@ -331,6 +444,9 @@ static void check_collection(const int *values, size_t length, bool stop_at_end,
   stop_after_polls = false;
 }
 int main(void) {
+  check_buffered_transport();
+  check_boundary_flush();
+  check_poll_flush_failure();
   check_start_ticks_parser();
   check_kernel_field_capabilities(false);
   check_kernel_field_capabilities(true);

@@ -102,6 +102,7 @@ static const char *fallbacks[FALLBACK_COUNT] = {
 
 static volatile sig_atomic_t stop;
 static uint64_t sequence;
+static unsigned char output_buffer[256 * 1024];
 
 static void halt(int ignored) { (void)ignored; stop = 1; }
 static uint64_t monotonic_ns(void) {
@@ -112,9 +113,8 @@ static int emit(uint16_t kind, const void *body, uint32_t size) {
   uint64_t timestamp = monotonic_ns();
   if (!timestamp) return -1;
   struct header h = { MAGIC, VERSION, kind, sizeof(h) + size, 0, ++sequence, timestamp };
-  if (fwrite(&h, sizeof(h), 1, stdout) != 1 || (size && fwrite(body, size, 1, stdout) != 1)) return -1;
-  /* The parent consumes a ready frame before it resumes the admitted root. */
-  return fflush(stdout) == 0 ? 0 : -1;
+  return fwrite(&h, sizeof(h), 1, stdout) == 1 &&
+    (!size || fwrite(body, size, 1, stdout) == 1) && !ferror(stdout) ? 0 : -1;
 }
 static int receive(void *ctx, void *data, size_t size) {
   struct reader *reader = ctx;
@@ -700,12 +700,13 @@ static void boundary_test_after_peer_check(void);
 #endif
 static int boundary_ack(struct boundary_channel *channel, struct instance *instance, struct reader *reader) {
   if (!channel->pending || !reader->marker_seen) return 0;
-  /* Best-effort rejection only; the peer can write after this poll. */
+  /* The flush reaches the pipe, not necessarily the asynchronous capture file.
+   * Best-effort rejection only; the peer can write after this poll. */
   if (boundary_peer_quiet(channel->fd)) return -1;
 #ifdef ASB_BOUNDARY_TEST
   boundary_test_after_peer_check();
 #endif
-  if (!boundary_integrity_ok(instance, reader)) return -1;
+  if (!boundary_integrity_ok(instance, reader) || fflush(stdout)) return -1;
   channel->frame[5] = 2;
   ssize_t written = send(channel->fd, channel->frame, sizeof(channel->frame), MSG_NOSIGNAL);
   if (written != sizeof(channel->frame)) return -1;
@@ -730,6 +731,7 @@ static void collect_events(struct instance *instance, struct reader *reader, str
       fprintf(stderr, "landlock-core: ring poll failed: %s\n", strerror(-result));
       reader->truncations++; break;
     }
+    if (fflush(stdout)) { reader->truncations++; break; }
     if (boundary->fd >= 0 && (reader->truncations || (!boundary->closed && boundary_read(boundary, instance, reader)) ||
         boundary_ack(boundary, instance, reader))) {
       fprintf(stderr, "landlock-core: boundary observation failed; attribution unavailable\n");
@@ -738,6 +740,9 @@ static void collect_events(struct instance *instance, struct reader *reader, str
   }
 }
 int main(int argc, char **argv) {
+  if (setvbuf(stdout, (char *)output_buffer, _IOFBF, sizeof(output_buffer))) {
+    fprintf(stderr, "landlock-core: cannot buffer output\n"); return 1;
+  }
   int boundary_at = 3;
   uint64_t expected_ticks = 0;
   if (argc > boundary_at && !strcmp(argv[boundary_at], "--attach-existing")) {
@@ -792,13 +797,15 @@ int main(int argc, char **argv) {
                                     .reserved = { states[index].fallback } };
     if (emit(4, &receipt, sizeof(receipt))) goto fail;
   }
+  /* The controller must see the ready frame and receipts before release. */
+  if (fflush(stdout)) goto fail;
   signal(SIGINT, halt); signal(SIGTERM, halt);
   collect_events(&instance, &reader, &boundary);
   if (boundary.fd >= 0 && boundary_incomplete(&boundary, stop)) reader.truncations++;
   struct final total = {.drain_outcome = 2};
   if (instance.object) drain_and_receipt(&instance, &total, &reader);
   total.reader_truncations += reader.truncations;
-  if (emit(3, &total, sizeof(total))) goto fail;
+  if (emit(3, &total, sizeof(total)) || fflush(stdout)) goto fail;
   close_instance(&instance);
   if (boundary.fd >= 0) close(boundary.fd);
   return 0;
