@@ -121,11 +121,15 @@ pub(crate) struct StandaloneFeature {
 pub(crate) fn standalone_lsm(name: &str) -> Result<(), String> {
     let active = std::fs::read_to_string("/sys/kernel/security/lsm")
         .map_err(|error| format!("cannot read active LSMs ({error}); mount securityfs"))?;
+    check_active_lsm(&active, name)
+}
+
+fn check_active_lsm(active: &str, name: &str) -> Result<(), String> {
     if active.trim().split(',').any(|lsm| lsm == name) {
         Ok(())
     } else {
         Err(format!(
-            "enable the {name} LSM in the kernel boot configuration"
+            "use a kernel built with {name} support and enable the {name} LSM in its boot configuration"
         ))
     }
 }
@@ -1046,6 +1050,16 @@ pub(crate) fn selected_or_environment(id: &str, selected: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inactive_lsm_guidance_covers_kernel_support_and_activation() {
+        assert!(check_active_lsm("capability,landlock,bpf\n", "landlock").is_ok());
+        for name in ["landlock", "apparmor"] {
+            let error = check_active_lsm("capability,bpf\n", name).unwrap_err();
+            assert!(error.contains(&format!("kernel built with {name} support")));
+            assert!(error.contains(&format!("enable the {name} LSM")));
+        }
+    }
 
     #[test]
     fn standalone_diagnostics_are_collector_owned_and_independent() {

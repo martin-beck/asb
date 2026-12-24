@@ -299,11 +299,7 @@ impl CollectorAdapter for LandlockCoreCollector {
             if !cfg!(target_os = "linux") {
                 return Err("use a supported Linux host".into());
             }
-            let active = std::fs::read_to_string("/sys/kernel/security/lsm")
-                .map_err(|_| "make active LSMs readable by mounting securityfs".to_owned())?;
-            if !active.trim().split(',').any(|lsm| lsm == "landlock") {
-                return Err("enable the Landlock LSM in the kernel boot configuration".into());
-            }
+            crate::collectors::standalone_lsm("landlock")?;
             if !Path::new("/sys/kernel/btf/vmlinux").is_file() {
                 return Err("enable kernel BTF and mount sysfs".into());
             }

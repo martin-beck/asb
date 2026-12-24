@@ -387,11 +387,7 @@ fn require_complain_profile(executable: &Path) -> Result<(), String> {
 }
 
 fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String> {
-    let active = std::fs::read_to_string("/sys/kernel/security/lsm")
-        .map_err(|error| format!("cannot qualify active LSMs: {error}; mount securityfs"))?;
-    if !active.trim().split(',').any(|lsm| lsm == "apparmor") {
-        return Err("enable the AppArmor LSM and mount securityfs".into());
-    }
+    crate::collectors::standalone_lsm("apparmor")?;
     if !Path::new("/sys/kernel/btf/vmlinux").is_file() {
         return Err("enable kernel BTF and mount sysfs".into());
     }
