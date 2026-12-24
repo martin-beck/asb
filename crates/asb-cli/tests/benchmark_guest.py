@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -22,6 +24,125 @@ from asb_guest import (execute_agent, export_agent_artifacts, preparation_failur
                        stage_public_cache, stage_bootstrap, stage_snapshot_python, PreparationBudget)
 from asb_runtime import elf as inspect_elf
 from asb_guest import experimental_snapshot_roots, isolate_snapshot_replay_network, snapshot_capture_roots
+
+
+def copy_stdlib_fixture(source, destination, *, max_bytes=128*1024**2, max_members=20000):
+    """Copy a bounded selection without following links or opening special files."""
+    source=Path(os.path.abspath(source))
+    members=[];total=0;visited=0
+    skipped={'site-packages','dist-packages','__pycache__','test','tests'}
+    dir_flags=os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags=os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if max_bytes<0 or max_members<0:
+        raise ValueError('stdlib fixture exceeds its bounds')
+
+    def identity(info):
+        return (info.st_dev,info.st_ino,info.st_mode,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+    # Open every source path component separately so no ancestor can be a symlink.
+    with ExitStack() as stack:
+        root_fd=os.open(source.anchor,dir_flags)
+        stack.callback(os.close,root_fd)
+        for component in source.parts[1:]:
+            root_fd=os.open(component,dir_flags,dir_fd=root_fd)
+            stack.callback(os.close,root_fd)
+
+        def open_directory(parts, expected):
+            fd=os.dup(root_fd)
+            try:
+                for name,info in zip(parts,expected):
+                    child=os.open(name,dir_flags,dir_fd=fd)
+                    os.close(fd);fd=child
+                    if identity(os.fstat(fd)) != identity(info):
+                        raise ValueError('stdlib fixture changed during copying')
+                return fd
+            except BaseException:
+                os.close(fd)
+                raise
+
+        def link_points_to_directory(fd, name, parent_parts):
+            target=os.readlink(name,dir_fd=fd)
+            path=os.path.abspath(os.path.join(source,*parent_parts,target))
+            for _ in range(40):
+                parts=Path(path).parts
+                current=os.open(parts[0],dir_flags)
+                try:
+                    for component in parts[1:-1]:
+                        child=os.open(component,dir_flags,dir_fd=current)
+                        os.close(current);current=child
+                    info=os.fstat(current) if len(parts)==1 else os.stat(parts[-1],dir_fd=current,follow_symlinks=False)
+                    if not stat.S_ISLNK(info.st_mode):
+                        return stat.S_ISDIR(info.st_mode)
+                    target=os.readlink(parts[-1],dir_fd=current)
+                    path=os.path.abspath(os.path.join(os.path.dirname(path),target))
+                except (FileNotFoundError,NotADirectoryError):
+                    return False
+                finally:
+                    os.close(current)
+            raise ValueError('stdlib fixture contains an unsafe symlink')
+
+        pending=[((),())]
+        while pending:
+            parts,parents=pending.pop()
+            fd=open_directory(parts,parents)
+            try:
+                before=os.fstat(fd)
+                entries=[]
+                with os.scandir(fd) as scan:
+                    for entry in scan:
+                        visited+=1
+                        if visited>max_members:
+                            raise ValueError('stdlib fixture exceeds its bounds')
+                        entries.append(entry.name)
+                for name in sorted(entries):
+                    info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                    if stat.S_ISLNK(info.st_mode):
+                        if link_points_to_directory(fd,name,parts):
+                            raise ValueError('stdlib fixture contains a directory symlink')
+                        continue
+                    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                        raise ValueError('stdlib fixture contains a special file')
+                    if name in skipped or name.endswith(('.pyc','.pyo')):
+                        continue
+                    relative=parts+(name,)
+                    total+=info.st_size if stat.S_ISREG(info.st_mode) else 0
+                    if total>max_bytes:
+                        raise ValueError('stdlib fixture exceeds its bounds')
+                    members.append((relative,parents,info))
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append((relative,parents+(info,)))
+                if identity(os.fstat(fd)) != identity(before):
+                    raise ValueError('stdlib fixture changed during copying')
+            finally:
+                os.close(fd)
+
+        destination.mkdir()
+        for relative,parents,expected in members:
+            fd=open_directory(relative[:-1],parents)
+            try:
+                if stat.S_ISDIR(expected.st_mode):
+                    child=os.open(relative[-1],dir_flags,dir_fd=fd)
+                    try:
+                        if identity(os.fstat(child)) != identity(expected):
+                            raise ValueError('stdlib fixture changed during copying')
+                    finally:
+                        os.close(child)
+                    (destination.joinpath(*relative)).mkdir()
+                else:
+                    with os.fdopen(os.open(relative[-1],file_flags,dir_fd=fd),'rb') as input:
+                        if identity(os.fstat(input.fileno())) != identity(expected):
+                            raise ValueError('stdlib fixture changed during copying')
+                        with destination.joinpath(*relative).open('xb') as output:
+                            remaining=expected.st_size
+                            while remaining:
+                                chunk=input.read(min(remaining,1024*1024))
+                                if not chunk:
+                                    raise ValueError('stdlib fixture changed during copying')
+                                output.write(chunk);remaining-=len(chunk)
+                            if input.read(1) or identity(os.fstat(input.fileno())) != identity(expected):
+                                raise ValueError('stdlib fixture changed during copying')
+            finally:
+                os.close(fd)
 
 
 def elf(interpreter=False):
@@ -651,20 +772,164 @@ class GuestBootstrapTests(unittest.TestCase):
             root=Path(directory);private=root/'private';container=SnapshotContainer(private)
             task=SimpleNamespace(workspace=SimpleNamespace(container=container,image_identity={}),artifacts=root,
                                  checked=lambda _command:b'')
-            launcher=stage_snapshot_python(task,Path(sys.executable).resolve(),(1,2))
+            runtime=Path(sys.executable).resolve()
+            probe=subprocess.run([str(runtime),'-I','-S','-c',
+                'import sys,sysconfig; print(f"{sys.version_info.major}.{sys.version_info.minor}\\n{sysconfig.get_path(\"stdlib\")}")'],
+                capture_output=True,text=True,timeout=30,env={'PATH':os.defpath,'LC_ALL':'C'},check=True)
+            version,host_stdlib=probe.stdout.splitlines()
+            fixture=root/'stdlib'
+            copy_stdlib_fixture(host_stdlib,fixture)
+            sentinel=root/'sitecustomize-ran'
+            (fixture/'sitecustomize.py').write_text(
+                f'from pathlib import Path\nPath({str(sentinel)!r}).write_text("ran")\n')
+            real_run=subprocess.run
+            def probe_fixture(*args,**kwargs):
+                result=real_run(*args,**kwargs)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(result.stdout,probe.stdout)
+                result.stdout=version+'\n'+str(fixture)+'\n'
+                return result
+            with patch('asb_guest.subprocess.run',side_effect=probe_fixture):
+                launcher=stage_snapshot_python(task,runtime,(1,2))
             self.assertEqual(launcher,'/opt/asb-private/tools/python3/python3')
             staged=private/'tools/python3/python3'
             stdlib=private/f'tools/python3/lib/python{sys.version_info.major}.{sys.version_info.minor}'
             self.assertTrue((stdlib/'os.py').is_file())
-            self.assertTrue((stdlib/f'_sysconfigdata__linux_{os.uname().machine}-linux-gnu.py').is_file())
-            self.assertFalse((stdlib/'sitecustomize.py').exists())
+            self.assertTrue(any(stdlib.glob('_sysconfigdata*.py')))
+            self.assertTrue((stdlib/'sitecustomize.py').is_file())
             staged.write_bytes(staged.read_bytes().replace(
                 b'/opt/asb-private/tools/python3',str(private/'tools/python3').encode()))
             staged.chmod(0o755)
-            result=subprocess.run([str(staged),'-S','-c','import os; print(os.__file__)'],
+            result=subprocess.run([str(staged),'-B','-S','-c',
+                'import argparse,ctypes,fcntl,json,os,pathlib,socket,socketserver,subprocess,tarfile,threading; print(os.__file__)'],
                                   capture_output=True,text=True,timeout=30,env={'PATH':os.defpath,'LC_ALL':'C'})
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(Path(result.stdout.strip()),stdlib/'os.py')
+            self.assertFalse(sentinel.exists())
+            scripts=private/'scripts';scripts.mkdir()
+            assets=Path(__file__).parents[1]/'assets/benchmarks'
+            for name in ('asb_snapshot_guest.py','asb_snapshot_service.py','asb_snapshot_send.py',
+                         'asb_snapshot_handoff.py','asb_snapshot_workspace.py','asb_snapshot_topology.py'):
+                shutil.copyfile(assets/name,scripts/name)
+            for name in ('asb_snapshot_guest.py','asb_snapshot_handoff.py'):
+                result=subprocess.run([str(staged),'-B','-S',str(scripts/name),'--help'],
+                    capture_output=True,text=True,timeout=30,env={})
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertIn('usage:',result.stdout)
+                self.assertFalse(sentinel.exists())
+            hostile=root/'hostile';hostile.mkdir()
+            (hostile/'json.py').write_text('raise RuntimeError("hostile PYTHONPATH")\n')
+            code=('import json,os,subprocess,sys; '
+                  'sys.path.insert(0,sys.argv[1]); import asb_snapshot_service as service; '
+                  'service._PRIVATE_PYTHON=sys.argv[2]; '
+                  'command=service.snapshot_python_command(); '
+                  'assert command == sys.argv[2]+"/python3"; '
+                  'child=subprocess.run([command,"-B","-S","-c",'
+                  '"import json,os,sys; print(json.dumps([os.__file__,sys.executable,sys.flags.no_site,sys.dont_write_bytecode,os.environ.get(\\\"UNRELATED\\\")]))"],'
+                  'env={},capture_output=True,text=True,check=True,timeout=30); print(child.stdout)')
+            result=subprocess.run(['env','-i','PATH=/usr/sbin:/usr/bin:/sbin:/bin',str(staged),'-B','-S','-c',
+                                   code,str(scripts),str(staged.parent)],capture_output=True,text=True,timeout=30,
+                                  env={'PATH':os.defpath,'PYTHONHOME':str(hostile),'PYTHONPATH':str(hostile),
+                                       'PYTHONPYCACHEPREFIX':str(root/'cache'),'UNRELATED':'discard'})
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(json.loads(result.stdout),
+                             [str(stdlib/'os.py'),str(staged.parent/'bin/python3'),1,True,None])
+            self.assertFalse(sentinel.exists())
+            self.assertFalse((root/'cache').exists())
+            result=subprocess.run([str(staged),'-B','-c','pass'],capture_output=True,text=True,timeout=30,
+                                  env={'PATH':os.defpath,'LC_ALL':'C'})
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(sentinel.read_text(),'ran')
+
+    def test_stdlib_fixture_rejects_unsafe_or_oversized_entries_before_copying(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'source';source.mkdir()
+            (source/'file').write_bytes(b'ab')
+            for kwargs in ({'max_bytes':1},{'max_members':0}):
+                with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError,'bounds'):
+                    copy_stdlib_fixture(source,root/'copy',**kwargs)
+                self.assertFalse((root/'copy').exists())
+            (source/'directory').mkdir()
+            (source/'link').symlink_to('directory',target_is_directory=True)
+            with self.assertRaisesRegex(ValueError,'symlink'):
+                copy_stdlib_fixture(source,root/'copy')
+            (source/'link').unlink()
+            (source/'link').symlink_to('file')
+            copy_stdlib_fixture(source,root/'copy')
+            self.assertFalse((root/'copy'/'link').exists())
+            shutil.rmtree(root/'copy')
+            (source/'link').unlink()
+            os.mkfifo(source/'fifo')
+            with self.assertRaisesRegex(ValueError,'special file'):
+                copy_stdlib_fixture(source,root/'copy')
+            self.assertFalse((root/'copy').exists())
+
+    def test_stdlib_fixture_counts_skipped_entries_before_copying(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'source';source.mkdir()
+            for name in ('one.pyc','two.pyo','test','tests'):
+                (source/name).mkdir() if name in ('test','tests') else (source/name).touch()
+            with self.assertRaisesRegex(ValueError,'bounds'):
+                copy_stdlib_fixture(source,root/'copy',max_members=3)
+            self.assertFalse((root/'copy').exists())
+            copy_stdlib_fixture(source,root/'copy',max_members=4)
+            self.assertEqual(list((root/'copy').iterdir()),[])
+            shutil.rmtree(root/'copy')
+            nested=source/'nested';nested.mkdir()
+            for name in ('one.pyc','two.pyc'):
+                (nested/name).touch()
+            with self.assertRaisesRegex(ValueError,'bounds'):
+                copy_stdlib_fixture(source,root/'copy',max_members=6)
+            self.assertFalse((root/'copy').exists())
+
+    def test_stdlib_fixture_rejects_chained_directory_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'source';source.mkdir()
+            (root/'directory').mkdir()
+            (root/'alias').symlink_to('directory',target_is_directory=True)
+            (source/'link').symlink_to('../alias',target_is_directory=True)
+            with self.assertRaisesRegex(ValueError,'symlink'):
+                copy_stdlib_fixture(source,root/'copy')
+            self.assertFalse((root/'copy').exists())
+
+    def test_stdlib_fixture_rejects_source_ancestor_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);parent=root/'parent';parent.mkdir()
+            (parent/'source').mkdir()
+            (root/'link').symlink_to(parent,target_is_directory=True)
+            with self.assertRaises(OSError):
+                copy_stdlib_fixture(root/'link'/'source',root/'copy')
+            self.assertFalse((root/'copy').exists())
+
+    def test_stdlib_fixture_rejects_parent_substitution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'source';source.mkdir()
+            parent=source/'parent';parent.mkdir();(parent/'file').write_bytes(b'inside')
+            outside=root/'outside';outside.mkdir();(outside/'file').write_bytes(b'secret')
+            real_mkdir=Path.mkdir
+            def replace_parent(path,*args,**kwargs):
+                if path == root/'copy':
+                    parent.rename(source/'old-parent')
+                    parent.symlink_to(outside,target_is_directory=True)
+                return real_mkdir(path,*args,**kwargs)
+            with patch.object(Path,'mkdir',replace_parent):
+                with self.assertRaises((OSError,ValueError)):
+                    copy_stdlib_fixture(source,root/'copy')
+            self.assertFalse((root/'copy'/'parent'/'file').exists())
+
+    def test_stdlib_fixture_rejects_same_size_file_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'source';source.mkdir()
+            payload=source/'file';payload.write_bytes(b'old')
+            real_mkdir=Path.mkdir
+            def replace_file(path,*args,**kwargs):
+                if path == root/'copy':
+                    payload.unlink();payload.write_bytes(b'new')
+                return real_mkdir(path,*args,**kwargs)
+            with patch.object(Path,'mkdir',replace_file):
+                with self.assertRaisesRegex(ValueError,'changed'):
+                    copy_stdlib_fixture(source,root/'copy')
+            self.assertFalse((root/'copy'/'file').exists())
 
     def test_snapshot_python_staging_reports_probe_launch_and_timeout_failures(self):
         with tempfile.TemporaryDirectory() as directory:

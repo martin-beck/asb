@@ -451,6 +451,37 @@ class SnapshotServiceTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'freeze coordination'):
             asb_snapshot_handoff.isolated(SimpleNamespace(freeze_socket=None))
 
+    def test_isolated_handoff_starts_with_clean_python_environment(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);container=Mock();sidecar=Mock()
+            container.id='task-id';container.attrs={'Image':'sha256:'+'a'*64}
+            sidecar.id='side-id';sidecar.exec_run.return_value=SimpleNamespace(exit_code=0)
+            client=Mock();client.containers.create.return_value=sidecar
+            task=SimpleNamespace(artifacts=root,attempt='attempt',client=client,journal=Mock(),
+                workspace=SimpleNamespace(container=container,snapshot_storage=root))
+            tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
+                   'python3':'/opt/asb-private/tools/python3/python3'}
+            process=SimpleNamespace(stdout=io.BytesIO(b'invalid\n'))
+            server=SimpleNamespace(serve_forever=lambda:None)
+            with patch.dict(os.environ,{'ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED':'1'}), \
+                 patch.object(asb_snapshot_control,'container_generation',return_value=(42,'start')), \
+                 patch.object(asb_snapshot_control,'_process_start_ticks',return_value=1), \
+                 patch.object(asb_snapshot_control,'_namespace_pid',return_value=(43,'start')), \
+                 patch.object(asb_snapshot_control,'_owned_task_cgroup',side_effect=['task','side']), \
+                 patch.object(asb_snapshot_control,'FreezeServer',return_value=server), \
+                 patch.object(asb_snapshot_control.IsolatedSnapshot,'_copy_runtime'), \
+                 patch.object(asb_snapshot_control.IsolatedSnapshot,'abort'), \
+                 patch.object(asb_snapshot_control.selectors,'DefaultSelector') as selector, \
+                 patch.object(asb_snapshot_control.subprocess,'Popen',return_value=process) as popen:
+                selector.return_value.__enter__.return_value.select.return_value=[True]
+                with self.assertRaisesRegex(ExecutionError,'custody preparation failed'):
+                    asb_snapshot_control.IsolatedSnapshot(task,tools,None,['docker'],time.monotonic()+5,replay=True)
+            args=popen.call_args.args[0];index=args.index('env')
+            self.assertEqual(args[index:index+9],['env','-i','PATH=/usr/sbin:/usr/bin:/sbin:/bin',tools['python3'],'-B','-S',
+                '/opt/asb-private/asb_snapshot_handoff.py','--role','isolated'])
+            popen.call_args.kwargs['stderr'].close()
+
     def test_typed_entry_rejects_task_visible_metadata_before_allocation(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory)/'not-created'
@@ -523,7 +554,9 @@ class SnapshotServiceTest(unittest.TestCase):
             isolated._restore_legacy_root()
         self.assertIsNone(isolated.legacy_root)
         self.assertIsNone(isolated.task._asb_legacy_root_ambiguous)
-        self.assertEqual([call[0][4] for call in calls],['prepare','restore','restore'])
+        self.assertEqual([call[0][6] for call in calls],['prepare','restore','restore'])
+        self.assertTrue(all(call[0][:6] == ['env','-i','/private/python','-B','-S',
+                                           '/opt/asb-private/asb_snapshot_entry.py'] for call in calls))
         self.assertTrue(all(call[1] == {'user':'0'} for call in calls))
 
     def test_legacy_prepare_ambiguity_pins_owner_before_mutating_command(self):
@@ -996,11 +1029,13 @@ class SnapshotServiceTest(unittest.TestCase):
             args=SimpleNamespace(root=str(state),replay_archive=None,rsync='rsync',btrfs='btrfs',
                                  verify_mount=False,socket=str(root/'socket'),output=str(root/'output'))
             def run(argv,**kwargs):
+                calls.append((argv,kwargs))
                 if 'stdout' in kwargs and hasattr(kwargs['stdout'],'write'):kwargs['stdout'].write(b'fixture')
             with patch.object(asb_snapshot_handoff,'SnapshotService',return_value=service), \
                  patch.object(asb_snapshot_handoff,'MarkerServer',return_value=server), \
                  patch.object(asb_snapshot_handoff.subprocess,'run',side_effect=run), \
                  patch.object(asb_snapshot_handoff,'export_snapshot_streams') as exported, \
+                 patch.dict(os.environ,{'PYTHONHOME':'/private/home','PYTHONPATH':'/hostile','OTHER':'value'},clear=True), \
                  patch.object(asb_snapshot_handoff.sys,'stdin',io.StringIO('FORENSIC\n')), \
                  patch.object(asb_snapshot_handoff.sys,'stdout',io.StringIO()) as output:
                 asb_snapshot_handoff.custody(args)
@@ -1009,6 +1044,10 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertIs(json.loads((root/'forensic-interrupted.json').read_text())['complete'],False)
             self.assertIn('FORENSIC_SAVED_INCOMPLETE',output.getvalue())
             exported.assert_not_called()
+            argv,kwargs=calls[-1]
+            self.assertEqual(argv[:3],[sys.executable,'-B','-S'])
+            self.assertTrue(argv[3].endswith('asb_snapshot_send.py'))
+            self.assertEqual(kwargs['env'],{})
 
     def test_direct_export_keeps_order_and_parent_and_retains_failed_stream(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
@@ -1020,18 +1059,71 @@ class SnapshotServiceTest(unittest.TestCase):
             (store/'markers.jsonl').write_text('')
             calls=[]
             def run(args, **kwargs):
-                calls.append((args,kwargs['timeout']))
+                calls.append((args,kwargs['timeout'],kwargs['env']))
                 kwargs['stdout'].write(b'partial')
                 if len(calls)==2:raise subprocess.TimeoutExpired(args,kwargs['timeout'])
-            with patch.object(asb_snapshot_service.subprocess,'run',side_effect=run):
+            with patch.dict(os.environ,{'PYTHONHOME':'/private/home','PYTHONPATH':'/hostile','OTHER':'value'},clear=True), \
+                 patch.object(asb_snapshot_service.subprocess,'run',side_effect=run):
                 with self.assertRaisesRegex(RuntimeError,'retained partial output'):
                     asb_snapshot_service.export_snapshot_streams(store,root/'out',['btrfs'],direct_send=True)
             self.assertEqual(len(calls),2)
-            self.assertTrue(calls[0][0][1].endswith('asb_snapshot_send.py'))
+            self.assertEqual(calls[0][0][:3],[sys.executable,'-B','-S'])
+            self.assertTrue(calls[0][0][3].endswith('asb_snapshot_send.py'))
             self.assertEqual(calls[1][0][-3:],['--parent',str(store/'snapshot-00000001'),str(store/'snapshot-00000002')])
             self.assertEqual([call[1] for call in calls],[300,300])
+            self.assertEqual([call[2] for call in calls],[{}]*2)
             self.assertEqual((root/'out/snapshot-00000002.btrfs').read_bytes(),b'partial')
             self.assertFalse((root/'out/boundaries.jsonl').exists())
+
+    def test_direct_python_command_ignores_environment_and_recognizes_staged_interpreter(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);fake=root/'fake';fake.mkdir()
+            (fake/'sitecustomize.py').write_text('raise RuntimeError("site was used")\n')
+            (fake/'json.py').write_text('raise RuntimeError("PYTHONPATH was used")\n')
+            hostile={'PYTHONHOME':str(fake),'PYTHONPATH':str(fake),
+                     'PYTHONPYCACHEPREFIX':str(root/'cache'),'PYTHONUSERBASE':str(fake),
+                     'UNRELATED':'discard'}
+            with patch.dict(os.environ,hostile,clear=True):
+                self.assertEqual(asb_snapshot_service.snapshot_python_command(),sys.executable)
+                with patch.object(asb_snapshot_service.sys,'executable',
+                                  '/opt/asb-private/tools/python3/bin/python3'):
+                    self.assertEqual(asb_snapshot_service.snapshot_python_command(),
+                                     '/opt/asb-private/tools/python3/python3')
+            result=subprocess.run([sys.executable,'-B','-S','-c',
+                'import json, os, sys; print(json.dumps([os.environ.get("PYTHONHOME"), sys.dont_write_bytecode, sys.flags.no_site]))'],
+                env={},cwd=root,capture_output=True,text=True,check=True,timeout=10)
+            self.assertEqual(json.loads(result.stdout),[None,True,1])
+            self.assertFalse((root/'cache').exists())
+            self.assertFalse((fake/'__pycache__').exists())
+
+    def test_bundled_python_launcher_reenters_for_direct_child(self):
+        from asb_runtime import bundle_tool
+        interpreter=Path(sys.executable).resolve()
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory).resolve()
+            files,receipt=bundle_tool(interpreter,'python3',root=str(root))
+            if receipt['kind'] != 'bundled-loader':
+                self.skipTest('host Python does not use a dynamic loader')
+            for name,content,mode in files:
+                target=root/name;target.parent.mkdir(parents=True,exist_ok=True)
+                if name == 'tools/python3/python3':
+                    content=content.replace(b'#!/bin/sh\n',
+                        b'#!/bin/sh\nexport PYTHONHOME='+os.fsencode(sys.base_prefix)+b'\n',1)
+                target.write_bytes(content);target.chmod(mode)
+            launcher=root/'tools/python3/python3'
+            binary=root/'tools/python3/bin/python3'
+            code=('import json,subprocess,sys; '
+                  'sys.path.insert(0,sys.argv[1]); import asb_snapshot_service as s; '
+                  's._PRIVATE_PYTHON=sys.argv[2]; '
+                  'command=s.snapshot_python_command(); '
+                  'assert command == sys.argv[2]+"/python3"; '
+                  'child=subprocess.run([command,"-B","-S","-c",'
+                  '"import json,sys; print(json.dumps([sys.executable,sys.flags.no_site,sys.dont_write_bytecode]))"],'
+                  'env={},capture_output=True,text=True,check=True); print(child.stdout)')
+            result=subprocess.run([str(launcher),'-B','-S','-c',code,
+                                   str(ROOT/'assets/benchmarks'),str(launcher.parent)],
+                                  env={},capture_output=True,text=True,check=True,timeout=30)
+            self.assertEqual(json.loads(result.stdout),[str(binary),1,True])
 
     def test_direct_send_uses_parent_tree_identity_and_closes_descriptors(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
@@ -1273,6 +1365,10 @@ class SnapshotServiceTest(unittest.TestCase):
                 selectors.return_value.__enter__.return_value.select.return_value=[True]
                 supervisor=GuestSnapshot(task,tools,(0,0),['docker'],time.monotonic()+5)
             self.assertNotIn('--size',popen.call_args.args[0])
+            args=popen.call_args.args[0]
+            index=args.index('env')
+            self.assertEqual(args[index:index+7],['env','-i','PATH=/usr/sbin:/usr/bin:/sbin:/bin',tools['python3'],'-B','-S',
+                                                  '/opt/asb-private/asb_snapshot_guest.py'])
             supervisor.log.close()
 
     def test_guest_supervisor_forwards_extra_roots(self):
