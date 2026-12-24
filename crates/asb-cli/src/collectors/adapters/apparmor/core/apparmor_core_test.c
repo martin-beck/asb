@@ -34,6 +34,8 @@ static int boundary_integrity_ok(struct instance *);
 #include <assert.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 
 static bool marker_fails, integrity_fails;
 static uint64_t requested_marker;
@@ -153,17 +155,25 @@ static int test_clock_gettime(clockid_t clock, struct timespec *value)
     value->tv_nsec = (long)(stamp % 1000000000ULL);
     return 0;
 }
-static int map_integrity, map_root, map_other;
+static int map_integrity, map_root, map_other, map_causes, map_hook_causes;
+static bool fake_residual, fake_lookup_error;
+static uint32_t fake_tid;
+static unsigned fake_residual_count;
+static struct lifetime fake_identity;
 static struct bpf_map *test_find_map(const struct bpf_object *obj, const char *name)
 {
     (void)obj;
     return (struct bpf_map *)(!strcmp(name, "integrity") ? &map_integrity :
-        !strcmp(name, "root_seen") ? &map_root : &map_other);
+        !strcmp(name, "root_seen") ? &map_root :
+        !strcmp(name, "correlation_causes") ? &map_causes :
+        !strcmp(name, "depth_limit_hooks") ? &map_hook_causes : &map_other);
 }
 static int test_map_fd(const struct bpf_map *map)
 {
     return map == (struct bpf_map *)&map_integrity ? 1 :
-        map == (struct bpf_map *)&map_root ? 2 : 3;
+        map == (struct bpf_map *)&map_root ? 2 :
+        map == (struct bpf_map *)&map_causes ? 4 :
+        map == (struct bpf_map *)&map_hook_causes ? 5 : 3;
 }
 static __u32 test_key_size(const struct bpf_map *map)
 {
@@ -173,9 +183,18 @@ static __u32 test_key_size(const struct bpf_map *map)
 static int test_lookup(int fd, const void *key, void *value)
 {
     (void)key;
+    if (fd == 3 && fake_residual) {
+        if (fake_lookup_error) { errno = EIO; return -1; }
+        *(struct lifetime *)value = fake_identity;
+        return 0;
+    }
     if (fd == 1) {
         struct final *receipt = value;
         *receipt = (struct final){ .ring_drops = 7, .reserved = 99 };
+    } else if (fd == 4) {
+        memset(value, 0, 5 * sizeof(uint64_t));
+    } else if (fd == 5) {
+        *(uint64_t *)value = 0;
     } else {
         assert(fd == 2);
         *(uint64_t *)value = 1;
@@ -184,7 +203,10 @@ static int test_lookup(int fd, const void *key, void *value)
 }
 static int test_next_key(int fd, const void *key, void *next)
 {
-    (void)fd; (void)key; (void)next;
+    if (fd == 3 && fake_residual) {
+        uint32_t current = key ? *(const uint32_t *)key - fake_tid + 1 : 0;
+        if (current < fake_residual_count) { *(uint32_t *)next = fake_tid + current; return 0; }
+    }
     return -ENOENT;
 }
 static int fake_poll(struct ring_buffer *ring, int timeout)
@@ -229,7 +251,8 @@ static void check_settlement_timeout(void)
     clock_count = 3; clock_index = 0;
     poll_results[0] = 4; poll_count = 1; poll_index = 0;
     reader_errors = 0; fake_clock_enabled = true;
-    struct final receipt = settle(&instance);
+    struct final_v11 settled = settle(&instance);
+    struct final receipt = settled.integrity;
     fake_clock_enabled = false;
     assert(clock_index == 3 && poll_index == 1);
     assert(receipt.reserved == 2 && receipt.ring_drops == 7);
@@ -253,7 +276,8 @@ static void check_terminal_receipt(int result, bool has_ring, uint64_t expected)
     poll_count = has_ring ? 1 : 0;
     poll_index = 0;
     reader_errors = 0;
-    struct final receipt = settle(&instance);
+    struct final_v11 settled = settle(&instance);
+    struct final receipt = settled.integrity;
     assert(poll_index == poll_count);
     assert(receipt.reserved == expected && receipt.ring_drops == 7);
     assert(receipt.reader_truncations >= (result < 0 && has_ring ? 1U : 0U));
@@ -265,6 +289,90 @@ static void check_terminal_receipt(int result, bool has_ring, uint64_t expected)
     assert(emitted.reserved == expected && emitted.ring_drops == 7);
     assert(fclose(stream) == 0);
     reader_errors = 0;
+}
+static void check_diagnostic_pipe(bool closed)
+{
+    int channel[2];
+    assert(pipe(channel) == 0);
+    if (closed) assert(close(channel[0]) == 0);
+    if (!closed) {
+        int flags = fcntl(channel[1], F_GETFL);
+        assert(flags >= 0 && fcntl(channel[1], F_SETFL, flags | O_NONBLOCK) == 0);
+        char buffer[4096] = {};
+        while (write(channel[1], buffer, sizeof(buffer)) > 0) {}
+        assert(errno == EAGAIN);
+        assert(fcntl(channel[1], F_SETFL, flags) == 0);
+    }
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        alarm(5);
+        if (!closed) close(channel[0]);
+        assert(dup2(channel[1], STDERR_FILENO) >= 0);
+        close(channel[1]);
+        settlement_diagnostic("apparmor-core: residual_task test=1\n");
+        FILE *stream = tmpfile();
+        struct final receipt = {};
+        assert(stream && emit_to(stream, 3, &receipt, sizeof(receipt)) == 0);
+        assert(fflush(stream) == 0 && fclose(stream) == 0);
+        _exit(0);
+    }
+    close(channel[1]);
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    if (!closed) close(channel[0]);
+}
+static void check_diagnostic_socket(void)
+{
+    int channel[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, channel) == 0);
+    int saved = dup(STDERR_FILENO);
+    assert(saved >= 0 && dup2(channel[1], STDERR_FILENO) >= 0);
+    settlement_diagnostic("socket diagnostic\n");
+    assert(dup2(saved, STDERR_FILENO) >= 0 && close(saved) == 0);
+    char message[32] = {};
+    assert(read(channel[0], message, sizeof(message)) == 18 && !strcmp(message, "socket diagnostic\n"));
+    close(channel[0]); close(channel[1]);
+}
+static void check_diagnostic_pending_sigpipe(void)
+{
+    int channel[2];
+    assert(pipe(channel) == 0 && close(channel[0]) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(dup2(channel[1], STDERR_FILENO) >= 0 && close(channel[1]) == 0);
+        sigset_t blocked, previous, pending;
+        sigemptyset(&blocked); sigaddset(&blocked, SIGPIPE);
+        assert(sigprocmask(SIG_BLOCK, &blocked, &previous) == 0);
+        assert(raise(SIGPIPE) == 0 && sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1);
+        settlement_diagnostic("pending diagnostic\n");
+        assert(sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1);
+        sigset_t current;
+        assert(sigprocmask(SIG_SETMASK, NULL, &current) == 0 && sigismember(&current, SIGPIPE) == 1);
+        struct timespec zero = {};
+        assert(sigtimedwait(&blocked, NULL, &zero) == SIGPIPE);
+        assert(sigprocmask(SIG_SETMASK, &previous, NULL) == 0);
+        _exit(0);
+    }
+    close(channel[1]);
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+static void check_diagnostic_file_limit(void)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        FILE *file = tmpfile();
+        assert(file && dup2(fileno(file), STDERR_FILENO) >= 0);
+        struct rlimit limit = { .rlim_cur = 0, .rlim_max = 0 };
+        assert(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+        settlement_diagnostic("limited diagnostic\n");
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 static bool check_profile(const char *text)
 {
@@ -300,10 +408,13 @@ static void check_buffered_burst(void)
     assert(fstat(fileno(capture), &visible) == 0);
     assert(visible.st_size == 32 + 82 * 40);
     struct event hook = { .id = 1, .start_boottime_ns = 0x123456789ULL, .process_start_boottime_ns = 0x123456780ULL };
+    struct compact_event compact = { .id = 1, .start_boottime_ns = 0x123456789ULL, .process_start_boottime_ns = 0x123456780ULL };
     struct event audit = { .id = 0, .start_boottime_ns = 0x123456789ULL, .process_start_boottime_ns = 0x123456780ULL };
     struct fork_event forked = { .parent_start_boottime_ns = 0x123456789ULL, .child_start_boottime_ns = 0x987654321ULL };
     for (unsigned i = 0; i < 100000; i++) {
-        assert(receive(NULL, i % 2 ? &audit : &hook, sizeof(hook)) == 0);
+        if (i % 2) assert(receive(NULL, &audit, sizeof(audit)) == 0);
+        else if (i % 4) assert(receive(NULL, &compact, sizeof(compact)) == 0);
+        else assert(receive(NULL, &hook, sizeof(hook)) == 0);
         if (i % 100 == 0) assert(receive(NULL, &forked, sizeof(forked)) == 0);
     }
     struct final final = { .reserved = 1 };
@@ -457,16 +568,62 @@ int main(void)
     snprintf(pid, sizeof(pid), "%u", (unsigned)child);
     struct lifetime admitted = { .tgid = (uint32_t)child };
     assert(start_ticks(pid, &admitted.start_ticks) == 0);
-    assert(live_admitted_task((uint32_t)child, &admitted));
+    char old_name[16];
+    assert(prctl(PR_GET_NAME, old_name) == 0 && prctl(PR_SET_NAME, "asb\nfixture") == 0);
+    char self_pid[16]; uint64_t self_ticks = 0;
+    snprintf(self_pid, sizeof(self_pid), "%u", (unsigned)getpid());
+    assert(start_ticks(self_pid, &self_ticks) == 0 && self_ticks);
+    assert(prctl(PR_SET_NAME, old_name) == 0);
+    struct admitted_observation detail;
+    assert(live_admitted_task((uint32_t)child, &admitted, &detail));
+    assert(detail.observed_tid == (uint32_t)child && detail.observed_tgid == (uint32_t)child &&
+           detail.before_ticks == admitted.start_ticks && detail.after_ticks == admitted.start_ticks);
     struct lifetime stale = admitted;
     stale.start_ticks++;
-    assert(!live_admitted_task((uint32_t)child, &stale));
+    assert(!live_admitted_task((uint32_t)child, &stale, &detail) && !strcmp(detail.stage, "start-mismatch"));
     struct lifetime wrong_group = admitted;
     wrong_group.tgid = (uint32_t)getpid();
-    assert(!live_admitted_task((uint32_t)child, &wrong_group));
+    assert(!live_admitted_task((uint32_t)child, &wrong_group, &detail) && !strcmp(detail.stage, "identity"));
     assert(kill(child, SIGTERM) == 0);
+    siginfo_t info = {};
+    assert(waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT) == 0);
+    assert(!live_admitted_task((uint32_t)child, &admitted, &detail) && !strcmp(detail.stage, "status-fields") && detail.state == 'Z');
     assert(waitpid(child, NULL, 0) == child);
-    assert(!live_admitted_task((uint32_t)child, &admitted));
+    assert(!live_admitted_task((uint32_t)child, &admitted, &detail) && !strcmp(detail.stage, "stat-before") && detail.error == ENOENT);
+    fake_residual = true; fake_tid = (uint32_t)child; fake_identity = admitted; fake_residual_count = 1;
+    struct instance diagnostic_instance = { .obj = (struct bpf_object *)&map_integrity };
+    FILE *diagnostic = tmpfile();
+    assert(diagnostic);
+    int saved_stderr = dup(STDERR_FILENO);
+    assert(saved_stderr >= 0 && fflush(stderr) == 0 && dup2(fileno(diagnostic), STDERR_FILENO) >= 0);
+    assert(admitted_remainder(&diagnostic_instance) == 1);
+    assert(fflush(stderr) == 0 && dup2(saved_stderr, STDERR_FILENO) >= 0 && close(saved_stderr) == 0);
+    assert(fseek(diagnostic, 0, SEEK_SET) == 0);
+    char message[1024] = {};
+    assert(fread(message, 1, sizeof(message) - 1, diagnostic) > 0);
+    assert(strstr(message, "residual_task tid=") && strstr(message, "stage=stat-before errno=2"));
+    assert(fclose(diagnostic) == 0);
+    diagnostic = tmpfile();
+    assert(diagnostic);
+    saved_stderr = dup(STDERR_FILENO);
+    assert(saved_stderr >= 0 && fflush(stderr) == 0 && dup2(fileno(diagnostic), STDERR_FILENO) >= 0);
+    fake_residual_count = 33; fake_lookup_error = true;
+    assert(admitted_remainder(&diagnostic_instance) == 33);
+    assert(fflush(stderr) == 0 && dup2(saved_stderr, STDERR_FILENO) >= 0 && close(saved_stderr) == 0);
+    assert(fseek(diagnostic, 0, SEEK_SET) == 0);
+    unsigned records = 0;
+    while (fgets(message, sizeof(message), diagnostic)) {
+        if (strstr(message, "residual_task tid=")) { records++; assert(strstr(message, "stage=map-lookup errno=5")); }
+        if (strstr(message, "diagnostics_suppressed=1")) break;
+    }
+    assert(records == 32 && strstr(message, "diagnostics_suppressed=1"));
+    assert(fclose(diagnostic) == 0);
+    fake_residual = false; fake_lookup_error = false;
+    check_diagnostic_pipe(true);
+    check_diagnostic_pipe(false);
+    check_diagnostic_socket();
+    check_diagnostic_pending_sigpipe();
+    check_diagnostic_file_limit();
     const int interrupted[] = { -EINTR, 2, -EINTR, 0 };
     const int persistent[] = { -EINTR, -EINTR, -EINTR, -EINTR };
     const int failed[] = { 1, -EIO };

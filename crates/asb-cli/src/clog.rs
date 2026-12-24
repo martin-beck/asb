@@ -2,11 +2,13 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const HELP: &str = "Usage: clog check [--project-dir DIR] [--apparmor-complain]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... [--apparmor-complain] -- PROGRAM [ARG]...\n\nRuns use available Landlock and AppArmor collectors by default. AppArmor observes the existing profile unless --apparmor-complain explicitly requests a transition. The selected ASB project must have collector tools installed.\n";
+use sha2::{Digest, Sha256};
+
+const HELP: &str = "Usage: clog check [--project-dir DIR] [--apparmor-complain]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... [--apparmor-complain] -- PROGRAM [ARG]...\n       clog attach [--project-dir DIR] [--output DIR] [--collector NAME]... PID...\n\nRuns use available Landlock and AppArmor collectors by default. AppArmor observes the existing profile unless --apparmor-complain explicitly requests a transition. The selected ASB project must have collector tools installed.\n";
 
 struct Options {
     project: PathBuf,
@@ -20,25 +22,33 @@ enum Request {
     Help,
     Check(PathBuf, crate::collectors::StandaloneOptions),
     Run(Options),
+    Attach(Options, Vec<u32>),
 }
 
 fn parse(args: Vec<OsString>) -> Result<Request, String> {
     let mut args = args.into_iter();
-    let check = match args.next().as_deref().and_then(|value| value.to_str()) {
+    let mode = match args.next().as_deref().and_then(|value| value.to_str()) {
         Some("--help" | "-h") | None => return Ok(Request::Help),
-        Some("run") => false,
-        Some("check") => true,
-        _ => return Err("expected `check`, `run` or `--help`".into()),
+        Some("run") => "run",
+        Some("check") => "check",
+        Some("attach") => "attach",
+        _ => return Err("expected `check`, `run`, `attach` or `--help`".into()),
     };
+    let check = mode == "check";
+    let attach = mode == "attach";
     let mut project = std::env::current_dir().map_err(|error| error.to_string())?;
     let mut output = PathBuf::from("clog-results");
     let mut collectors = Vec::new();
     let mut command = None;
-    let mut collector_options = crate::collectors::StandaloneOptions::default();
+    let mut pids = Vec::new();
+    let mut collector_options = crate::collectors::StandaloneOptions {
+        attach,
+        ..Default::default()
+    };
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Request::Help),
-            Some("--") if !check => {
+            Some("--") if !check && !attach => {
                 command = Some(args.collect::<Vec<_>>());
                 break;
             }
@@ -48,7 +58,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
                     .ok_or("--project-dir requires a directory")?
                     .into();
             }
-            Some("--apparmor-complain") => {
+            Some("--apparmor-complain") if !attach => {
                 if collector_options.apparmor_complain {
                     return Err("duplicate --apparmor-complain".into());
                 }
@@ -70,11 +80,33 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
                 }
                 collectors.push(name.to_owned());
             }
+            Some(value) if attach && !value.starts_with('-') => {
+                let pid: u32 = value.parse().map_err(|_| format!("invalid PID: {value}"))?;
+                if pid == 0 || pids.contains(&pid) {
+                    return Err(format!("invalid or duplicate PID: {pid}"));
+                }
+                pids.push(pid);
+            }
             _ => return Err(format!("unexpected option: {}", arg.to_string_lossy())),
         }
     }
     if check {
         return Ok(Request::Check(project, collector_options));
+    }
+    if attach {
+        if pids.is_empty() {
+            return Err("attach requires at least one PID".into());
+        }
+        return Ok(Request::Attach(
+            Options {
+                project,
+                output,
+                collectors,
+                command: Vec::new(),
+                collector_options,
+            },
+            pids,
+        ));
     }
     let command = command
         .filter(|command| !command.is_empty())
@@ -99,6 +131,13 @@ pub(super) fn entry(args: Vec<OsString>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Request::Run(options)) => match run(options) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("clog: {error}");
+                ExitCode::from(1)
+            }
+        },
+        Ok(Request::Attach(options, pids)) => match attach(options, pids) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("clog: {error}");
@@ -147,26 +186,46 @@ fn capabilities(project: &Path, options: &crate::collectors::StandaloneOptions) 
 
 fn check(project: &Path, options: &crate::collectors::StandaloneOptions) {
     println!(
-        "{:<24} {:<12} Description / enablement",
-        "Feature", "Host status"
+        "{:<24} {:<12} {:<12} Description / enablement",
+        "Feature", "App support", "Host status"
     );
     println!(
-        "{:<24} {:<12} Standalone command and descendant observation",
+        "{:<24} {:<12} {:<12} Standalone command and descendant observation",
         "Process capture",
+        "supported",
         if cfg!(target_os = "linux") {
-            "supported"
+            "available"
         } else {
             "unavailable"
         }
     );
     println!(
-        "{:<24} {:<12} Per-collector HTML and retained machine-readable captures",
-        "Reports", "supported"
+        "{:<24} {:<12} {:<12} Per-collector HTML and retained machine-readable captures",
+        "Reports", "supported", "available"
     );
+    let tools = crate::project::load(project)
+        .ok()
+        .map(|(root, config)| crate::project::resolve(&root, &config.tools_dir));
+    for adapter in crate::collectors::all() {
+        for feature in adapter.standalone_features(tools.as_deref(), options) {
+            let (status, explanation) = match feature.result {
+                Ok(()) => ("available", feature.description.to_owned()),
+                Err(reason) => (
+                    "unavailable",
+                    format!("{}: {}", feature.description, reason.replace('\n', " ")),
+                ),
+            };
+            println!(
+                "{:<24} {:<12} {:<12} {}",
+                feature.name, "supported", status, explanation
+            );
+        }
+    }
     for capability in capabilities(project, options) {
         println!(
-            "{:<24} {:<12} {}",
+            "{:<24} {:<12} {:<12} {}",
             capability.name,
+            "supported",
             if capability.ready {
                 "available"
             } else {
@@ -179,6 +238,11 @@ fn check(project: &Path, options: &crate::collectors::StandaloneOptions) {
 
 #[cfg(not(target_os = "linux"))]
 fn run(_: Options) -> Result<u8, String> {
+    Err("clog requires Linux".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn attach(_: Options, _: Vec<u32>) -> Result<u8, String> {
     Err("clog requires Linux".into())
 }
 
@@ -390,39 +454,6 @@ fn run(mut options: Options) -> Result<u8, String> {
         .refresh_principal_exit()
         .map_err(|error| error.to_string());
     let mut errors = Vec::new();
-    let incomplete_reason = if status.is_none() {
-        Some(
-            "Workload quiescence was not confirmed; the process tree may still be running and these observations are incomplete.",
-        )
-    } else if gate.guardian_failed() && interrupted {
-        Some(
-            "The workload was interrupted before natural completion; these observations are incomplete.",
-        )
-    } else if gate.guardian_failed() {
-        Some(
-            "The process gate failed before natural workload completion; these observations are incomplete.",
-        )
-    } else {
-        None
-    };
-    if let Some(reason) = incomplete_reason {
-        let marker = serde_json::json!({"complete": false, "reason": reason});
-        match serde_json::to_vec_pretty(&marker) {
-            Ok(data) => {
-                let result = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(output.join("execution-incomplete.json"))
-                    .and_then(|mut file| file.write_all(&data));
-                if let Err(error) = result {
-                    errors.push(format!("cannot write incomplete execution marker: {error}"));
-                }
-            }
-            Err(error) => errors.push(format!(
-                "cannot encode incomplete execution marker: {error}"
-            )),
-        }
-    }
     for event in [
         LifecycleEvent::AgentExecuteEnd,
         LifecycleEvent::AgentExited,
@@ -435,12 +466,6 @@ fn run(mut options: Options) -> Result<u8, String> {
     if let Err(error) = session.finish_standalone() {
         errors.push(error);
     }
-    for collector in &options.collectors {
-        if let Err(error) = render_report(&measurements, &output, collector, incomplete_reason) {
-            errors.push(format!("{collector} report: {error}"));
-        }
-    }
-    eprintln!("clog: reports written to {}", output.display());
     if let Some(error) = execution_error {
         errors.push(error);
     }
@@ -456,6 +481,31 @@ fn run(mut options: Options) -> Result<u8, String> {
             None
         }
     };
+    if let Some(error) = gate_termination_error(
+        interrupted,
+        gate.guardian_failed(),
+        status.and_then(|status| status.code()),
+        termination,
+    ) {
+        errors.push(error.into());
+    }
+    let incomplete_reason = incomplete_execution_reason(
+        status.is_some(),
+        interrupted,
+        !errors.is_empty(),
+        gate.guardian_failed(),
+    );
+    if let Some(reason) = incomplete_reason
+        && let Err(error) = write_incomplete_marker(&output, reason)
+    {
+        errors.push(error);
+    }
+    for collector in &options.collectors {
+        if let Err(error) = render_report(&measurements, &output, collector, incomplete_reason) {
+            errors.push(format!("{collector} report: {error}"));
+        }
+    }
+    eprintln!("clog: reports written to {}", output.display());
     if !errors.is_empty() {
         return Err(format!(
             "{}; evidence retained in {}",
@@ -470,13 +520,6 @@ fn run(mut options: Options) -> Result<u8, String> {
         return Err("process gate failed after the principal exited; reports retained".into());
     }
     let termination = termination.expect("missing termination recorded as an error");
-    let expected_gate_code = match termination {
-        crate::process_termination::ProcessTermination::Code(code) => code.clamp(0, 255),
-        crate::process_termination::ProcessTermination::Signal(_) => 1,
-    };
-    if status.and_then(|status| status.code()) != Some(expected_gate_code) {
-        return Err("process gate failed after the principal exited; reports retained".into());
-    }
     Ok(match termination {
         crate::process_termination::ProcessTermination::Code(code) => code.clamp(0, 255) as u8,
         crate::process_termination::ProcessTermination::Signal(signal) => {
@@ -485,12 +528,350 @@ fn run(mut options: Options) -> Result<u8, String> {
     })
 }
 
+fn gate_termination_error(
+    interrupted: bool,
+    guardian_failed: bool,
+    gate_code: Option<i32>,
+    termination: Option<crate::process_termination::ProcessTermination>,
+) -> Option<&'static str> {
+    if interrupted || guardian_failed {
+        return None;
+    }
+    let expected = match termination? {
+        crate::process_termination::ProcessTermination::Code(code) => code.clamp(0, 255),
+        crate::process_termination::ProcessTermination::Signal(_) => 1,
+    };
+    (gate_code != Some(expected))
+        .then_some("process gate exit did not match the principal termination")
+}
+
+fn write_incomplete_marker(output: &Path, reason: &str) -> Result<(), String> {
+    let marker = serde_json::json!({"complete": false, "reason": reason});
+    let data = serde_json::to_vec_pretty(&marker)
+        .map_err(|error| format!("cannot encode incomplete execution marker: {error}"))?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output.join("execution-incomplete.json"))
+        .and_then(|mut file| file.write_all(&data))
+        .map_err(|error| format!("cannot write incomplete execution marker: {error}"))
+}
+
+fn incomplete_execution_reason(
+    quiescence_confirmed: bool,
+    interrupted: bool,
+    execution_failed: bool,
+    guardian_failed: bool,
+) -> Option<&'static str> {
+    if !quiescence_confirmed {
+        Some(
+            "Workload quiescence was not confirmed; the process tree may still be running and these observations are incomplete.",
+        )
+    } else if execution_failed {
+        Some(
+            "Collection, processing, or process-gate observation failed; these observations are incomplete.",
+        )
+    } else if interrupted {
+        Some(
+            "An interruption was requested; the workload may not have completed naturally and these observations are incomplete.",
+        )
+    } else if guardian_failed {
+        Some(
+            "The process gate failed; natural workload completion was not confirmed and these observations are incomplete.",
+        )
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct AttachedRoot {
+    identity: crate::measurements::ProcessIdentity,
+    fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+impl AttachedRoot {
+    #[allow(unsafe_code)] // pidfd_open returns a new descriptor owned by this process.
+    fn open(pid: u32) -> Result<Self, String> {
+        use std::os::fd::FromRawFd;
+        let identity = crate::measurements::ProcessIdentity::read(pid)
+            .ok_or_else(|| format!("PID {pid} is not a live process"))?;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err(format!(
+                "cannot open a process descriptor for PID {pid} (a process leader and Linux pidfd support are required): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+        if !identity.matches() {
+            return Err(format!("PID {pid} exited or changed during attachment"));
+        }
+        Ok(Self { identity, fd })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)] // poll borrows the initialized descriptor array for this call.
+fn attached_roots_alive(roots: &[AttachedRoot]) -> Result<bool, String> {
+    use std::os::fd::AsRawFd;
+    let mut descriptors = roots
+        .iter()
+        .map(|root| libc::pollfd {
+            fd: root.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect::<Vec<_>>();
+    let result = unsafe {
+        libc::poll(
+            descriptors.as_mut_ptr(),
+            descriptors.len() as libc::nfds_t,
+            0,
+        )
+    };
+    if result < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(true);
+        }
+        return Err(format!(
+            "cannot check attached process descriptors: {error}"
+        ));
+    }
+    if descriptors
+        .iter()
+        .any(|fd| fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0)
+    {
+        return Err("attached process descriptor became invalid".into());
+    }
+    Ok(descriptors
+        .iter()
+        .any(|fd| fd.revents & (libc::POLLIN | libc::POLLHUP) == 0))
+}
+
+#[cfg(target_os = "linux")]
+fn attach(mut options: Options, pids: Vec<u32>) -> Result<u8, String> {
+    use crate::collectors::LifecycleEvent;
+    use crate::measurements::ProcessIdentity;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let _interruption = crate::interruption::Guard::install();
+    let roots = pids
+        .into_iter()
+        .map(AttachedRoot::open)
+        .collect::<Result<Vec<_>, _>>()?;
+    let identities = roots
+        .iter()
+        .map(|root| root.identity)
+        .collect::<Vec<ProcessIdentity>>();
+    for root in &identities {
+        let mut ancestor = root.parent();
+        while let Some(parent) = ancestor {
+            if identities.contains(&parent) {
+                return Err(format!(
+                    "PID {} is already a descendant of requested PID {}; omit the descendant to avoid duplicate observations",
+                    root.pid, parent.pid
+                ));
+            }
+            ancestor = parent.parent();
+        }
+    }
+    let available = capabilities(&options.project, &options.collector_options);
+    if options.collectors.is_empty() {
+        options.collectors = available
+            .iter()
+            .filter(|item| item.ready)
+            .map(|item| item.name.to_owned())
+            .collect();
+    }
+    if options.collectors.is_empty() {
+        return Err("no collector prerequisites are available; run `clog check`".into());
+    }
+    for name in &options.collectors {
+        let capability = available
+            .iter()
+            .find(|item| item.name == name)
+            .expect("validated collector");
+        if !capability.ready {
+            return Err(format!("{name} unavailable: {}", capability.explanation));
+        }
+    }
+    let (project, config) =
+        crate::project::load(&options.project).map_err(|error| error.to_string())?;
+    let tools = crate::project::resolve(&project, &config.tools_dir);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&options.output)
+        .map_err(|error| {
+            format!(
+                "cannot create output directory {}: {error}",
+                options.output.display()
+            )
+        })?;
+    let output = fs::canonicalize(&options.output).map_err(|error| error.to_string())?;
+    let mut sessions = Vec::new();
+    let startup = (|| -> Result<(), String> {
+        for (root, pinned) in identities.iter().zip(&roots) {
+            if crate::interruption::requested() {
+                return Err("attachment interrupted during startup".into());
+            }
+            if !attached_roots_alive(std::slice::from_ref(pinned))? {
+                return Err(format!("PID {} exited during attachment", root.pid));
+            }
+            if !root.matches() {
+                return Err(format!("PID {} exited during attachment", root.pid));
+            }
+            let directory = output.join(format!("pid-{}", root.pid));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .map_err(|error| error.to_string())?;
+            let measurements = directory.join("measurements");
+            let mut session =
+                crate::measurements::Session::start_with_resolved_collectors_and_parent(
+                    &project,
+                    &measurements,
+                    &options.collectors,
+                    &options.collectors,
+                    Some(&tools),
+                    None,
+                    false,
+                    true,
+                    options.collector_options,
+                )?;
+            session.event(LifecycleEvent::RunStarted)?;
+            session.event(LifecycleEvent::MeasurementsReady)?;
+            session.event(LifecycleEvent::AgentSpawn)?;
+            sessions.push((directory, measurements, session));
+            let session = &mut sessions.last_mut().expect("session just inserted").2;
+            crate::measurements::write_json(&session.dir.join("measurement-target.json"), root)?;
+            crate::measurements::write_json(
+                &session.dir.join("live-attach.json"),
+                &serde_json::json!({"schema_version":1,"root":root,"complete":false}),
+            )?;
+            session.verify_apparmor_existing(root.pid)?;
+            session.event(LifecycleEvent::AgentStarted)?;
+            session.attach_existing(*root)?;
+            if !attached_roots_alive(std::slice::from_ref(pinned))? {
+                return Err(format!(
+                    "PID {} exited during collector startup; capture cannot be tied to the pinned process",
+                    root.pid
+                ));
+            }
+            session.event(LifecycleEvent::AgentExecuteBegin)?;
+        }
+        Ok(())
+    })();
+    if startup.is_ok() {
+        eprintln!(
+            "clog: attached to {} process roots; existing process trees are sampled at attachment and may race with process creation",
+            identities.len()
+        );
+    }
+    let mut failure = startup.err();
+    while failure.is_none() && !crate::interruption::requested() {
+        match attached_roots_alive(&roots) {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+        for (_, _, session) in &mut sessions {
+            if let Err(error) = session.check_collector_health() {
+                failure = Some(error);
+                break;
+            }
+        }
+        if failure.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let interrupted = crate::interruption::requested();
+    let stop_request_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis());
+    for (_, _, session) in &sessions {
+        session.request_standalone_stop();
+    }
+    let mut errors = Vec::new();
+    for (index, (directory, measurements, mut session)) in sessions.into_iter().enumerate() {
+        let stop_reason = if interrupted {
+            "interrupted"
+        } else if failure.is_some() {
+            "error"
+        } else {
+            "last-requested-root-exited"
+        };
+        let errors_before = errors.len();
+        for event in [
+            LifecycleEvent::AgentExecuteEnd,
+            LifecycleEvent::AgentExited,
+            LifecycleEvent::RunFinishing,
+        ] {
+            if let Err(error) = session.event(event) {
+                errors.push(error);
+            }
+        }
+        if let Err(error) = session.finish_standalone() {
+            errors.push(error);
+        }
+        for collector in &options.collectors {
+            if let Err(error) = render_report(
+                &measurements,
+                &directory,
+                collector,
+                Some(
+                    "Attached to an already-running process; activity before attachment and processes racing the initial snapshot may be missing, including later descendants of missed tasks. Unmatched hook returns are not counted in live-attach mode, so zero unmatched entries does not establish correlation integrity.",
+                ),
+            ) {
+                errors.push(format!("{collector} report: {error}"));
+            }
+        }
+        if let Err(error) = crate::measurements::write_json(
+            &directory.join("attach-session.json"),
+            &serde_json::json!({
+                "schema_version": 1,
+                "root": identities[index],
+                "stop_reason": stop_reason,
+                "stop_request_unix_ms": stop_request_unix_ms,
+                "stop_request_semantics": "before asynchronous per-collector stop requests; not a capture cutoff",
+                "error": failure,
+                "settlement_status": if errors.len() == errors_before { "completed" } else { "failed" },
+                "settlement_errors": &errors[errors_before..],
+                "initial_tree_snapshot_complete": false,
+                "unmatched_hook_return_accounting_qualified": false,
+                "targets_signalled": false
+            }),
+        ) {
+            errors.push(format!("cannot write attach session metadata: {error}"));
+        }
+    }
+    eprintln!("clog: reports written to {}", output.display());
+    if let Some(error) = failure {
+        errors.push(error);
+    }
+    if !errors.is_empty() {
+        return Err(format!(
+            "{}; evidence retained in {}",
+            errors.join("; "),
+            output.display()
+        ));
+    }
+    Ok(if interrupted { 130 } else { 0 })
+}
+
 fn visit_events(
     measurements: &Path,
     collector: &str,
     analysis: &serde_json::Value,
     mut visit: impl FnMut(&serde_json::Value) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<Option<serde_json::Value>, String> {
     crate::collectors::find(collector)
         .ok_or_else(|| format!("unsupported standalone collector: {collector}"))?
         .standalone_events(measurements, analysis, &mut visit)
@@ -511,11 +892,57 @@ fn actor(event: &serde_json::Value) -> Option<(u64, u64)> {
     Some((pid, start))
 }
 
+// Every protocol frame occupies at least 32 bytes, and event IDs are frame
+// sequence numbers. Keep the index bounded even if an adapter is changed.
+const MAX_STANDALONE_SEQUENCE: u64 = crate::measurements::MAX_PRODUCER_STREAM_BYTES / 32;
+
+fn anonymous_report_scratch(path: PathBuf) -> Result<fs::File, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| error.to_string())?;
+    fs::remove_file(path).map_err(|error| error.to_string())?;
+    Ok(file)
+}
+
+fn publish_report(mut report: impl Read, destination: &Path) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|error| format!("cannot create report {}: {error}", destination.display()))?;
+    std::io::copy(&mut report, &mut file).map_err(|error| {
+        format!(
+            "cannot write report {}; partial output may remain: {error}",
+            destination.display()
+        )
+    })?;
+    Ok(())
+}
+
 fn render_report(
     measurements: &Path,
     output: &Path,
     collector: &str,
     incomplete_reason: Option<&str>,
+) -> Result<(), String> {
+    render_report_inner(
+        measurements,
+        output,
+        collector,
+        incomplete_reason,
+        |_, _| Ok(()),
+    )
+}
+
+fn render_report_inner(
+    measurements: &Path,
+    output: &Path,
+    collector: &str,
+    incomplete_reason: Option<&str>,
+    after_sort: impl FnOnce(&Path, &mut fs::File) -> Result<(), String>,
 ) -> Result<(), String> {
     let adapter = crate::collectors::find(collector)
         .ok_or_else(|| format!("unsupported standalone collector: {collector}"))?;
@@ -537,19 +964,24 @@ fn render_report(
     let mut counts = BTreeMap::<(u64, u64), Counts>::new();
     let unsorted = output.join(format!(".{collector}-events.unsorted"));
     let sorted = output.join(format!(".{collector}-events.sorted"));
-    let mut spool = BufWriter::new(
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&unsorted)
-            .map_err(|error| error.to_string())?,
-    );
+    let unsorted_file = anonymous_report_scratch(unsorted)?;
+    let mut spool = BufWriter::new(unsorted_file);
+    // The digest file is unlinked immediately, so replacing a named spool
+    // cannot replace the verified reference for a sequence number.
+    let mut digests =
+        anonymous_report_scratch(output.join(format!(".{collector}-events.digests")))?;
+    let mut seen = Vec::<u64>::new();
+    let mut verified_events = 0u64;
+    let mut previous_sorted_line: Option<String> = None;
     let mut previous_id = 0;
-    visit_events(measurements, collector, &analysis, |event| {
+    let qualification = visit_events(measurements, collector, &analysis, |event| {
         let process = actor(event).ok_or("process generation unavailable in collector event")?;
         let id = event["id"].as_u64().ok_or("event sequence unavailable")?;
         if id <= previous_id {
             return Err("event sequence is duplicated or out of order".into());
+        }
+        if id > MAX_STANDALONE_SEQUENCE {
+            return Err("event sequence exceeds capture limit".into());
         }
         previous_id = id;
         let timestamp = event["entry_kernel_ns"]
@@ -562,37 +994,38 @@ fn render_report(
         *count.classes.entry(class.into()).or_default() += 1;
         let (pid, start) = process;
         let encoded = serde_json::to_string(event).map_err(|error| error.to_string())?;
-        writeln!(
-            spool,
-            "{pid:020}\t{start:020}\t{timestamp:020}\t{id:020}\t{encoded}"
-        )
-        .map_err(|error| error.to_string())?;
+        let line = format!("{pid:020}\t{start:020}\t{timestamp:020}\t{id:020}\t{encoded}");
+        writeln!(spool, "{line}").map_err(|error| error.to_string())?;
+        digests
+            .seek(std::io::SeekFrom::Start(id * 32))
+            .and_then(|_| digests.write_all(&Sha256::digest(line.as_bytes())))
+            .map_err(|error| error.to_string())?;
+        let word = usize::try_from(id / 64).map_err(|error| error.to_string())?;
+        if seen.len() <= word {
+            seen.resize(word + 1, 0);
+        }
+        verified_events += 1;
         Ok(())
     })?;
     spool.flush().map_err(|error| error.to_string())?;
-    drop(spool);
-    let sorted_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&sorted)
-        .map_err(|error| error.to_string())?;
+    let mut unsorted_file = spool.into_inner().map_err(|error| error.to_string())?;
+    unsorted_file.rewind().map_err(|error| error.to_string())?;
+    let sorted_file = anonymous_report_scratch(sorted.clone())?;
+    let mut sorted_reader = sorted_file.try_clone().map_err(|error| error.to_string())?;
     let status = std::process::Command::new("/usr/bin/sort")
         .env("LC_ALL", "C")
         .arg("--temporary-directory")
         .arg(output)
-        .arg(&unsorted)
+        .stdin(unsorted_file)
         .stdout(sorted_file)
         .status()
         .map_err(|error| format!("cannot sort captured events: {error}"))?;
     if !status.success() {
-        return Err("sorting captured events failed; intermediate evidence retained".into());
+        return Err("sorting captured events failed".into());
     }
+    after_sort(&sorted, &mut sorted_reader)?;
     let path = output.join(format!("{collector}.html"));
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|error| error.to_string())?;
+    let file = anonymous_report_scratch(output.join(format!(".{collector}-report.pending")))?;
     let mut file = BufWriter::new(file);
     let coverage =
         serde_json::to_string_pretty(&analysis["coverage"]).map_err(|error| error.to_string())?;
@@ -612,9 +1045,19 @@ fn render_report(
         )
         .map_err(|error| error.to_string())?;
     }
+    if let Some(qualification) = qualification {
+        let qualification =
+            serde_json::to_string_pretty(&qualification).map_err(|error| error.to_string())?;
+        write!(
+            file,
+            "<h2>Verified capture qualification</h2><pre>{}</pre>",
+            crate::compare::escape(&qualification)
+        )
+        .map_err(|error| error.to_string())?;
+    }
     write!(file, "<p>Captured events only. Shutdown completeness is unproven; observations do not establish policy decisions or syscall outcomes.</p><h2>Coverage: recorded, not independently verified</h2><p>Analysis status: {}</p><pre>{}</pre>", crate::compare::escape(status), crate::compare::escape(&coverage)).map_err(|error| error.to_string())?;
-    let mut lines =
-        BufReader::new(std::fs::File::open(&sorted).map_err(|error| error.to_string())?).lines();
+    sorted_reader.rewind().map_err(|error| error.to_string())?;
+    let mut lines = BufReader::new(sorted_reader).lines();
     for (process, count) in counts {
         let (pid, start) = process;
         let label = format!("Process {pid}, start boottime {start} ns");
@@ -639,6 +1082,39 @@ fn render_report(
                 .next()
                 .ok_or("sorted events ended early")?
                 .map_err(|error| error.to_string())?;
+            if previous_sorted_line
+                .as_ref()
+                .is_some_and(|previous| previous > &line)
+            {
+                return Err("sorted events are out of order".into());
+            }
+            let id: u64 = line
+                .split('\t')
+                .nth(3)
+                .ok_or("invalid sorted event sequence")?
+                .parse()
+                .map_err(|_| "invalid sorted event sequence")?;
+            if id == 0 || id > previous_id || id > MAX_STANDALONE_SEQUENCE {
+                return Err("sorted event sequence is outside verified capture".into());
+            }
+            let word = usize::try_from(id / 64).map_err(|error| error.to_string())?;
+            let bit = 1u64 << (id % 64);
+            let entry = seen
+                .get_mut(word)
+                .ok_or("unverified sorted event sequence")?;
+            if *entry & bit != 0 {
+                return Err("duplicate sorted event sequence".into());
+            }
+            *entry |= bit;
+            let mut expected = [0u8; 32];
+            digests
+                .seek(std::io::SeekFrom::Start(id * 32))
+                .and_then(|_| digests.read_exact(&mut expected))
+                .map_err(|error| error.to_string())?;
+            if <[u8; 32]>::from(Sha256::digest(line.as_bytes())) != expected {
+                return Err("sorted event does not match verified capture".into());
+            }
+            verified_events -= 1;
             let encoded = line.splitn(5, '\t').nth(4).ok_or("invalid sorted event")?;
             let event: serde_json::Value =
                 serde_json::from_str(encoded).map_err(|error| error.to_string())?;
@@ -656,16 +1132,21 @@ fn render_report(
                 crate::compare::escape(&detail)
             )
             .map_err(|error| error.to_string())?;
+            previous_sorted_line = Some(line);
         }
         write!(file, "</tbody></table></div></section>").map_err(|error| error.to_string())?;
     }
     if lines.next().is_some() {
         return Err("unexpected trailing sorted events".into());
     }
+    if verified_events != 0 {
+        return Err("sorted events do not match verified capture".into());
+    }
     write!(file, "</main></body></html>").map_err(|error| error.to_string())?;
     file.flush().map_err(|error| error.to_string())?;
-    fs::remove_file(unsorted).map_err(|error| error.to_string())?;
-    fs::remove_file(sorted).map_err(|error| error.to_string())?;
+    let mut file = file.into_inner().map_err(|error| error.to_string())?;
+    file.rewind().map_err(|error| error.to_string())?;
+    publish_report(file, &path)?;
     Ok(())
 }
 
@@ -673,6 +1154,52 @@ fn render_report(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn incomplete_execution_reports_interruption_and_failures_after_quiescence() {
+        assert_eq!(incomplete_execution_reason(true, false, false, false), None);
+        assert!(
+            incomplete_execution_reason(true, true, false, false)
+                .unwrap()
+                .contains("interruption")
+        );
+        assert!(
+            incomplete_execution_reason(true, true, true, false)
+                .unwrap()
+                .contains("failed")
+        );
+        assert!(
+            incomplete_execution_reason(true, false, false, true)
+                .unwrap()
+                .contains("gate failed")
+        );
+        assert!(
+            incomplete_execution_reason(false, true, true, true)
+                .unwrap()
+                .contains("quiescence")
+        );
+    }
+
+    #[test]
+    fn gate_exit_mismatch_is_a_failure_but_nonzero_exit_is_not() {
+        use crate::process_termination::ProcessTermination;
+        assert_eq!(
+            gate_termination_error(false, false, Some(7), Some(ProcessTermination::Code(7))),
+            None
+        );
+        assert!(
+            gate_termination_error(false, false, Some(0), Some(ProcessTermination::Code(7)))
+                .is_some()
+        );
+        assert!(
+            gate_termination_error(false, false, None, Some(ProcessTermination::Signal(9)))
+                .is_some()
+        );
+        assert_eq!(
+            gate_termination_error(true, false, Some(0), Some(ProcessTermination::Code(7))),
+            None
+        );
+    }
 
     #[test]
     fn parser_rejects_unknown_and_duplicate_collectors() {
@@ -694,7 +1221,76 @@ mod tests {
     }
 
     #[test]
-    fn report_groups_threads_sorts_events_and_escapes_details() {
+    fn attach_parser_requires_distinct_positive_pids() {
+        let args = |items: &[&str]| items.iter().map(OsString::from).collect();
+        assert!(parse(args(&["attach"])).is_err());
+        assert!(parse(args(&["attach", "0"])).is_err());
+        assert!(parse(args(&["attach", "17", "17"])).is_err());
+        assert!(parse(args(&["attach", "--apparmor-complain", "17"])).is_err());
+        assert!(
+            matches!(parse(args(&["attach", "17", "18"])), Ok(Request::Attach(_, pids)) if pids == [17, 18])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_waits_for_the_last_pinned_root() {
+        let mut first = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut second = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let roots = [
+            AttachedRoot::open(first.id()).unwrap(),
+            AttachedRoot::open(second.id()).unwrap(),
+        ];
+        assert!(attached_roots_alive(&roots).unwrap());
+        first.kill().unwrap();
+        first.wait().unwrap();
+        assert!(attached_roots_alive(&roots).unwrap());
+        second.kill().unwrap();
+        second.wait().unwrap();
+        assert!(!attached_roots_alive(&roots).unwrap());
+    }
+
+    #[test]
+    fn report_publication_preserves_existing_destination() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-publish-").unwrap();
+        let destination = root.join("report.html");
+        publish_report(&b"verified"[..], &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"verified");
+        assert!(publish_report(&b"replacement"[..], &destination).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"verified");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn report_publication_failure_never_removes_replacement() {
+        struct ReplaceThenFail(PathBuf);
+
+        impl Read for ReplaceThenFail {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                fs::remove_file(&self.0)?;
+                fs::write(&self.0, b"replacement")?;
+                Err(std::io::Error::other("injected read failure"))
+            }
+        }
+
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-publish-").unwrap();
+        let destination = root.join("report.html");
+        let error = publish_report(ReplaceThenFail(destination.clone()), &destination).unwrap_err();
+        assert!(error.contains("partial output may remain"), "{error}");
+        assert_eq!(fs::read(&destination).unwrap(), b"replacement");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn report_rejects_pages_without_matching_raw_evidence() {
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-report-").unwrap();
         let measurements = root.join("measurements");
@@ -766,6 +1362,114 @@ mod tests {
         assert!(html.contains("unproven"));
         assert!(html.contains("INCOMPLETE EXECUTION"));
         assert!(html.contains("test &lt;incomplete&gt;"));
+
+        let failed_output = root.join("failed-output");
+        fs::create_dir(&failed_output).unwrap();
+        let reason = incomplete_execution_reason(true, false, true, false).unwrap();
+        write_incomplete_marker(&failed_output, reason).unwrap();
+        render_report(&measurements, &failed_output, "apparmor", Some(reason)).unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &fs::read(failed_output.join("execution-incomplete.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["complete"], false);
+        assert_eq!(receipt["reason"], reason);
+        assert!(
+            fs::read_to_string(failed_output.join("apparmor.html"))
+                .unwrap()
+                .contains("INCOMPLETE EXECUTION")
+        );
+
+        let replacement_output = root.join("replacement-output");
+        fs::create_dir(&replacement_output).unwrap();
+        render_report_inner(
+            &measurements,
+            &replacement_output,
+            "apparmor",
+            None,
+            |sorted, _| {
+                fs::write(sorted, b"forged replacement\n").map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        let replacement_html =
+            fs::read_to_string(replacement_output.join("apparmor.html")).unwrap();
+        assert!(replacement_html.contains("<td>20</td>"));
+        assert!(!replacement_html.contains("forged replacement"));
+
+        let mutation_output = root.join("mutation-output");
+        fs::create_dir(&mutation_output).unwrap();
+        let error = render_report_inner(
+            &measurements,
+            &mutation_output,
+            "apparmor",
+            None,
+            |_, sorted| {
+                sorted.rewind().unwrap();
+                let mut text = String::new();
+                sorted.read_to_string(&mut text).unwrap();
+                assert!(text.contains("\"entry_kernel_ns\":20"));
+                let forged = text.replacen("\"entry_kernel_ns\":20", "\"entry_kernel_ns\":21", 1);
+                sorted.rewind().unwrap();
+                sorted.write_all(forged.as_bytes()).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("does not match verified capture"), "{error}");
+        assert!(!mutation_output.join("apparmor.html").exists());
+        assert!(!mutation_output.join(".apparmor-report.pending").exists());
+
+        let duplicate_output = root.join("duplicate-output");
+        fs::create_dir(&duplicate_output).unwrap();
+        let error = render_report_inner(
+            &measurements,
+            &duplicate_output,
+            "apparmor",
+            None,
+            |_, sorted| {
+                sorted.rewind().unwrap();
+                let mut text = String::new();
+                sorted.read_to_string(&mut text).unwrap();
+                let rows = text.lines().collect::<Vec<_>>();
+                assert_eq!(rows.len(), 3);
+                let forged = format!("{}\n{}\n{}\n", rows[0], rows[0], rows[2]);
+                sorted.rewind().unwrap();
+                sorted.set_len(0).unwrap();
+                sorted.write_all(forged.as_bytes()).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("duplicate sorted event sequence"), "{error}");
+        assert!(!duplicate_output.join("apparmor.html").exists());
+
+        let reorder_output = root.join("reorder-output");
+        fs::create_dir(&reorder_output).unwrap();
+        let error = render_report_inner(
+            &measurements,
+            &reorder_output,
+            "apparmor",
+            None,
+            |_, sorted| {
+                sorted.rewind().unwrap();
+                let mut text = String::new();
+                sorted.read_to_string(&mut text).unwrap();
+                let rows = text.lines().collect::<Vec<_>>();
+                assert_eq!(rows.len(), 3);
+                let forged = format!("{}\n{}\n{}\n", rows[1], rows[0], rows[2]);
+                sorted.rewind().unwrap();
+                sorted.set_len(0).unwrap();
+                sorted.write_all(forged.as_bytes()).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("sorted events are out of order"), "{error}");
+        assert!(!reorder_output.join("apparmor.html").exists());
+
+        fs::write(measurements.join("apparmor.stdout"), b"corrupt").unwrap();
+        assert!(render_report(&measurements, &output, "apparmor", None).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -83,7 +83,11 @@ int main(int argc, char **argv)
         char value;
         return write(atoi(argv[2]), "e", 1) != 1 || read(atoi(argv[3]), &value, 1) != 1;
     }
-    if (argc != 2) { fprintf(stderr, "usage: %s APPARMOR_BPF_OBJECT\n", argv[0]); return 2; }
+    if ((argc != 2 && argc != 3) || (argc == 3 && strcmp(argv[2], "tracepoint") && strcmp(argv[2], "fallback"))) {
+        fprintf(stderr, "usage: %s APPARMOR_BPF_OBJECT [tracepoint|fallback]\n", argv[0]); return 2;
+    }
+    bool fallback = argc == 3 && !strcmp(argv[2], "fallback");
+    const char *selected = fallback ? "apparmor_prepare_exec_fallback" : "apparmor_prepare_exec";
     signal(SIGPIPE, SIG_IGN);
     char self[4096];
     ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
@@ -93,10 +97,11 @@ int main(int argc, char **argv)
     if (!obj || libbpf_get_error(obj)) return 1;
     struct bpf_program *program;
     bpf_object__for_each_program(program, obj)
-        if (bpf_program__set_autoload(program, !strcmp(bpf_program__name(program), "apparmor_prepare_exec"))) return 1;
+        if (bpf_program__set_autoload(program, !strcmp(bpf_program__name(program), selected))) return 1;
     if (bpf_object__load(obj)) return 1;
-    program = bpf_object__find_program_by_name(obj, "apparmor_prepare_exec");
-    struct bpf_link *link = program ? bpf_program__attach(program) : NULL;
+    program = bpf_object__find_program_by_name(obj, selected);
+    struct bpf_link *link = program ? (fallback ? bpf_program__attach_kprobe(program, false, "begin_new_exec")
+                                                : bpf_program__attach(program)) : NULL;
     if (!link || libbpf_get_error(link)) return 1;
     int failed = check_exec(obj, self, false, true) || check_exec(obj, self, true, true)
               || check_exec(obj, self, true, false);

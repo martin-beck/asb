@@ -7,6 +7,7 @@ host and the chosen ASB project:
 ```sh
 clog check --project-dir /path/to/project
 clog run --project-dir /path/to/project --output ./clog-results -- command arg
+clog attach --project-dir /path/to/project --output ./attached-results PID [PID...]
 ```
 
 The output directory must not already exist. By default, every collector whose
@@ -14,6 +15,39 @@ prerequisites are available is selected. Repeat `--collector apparmor` or
 `--collector landlock` to require specific collectors instead. A missing
 explicitly selected collector is an error. Hook attachment is verified during
 the run, not by `clog check`; a prerequisite check is not a coverage proof.
+
+`clog attach` observes already-running process roots and their descendants until
+the last explicitly listed root exits, even if other descendants remain alive.
+It leaves target processes and their AppArmor profiles unchanged. Each root has
+its own `pid-PID` directory containing per-collector reports and raw evidence;
+roots that are already ancestors and descendants at startup are rejected.
+Lineage can change during collection, so separate root reports may overlap.
+Existing threads and descendants are sampled from `/proc`, and forks from
+already-admitted tasks are followed by the collectors. An unseeded thread can
+also be admitted on a hook or fork when its live thread-group leader is already
+admitted and its identity matches. This does not recover activity before the
+thread is admitted, or an unseeded process whose leader has not been admitted or
+has exited. Forks from tasks not yet admitted during the initial snapshot can
+be missed permanently. The identity checks use start ticks, which do not rule
+out same-tick PID reuse. Snapshot admission watches for exits and rejects
+ambiguous insertions, but relies on kernel exit flags and lifecycle probes;
+missed probes and PID reuse remain possible. The snapshot also races process
+creation and reparenting, and activity before attachment is unavailable.
+Reports therefore mark capture as incomplete. In live-attach mode unmatched hook
+returns are not counted, so a zero unmatched count does not establish
+correlation integrity. Each root's `attach-session.json` records its identity,
+stop reason, and generic snapshot and unmatched-return qualifications. Process
+leaders and Linux pidfds are required. Processes may keep running after an interrupted capture or after the
+last requested root exits. Collector failure stops capture early and is reported
+as an error with the retained evidence path. Recorded integrity losses produce
+a nonzero exit status, even when incomplete reports can be retained.
+Clog requests all root sessions to stop before processing reports; individual
+collectors stop asynchronously, so this is not an exact shared capture cutoff.
+The common stop-request time is recorded in each `attach-session.json`;
+later lifecycle end timestamps include preceding session settlement overhead.
+AppArmor separately records hook entries still outstanding when live collection
+stops. These residuals may include boundary-crossing calls or earlier lost
+returns; until they can be distinguished, they count as integrity failures.
 
 Install the project-local helpers with `asb tool install apparmor-core` and
 `asb tool install landlock-core`. By default, AppArmor hook observation does
@@ -30,10 +64,18 @@ Linux 7.3.8 has a reviewed hook inventory and audit decoder. On other kernels,
 the helper attempts the available symbols from that inventory and reports the
 attachment status of each one. Such captures are partial: the inventory and
 hook signatures are not qualified, and hook return values and audit details
-are unavailable. Kernels missing required BPF, BTF, or tracing facilities may
-not support the helper at all. Both collectors need kernel BTF and noninteractive
+are unavailable. If the pre-exec tracepoint or multi-probe support is absent,
+the helper may use an ordinary `begin_new_exec` probe and ordinary hook probes.
+Their availability and exec ordering are kernel-dependent. Probe misses are
+not independently counted, and can omit events or make process ancestry
+incorrect even when transport-loss counters are zero. Process groupings are
+observations, not verified ancestry. Unreviewed kernels use ordinary hook
+probes and report attachment per hook; pre-exec tracepoint selection uses BTF as a compatibility hint and does not
+prove that it can load or attach. Kernels missing required BPF, BTF, attach-cookie, or tracing facilities
+may not support the helper at all. Both collectors need kernel BTF and noninteractive
 privilege for their helpers. `clog check` reports the first missing prerequisite
-and an actionable next step for each collector. The current ASB privilege route
+in its collector summary as well as independent host prerequisite rows and
+enablement advice supplied by each collector. The current ASB privilege route
 requires `sudo -n true`; it does not support helper-only sudo policies or a
 sudo-free root/capability route. Check results do not prove that the helper's
 actual argument-bearing invocation is authorized.
@@ -72,6 +114,17 @@ with `--apparmor-complain` and a different output directory to compare modes.
 Hook calls are eBPF observations, but exact counts can differ across executions;
 profile-dependent decisions, audit records, and workload behavior can also
 differ. Matching counts do not establish equivalent policy or full coverage.
+
+For a privileged kernel-backed check of live-thread promotion using freshly
+installed project helpers, compile `live_thread_test.c` with
+`-D_GNU_SOURCE -DASB_LIVE_THREAD_KERNEL_TEST -lbpf -lelf -lz -pthread` and run
+the resulting executable with the installed BPF object path followed by
+`apparmor` or `landlock`. The fixture seeds only its own process leader, then
+checks hook-triggered thread admission and fork-triggered child admission. Run
+each invocation in a new private directory; it retains length-prefixed raw BPF
+ring records in `live-thread-events.bin`. The fixture does not exercise a hook
+after the exit tracepoint. It does not establish complete initial-tree coverage
+or qualify other kernels.
 
 Standalone collectors opt in through `CollectorAdapter`; each adapter owns its
 readiness checks, launch preparation, event page traversal, and report labels.

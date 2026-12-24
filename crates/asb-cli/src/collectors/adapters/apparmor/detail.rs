@@ -104,7 +104,7 @@ fn verify_analysis_receipts(
     inventory: &[String],
     stream: &protocol::Stream,
 ) -> Result<(), String> {
-    let partial = stream.version == 8;
+    let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18);
     let modern = partial
         || ["portability_scope", "hook_receipts", "inventory_release"]
             .iter()
@@ -180,6 +180,34 @@ fn verify_analysis_receipts(
         "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven."
     };
     check(coverage, "portability_scope", json!(portability), modern)?;
+    let mechanism = super::probe_mechanism(stream.version)
+        .map(|(exec, hooks)| json!({"exec":exec,"hooks":hooks}));
+    check(
+        coverage,
+        "exec_lifecycle_scope",
+        json!(if partial {
+            super::EXEC_SCOPE_PARTIAL
+        } else {
+            super::EXEC_SCOPE_REVIEWED
+        }),
+        mechanism.is_some(),
+    )?;
+    check(
+        coverage,
+        "probe_loss_scope",
+        json!(if partial {
+            super::PROBE_LOSS_SCOPE_PARTIAL
+        } else {
+            super::PROBE_LOSS_SCOPE_REVIEWED
+        }),
+        mechanism.is_some(),
+    )?;
+    check(
+        coverage,
+        "probe_mechanism",
+        json!(mechanism),
+        mechanism.is_some(),
+    )?;
     let audit_count = stream.hook_counts.get(&0).copied().unwrap_or(0);
     let retained = stream.events.len();
     let availability = if partial {
@@ -245,7 +273,7 @@ fn verify_analysis_receipts(
             analysis,
             "candidate_rules",
             json!(candidate_rules),
-            modern || stream.version == 7,
+            modern || stream.version >= 7,
         )?;
     }
     if partial {
@@ -259,7 +287,9 @@ fn verify_analysis_receipts(
     } else if manifest.get("audit_availability").is_some() {
         return Err("AppArmor audit availability differs from raw capture".into());
     }
-    let expected_status = if partial {
+    let expected_status = if analysis["status"] == "incomplete-live-attach-observations" {
+        "incomplete-live-attach-observations"
+    } else if partial {
         "partial-hook-observations"
     } else if audit_count > retained as u64 {
         "partial-audit-details"
@@ -296,6 +326,7 @@ pub(super) fn verify_report_with_analysis(
             ("operation-events", 8 * 1024 * 1024),
             ("measurement-target", 1024 * 1024),
             ("execution-target", 1024 * 1024),
+            ("live-attach", 1024 * 1024),
         ],
     )?;
     verify_report_with_snapshots(directory, manifest, inventory, analysis, &documents)
@@ -411,17 +442,32 @@ pub(super) fn verify_report_with_snapshots(
     let lineage_version = analysis
         .and_then(|value| value["coverage"].get("lineage_receipt_version"))
         .is_some();
-    let turn_samples = source_version || (lineage_version && boundaries.is_some());
-    if lineage_version
-        && !turn_samples
-        && let Some(turns) = documents.get("turn-measurements")
+    // Historical target-bearing streams predate the JSON lineage receipt. Their
+    // retained raw target can still be used to check recorded lineage hints.
+    let target_lineage = analysis
+        .and_then(|value| value.get("raw_target"))
+        .is_some_and(|target| !target.is_null());
+    let check_lineage_samples = lineage_version || target_lineage;
+    let turn_collector = documents
+        .get("turn-measurements")
+        .and_then(|value| value["collectors"].get("apparmor"));
+    let active_turn_collector = turn_collector.filter(|collector| {
+        !matches!(collector["status"].as_str(), Some("failed" | "unavailable"))
+    });
+    let sample_present = active_turn_collector.is_some_and(|collector| {
+        collector.get("events").is_some() || collector.get("unattributed_events").is_some()
+    });
+    let turn_samples = source_version || sample_present;
+    if boundaries.is_none()
+        && !source_version
+        && let Some(collector) = active_turn_collector
         && ["events", "unattributed_events"].iter().any(|key| {
-            turns["collectors"]["apparmor"][*key]
+            collector[*key]
                 .as_array()
                 .is_some_and(|events| !events.is_empty())
         })
     {
-        return Err("AppArmor turn events cannot be reconciled without a usable clock".into());
+        return Err("AppArmor source clock unavailable; turn events cannot be reconciled without a usable clock".into());
     }
     let mut independent_clock = false;
     if let Some(boundaries) = &boundaries {
@@ -481,9 +527,15 @@ pub(super) fn verify_report_with_snapshots(
         let turns = documents
             .get("turn-measurements")
             .ok_or("AppArmor turn measurement evidence missing")?;
-        let events = turns["collectors"]["apparmor"]["events"]
-            .as_array()
-            .ok_or("AppArmor inline turn events missing")?;
+        let collector = &turns["collectors"]["apparmor"];
+        let events = match collector.get("events") {
+            Some(value) => value
+                .as_array()
+                .ok_or("invalid AppArmor inline turn events")?
+                .as_slice(),
+            None if !source_version && !lineage_version => &[],
+            None => return Err("AppArmor inline turn events missing".into()),
+        };
         if events.len() > protocol::MAX_EVENT_DETAILS {
             return Err("AppArmor inline turn event sample exceeds capture bound".into());
         }
@@ -502,11 +554,15 @@ pub(super) fn verify_report_with_snapshots(
                 return Err("duplicate AppArmor turn event ID".into());
             }
         }
-        if analysis.is_some_and(|value| value["coverage"].get("lineage_receipt_version").is_some())
         {
-            let retained = turns["collectors"]["apparmor"]["unattributed_events"]
-                .as_array()
-                .ok_or("AppArmor retained turn events missing")?;
+            let retained = match collector.get("unattributed_events") {
+                Some(value) => value
+                    .as_array()
+                    .ok_or("invalid AppArmor retained turn events")?
+                    .as_slice(),
+                None if !lineage_version => &[],
+                None => return Err("AppArmor retained turn events missing".into()),
+            };
             if events.len().saturating_add(retained.len()) > protocol::MAX_EVENT_DETAILS {
                 return Err("AppArmor turn event partitions exceed capture bound".into());
             }
@@ -535,7 +591,33 @@ pub(super) fn verify_report_with_snapshots(
     let mut counts = [0u64; 4];
     let mut audit_counts = [0u64; 4];
     let mut retained_audits = 0usize;
-    let stream = protocol::decode_reader_events(raw, |event| {
+    let allow_losses = analysis.is_some_and(|value| {
+        value["status"] == "incomplete-live-attach-observations"
+            && value["coverage"]["admission_precedes_execution"] == false
+            && value["coverage"]["live_attach_unmatched_return_accounting_qualified"] == false
+            && value["live_attach_root"]["pid"]
+                .as_u64()
+                .is_some_and(|pid| pid != 0)
+            && value["live_attach_root"]["start_time_ticks"]
+                .as_u64()
+                .is_some_and(|ticks| ticks != 0)
+    });
+    if allow_losses {
+        let marker = documents
+            .get("live-attach")
+            .ok_or("AppArmor live-attach identity is missing")?;
+        let target = documents
+            .get("measurement-target")
+            .ok_or("AppArmor measurement identity is missing")?;
+        if marker["schema_version"] != 1
+            || marker["complete"] != false
+            || marker["root"] != *target
+            || analysis.unwrap()["live_attach_root"] != *target
+        {
+            return Err("AppArmor live-attach identity receipts disagree".into());
+        }
+    }
+    let stream = protocol::decode_reader_events_with_losses(raw, allow_losses, |event| {
         if let Some(counter) = counter.as_mut() {
             counter.observe(event.id, event.entry_ns, event.exit_ns)?;
             if counter.counts.len() > 65_536 {
@@ -555,15 +637,21 @@ pub(super) fn verify_report_with_snapshots(
         {
             let (turn, _, _, _) =
                 classify_interval(event.entry_ns, event.exit_ns, attribution.as_ref())?;
-            if turn.is_some() && recorded_assigned.is_none() {
+            if turn.is_some()
+                && recorded_assigned.is_none()
+                && (source_version
+                    || check_lineage_samples
+                    || turn_collector.is_some_and(|collector| collector.get("events").is_some()))
+            {
                 return Err(
                     "AppArmor assigned retained audit event missing from turn sample".into(),
                 );
             }
             if turn.is_none()
                 && attribution.is_some()
-                && analysis
-                    .is_some_and(|value| value["coverage"].get("lineage_receipt_version").is_some())
+                && documents["turn-measurements"]["collectors"]["apparmor"]
+                    .get("unattributed_events")
+                    .is_some()
                 && recorded_retained.is_none()
             {
                 return Err(
@@ -614,6 +702,8 @@ pub(super) fn verify_report_with_snapshots(
                 .as_object()
                 .cloned()
                 .ok_or("AppArmor source fields missing")?;
+            // A markerless pre-target capture has no independent root binding;
+            // its lineage hint remains unverified even when other fields match.
             let lineage = fields
                 .remove("lineage_spawn_turn")
                 .ok_or("AppArmor source lineage field missing")?;
@@ -628,6 +718,10 @@ pub(super) fn verify_report_with_snapshots(
             ));
             let mut expected = super::event_fields(event, name, None);
             expected.remove("lineage_spawn_turn");
+            if !field_version {
+                expected.remove("operation_detail");
+                expected.remove("object_detail");
+            }
             reconcile_lineage_note(&fields, &mut expected);
             let expected = serde_json::to_value(expected).map_err(|error| error.to_string())?;
             if Value::Object(fields) != expected {
@@ -699,6 +793,25 @@ pub(super) fn verify_report_with_snapshots(
         validated += 1;
         Ok(())
     })?;
+    if let Some(target) = stream.target {
+        let analysis = analysis.ok_or("AppArmor target receipt requires analysis")?;
+        if analysis["raw_target"]
+            != json!({"pid":target.pid,"start_time_ticks":target.start_ticks,"attach":target.attach,"ticks_per_second":target.ticks_per_second})
+            || target.attach != allow_losses
+        {
+            return Err(
+                "AppArmor raw target receipt differs from report identity or capture mode".into(),
+            );
+        }
+        if target.attach
+            && analysis["live_attach_root"]
+                != json!({"pid":target.pid,"start_time_ticks":target.start_ticks})
+        {
+            return Err("AppArmor live-attach root differs from raw target receipt".into());
+        }
+    } else if allow_losses {
+        return Err("AppArmor live-attach raw target receipt is unavailable".into());
+    }
     if let (Some(observed), Some(counter)) = (&observations, &counter) {
         let expected = serde_json::to_value(counter.observations(inventory))
             .map_err(|error| format!("cannot encode AppArmor turn observations: {error}"))?;
@@ -717,13 +830,25 @@ pub(super) fn verify_report_with_snapshots(
             return Err("AppArmor required lineage receipt is missing or unsupported".into());
         }
     }
-    if let Some(version) = coverage.and_then(|value| value.get("lineage_receipt_version")) {
-        if version != 1 {
+    let receipt_root = if lineage_version
+        || coverage.is_some_and(|value| value.get("lineage_root_identity_v1").is_some())
+    {
+        if lineage_version
+            && coverage.and_then(|value| value.get("lineage_receipt_version")) != Some(&json!(1))
+        {
             return Err("unsupported AppArmor lineage receipt version".into());
         }
         let identity = coverage
             .and_then(|value| value.get("lineage_root_identity_v1"))
             .ok_or("AppArmor lineage root receipt missing")?;
+        if let Some(target) = stream.target
+            && *identity != json!({"pid":target.pid,"start_time_ticks":target.start_ticks})
+        {
+            return Err("AppArmor lineage root differs from raw target receipt".into());
+        }
+        if !lineage_version && stream.target.is_none() {
+            return Err("AppArmor unversioned lineage root has no raw target receipt".into());
+        }
         let root = if identity.is_null() {
             None
         } else {
@@ -764,6 +889,21 @@ pub(super) fn verify_report_with_snapshots(
                 return Err("AppArmor lineage root differs from retained target witness".into());
             }
         }
+        root
+    } else {
+        None
+    };
+    if lineage_version || (analysis.is_some() && stream.target.is_some()) {
+        let root = if lineage_version {
+            receipt_root
+        } else {
+            stream
+                .target
+                .map(|target| crate::measurements::ProcessIdentity {
+                    pid: target.pid,
+                    start_time_ticks: target.start_ticks,
+                })
+        };
         let origins = boundaries
             .as_ref()
             .zip(clock.as_ref())
@@ -780,6 +920,20 @@ pub(super) fn verify_report_with_snapshots(
     }
     if let Some(analysis) = analysis {
         verify_analysis_receipts(analysis, manifest, inventory, &stream)?;
+        if allow_losses && analysis["coverage"]["transport_losses"] != json!(stream.losses) {
+            return Err("AppArmor live-attach loss counters differ from the raw capture".into());
+        }
+        if let Some(residuals) = stream.shutdown_residuals
+            && analysis["coverage"]["shutdown_residuals"]
+                != json!({"inflight":residuals[0],"depths":residuals[1]})
+        {
+            return Err("AppArmor shutdown residuals differ from the raw capture".into());
+        }
+        if let Some(causes) = stream.correlation_causes
+            && analysis["coverage"]["correlation_causes"] != json!(causes)
+        {
+            return Err("AppArmor correlation causes differ from the raw capture".into());
+        }
         match (
             analysis["coverage"].get("terminal_ring_poll_zero"),
             stream.terminal_ring_poll_zero,
@@ -831,8 +985,10 @@ fn reconcile_lineage_note(
     recorded: &serde_json::Map<String, Value>,
     expected: &mut std::collections::BTreeMap<String, Value>,
 ) {
-    if recorded.get("lineage_note") == Some(&json!(super::LEGACY_LINEAGE_NOTE)) {
-        expected.insert("lineage_note".into(), json!(super::LEGACY_LINEAGE_NOTE));
+    for note in [super::LEGACY_LINEAGE_NOTE, super::PREVIOUS_LINEAGE_NOTE] {
+        if recorded.get("lineage_note") == Some(&json!(note)) {
+            expected.insert("lineage_note".into(), json!(note));
+        }
     }
 }
 
@@ -971,7 +1127,8 @@ pub(super) fn publish(
         page.clear();
         Ok(())
     };
-    let stream = protocol::decode_reader_events(reader, |event| {
+    let allow_losses = directory.join("live-attach.json").is_file();
+    let stream = protocol::decode_reader_events_with_losses(reader, allow_losses, |event| {
         if event.sequence <= previous_sequence {
             return Err("AppArmor event sequence is duplicated or out of order".into());
         }
@@ -1008,7 +1165,7 @@ pub(super) fn publish(
         "audit_attribution":{"inside":audit_counts[0],"crossing":audit_counts[1],"outside":audit_counts[2],"clock_unavailable":audit_counts[3]},
         "limitations":"Captured hook events only; temporal turn membership does not establish causal ownership, syscall outcomes, or complete policy requirements."
     });
-    if stream.version == 8 {
+    if matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18) {
         manifest.as_object_mut().unwrap().remove("audit_events");
         manifest
             .as_object_mut()
@@ -1291,13 +1448,18 @@ mod tests {
     }
 
     fn receipt_test_stream(version: u16) -> Vec<u8> {
-        let mut bytes = versioned_frame(version, 1, 1, &[]);
+        let partial = matches!(version, 8 | 15 | 16 | 18);
+        let mut target = [0u8; 24];
+        target[..4].copy_from_slice(&12u32.to_le_bytes());
+        target[8..16].copy_from_slice(&3u64.to_le_bytes());
+        target[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut bytes = versioned_frame(version, 1, 1, if version >= 9 { &target } else { &[] });
         for id in 0..82u16 {
             let mut receipt = [0u8; 8];
             receipt[..2].copy_from_slice(&id.to_le_bytes());
-            receipt[2] = if version == 8 && id == 2 {
+            receipt[2] = if partial && id == 2 {
                 3
-            } else if version == 8 && id != 1 {
+            } else if partial && id != 1 {
                 2
             } else {
                 1
@@ -1311,20 +1473,20 @@ mod tests {
         event[16..24].copy_from_slice(&3u64.to_le_bytes());
         event[24..32].copy_from_slice(&10u64.to_le_bytes());
         event[32..40].copy_from_slice(&11u64.to_le_bytes());
-        if version == 8 {
+        if partial {
             event[42..44].copy_from_slice(&4u16.to_le_bytes());
         }
         event[80..88].copy_from_slice(&123u64.to_le_bytes());
         event[88..96].copy_from_slice(&100u64.to_le_bytes());
         bytes.extend(versioned_frame(version, 2, 84, &event));
-        let mut terminal = [0u8; 48];
+        let mut terminal = vec![0u8; if version >= 13 { 104 } else { 48 }];
         terminal[40] = 1;
         bytes.extend(versioned_frame(version, 3, 85, &terminal));
         bytes
     }
 
     fn receipt_test_analysis(version: u16, inventory: &[String], manifest: &Value) -> Value {
-        let partial = version == 8;
+        let partial = matches!(version, 8 | 15 | 16 | 18);
         let receipts: Vec<_> = (0..82usize)
             .map(|id| {
                 json!({
@@ -1336,13 +1498,16 @@ mod tests {
             .collect();
         json!({
             "status": if partial { "partial-hook-observations" } else { "attached-symbol-observations" },
+            "raw_target": if version >= 9 { json!({"pid":12,"start_time_ticks":3,"attach":false,"ticks_per_second":100}) } else { Value::Null },
             "coverage": {
                 "lineage_receipt_version":1,
-                "lineage_root_identity_v1":null,
+                "lineage_root_identity_v1":if version >= 9 { json!({"pid":12,"start_time_ticks":3}) } else { Value::Null },
                 "hook_receipts":receipts,
                 "attached_hook_and_audit_receipts":if partial { 1 } else { 82 },
                 "inventory_hooks":inventory.len(),
                 "transport_losses":[0,0,0,0,0],
+                "shutdown_residuals":if version >= 11 { json!({"inflight":0,"depths":0}) } else { Value::Null },
+                "correlation_causes":if version >= 11 { json!([0,0,0,0,0]) } else { Value::Null },
                 "reader_drained":false,
                 "shutdown_scope":super::super::SHUTDOWN_SCOPE,
                 "terminal_ring_poll_zero":true,
@@ -1350,7 +1515,10 @@ mod tests {
                     "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable."
                 } else {
                     "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven."
-                }
+                },
+                "exec_lifecycle_scope":if partial { super::super::EXEC_SCOPE_PARTIAL } else { super::super::EXEC_SCOPE_REVIEWED },
+                "probe_loss_scope":if partial { super::super::PROBE_LOSS_SCOPE_PARTIAL } else { super::super::PROBE_LOSS_SCOPE_REVIEWED },
+                "probe_mechanism":super::super::probe_mechanism(version).map(|(exec, hooks)| json!({"exec":exec,"hooks":hooks}))
             },
             "complete_event_details":manifest,
             "captured_hook_events":1,
@@ -1561,6 +1729,14 @@ mod tests {
         );
         document["collectors"]["apparmor"]["observations"] = json!([]);
         write_document(&document);
+        assert!(
+            verify_report(&root, &unqualified.manifest, &inventory)
+                .unwrap_err()
+                .contains("source clock unavailable")
+        );
+        document["collectors"]["apparmor"]["events"] = json!([]);
+        document["collectors"]["apparmor"]["unattributed_events"] = json!([]);
+        write_document(&document);
         verify_report(&root, &unqualified.manifest, &inventory).unwrap();
         document["collectors"]["apparmor"]["status"] = json!("unavailable");
         document["collectors"]["apparmor"]["observations"] = json!(original);
@@ -1748,7 +1924,7 @@ mod tests {
     #[test]
     fn report_reconciles_hook_receipts_and_qualifications() {
         let inventory = super::super::hooks().unwrap();
-        for version in [7, 8] {
+        for version in [7, 8, 15, 16, 18] {
             let root =
                 crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-receipts-")
                     .unwrap();
@@ -1760,6 +1936,20 @@ mod tests {
                 verify_report_with_analysis(&root, manifest, &inventory, Some(value))
             };
             verify(&analysis, &published.manifest).unwrap();
+            if version >= 15 {
+                for field in [
+                    "probe_mechanism",
+                    "exec_lifecycle_scope",
+                    "probe_loss_scope",
+                ] {
+                    let mut missing = analysis.clone();
+                    missing["coverage"].as_object_mut().unwrap().remove(field);
+                    assert!(verify(&missing, &published.manifest).is_err());
+                }
+                let mut forged = analysis.clone();
+                forged["coverage"]["probe_mechanism"]["hooks"] = json!("forged");
+                assert!(verify(&forged, &published.manifest).is_err());
+            }
 
             let mut tampered = Vec::new();
             let mut value = analysis.clone();
@@ -1776,6 +1966,8 @@ mod tests {
                 ("inventory_hooks", json!(1)),
                 ("transport_losses", json!([1, 0, 0, 0, 0])),
                 ("portability_scope", json!("reviewed and complete")),
+                ("exec_lifecycle_scope", json!("complete")),
+                ("probe_loss_scope", json!("no losses")),
                 ("reader_drained", json!(true)),
                 ("reader_drained", Value::Null),
                 ("shutdown_scope", json!("shutdown complete")),
@@ -1824,7 +2016,11 @@ mod tests {
             manifest["lineage_receipt_required"] = json!(2);
             assert!(verify(&analysis, &manifest).is_err());
             assert!(verify_report(&root, &manifest, &inventory).is_err());
-            verify_report(&root, &published.manifest, &inventory).unwrap();
+            if version < 9 {
+                verify_report(&root, &published.manifest, &inventory).unwrap();
+            } else {
+                assert!(verify_report(&root, &published.manifest, &inventory).is_err());
+            }
             if version == 8 {
                 let mut value = analysis.clone();
                 value["candidate_rules"] = json!([]);
@@ -1834,7 +2030,7 @@ mod tests {
                     manifest[field] = json!(0);
                     assert!(verify(&analysis, &manifest).is_err());
                 }
-            } else {
+            } else if version == 7 {
                 let mut manifest = published.manifest.clone();
                 manifest
                     .as_object_mut()
@@ -1849,10 +2045,188 @@ mod tests {
     }
 
     #[test]
+    fn attach_report_reconciles_identity_losses_and_shutdown_receipts() {
+        let inventory = super::super::hooks().unwrap();
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-attach-").unwrap();
+        let target = json!({"pid":42,"start_time_ticks":123});
+        let marker = json!({"schema_version":1,"complete":false,"root":target});
+        let mut identity = [0u8; 24];
+        identity[0..4].copy_from_slice(&42u32.to_le_bytes());
+        identity[4..8].copy_from_slice(&1u32.to_le_bytes());
+        identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+        identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut bytes = versioned_frame(13, 1, 1, &identity);
+        for id in 0..82u16 {
+            let mut receipt = [0u8; 8];
+            receipt[..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(13, 4, u64::from(id) + 2, &receipt));
+        }
+        let mut event = [0u8; 96];
+        event[..2].copy_from_slice(&1u16.to_le_bytes());
+        event[4..8].copy_from_slice(&12u32.to_le_bytes());
+        event[8..12].copy_from_slice(&12u32.to_le_bytes());
+        event[16..24].copy_from_slice(&3u64.to_le_bytes());
+        event[24..32].copy_from_slice(&10u64.to_le_bytes());
+        event[32..40].copy_from_slice(&11u64.to_le_bytes());
+        event[80..88].copy_from_slice(&123u64.to_le_bytes());
+        event[88..96].copy_from_slice(&100u64.to_le_bytes());
+        bytes.extend(versioned_frame(13, 2, 84, &event));
+        let mut terminal = [0u8; 104];
+        terminal[8..16].copy_from_slice(&4u64.to_le_bytes());
+        terminal[16..24].copy_from_slice(&3u64.to_le_bytes());
+        terminal[40..48].copy_from_slice(&1u64.to_le_bytes());
+        terminal[48..56].copy_from_slice(&3u64.to_le_bytes());
+        terminal[56..64].copy_from_slice(&4u64.to_le_bytes());
+        bytes.extend(versioned_frame(13, 3, 85, &terminal));
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        std::fs::write(
+            root.join("live-attach.json"),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("measurement-target.json"),
+            serde_json::to_vec(&target).unwrap(),
+        )
+        .unwrap();
+        let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+        let mut analysis = receipt_test_analysis(7, &inventory, &published.manifest);
+        analysis["status"] = json!("incomplete-live-attach-observations");
+        analysis["live_attach_root"] = target.clone();
+        analysis["raw_target"] =
+            json!({"pid":42,"start_time_ticks":123,"attach":true,"ticks_per_second":100});
+        analysis["coverage"]["lineage_root_identity_v1"] = target.clone();
+        analysis["coverage"]["admission_precedes_execution"] = json!(false);
+        analysis["coverage"]["live_attach_unmatched_return_accounting_qualified"] = json!(false);
+        analysis["coverage"]["transport_losses"] = json!([0, 4, 3, 0, 0]);
+        analysis["coverage"]["shutdown_residuals"] = json!({"inflight":3,"depths":4});
+        analysis["coverage"]["correlation_causes"] = json!([0, 0, 0, 0, 0]);
+        verify_report_with_analysis(&root, &published.manifest, &inventory, Some(&analysis))
+            .unwrap();
+
+        let mut downgraded_manifest = published.manifest.clone();
+        downgraded_manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("lineage_receipt_required");
+        let mut downgraded_analysis = analysis.clone();
+        downgraded_analysis["coverage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lineage_receipt_version");
+        verify_report_with_analysis(
+            &root,
+            &downgraded_manifest,
+            &inventory,
+            Some(&downgraded_analysis),
+        )
+        .unwrap();
+        assert!(
+            verify_report_with_analysis(
+                &root,
+                &published.manifest,
+                &inventory,
+                Some(&downgraded_analysis)
+            )
+            .unwrap_err()
+            .contains("required lineage receipt")
+        );
+
+        for (field, replacement) in [
+            ("transport_losses", json!([0, 0, 0, 0, 0])),
+            ("shutdown_residuals", json!({"inflight":0,"depths":4})),
+            ("correlation_causes", json!([1, 0, 0, 0, 0])),
+        ] {
+            let mut forged = analysis.clone();
+            forged["coverage"][field] = replacement;
+            assert!(
+                verify_report_with_analysis(&root, &published.manifest, &inventory, Some(&forged))
+                    .is_err()
+            );
+        }
+        for replacement in [Value::Null, json!({"pid":43,"start_time_ticks":123})] {
+            let mut forged = analysis.clone();
+            forged["coverage"]["lineage_root_identity_v1"] = replacement;
+            assert!(
+                verify_report_with_analysis(&root, &published.manifest, &inventory, Some(&forged))
+                    .unwrap_err()
+                    .contains("lineage root differs from raw target")
+            );
+        }
+        let run_root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-run-target-")
+                .unwrap();
+        let mut run_bytes = bytes.clone();
+        run_bytes[32 + 4..32 + 8].fill(0);
+        let terminal_offset = run_bytes.len() - 104;
+        run_bytes[terminal_offset + 8..terminal_offset + 40].fill(0);
+        run_bytes[terminal_offset + 48..terminal_offset + 104].fill(0);
+        std::fs::write(run_root.join("apparmor.stdout"), &run_bytes).unwrap();
+        let run_published = publish(&run_root, &run_bytes[..], &inventory, None, None).unwrap();
+        let mut run_analysis = receipt_test_analysis(7, &inventory, &run_published.manifest);
+        run_analysis["raw_target"] =
+            json!({"pid":42,"start_time_ticks":123,"attach":false,"ticks_per_second":100});
+        run_analysis["coverage"]["lineage_root_identity_v1"] = target.clone();
+        run_analysis["coverage"]["shutdown_residuals"] = json!({"inflight":0,"depths":0});
+        run_analysis["coverage"]["correlation_causes"] = json!([0, 0, 0, 0, 0]);
+        verify_report_with_analysis(
+            &run_root,
+            &run_published.manifest,
+            &inventory,
+            Some(&run_analysis),
+        )
+        .unwrap();
+        for replacement in [Value::Null, json!({"pid":43,"start_time_ticks":123})] {
+            let mut forged = run_analysis.clone();
+            forged["coverage"]["lineage_root_identity_v1"] = replacement;
+            assert!(
+                verify_report_with_analysis(
+                    &run_root,
+                    &run_published.manifest,
+                    &inventory,
+                    Some(&forged)
+                )
+                .unwrap_err()
+                .contains("lineage root differs from raw target")
+            );
+        }
+        std::fs::remove_dir_all(run_root).unwrap();
+        let mut documents = std::collections::BTreeMap::new();
+        documents.insert("live-attach".to_owned(), marker);
+        documents.insert("measurement-target".to_owned(), target);
+        let mut forged = analysis.clone();
+        forged["raw_target"]["pid"] = json!(43);
+        assert!(
+            verify_report_with_snapshots(
+                &root,
+                &published.manifest,
+                &inventory,
+                Some(&forged),
+                &documents
+            )
+            .is_err()
+        );
+        documents.get_mut("measurement-target").unwrap()["pid"] = json!(43);
+        assert!(
+            verify_report_with_snapshots(
+                &root,
+                &published.manifest,
+                &inventory,
+                Some(&analysis),
+                &documents
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn standalone_events_verifies_raw_capture_and_analysis_before_visiting() {
         use crate::collectors::CollectorAdapter;
         let inventory = super::super::hooks().unwrap();
-        for version in [7, 8] {
+        for version in [7, 8, 15, 16, 18] {
             let root = crate::fixture_namespace::allocate(
                 &std::env::temp_dir(),
                 "apparmor-standalone-receipts-",
@@ -1863,12 +2237,18 @@ mod tests {
             let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
             let analysis = receipt_test_analysis(version, &inventory, &published.manifest);
             let mut count = 0;
-            super::super::ADAPTER
+            let qualification = super::super::ADAPTER
                 .standalone_events(&root, &analysis, &mut |_| {
                     count += 1;
                     Ok(())
                 })
                 .unwrap();
+            assert!(
+                qualification.unwrap()["process_attribution"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not independently verified")
+            );
             assert_eq!(count, 1);
             let mut forged = analysis.clone();
             forged["coverage"]["hook_receipts"][1]["state"] = json!("unavailable");
@@ -2290,6 +2670,170 @@ mod tests {
     }
 
     #[test]
+    fn markerless_target_stream_reconciles_lineage_from_raw_evidence() {
+        let mut identity = [0u8; 24];
+        identity[0..4].copy_from_slice(&12u32.to_le_bytes());
+        identity[8..16].copy_from_slice(&1u64.to_le_bytes());
+        identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut bytes = versioned_frame(13, 1, 1, &identity);
+        for id in 0..82u16 {
+            let mut receipt = [0; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(13, 4, u64::from(id) + 2, &receipt));
+        }
+        let mut fork = [0u8; 56];
+        fork[0..4].copy_from_slice(&12u32.to_le_bytes());
+        fork[4..8].copy_from_slice(&12u32.to_le_bytes());
+        fork[8..12].copy_from_slice(&13u32.to_le_bytes());
+        fork[12..16].copy_from_slice(&13u32.to_le_bytes());
+        fork[16..24].copy_from_slice(&1u64.to_le_bytes());
+        fork[24..32].copy_from_slice(&2u64.to_le_bytes());
+        fork[32..40].copy_from_slice(&5u64.to_le_bytes());
+        fork[40..48].copy_from_slice(&100u64.to_le_bytes());
+        fork[48..56].copy_from_slice(&200u64.to_le_bytes());
+        bytes.extend(versioned_frame(13, 5, 84, &fork));
+        let mut audit = [0u8; 648];
+        audit[4..8].copy_from_slice(&13u32.to_le_bytes());
+        audit[8..12].copy_from_slice(&13u32.to_le_bytes());
+        audit[16..24].copy_from_slice(&2u64.to_le_bytes());
+        audit[24..32].copy_from_slice(&12u64.to_le_bytes());
+        audit[32..40].copy_from_slice(&13u64.to_le_bytes());
+        audit[40..42].copy_from_slice(&1u16.to_le_bytes());
+        audit[632..640].copy_from_slice(&200u64.to_le_bytes());
+        audit[640..648].copy_from_slice(&200u64.to_le_bytes());
+        bytes.extend(versioned_frame(13, 2, 85, &audit));
+        let mut terminal = [0u8; 104];
+        terminal[40] = 1;
+        bytes.extend(versioned_frame(13, 3, 86, &terminal));
+        let stream = protocol::decode_reader(&bytes[..]).unwrap();
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-legacy-target-")
+                .unwrap();
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "kernel_monotonic_boot_domain":"b".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}]
+        }))
+        .unwrap();
+        let inventory = super::super::hooks().unwrap();
+        let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+        let mut manifest =
+            attribute_existing(&root, &published.manifest, &boundaries, &clock).unwrap();
+        let mut analysis = receipt_test_analysis(7, &inventory, &manifest);
+        analysis["raw_target"] =
+            json!({"pid":12,"start_time_ticks":1,"attach":false,"ticks_per_second":100});
+        analysis["coverage"]["lineage_root_identity_v1"] = json!({"pid":12,"start_time_ticks":1});
+        analysis["coverage"]["shutdown_residuals"] = json!({"inflight":0,"depths":0});
+        analysis["coverage"]["correlation_causes"] = json!([0, 0, 0, 0, 0]);
+        analysis["hook_counts"] = json!({"common_lsm_audit:apparmor":1});
+        analysis["audit_events"] = json!(1);
+        analysis["retained_audit_events"] = json!(1);
+        let mut document = json!({"turns":boundaries.turns,"clock_domain":clock.domain,"collectors":{"apparmor":{
+            "source_evidence":{"clock_domain":clock.domain,"events_observed":1},
+            "observations":[{"turn":1,"metric":"apparmor.audit_attempts","start_ns":1,"end_ns":20,"value":1.0,"unit":"count","semantics":"delta"}],
+            "unattributed_events":[],
+            "events":[{"id":85,"turn":1,"start_ns":12,"end_ns":13,"name":"common_lsm_audit:apparmor",
+                "fields":super::super::event_fields(&stream.events[0], "common_lsm_audit:apparmor", Some(1))}]
+        }}});
+        let mut documents = std::collections::BTreeMap::new();
+        documents.insert("agent-turns".into(), json!(boundaries));
+        documents.insert("turn-measurements".into(), document.clone());
+        documents.insert("operation-events".into(), json!({"status":"unavailable"}));
+        verify_report_with_snapshots(&root, &manifest, &inventory, Some(&analysis), &documents)
+            .unwrap();
+
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("lineage_receipt_required");
+        analysis["coverage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lineage_receipt_version");
+        let mut orphan = analysis.clone();
+        orphan["coverage"]["lineage_root_identity_v1"] = json!({"pid":99,"start_time_ticks":1});
+        assert!(
+            verify_report_with_snapshots(&root, &manifest, &inventory, Some(&orphan), &documents)
+                .unwrap_err()
+                .contains("root differs from raw target")
+        );
+        verify_report_with_snapshots(&root, &manifest, &inventory, Some(&analysis), &documents)
+            .unwrap();
+        analysis["coverage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lineage_root_identity_v1");
+        verify_report_with_snapshots(&root, &manifest, &inventory, Some(&analysis), &documents)
+            .unwrap();
+        document["collectors"]["apparmor"]["events"][0]["fields"]["lineage_spawn_turn"] = json!(2);
+        documents.insert("turn-measurements".into(), document.clone());
+        assert!(
+            verify_report_with_snapshots(&root, &manifest, &inventory, Some(&analysis), &documents)
+                .unwrap_err()
+                .contains("lineage differs")
+        );
+
+        document["collectors"]["apparmor"]["events"][0]["fields"]["lineage_spawn_turn"] = json!(1);
+        document["collectors"]["apparmor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("unattributed_events");
+        documents.insert("turn-measurements".into(), document.clone());
+        verify_report_with_snapshots(&root, &manifest, &inventory, Some(&analysis), &documents)
+            .unwrap();
+
+        let mut later = boundaries.clone();
+        later.turns[0].end_ns = 11;
+        std::fs::remove_dir_all(root.join("apparmor-attributed-event-details")).unwrap();
+        let later_manifest =
+            attribute_existing(&root, &published.manifest, &later, &clock).unwrap();
+        let mut later_manifest = later_manifest;
+        later_manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("lineage_receipt_required");
+        document["turns"] = json!(later.turns);
+        document["collectors"]["apparmor"]["events"] = json!([]);
+        document["collectors"]["apparmor"]["observations"] = json!([]);
+        document["collectors"]["apparmor"]["unattributed_events"] = json!([{
+            "id":85,"start_ns":12,"end_ns":13,"name":"common_lsm_audit:apparmor",
+            "fields":super::super::event_fields(&stream.events[0], "common_lsm_audit:apparmor", Some(1)),
+            "reason":"outside-completed-turn","adjacent_turns":[]
+        }]);
+        documents.insert("agent-turns".into(), json!(later));
+        documents.insert("turn-measurements".into(), document.clone());
+        verify_report_with_snapshots(
+            &root,
+            &later_manifest,
+            &inventory,
+            Some(&analysis),
+            &documents,
+        )
+        .unwrap();
+        document["collectors"]["apparmor"]["unattributed_events"][0]["fields"]["lineage_spawn_turn"] =
+            json!(2);
+        documents.insert("turn-measurements".into(), document);
+        assert!(
+            verify_report_with_snapshots(
+                &root,
+                &later_manifest,
+                &inventory,
+                Some(&analysis),
+                &documents
+            )
+            .unwrap_err()
+            .contains("lineage differs")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn lineage_receipt_reconciles_real_fork_generations_and_preserves_legacy() {
         let mut bytes = versioned_frame(5, 1, 1, &[]);
         for id in 0..82u16 {
@@ -2397,12 +2941,68 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("lineage_receipt_required");
+        assert!(
+            verify_report_with_analysis(
+                &root,
+                &legacy_manifest,
+                &inventory,
+                Some(&missing_receipt)
+            )
+            .unwrap_err()
+            .contains("unversioned lineage root has no raw target")
+        );
         missing_receipt["coverage"]
             .as_object_mut()
             .unwrap()
             .remove("lineage_root_identity_v1");
         verify_report_with_analysis(&root, &legacy_manifest, &inventory, Some(&missing_receipt))
             .unwrap();
+        std::fs::write(
+            root.join("operation-events.json"),
+            br#"{"status":"unavailable"}"#,
+        )
+        .unwrap();
+        verify_report_with_analysis(&root, &legacy_manifest, &inventory, Some(&missing_receipt))
+            .unwrap();
+        for (field, replacement) in [
+            ("id", json!(999)),
+            ("turn", json!(2)),
+            ("start_ns", json!(11)),
+            ("name", json!("forged-hook")),
+        ] {
+            let mut forged = document.clone();
+            forged["collectors"]["apparmor"]["events"][0][field] = replacement;
+            write_document(&forged);
+            assert!(
+                verify_report_with_analysis(
+                    &root,
+                    &legacy_manifest,
+                    &inventory,
+                    Some(&missing_receipt)
+                )
+                .is_err(),
+                "accepted forged {field}"
+            );
+        }
+        let mut forged = document.clone();
+        forged["collectors"]["apparmor"]["events"][0]["fields"]["rule_candidate"] =
+            json!("/forged rw,");
+        write_document(&forged);
+        assert!(
+            verify_report_with_analysis(
+                &root,
+                &legacy_manifest,
+                &inventory,
+                Some(&missing_receipt)
+            )
+            .is_err()
+        );
+        write_document(&document);
+        std::fs::write(
+            root.join("operation-events.json"),
+            br#"{"observed_source_version":1}"#,
+        )
+        .unwrap();
         std::fs::write(
             root.join("execution-target.json"),
             br#"{"host_pid":13,"start_time_ticks":1}"#,
@@ -2558,6 +3158,43 @@ mod tests {
         document["turns"] = json!(later.turns);
         write_document(&document);
         verify_report_with_analysis(&root, &later_manifest, &inventory, Some(&analysis)).unwrap();
+        let mut legacy_retained_manifest = later_manifest.clone();
+        legacy_retained_manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("lineage_receipt_required");
+        let legacy_retained_analysis = json!({"coverage":{}});
+        std::fs::write(
+            root.join("operation-events.json"),
+            br#"{"status":"unavailable"}"#,
+        )
+        .unwrap();
+        verify_report_with_analysis(
+            &root,
+            &legacy_retained_manifest,
+            &inventory,
+            Some(&legacy_retained_analysis),
+        )
+        .unwrap();
+        let mut forged_retained = document.clone();
+        forged_retained["collectors"]["apparmor"]["unattributed_events"][0]["fields"]["object"] =
+            json!("/forged");
+        write_document(&forged_retained);
+        assert!(
+            verify_report_with_analysis(
+                &root,
+                &legacy_retained_manifest,
+                &inventory,
+                Some(&legacy_retained_analysis)
+            )
+            .is_err()
+        );
+        write_document(&document);
+        std::fs::write(
+            root.join("operation-events.json"),
+            br#"{"observed_source_version":1}"#,
+        )
+        .unwrap();
         document["collectors"]["apparmor"]["unattributed_events"][0]["fields"]["lineage_spawn_turn"] =
             json!(2);
         write_document(&document);
@@ -2894,6 +3531,134 @@ mod tests {
             verify_report(&root, &incomplete, &["audit".into()])
                 .unwrap_err()
                 .contains("incomplete")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_turn_samples_verify_without_audit_detail_fields() {
+        use sha2::{Digest, Sha256};
+
+        let mut bytes = frame(1, 1, &[]);
+        for id in 0..82u16 {
+            let mut receipt = [0; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(frame(4, u64::from(id) + 2, &receipt));
+        }
+        for (sequence, start) in [(84, 12u64), (85, 22)] {
+            let mut audit = [0u8; 632];
+            audit[4..8].copy_from_slice(&12u32.to_le_bytes());
+            audit[8..12].copy_from_slice(&13u32.to_le_bytes());
+            audit[16..24].copy_from_slice(&3u64.to_le_bytes());
+            audit[24..32].copy_from_slice(&start.to_le_bytes());
+            audit[32..40].copy_from_slice(&(start + 1).to_le_bytes());
+            audit[40..42].copy_from_slice(&1u16.to_le_bytes());
+            audit[80..84].copy_from_slice(b"open");
+            audit[112..120].copy_from_slice(b"/tmp/old");
+            bytes.extend(frame(2, sequence, &audit));
+        }
+        bytes.extend(frame(3, 86, &[0; 48]));
+        let stream = protocol::decode_reader(&bytes[..]).unwrap();
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "apparmor-legacy-turn-fields-",
+        )
+        .unwrap();
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let clock =
+            turns::KernelMonotonicClock::new("12345678-1234-1234-1234-123456789abc", 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "kernel_monotonic_boot_domain":"b".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":20}]
+        }))
+        .unwrap();
+        let inventory = super::super::hooks().unwrap();
+        let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+        let mut manifest =
+            attribute_existing(&root, &published.manifest, &boundaries, &clock).unwrap();
+        let modern = manifest.clone();
+        let page_path = root
+            .join(manifest["directory"].as_str().unwrap())
+            .join("page-00001.json");
+        let modern_page = std::fs::read(&page_path).unwrap();
+        let mut page: Value = serde_json::from_slice(&modern_page).unwrap();
+        for event in page["events"].as_array_mut().unwrap() {
+            let fields = event.as_object_mut().unwrap();
+            fields.remove("audit_operation_detail");
+            fields.remove("audit_object_detail");
+        }
+        let encoded = crate::evidence::json_bytes(&page).unwrap();
+        std::fs::write(&page_path, &encoded).unwrap();
+        manifest["pages"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(&encoded)));
+        manifest["detail_bytes"] = json!(encoded.len());
+        let fields = manifest.as_object_mut().unwrap();
+        fields.remove("audit_field_detail_version");
+        fields.remove("lineage_receipt_required");
+
+        let legacy_fields = |event: &protocol::Event| {
+            let mut fields = super::super::event_fields(event, "common_lsm_audit:apparmor", None);
+            fields.remove("operation_detail");
+            fields.remove("object_detail");
+            fields.insert(
+                "lineage_note".into(),
+                json!(super::super::LEGACY_LINEAGE_NOTE),
+            );
+            fields
+        };
+        let mut document = json!({"turns":boundaries.turns,"clock_domain":clock.domain,
+        "collectors":{"apparmor":{
+            "status":"partial","source_evidence":{"clock_domain":clock.domain},
+            "observations":[{"turn":1,"metric":"apparmor.audit_attempts","start_ns":1,"end_ns":20,"value":1.0,"unit":"count","semantics":"delta"}],
+            "events":[{"id":84,"turn":1,"start_ns":12,"end_ns":13,"name":"common_lsm_audit:apparmor","fields":legacy_fields(&stream.events[0])}],
+            "unattributed_events":[{"id":85,"start_ns":22,"end_ns":23,"name":"common_lsm_audit:apparmor","fields":legacy_fields(&stream.events[1]),"reason":"outside-completed-turn","adjacent_turns":[]}]
+        }}});
+        let mut documents = std::collections::BTreeMap::new();
+        documents.insert("agent-turns".into(), json!(boundaries));
+        documents.insert("operation-events".into(), json!({"status":"unavailable"}));
+        documents.insert("turn-measurements".into(), document.clone());
+        let analysis = json!({"coverage":{}});
+        verify_report_with_snapshots(&root, &manifest, &inventory, Some(&analysis), &documents)
+            .unwrap();
+
+        for partition in ["events", "unattributed_events"] {
+            document["collectors"]["apparmor"][partition][0]["fields"]["object"] = json!("/forged");
+            documents.insert("turn-measurements".into(), document.clone());
+            assert!(
+                verify_report_with_snapshots(
+                    &root,
+                    &manifest,
+                    &inventory,
+                    Some(&analysis),
+                    &documents
+                )
+                .unwrap_err()
+                .contains("source fields differ")
+            );
+            document["collectors"]["apparmor"][partition][0]["fields"]["object"] =
+                json!("/tmp/old");
+        }
+        document["collectors"]["apparmor"]["events"][0]["fields"]["operation_detail"] =
+            json!({"prefix":"forged","status":"complete"});
+        documents.insert("turn-measurements".into(), document.clone());
+        assert!(
+            verify_report_with_snapshots(&root, &manifest, &inventory, Some(&analysis), &documents)
+                .unwrap_err()
+                .contains("source fields differ")
+        );
+        document["collectors"]["apparmor"]["events"][0]["fields"]
+            .as_object_mut()
+            .unwrap()
+            .remove("operation_detail");
+        documents.insert("turn-measurements".into(), document);
+        std::fs::write(&page_path, modern_page).unwrap();
+        assert!(
+            verify_report_with_snapshots(&root, &modern, &inventory, Some(&analysis), &documents)
+                .unwrap_err()
+                .contains("source fields differ")
         );
         std::fs::remove_dir_all(root).unwrap();
     }

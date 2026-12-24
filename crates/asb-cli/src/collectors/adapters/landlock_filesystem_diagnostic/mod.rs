@@ -222,6 +222,8 @@ struct CoreState {
     enabled: bool,
     object: Option<std::path::PathBuf>,
     attached: bool,
+    attach: bool,
+    attach_integrity_failure: bool,
     clock: Option<turns::KernelMonotonicClock>,
     turn_clock: Option<turns::KernelMonotonicClock>,
     events: Vec<(u64, events::Usage)>,
@@ -259,17 +261,28 @@ impl CollectorAdapter for LandlockCoreCollector {
         directory: &Path,
         analysis: &serde_json::Value,
         visit: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<serde_json::Value>, String> {
+        let verified =
+            report::verify_report_details_and_qualification_from_files(directory, analysis, None)?;
         detail::for_each_page(
             directory,
             &analysis["captured_hook_event_pages"],
             |events| {
                 for event in events {
-                    visit(event)?;
+                    let mut display_event = event.clone();
+                    normalize_legacy_setter_display(&mut display_event);
+                    visit(&display_event)?;
                 }
                 Ok(())
             },
-        )
+        )?;
+        Ok(Some(serde_json::json!({
+            "raw_capture_bound": verified.raw_capture_bound,
+            "integrity_losses": verified.integrity_losses,
+            "observation_complete": false,
+            "capture_mode": if analysis["coverage"]["live_attach_unmatched_return_accounting_qualified"] == false { "attach" } else { "run" },
+            "unmatched_return_accounting_qualified": analysis["coverage"]["live_attach_unmatched_return_accounting_qualified"] != false,
+        })))
     }
     fn standalone_labels<'a>(&self, event: &'a serde_json::Value) -> (&'a str, &'a str) {
         (
@@ -286,17 +299,47 @@ impl CollectorAdapter for LandlockCoreCollector {
             if !cfg!(target_os = "linux") {
                 return Err("use a supported Linux host".into());
             }
-            let active = std::fs::read_to_string("/sys/kernel/security/lsm")
-                .map_err(|_| "make active LSMs readable by mounting securityfs".to_owned())?;
-            if !active.trim().split(',').any(|lsm| lsm == "landlock") {
-                return Err("enable the Landlock LSM in the kernel boot configuration".into());
-            }
+            crate::collectors::standalone_lsm("landlock")?;
             if !Path::new("/sys/kernel/btf/vmlinux").is_file() {
                 return Err("enable kernel BTF and mount sysfs".into());
             }
             core_prerequisites(tools)?;
             Ok(())
         })())
+    }
+    fn standalone_features(
+        &self,
+        tools: Option<&Path>,
+        _: &crate::collectors::StandaloneOptions,
+    ) -> Vec<crate::collectors::StandaloneFeature> {
+        use crate::collectors::{self, StandaloneFeature};
+        vec![
+            StandaloneFeature {
+                name: "Landlock LSM",
+                result: collectors::standalone_lsm("landlock"),
+                description: "Active Landlock security module",
+            },
+            StandaloneFeature {
+                name: "Landlock BTF",
+                result: collectors::standalone_btf(),
+                description: "Kernel type information for CO-RE probes",
+            },
+            StandaloneFeature {
+                name: "Landlock helper",
+                result: collectors::standalone_tool(
+                    tools,
+                    "landlock-core",
+                    "landlock_core.bpf.o",
+                    crate::tools::landlock_core::require_current_sources,
+                ),
+                description: "Current project helper and BPF object",
+            },
+            StandaloneFeature {
+                name: "Landlock privilege",
+                result: collectors::standalone_privilege("landlock-core"),
+                description: "Non-interactive helper privilege prerequisite",
+            },
+        ]
     }
     fn must_run_during_execution(&self, _: &str) -> bool {
         true
@@ -360,6 +403,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         let mut state = CoreState {
             prepared: true,
             enabled,
+            attach: context.standalone && context.standalone_options.attach,
             ..Default::default()
         };
         if !enabled {
@@ -412,25 +456,44 @@ impl CollectorAdapter for LandlockCoreCollector {
         }
         let inventory = inventory::Inventory::bundled()?;
         let capture = context.retain_stdout()?;
+        let live_attach = session.state::<CoreState>().borrow().attach;
         let mut events = Vec::new();
         let mut count = 0usize;
         let mut classification_complete = true;
         let mut network = network_observation::NetworkObservation::default();
-        let stream = core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
-            classification_complete &= !event.classification_unqualified(&inventory);
-            if let Some(usage) = event.usage(&inventory)? {
-                usage.validate(&inventory)?;
-                network.observe(&usage);
-                count += 1;
-                if count <= 1024 {
-                    events.push((event.sequence, usage));
+        let stream = core_protocol::visit_with_losses(
+            std::io::BufReader::new(capture.reader()?),
+            live_attach,
+            |event| {
+                classification_complete &= !event.classification_unqualified(&inventory);
+                if let Some(usage) = event.usage(&inventory)? {
+                    usage.validate(&inventory)?;
+                    network.observe(&usage);
+                    count += 1;
+                    if count <= 1024 {
+                        events.push((event.sequence, usage));
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
+        let expected = session.measurement_target();
+        if stream.target.is_none_or(|receipt| {
+            Some(measurements::ProcessIdentity {
+                pid: receipt.pid,
+                start_time_ticks: receipt.start_ticks,
+            }) != expected
+                || receipt.attach != live_attach
+        }) {
+            return Err(
+                "Landlock raw target identity or capture mode differs from the requested target"
+                    .into(),
+            );
+        }
         capture.verify_stopped()?;
         let coverage = core_coverage(session, &inventory, &stream, classification_complete)?;
-        if !coverage.integrity.admission_precedes_execution
+        if (!coverage.integrity.admission_precedes_execution
+            && !session.state::<CoreState>().borrow().attach)
             || !coverage.integrity.root_clock_proven
             || coverage.hooks.iter().any(|hook| {
                 matches!(
@@ -452,6 +515,12 @@ impl CollectorAdapter for LandlockCoreCollector {
             .insert("landlock.captured_events".into(), stream.event_count as f64);
         let state = session.state::<CoreState>();
         let mut state = state.borrow_mut();
+        state.attach_integrity_failure = live_attach
+            && (stream.integrity.ring_buffer_drops != 0
+                || stream.integrity.correlation_overflows != 0
+                || stream.integrity.unmatched_entries != 0
+                || stream.integrity.lifecycle_gaps != 0
+                || stream.integrity.reader_truncations != 0);
         state.events = events;
         state.candidate_count = count;
         state.classification_complete = Some(classification_complete);
@@ -468,6 +537,12 @@ impl CollectorAdapter for LandlockCoreCollector {
         );
         document["coverage"]["terminal_ring_poll_zero"] =
             serde_json::json!(stream.integrity.terminal_ring_poll_zero);
+        document["raw_target"] = serde_json::json!(stream.target.map(|target| serde_json::json!({"pid":target.pid,"start_time_ticks":target.start_ticks,"attach":target.attach,"ticks_per_second":target.ticks_per_second})));
+        if live_attach {
+            document["live_attach_root"] = serde_json::json!(session.measurement_target());
+            document["coverage"]["live_attach_unmatched_return_accounting_qualified"] =
+                serde_json::json!(false);
+        }
         document["network_observation"] = network.receipt(&coverage);
         let should_page = many_events
             || match crate::evidence::json_bytes(&document) {
@@ -477,14 +552,17 @@ impl CollectorAdapter for LandlockCoreCollector {
             };
         if should_page {
             let mut writer = detail::PageWriter::candidates(&session.dir)?;
-            let replayed =
-                core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
+            let replayed = core_protocol::visit_with_losses(
+                std::io::BufReader::new(capture.reader()?),
+                live_attach,
+                |event| {
                     if let Some(usage) = event.usage(&inventory)? {
                         usage.validate(&inventory)?;
                         writer.push(candidate_event(event.sequence, &usage))?;
                     }
                     Ok(())
-                })?;
+                },
+            )?;
             capture.verify_stopped()?;
             if replayed != stream {
                 return Err("Landlock capture changed between validation passes".into());
@@ -493,9 +571,11 @@ impl CollectorAdapter for LandlockCoreCollector {
             document["candidate_interface_events"] = serde_json::json!([]);
         }
         let mut hooks = detail::PageWriter::hooks(&session.dir)?;
-        let replayed = core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
-            hooks.push(event.captured_detail(&inventory)?)
-        })?;
+        let replayed = core_protocol::visit_with_losses(
+            std::io::BufReader::new(capture.reader()?),
+            live_attach,
+            |event| hooks.push(event.captured_detail(&inventory)?),
+        )?;
         capture.verify_stopped()?;
         if replayed != stream {
             return Err("Landlock capture changed while publishing hook details".into());
@@ -509,6 +589,20 @@ impl CollectorAdapter for LandlockCoreCollector {
         state.capture_summary = Some(stream);
         measurements::write_json(&session.dir.join("landlock-analysis.json"), &document)?;
         Ok(data)
+    }
+    fn finish(&self, session: &mut measurements::Session) -> Result<(), String> {
+        if session
+            .state::<CoreState>()
+            .borrow()
+            .attach_integrity_failure
+        {
+            Err(
+                "Landlock live-attach capture recorded integrity losses; partial evidence retained"
+                    .into(),
+            )
+        } else {
+            Ok(())
+        }
     }
     fn invalidate_processed_capture(
         &self,
@@ -554,6 +648,7 @@ impl CollectorAdapter for LandlockCoreCollector {
             return Ok(None);
         };
         let inventory = inventory::Inventory::bundled()?;
+        let live_attach = state.attach;
         let capture = state.capture.as_ref().expect("checked capture");
         let mut pages = detail::PageWriter::turns(&session.dir)?;
         let mut operations = detail::PageWriter::operations(&session.dir)?;
@@ -563,8 +658,10 @@ impl CollectorAdapter for LandlockCoreCollector {
         let mut observed_turns = std::collections::BTreeSet::new();
         let mut first_summary = None;
         for is_assigned in [true, false] {
-            let summary =
-                core_protocol::visit(std::io::BufReader::new(capture.reader()?), |event| {
+            let summary = core_protocol::visit_with_losses(
+                std::io::BufReader::new(capture.reader()?),
+                live_attach,
+                |event| {
                     let Some(usage) = event.usage(&inventory)? else {
                         return Ok(());
                     };
@@ -599,7 +696,8 @@ impl CollectorAdapter for LandlockCoreCollector {
                         pages.push(serde_json::json!({"partition":"retained","event":value}))?;
                     }
                     Ok(())
-                })?;
+                },
+            )?;
             capture.verify_stopped()?;
             if state.capture_summary.as_ref() != Some(&summary) {
                 return Err("Landlock raw capture changed after collection".into());
@@ -1090,6 +1188,11 @@ impl measurements::Session {
         #[cfg(not(target_os = "linux"))]
         let (mut command, route) = self.collector_command("landlock-core")?;
         command.arg(&object).arg(pid.to_string());
+        if self.state::<CoreState>().borrow().attach {
+            command
+                .arg("--attach-existing")
+                .arg(target.start_time_ticks.to_string());
+        }
         let captures = [
             crate::evidence::Capture::create(&self.dir.join("landlock.stdout"))?,
             crate::evidence::Capture::create(&self.dir.join("landlock.stderr"))?,
@@ -1128,7 +1231,9 @@ impl measurements::Session {
             || collector.producer.poll(),
             &collector.captures[0],
             &collector.captures[1],
-            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(120),
+            target,
+            self.state::<CoreState>().borrow().attach,
         ) {
             return Err(collector.startup_failure(
                 format!("Landlock CO-RE collector did not become ready: {error}"),
@@ -1253,7 +1358,7 @@ fn core_coverage(
             unmatched_entries: Some(stream.integrity.unmatched_entries),
             lifecycle_gaps: Some(stream.integrity.lifecycle_gaps),
             reader_truncations: Some(stream.integrity.reader_truncations),
-            admission_precedes_execution: state.attached,
+            admission_precedes_execution: state.attached && !state.attach,
             root_clock_proven: state.clock.is_some(),
             reader_drained: false,
             classification_complete,
@@ -1619,6 +1724,8 @@ fn wait_for_core_ready(
     stdout: &crate::evidence::Capture,
     stderr: &crate::evidence::Capture,
     timeout: std::time::Duration,
+    target: measurements::ProcessIdentity,
+    attach: bool,
 ) -> Result<(), String> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -1632,6 +1739,13 @@ fn wait_for_core_ready(
         }
         let prefix = stdout.startup_bytes(4096)?;
         if core_protocol::startup_ready(&prefix)? {
+            let receipt = core_protocol::startup_target(&prefix)?;
+            if receipt.pid != target.pid
+                || receipt.start_ticks != target.start_time_ticks
+                || receipt.attach != attach
+            {
+                return Err("Landlock helper receipted a different target or capture mode".into());
+            }
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
@@ -1668,6 +1782,112 @@ fn hook_attachable(executable: &Path, hook: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod disabled_turn_tests {
     use super::*;
+
+    #[test]
+    fn standalone_adapter_normalizes_historical_sigio_display_only() {
+        use serde_json::json;
+
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "landlock-standalone-historical-sigio-",
+        )
+        .unwrap();
+        let frame = |kind: u16, sequence: u64, body: &[u8]| {
+            let mut bytes = Vec::new();
+            bytes.extend(0x4153_4c4cu32.to_le_bytes());
+            bytes.extend(1u16.to_le_bytes());
+            bytes.extend(kind.to_le_bytes());
+            bytes.extend(((32 + body.len()) as u32).to_le_bytes());
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(sequence.to_le_bytes());
+            bytes.extend(sequence.to_le_bytes());
+            bytes.extend(body);
+            bytes
+        };
+        let mut raw = frame(1, 1, &[]);
+        for id in 1..=33u16 {
+            let mut receipt = [0u8; 8];
+            receipt[..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            raw.extend(frame(4, u64::from(id) + 1, &receipt));
+        }
+        let mut body = [0u8; 80];
+        body[..2].copy_from_slice(&22u16.to_le_bytes());
+        body[4..8].copy_from_slice(&10u32.to_le_bytes());
+        body[8..12].copy_from_slice(&11u32.to_le_bytes());
+        body[16..24].copy_from_slice(&12u64.to_le_bytes());
+        body[24..32].copy_from_slice(&20u64.to_le_bytes());
+        body[32..40].copy_from_slice(&30u64.to_le_bytes());
+        body[40..42].copy_from_slice(&22u16.to_le_bytes());
+        body[48..56].copy_from_slice(&1u64.to_le_bytes());
+        body[56..64].copy_from_slice(&19u64.to_le_bytes());
+        raw.extend(frame(2, 35, &body));
+        raw.extend(frame(3, 36, &[0; 48]));
+        std::fs::write(root.join("landlock.stdout"), &raw).unwrap();
+
+        let inventory = inventory::Inventory::bundled().unwrap();
+        let event = core_protocol::decode(&raw).unwrap().events.remove(0);
+        let mut historical = event.captured_detail(&inventory).unwrap();
+        historical["classification"] = json!("exempt");
+        historical["classification_reason"] =
+            json!("asynchronous signal targets owner's own thread group");
+        historical["operation_attributes"] =
+            json!({"kind":"async-signal","owner_same_thread_group":true});
+        historical["source_context"] = json!({"kind":"registered-file-owner", "registered_kernel_ns":19,
+            "actor_is_owner_not_delivery_task":true});
+        let mut pages = detail::PageWriter::hooks(&root).unwrap();
+        pages.push(historical.clone()).unwrap();
+        let hooks = inventory
+            .declared_hooks()
+            .into_iter()
+            .map(|hook| json!({"hook":hook,"state":"attached"}))
+            .collect::<Vec<_>>();
+        let analysis = json!({"status":"observed-incomplete","captured_hook_events":1,
+            "captured_hook_event_pages":pages.finish().unwrap(),"candidate_interface_events":[],
+            "coverage":{"status":"observed-incomplete","requested_hooks":inventory.declared_hooks(),
+            "hooks":hooks,"complete_for_declared_surface":false,"complete_for_available_surface":false,
+            "integrity":{"ring_buffer_drops":0,"correlation_overflows":0,"unmatched_entries":0,
+            "lifecycle_gaps":0,"reader_truncations":0,"admission_precedes_execution":true,
+            "root_clock_proven":true,"reader_drained":true,"classification_complete":false}},
+            "unavailable_hooks":[]});
+        let page_path = root.join("landlock-hook-details/page-00001.json");
+        let retained_page = std::fs::read(&page_path).unwrap();
+        let original_analysis = analysis.clone();
+        let mut displayed = Vec::new();
+        CORE_ADAPTER
+            .standalone_events(&root, &analysis, &mut |event| {
+                displayed.push(event.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(displayed.len(), 1);
+        let event = &displayed[0];
+        assert_eq!(
+            CORE_ADAPTER.standalone_labels(event),
+            ("file_send_sigiotask", "unavailable")
+        );
+        assert_eq!(
+            event["classification_reason"],
+            "SIGIO classification is not qualified for this kernel"
+        );
+        assert_eq!(event["candidate_interfaces"], json!([]));
+        assert_eq!(event["source_context"]["kind"], "file-owner-setter");
+        assert_eq!(event["source_context"]["owner_identity"], "unknown");
+        assert_eq!(event["source_context"]["delivery_identity"], "unknown");
+        assert_eq!(
+            event["operation_attributes"]["setter_same_thread_group"],
+            true
+        );
+        assert!(
+            event["operation_attributes"]
+                .get("owner_same_thread_group")
+                .is_none()
+        );
+        assert_eq!(analysis, original_analysis);
+        assert_eq!(std::fs::read(&page_path).unwrap(), retained_page);
+        assert_eq!(std::fs::read(root.join("landlock.stdout")).unwrap(), raw);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn diagnostic_observed_source_reconciles_raw_and_rejects_tampering() {

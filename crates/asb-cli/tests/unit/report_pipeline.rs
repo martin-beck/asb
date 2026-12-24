@@ -266,10 +266,7 @@ fn turn_report_keeps_legacy_landlock_out_of_raw_turn_tables_and_charts() {
     assert!(html.contains("987654"));
     assert!(!html.contains("<td>1</td><td>987654</td>"));
     assert!(html.contains("<td>1</td><td>23</td>"));
-    let svg = fs::read_to_string(root.join("agent-turn-0.svg")).unwrap();
-    assert!(svg.contains("landlock.fixture_count"));
-    assert!(!svg.contains("987654"));
-    assert!(svg.contains("23"));
+    assert!(!root.join("agent-turn-0.svg").exists());
 }
 
 #[test]
@@ -701,6 +698,18 @@ fn failed_collector_takes_precedence_over_stale_analysis_in_summary() {
         assert_eq!(
             summary["benchmarks"][0]["apparmor_effective_qualification"]["status"],
             status
+        );
+        assert!(
+            summary["benchmarks"][0]["apparmor_effective_qualification"]["process_attribution"]
+                .as_str()
+                .unwrap()
+                .contains("unverified")
+        );
+        assert!(
+            summary["benchmarks"][0]["apparmor_effective_qualification"]["kernel_probe_losses"]
+                .as_str()
+                .unwrap()
+                .contains("not independently accounted")
         );
         let report_dir = fixture.0.join("results/sweep-comparison");
         let turn_report = fs::read_to_string(report_dir.join("agent-turn-report.html")).unwrap();

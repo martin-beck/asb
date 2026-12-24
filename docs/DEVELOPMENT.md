@@ -301,12 +301,13 @@ before child admission and timestamps that reservation before the map update;
 reservation or insertion failure remains fatal. The map lookup, comparison
 and delete are not atomic; same-tick reuse and exit/insert races are not
 proven impossible. These changes do not establish causal ownership.
-AppArmor also observes `sched_prepare_exec`: an admitted non-leader that
+AppArmor also observes `sched_prepare_exec`, or falls back to a kprobe on
+`begin_new_exec` when that tracepoint is absent: an admitted non-leader that
 reaches the kernel's exec point of no return records a lifecycle gap before
 its TID and start time can change. Admission slots are not migrated. A
 missing admission is not evidence that a task was outside the workload, and
 the observer does not repair other PID reuse or lookup/delete races. If the
-required tracepoint cannot attach, the collector remains unavailable.
+selected lifecycle probe cannot attach, the collector remains unavailable.
 `cargo test -p asb-cli --lib
 bpf_lifecycle_handlers_preserve_mismatched_admissions_and_order_forks` runs a
 deterministic host fixture against the actual handler bodies; it is not a BPF

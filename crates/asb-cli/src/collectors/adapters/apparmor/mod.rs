@@ -124,6 +124,18 @@ pub(crate) struct AppArmorCollector;
 pub(crate) static ADAPTER: AppArmorCollector = AppArmorCollector;
 const PROFILE: &str = "asb-observe-complain";
 const SHUTDOWN_SCOPE: &str = "Probes detach sequentially without a proven callback-quiescence barrier; observations at shutdown may be missing.";
+const EXEC_SCOPE_PARTIAL: &str = "Exec lifecycle ordering is unqualified on this kernel; observed lifecycle events do not prove complete process lineage.";
+const EXEC_SCOPE_REVIEWED: &str = "Pre-exec tracepoint observes admitted nonleader exec attempts; process lineage remains unproven.";
+const PROBE_LOSS_SCOPE_PARTIAL: &str = "Kernel kprobe and kretprobe misses are not independently accounted; zero transport losses do not establish complete capture or correct pairing.";
+const PROBE_LOSS_SCOPE_REVIEWED: &str = "Kernel probe misses and callback quiescence are not independently accounted; zero transport losses do not establish complete capture.";
+fn probe_mechanism(version: u16) -> Option<(&'static str, &'static str)> {
+    match version {
+        15 => Some(("sched_prepare_exec", "ordinary-kprobe")),
+        16 => Some(("begin_new_exec", "kprobe-multi")),
+        18 => Some(("begin_new_exec", "ordinary-kprobe")),
+        _ => None,
+    }
+}
 const QUOTA_ENV: &str = "ASB_APPARMOR_CAPTURE_MIB";
 const DEFAULT_QUOTA_MIB: u64 = 768;
 const MAX_QUOTA_MIB: u64 = 4096;
@@ -198,6 +210,8 @@ struct State {
     unchanged_profile: bool,
     profile_label: Option<String>,
     caller_profile_label: Option<String>,
+    attach: bool,
+    attach_integrity_losses: Option<[u64; 5]>,
     root_clock: Option<turns::KernelMonotonicClock>,
     turn_clock: Option<turns::KernelMonotonicClock>,
     events: Vec<protocol::Event>,
@@ -385,11 +399,7 @@ fn require_complain_profile(executable: &Path) -> Result<(), String> {
 }
 
 fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String> {
-    let active = std::fs::read_to_string("/sys/kernel/security/lsm")
-        .map_err(|error| format!("cannot qualify active LSMs: {error}; mount securityfs"))?;
-    if !active.trim().split(',').any(|lsm| lsm == "apparmor") {
-        return Err("enable the AppArmor LSM and mount securityfs".into());
-    }
+    crate::collectors::standalone_lsm("apparmor")?;
     if !Path::new("/sys/kernel/btf/vmlinux").is_file() {
         return Err("enable kernel BTF and mount sysfs".into());
     }
@@ -463,7 +473,7 @@ impl CollectorAdapter for AppArmorCollector {
         directory: &Path,
         analysis: &serde_json::Value,
         visit: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<serde_json::Value>, String> {
         detail::verify_report_with_analysis(
             directory,
             &analysis["complete_event_details"],
@@ -475,7 +485,12 @@ impl CollectorAdapter for AppArmorCollector {
                 visit(event)?;
             }
             Ok(())
-        })
+        })?;
+        Ok(Some(serde_json::json!({
+            "process_attribution": "Task admission and process ancestry are not independently verified. Missed lifecycle probes can omit events or associate observations with an incorrect process tree; process groupings are observed identities, not proof of ancestry.",
+            "probe_loss": analysis["coverage"]["probe_loss_scope"],
+            "exec_lifecycle": analysis["coverage"]["exec_lifecycle_scope"]
+        })))
     }
     fn standalone_labels<'a>(&self, event: &'a serde_json::Value) -> (&'a str, &'a str) {
         (
@@ -514,6 +529,66 @@ impl CollectorAdapter for AppArmorCollector {
             Ok(())
         })())
     }
+    fn standalone_features(
+        &self,
+        tools: Option<&Path>,
+        options: &crate::collectors::StandaloneOptions,
+    ) -> Vec<crate::collectors::StandaloneFeature> {
+        use crate::collectors::{self, StandaloneFeature};
+        let mut features = vec![
+            StandaloneFeature {
+                name: "AppArmor LSM",
+                result: collectors::standalone_lsm("apparmor"),
+                description: "Active AppArmor security module",
+            },
+            StandaloneFeature {
+                name: "AppArmor BTF",
+                result: collectors::standalone_btf(),
+                description: "Kernel type information for CO-RE probes",
+            },
+            StandaloneFeature {
+                name: "AppArmor helper",
+                result: collectors::standalone_tool(
+                    tools,
+                    "apparmor-core",
+                    "apparmor_core.bpf.o",
+                    crate::tools::apparmor_core::require_current_sources,
+                ),
+                description: "Current project helper and BPF object",
+            },
+            StandaloneFeature {
+                name: "AppArmor privilege",
+                result: collectors::standalone_privilege("apparmor-core"),
+                description: "Non-interactive helper privilege prerequisite",
+            },
+        ];
+        if options.apparmor_complain {
+            let result =
+                require_complain_profile(&measurements::resolve_executable(tools, "apparmor-core"))
+                    .and_then(|()| {
+                        let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
+                            .map_err(|error| {
+                                format!("cannot inspect current AppArmor label: {error}")
+                            })?;
+                        if matches!(
+                            label.trim(),
+                            "unconfined"
+                                | "unconfined (unconfined)"
+                                | "asb-observe-complain (complain)"
+                        ) {
+                            Ok(())
+                        } else {
+                            Err("refusing to replace an existing AppArmor profile".into())
+                        }
+                    });
+            features.push(StandaloneFeature {
+                name: "Complain profile",
+                result,
+                description: "Requested optional workload profile transition",
+            });
+        }
+        features
+    }
     fn must_run_during_execution(&self, _: &str) -> bool {
         true
     }
@@ -526,7 +601,7 @@ impl CollectorAdapter for AppArmorCollector {
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "apparmor-core <project-local CO-RE object> <verified agent root TGID>",
-            scope: "verified agent process tree",
+            scope: "observed admitted task contexts; process-tree completeness is unproven",
         }
     }
     fn default_enabled(&self) -> bool {
@@ -576,6 +651,7 @@ impl CollectorAdapter for AppArmorCollector {
         let mut state = State {
             prepared: true,
             enabled,
+            attach: context.standalone && context.standalone_options.attach,
             ..Default::default()
         };
         if enabled {
@@ -607,7 +683,9 @@ impl CollectorAdapter for AppArmorCollector {
                             .into(),
                     );
                 }
-            } else if !context.standalone_options.apparmor_complain {
+            } else if !context.standalone_options.apparmor_complain
+                && !context.standalone_options.attach
+            {
                 state.caller_profile_label =
                     Some(read_apparmor_label("/proc/self/attr/apparmor/current")?);
             }
@@ -671,14 +749,34 @@ impl CollectorAdapter for AppArmorCollector {
             )?;
             TurnCounter::new(clock, boundaries)
         });
-        let stream = protocol::decode_reader_with(context.stdout_reader()?, |id, start, end| {
-            if let Some(counter) = counter.as_mut() {
-                counter.observe(id, start, end)?;
-            }
-            Ok(())
-        })?;
+        let live_attach = session.state::<State>().borrow().attach;
+        let stream = protocol::decode_reader_with_losses(
+            context.stdout_reader()?,
+            live_attach,
+            |id, start, end| {
+                if let Some(counter) = counter.as_mut() {
+                    counter.observe(id, start, end)?;
+                }
+                Ok(())
+            },
+        )?;
         let state = session.state::<State>();
         let mut state = state.borrow_mut();
+        if stream.target.is_none_or(|receipt| {
+            Some(measurements::ProcessIdentity {
+                pid: receipt.pid,
+                start_time_ticks: receipt.start_ticks,
+            }) != state.root_identity
+                || receipt.attach != state.attach
+        }) {
+            return Err(
+                "AppArmor raw target identity or capture mode differs from the requested target"
+                    .into(),
+            );
+        }
+        if state.attach && stream.losses.iter().any(|count| *count != 0) {
+            state.attach_integrity_losses = Some(stream.losses);
+        }
         if !state.attached || state.root_clock.is_none() || !state.profile_verified {
             return Err("AppArmor admission, reference clock, or running complain-mode profile was not established".into());
         }
@@ -742,7 +840,7 @@ impl CollectorAdapter for AppArmorCollector {
             .values()
             .filter(|status| **status == 1)
             .count();
-        let partial = stream.version == 8;
+        let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18);
         state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
         if !partial && detail.manifest["audit_events"].as_u64() != Some(state.audit_events) {
             return Err(
@@ -779,18 +877,26 @@ impl CollectorAdapter for AppArmorCollector {
         measurements::write_json(
             &session.dir.join("apparmor-analysis.json"),
             &serde_json::json!({
-                "schema_version":1,"collector":"apparmor","status":if partial { "partial-hook-observations" } else if state.audit_events > stream.events.len() as u64 { "partial-audit-details" } else { "attached-symbol-observations" },
-                "scope":"calls executed by verified agent process tree","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
+                "schema_version":1,"collector":"apparmor","status":if state.attach { "incomplete-live-attach-observations" } else if partial { "partial-hook-observations" } else if state.audit_events > stream.events.len() as u64 { "partial-audit-details" } else { "attached-symbol-observations" },
+                "live_attach_root":if state.attach { state.root_identity } else { None },
+                "raw_target":stream.target.map(|target| serde_json::json!({"pid":target.pid,"start_time_ticks":target.start_ticks,"attach":target.attach,"ticks_per_second":target.ticks_per_second})),
+                "scope":"calls observed in admitted task contexts; process-tree attribution and completeness are unproven","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
                 "coverage":{"linux_release":std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_owned()),"inventory_release":"7.3.8","inventory_hooks":inventory.len(),
                     "lineage_receipt_version":1,
                     "lineage_root_identity_v1":state.root_identity,
                     "attached_hook_and_audit_receipts":attached,"hook_receipts":hook_receipts,"transport_losses":stream.losses,
                     "portability_scope":if partial { "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable." } else { "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven." },
+                    "exec_lifecycle_scope":if partial { EXEC_SCOPE_PARTIAL } else { EXEC_SCOPE_REVIEWED },
+                    "probe_loss_scope":if partial { PROBE_LOSS_SCOPE_PARTIAL } else { PROBE_LOSS_SCOPE_REVIEWED },
+                    "probe_mechanism":probe_mechanism(stream.version).map(|(exec, hooks)| serde_json::json!({"exec":exec,"hooks":hooks})),
                     "terminal_ring_poll_zero":stream.terminal_ring_poll_zero,
-                    "admission_precedes_execution":state.attached,"kernel_clock_proven":state.root_clock.is_some(),"reader_drained":false,
+                    "shutdown_residuals":stream.shutdown_residuals.map(|values| serde_json::json!({"inflight":values[0],"depths":values[1]})),
+                    "correlation_causes":stream.correlation_causes,
+                    "live_attach_unmatched_return_accounting_qualified":!state.attach,
+                    "admission_precedes_execution":state.attached && !state.attach,"kernel_clock_proven":state.root_clock.is_some(),"reader_drained":false,
                     "shutdown_scope":SHUTDOWN_SCOPE,
                     "active_lsm":"apparmor", "coverage_scope":"calls in admitted task context only; asynchronous object cleanup is not proven",
-                    "profile_scope":if state.unchanged_profile { "launcher label matched caller before target execution; Clog did not request a profile transition; target exec and later transitions are not continuously verified" } else { "agent root verified at launch only; later transitions and profile replacement are not continuously verified" },
+                    "profile_scope":if state.attach { "existing root label sampled during attachment; Clog did not request a profile transition; later transitions are not continuously verified" } else if state.unchanged_profile { "launcher label matched caller before target execution; Clog did not request a profile transition; target exec and later transitions are not continuously verified" } else { "agent root verified at launch only; later transitions and profile replacement are not continuously verified" },
                     "profile_mode":if state.unchanged_profile { "unchanged" } else { "complain" }, "initial_profile_label":state.profile_label,
                     "audit_subject":"simple readable subject labels are captured per audit attempt; configured profile mode is not effective global mode",
                     "audit_field_scope":"prefixes are bounded kernel strings; read_error_or_full_buffer cannot distinguish a read error, exact fit, or truncation; empty_or_unavailable and invalid_utf8 are not complete values",
@@ -807,6 +913,14 @@ impl CollectorAdapter for AppArmorCollector {
             }),
         )?;
         Ok(data)
+    }
+    fn finish(&self, session: &mut measurements::Session) -> Result<(), String> {
+        match session.state::<State>().borrow().attach_integrity_losses {
+            Some(losses) => Err(format!(
+                "AppArmor live-attach capture recorded integrity losses {losses:?}; partial evidence retained"
+            )),
+            None => Ok(()),
+        }
     }
     fn invalidate_processed_capture(
         &self,
@@ -835,7 +949,7 @@ impl CollectorAdapter for AppArmorCollector {
         let state = session.state::<State>();
         let state = state.borrow();
         turns::Source {
-            scope: "verified agent process tree, AppArmor function entry/exit".into(),
+            scope: "observed admitted task contexts, AppArmor function entry/exit; process-tree completeness is unproven".into(),
             source: "bounded CO-RE kprobe entry/return pairs with exact attachment receipts".into(),
             clock_domain: state.turn_clock.as_ref().map(|clock| clock.domain.clone()),
             intervals_observed: state.events.len(),
@@ -1017,6 +1131,19 @@ impl measurements::Session {
         Ok(())
     }
 
+    pub(crate) fn verify_apparmor_existing(&mut self, pid: u32) -> Result<(), String> {
+        if !self.state::<State>().borrow().enabled {
+            return Ok(());
+        }
+        let label = read_apparmor_label(&format!("/proc/{pid}/attr/apparmor/current"))?;
+        let state = self.state::<State>();
+        let mut state = state.borrow_mut();
+        state.profile_verified = true;
+        state.unchanged_profile = true;
+        state.profile_label = Some(label);
+        Ok(())
+    }
+
     fn attach_apparmor(&mut self, pid: u32) -> Result<(), String> {
         if !self.state::<State>().borrow().enabled {
             return Ok(());
@@ -1065,6 +1192,11 @@ impl measurements::Session {
         command.arg(&object).arg(pid.to_string());
         if self.state::<State>().borrow().unchanged_profile {
             command.arg("--unchanged-profile");
+        }
+        if self.state::<State>().borrow().attach {
+            command
+                .arg("--attach-existing")
+                .arg(target.start_time_ticks.to_string());
         }
         let captures = [
             crate::evidence::Capture::create(&self.dir.join("apparmor.stdout"))?,
@@ -1134,7 +1266,19 @@ impl measurements::Session {
                 }
             };
             match protocol::ready(&prefix) {
-                Ok(true) => break,
+                Ok(true) => {
+                    let receipt = protocol::ready_target(&prefix)?;
+                    if receipt.pid != target.pid
+                        || receipt.start_ticks != target.start_time_ticks
+                        || receipt.attach != self.state::<State>().borrow().attach
+                    {
+                        return Err(collector.startup_failure(
+                            "AppArmor helper receipted a different target or capture mode".into(),
+                            self._directory_owner.clone(),
+                        ));
+                    }
+                    break;
+                }
                 Err(error) => {
                     return Err(collector.startup_failure(error, self._directory_owner.clone()));
                 }
@@ -1167,7 +1311,8 @@ fn actor_identity(event: &protocol::Event) -> serde_json::Value {
 }
 
 type LineageOrigins = BTreeMap<(u32, u64, Option<u64>), Option<u64>>;
-const LINEAGE_NOTE: &str = "spawn-time lineage hint uses an observed root generation matched by PID and start ticks; same-tick reuse is not excluded and causal ownership is unknown";
+const LINEAGE_NOTE: &str = "spawn-time lineage is an unverified hint based on observed task generations; missed lifecycle probes can invalidate ancestry, same-tick reuse is not excluded, and causal ownership is unknown";
+const PREVIOUS_LINEAGE_NOTE: &str = "spawn-time lineage hint uses an observed root generation matched by PID and start ticks; same-tick reuse is not excluded and causal ownership is unknown";
 const LEGACY_LINEAGE_NOTE: &str =
     "spawn turn is evidence of process ancestry, not proof of causal ownership";
 

@@ -29,6 +29,8 @@ const BPF_SOURCE: &str =
     include_str!("../collectors/adapters/landlock_filesystem_diagnostic/core/landlock_core.bpf.c");
 const HELPER_SOURCE: &str =
     include_str!("../collectors/adapters/landlock_filesystem_diagnostic/core/landlock_core.c");
+const LIVE_ATTACH_SOURCE: &str = include_str!("../collectors/adapters/live_attach.h");
+const LIVE_THREAD_SOURCE: &str = include_str!("../collectors/adapters/live_thread.bpf.h");
 const BTF_HEADER_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -41,7 +43,12 @@ struct BuildReceipt {
 
 fn build_receipt(root: &Path) -> Result<BuildReceipt, String> {
     let mut digest = Sha256::new();
-    for source in [BPF_SOURCE, HELPER_SOURCE] {
+    for source in [
+        BPF_SOURCE,
+        HELPER_SOURCE,
+        LIVE_ATTACH_SOURCE,
+        LIVE_THREAD_SOURCE,
+    ] {
         digest.update((source.len() as u64).to_le_bytes());
         digest.update(source.as_bytes());
     }
@@ -60,6 +67,8 @@ pub(crate) fn require_current_sources(root: &Path) -> Result<(), String> {
     for (name, expected) in [
         ("landlock_core.bpf.c", BPF_SOURCE),
         ("landlock_core.c", HELPER_SOURCE),
+        ("live_attach.h", LIVE_ATTACH_SOURCE),
+        ("live_thread.bpf.h", LIVE_THREAD_SOURCE),
     ] {
         let actual = crate::compare::read_apparmor_evidence(
             &root.join("source"),
@@ -105,6 +114,9 @@ fn install(
     fs::create_dir_all(root.join("source")).map_err(crate::io_error)?;
     fs::write(root.join("source/landlock_core.bpf.c"), BPF_SOURCE).map_err(crate::io_error)?;
     fs::write(root.join("source/landlock_core.c"), HELPER_SOURCE).map_err(crate::io_error)?;
+    fs::write(root.join("source/live_attach.h"), LIVE_ATTACH_SOURCE).map_err(crate::io_error)?;
+    fs::write(root.join("source/live_thread.bpf.h"), LIVE_THREAD_SOURCE)
+        .map_err(crate::io_error)?;
     let owner = ProducerDirectory::open(root)?;
     let mut scope = owner.scope(context);
     let vmlinux = root.join("vmlinux.h");
@@ -180,6 +192,8 @@ fn install(
     for (name, label) in [
         ("source/landlock_core.bpf.c", "Landlock BPF source"),
         ("source/landlock_core.c", "Landlock helper source"),
+        ("source/live_attach.h", "shared live-attach source"),
+        ("source/live_thread.bpf.h", "shared live-thread BPF source"),
         ("vmlinux.h", "Landlock kernel header"),
         ("landlock_core.bpf.o", "Landlock BPF object"),
     ] {
@@ -267,6 +281,8 @@ mod tests {
         let binary = dir.join("landlock-core-test");
         let compiled = std::process::Command::new(cc)
             .args(["-O2", "-Wall", "-Wextra", "-Werror"])
+            .arg("-I")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/collectors/adapters"))
             .arg(source)
             .args(["-lbpf", "-lelf", "-lz", "-o"])
             .arg(&binary)
@@ -297,12 +313,25 @@ mod tests {
         assert!(super::require_current_sources(&root).is_err());
         fs::write(root.join("source/landlock_core.bpf.c"), super::BPF_SOURCE).unwrap();
         fs::write(root.join("source/landlock_core.c"), super::HELPER_SOURCE).unwrap();
+        fs::write(root.join("source/live_attach.h"), super::LIVE_ATTACH_SOURCE).unwrap();
+        fs::write(
+            root.join("source/live_thread.bpf.h"),
+            super::LIVE_THREAD_SOURCE,
+        )
+        .unwrap();
         let receipt = super::build_receipt(&root).unwrap();
         crate::evidence::write_json(&root.join("build-receipt.json"), &receipt).unwrap();
         assert!(super::require_current_sources(&root).is_ok());
+        fs::write(root.join("source/live_thread.bpf.h"), "outdated").unwrap();
+        assert!(super::require_current_sources(&root).is_err());
+        fs::write(
+            root.join("source/live_thread.bpf.h"),
+            super::LIVE_THREAD_SOURCE,
+        )
+        .unwrap();
         fs::write(
             root.join("source/landlock_core.c"),
-            super::HELPER_SOURCE.replace("#define VERSION 4U", "#define VERSION 3U"),
+            super::HELPER_SOURCE.replace("#define VERSION 5U", "#define VERSION 4U"),
         )
         .unwrap();
         assert!(

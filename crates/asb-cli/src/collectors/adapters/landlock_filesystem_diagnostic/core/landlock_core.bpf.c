@@ -10,6 +10,9 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 
+struct fown_struct___asb { struct file *file; } __attribute__((preserve_access_index));
+struct ns_common___asb { unsigned int ns_type; } __attribute__((preserve_access_index));
+
 #define MAX_DEPTH 8
 #define ROOT_SLOT 0
 #define OPERATION_NONE 0
@@ -137,6 +140,7 @@ struct boundary_marker { __u64 kind; __u64 sequence; };
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 20); } events SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct task_lifetime); } root_task SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct time_base); } time_base SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } live_attach SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct mmap_minimum); } mmap_minimum SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u32); __type(value, struct task_lifetime); } admitted_tasks SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 32768); __type(key, struct depth_key); __type(value, __u8); } depths SEC(".maps");
@@ -182,6 +186,11 @@ static __always_inline __u64 task_start_ticks(struct task_struct *task)
         + (BPF_CORE_READ(task, start_boottime) % 1000000000ULL) * base->ticks_per_second / 1000000000ULL;
 }
 
+#define ASB_LIVE_IDENTITY task_lifetime
+#define ASB_LIVE_TICKS(task) task_start_ticks(task)
+#define ASB_LIVE_FAILURE() lifecycle_failure(LIFECYCLE_IDENTITY_MISMATCH)
+#include "live_thread.bpf.h"
+
 static __always_inline int current_identity(struct task_lifetime *identity)
 {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
@@ -203,6 +212,8 @@ static __always_inline int admitted_current(struct task_lifetime *identity)
     struct task_lifetime *root;
     struct task_lifetime *admitted;
     admitted = bpf_map_lookup_elem(&admitted_tasks, &tid);
+    if (!admitted && promote_live_thread((void *)bpf_get_current_task_btf()))
+        admitted = bpf_map_lookup_elem(&admitted_tasks, &tid);
     if (!admitted)
         return 0;
     if (!current_identity(identity)) {
@@ -294,7 +305,9 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
     depth = bpf_map_lookup_elem(&depths, &depth_key);
     if (!depth || !*depth) {
         struct integrity *stats = receipt();
-        if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+        __u32 zero = 0;
+        __u64 *live = bpf_map_lookup_elem(&live_attach, &zero);
+        if (stats && (!live || !*live)) __sync_fetch_and_add(&stats->unmatched_entries, 1);
         return 0;
     }
     key.tid = depth_key.tid;
@@ -353,7 +366,7 @@ static __always_inline int enter_async_signal(struct task_struct *target,
     struct pending pending = {};
     struct file_owner *owner;
     __u32 active = 0, raced = 0;
-    struct file *file = fown ? BPF_CORE_READ(fown, file) : NULL;
+    struct file *file = fown ? BPF_CORE_READ((struct fown_struct___asb *)fown, file) : NULL;
     __u64 file_key = (__u64)file;
     __u64 delivery_ns = bpf_ktime_get_ns();
     __u8 *depth;
@@ -497,6 +510,7 @@ async_done:
 static __always_inline void release_task(struct task_struct *task)
 {
     __u32 tid = BPF_CORE_READ(task, pid);
+    mark_snapshot_exit(tid);
     __u32 tgid = BPF_CORE_READ(task, tgid);
     struct task_lifetime *identity = bpf_map_lookup_elem(&admitted_tasks, &tid);
     struct integrity *stats;
@@ -541,6 +555,7 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
     __u32 parent_tid = BPF_CORE_READ(parent, pid);
     __u32 child_tid = BPF_CORE_READ(child, pid);
     struct task_lifetime *identity = bpf_map_lookup_elem(&admitted_tasks, &parent_tid);
+    if (!identity && promote_live_thread(parent)) identity = bpf_map_lookup_elem(&admitted_tasks, &parent_tid);
     if (identity && child_tid) {
         if (identity->tgid != BPF_CORE_READ(parent, tgid) ||
             identity->start_ticks != task_start_ticks(parent)) {
@@ -562,6 +577,11 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
                 __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MISSING_START);
             }
         } else if (bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_NOEXIST)) {
+            __u32 zero = 0;
+            __u64 *live = bpf_map_lookup_elem(&live_attach, &zero);
+            struct task_lifetime *existing = bpf_map_lookup_elem(&admitted_tasks, &child_tid);
+            if (live && *live && existing && existing->tgid == child_identity.tgid &&
+                existing->start_ticks == child_identity.start_ticks) return 0;
             struct integrity *stats = receipt();
             if (stats) {
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
@@ -1138,7 +1158,7 @@ static __always_inline int enter_namespace_hook(__u16 hook_id, const struct ns_c
     if (!ns)
         return enter_hook(hook_id, OPERATION_NAMESPACE, 0, 0, 0, 0);
     return enter_hook(hook_id, OPERATION_NAMESPACE,
-                      BPF_CORE_READ(ns, ns_type), BPF_CORE_READ(ns, inum), 0, 0);
+                      BPF_CORE_READ((const struct ns_common___asb *)ns, ns_type), BPF_CORE_READ(ns, inum), 0, 0);
 }
 
 SEC("fentry/hook_namespace_init")
