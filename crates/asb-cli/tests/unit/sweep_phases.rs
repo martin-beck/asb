@@ -695,7 +695,13 @@ fn actual_sweeps_stop_after_presentation_failure_but_settle_groups_and_partial_r
         std::fs::write(&measurement, original).unwrap();
     }
     if case != "initial" && case != "json-final-seal" {
-        let inputs = read(root.join("sweep-results/.checkpoint/inputs.json"));
+        let input_path = root.join("sweep-results/.checkpoint/inputs.json");
+        assert!(
+            input_path.is_file(),
+            "{case}: input checkpoint missing; initial seal error: {:?}; sweep outcome: {diagnostic:?}",
+            crate::sweep::checkpoint::take_initial_seal_error()
+        );
+        let inputs = read(input_path);
         let status = inputs["status"]
             .as_str()
             .expect("input checkpoint status is a string");
@@ -705,7 +711,12 @@ fn actual_sweeps_stop_after_presentation_failure_but_settle_groups_and_partial_r
                 "parallel output-loss settlement must retain an explicit input status"
             );
         } else {
-            assert_eq!(status, "stable");
+            assert_eq!(
+                status,
+                "stable",
+                "{case}: checkpoint seal error: {:?}; sweep outcome: {diagnostic:?}",
+                crate::sweep::checkpoint::take_initial_seal_error()
+            );
         }
     }
     if case == "history" {

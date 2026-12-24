@@ -13,6 +13,18 @@ use std::time::Duration;
 use std::time::Instant;
 
 const HELPER: &str = include_str!("../../assets/benchmarks/asb_fingerprint.py");
+#[cfg(all(test, unix))]
+thread_local! {
+    static INITIAL_SEAL_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(all(test, unix))]
+fn capture_initial_seal_error(stage: &str, error: &Error) {
+    INITIAL_SEAL_ERROR.set(Some(format!("{stage}: {error}")));
+}
+#[cfg(all(test, unix))]
+pub(super) fn take_initial_seal_error() -> Option<String> {
+    INITIAL_SEAL_ERROR.take()
+}
 pub(super) mod campaigns;
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
 pub(super) mod completed;
@@ -416,7 +428,18 @@ impl Inputs {
         replay_sources: &[PathBuf],
         invocation_dir: &Path,
     ) -> Result<Self, Error> {
+        #[cfg(all(test, unix))]
+        let state = Self::build(parent, results, plan, mode, replay_sources, invocation_dir)
+            .inspect_err(|error| {
+                capture_initial_seal_error("build", error);
+            })?;
+        #[cfg(not(all(test, unix)))]
         let state = Self::build(parent, results, plan, mode, replay_sources, invocation_dir)?;
+        #[cfg(all(test, unix))]
+        state.publish("pending", None).inspect_err(|error| {
+            capture_initial_seal_error("publish", error);
+        })?;
+        #[cfg(not(all(test, unix)))]
         state.publish("pending", None)?;
         if plan.execution.is_some() {
             state.reserve_campaigns(results, plan)?;
@@ -764,6 +787,8 @@ impl Inputs {
                 Some(&after),
             ),
             Err(error) => {
+                #[cfg(all(test, unix))]
+                capture_initial_seal_error("final fingerprint", &error);
                 let _ = self.publish("unavailable", None);
                 Err(error)
             }
