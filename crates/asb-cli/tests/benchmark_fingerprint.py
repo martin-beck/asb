@@ -1,5 +1,7 @@
 """Credential-free content/consistency/resource tests of the fingerprint layer."""
+import errno
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
@@ -18,6 +21,276 @@ KEY = bytes(range(32))
 
 
 class FingerprintTests(unittest.TestCase):
+    def run_main(self, request):
+        output = io.StringIO()
+        stdin = type("Stdin", (), {"buffer": io.BytesIO(json.dumps(request).encode())})()
+        with patch.object(sys, "stdin", stdin), redirect_stdout(output):
+            self.assertEqual(fingerprint.main(), 0)
+        return output.getvalue()
+
+    def test_change_during_repeated_root_reports_current_original_index(self):
+        for direct in (False, True):
+            with self.subTest(direct=direct), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "SECRET_PATH"
+                path.write_text("SECRET_CONTENT")
+                roots = [{"name":name, "path":str(path), "direct_file":direct}
+                         for name in ("z_SECRET_NAME", "a_SECRET_NAME")]
+                request = {"key":KEY.hex(), "roots":roots, "context":"SECRET_CONTEXT"}
+                method = "file_contents" if direct else "path"
+                original = getattr(fingerprint.Snapshot, method)
+                calls = 0
+                def mutate_after_first(snapshot, *args, **kwargs):
+                    nonlocal calls
+                    value = original(snapshot, *args, **kwargs)
+                    calls += 1
+                    if calls == 1:
+                        path.write_text("SECRET_CHANGED_CONTENT")
+                    return value
+                with patch.object(fingerprint.Snapshot, method, mutate_after_first):
+                    output = self.run_main(request)
+                self.assertEqual(json.loads(output), {"schema_version":1, "error_code":"input_changed",
+                                                       "stage":"observe", "root_index":0})
+                for secret in ("SECRET", temporary, KEY.hex()):
+                    self.assertNotIn(secret, output)
+                self.assertLess(len(output), 128)
+
+    def test_final_check_reports_first_observing_original_index(self):
+        for direct in (False, True):
+            with self.subTest(direct=direct), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "SECRET_PATH"
+                path.write_text("SECRET_CONTENT")
+                roots = [{"name":name, "path":str(path), "direct_file":direct}
+                         for name in ("z_SECRET_NAME", "a_SECRET_NAME")]
+                request = {"key":KEY.hex(), "roots":roots}
+                method = "file_contents" if direct else "path"
+                original = getattr(fingerprint.Snapshot, method)
+                calls = 0
+                def mutate_after_second(snapshot, *args, **kwargs):
+                    nonlocal calls
+                    value = original(snapshot, *args, **kwargs)
+                    calls += 1
+                    if calls == 2:
+                        path.write_text("SECRET_CHANGED_CONTENT")
+                    return value
+                with patch.object(fingerprint.Snapshot, method, mutate_after_second):
+                    output = self.run_main(request)
+                self.assertEqual(json.loads(output), {"schema_version":1, "error_code":"input_changed",
+                                                       "stage":"final_check", "root_index":1})
+                for secret in ("SECRET", temporary, KEY.hex()):
+                    self.assertNotIn(secret, output)
+                self.assertLess(len(output), 128)
+
+    def test_input_changed_response_allowlists_stage_and_bounds_index(self):
+        for stage, index in (("open", 0), ("read", fingerprint.MAX_ROOTS - 1),
+                             ("SECRET_STAGE", 0), ("read", -1),
+                             ("read", fingerprint.MAX_ROOTS), ("read", True)):
+            with self.subTest(stage=stage, index=index):
+                error = fingerprint.InputChanged("input changed while reading", stage, index)
+                with patch.object(fingerprint, "fingerprint", side_effect=error):
+                    output = self.run_main({})
+                expected = {"schema_version":1, "error_code":"input_changed"}
+                if stage in ("open", "read") and type(index) is int and 0 <= index < fingerprint.MAX_ROOTS:
+                    expected.update(stage=stage, root_index=index)
+                self.assertEqual(json.loads(output), expected)
+                self.assertNotIn("SECRET", output)
+
+    def test_open_and_read_mutations_report_current_root(self):
+        for direct in (False, True):
+            for stage in ("open", "read"):
+                with self.subTest(direct=direct, stage=stage), tempfile.TemporaryDirectory() as temporary:
+                    path = Path(temporary) / "SECRET_PATH"
+                    path.write_text("SECRET_CONTENT")
+                    request = {"key":KEY.hex(), "roots":[
+                        {"name":"z_SECRET_NAME", "path":str(path), "direct_file":direct},
+                        {"name":"a_other", "path":str(Path(temporary) / "missing")},
+                    ]}
+                    original = os.fstat
+                    calls = 0
+                    def mutate_before_fstat(fd):
+                        nonlocal calls
+                        calls += 1
+                        if calls == (1 if stage == "open" else 2):
+                            path.write_text("SECRET_CHANGED_CONTENT")
+                        return original(fd)
+                    with patch.object(fingerprint.os, "fstat", mutate_before_fstat):
+                        output = self.run_main(request)
+                    self.assertEqual(json.loads(output), {"schema_version":1, "error_code":"input_changed",
+                                                           "stage":stage, "root_index":0})
+                    for secret in ("SECRET", temporary, KEY.hex()):
+                        self.assertNotIn(secret, output)
+
+    def test_removed_or_symlink_replaced_file_before_open(self):
+        for direct in (False, True):
+            for replacement in ("deleted", "symlink"):
+                with self.subTest(direct=direct, replacement=replacement), tempfile.TemporaryDirectory() as temporary:
+                    path = Path(temporary) / "SECRET_PATH"
+                    target = Path(temporary) / "SECRET_TARGET"
+                    path.write_text("SECRET_CONTENT")
+                    target.write_text("SECRET_REPLACEMENT")
+                    request = {"key":KEY.hex(), "roots":[
+                        {"name":"z_SECRET_NAME", "path":str(path), "direct_file":direct},
+                        {"name":"a_other", "path":str(Path(temporary) / "missing")},
+                    ]}
+                    original = fingerprint.Snapshot.open_file
+                    def replace_before_open(snapshot, opened_path, flags, before, follow):
+                        path.unlink()
+                        if replacement == "symlink":
+                            path.symlink_to(target)
+                        return original(snapshot, opened_path, flags, before, follow)
+                    with patch.object(fingerprint.Snapshot, "open_file", replace_before_open):
+                        output = self.run_main(request)
+                    self.assertEqual(json.loads(output), {"schema_version":1, "error_code":"input_changed",
+                                                           "stage":"open", "root_index":0})
+                    for secret in ("SECRET", temporary, KEY.hex()):
+                        self.assertNotIn(secret, output)
+
+    def test_direct_file_deleted_before_final_check(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "SECRET_PATH"
+            path.write_text("SECRET_CONTENT")
+            request = {"key":KEY.hex(), "roots":[
+                {"name":"z_SECRET_NAME", "path":str(path), "direct_file":True},
+                {"name":"a_SECRET_NAME", "path":str(path), "direct_file":True},
+            ]}
+            original = fingerprint.Snapshot.file_contents
+            calls = 0
+            def remove_after_second(snapshot, file_path):
+                nonlocal calls
+                value = original(snapshot, file_path)
+                calls += 1
+                if calls == 2:
+                    path.unlink()
+                return value
+            with patch.object(fingerprint.Snapshot, "file_contents", remove_after_second):
+                output = self.run_main(request)
+            self.assertEqual(json.loads(output), {"schema_version":1, "error_code":"input_changed",
+                                                   "stage":"final_check", "root_index":1})
+            for secret in ("SECRET", temporary, KEY.hex()):
+                self.assertNotIn(secret, output)
+
+    def test_unrelated_open_errors_keep_original_classification(self):
+        for direct in (False, True):
+            for error, code in ((PermissionError(errno.EACCES, "SECRET"), "permission_denied"),
+                                (OSError(errno.EIO, "SECRET"), "verification_failed")):
+                with self.subTest(direct=direct, code=code), tempfile.TemporaryDirectory() as temporary:
+                    path = Path(temporary) / "SECRET_PATH"
+                    path.write_text("SECRET_CONTENT")
+                    request = {"key":KEY.hex(), "roots":[{"name":"SECRET_NAME", "path":str(path),
+                                                            "direct_file":direct}]}
+                    with patch.object(fingerprint.os, "open", side_effect=error):
+                        output = self.run_main(request)
+                    self.assertEqual(json.loads(output), {"schema_version":1, "error_code":code})
+                    self.assertNotIn("SECRET", output)
+
+    def test_inconclusive_open_recheck_preserves_original_error(self):
+        for direct in (False, True):
+            with self.subTest(direct=direct), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "SECRET_PATH"
+                path.write_text("SECRET_CONTENT")
+                request = {"key":KEY.hex(), "roots":[{"name":"SECRET_NAME", "path":str(path),
+                                                        "direct_file":direct}]}
+                method = "stat" if direct else "lstat"
+                original = getattr(Path, method)
+                calls = 0
+                def fail_recheck(current, *args, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        raise OSError(errno.EIO, "SECRET_RECHECK")
+                    return original(current, *args, **kwargs)
+                with patch.object(fingerprint.os, "open", side_effect=PermissionError(errno.EACCES, "SECRET_OPEN")):
+                    with patch.object(Path, method, fail_recheck):
+                        output = self.run_main(request)
+                self.assertEqual(json.loads(output), {"schema_version":1, "error_code":"permission_denied"})
+                self.assertNotIn("SECRET", output)
+
+    def test_removed_directory_or_replaced_symlink_during_traversal(self):
+        for kind in ("directory", "symlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary) / "SECRET_ROOT"
+                root.mkdir()
+                path = root / "SECRET_PATH"
+                if kind == "directory":
+                    path.mkdir()
+                else:
+                    path.symlink_to("SECRET_TARGET")
+                request = {"key":KEY.hex(), "context":"SECRET_CONTEXT", "roots":[
+                    {"name":"z_SECRET_NAME", "path":str(root)},
+                    {"name":"a_other", "path":str(Path(temporary) / "missing")},
+                ]}
+                if kind == "directory":
+                    original = Path.iterdir
+                    def remove_then_iterdir(current):
+                        if current == path:
+                            current.rmdir()
+                        return original(current)
+                    operation = patch.object(Path, "iterdir", remove_then_iterdir)
+                else:
+                    original = os.readlink
+                    def replace_then_readlink(current, *args, **kwargs):
+                        if Path(current) == path:
+                            path.unlink()
+                            path.write_text("SECRET_REPLACEMENT")
+                        return original(current, *args, **kwargs)
+                    operation = patch.object(fingerprint.os, "readlink", replace_then_readlink)
+                with operation:
+                    output = self.run_main(request)
+                self.assertEqual(json.loads(output), {"schema_version":1, "error_code":"input_changed",
+                                                       "stage":"read", "root_index":0})
+                self.assertLess(len(output), 128)
+                for secret in ("SECRET", temporary, KEY.hex()):
+                    self.assertNotIn(secret, output)
+
+    def test_traversal_operation_errors_require_confirmed_change(self):
+        for kind in ("directory", "symlink"):
+            for error, code in ((PermissionError(errno.EACCES, "SECRET"), "permission_denied"),
+                                (OSError(errno.EIO, "SECRET"), "verification_failed")):
+                for recheck_fails in (False, True):
+                    with self.subTest(kind=kind, code=code, recheck_fails=recheck_fails), tempfile.TemporaryDirectory() as temporary:
+                        path = Path(temporary) / "SECRET_PATH"
+                        if kind == "directory":
+                            path.mkdir()
+                            operation = patch.object(Path, "iterdir", side_effect=error)
+                        else:
+                            path.symlink_to("SECRET_TARGET")
+                            operation = patch.object(fingerprint.os, "readlink", side_effect=error)
+                        request = {"key":KEY.hex(), "roots":[{"name":"SECRET_NAME", "path":str(path)}]}
+                        original = Path.lstat
+                        calls = 0
+                        def lstat(current, *args, **kwargs):
+                            nonlocal calls
+                            calls += 1
+                            if recheck_fails and calls == 2:
+                                raise OSError(errno.EIO, "SECRET_RECHECK")
+                            return original(current, *args, **kwargs)
+                        with operation, patch.object(Path, "lstat", lstat):
+                            output = self.run_main(request)
+                        self.assertEqual(json.loads(output), {"schema_version":1, "error_code":code})
+                        for secret in ("SECRET", temporary, KEY.hex()):
+                            self.assertNotIn(secret, output)
+
+    def test_malformed_request_cannot_supply_diagnostics(self):
+        for roots in ([{"name":"SECRET_NAME", "path":"\0SECRET_PATH"}],
+                      [{"name":"SECRET_NAME", "path":{}, "stage":"SECRET_STAGE", "root_index":1}],
+                      ["SECRET_ROOT"]):
+            with self.subTest(roots=roots):
+                output = self.run_main({"key":KEY.hex(), "roots":roots})
+                self.assertEqual(json.loads(output), {"schema_version":1, "error_code":"verification_failed"})
+                self.assertNotIn("SECRET", output)
+                self.assertNotIn(KEY.hex(), output)
+
+    def test_success_format_and_digest_are_independent_of_root_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "input"
+            path.write_text("contents")
+            roots = [{"name":name, "path":str(path)} for name in ("z", "a")]
+            first = fingerprint.Snapshot(KEY).seal(roots, {"context":"value"})
+            second = fingerprint.Snapshot(KEY).seal(list(reversed(roots)), {"context":"value"})
+            self.assertEqual(first, second)
+            self.assertEqual(set(first), {"schema_version", "digest", "bytes", "nodes"})
+            self.assertEqual(first["schema_version"], 1)
+            self.assertEqual(len(first["digest"]), 64)
+
     def test_full_manifest_root_population_fits_without_unbounding_the_helper(self):
         with tempfile.TemporaryDirectory() as temporary:
             missing = str(Path(temporary) / "not-installed")

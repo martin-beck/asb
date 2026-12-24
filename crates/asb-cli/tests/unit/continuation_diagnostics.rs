@@ -2,6 +2,73 @@ use super::*;
 use serde_json::Value;
 
 #[test]
+fn fingerprint_change_warning_emits_only_validated_diagnostics() {
+    let message = "fingerprint input changed during verification; root-index=7; root-category=runtime; stage=final_check; operation=initial-input-seal";
+    let warning = Warning::new(
+        Stage::InputInitial,
+        Path::new("scope"),
+        Path::new("output"),
+        &Error::Run(message.into()),
+    );
+    let mut output = Vec::new();
+    warning
+        .emit(true, &mut output, &Mutex::new(BTreeSet::new()))
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(
+        value["fingerprint_change"],
+        serde_json::json!({"root_index":7,"root_category":"runtime","stage":"final_check","operation":"initial-input-seal"})
+    );
+    let mut human = Vec::new();
+    warning
+        .emit(false, &mut human, &Mutex::new(BTreeSet::new()))
+        .unwrap();
+    assert!(
+        String::from_utf8(human)
+            .unwrap()
+            .contains("root index 7, category runtime, stage final_check")
+    );
+    let campaign = Error::Run("fingerprint input changed during verification; root-index=0; root-category=campaign-record; stage=read; operation=campaign-completion; configuration=2; slot=4".into());
+    let warning = Warning::new(
+        Stage::InputFinal,
+        Path::new("scope"),
+        Path::new("output"),
+        &campaign,
+    );
+    let mut output = Vec::new();
+    warning
+        .emit(true, &mut output, &Mutex::new(BTreeSet::new()))
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(value["fingerprint_change"]["configuration"], 2);
+    assert_eq!(value["fingerprint_change"]["slot"], 4);
+    for suffix in ["; SECRET", "; operation=SECRET", "; root-category=SECRET"] {
+        let error = Error::Run(format!("{message}{suffix}"));
+        let warning = Warning::new(
+            Stage::InputInitial,
+            Path::new("scope"),
+            Path::new("output"),
+            &error,
+        );
+        let mut output = Vec::new();
+        warning
+            .emit(true, &mut output, &Mutex::new(BTreeSet::new()))
+            .unwrap();
+        assert!(
+            !String::from_utf8(output.clone())
+                .unwrap()
+                .contains("SECRET")
+        );
+        assert!(
+            serde_json::from_slice::<Value>(&output)
+                .unwrap()
+                .get("fingerprint_change")
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn filesystem_and_verification_classes_are_specific_without_exposing_values() {
     for (text, expected) in [
         (
