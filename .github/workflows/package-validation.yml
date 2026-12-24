@@ -53,7 +53,7 @@ jobs:
           tar -xzf "$package" -C "$unpacked"
           manifest=$(find "$unpacked" -mindepth 2 -maxdepth 2 -name Cargo.toml -print -quit)
           test -n "$manifest"
-          cargo test --locked --manifest-path "$manifest"
+          cargo test --locked --manifest-path "$manifest" -- --test-threads=1
       - name: Install and smoke-test packaged crate
         shell: bash
         run: |
