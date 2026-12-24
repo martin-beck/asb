@@ -14,9 +14,13 @@
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <linux/bpf.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <dirent.h>
 
 #include "live_attach.h"
@@ -171,6 +175,69 @@ static int attach(struct bpf_object *obj, const char *name, struct bpf_link **li
     *link = bpf_program__attach(program);
     return libbpf_get_error(*link) ? -1 : 0;
 }
+static bool elapsed(const struct timespec *start, const struct timespec *now, time_t seconds)
+{
+    time_t delta = now->tv_sec - start->tv_sec;
+    return delta > seconds || (delta == seconds && now->tv_nsec >= start->tv_nsec);
+}
+static int wait_cleanup_child(pid_t child, int *status)
+{
+    struct timespec start, now, delay = { .tv_nsec = 10000000 };
+    bool clock_ok = !clock_gettime(CLOCK_MONOTONIC, &start);
+    while (clock_ok) {
+        pid_t waited = waitpid(child, status, WNOHANG);
+        if (waited == child) return 0;
+        if (waited < 0 && errno != EINTR) break;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) || elapsed(&start, &now, 15)) break;
+        nanosleep(&delay, NULL);
+    }
+    clock_ok = !clock_gettime(CLOCK_MONOTONIC, &start);
+    for (unsigned attempt = 0; clock_ok || attempt < 1000; attempt++) {
+        pid_t waited = waitpid(child, status, WNOHANG);
+        if (waited == child || (waited < 0 && errno != EINTR)) break;
+        /* An unreaped child cannot have its PID reused, including on EINTR. */
+        if (kill(child, SIGKILL) && errno != ESRCH) break;
+        if (clock_ok && (clock_gettime(CLOCK_MONOTONIC, &now) || elapsed(&start, &now, 5))) break;
+        nanosleep(&delay, NULL);
+    }
+    fprintf(stderr, "exit cleanup: child %ld timed out or could not be reaped\n", (long)child);
+    return -1;
+}
+static int child_exit_cleanup_test(int admitted, uint32_t parent, bool quiet)
+{
+    int channel[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, channel)) return -1;
+    pid_t owner = getpid();
+    pid_t child = fork();
+    if (child < 0) { close(channel[0]); close(channel[1]); return -1; }
+    if (!child) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != owner) _exit(1);
+        close(channel[1]);
+        char byte;
+        struct pollfd release = { .fd = channel[0], .events = POLLIN };
+        if (poll(&release, 1, 15000) != 1) _exit(1);
+        if (read(channel[0], &byte, 1) != 1) _exit(1);
+        if (quiet) usleep(100000);
+        _exit(0);
+    }
+    close(channel[0]);
+    struct lifetime observed = {};
+    uint32_t child_tid = (uint32_t)child;
+    uint64_t ticks = process_ticks(child_tid);
+    int result = 0;
+    if (!ticks || bpf_map_lookup_elem(admitted, &child_tid, &observed) ||
+        observed.tgid != child_tid || observed.ticks != ticks ||
+        send(channel[1], "x", 1, MSG_NOSIGNAL) != 1) result = -1;
+    close(channel[1]);
+    int status;
+    int waited = wait_cleanup_child(child, &status);
+    if (waited || !WIFEXITED(status) || WEXITSTATUS(status)) result = -1;
+    if (!waited && (!bpf_map_lookup_elem(admitted, &child_tid, &observed) || errno != ENOENT)) {
+        fprintf(stderr, "exit cleanup: parent=%u child=%u quiet=%u admission remained\n", parent, child_tid, quiet);
+        result = -1;
+    }
+    return result;
+}
 static uint64_t process_ticks(uint32_t pid)
 {
     char path[64], line[4096], *save = NULL;
@@ -225,8 +292,9 @@ int main(int argc, char **argv)
     struct bpf_link *lifecycle_exit = NULL;
     if (attach(obj, app ? "apparmor_task_exit" : "landlock_release_exit", &lifecycle_exit) ||
         watch_exit_test(obj, pid, ticks)) return 9;
-    bpf_link__destroy(lifecycle_exit); lifecycle_exit = NULL;
     if (attach(obj, app ? "apparmor_fork" : "landlock_admit_fork", &fork_link)) return 9;
+    if (child_exit_cleanup_test(admitted, pid, false) || child_exit_cleanup_test(admitted, pid, true)) return 9;
+    bpf_link__destroy(lifecycle_exit); lifecycle_exit = NULL;
     if (app) {
         struct bpf_program *enter = bpf_object__find_program_by_name(obj, "apparmor_enter");
         struct bpf_program *exit = bpf_object__find_program_by_name(obj, "apparmor_exit");
