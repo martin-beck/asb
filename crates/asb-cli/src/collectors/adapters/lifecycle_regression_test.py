@@ -26,7 +26,7 @@ landlock = (HERE / "landlock_filesystem_diagnostic/core/landlock_core.bpf.c").re
 fork = body(apparmor, "int BPF_PROG(apparmor_fork,")
 app_exit = body(apparmor, "int BPF_PROG(apparmor_task_exit,")
 app_settle = body(apparmor, "static __noinline void settle_task_hooks(")
-app_prepare = body(apparmor, "int BPF_PROG(apparmor_prepare_exec,")
+app_prepare = body(apparmor, "static __always_inline void check_prepare_exec(")
 land_exit = body(landlock, "static __always_inline void release_task(")
 land_fork = body(landlock, "int BPF_PROG(landlock_admit_fork,")
 land_current = body(landlock, "static __always_inline int admitted_current(")
@@ -65,7 +65,7 @@ static struct integrity integrity;
 static __u64 root_seen, clock_value, drops, gaps, unmatched_entries, live_attach_value;
 static __u32 app_depth;
 static int app_pending, app_depth_deleted;
-static int slot_tid, deleted, reserve_failure, update_failure, reserved, submitted, discarded;
+static int slot_tid, deleted, reserve_failure, update_failure, reserved, submitted, discarded, promoted;
 static bool for_landlock;
 static bool identity_available = true, root_available = true;
 #define ROOT_SLOT 0
@@ -122,7 +122,7 @@ static void bpf_ringbuf_discard(struct fork_event *event, int flags) {
 static __u64 bpf_ktime_get_ns(void) { return ++clock_value; }
 static __u64 bpf_get_current_pid_tgid(void) { return ((__u64)current.tgid << 32) | 9; }
 static void *bpf_get_current_task_btf(void) { return 0; }
-static int promote_live_thread(struct task_struct *task) { (void)task; return 0; }
+static int promote_live_thread(struct task_struct *task) { (void)task; return promoted; }
 static void mark_snapshot_exit(__u32 tid) { (void)tid; }
 static int current_identity(struct task_lifetime *identity) { *identity = current; return identity_available; }
 static void lifecycle_failure(__u64 cause) { integrity.lifecycle_gaps++; integrity.lifecycle_causes |= cause; }
@@ -135,7 +135,7 @@ static void settle_task_hooks(__u32 tid, __u64 start_ticks) { @APP_SETTLE@ }
 static int apparmor_exit(struct task_struct *task) { @APP_EXIT@ }
 #undef depth_key
 #undef pending_key
-static int apparmor_prepare(struct task_struct *task, struct linux_binprm *bprm) { @APP_PREPARE@ }
+static void apparmor_prepare(struct task_struct *task) { @APP_PREPARE@ }
 #undef lifecycle_gaps
 static void landlock_exit(struct task_struct *task) { @LAND_EXIT@ }
 static int landlock_fork(struct task_struct *parent, struct task_struct *child) { @LAND_FORK@ }
@@ -153,11 +153,12 @@ int main(void) {
     struct task_struct exec = { .pid = 9, .tgid = 9, .start_boottime = 10 };
     slot_tid = 11; app_slot = (struct lifetime){ .tgid = 9, .start_ticks = 20 };
     struct task_struct thread = { .pid = 11, .tgid = 9, .start_boottime = 20 };
-    assert(apparmor_prepare(&thread, 0) == 0 && gaps == 2 && slot_tid == 11);
+    apparmor_prepare(&thread); assert(gaps == 2 && slot_tid == 11);
     slot_tid = 9; app_slot = (struct lifetime){ .tgid = 9, .start_ticks = 10 };
-    assert(apparmor_prepare(&exec, 0) == 0 && gaps == 2 && slot_tid == 9);
+    apparmor_prepare(&exec); assert(gaps == 2 && slot_tid == 9);
     slot_tid = 12;
-    assert(apparmor_prepare(&thread, 0) == 0 && gaps == 2 && slot_tid == 12);
+    apparmor_prepare(&thread); assert(gaps == 2 && slot_tid == 12);
+    promoted = 1; apparmor_prepare(&thread); assert(gaps == 3 && slot_tid == 12); promoted = 0; gaps--;
     for_landlock = true; slot_tid = 9; land_slot = (struct task_lifetime){9, 11}; deleted = 0;
     landlock_exit(&old);
     assert(integrity.lifecycle_gaps == 1 && integrity.lifecycle_causes == 1 && deleted == 0);

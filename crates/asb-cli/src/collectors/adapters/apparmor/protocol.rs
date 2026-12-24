@@ -140,7 +140,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     }
     let version = number(prefix, 4, 2);
     if number(prefix, 0, 4) != 0x4153_4c4c
-        || !matches!(version, 4..=14)
+        || !matches!(version, 4..=16 | 18)
         || number(prefix, 6, 2) != 1
         || number(prefix, 8, 4) != (HEADER + if version >= 9 { 24 } else { 0 }) as u64
         || number(prefix, 12, 4) != 0
@@ -168,18 +168,20 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
             || number(frame, 16, 8) != (i + 2) as u64
             || number(frame, 24, 8) == 0
             || number(frame, HEADER, 2) != i as u64
-            || if matches!(version, 8 | 10 | 12 | 14) {
+            || if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18) {
                 !matches!(frame[HEADER + 2], 1..=3)
             } else {
                 frame[HEADER + 2] != 1
             }
-            || (matches!(version, 8 | 10 | 12 | 14) && i == 0 && frame[HEADER + 2] != 2)
+            || (matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18)
+                && i == 0
+                && frame[HEADER + 2] != 2)
             || frame[HEADER + 3..HEADER + 8] != [0; 5]
         {
             return Err(format!("AppArmor hook/audit receipt {i} is not attached"));
         }
     }
-    if matches!(version, 8 | 10 | 12 | 14)
+    if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18)
         && !(1..82).any(|i| prefix[ready_bytes + i * (HEADER + 8) + HEADER + 2] == 1)
     {
         return Err("no compatible AppArmor hooks were attached".into());
@@ -287,7 +289,7 @@ pub(super) fn decode_reader_events_with_losses(
                 (kind, length),
                 (1, 56) | (2, 128) | (2, 680) | (3, 96) | (4, 40) | (5, 88)
             ),
-            13..=14 => matches!(
+            13..=16 | 18 => matches!(
                 (kind, length),
                 (1, 56) | (2, 128) | (2, 680) | (3, 136) | (4, 40) | (5, 88)
             ),
@@ -326,12 +328,14 @@ pub(super) fn decode_reader_events_with_losses(
                 let id = number(body, 0, 2) as u16;
                 if id > HOOKS
                     || id as u64 != sequence - 2
-                    || if matches!(frame_version, 8 | 10 | 12 | 14) {
+                    || if matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18) {
                         !matches!(body[2], 1..=3)
                     } else {
                         body[2] != 1
                     }
-                    || (matches!(frame_version, 8 | 10 | 12 | 14) && id == 0 && body[2] != 2)
+                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18)
+                        && id == 0
+                        && body[2] != 2)
                     || body[3..8] != [0; 5]
                     || receipts.insert(id, body[2]).is_some()
                 {
@@ -350,14 +354,15 @@ pub(super) fn decode_reader_events_with_losses(
                     || (id == 0
                         && length
                             != match frame_version {
-                                6..=14 => 680,
+                                6..=16 | 18 => 680,
                                 5 => 672,
                                 _ => 664,
                             })
                     || (id != 0 && frame_version == 5 && length != 120)
                     || (id != 0 && frame_version >= 6 && length != 128)
                     || receipts.get(&id) != Some(&1)
-                    || (matches!(frame_version, 8 | 10 | 12 | 14) && (id == 0 || flags & 4 == 0))
+                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18)
+                        && (id == 0 || flags & 4 == 0))
                     || operation != u16::from(id == 0)
                     || flags & !63 != 0
                     || (id != 0 && flags & 51 != 0)
@@ -438,7 +443,7 @@ pub(super) fn decode_reader_events_with_losses(
                     exit_ns,
                     operation,
                     flags,
-                    unqualified_return: matches!(frame_version, 8 | 10 | 12 | 14),
+                    unqualified_return: matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18),
                     values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
                     audit_op,
                     audit_name,
@@ -486,8 +491,8 @@ pub(super) fn decode_reader_events_with_losses(
             3 if sequence > 83 && losses.is_none() => {
                 terminal_ring_poll_zero = match (frame_version, number(body, 40, 8)) {
                     (4..=6, 0) => None,
-                    (7..=14, 1) => Some(true),
-                    (7..=14, 2) => Some(false),
+                    (7..=16 | 18, 1) => Some(true),
+                    (7..=16 | 18, 2) => Some(false),
                     _ => return Err("invalid AppArmor terminal ring poll receipt".into()),
                 };
                 let counters: [u64; 5] = std::array::from_fn(|i| number(body, i * 8, 8));
@@ -534,7 +539,7 @@ pub(super) fn decode_reader_events_with_losses(
     }
     if receipts.len() != 82
         || losses.is_none()
-        || (matches!(version, Some(8 | 10 | 12 | 14))
+        || (matches!(version, Some(8 | 10 | 12 | 14 | 15 | 16 | 18))
             && !receipts.iter().any(|(id, status)| *id != 0 && *status == 1))
     {
         return Err("AppArmor stream lacks complete receipts/final integrity".into());
@@ -588,7 +593,7 @@ mod tests {
 
     #[test]
     fn target_receipt_is_required_and_round_trips() {
-        for version in [9, 10, 11, 12, 13, 14] {
+        for version in [9, 10, 11, 12, 13, 14, 15, 16, 18] {
             let mut identity = [0u8; 24];
             identity[0..4].copy_from_slice(&42u32.to_le_bytes());
             identity[4..8].copy_from_slice(&1u32.to_le_bytes());
@@ -598,7 +603,7 @@ mod tests {
             for id in 0..82u16 {
                 let mut receipt = [0u8; 8];
                 receipt[0..2].copy_from_slice(&id.to_le_bytes());
-                receipt[2] = if matches!(version, 10 | 12 | 14) && id == 0 {
+                receipt[2] = if matches!(version, 10 | 12 | 14 | 15 | 16 | 18) && id == 0 {
                     2
                 } else {
                     1

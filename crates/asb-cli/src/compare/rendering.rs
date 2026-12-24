@@ -1447,7 +1447,9 @@ pub(super) fn render(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         row["apparmor_effective_qualification"] = json!(usable_collector_document(&benchmark.collector_documents, "apparmor", "apparmor-analysis").map(|document| {
             let status = document["status"].as_str().filter(|value| matches!(*value, "failed" | "unavailable"))
                 .unwrap_or(if benchmark.collector_documents.contains_key("apparmor-complete-event-details") { "observed-incomplete" } else { "unavailable" });
-            json!({"status":status, "reason":if status == "observed-incomplete" {"shutdown callback quiescence has no independently verifiable witness"} else {"validated retained observation unavailable"}})
+            json!({"status":status, "reason":if status == "observed-incomplete" {"shutdown callback quiescence has no independently verifiable witness"} else {"validated retained observation unavailable"},
+                "process_attribution":"task admission and ancestry are unverified; missed lifecycle probes can omit or misattribute observations",
+                "kernel_probe_losses":"kernel probe misses are not independently accounted; zero transport losses do not establish completeness"})
         }));
         row["thinking_effort"] = serde_json::to_value(benchmark.thinking_effort)
             .expect("thinking effort serializes");
@@ -1632,9 +1634,9 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             || row.collector_documents.contains_key("landlock")
     });
     if has_landlock {
-        html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Landlock-restrictable interface usage</h1><p>Shutdown completeness is unproven for both collectors; counts describe retained observations only, and zero does not establish absence of activity. Process-tree-scoped kernel interface checks do not install a policy or claim a verdict or syscall success. AppArmor rule candidates are diagnostic suggestions.</p></header>");
+        html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Landlock-restrictable interface usage</h1><p>Shutdown completeness is unproven for both collectors; counts describe retained observations only, and zero does not establish absence of activity. Kernel interface checks do not install a policy or claim a verdict or syscall success. AppArmor task admission and ancestry are unverified; missed lifecycle probes can omit or misattribute observations. AppArmor rule candidates are diagnostic suggestions.</p></header>");
     } else {
-        html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>AppArmor interface usage</h1><p>Shutdown completeness is unproven; counts describe retained observations only, and zero does not establish absence of activity. Events and candidate rules are diagnostic evidence, not installed policy or enforcement verdicts.</p></header>");
+        html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>AppArmor interface usage</h1><p>Shutdown completeness is unproven; counts describe retained observations only, and zero does not establish absence of activity. Task admission and ancestry are unverified; missed lifecycle probes can omit or misattribute observations. Events and candidate rules are diagnostic evidence, not installed policy or enforcement verdicts.</p></header>");
     }
     for (row_index, row) in prepared.data.rows.iter().enumerate() {
         let turn_document = row.collector_documents.get("turn-measurements");

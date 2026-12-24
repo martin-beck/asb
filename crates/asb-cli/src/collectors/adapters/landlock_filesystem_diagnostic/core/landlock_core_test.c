@@ -84,6 +84,39 @@ static void check_start_ticks_parser(void) {
   assert(input && consume_start_ticks_stream(input, &ticks) == 0 && ticks == 12345);
 }
 
+static void check_kernel_field_capabilities(bool fields_present) {
+  struct btf *btf = btf__new_empty();
+  assert(btf && !libbpf_get_error(btf));
+  int sint = btf__add_int(btf, "int", 4, BTF_INT_SIGNED);
+  int ulong = btf__add_int(btf, "unsigned long", 8, 0);
+  assert(sint > 0 && ulong > 0);
+  int task = btf__add_struct(btf, "task_struct", 8);
+  int task_ptr = btf__add_ptr(btf, task);
+  int fown = btf__add_struct(btf, "fown_struct", 8);
+  assert(task > 0 && task_ptr > 0 && fown > 0);
+  if (fields_present) assert(btf__add_field(btf, "file", ulong, 0, 0) == 0);
+  int ns = btf__add_struct(btf, "ns_common", 8);
+  assert(ns > 0);
+  if (fields_present) assert(btf__add_field(btf, "ns_type", sint, 0, 0) == 0);
+  int proto = btf__add_func_proto(btf, sint);
+  assert(proto > 0);
+  const char *names[] = {"hook_file_set_fowner", "hook_file_free_security",
+    "hook_file_send_sigiotask", "hook_namespace_init", "hook_namespace_install"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    assert(btf__add_func(btf, names[i], BTF_FUNC_GLOBAL, proto) > 0);
+  int copy_proto = btf__add_func_proto(btf, sint);
+  assert(copy_proto > 0 && btf__add_func_param(btf, "flags", ulong) == 0 &&
+    btf__add_func_param(btf, "task", task_ptr) == 0 &&
+    btf__add_func(btf, "copy_namespaces", BTF_FUNC_GLOBAL, copy_proto) > 0);
+  struct hook_state states[HOOK_COUNT] = {};
+  assert(select_hook_capabilities(btf, states) == fields_present);
+  assert(states[21].status == (fields_present ? HOOK_ATTACHED : HOOK_UNSUPPORTED));
+  assert(states[31].status == (fields_present ? HOOK_ATTACHED : HOOK_UNSUPPORTED));
+  assert(states[32].status == (fields_present ? HOOK_ATTACHED : HOOK_UNSUPPORTED));
+  assert(states[31].fallback == (fields_present ? FALLBACK_NONE : FALLBACK_ATTACHED));
+  btf__free(btf);
+}
+
 static int results[8];
 static size_t count, cursor;
 static uint64_t clock_values[32];
@@ -299,6 +332,8 @@ static void check_collection(const int *values, size_t length, bool stop_at_end,
 }
 int main(void) {
   check_start_ticks_parser();
+  check_kernel_field_capabilities(false);
+  check_kernel_field_capabilities(true);
   check_exit_detach_timing();
   char stat_ok[] = "123 (task\nname) S 42 1 1 1 1 8 0 0 0 0 0 0 0 0 0 0 0 0 12345";
   char stat_exiting[] = "123 (task) S 42 1 1 1 1 12 0 0 0 0 0 0 0 0 0 0 0 0 12345";

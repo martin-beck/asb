@@ -25,7 +25,9 @@
  * failed). This is not a callback-quiescence or capture-completeness proof.
  * RECEIPT: hook_id u16, status u8 (1 attached, 2 missing, 3 attach failed,
  * 4 load rejected), five zero bytes. Exactly 82 receipts follow READY.
- * Version 8 permits missing or failed receipts for partial observations;
+ * Versions 8, 10, 12, 14-16 and 18 permit partial observations. Version 15
+ * records ordinary hook probes, 16 records begin_new_exec, and 18 records
+ * both fallbacks. Kernel probe misses remain unaccounted.
  * nonzero first-five integrity counters invalidate evidence, and the drain
  * outcome is checked separately.
  * All events are monotonic entry/return pairs; no audit text timestamps.
@@ -74,6 +76,7 @@ static bool live_attach_mode;
 static uint64_t sequence, reader_errors;
 static unsigned libbpf_lines, attach_error_reports;
 static uint16_t wire_version = 7;
+static bool ordinary_hook_probes;
 /* Keep event framing buffered to avoid a write syscall per ring callback. */
 static unsigned char output_buffer[256 * 1024];
 static int libbpf_message(enum libbpf_print_level level, const char *format, va_list args)
@@ -303,6 +306,7 @@ static bool supported_release(void)
     struct utsname host;
     return !uname(&host) && supported_release_name(host.release);
 }
+static int find_kernel_symbol(const char *path, const char *name, uint64_t *address);
 static void detach(struct instance *in)
 {
     while (in->count) bpf_link__destroy(in->links[--in->count]);
@@ -327,15 +331,38 @@ static int attach_trace(struct instance *in, const char *name)
     in->links[in->count++] = link;
     return 0;
 }
+static int attach_pre_exec_fallback(struct instance *in)
+{
+    uint64_t address = 0;
+    if (find_kernel_symbol("/proc/kallsyms", "begin_new_exec", &address)) {
+        fprintf(stderr, "apparmor-core: begin_new_exec address unavailable or ambiguous\n");
+        return -1;
+    }
+    struct bpf_program *prog = bpf_object__find_program_by_name(in->obj, "apparmor_prepare_exec_fallback");
+    if (!prog || in->count == MAX_LINKS) return -1;
+    struct bpf_link *link = bpf_program__attach_kprobe(prog, false, "begin_new_exec");
+    if (!link || libbpf_get_error(link)) {
+        failure("lifecycle attach begin_new_exec", link ? libbpf_get_error(link) : -errno);
+        return -1;
+    }
+    in->links[in->count++] = link;
+    return 0;
+}
 static int attach_symbol(struct instance *in, const char *program, const char *symbol, uint64_t cookie, bool retprobe)
 {
-    struct bpf_program *prog = bpf_object__find_program_by_name(in->obj, program);
+    bool ordinary = ordinary_hook_probes && (!strcmp(program, "apparmor_enter") || !strcmp(program, "apparmor_exit"));
+    const char *selected = ordinary ? (retprobe ? "apparmor_exit_single" : "apparmor_enter_single") : program;
+    struct bpf_program *prog = bpf_object__find_program_by_name(in->obj, selected);
     const char *syms[] = { symbol };
     __u64 cookies[] = { cookie };
     struct bpf_kprobe_multi_opts opts = { .sz = sizeof(opts), .syms = syms,
         .cookies = cookies, .cnt = 1, .retprobe = retprobe };
     if (!prog || in->count == MAX_LINKS) { fprintf(stderr, "apparmor-core: missing probe program or link capacity: %s\n", program); return -1; }
-    struct bpf_link *link = bpf_program__attach_kprobe_multi_opts(prog, NULL, &opts);
+    struct bpf_link *link;
+    if (ordinary) {
+        struct bpf_kprobe_opts single_opts = { .sz = sizeof(single_opts), .bpf_cookie = cookie, .retprobe = retprobe };
+        link = bpf_program__attach_kprobe_opts(prog, symbol, &single_opts);
+    } else link = bpf_program__attach_kprobe_multi_opts(prog, NULL, &opts);
     if (!link || libbpf_get_error(link)) {
         if (attach_error_reports++ < 5) {
             char stage[192];
@@ -398,7 +425,30 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
     status[0] = reviewed && btf__find_by_name_kind(btf, "common_lsm_audit", BTF_KIND_FUNC) >= 0 ? 1 : 2;
     for (size_t i = 0; i < APPARMOR_HOOK_COUNT; i++)
         status[i + 1] = btf__find_by_name_kind(btf, apparmor_hooks[i].function, BTF_KIND_FUNC) >= 0 ? 1 : 2;
+    int prepare_type = btf__find_by_name_kind(btf, "btf_trace_sched_prepare_exec", BTF_KIND_TYPEDEF);
+    if (prepare_type < 0 && prepare_type != -ENOENT) {
+        failure("lookup sched_prepare_exec BTF", prepare_type);
+        btf__free(btf); return -1;
+    }
+    bool prepare_fallback = prepare_type == -ENOENT;
     btf__free(btf);
+    /* Unreviewed kernels use ordinary probes; individual attach receipts
+     * establish which hooks actually support the required cookies. */
+    ordinary_hook_probes = !reviewed;
+    if (!reviewed) {
+        int cookie = libbpf_probe_bpf_helper(BPF_PROG_TYPE_KPROBE, BPF_FUNC_get_attach_cookie, NULL);
+        if (cookie != 1) {
+            fprintf(stderr, "apparmor-core: ordinary hook probes require BPF attach-cookie support (probe result %d)\n", cookie);
+            return -1;
+        }
+    }
+    /* Versions 16/18 are unqualified observations with the pre-exec fallback. */
+    if (!reviewed && prepare_fallback) wire_version = 16;
+    if (ordinary_hook_probes) wire_version = prepare_fallback ? 18 : 15;
+    if (prepare_fallback && reviewed) {
+        fprintf(stderr, "apparmor-core: reviewed-kernel pre-exec tracepoint is unavailable\n");
+        return -1;
+    }
     bool missing = false;
     for (size_t i = 0; i <= APPARMOR_HOOK_COUNT; i++) if (status[i] != 1) missing = true;
     if (missing && reviewed) {
@@ -411,6 +461,22 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         in->obj = NULL; mark(status, 1, 4); return -1;
     }
     struct bpf_program *boundary = bpf_object__find_program_by_name(in->obj, "apparmor_boundary_marker");
+    struct bpf_program *prepare = bpf_object__find_program_by_name(in->obj, "apparmor_prepare_exec");
+    struct bpf_program *fallback = bpf_object__find_program_by_name(in->obj, "apparmor_prepare_exec_fallback");
+    const char *hook_programs[] = { "apparmor_enter", "apparmor_exit", "apparmor_enter_single", "apparmor_exit_single" };
+    for (size_t i = 0; i < sizeof(hook_programs) / sizeof(hook_programs[0]); i++) {
+        struct bpf_program *hook = bpf_object__find_program_by_name(in->obj, hook_programs[i]);
+        bool selected = (i >= 2) == ordinary_hook_probes;
+        if (!hook || bpf_program__set_autoload(hook, selected)) {
+            fprintf(stderr, "apparmor-core: cannot select hook probe programs\n");
+            mark(status, 1, 4); return -1;
+        }
+    }
+    if (!prepare || !fallback || bpf_program__set_autoload(prepare, !prepare_fallback) ||
+        bpf_program__set_autoload(fallback, prepare_fallback)) {
+        fprintf(stderr, "apparmor-core: cannot select pre-exec lifecycle probe\n");
+        mark(status, 1, 4); return -1;
+    }
     if (!reviewed) {
         struct bpf_program *audit = bpf_object__find_program_by_name(in->obj, "apparmor_audit");
         struct bpf_program *audit_exit = bpf_object__find_program_by_name(in->obj, "apparmor_audit_exit");
@@ -439,10 +505,13 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         || map_update(in, "admitted_tasks", &root->tgid, root)) {
         mark(status, 1, 3); return -1;
     }
-    if (attach_trace(in, "apparmor_fork") || attach_trace(in, "apparmor_prepare_exec")
+    if (attach_trace(in, "apparmor_fork") ||
+        (prepare_fallback ? attach_pre_exec_fallback(in)
+                          : attach_trace(in, "apparmor_prepare_exec"))
         || attach_trace(in, "apparmor_task_exit")) {
         mark(status, 1, 3); return -1;
     }
+    if (prepare_fallback) fprintf(stderr, "apparmor-core: lifecycle pre-exec probe: begin_new_exec (unreviewed kernel)\n");
     if (live_attach_mode && seed_live_tasks(in->obj, root->tgid, root->start_ticks)) { mark(status, 1, 3); return -1; }
     if (reviewed && (attach_symbol(in, "apparmor_audit_exit", "common_lsm_audit", 0, true)
         || attach_symbol(in, "apparmor_audit", "common_lsm_audit", 0, false))) status[0] = 3;

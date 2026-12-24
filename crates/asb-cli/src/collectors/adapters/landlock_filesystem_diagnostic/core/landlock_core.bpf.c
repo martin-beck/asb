@@ -10,6 +10,9 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 
+struct fown_struct___asb { struct file *file; } __attribute__((preserve_access_index));
+struct ns_common___asb { unsigned int ns_type; } __attribute__((preserve_access_index));
+
 #define MAX_DEPTH 8
 #define ROOT_SLOT 0
 #define OPERATION_NONE 0
@@ -363,7 +366,7 @@ static __always_inline int enter_async_signal(struct task_struct *target,
     struct pending pending = {};
     struct file_owner *owner;
     __u32 active = 0, raced = 0;
-    struct file *file = fown ? BPF_CORE_READ(fown, file) : NULL;
+    struct file *file = fown ? BPF_CORE_READ((struct fown_struct___asb *)fown, file) : NULL;
     __u64 file_key = (__u64)file;
     __u64 delivery_ns = bpf_ktime_get_ns();
     __u8 *depth;
@@ -1155,7 +1158,7 @@ static __always_inline int enter_namespace_hook(__u16 hook_id, const struct ns_c
     if (!ns)
         return enter_hook(hook_id, OPERATION_NAMESPACE, 0, 0, 0, 0);
     return enter_hook(hook_id, OPERATION_NAMESPACE,
-                      BPF_CORE_READ(ns, ns_type), BPF_CORE_READ(ns, inum), 0, 0);
+                      BPF_CORE_READ((const struct ns_common___asb *)ns, ns_type), BPF_CORE_READ(ns, inum), 0, 0);
 }
 
 SEC("fentry/hook_namespace_init")

@@ -290,6 +290,17 @@ static uint64_t admitted_remainder(struct bpf_map *map, uint64_t *live) {
 static bool has_function(const struct btf *btf, const char *name) {
   return btf__find_by_name_kind(btf, name, BTF_KIND_FUNC) >= 0;
 }
+static bool has_struct_field(const struct btf *btf, const char *name, const char *field) {
+  int id = btf__find_by_name_kind(btf, name, BTF_KIND_STRUCT);
+  const struct btf_type *type = id < 0 ? NULL : btf__type_by_id(btf, (uint32_t)id);
+  if (!type || !btf_is_struct(type)) return false;
+  const struct btf_member *members = btf_members(type);
+  for (unsigned index = 0; index < btf_vlen(type); index++) {
+    const char *member_name = btf__name_by_offset(btf, members[index].name_off);
+    if (member_name && !strcmp(member_name, field)) return true;
+  }
+  return false;
+}
 static bool copy_namespaces_signature(const struct btf *btf) {
   int id = btf__find_by_name_kind(btf, "copy_namespaces", BTF_KIND_FUNC);
   const struct btf_type *fn = id < 0 ? NULL : btf__type_by_id(btf, (uint32_t)id);
@@ -312,6 +323,21 @@ static bool has_hook(const struct btf *btf, const char *name) {
   char target[128];
   snprintf(target, sizeof(target), "hook_%s", name);
   return has_function(btf, target);
+}
+static bool select_hook_capabilities(const struct btf *btf, struct hook_state states[HOOK_COUNT]) {
+  for (size_t index = 0; index < HOOK_COUNT; index++)
+    states[index].status = has_hook(btf, hooks[index].name) ? HOOK_ATTACHED : HOOK_UNSUPPORTED;
+  bool owner_tracking = has_hook(btf, "file_set_fowner") && has_hook(btf, "file_free_security") &&
+    has_struct_field(btf, "fown_struct", "file");
+  if (!owner_tracking) states[21].status = HOOK_UNSUPPORTED;
+  if (!has_struct_field(btf, "ns_common", "ns_type")) {
+    states[31].status = HOOK_UNSUPPORTED;
+    states[32].status = HOOK_UNSUPPORTED;
+  }
+  for (size_t index = 0; index < FALLBACK_COUNT; index++)
+    states[27 + index].fallback = states[27 + index].status == HOOK_UNSUPPORTED && has_function(btf, fallbacks[index]);
+  if (states[31].fallback && !copy_namespaces_signature(btf)) states[31].fallback = FALLBACK_NONE;
+  return owner_tracking;
 }
 static bool lifecycle_name(const char *name) {
   return !strcmp(name, "landlock_admit_fork") || !strcmp(name, "landlock_admit_exec") ||
@@ -425,17 +451,8 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   }
   struct btf *btf = btf__parse("/sys/kernel/btf/vmlinux", NULL);
   if (!btf || libbpf_get_error(btf)) return -1;
-  for (size_t index = 0; index < HOOK_COUNT; index++) {
-    states[index].status = has_hook(btf, hooks[index].name) ? HOOK_ATTACHED : HOOK_UNSUPPORTED;
-  }
-  for (size_t index = 0; index < FALLBACK_COUNT; index++)
-    states[27 + index].fallback = states[27 + index].status == HOOK_UNSUPPORTED && has_function(btf, fallbacks[index]);
-  if (states[31].fallback && !copy_namespaces_signature(btf)) states[31].fallback = FALLBACK_NONE;
-  bool owner_tracking = has_hook(btf, "file_set_fowner") && has_hook(btf, "file_free_security");
-  /* SIGIO provenance is part of hook_file_send_sigiotask evidence. Without
-   * both owner lifecycle hooks we must not certify a zero-use result. */
-  if (!owner_tracking)
-    states[21].status = HOOK_UNSUPPORTED;
+  /* SIGIO evidence requires owner lifecycle hooks and a recoverable file. */
+  bool owner_tracking = select_hook_capabilities(btf, states);
   btf__free(btf);
   unsigned available = 0;
   for (size_t index = 0; index < FALLBACK_COUNT; index++)

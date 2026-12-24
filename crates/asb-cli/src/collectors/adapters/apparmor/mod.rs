@@ -124,6 +124,18 @@ pub(crate) struct AppArmorCollector;
 pub(crate) static ADAPTER: AppArmorCollector = AppArmorCollector;
 const PROFILE: &str = "asb-observe-complain";
 const SHUTDOWN_SCOPE: &str = "Probes detach sequentially without a proven callback-quiescence barrier; observations at shutdown may be missing.";
+const EXEC_SCOPE_PARTIAL: &str = "Exec lifecycle ordering is unqualified on this kernel; observed lifecycle events do not prove complete process lineage.";
+const EXEC_SCOPE_REVIEWED: &str = "Pre-exec tracepoint observes admitted nonleader exec attempts; process lineage remains unproven.";
+const PROBE_LOSS_SCOPE_PARTIAL: &str = "Kernel kprobe and kretprobe misses are not independently accounted; zero transport losses do not establish complete capture or correct pairing.";
+const PROBE_LOSS_SCOPE_REVIEWED: &str = "Kernel probe misses and callback quiescence are not independently accounted; zero transport losses do not establish complete capture.";
+fn probe_mechanism(version: u16) -> Option<(&'static str, &'static str)> {
+    match version {
+        15 => Some(("sched_prepare_exec", "ordinary-kprobe")),
+        16 => Some(("begin_new_exec", "kprobe-multi")),
+        18 => Some(("begin_new_exec", "ordinary-kprobe")),
+        _ => None,
+    }
+}
 const QUOTA_ENV: &str = "ASB_APPARMOR_CAPTURE_MIB";
 const DEFAULT_QUOTA_MIB: u64 = 768;
 const MAX_QUOTA_MIB: u64 = 4096;
@@ -474,7 +486,11 @@ impl CollectorAdapter for AppArmorCollector {
             }
             Ok(())
         })?;
-        Ok(None)
+        Ok(Some(serde_json::json!({
+            "process_attribution": "Task admission and process ancestry are not independently verified. Missed lifecycle probes can omit events or associate observations with an incorrect process tree; process groupings are observed identities, not proof of ancestry.",
+            "probe_loss": analysis["coverage"]["probe_loss_scope"],
+            "exec_lifecycle": analysis["coverage"]["exec_lifecycle_scope"]
+        })))
     }
     fn standalone_labels<'a>(&self, event: &'a serde_json::Value) -> (&'a str, &'a str) {
         (
@@ -585,7 +601,7 @@ impl CollectorAdapter for AppArmorCollector {
     fn report_command(&self) -> ReportCommand {
         ReportCommand {
             invocation: "apparmor-core <project-local CO-RE object> <verified agent root TGID>",
-            scope: "verified agent process tree",
+            scope: "observed admitted task contexts; process-tree completeness is unproven",
         }
     }
     fn default_enabled(&self) -> bool {
@@ -824,7 +840,7 @@ impl CollectorAdapter for AppArmorCollector {
             .values()
             .filter(|status| **status == 1)
             .count();
-        let partial = matches!(stream.version, 8 | 10 | 12 | 14);
+        let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18);
         state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
         if !partial && detail.manifest["audit_events"].as_u64() != Some(state.audit_events) {
             return Err(
@@ -864,12 +880,15 @@ impl CollectorAdapter for AppArmorCollector {
                 "schema_version":1,"collector":"apparmor","status":if state.attach { "incomplete-live-attach-observations" } else if partial { "partial-hook-observations" } else if state.audit_events > stream.events.len() as u64 { "partial-audit-details" } else { "attached-symbol-observations" },
                 "live_attach_root":if state.attach { state.root_identity } else { None },
                 "raw_target":stream.target.map(|target| serde_json::json!({"pid":target.pid,"start_time_ticks":target.start_ticks,"attach":target.attach,"ticks_per_second":target.ticks_per_second})),
-                "scope":"calls executed by verified agent process tree","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
+                "scope":"calls observed in admitted task contexts; process-tree attribution and completeness are unproven","classification":"AppArmor function calls and audit attempts; no object-lifecycle or policy-rule completeness claim",
                 "coverage":{"linux_release":std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_owned()),"inventory_release":"7.3.8","inventory_hooks":inventory.len(),
                     "lineage_receipt_version":1,
                     "lineage_root_identity_v1":state.root_identity,
                     "attached_hook_and_audit_receipts":attached,"hook_receipts":hook_receipts,"transport_losses":stream.losses,
                     "portability_scope":if partial { "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable." } else { "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven." },
+                    "exec_lifecycle_scope":if partial { EXEC_SCOPE_PARTIAL } else { EXEC_SCOPE_REVIEWED },
+                    "probe_loss_scope":if partial { PROBE_LOSS_SCOPE_PARTIAL } else { PROBE_LOSS_SCOPE_REVIEWED },
+                    "probe_mechanism":probe_mechanism(stream.version).map(|(exec, hooks)| serde_json::json!({"exec":exec,"hooks":hooks})),
                     "terminal_ring_poll_zero":stream.terminal_ring_poll_zero,
                     "shutdown_residuals":stream.shutdown_residuals.map(|values| serde_json::json!({"inflight":values[0],"depths":values[1]})),
                     "correlation_causes":stream.correlation_causes,
@@ -930,7 +949,7 @@ impl CollectorAdapter for AppArmorCollector {
         let state = session.state::<State>();
         let state = state.borrow();
         turns::Source {
-            scope: "verified agent process tree, AppArmor function entry/exit".into(),
+            scope: "observed admitted task contexts, AppArmor function entry/exit; process-tree completeness is unproven".into(),
             source: "bounded CO-RE kprobe entry/return pairs with exact attachment receipts".into(),
             clock_domain: state.turn_clock.as_ref().map(|clock| clock.domain.clone()),
             intervals_observed: state.events.len(),
@@ -1292,7 +1311,8 @@ fn actor_identity(event: &protocol::Event) -> serde_json::Value {
 }
 
 type LineageOrigins = BTreeMap<(u32, u64, Option<u64>), Option<u64>>;
-const LINEAGE_NOTE: &str = "spawn-time lineage hint uses an observed root generation matched by PID and start ticks; same-tick reuse is not excluded and causal ownership is unknown";
+const LINEAGE_NOTE: &str = "spawn-time lineage is an unverified hint based on observed task generations; missed lifecycle probes can invalidate ancestry, same-tick reuse is not excluded, and causal ownership is unknown";
+const PREVIOUS_LINEAGE_NOTE: &str = "spawn-time lineage hint uses an observed root generation matched by PID and start ticks; same-tick reuse is not excluded and causal ownership is unknown";
 const LEGACY_LINEAGE_NOTE: &str =
     "spawn turn is evidence of process ancestry, not proof of causal ownership";
 

@@ -201,14 +201,14 @@ static __always_inline int leave(__u16 id, __s64 result, __u16 flags)
     else { __u32 previous = current - 1; if (bpf_map_update_elem(&depths, &key, &previous, BPF_EXIST)) CORRELATION_LOSS(depth_decrement); }
     return 0;
 }
-SEC("kprobe.multi") int apparmor_enter(struct pt_regs *ctx)
+static __always_inline int apparmor_hook_enter(struct pt_regs *ctx)
 {
     __u64 cookie = bpf_get_attach_cookie(ctx);
     if (cookie && cookie <= APPARMOR_HOOK_COUNT) return enter(cookie);
     return 0;
 }
 /* void functions have no return value: the generated bitmap marks them. */
-SEC("kretprobe.multi") int apparmor_exit(struct pt_regs *ctx)
+static __always_inline int apparmor_hook_exit(struct pt_regs *ctx)
 {
     __u64 cookie = bpf_get_attach_cookie(ctx);
     if (!cookie || cookie > APPARMOR_HOOK_COUNT) return 0;
@@ -220,6 +220,16 @@ SEC("kretprobe.multi") int apparmor_exit(struct pt_regs *ctx)
     __s64 result = (__s32)PT_REGS_RC(ctx);
     return leave(cookie, is_void ? 0 : result, is_void ? 4 : 0);
 }
+SEC("kprobe.multi") int apparmor_enter(struct pt_regs *ctx)
+{
+    return apparmor_hook_enter(ctx);
+}
+SEC("kretprobe.multi") int apparmor_exit(struct pt_regs *ctx)
+{
+    return apparmor_hook_exit(ctx);
+}
+SEC("kprobe") int apparmor_enter_single(struct pt_regs *ctx) { return apparmor_hook_enter(ctx); }
+SEC("kretprobe") int apparmor_exit_single(struct pt_regs *ctx) { return apparmor_hook_exit(ctx); }
 #ifndef ASB_NO_AUDIT
 /* FNV-1a over a complete, bounded kernel string; never emit a partial hash. */
 static __noinline __u64 hash_kernel(const char *text)
@@ -336,12 +346,22 @@ SEC("tp_btf/sched_process_fork") int BPF_PROG(apparmor_fork, struct task_struct 
     bpf_ringbuf_submit(event, 0);
     return 0;
 }
+static __always_inline void check_prepare_exec(struct task_struct *task)
+{
+    __u32 tid = BPF_CORE_READ(task, pid), tgid = BPF_CORE_READ(task, tgid);
+    /* Observe before de_thread changes identity; leave admission untouched. */
+    if (tid != tgid && (bpf_map_lookup_elem(&admitted_tasks, &tid) || promote_live_thread(task)))
+        LOSS(lifecycle_gaps);
+}
 SEC("tp_btf/sched_prepare_exec") int BPF_PROG(apparmor_prepare_exec, struct task_struct *task, struct linux_binprm *bprm)
 {
     (void)bprm;
-    __u32 tid = BPF_CORE_READ(task, pid), tgid = BPF_CORE_READ(task, tgid);
-    /* Observe before de_thread changes identity; leave admission untouched. */
-    if (tid != tgid && bpf_map_lookup_elem(&admitted_tasks, &tid)) LOSS(lifecycle_gaps);
+    check_prepare_exec(task);
+    return 0;
+}
+SEC("kprobe/begin_new_exec") int BPF_KPROBE(apparmor_prepare_exec_fallback)
+{
+    check_prepare_exec((struct task_struct *)bpf_get_current_task_btf());
     return 0;
 }
 static __noinline void settle_task_hooks(__u32 tid, __u64 start_ticks)

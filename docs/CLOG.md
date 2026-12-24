@@ -64,8 +64,15 @@ Linux 7.3.8 has a reviewed hook inventory and audit decoder. On other kernels,
 the helper attempts the available symbols from that inventory and reports the
 attachment status of each one. Such captures are partial: the inventory and
 hook signatures are not qualified, and hook return values and audit details
-are unavailable. Kernels missing required BPF, BTF, or tracing facilities may
-not support the helper at all. Both collectors need kernel BTF and noninteractive
+are unavailable. If the pre-exec tracepoint or multi-probe support is absent,
+the helper may use an ordinary `begin_new_exec` probe and ordinary hook probes.
+Their availability and exec ordering are kernel-dependent. Probe misses are
+not independently counted, and can omit events or make process ancestry
+incorrect even when transport-loss counters are zero. Process groupings are
+observations, not verified ancestry. Unreviewed kernels use ordinary hook
+probes and report attachment per hook; pre-exec tracepoint selection uses BTF as a compatibility hint and does not
+prove that it can load or attach. Kernels missing required BPF, BTF, attach-cookie, or tracing facilities
+may not support the helper at all. Both collectors need kernel BTF and noninteractive
 privilege for their helpers. `clog check` reports the first missing prerequisite
 in its collector summary as well as independent host prerequisite rows and
 enablement advice supplied by each collector. The current ASB privilege route

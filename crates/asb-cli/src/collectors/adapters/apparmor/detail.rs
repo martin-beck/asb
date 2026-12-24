@@ -104,7 +104,7 @@ fn verify_analysis_receipts(
     inventory: &[String],
     stream: &protocol::Stream,
 ) -> Result<(), String> {
-    let partial = matches!(stream.version, 8 | 10 | 12 | 14);
+    let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18);
     let modern = partial
         || ["portability_scope", "hook_receipts", "inventory_release"]
             .iter()
@@ -180,6 +180,34 @@ fn verify_analysis_receipts(
         "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven."
     };
     check(coverage, "portability_scope", json!(portability), modern)?;
+    let mechanism = super::probe_mechanism(stream.version)
+        .map(|(exec, hooks)| json!({"exec":exec,"hooks":hooks}));
+    check(
+        coverage,
+        "exec_lifecycle_scope",
+        json!(if partial {
+            super::EXEC_SCOPE_PARTIAL
+        } else {
+            super::EXEC_SCOPE_REVIEWED
+        }),
+        mechanism.is_some(),
+    )?;
+    check(
+        coverage,
+        "probe_loss_scope",
+        json!(if partial {
+            super::PROBE_LOSS_SCOPE_PARTIAL
+        } else {
+            super::PROBE_LOSS_SCOPE_REVIEWED
+        }),
+        mechanism.is_some(),
+    )?;
+    check(
+        coverage,
+        "probe_mechanism",
+        json!(mechanism),
+        mechanism.is_some(),
+    )?;
     let audit_count = stream.hook_counts.get(&0).copied().unwrap_or(0);
     let retained = stream.events.len();
     let availability = if partial {
@@ -957,8 +985,10 @@ fn reconcile_lineage_note(
     recorded: &serde_json::Map<String, Value>,
     expected: &mut std::collections::BTreeMap<String, Value>,
 ) {
-    if recorded.get("lineage_note") == Some(&json!(super::LEGACY_LINEAGE_NOTE)) {
-        expected.insert("lineage_note".into(), json!(super::LEGACY_LINEAGE_NOTE));
+    for note in [super::LEGACY_LINEAGE_NOTE, super::PREVIOUS_LINEAGE_NOTE] {
+        if recorded.get("lineage_note") == Some(&json!(note)) {
+            expected.insert("lineage_note".into(), json!(note));
+        }
     }
 }
 
@@ -1135,7 +1165,7 @@ pub(super) fn publish(
         "audit_attribution":{"inside":audit_counts[0],"crossing":audit_counts[1],"outside":audit_counts[2],"clock_unavailable":audit_counts[3]},
         "limitations":"Captured hook events only; temporal turn membership does not establish causal ownership, syscall outcomes, or complete policy requirements."
     });
-    if matches!(stream.version, 8 | 10 | 12 | 14) {
+    if matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18) {
         manifest.as_object_mut().unwrap().remove("audit_events");
         manifest
             .as_object_mut()
@@ -1418,13 +1448,18 @@ mod tests {
     }
 
     fn receipt_test_stream(version: u16) -> Vec<u8> {
-        let mut bytes = versioned_frame(version, 1, 1, &[]);
+        let partial = matches!(version, 8 | 15 | 16 | 18);
+        let mut target = [0u8; 24];
+        target[..4].copy_from_slice(&12u32.to_le_bytes());
+        target[8..16].copy_from_slice(&3u64.to_le_bytes());
+        target[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut bytes = versioned_frame(version, 1, 1, if version >= 9 { &target } else { &[] });
         for id in 0..82u16 {
             let mut receipt = [0u8; 8];
             receipt[..2].copy_from_slice(&id.to_le_bytes());
-            receipt[2] = if version == 8 && id == 2 {
+            receipt[2] = if partial && id == 2 {
                 3
-            } else if version == 8 && id != 1 {
+            } else if partial && id != 1 {
                 2
             } else {
                 1
@@ -1438,20 +1473,20 @@ mod tests {
         event[16..24].copy_from_slice(&3u64.to_le_bytes());
         event[24..32].copy_from_slice(&10u64.to_le_bytes());
         event[32..40].copy_from_slice(&11u64.to_le_bytes());
-        if version == 8 {
+        if partial {
             event[42..44].copy_from_slice(&4u16.to_le_bytes());
         }
         event[80..88].copy_from_slice(&123u64.to_le_bytes());
         event[88..96].copy_from_slice(&100u64.to_le_bytes());
         bytes.extend(versioned_frame(version, 2, 84, &event));
-        let mut terminal = [0u8; 48];
+        let mut terminal = vec![0u8; if version >= 13 { 104 } else { 48 }];
         terminal[40] = 1;
         bytes.extend(versioned_frame(version, 3, 85, &terminal));
         bytes
     }
 
     fn receipt_test_analysis(version: u16, inventory: &[String], manifest: &Value) -> Value {
-        let partial = version == 8;
+        let partial = matches!(version, 8 | 15 | 16 | 18);
         let receipts: Vec<_> = (0..82usize)
             .map(|id| {
                 json!({
@@ -1463,13 +1498,16 @@ mod tests {
             .collect();
         json!({
             "status": if partial { "partial-hook-observations" } else { "attached-symbol-observations" },
+            "raw_target": if version >= 9 { json!({"pid":12,"start_time_ticks":3,"attach":false,"ticks_per_second":100}) } else { Value::Null },
             "coverage": {
                 "lineage_receipt_version":1,
-                "lineage_root_identity_v1":null,
+                "lineage_root_identity_v1":if version >= 9 { json!({"pid":12,"start_time_ticks":3}) } else { Value::Null },
                 "hook_receipts":receipts,
                 "attached_hook_and_audit_receipts":if partial { 1 } else { 82 },
                 "inventory_hooks":inventory.len(),
                 "transport_losses":[0,0,0,0,0],
+                "shutdown_residuals":if version >= 11 { json!({"inflight":0,"depths":0}) } else { Value::Null },
+                "correlation_causes":if version >= 11 { json!([0,0,0,0,0]) } else { Value::Null },
                 "reader_drained":false,
                 "shutdown_scope":super::super::SHUTDOWN_SCOPE,
                 "terminal_ring_poll_zero":true,
@@ -1477,7 +1515,10 @@ mod tests {
                     "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable."
                 } else {
                     "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven."
-                }
+                },
+                "exec_lifecycle_scope":if partial { super::super::EXEC_SCOPE_PARTIAL } else { super::super::EXEC_SCOPE_REVIEWED },
+                "probe_loss_scope":if partial { super::super::PROBE_LOSS_SCOPE_PARTIAL } else { super::super::PROBE_LOSS_SCOPE_REVIEWED },
+                "probe_mechanism":super::super::probe_mechanism(version).map(|(exec, hooks)| json!({"exec":exec,"hooks":hooks}))
             },
             "complete_event_details":manifest,
             "captured_hook_events":1,
@@ -1883,7 +1924,7 @@ mod tests {
     #[test]
     fn report_reconciles_hook_receipts_and_qualifications() {
         let inventory = super::super::hooks().unwrap();
-        for version in [7, 8] {
+        for version in [7, 8, 15, 16, 18] {
             let root =
                 crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-receipts-")
                     .unwrap();
@@ -1895,6 +1936,20 @@ mod tests {
                 verify_report_with_analysis(&root, manifest, &inventory, Some(value))
             };
             verify(&analysis, &published.manifest).unwrap();
+            if version >= 15 {
+                for field in [
+                    "probe_mechanism",
+                    "exec_lifecycle_scope",
+                    "probe_loss_scope",
+                ] {
+                    let mut missing = analysis.clone();
+                    missing["coverage"].as_object_mut().unwrap().remove(field);
+                    assert!(verify(&missing, &published.manifest).is_err());
+                }
+                let mut forged = analysis.clone();
+                forged["coverage"]["probe_mechanism"]["hooks"] = json!("forged");
+                assert!(verify(&forged, &published.manifest).is_err());
+            }
 
             let mut tampered = Vec::new();
             let mut value = analysis.clone();
@@ -1911,6 +1966,8 @@ mod tests {
                 ("inventory_hooks", json!(1)),
                 ("transport_losses", json!([1, 0, 0, 0, 0])),
                 ("portability_scope", json!("reviewed and complete")),
+                ("exec_lifecycle_scope", json!("complete")),
+                ("probe_loss_scope", json!("no losses")),
                 ("reader_drained", json!(true)),
                 ("reader_drained", Value::Null),
                 ("shutdown_scope", json!("shutdown complete")),
@@ -1959,7 +2016,11 @@ mod tests {
             manifest["lineage_receipt_required"] = json!(2);
             assert!(verify(&analysis, &manifest).is_err());
             assert!(verify_report(&root, &manifest, &inventory).is_err());
-            verify_report(&root, &published.manifest, &inventory).unwrap();
+            if version < 9 {
+                verify_report(&root, &published.manifest, &inventory).unwrap();
+            } else {
+                assert!(verify_report(&root, &published.manifest, &inventory).is_err());
+            }
             if version == 8 {
                 let mut value = analysis.clone();
                 value["candidate_rules"] = json!([]);
@@ -1969,7 +2030,7 @@ mod tests {
                     manifest[field] = json!(0);
                     assert!(verify(&analysis, &manifest).is_err());
                 }
-            } else {
+            } else if version == 7 {
                 let mut manifest = published.manifest.clone();
                 manifest
                     .as_object_mut()
@@ -2165,7 +2226,7 @@ mod tests {
     fn standalone_events_verifies_raw_capture_and_analysis_before_visiting() {
         use crate::collectors::CollectorAdapter;
         let inventory = super::super::hooks().unwrap();
-        for version in [7, 8] {
+        for version in [7, 8, 15, 16, 18] {
             let root = crate::fixture_namespace::allocate(
                 &std::env::temp_dir(),
                 "apparmor-standalone-receipts-",
@@ -2176,12 +2237,18 @@ mod tests {
             let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
             let analysis = receipt_test_analysis(version, &inventory, &published.manifest);
             let mut count = 0;
-            super::super::ADAPTER
+            let qualification = super::super::ADAPTER
                 .standalone_events(&root, &analysis, &mut |_| {
                     count += 1;
                     Ok(())
                 })
                 .unwrap();
+            assert!(
+                qualification.unwrap()["process_attribution"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not independently verified")
+            );
             assert_eq!(count, 1);
             let mut forged = analysis.clone();
             forged["coverage"]["hook_receipts"][1]["state"] = json!("unavailable");

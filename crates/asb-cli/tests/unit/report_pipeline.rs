@@ -699,6 +699,18 @@ fn failed_collector_takes_precedence_over_stale_analysis_in_summary() {
             summary["benchmarks"][0]["apparmor_effective_qualification"]["status"],
             status
         );
+        assert!(
+            summary["benchmarks"][0]["apparmor_effective_qualification"]["process_attribution"]
+                .as_str()
+                .unwrap()
+                .contains("unverified")
+        );
+        assert!(
+            summary["benchmarks"][0]["apparmor_effective_qualification"]["kernel_probe_losses"]
+                .as_str()
+                .unwrap()
+                .contains("not independently accounted")
+        );
         let report_dir = fixture.0.join("results/sweep-comparison");
         let turn_report = fs::read_to_string(report_dir.join("agent-turn-report.html")).unwrap();
         assert!(turn_report.contains("stale data is not displayed"));
