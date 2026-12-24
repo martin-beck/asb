@@ -67,12 +67,14 @@ class IndependentTests(unittest.TestCase):
         self.sidecar.remove.assert_called_once_with(force=False)
         self.journal.declare.assert_called_once_with('containers',self.task.attempt+'-snapshot-custody')
 
-    def test_snapshot_processes_disable_python_bytecode_writes(self):
+    def test_snapshot_processes_start_with_isolated_python_environment(self):
         owner=self.start();owner.close()
         preparer=subject.subprocess.Popen.call_args_list[0].args[0]
         custody=self.client.containers.create.call_args.kwargs['command']
-        self.assertIn('PYTHONDONTWRITEBYTECODE=1',preparer)
-        self.assertIn('PYTHONDONTWRITEBYTECODE=1',custody)
+        for args,role in ((preparer,'prepare'),(custody,'custody')):
+            index=args.index('env')
+            self.assertEqual(args[index:index+9],['env','-i','PATH=/usr/sbin:/usr/bin:/sbin:/bin',self.tools['python3'],'-B','-S',
+                '/opt/asb-private/asb_snapshot_handoff.py','--role',role])
 
     def test_recording_rejects_uncaptured_state_before_custody_is_accepted(self):
         with patch.object(subject, 'capture_mutation_baseline', side_effect=subject.ExecutionError('outside its captured roots')):

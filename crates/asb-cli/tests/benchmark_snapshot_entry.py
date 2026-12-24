@@ -8,8 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT/'crates/asb-cli/assets/benchmarks'))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'assets/benchmarks'))
 from asb_snapshot_entry import transfer_entry, prepare_legacy_root, restore_legacy_root
 
 

@@ -7,11 +7,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[3]
-spec = importlib.util.spec_from_file_location('goose_native_build', ROOT / 'crates/asb-cli/assets/scripts/goose-native-build.py')
+CRATE = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('goose_native_build', CRATE / 'assets/scripts/goose-native-build.py')
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
-SCRATCH = ROOT / 'target/goose-native-build-tests'
+SCRATCH = CRATE / 'target/goose-native-build-tests'
 SCRATCH.mkdir(parents=True, exist_ok=True)
 
 

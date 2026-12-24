@@ -12,13 +12,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-ROOT=Path(__file__).resolve().parents[3]
-sys.path.insert(0,str(ROOT/'crates/asb-cli/assets/benchmarks'))
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'assets/benchmarks'))
 from asb_snapshot_workspace import (SnapshotWorkspace, configure_loop,
                                     has_typed_entry_layout, write_typed_entry_layout,
                                     reconcile_workload_entry_roots, reconcile_isolated_replay_roots)
 
-SCRATCH=ROOT/'target/snapshot-workspace-tests'
+SCRATCH=Path(os.environ.get('ASB_SNAPSHOT_TEST_SCRATCH', ROOT/'target/snapshot-workspace-tests'))
 SCRATCH.mkdir(parents=True,exist_ok=True)
 
 

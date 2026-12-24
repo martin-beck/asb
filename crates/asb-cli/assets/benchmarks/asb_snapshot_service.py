@@ -24,6 +24,7 @@ _MARKER = re.compile(rb'tool-(begin|end):([A-Za-z0-9_-]{1,80})(?::([0-9]+):([0-9
 # failure rather than an hours-long silent timeout.
 REPLAY_ORDER_WAIT_SECONDS = 30
 MAX_PROGRESS_BOUNDARIES = 4096
+_PRIVATE_PYTHON = '/opt/asb-private/tools/python3'
 
 
 def _replay_progress(position, phase, elapsed_ns=None):
@@ -199,6 +200,14 @@ def load_replay_boundaries(store):
     return expected
 
 
+def snapshot_python_command():
+    """Re-enter the private interpreter through its bundled loader when staged."""
+    executable = str(Path(sys.executable).absolute())
+    if executable == _PRIVATE_PYTHON + '/bin/python3':
+        return _PRIVATE_PYTHON + '/python3'
+    return sys.executable
+
+
 def export_snapshot_streams(store, destination, command, direct_send=False):
     """Export one baseline and incremental Btrfs streams to files."""
     store, destination = Path(store), Path(destination)
@@ -210,13 +219,14 @@ def export_snapshot_streams(store, destination, command, direct_send=False):
         for entry in entries:
             snapshot = store / entry['snapshot']
             stream = destination / (entry['snapshot'] + '.btrfs')
-            args = ([sys.executable, str(Path(__file__).with_name('asb_snapshot_send.py'))]
+            args = ([snapshot_python_command(), '-B', '-S', str(Path(__file__).with_name('asb_snapshot_send.py'))]
                     if direct_send else list(command) + ['send'])
             if previous is not None:
                 args += ['--parent' if direct_send else '-p', str(previous)]
             with stream.open('xb') as output:
+                options = {'env': {}} if direct_send else {}
                 subprocess.run(args + [str(snapshot)], check=True, stdin=subprocess.DEVNULL,
-                               stdout=output, stderr=subprocess.DEVNULL, timeout=300)
+                               stdout=output, stderr=subprocess.DEVNULL, timeout=300, **options)
             previous = snapshot
         for name in ('boundaries.jsonl', 'markers.jsonl'):
             shutil.copyfile(store/name, destination/name)

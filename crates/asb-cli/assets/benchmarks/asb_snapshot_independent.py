@@ -8,7 +8,7 @@ import tarfile
 import time
 
 from asb_execution import ExecutionError, verify_container_cpu_set
-from asb_snapshot_control import (capture_mutation_baseline, required_tools,
+from asb_snapshot_control import (SNAPSHOT_PATH, capture_mutation_baseline, required_tools,
                                   require_captured_container_state, require_runtime_identity,
                                   runtime_identity, _new_identity_witness, check_custody)
 from asb_resources import owned_resource
@@ -62,7 +62,7 @@ class IndependentSnapshot:
                 common += ['--extra-root',root]
             container = task.workspace.container
             self.preparer = subprocess.Popen(self.command+['exec','--user','0','-i',container.id,
-                'env','PYTHONDONTWRITEBYTECODE=1',tools['python3'],
+                'env','-i',SNAPSHOT_PATH,tools['python3'],'-B','-S',
                 '/opt/asb-private/asb_snapshot_handoff.py','--role','prepare',*common],
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log)
             if _line(self.preparer, deadline) != b'PREPARED\n':
@@ -85,7 +85,7 @@ class IndependentSnapshot:
             placement = {'cpuset_cpus': cpu_set} if cpu_set is not None else {}
             self.sidecar = task.client.containers.create(image, name=self.name, labels=labels,
                 entrypoint='/usr/bin/nsenter', command=['-t',str(pid),'-m','-r','--','env',
-                    'PYTHONDONTWRITEBYTECODE=1',tools['python3'],
+                    '-i',SNAPSHOT_PATH,tools['python3'],'-B','-S',
                     '/opt/asb-private/asb_snapshot_handoff.py','--role','custody','--verify-mount',*common],
                 stdin_open=True, tty=False, privileged=True, pid_mode='host', network_mode='none', **placement)
             self.process = subprocess.Popen(self.command+['start','--attach','--interactive',self.sidecar.id],

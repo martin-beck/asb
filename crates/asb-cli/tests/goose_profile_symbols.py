@@ -7,11 +7,11 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[3]
-spec = importlib.util.spec_from_file_location('goose_profile_symbols', ROOT / 'crates/asb-cli/assets/scripts/goose-profile-symbols.py')
+CRATE = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('goose_profile_symbols', CRATE / 'assets/scripts/goose-profile-symbols.py')
 symbols = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(symbols)
-SCRATCH = ROOT / 'target/goose-profile-symbol-tests'
+SCRATCH = CRATE / 'target/goose-profile-symbol-tests'
 SCRATCH.mkdir(parents=True, exist_ok=True)
 
 
