@@ -909,7 +909,7 @@ fn campaign_input_seals_stay_stable_after_record_publication_and_offline_replay(
             let output = sweep(&project, provider, &arguments);
             assert!(
                 output.status.success(),
-                "{}\n{}",
+                "mode={mode}, arguments={arguments:?}\n{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );

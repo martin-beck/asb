@@ -379,6 +379,13 @@ fn actual_sweeps_stop_after_presentation_failure_but_settle_groups_and_partial_r
             &mut Vec::new(),
         )
         .unwrap();
+        let seal = read(root.join("sweep-results/.checkpoint/inputs.json"));
+        assert_eq!(
+            seal["status"],
+            "stable",
+            "campaign-reconcile: first sweep left an unstable input seal; seal error: {:?}",
+            crate::sweep::checkpoint::take_initial_seal_error()
+        );
         let completed = root.join("sweep-results/.checkpoint/campaign-completed");
         assert_eq!(
             std::fs::read_dir(&completed)
