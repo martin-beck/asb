@@ -27,17 +27,28 @@ pub fn seed_collectors(root: &Path, tools_dir: &str) {
             ("bpftrace", "bpftrace"),
         ],
     );
+    // Python tools are normally installed in their own venv; setup must find
+    // this fallback without invoking the interpreter or package installer.
+    seed_executable(
+        &root
+            .join(tools_dir)
+            .join("agentsysperf/venv/bin/agentsysperf"),
+    );
 }
 
 fn seed_entries(root: &Path, tools_dir: &str, entries: &[(&str, &str)]) {
     for (id, executable) in entries {
         let path = root.join(tools_dir).join(id).join("bin").join(executable);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"fixture; never execute\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        seed_executable(&path);
+    }
+}
+
+fn seed_executable(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, b"fixture; never execute\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

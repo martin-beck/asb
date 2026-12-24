@@ -726,21 +726,26 @@ fn all_agents_providers_and_measures_generate_a_matrix_without_literal_all() {
         ("perfetto", "tracebox"),
         ("bpftrace", "bpftrace"),
     ]);
-    success(project.command(&[
-        "setup",
-        "--agent",
-        "all",
-        "--provider",
-        "all",
-        "--model",
-        "fixture",
-        "--workload",
-        "bug-fix",
-        "--measure",
-        "all",
-        "--output",
-        "all-selections.toml",
-    ]));
+    let offline_path = project.0.join("offline-bin");
+    std::fs::create_dir(&offline_path).unwrap();
+    success(project.command_with(
+        &[
+            "setup",
+            "--agent",
+            "all",
+            "--provider",
+            "all",
+            "--model",
+            "fixture",
+            "--workload",
+            "bug-fix",
+            "--measure",
+            "all",
+            "--output",
+            "all-selections.toml",
+        ],
+        &[("PATH", offline_path.to_str().unwrap())],
+    ));
     let configs = configurations(&project, "all-selections.toml");
     let agents = configs
         .iter()
@@ -766,7 +771,16 @@ fn all_agents_providers_and_measures_generate_a_matrix_without_literal_all() {
         let measures = config["measurements"]["collectors"].as_array().unwrap();
         assert!(measures.len() > 3);
         assert!(!measures.iter().any(|value| value.as_str() == Some("all")));
+        assert!(
+            measures
+                .iter()
+                .any(|value| value.as_str() == Some("agentsysperf:l1-resource"))
+        );
     }
+    assert!(
+        !project.0.join(".asb/install.log").exists(),
+        "setup must use the seeded tools without attempting installation"
+    );
     assert!(
         project.0.join("tools").exists(),
         "setup uses the project-local executable catalogue while publishing configurations"
