@@ -1101,6 +1101,7 @@ fn check_interrupted_continuation(source_kind: &str, measured: bool) {
     check_interrupted_generations(source_kind, measured, false);
 }
 
+#[allow(unsafe_code)]
 fn check_interrupted_generations(source_kind: &str, measured: bool, successive: bool) {
     use std::process::Stdio;
     let project = registered_project(4);
@@ -1177,6 +1178,7 @@ fn check_interrupted_generations(source_kind: &str, measured: bool, successive: 
             "--jobs",
             "1",
             "--json",
+            "--verbose",
         ]);
     if let Some(provider) = &provider {
         command
@@ -1207,17 +1209,66 @@ fn check_interrupted_generations(source_kind: &str, measured: bool, successive: 
     let mut source = Prelude::new(&mut child);
     let event = source.event(&mut child);
     assert_eq!(event["type"], "execution-plan", "{event}");
+    let started = std::time::Instant::now();
+    use std::os::fd::AsRawFd;
+    let stderr_fd = child.stderr.as_ref().unwrap().as_raw_fd();
+    // SAFETY: the live child pipe is owned until `wait_with_output` below.
+    let flags = unsafe { libc::fcntl(stderr_fd, libc::F_GETFL) };
+    assert!(flags >= 0);
+    // SAFETY: this changes only the status flags of the owned pipe.
+    assert!(unsafe { libc::fcntl(stderr_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
+    let mut diagnostic = Vec::new();
     // Wait until actual clients have started, not merely the execution-plan
     // prelude (ZIP selection or measured preflight may still emit output).
     let deadline = source.deadline;
     while !(1..=4).all(|replica| project.0.join(format!("barrier-1-{replica}")).exists()) {
-        if child.try_wait().unwrap().is_some() || std::time::Instant::now() >= deadline {
+        use std::io::Read;
+        let mut chunk = [0; 4096];
+        match child.stderr.as_mut().unwrap().read(&mut chunk) {
+            Ok(count) => {
+                let remaining = 65_536usize.saturating_sub(diagnostic.len());
+                diagnostic.extend_from_slice(&chunk[..count.min(remaining)]);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => panic!("fixture stderr read failed: {error}"),
+        }
+        let status = child.try_wait().unwrap();
+        if status.is_some() || std::time::Instant::now() >= deadline {
             let _ = child.kill();
             drop(source);
+            // SAFETY: the same owned pipe remains open until wait_with_output.
+            let _ = unsafe { libc::fcntl(stderr_fd, libc::F_SETFL, flags) };
             let output = child.wait_with_output().unwrap();
+            let remaining = 65_536usize.saturating_sub(diagnostic.len());
+            diagnostic.extend_from_slice(&output.stderr[..output.stderr.len().min(remaining)]);
+            let text = String::from_utf8_lossy(&diagnostic).to_ascii_lowercase();
+            let indicators = [
+                "tape proxy",
+                "readiness",
+                "timeout",
+                "timed out",
+                "spawn",
+                "permission",
+                "replica",
+                "collector",
+                "recording",
+                "capacity",
+            ]
+            .into_iter()
+            .filter(|word| text.contains(word))
+            .collect::<Vec<_>>();
+            let markers = (1..=4)
+                .map(|replica| project.0.join(format!("barrier-1-{replica}")).exists())
+                .collect::<Vec<_>>();
             panic!(
-                "clients never reached first batch: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "clients never reached first batch: elapsed={:?}, status={status:?}, \
+                 markers={markers:?}, stderr_bytes={}, indicators={indicators:?}",
+                started.elapsed(),
+                diagnostic.len()
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1230,6 +1281,8 @@ fn check_interrupted_generations(source_kind: &str, measured: bool, successive: 
         "continue owned clients",
     )
     .unwrap();
+    // SAFETY: the same owned pipe remains open until wait_with_output.
+    assert!(unsafe { libc::fcntl(stderr_fd, libc::F_SETFL, flags) } >= 0);
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
     let plan = PathBuf::from(event["path"].as_str().unwrap());
