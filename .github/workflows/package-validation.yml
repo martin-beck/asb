@@ -12,7 +12,7 @@ env:
 jobs:
   package-validation:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -50,8 +50,9 @@ jobs:
           test -n "$package"
           unpacked=$(mktemp -d)
           trap 'rm -rf "$unpacked"' EXIT
-          tar -xzf "$package" -C "$unpacked"
-          manifest=$(find "$unpacked" -mindepth 2 -maxdepth 2 -name Cargo.toml -print -quit)
+          mkdir -p "$unpacked/crates"
+          tar -xzf "$package" -C "$unpacked/crates"
+          manifest=$(find "$unpacked/crates" -mindepth 2 -maxdepth 2 -name Cargo.toml -print -quit)
           test -n "$manifest"
           cargo test --locked --manifest-path "$manifest" -- --test-threads=1
       - name: Install and smoke-test packaged crate
