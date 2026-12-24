@@ -7,8 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #ifndef ASB_FALLBACK_SELECTION_TEST
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -28,6 +30,8 @@
 #define FALLBACK_COUNT 5U
 #define MAX_LINKS (6U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
 #define DRAIN_BUDGET_NS (120ULL * 1000000000ULL)
+#define RING_MIN_BYTES (1U << 20)
+#define RING_PREFERRED_BYTES (1U << 25)
 
 /* Try every available subset in descending size, at most 32 object loads. */
 static unsigned fallback_candidates(unsigned available, unsigned size, unsigned previous) {
@@ -102,7 +106,9 @@ static const char *fallbacks[FALLBACK_COUNT] = {
 
 static volatile sig_atomic_t stop;
 static uint64_t sequence;
+#ifndef ASB_BOUNDARY_TEST
 static unsigned char output_buffer[256 * 1024];
+#endif
 
 static void halt(int ignored) { (void)ignored; stop = 1; }
 static uint64_t monotonic_ns(void) {
@@ -441,6 +447,58 @@ static void mark_unattached_fallbacks(struct hook_state states[HOOK_COUNT]) {
   for (size_t index = 0; index < FALLBACK_COUNT; index++)
     if (states[27 + index].fallback == FALLBACK_ATTACHED) states[27 + index].fallback = FALLBACK_ATTACH_FAILED;
 }
+static int create_event_ring(uint32_t bytes) {
+  union bpf_attr attr = {};
+  attr.map_type = BPF_MAP_TYPE_RINGBUF;
+  attr.max_entries = bytes;
+  memcpy(attr.map_name, "events", sizeof("events"));
+  return syscall(__NR_bpf, BPF_MAP_CREATE, &attr, sizeof(attr));
+}
+static void raise_memlock_soft_limit(void) {
+  struct rlimit limit;
+  struct rlimit unlimited = {RLIM_INFINITY, RLIM_INFINITY};
+  if (!setrlimit(RLIMIT_MEMLOCK, &unlimited)) return;
+  if (!getrlimit(RLIMIT_MEMLOCK, &limit) && limit.rlim_cur < limit.rlim_max) {
+    limit.rlim_cur = limit.rlim_max;
+    (void)setrlimit(RLIMIT_MEMLOCK, &limit);
+  }
+}
+static int prepare_event_ring(struct bpf_object *object, uint32_t bytes) {
+  struct bpf_map *map = bpf_object__find_map_by_name(object, "events");
+  if (!map || bpf_map__type(map) != BPF_MAP_TYPE_RINGBUF) return -1;
+  int fd = create_event_ring(bytes);
+  if (fd < 0) return -errno;
+  int result = bpf_map__reuse_fd(map, fd);
+  close(fd);
+  if (result) {
+    fprintf(stderr, "landlock-core: cannot adopt event ring: %s\n", strerror(-result));
+    return result;
+  }
+  return 0;
+}
+static bool ring_resource_error(int error, bool allocating) {
+  return error == -ENOMEM || error == -ENOSPC ||
+    (allocating && (error == -EPERM || error == -E2BIG));
+}
+static bool consume_reclamation_wait(unsigned *allocation_waits, unsigned *load_waits,
+                                     int error, bool allocating) {
+  unsigned *waits = allocating ? allocation_waits : load_waits;
+  if (!ring_resource_error(error, allocating) || *waits >= 3) return false;
+  ++*waits;
+  return true;
+}
+static bool advance_load_retry(unsigned available, unsigned *mask, unsigned *size,
+                               uint32_t *ring_bytes, int error, bool allocating) {
+  if (*ring_bytes > RING_MIN_BYTES && ring_resource_error(error, allocating)) {
+    *ring_bytes >>= 1;
+    return true;
+  }
+  unsigned next = fallback_next(available, *mask, size);
+  if (next == (1U << FALLBACK_COUNT)) return false;
+  *mask = next;
+  *ring_bytes = RING_PREFERRED_BYTES;
+  return true;
+}
 static int load(const char *path, const struct task_lifetime *root, const struct time_base *base,
   const struct mmap_minimum *minimum,
   struct reader *reader, struct hook_state states[HOOK_COUNT], struct instance *instance, bool boundary) {
@@ -458,6 +516,11 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   for (size_t index = 0; index < FALLBACK_COUNT; index++)
     if (states[27 + index].fallback == FALLBACK_ATTACHED) available |= 1U << index;
   unsigned mask = available;
+  uint32_t ring_bytes = RING_PREFERRED_BYTES;
+  raise_memlock_soft_limit();
+  unsigned allocation_waits = 0, load_waits = 0;
+  unsigned subset_waits = 0;
+  bool object_load_was_attempted = false;
   unsigned size = 0;
   for (unsigned bits = available; bits; bits >>= 1) size += bits & 1U;
   for (;;) {
@@ -473,12 +536,43 @@ static int load(const char *path, const struct task_lifetime *root, const struct
       mark_unattached_fallbacks(states);
       return -1;
     }
-    if (!configure_autoload(instance->object, states, owner_tracking, boundary) && !bpf_object__load(instance->object)) break;
+    int result = prepare_event_ring(instance->object, ring_bytes);
+    bool allocating = result != 0;
+    bool loaded = false;
+    if (!result) result = configure_autoload(instance->object, states, owner_tracking, boundary);
+    if (!result) {
+      object_load_was_attempted = true;
+      loaded = true;
+      result = bpf_object__load(instance->object);
+    }
+    if (!result) {
+      fprintf(stderr, "landlock-core: event ring capacity %u bytes\n", ring_bytes);
+      break;
+    }
     bpf_object__close(instance->object);
     instance->object = NULL;
-    unsigned next = fallback_next(available, mask, &size);
-    if (next == (1U << FALLBACK_COUNT)) { mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); mark_unattached_fallbacks(states); return -1; }
-    mask = next;
+    /* BPF object destruction can be deferred after close. Give reclamation a
+     * bounded opportunity before treating repeated allocation pressure as a
+     * reason to reduce capacity or reject the collector. */
+    if (consume_reclamation_wait(&allocation_waits, &load_waits, result, allocating)) {
+      usleep(100000);
+      continue;
+    }
+    if (allocating && ring_bytes == RING_MIN_BYTES && !object_load_was_attempted) {
+      fprintf(stderr, "landlock-core: event ring allocation failed at minimum capacity: %s\n", strerror(-result));
+      mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); mark_unattached_fallbacks(states); return -1;
+    }
+    unsigned previous_mask = mask;
+    uint32_t previous_ring_bytes = ring_bytes;
+    if (!advance_load_retry(available, &mask, &size, &ring_bytes, result, allocating)) {
+      mark_loaded_hooks(states, HOOK_VERIFIER_REJECTED); mark_unattached_fallbacks(states); return -1;
+    }
+    if (mask != previous_mask && subset_waits < (1U << FALLBACK_COUNT)) {
+      ++subset_waits;
+      usleep(100000);
+    }
+    if (loaded && mask == previous_mask && ring_bytes < previous_ring_bytes) usleep(100000);
+    if (ring_bytes == RING_PREFERRED_BYTES) object_load_was_attempted = false;
   }
   if (seed(instance->object, root, base, minimum)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1; }
   const char *lifecycle[] = { "landlock_admit_fork", "landlock_admit_exec", "landlock_release_exit" };

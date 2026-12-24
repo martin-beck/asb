@@ -213,10 +213,12 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
                 with self.assertRaises(ValueError):
                     validate_generic_fallbacks(altered)
 
-    def test_core_protocol_flushes_each_frame_for_a_waiting_parent(self):
+    def test_core_protocol_flushes_at_readiness_and_boundaries(self):
         document = (CORE.parent / "landlock_core.c").read_text()
-        self.assertIn("return fflush(stdout) == 0 ? 0 : -1;", document)
-        self.assertNotIn("if (emit(3, &total, sizeof(total))) goto fail;\n  fflush(stdout);", document)
+        self.assertIn("if (fflush(stdout)) goto fail;", document)
+        self.assertIn("if (fflush(stdout)) { reader->truncations++; break; }", document)
+        self.assertIn("if (!boundary_integrity_ok(instance, reader) || fflush(stdout)) return -1;", document)
+        self.assertIn("if (emit(3, &total, sizeof(total)) || fflush(stdout)) goto fail;", document)
 
     def test_owner_generation_guards_use_locked_updates_and_both_hook_boundaries(self):
         document = CORE.read_text()

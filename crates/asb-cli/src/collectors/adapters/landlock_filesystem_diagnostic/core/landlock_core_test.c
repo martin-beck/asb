@@ -16,6 +16,9 @@ static __u32 test_value_size(const struct bpf_map *);
 static int test_lookup(int, const void *, void *);
 static int test_next_key(int, const void *, void *);
 static int test_link_destroy(struct bpf_link *);
+static long test_syscall(long, ...);
+static enum bpf_map_type test_map_type(const struct bpf_map *);
+static int test_map_reuse(struct bpf_map *, int);
 #define ring_buffer__poll test_ring_buffer__poll
 #define bpf_object__find_map_by_name test_find_map
 #define bpf_map__fd test_map_fd
@@ -24,6 +27,9 @@ static int test_link_destroy(struct bpf_link *);
 #define bpf_map_lookup_elem test_lookup
 #define bpf_map_get_next_key test_next_key
 #define bpf_link__destroy test_link_destroy
+#define syscall test_syscall
+#define bpf_map__type test_map_type
+#define bpf_map__reuse_fd test_map_reuse
 #include "landlock_core.c"
 #undef clock_gettime
 #undef main
@@ -35,7 +41,11 @@ static int test_link_destroy(struct bpf_link *);
 #undef bpf_map_lookup_elem
 #undef bpf_map_get_next_key
 #undef bpf_link__destroy
+#undef syscall
+#undef bpf_map__type
+#undef bpf_map__reuse_fd
 #include <assert.h>
+#include <stdarg.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
@@ -209,12 +219,70 @@ static uint32_t fake_tid;
 static unsigned fake_residual_count;
 static bool fake_lookup_error;
 static bool fake_integrity_clean;
+static uint32_t ring_sizes[8], ring_accepted;
+static size_t ring_attempts;
+static int ring_error, ring_reuse_error;
 static struct task_lifetime fake_identity;
 static struct bpf_map *test_find_map(const struct bpf_object *obj, const char *name) {
   (void)obj;
   return (struct bpf_map *)(!strcmp(name, "admitted_tasks") ? &fake_admitted : &fake_map);
 }
 static int test_map_fd(const struct bpf_map *map) { (void)map; return 1; }
+static enum bpf_map_type test_map_type(const struct bpf_map *map) { (void)map; return BPF_MAP_TYPE_RINGBUF; }
+static long test_syscall(long number, ...) {
+  va_list args;
+  va_start(args, number);
+  int command = va_arg(args, int);
+  union bpf_attr *attr = va_arg(args, union bpf_attr *);
+  size_t size = va_arg(args, size_t);
+  va_end(args);
+  assert(number == __NR_bpf && command == BPF_MAP_CREATE && size == sizeof(*attr));
+  assert(attr->map_type == BPF_MAP_TYPE_RINGBUF && !strcmp((char *)attr->map_name, "events") &&
+    !attr->key_size && !attr->value_size);
+  uint32_t bytes = attr->max_entries;
+  assert(ring_attempts < sizeof(ring_sizes) / sizeof(ring_sizes[0]));
+  ring_sizes[ring_attempts++] = bytes;
+  if (bytes > ring_accepted || ring_error) { errno = ring_error ? ring_error : ENOMEM; return -1; }
+  return open("/dev/null", O_RDONLY);
+}
+static int test_map_reuse(struct bpf_map *map, int fd) {
+  assert(map == (struct bpf_map *)&fake_map && fcntl(fd, F_GETFD) >= 0);
+  return ring_reuse_error;
+}
+static void check_ring_capacity_fallback(void) {
+  struct bpf_object *object = (struct bpf_object *)&fake_map;
+  ring_attempts = 0; ring_accepted = RING_PREFERRED_BYTES; ring_error = 0; ring_reuse_error = 0;
+  assert(prepare_event_ring(object, RING_PREFERRED_BYTES) == 0 && ring_attempts == 1 && ring_sizes[0] == RING_PREFERRED_BYTES);
+  ring_attempts = 0; ring_accepted = RING_MIN_BYTES;
+  assert(prepare_event_ring(object, RING_PREFERRED_BYTES) == -ENOMEM && ring_attempts == 1);
+  assert(prepare_event_ring(object, RING_MIN_BYTES) == 0 && ring_attempts == 2 && ring_sizes[1] == RING_MIN_BYTES);
+  ring_attempts = 0; ring_error = EINVAL;
+  assert(prepare_event_ring(object, RING_PREFERRED_BYTES) == -EINVAL && ring_attempts == 1);
+  ring_attempts = 0; ring_error = 0; ring_accepted = RING_PREFERRED_BYTES; ring_reuse_error = -EINVAL;
+  assert(prepare_event_ring(object, RING_PREFERRED_BYTES) == -EINVAL && ring_attempts == 1);
+  assert(ring_resource_error(-ENOMEM, false) && ring_resource_error(-EPERM, true) &&
+    ring_resource_error(-E2BIG, true) && ring_resource_error(-ENOSPC, false) &&
+    !ring_resource_error(-EINVAL, true) && !ring_resource_error(-EPERM, false) &&
+    !ring_resource_error(-E2BIG, false));
+  unsigned mask = 1, size = 1;
+  uint32_t capacity = RING_PREFERRED_BYTES;
+  assert(advance_load_retry(1, &mask, &size, &capacity, -ENOMEM, false));
+  assert(mask == 1 && capacity == RING_PREFERRED_BYTES / 2);
+  for (unsigned i = 0; i < 4; i++) assert(advance_load_retry(1, &mask, &size, &capacity, -ENOMEM, false));
+  assert(mask == 1 && capacity == RING_MIN_BYTES);
+  assert(advance_load_retry(1, &mask, &size, &capacity, -E2BIG, false));
+  assert(mask == 0 && capacity == RING_PREFERRED_BYTES);
+  assert(!advance_load_retry(1, &mask, &size, &capacity, -EINVAL, false));
+  unsigned allocation_waits = 0, load_waits = 0;
+  for (unsigned i = 0; i < 3; i++)
+    assert(consume_reclamation_wait(&allocation_waits, &load_waits, -ENOMEM, true));
+  assert(!consume_reclamation_wait(&allocation_waits, &load_waits, -ENOMEM, true));
+  for (unsigned i = 0; i < 3; i++)
+    assert(consume_reclamation_wait(&allocation_waits, &load_waits, -ENOMEM, false));
+  assert(!consume_reclamation_wait(&allocation_waits, &load_waits, -ENOMEM, false));
+  assert(allocation_waits == 3 && load_waits == 3);
+  ring_reuse_error = 0;
+}
 static __u32 test_key_size(const struct bpf_map *map) { (void)map; return sizeof(uint32_t); }
 static __u32 test_value_size(const struct bpf_map *map) {
   return map == (struct bpf_map *)&fake_admitted ? sizeof(struct task_lifetime) : sizeof(struct bpf_integrity);
@@ -445,6 +513,7 @@ static void check_collection(const int *values, size_t length, bool stop_at_end,
 }
 int main(void) {
   check_buffered_transport();
+  check_ring_capacity_fallback();
   check_boundary_flush();
   check_poll_flush_failure();
   check_start_ticks_parser();

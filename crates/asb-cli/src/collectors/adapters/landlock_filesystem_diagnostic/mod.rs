@@ -1231,7 +1231,7 @@ impl measurements::Session {
             || collector.producer.poll(),
             &collector.captures[0],
             &collector.captures[1],
-            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(120),
             target,
             self.state::<CoreState>().borrow().attach,
         ) {
