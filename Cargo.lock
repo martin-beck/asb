@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "asb-cli"
-version = "0.2.51"
+version = "0.3.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "asb-replay-debug"
-version = "0.2.51"
+version = "0.3.0"
 dependencies = [
  "asb-cli",
  "clap",
