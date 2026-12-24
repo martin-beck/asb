@@ -115,6 +115,89 @@ fn safe_reason(error: &Error) -> &'static str {
 }
 
 #[derive(Serialize)]
+struct FingerprintChange {
+    root_index: usize,
+    root_category: &'static str,
+    stage: &'static str,
+    operation: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    configuration: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot: Option<u64>,
+}
+
+fn fingerprint_change(error: &Error) -> Option<FingerprintChange> {
+    let Error::Run(message) = error else {
+        return None;
+    };
+    let mut fields = message.split("; ");
+    if fields.next()? != "fingerprint input changed during verification" {
+        return None;
+    }
+    let index = fields.next()?.strip_prefix("root-index=")?;
+    let root_index = index.parse::<usize>().ok()?;
+    if root_index >= 100_000 || root_index.to_string() != index {
+        return None;
+    }
+    let category = fields.next()?.strip_prefix("root-category=")?;
+    let root_category = match category {
+        "executable" => "executable",
+        "runtime" => "runtime",
+        "project-python" => "project-python",
+        "project-tools" => "project-tools",
+        "project-workloads" => "project-workloads",
+        "project-other" => "project-other",
+        "campaign" => "campaign",
+        "campaign-record" => "campaign-record",
+        "campaign-generation" => "campaign-generation",
+        "campaign-output" => "campaign-output",
+        "campaign-evidence" => "campaign-evidence",
+        "other" => "other",
+        _ => return None,
+    };
+    let stage = match fields.next()?.strip_prefix("stage=")? {
+        "observe" => "observe",
+        "open" => "open",
+        "read" => "read",
+        "final_check" => "final_check",
+        _ => return None,
+    };
+    let operation = match fields.next() {
+        None => None,
+        Some("operation=initial-input-seal") => Some("initial-input-seal"),
+        Some("operation=final-input-seal") => Some("final-input-seal"),
+        Some("operation=campaign-reservation") => Some("campaign-reservation"),
+        Some("operation=campaign-completion") => Some("campaign-completion"),
+        _ => return None,
+    };
+    let (configuration, slot) = match fields.next() {
+        None => (None, None),
+        Some(field) if operation == Some("campaign-completion") => {
+            let raw_configuration = field.strip_prefix("configuration=")?;
+            let configuration = raw_configuration.parse::<usize>().ok()?;
+            let raw_slot = fields.next()?.strip_prefix("slot=")?;
+            let slot = raw_slot.parse::<u64>().ok()?;
+            if configuration.to_string() != raw_configuration || slot.to_string() != raw_slot {
+                return None;
+            }
+            (Some(configuration), Some(slot))
+        }
+        _ => return None,
+    };
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(FingerprintChange {
+        root_index,
+        root_category,
+        stage,
+        operation,
+        configuration,
+        slot,
+    })
+}
+
+#[derive(Serialize)]
 pub(crate) struct Warning {
     schema_version: u32,
     event: &'static str,
@@ -123,6 +206,8 @@ pub(crate) struct Warning {
     path: String,
     path_role: &'static str,
     reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint_change: Option<FingerprintChange>,
     remediation: &'static str,
     #[serde(skip)]
     identity: String,
@@ -140,6 +225,7 @@ impl Warning {
             path: path.to_string_lossy().into_owned(),
             path_role: "destination",
             reason: safe_reason(error),
+            fingerprint_change: fingerprint_change(error),
             remediation: "Preserve the existing results and repair the reported storage or evidence problem. Missing start records or seals may not be reconstructable. Do not rerun completed tasks to recreate evidence; inspect `asb sweep --help` for explicit continuation and reconciliation options.",
             identity: format!(
                 "continuation:{}:{}:{:016x}",
@@ -180,6 +266,24 @@ impl Warning {
                 format!(" at {}", self.path.escape_debug())
             };
             writeln!(output,"Warning: {} unavailable{}: {}. Existing grades are unchanged.\nNext: preserve results and repair this evidence; see `asb sweep --help` for reconciliation limits. Do not rerun completed tasks.",self.evidence,location,self.reason).map_err(io_error)?;
+            if let Some(detail) = &self.fingerprint_change {
+                writeln!(
+                    output,
+                    "Fingerprint diagnostic: root index {}, category {}, stage {}, operation {}.",
+                    detail.root_index,
+                    detail.root_category,
+                    detail.stage,
+                    detail.operation.unwrap_or("unknown")
+                )
+                .map_err(io_error)?;
+                if let (Some(configuration), Some(slot)) = (detail.configuration, detail.slot) {
+                    writeln!(
+                        output,
+                        "Campaign configuration {configuration}, slot {slot}."
+                    )
+                    .map_err(io_error)?;
+                }
+            }
         }
         // A failed writer must not suppress a later successfully delivered
         // diagnostic from another replica sharing this scope.

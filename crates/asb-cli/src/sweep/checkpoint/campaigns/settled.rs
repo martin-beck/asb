@@ -289,12 +289,15 @@ impl Inputs {
                     "newly admitted slot already has a receipt; explicit recovery is required",
                 ));
             }
-            let fingerprint = self.snapshotter.fingerprint(
-                &candidate.roots,
-                &self.campaign_completion_context(&candidate),
-                false,
-                &[],
-            )?;
+            let fingerprint = self
+                .snapshotter
+                .fingerprint(
+                    &candidate.roots,
+                    &self.campaign_completion_context(&candidate),
+                    false,
+                    &[],
+                )
+                .map_err(|error| campaign_fingerprint_error(error, &candidate))?;
             newly_completed.push((candidate, fingerprint));
         }
         for (candidate, fingerprint) in newly_completed {
@@ -640,12 +643,15 @@ impl Inputs {
         candidate: &Candidate,
         receipt: &Receipt,
     ) -> Result<(), Error> {
-        let actual = self.snapshotter.fingerprint(
-            &candidate.roots,
-            &self.campaign_completion_context(candidate),
-            false,
-            &[],
-        )?;
+        let actual = self
+            .snapshotter
+            .fingerprint(
+                &candidate.roots,
+                &self.campaign_completion_context(candidate),
+                false,
+                &[],
+            )
+            .map_err(|error| campaign_fingerprint_error(error, candidate))?;
         if actual != receipt.fingerprint {
             return Err(resume_error("campaign completed evidence changed"));
         }
@@ -662,6 +668,21 @@ impl Inputs {
         verify_bounded(candidates, RECEIPT_VERIFIERS, |(candidate, receipt)| {
             self.verify_campaign_candidate(candidate, receipt)
         })
+    }
+}
+
+fn campaign_fingerprint_error(error: Error, candidate: &Candidate) -> Error {
+    let error = super::super::fingerprint_operation(error, "campaign-completion");
+    match error {
+        Error::Run(message)
+            if message.starts_with("fingerprint input changed during verification") =>
+        {
+            Error::Run(format!(
+                "{message}; configuration={}; slot={}",
+                candidate.configuration, candidate.slot
+            ))
+        }
+        other => other,
     }
 }
 
