@@ -72,6 +72,10 @@ struct instance {
   struct bpf_object *object;
   struct bpf_link *links[MAX_LINKS];
   size_t links_count;
+  struct bpf_link *exit_link;
+  uint64_t exit_detach_begin_ns, exit_detach_end_ns;
+  int exit_destroy_result;
+  bool exit_destroy_attempted;
   struct ring_buffer *ring;
   struct bpf_integrity receipt;
 };
@@ -361,7 +365,17 @@ static int seed(struct bpf_object *object, const struct task_lifetime *root, con
     bpf_map_update_elem(bpf_map__fd(mmap), &index, minimum, BPF_ANY);
 }
 static void release_links(struct instance *instance) {
-  while (instance->links_count) bpf_link__destroy(instance->links[--instance->links_count]);
+  while (instance->links_count) {
+    struct bpf_link *link = instance->links[--instance->links_count];
+    bool exit_link = link && link == instance->exit_link;
+    if (exit_link) { instance->exit_destroy_attempted = true; instance->exit_detach_begin_ns = monotonic_ns(); }
+    int result = bpf_link__destroy(link);
+    if (exit_link) {
+      instance->exit_detach_end_ns = monotonic_ns();
+      instance->exit_destroy_result = result;
+      instance->exit_link = NULL;
+    }
+  }
 }
 static void close_instance(struct instance *instance) {
   release_links(instance);
@@ -451,10 +465,12 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   }
   if (seed(instance->object, root, base, minimum)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1; }
   const char *lifecycle[] = { "landlock_admit_fork", "landlock_admit_exec", "landlock_release_exit" };
-  for (size_t index = 0; index < 3; index++)
+  for (size_t index = 0; index < 3; index++) {
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle[index]))) {
       mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1;
     }
+    if (index == 2) instance->exit_link = instance->links[instance->links_count - 1];
+  }
   if (live_attach_mode && seed_live_tasks(instance->object, root->tgid, root->start_ticks)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1; }
   if (owner_tracking) {
     size_t before = instance->links_count;
@@ -541,10 +557,15 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
   uint64_t admitted_left = admitted_remainder(admitted, &live_admitted);
   if (!integrity || bpf_map__value_size(integrity) != sizeof(instance->receipt) ||
       bpf_map_lookup_elem(bpf_map__fd(integrity), &index, &instance->receipt)) reader->truncations++;
-  if (instance->receipt.lifecycle_gaps || depths_left || admitted_left) {
+  if (instance->receipt.lifecycle_gaps || depths_left || admitted_left ||
+      (instance->exit_destroy_attempted && instance->exit_destroy_result)) {
     fprintf(stderr, "landlock-core: lifecycle diagnostics causes=0x%llx remaining_depths=%llu remaining_admitted=%llu\n",
       (unsigned long long)instance->receipt.lifecycle_causes,
       (unsigned long long)depths_left, (unsigned long long)admitted_left);
+    fprintf(stderr, "landlock-core: exit_link_destroy_call attempted=%u begin_monotonic_ns=%llu end_monotonic_ns=%llu result=%d\n",
+      instance->exit_destroy_attempted,
+      (unsigned long long)instance->exit_detach_begin_ns, (unsigned long long)instance->exit_detach_end_ns,
+      instance->exit_destroy_result);
   }
 
   if (live_admitted)

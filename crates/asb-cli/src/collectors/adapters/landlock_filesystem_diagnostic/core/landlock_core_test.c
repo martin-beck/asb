@@ -15,6 +15,7 @@ static __u32 test_key_size(const struct bpf_map *);
 static __u32 test_value_size(const struct bpf_map *);
 static int test_lookup(int, const void *, void *);
 static int test_next_key(int, const void *, void *);
+static int test_link_destroy(struct bpf_link *);
 #define ring_buffer__poll test_ring_buffer__poll
 #define bpf_object__find_map_by_name test_find_map
 #define bpf_map__fd test_map_fd
@@ -22,6 +23,7 @@ static int test_next_key(int, const void *, void *);
 #define bpf_map__value_size test_value_size
 #define bpf_map_lookup_elem test_lookup
 #define bpf_map_get_next_key test_next_key
+#define bpf_link__destroy test_link_destroy
 #include "landlock_core.c"
 #undef clock_gettime
 #undef main
@@ -32,6 +34,7 @@ static int test_next_key(int, const void *, void *);
 #undef bpf_map__value_size
 #undef bpf_map_lookup_elem
 #undef bpf_map_get_next_key
+#undef bpf_link__destroy
 #include <assert.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
@@ -86,12 +89,22 @@ static size_t count, cursor;
 static uint64_t clock_values[32];
 static size_t clock_count, clock_index;
 static bool fake_clock_enabled;
+static int destroyed_links;
+static int detach_trace[8], detach_trace_count;
+static bool trace_detach;
+static struct bpf_link *expected_exit_link;
+static int test_link_destroy(struct bpf_link *link) {
+  if (link) destroyed_links++;
+  if (trace_detach) detach_trace[detach_trace_count++] = link == expected_exit_link ? 2 : 4;
+  return link == expected_exit_link && trace_detach ? -EIO : 0;
+}
 static uint64_t fake_clock(void) {
   assert(clock_index < clock_count);
   return clock_values[clock_index++];
 }
 static int test_clock_gettime(clockid_t clock, struct timespec *value) {
   if (!fake_clock_enabled) return clock_gettime(clock, value);
+  if (trace_detach) detach_trace[detach_trace_count++] = clock_index ? 3 : 1;
   uint64_t stamp = fake_clock();
   if (!stamp) { errno = EIO; return -1; }
   value->tv_sec = (time_t)(stamp / 1000000000ULL);
@@ -152,6 +165,21 @@ static void check_drain(const int *values, size_t length, int expected) {
   count = length;
   cursor = 0;
   assert(drain_ring(NULL, fake_poll, monotonic_ns) == expected && cursor == length);
+}
+static void check_exit_detach_timing(void) {
+  struct bpf_link *first = (struct bpf_link *)&fake_map;
+  struct bpf_link *exit = (struct bpf_link *)&fake_admitted;
+  struct instance instance = { .links = { first, exit }, .links_count = 2, .exit_link = exit };
+  const uint64_t times[] = {100, 120};
+  memcpy(clock_values, times, sizeof(times));
+  clock_count = 2; clock_index = 0; destroyed_links = 0; fake_clock_enabled = true;
+  trace_detach = true; detach_trace_count = 0; expected_exit_link = exit;
+  release_links(&instance);
+  fake_clock_enabled = false; trace_detach = false;
+  assert(destroyed_links == 2 && !instance.links_count && !instance.exit_link && clock_index == 2);
+  assert(instance.exit_detach_begin_ns == 100 && instance.exit_detach_end_ns == 120);
+  assert(instance.exit_destroy_attempted && instance.exit_destroy_result == -EIO && detach_trace_count == 4);
+  assert(detach_trace[0] == 1 && detach_trace[1] == 2 && detach_trace[2] == 3 && detach_trace[3] == 4);
 }
 static void check_deadline(const int *values, size_t length, const uint64_t *times,
                            size_t time_count, int expected, size_t polls) {
@@ -271,6 +299,7 @@ static void check_collection(const int *values, size_t length, bool stop_at_end,
 }
 int main(void) {
   check_start_ticks_parser();
+  check_exit_detach_timing();
   char stat_ok[] = "123 (task\nname) S 42 1 1 1 1 8 0 0 0 0 0 0 0 0 0 0 0 0 12345";
   char stat_exiting[] = "123 (task) S 42 1 1 1 1 12 0 0 0 0 0 0 0 0 0 0 0 0 12345";
   char stat_bad[] = "123 (task) S 42 1 1 1 1 invalid";
@@ -373,6 +402,40 @@ int main(void) {
   assert(strstr(message, "residual_task tid=") && strstr(message, "stage=stat-before errno=2") &&
          strstr(message, "unavailable=1"));
   assert(fclose(diagnostic) == 0);
+  diagnostic = tmpfile();
+  assert(diagnostic);
+  saved_stderr = dup(STDERR_FILENO);
+  assert(saved_stderr >= 0 && fflush(stderr) == 0 && dup2(fileno(diagnostic), STDERR_FILENO) >= 0);
+  struct instance receipt_instance = { .object = (struct bpf_object *)&fake_map,
+    .ring = (struct ring_buffer *)&fake_map, .exit_destroy_attempted = true,
+    .exit_detach_begin_ns = 100, .exit_detach_end_ns = 120, .exit_destroy_result = -EIO };
+  struct final diagnostic_receipt = {};
+  struct reader diagnostic_reader = {};
+  results[0] = 0; count = 1; cursor = 0;
+  drain_and_receipt(&receipt_instance, &diagnostic_receipt, &diagnostic_reader);
+  assert(diagnostic_receipt.lifecycle_gaps > 0);
+  assert(fflush(stderr) == 0 && dup2(saved_stderr, STDERR_FILENO) >= 0 && close(saved_stderr) == 0);
+  assert(fseek(diagnostic, 0, SEEK_SET) == 0);
+  char receipt_log[4096] = {};
+  assert(fread(receipt_log, 1, sizeof(receipt_log) - 1, diagnostic) > 0);
+  assert(strstr(receipt_log, "exit_link_destroy_call attempted=1 begin_monotonic_ns=100 end_monotonic_ns=120 result=-5"));
+  assert(fclose(diagnostic) == 0);
+  diagnostic = tmpfile();
+  assert(diagnostic);
+  saved_stderr = dup(STDERR_FILENO);
+  assert(saved_stderr >= 0 && fflush(stderr) == 0 && dup2(fileno(diagnostic), STDERR_FILENO) >= 0);
+  fake_residual = false;
+  diagnostic_receipt = (struct final){}; diagnostic_reader = (struct reader){};
+  results[0] = 0; count = 1; cursor = 0;
+  drain_and_receipt(&receipt_instance, &diagnostic_receipt, &diagnostic_reader);
+  assert(diagnostic_receipt.lifecycle_gaps == 0);
+  assert(fflush(stderr) == 0 && dup2(saved_stderr, STDERR_FILENO) >= 0 && close(saved_stderr) == 0);
+  assert(fseek(diagnostic, 0, SEEK_SET) == 0);
+  memset(receipt_log, 0, sizeof(receipt_log));
+  assert(fread(receipt_log, 1, sizeof(receipt_log) - 1, diagnostic) > 0);
+  assert(strstr(receipt_log, "exit_link_destroy_call attempted=1 begin_monotonic_ns=100 end_monotonic_ns=120 result=-5"));
+  assert(fclose(diagnostic) == 0);
+  fake_residual = true;
   diagnostic = tmpfile();
   assert(diagnostic);
   saved_stderr = dup(STDERR_FILENO);

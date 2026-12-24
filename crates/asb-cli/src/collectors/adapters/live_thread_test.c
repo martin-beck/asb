@@ -299,6 +299,8 @@ static struct lifetime slots[32];
 static int failures, fail_update, simulate_race;
 static int fail_read;
 static int lose_leader_during_update;
+static struct task_struct *current_task;
+static struct task_struct *bpf_get_current_task_btf(void) { return current_task; }
 static void *bpf_map_lookup_elem(const void *map, const void *key)
 {
     __u32 id = *(const __u32 *)key;
@@ -326,10 +328,18 @@ int main(void)
 {
     struct task_struct leader = { .pid = 10, .tgid = 10, .start_boottime = 100 };
     struct task_struct thread = { .pid = 11, .tgid = 10, .start_boottime = 110, .group_leader = &leader };
+    current_task = &thread;
     slots[10] = root;
     live = 0;
     assert(!promote_live_thread(&thread) && !slots[11].tgid && !failures);
     live = 1;
+    current_task = &leader;
+    assert(!promote_live_thread(&thread) && !slots[11].tgid && failures == 1);
+    memset(&slots[10], 0, sizeof(slots[10]));
+    assert(!promote_live_thread(&thread) && !slots[11].tgid && failures == 1);
+    slots[10] = root;
+    current_task = &thread;
+    failures = 0;
     fail_read = 1;
     assert(!promote_live_thread(&thread) && !slots[11].tgid && !failures);
     fail_read = 0;
@@ -368,11 +378,14 @@ int main(void)
     leader.tgid = 10;
     memset(&slots[10], 0, sizeof(slots[10]));
     assert(!promote_live_thread(&thread) && failures == 5);
+    current_task = &leader;
     assert(!promote_live_thread(&leader) && failures == 5);
+    current_task = &thread;
     slots[10] = root;
     lose_leader_during_update = 1;
     assert(promote_live_thread(&thread) && slots[11].tgid == 10);
     struct task_struct sibling = { .pid = 12, .tgid = 10, .start_boottime = 120, .group_leader = &leader };
+    current_task = &sibling;
     assert(!promote_live_thread(&sibling) && !slots[12].tgid);
     return 0;
 }

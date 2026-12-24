@@ -24,6 +24,10 @@ static __always_inline int promote_live_thread(struct task_struct *task)
     if (!leader || BPF_CORE_READ(leader, pid) != tgid || BPF_CORE_READ(leader, tgid) != tgid) return 0;
     struct ASB_LIVE_IDENTITY *known = bpf_map_lookup_elem(&admitted_tasks, &tgid);
     if (!known) return 0;
+    /* A remote task could exit between validation and insertion. */
+    if (task != (struct task_struct *)bpf_get_current_task_btf()) {
+        ASB_LIVE_FAILURE(); return 0;
+    }
     __u64 leader_ticks = ASB_LIVE_TICKS(leader), task_ticks = ASB_LIVE_TICKS(task);
     struct ASB_LIVE_IDENTITY *root = bpf_map_lookup_elem(&root_task, &zero);
     if (!leader_ticks || !task_ticks || !root || known->tgid != tgid || known->start_ticks != leader_ticks ||
