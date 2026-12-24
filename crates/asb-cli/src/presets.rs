@@ -2,12 +2,12 @@
 //!
 //! Presets are deliberately compiled into the binary.  This keeps installed
 //! ASB usable without a source checkout while retaining the reviewable TOML
-//! documents under the repository `presets/` directory.
+//! documents under the crate's `assets/presets/` directory.
 
 use crate::{Error, benchmark::RetentionConfig, config::SetupOptions};
 use serde::Deserialize;
 
-const HARNESSTAX: &str = include_str!("../../../presets/harnesstax.toml");
+const HARNESSTAX: &str = include_str!("../assets/presets/harnesstax.toml");
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
