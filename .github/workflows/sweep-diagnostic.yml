@@ -1,0 +1,29 @@
+name: Sweep diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Repeat sweep settlement fixture
+        run: |
+          set -euo pipefail
+          for iteration in $(seq 1 12); do
+            echo "Sweep fixture iteration $iteration"
+            cargo test --locked -p asb-cli --lib actual_sweeps_stop_after_presentation_failure_but_settle_groups_and_partial_results -- --test-threads=1
+          done
