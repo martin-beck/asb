@@ -12,7 +12,10 @@ paths, aliases or tool contents; overflow is counted with saturation reported.
 An observer failure disables observation without changing
 replay. Replay supervisors publish this optional receipt after successful
 snapshot settlement, and the controller retains it in the attempt artifacts
-without replacing existing files. Missing, damaged, interrupted, or conflicting
+without replacing existing files. The storage is task-writable: the retained
+candidate is strictly schema-validated and explicitly marks supervisor origin
+unverified, including when a task pre-created a colliding receipt. Missing,
+damaged, interrupted, or conflicting
 receipts do not fail replay. This diagnostic is not consumed by collectors or
 the turn-attribution join.
 

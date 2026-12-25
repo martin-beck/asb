@@ -1750,10 +1750,13 @@ class SnapshotServiceTest(unittest.TestCase):
             task=SimpleNamespace(workspace=SimpleNamespace(snapshot_storage=storage),artifacts=artifacts)
             asb_snapshot_control.retain_replay_witness(task)
             target=artifacts/asb_snapshot_service.REPLAY_WITNESS_NAME
-            self.assertEqual(json.loads(target.read_text()),receipt)
+            retained=json.loads(target.read_text())
+            self.assertEqual(retained['custody'],'untrusted-task-writable-storage')
+            self.assertFalse(retained['supervisor_origin_verified'])
+            self.assertEqual(retained['events'],receipt['events'])
             source.write_text('{"changed":true}')
             asb_snapshot_control.retain_replay_witness(task)
-            self.assertEqual(json.loads(target.read_text()),receipt)
+            self.assertEqual(json.loads(target.read_text()),retained)
 
     def test_replay_witness_retention_refuses_bad_sources_without_failing(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
@@ -1780,6 +1783,37 @@ class SnapshotServiceTest(unittest.TestCase):
             receipt=json.loads(path.read_text())
             self.assertEqual(receipt['observer_failures'],1)
             self.assertEqual(receipt['events'],[])
+
+    def test_replay_witness_rejects_spoofed_extra_fields_and_invalid_types(self):
+        witness=ReplayApplyWitness();service=SnapshotReplay([('pi-1',2)],lambda _:None,witness=witness)
+        service.marker('end','pi-1');service.finish()
+        receipt=witness.snapshot();receipt['observer_failures']=0
+        def encoded(value):return json.dumps(value).encode()
+        malicious=json.loads(encoded(receipt));malicious['transcript']='private tool output'
+        with self.assertRaises(ValueError):asb_snapshot_control._canonical_replay_witness(encoded(malicious))
+        malicious=json.loads(encoded(receipt));malicious['schema_version']=True
+        with self.assertRaises(ValueError):asb_snapshot_control._canonical_replay_witness(encoded(malicious))
+        malicious=json.loads(encoded(receipt));malicious['events'][0]['tool_output']='private'
+        with self.assertRaises(ValueError):asb_snapshot_control._canonical_replay_witness(encoded(malicious))
+        malicious=json.loads(encoded(receipt));malicious['events'][0]['thread_id_candidate']=True
+        with self.assertRaises(ValueError):asb_snapshot_control._canonical_replay_witness(encoded(malicious))
+        with self.assertRaises(ValueError):
+            asb_snapshot_control._canonical_replay_witness(b'{"schema_version":1,"schema_version":1}')
+
+    def test_replay_witness_storage_collision_cannot_claim_verified_origin(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);storage=root/'storage';storage.mkdir();artifacts=root/'artifacts';artifacts.mkdir()
+            witness=ReplayApplyWitness();service=SnapshotReplay([('pi-1',2)],lambda _:None,witness=witness)
+            service.marker('end','pi-1');service.finish()
+            source=storage/asb_snapshot_service.REPLAY_WITNESS_NAME
+            spoof=witness.snapshot();spoof['observer_failures']=0
+            source.write_text(json.dumps(spoof))
+            asb_snapshot_service.publish_replay_witness(source,service)
+            task=SimpleNamespace(workspace=SimpleNamespace(snapshot_storage=storage),artifacts=artifacts)
+            asb_snapshot_control.retain_replay_witness(task)
+            retained=json.loads((artifacts/source.name).read_text())
+            self.assertFalse(retained['supervisor_origin_verified'])
+            self.assertEqual(retained['custody'],'untrusted-task-writable-storage')
 
     def test_replay_waits_for_predecessor_within_bounded_order_window(self):
         applied=[];waiting=threading.Event()

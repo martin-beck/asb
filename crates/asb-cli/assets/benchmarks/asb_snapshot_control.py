@@ -43,6 +43,55 @@ _VOLATILE_RUNTIME_ROOTS = (PurePosixPath('/opt/asb-private/attempt'),
                            PurePosixPath('/opt/asb-private/agent-state'))
 
 
+def _witness_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:raise ValueError('duplicate witness key')
+        result[key] = value
+    return result
+
+
+def _canonical_replay_witness(data):
+    receipt = json.loads(data, object_pairs_hook=_witness_pairs)
+    keys = {'schema_version','events','dropped','dropped_saturated','scope',
+            'causal_attribution','observer_failures'}
+    if not isinstance(receipt,dict) or set(receipt) != keys:
+        raise ValueError('invalid witness fields')
+    integer = lambda value, low, high: type(value) is int and low <= value <= high
+    if (type(receipt['schema_version']) is not int or receipt['schema_version'] != 1
+            or receipt['scope'] != 'snapshot-apply-only' or receipt['causal_attribution'] is not False
+            or type(receipt['dropped_saturated']) is not bool
+            or not integer(receipt['dropped'],0,4294967295)
+            or not integer(receipt['observer_failures'],0,1)
+            or not isinstance(receipt['events'],list) or len(receipt['events']) > 8192):
+        raise ValueError('invalid witness header')
+    fields = {'schema_version','kind','phase','snapshot_sequence','native_ordinal_candidate',
+              'ordinal_source','thread_id_candidate','identity_source','monotonic_ns','clock_domain','outcome'}
+    events = []
+    for event in receipt['events']:
+        if not isinstance(event,dict) or set(event) != fields:
+            raise ValueError('invalid witness event fields')
+        ordinal = event['native_ordinal_candidate']
+        if (type(event['schema_version']) is not int or event['schema_version'] != 1
+                or event['kind'] != 'snapshot-replay-apply' or event['phase'] not in ('begin','end')
+                or not integer(event['snapshot_sequence'],1,9007199254740991)
+                or not (ordinal is None or integer(ordinal,0,9007199254740991))
+                or event['ordinal_source'] != ('unknown' if ordinal is None else 'alias-unverified')
+                or not integer(event['thread_id_candidate'],1,4294967295)
+                or event['identity_source'] != 'userspace-unverified'
+                or not integer(event['monotonic_ns'],0,18446744073709551615)
+                or event['clock_domain'] != 'supervisor-monotonic-unverified'
+                or (event['phase'] == 'begin' and event['outcome'] is not None)
+                or (event['phase'] == 'end' and event['outcome'] not in ('completed','failed'))):
+            raise ValueError('invalid witness event')
+        events.append({key:event[key] for key in sorted(fields)})
+    canonical = {key:receipt[key] for key in sorted(keys) if key != 'events'}
+    canonical['events'] = events
+    canonical['custody'] = 'untrusted-task-writable-storage'
+    canonical['supervisor_origin_verified'] = False
+    return json.dumps(canonical,separators=(',',':'),sort_keys=True).encode('ascii')
+
+
 def retain_replay_witness(task):
     """Copy optional bounded evidence without overwriting an existing artifact."""
     try:
@@ -52,10 +101,7 @@ def retain_replay_witness(task):
             data = stream.read(REPLAY_WITNESS_LIMIT + 1)
         if len(data) > REPLAY_WITNESS_LIMIT:
             return
-        receipt = json.loads(data)
-        if (not isinstance(receipt, dict) or receipt.get('schema_version') != 1
-                or receipt.get('causal_attribution') is not False):
-            return
+        data = _canonical_replay_witness(data)
         fd = os.open(task.artifacts/REPLAY_WITNESS_NAME,
                      os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, 'wb') as stream:
