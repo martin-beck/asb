@@ -8,6 +8,7 @@ host and the chosen ASB project:
 clog check --project-dir /path/to/project
 clog check --project-dir /path/to/project --collector landlock --json
 clog setup --project-dir /path/to/project --collector landlock
+clog setup --project-dir /path/to/project --collector landlock --apply --yes
 clog run --project-dir /path/to/project --output ./clog-results -- command arg
 clog attach --project-dir /path/to/project --output ./attached-results PID [PID...]
 ```
@@ -21,11 +22,26 @@ the run, not by `clog check`; a prerequisite check is not a coverage proof.
 `clog check` and `clog setup` accept repeated `--collector` options to inspect
 only selected standalone collectors and `--json` for a versioned structured
 result. The check returns successfully when diagnostics were produced, even
-when a collector is unavailable; inspect its `ready` field. `clog setup` is a
-preview only: it does not install tools, change host settings, or execute its
+when a collector is unavailable; inspect its `ready` field. `clog setup` alone
+is a preview: it does not install tools, change host settings, or execute its
 suggested commands. It shows collector-owned actions for unavailable features,
 including whether each may require privilege or persistent changes in JSON.
-Run project-local helper installation commands from the reported project root.
+After reviewing the plan, `clog setup --apply --yes` builds and installs only
+the selected collectors' missing or stale helpers using ASB's existing tool
+installer. This writes persistent files to the configured tools directory,
+which may be outside the project root. It does not install system packages,
+change kernel or boot settings, configure sudo, or modify AppArmor profiles.
+Installer process logs also remain under the project root in
+`.asb-install-step-*` directories; installation lock files remain beside
+destinations. Symlinks may redirect helper files and lock files outside the
+configured tools directory; do not let untrusted users modify the project or
+tools tree during setup.
+Installation stops on the first failure; earlier successful actions and partial
+build or replacement files may remain. Clog checks for interruption between
+installer actions; a terminal signal may also cancel an active installer
+process. Filesystem stalls may delay settlement indefinitely.
+Re-run `clog check` afterwards: successful installation does not mean all
+prerequisites are satisfied. JSON is supported for preview, not apply.
 Kernel configuration, LSM boot selection, sysfs and sudo advice must be checked
 against the host; changing a kernel or boot configuration may require a reboot.
 An explicit `--project-dir` must name the project root; without it, Clog finds

@@ -590,7 +590,9 @@ impl CollectorAdapter for AppArmorCollector {
         tools: Option<&Path>,
         options: &crate::collectors::StandaloneOptions,
     ) -> Vec<crate::collectors::StandaloneFeature> {
-        use crate::collectors::{self, StandaloneFeature, StandaloneRemediation};
+        use crate::collectors::{
+            self, StandaloneFeature, StandaloneRemediation, StandaloneSetupAction,
+        };
         let mut features = vec![
             StandaloneFeature {
                 name: "AppArmor LSM",
@@ -598,7 +600,7 @@ impl CollectorAdapter for AppArmorCollector {
                 description: "Active AppArmor security module",
                 remediation: Some(StandaloneRemediation {
                     description: "Consult the host administrator: enabling AppArmor may require a kernel with AppArmor support and a boot configuration change followed by a reboot.",
-                    command: None,
+                    action: None,
                     requires_privilege: true,
                     persistent: true,
                 }),
@@ -609,7 +611,7 @@ impl CollectorAdapter for AppArmorCollector {
                 description: "Kernel type information for CO-RE probes",
                 remediation: Some(StandaloneRemediation {
                     description: "Ensure sysfs is mounted and use a kernel exposing vmlinux BTF; changing the kernel may require a reboot.",
-                    command: None,
+                    action: None,
                     requires_privilege: true,
                     persistent: true,
                 }),
@@ -625,7 +627,7 @@ impl CollectorAdapter for AppArmorCollector {
                 description: "Current project helper and BPF object",
                 remediation: Some(StandaloneRemediation {
                     description: "Install or update the project-local helper in the selected ASB project.",
-                    command: Some(vec!["asb", "tool", "install", "apparmor-core"]),
+                    action: Some(StandaloneSetupAction::InstallTool("apparmor-core")),
                     requires_privilege: false,
                     persistent: true,
                 }),
@@ -636,7 +638,7 @@ impl CollectorAdapter for AppArmorCollector {
                 description: "Non-interactive helper privilege prerequisite",
                 remediation: Some(StandaloneRemediation {
                     description: "Ask the host administrator about the current ASB non-interactive sudo requirement; tracing helpers have privileged access. Helper-only sudo policies are not yet supported.",
-                    command: None,
+                    action: None,
                     requires_privilege: true,
                     persistent: true,
                 }),
@@ -650,7 +652,7 @@ impl CollectorAdapter for AppArmorCollector {
                 description: "Requested optional workload profile transition",
                 remediation: Some(StandaloneRemediation {
                     description: "Inspect the installed profile and host policy before loading it; complain mode can weaken confinement. See docs/APPARMOR_ANALYSIS.md.",
-                    command: None,
+                    action: None,
                     requires_privilege: true,
                     persistent: true,
                 }),
