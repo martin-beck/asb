@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 struct marker { uint64_t attempt, operation, phase, generation, leader_generation, monotonic_ns; uint32_t pid, tid; };
@@ -18,7 +19,7 @@ static int receive(void *context, void *data, size_t size)
     (void)context;
     if (size != sizeof(struct marker)) return -1;
     struct marker *event = data;
-    if (event->attempt != 42 || event->operation != 7 || event->phase != 1 ||
+    if (event->attempt != 42 || event->operation != 7 || event->phase != (seen ? 99U : 1U) ||
         event->pid != (uint32_t)getpid() || event->tid != expected_tid ||
         !event->generation || !event->leader_generation || !event->monotonic_ns) return -1;
     seen++;
@@ -48,9 +49,18 @@ int main(int argc, char **argv)
     pthread_t thread;
     if (pthread_create(&thread, NULL, worker, NULL) || pthread_join(thread, NULL)) return 8;
     if (ring_buffer__poll(ring, 1000) < 0 || seen != 1) return 9;
+    pid_t child = fork();
+    if (child < 0) return 11;
+    if (!child) { invoke(42, 7, 1); _exit(0); }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) return 12;
+    if (ring_buffer__poll(ring, 100) < 0 || seen != 1) return 13;
+    expected_tid = (uint32_t)syscall(SYS_gettid);
+    invoke(42, 7, 99);
+    if (ring_buffer__poll(ring, 1000) < 0 || seen != 2) return 14;
     uint32_t zero = 0; uint64_t drops = 0;
     if (bpf_map_lookup_elem(bpf_object__find_map_fd_by_name(object, "drops"), &zero, &drops) || drops) return 10;
     ring_buffer__free(ring); bpf_link__destroy(link); bpf_object__close(object); dlclose(library);
-    puts("kernel-observed marker matched calling thread; custody unverified");
+    puts("kernel-observed marker matched calling thread; child excluded; malformed phase captured as untrusted input; custody unverified");
     return 0;
 }

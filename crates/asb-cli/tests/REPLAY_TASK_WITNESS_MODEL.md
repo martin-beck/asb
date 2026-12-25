@@ -46,6 +46,15 @@ It does not authenticate the numeric arguments, establish task custody, or
 join any collector events. PID-scoped attach and the library inode are test
 fixture properties, not a production lifecycle solution.
 
+On the local x86_64 Linux 7.0.0-44 host, the small fixture was compiled and
+run with passwordless sudo and a 15-second timeout. The kernel-observed event
+matched the invoking worker TID and nonzero task/leader generations; a forked
+child was excluded by PID-scoped attachment, and an invalid phase was retained
+as untrusted input. The program loaded successfully without a verifier error;
+no verbose verifier log was requested. The test process exited and `bpftool
+link show` showed no retained links. This is a local feasibility result only,
+not an arm64, supervisor-custody, collector or turn-attribution qualification.
+
 Production should stage a pinned marker library privately in the supervisor,
 open and retain its exact inode, attach before allowing handler work, and
 verify the expected process lifetime with a pidfd and a kernel-observed root
