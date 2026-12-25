@@ -5,8 +5,11 @@ caller. It records before and after the synchronous snapshot apply operation,
 including a snapshot sequence and, where its alias has the native marker shape,
 an unverified ordinal candidate. Userspace thread identifiers and alias-derived
 ordinals are not kernel task generations, semantic operation identities, or
-causal attribution. The witness retains no paths, aliases or tool contents;
-overflow is counted. An observer failure disables observation without changing
+causal attribution. The supervisor monotonic clock is unverified and is not
+joined to collector clocks. A completed outcome refers only to the apply call,
+not the subsequent guard, thaw or snapshot settlement. The witness retains no
+paths, aliases or tool contents; overflow is counted with saturation reported.
+An observer failure disables observation without changing
 replay. Replay supervisors publish this optional receipt after successful
 snapshot settlement, and the controller retains it in the attempt artifacts
 without replacing existing files. Missing, damaged, interrupted, or conflicting

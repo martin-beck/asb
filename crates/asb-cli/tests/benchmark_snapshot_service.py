@@ -1684,12 +1684,14 @@ class SnapshotServiceTest(unittest.TestCase):
         service.finish();receipt=witness.snapshot()
         self.assertEqual(applied,[2,3,4])
         self.assertFalse(receipt['causal_attribution'])
+        self.assertEqual(receipt['scope'],'snapshot-apply-only')
         self.assertEqual(receipt['dropped'],0)
         self.assertEqual([(event['phase'],event['snapshot_sequence'],event['native_ordinal_candidate'])
                           for event in receipt['events']],
                          [('begin',2,7),('end',2,7),('begin',3,3),('end',3,3),
                           ('begin',4,None),('end',4,None)])
         self.assertTrue(all(event['identity_source']=='userspace-unverified' for event in receipt['events']))
+        self.assertTrue(all(event['clock_domain']=='supervisor-monotonic-unverified' for event in receipt['events']))
         self.assertNotIn('legacy',json.dumps(receipt))
 
     def test_replay_apply_witness_orders_overlapping_markers(self):
@@ -1713,6 +1715,9 @@ class SnapshotServiceTest(unittest.TestCase):
         service=SnapshotReplay([('pi-1',2)],lambda _:None,witness=witness)
         self.assertEqual(service.marker('end','pi-1'),2);service.finish()
         self.assertEqual((len(witness.events),witness.dropped),(1,1))
+        witness.dropped=asb_snapshot_service.MAX_REPLAY_WITNESS_DROPPED
+        witness.observe('end','pi-1',2)
+        self.assertTrue(witness.snapshot()['dropped_saturated'])
         class Broken:
             def observe(self,*_args):raise OSError('unavailable')
         service=SnapshotReplay([('pi-1',2)],lambda _:None,witness=Broken())

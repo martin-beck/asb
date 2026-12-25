@@ -26,6 +26,7 @@ REPLAY_ORDER_WAIT_SECONDS = 30
 MAX_PROGRESS_BOUNDARIES = 4096
 _PRIVATE_PYTHON = '/opt/asb-private/tools/python3'
 MAX_REPLAY_WITNESS_EVENTS = 8192
+MAX_REPLAY_WITNESS_DROPPED = 4294967295
 REPLAY_WITNESS_NAME = 'snapshot-replay-apply-witness.json'
 _NATIVE_OPERATION = re.compile(r'([a-z][a-z0-9-]{0,31})-(0|[1-9][0-9]{0,15})')
 
@@ -350,10 +351,14 @@ class ReplayApplyWitness:
         self.limit = limit
         self.events = []
         self.dropped = 0
+        self.dropped_saturated = False
 
     def observe(self, phase, alias, sequence, outcome=None):
         if len(self.events) >= self.limit:
-            self.dropped += 1
+            if self.dropped < MAX_REPLAY_WITNESS_DROPPED:
+                self.dropped += 1
+            else:
+                self.dropped_saturated = True
             return
         match = _NATIVE_OPERATION.fullmatch(alias)
         ordinal = int(match.group(2)) if match else None
@@ -369,12 +374,15 @@ class ReplayApplyWitness:
             'ordinal_source': 'alias-unverified' if ordinal is not None else 'unknown',
             'thread_id_candidate': threading.get_native_id(),
             'identity_source': 'userspace-unverified',
+            'monotonic_ns': time.monotonic_ns(),
+            'clock_domain': 'supervisor-monotonic-unverified',
             'outcome': outcome,
         })
 
     def snapshot(self):
         return {'schema_version': 1, 'events': [dict(event) for event in self.events],
-                'dropped': self.dropped, 'causal_attribution': False}
+                'dropped': self.dropped, 'dropped_saturated': self.dropped_saturated,
+                'scope': 'snapshot-apply-only', 'causal_attribution': False}
 
 
 def publish_replay_witness(path, service):
