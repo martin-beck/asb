@@ -8,10 +8,11 @@ use std::process::ExitCode;
 
 use sha2::{Digest, Sha256};
 
-const HELP: &str = "Usage: clog check [--project-dir DIR] [--apparmor-complain]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... [--apparmor-complain] -- PROGRAM [ARG]...\n       clog attach [--project-dir DIR] [--output DIR] [--collector NAME]... PID...\n\nRuns use available Landlock and AppArmor collectors by default. AppArmor observes the existing profile unless --apparmor-complain explicitly requests a transition. The selected ASB project must have collector tools installed.\n";
+const HELP: &str = "Usage: clog check [--project-dir DIR] [--collector NAME]... [--json] [--apparmor-complain]\n       clog setup [--project-dir DIR] [--collector NAME]... [--json] [--apparmor-complain]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... [--apparmor-complain] -- PROGRAM [ARG]...\n       clog attach [--project-dir DIR] [--output DIR] [--collector NAME]... PID...\n\nSetup previews suggested actions and never changes the host. Runs use available standalone collectors by default. AppArmor observes the existing profile unless --apparmor-complain explicitly requests a transition. The selected ASB project must have collector tools installed.\n";
 
 struct Options {
     project: PathBuf,
+    project_explicit: bool,
     output: PathBuf,
     collectors: Vec<String>,
     command: Vec<OsString>,
@@ -20,9 +21,18 @@ struct Options {
 
 enum Request {
     Help,
-    Check(PathBuf, crate::collectors::StandaloneOptions),
+    Check(CheckOptions),
+    Setup(CheckOptions),
     Run(Options),
     Attach(Options, Vec<u32>),
+}
+
+struct CheckOptions {
+    project: PathBuf,
+    project_explicit: bool,
+    collectors: Vec<String>,
+    collector_options: crate::collectors::StandaloneOptions,
+    json: bool,
 }
 
 fn parse(args: Vec<OsString>) -> Result<Request, String> {
@@ -31,15 +41,19 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
         Some("--help" | "-h") | None => return Ok(Request::Help),
         Some("run") => "run",
         Some("check") => "check",
+        Some("setup") => "setup",
         Some("attach") => "attach",
-        _ => return Err("expected `check`, `run`, `attach` or `--help`".into()),
+        _ => return Err("expected `check`, `setup`, `run`, `attach` or `--help`".into()),
     };
-    let check = mode == "check";
+    let check = mode == "check" || mode == "setup";
+    let setup = mode == "setup";
     let attach = mode == "attach";
     let mut project = std::env::current_dir().map_err(|error| error.to_string())?;
+    let mut project_explicit = false;
     let mut output = PathBuf::from("clog-results");
     let mut collectors = Vec::new();
     let mut command = None;
+    let mut json = false;
     let mut pids = Vec::new();
     let mut collector_options = crate::collectors::StandaloneOptions {
         attach,
@@ -53,11 +67,16 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
                 break;
             }
             Some("--project-dir") => {
+                if project_explicit {
+                    return Err("duplicate --project-dir".into());
+                }
                 project = args
                     .next()
                     .ok_or("--project-dir requires a directory")?
                     .into();
+                project_explicit = true;
             }
+            Some("--json") if check && !json => json = true,
             Some("--apparmor-complain") if !attach => {
                 if collector_options.apparmor_complain {
                     return Err("duplicate --apparmor-complain".into());
@@ -67,7 +86,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
             Some("--output") if !check => {
                 output = args.next().ok_or("--output requires a directory")?.into();
             }
-            Some("--collector") if !check => {
+            Some("--collector") => {
                 let name = args.next().ok_or("--collector requires a name")?;
                 let name = name.to_str().ok_or("collector name must be UTF-8")?;
                 if !crate::collectors::find(name)
@@ -91,7 +110,24 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
         }
     }
     if check {
-        return Ok(Request::Check(project, collector_options));
+        if collector_options.apparmor_complain
+            && !collectors.is_empty()
+            && !collectors.iter().any(|name| name == "apparmor")
+        {
+            return Err("--apparmor-complain requires the AppArmor collector".into());
+        }
+        let options = CheckOptions {
+            project,
+            project_explicit,
+            collectors,
+            collector_options,
+            json,
+        };
+        return Ok(if setup {
+            Request::Setup(options)
+        } else {
+            Request::Check(options)
+        });
     }
     if attach {
         if pids.is_empty() {
@@ -100,6 +136,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
         return Ok(Request::Attach(
             Options {
                 project,
+                project_explicit,
                 output,
                 collectors,
                 command: Vec::new(),
@@ -113,6 +150,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
         .ok_or("expected `-- PROGRAM [ARG]...`")?;
     Ok(Request::Run(Options {
         project,
+        project_explicit,
         output,
         collectors,
         command,
@@ -126,10 +164,20 @@ pub(super) fn entry(args: Vec<OsString>) -> ExitCode {
             print!("{HELP}");
             ExitCode::SUCCESS
         }
-        Ok(Request::Check(project, options)) => {
-            check(&project, &options);
-            ExitCode::SUCCESS
-        }
+        Ok(Request::Check(options)) => match check(&options, false) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("clog: {error}");
+                ExitCode::from(1)
+            }
+        },
+        Ok(Request::Setup(options)) => match check(&options, true) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("clog: {error}");
+                ExitCode::from(1)
+            }
+        },
         Ok(Request::Run(options)) => match run(options) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
@@ -157,8 +205,23 @@ struct Capability {
     explanation: String,
 }
 
-fn capabilities(project: &Path, options: &crate::collectors::StandaloneOptions) -> Vec<Capability> {
-    let tools = crate::project::load(project)
+fn resolve_project(
+    project: &Path,
+    explicit: bool,
+) -> Result<(PathBuf, crate::project::ProjectConfig), crate::Error> {
+    if explicit {
+        crate::project::require_project_directory(project)
+    } else {
+        crate::project::require_initialized(project)
+    }
+}
+
+fn capabilities(
+    project: &Path,
+    explicit: bool,
+    options: &crate::collectors::StandaloneOptions,
+) -> Vec<Capability> {
+    let tools = resolve_project(project, explicit)
         .ok()
         .map(|(root, config)| crate::project::resolve(&root, &config.tools_dir));
     crate::collectors::all()
@@ -184,56 +247,248 @@ fn capabilities(project: &Path, options: &crate::collectors::StandaloneOptions) 
         .collect()
 }
 
-fn check(project: &Path, options: &crate::collectors::StandaloneOptions) {
+#[derive(serde::Serialize)]
+struct CheckReport {
+    schema_version: u32,
+    kind: &'static str,
+    project: ProjectCheck,
+    features: Vec<AppFeature>,
+    collectors: Vec<CollectorCheck>,
+    qualification: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct AppFeature {
+    name: &'static str,
+    supported: bool,
+    available: bool,
+    description: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct ProjectCheck {
+    initialized: bool,
+    root: Option<PathBuf>,
+    error: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct CollectorCheck {
+    id: &'static str,
+    description: &'static str,
+    ready: bool,
+    explanation: String,
+    features: Vec<FeatureCheck>,
+}
+
+#[derive(serde::Serialize)]
+struct FeatureCheck {
+    name: &'static str,
+    description: &'static str,
+    available: bool,
+    reason: Option<String>,
+    remediation: Option<RemediationCheck>,
+}
+
+#[derive(serde::Serialize)]
+struct RemediationCheck {
+    description: &'static str,
+    command: Option<Vec<&'static str>>,
+    working_directory: Option<PathBuf>,
+    requires_privilege: bool,
+    persistent: bool,
+}
+
+fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, String> {
+    let project = resolve_project(&options.project, options.project_explicit);
+    let (project_check, tools) = match project {
+        Ok((root, config)) => {
+            let tools = crate::project::resolve(&root, &config.tools_dir);
+            (
+                ProjectCheck {
+                    initialized: true,
+                    root: Some(root),
+                    error: None,
+                },
+                Some(tools),
+            )
+        }
+        Err(error) => (
+            ProjectCheck {
+                initialized: false,
+                root: None,
+                error: Some(error.to_string()),
+            },
+            None,
+        ),
+    };
+    if options.json
+        && project_check
+            .root
+            .as_ref()
+            .is_some_and(|root| root.to_str().is_none())
+    {
+        return Err("cannot serialize check result: project paths must be UTF-8".into());
+    }
+    let collectors = crate::collectors::all()
+        .iter()
+        .filter(|adapter| adapter.supports_standalone())
+        .filter(|adapter| {
+            options.collectors.is_empty()
+                || options.collectors.iter().any(|id| id == adapter.id())
+        })
+        .map(|adapter| {
+            let result = adapter
+                .standalone_diagnostic_check(tools.as_deref(), &options.collector_options)
+                .unwrap_or_else(|| {
+                    Err("collector does not implement a standalone readiness check".into())
+                });
+            let (ready, explanation) = match result {
+                Ok(()) => (
+                    true,
+                    "basic prerequisites found; helper authorization and hook attachment are verified at run time".to_owned(),
+                ),
+                Err(reason) => (false, reason),
+            };
+            let features: Vec<FeatureCheck> = adapter
+                .standalone_features(tools.as_deref(), &options.collector_options)
+                .into_iter()
+                .map(|feature| {
+                    let reason = feature.result.err();
+                    let remediation = if reason.is_some() {
+                        feature.remediation.map(|action| RemediationCheck {
+                            description: action.description,
+                            working_directory: action.command.as_ref().and(project_check.root.clone()),
+                            command: action.command,
+                            requires_privilege: action.requires_privilege,
+                            persistent: action.persistent,
+                        })
+                    } else {
+                        None
+                    };
+                    FeatureCheck {
+                        name: feature.name,
+                        description: feature.description,
+                        available: reason.is_none(),
+                        reason,
+                        remediation,
+                    }
+                })
+                .collect();
+            CollectorCheck {
+                id: adapter.id(),
+                description: adapter.description(),
+                ready,
+                explanation,
+                features,
+            }
+        })
+        .collect();
+    Ok(CheckReport {
+        schema_version: 1,
+        kind: if setup { "setup_preview" } else { "check" },
+        project: project_check,
+        features: vec![
+            AppFeature {
+                name: "Process capture",
+                supported: true,
+                available: cfg!(target_os = "linux"),
+                description: "Standalone command and descendant observation",
+            },
+            AppFeature {
+                name: "Reports",
+                supported: true,
+                available: true,
+                description: "Per-collector HTML and retained machine-readable captures",
+            },
+        ],
+        collectors,
+        qualification: "Prerequisites are not an attachment probe or a guarantee of capture coverage; setup is advisory and changes nothing.",
+    })
+}
+
+fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
+    let report = check_report(options, setup)?;
+    if options.json {
+        let json = serde_json::to_string_pretty(&report).map_err(|error| {
+            format!("cannot serialize check result (project paths must be UTF-8): {error}")
+        })?;
+        println!("{json}");
+        return Ok(());
+    }
+    if setup {
+        println!("Setup preview only; no changes will be made.");
+    }
+    if let Some(error) = &report.project.error {
+        println!("Project unavailable: {error}");
+    }
     println!(
         "{:<24} {:<12} {:<12} Description / enablement",
         "Feature", "App support", "Host status"
     );
-    println!(
-        "{:<24} {:<12} {:<12} Standalone command and descendant observation",
-        "Process capture",
-        "supported",
-        if cfg!(target_os = "linux") {
-            "available"
-        } else {
-            "unavailable"
-        }
-    );
-    println!(
-        "{:<24} {:<12} {:<12} Per-collector HTML and retained machine-readable captures",
-        "Reports", "supported", "available"
-    );
-    let tools = crate::project::load(project)
-        .ok()
-        .map(|(root, config)| crate::project::resolve(&root, &config.tools_dir));
-    for adapter in crate::collectors::all() {
-        for feature in adapter.standalone_features(tools.as_deref(), options) {
-            let (status, explanation) = match feature.result {
-                Ok(()) => ("available", feature.description.to_owned()),
-                Err(reason) => (
-                    "unavailable",
-                    format!("{}: {}", feature.description, reason.replace('\n', " ")),
-                ),
-            };
-            println!(
-                "{:<24} {:<12} {:<12} {}",
-                feature.name, "supported", status, explanation
-            );
-        }
-    }
-    for capability in capabilities(project, options) {
+    for feature in &report.features {
         println!(
             "{:<24} {:<12} {:<12} {}",
-            capability.name,
-            "supported",
-            if capability.ready {
+            feature.name,
+            if feature.supported {
+                "supported"
+            } else {
+                "unsupported"
+            },
+            if feature.available {
                 "available"
             } else {
                 "unavailable"
             },
-            capability.explanation
+            feature.description
         );
     }
+    for collector in &report.collectors {
+        for feature in &collector.features {
+            println!(
+                "{:<24} {:<12} {:<12} {}{}",
+                feature.name,
+                "supported",
+                if feature.available {
+                    "available"
+                } else {
+                    "unavailable"
+                },
+                feature.description,
+                feature
+                    .reason
+                    .as_ref()
+                    .map(|reason| format!(": {}", reason.replace('\n', " ")))
+                    .unwrap_or_default()
+            );
+            if setup && let Some(action) = &feature.remediation {
+                println!("  {}", action.description);
+                if let Some(command) = &action.command {
+                    if let Some(root) = &action.working_directory {
+                        println!("  In project {}: {}", root.display(), command.join(" "));
+                    } else {
+                        println!(
+                            "  After initializing the selected project: {}",
+                            command.join(" ")
+                        );
+                    }
+                }
+            }
+        }
+        println!(
+            "{:<24} {:<12} {:<12} {}",
+            collector.id,
+            "supported",
+            if collector.ready {
+                "available"
+            } else {
+                "unavailable"
+            },
+            collector.explanation.replace('\n', " ")
+        );
+    }
+    println!("{}", report.qualification);
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -253,7 +508,11 @@ fn run(mut options: Options) -> Result<u8, String> {
     if crate::interruption::requested() {
         return Ok(130);
     }
-    let available = capabilities(&options.project, &options.collector_options);
+    let available = capabilities(
+        &options.project,
+        options.project_explicit,
+        &options.collector_options,
+    );
     if crate::interruption::requested() {
         return Ok(130);
     }
@@ -302,8 +561,8 @@ fn run(mut options: Options) -> Result<u8, String> {
             }
         }
     }
-    let (project, config) =
-        crate::project::load(&options.project).map_err(|error| error.to_string())?;
+    let (project, config) = resolve_project(&options.project, options.project_explicit)
+        .map_err(|error| error.to_string())?;
     let tools = crate::project::resolve(&project, &config.tools_dir);
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
@@ -678,7 +937,11 @@ fn attach(mut options: Options, pids: Vec<u32>) -> Result<u8, String> {
             ancestor = parent.parent();
         }
     }
-    let available = capabilities(&options.project, &options.collector_options);
+    let available = capabilities(
+        &options.project,
+        options.project_explicit,
+        &options.collector_options,
+    );
     if options.collectors.is_empty() {
         options.collectors = available
             .iter()
@@ -698,8 +961,8 @@ fn attach(mut options: Options, pids: Vec<u32>) -> Result<u8, String> {
             return Err(format!("{name} unavailable: {}", capability.explanation));
         }
     }
-    let (project, config) =
-        crate::project::load(&options.project).map_err(|error| error.to_string())?;
+    let (project, config) = resolve_project(&options.project, options.project_explicit)
+        .map_err(|error| error.to_string())?;
     let tools = crate::project::resolve(&project, &config.tools_dir);
     fs::DirBuilder::new()
         .mode(0o700)
@@ -1218,6 +1481,147 @@ mod tests {
             .is_err()
         );
         assert!(parse(args(&["run", "--collector", "landlock", "--", "true"])).is_ok());
+    }
+
+    #[test]
+    fn check_and_setup_parse_collector_selection_and_json() {
+        let args = |items: &[&str]| items.iter().map(OsString::from).collect();
+        assert!(matches!(
+            parse(args(&["check", "--collector", "landlock", "--json"])),
+            Ok(Request::Check(options)) if options.collectors == ["landlock"] && options.json
+        ));
+        assert!(matches!(
+            parse(args(&["setup", "--collector", "apparmor", "--apparmor-complain"])),
+            Ok(Request::Setup(options)) if options.collector_options.apparmor_complain
+        ));
+        assert!(parse(args(&["check", "--collector", "unknown"])).is_err());
+        assert!(
+            parse(args(&[
+                "check",
+                "--collector",
+                "landlock",
+                "--collector",
+                "landlock"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse(args(&[
+                "check",
+                "--collector",
+                "landlock",
+                "--apparmor-complain"
+            ]))
+            .is_err()
+        );
+        assert!(parse(args(&["setup", "--json", "--json"])).is_err());
+        assert!(parse(args(&["run", "--json", "--", "true"])).is_err());
+    }
+
+    #[test]
+    fn setup_preview_is_selected_structured_and_does_not_create_project() {
+        let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        let project = root.join("missing");
+        assert!(!project.exists());
+        let options = CheckOptions {
+            project: project.clone(),
+            project_explicit: true,
+            collectors: vec!["landlock".into()],
+            collector_options: Default::default(),
+            json: true,
+        };
+        let report = check_report(&options, true).unwrap();
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["kind"], "setup_preview");
+        assert_eq!(value["project"]["initialized"], false);
+        assert_eq!(value["collectors"].as_array().unwrap().len(), 1);
+        assert_eq!(value["collectors"][0]["id"], "landlock");
+        assert_eq!(value["collectors"][0]["ready"], false);
+        let helper = value["collectors"][0]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|feature| feature["name"] == "Landlock helper")
+            .unwrap();
+        assert_eq!(helper["available"], false);
+        assert_eq!(
+            helper["remediation"]["command"],
+            json!(["asb", "tool", "install", "landlock-core"])
+        );
+        assert!(helper["remediation"]["working_directory"].is_null());
+        assert!(!project.exists());
+    }
+
+    #[test]
+    fn setup_preview_helper_command_is_scoped_to_initialized_project() {
+        let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join(".asb")).unwrap();
+        std::fs::create_dir(root.join("child")).unwrap();
+        std::fs::write(
+            root.join(".asb/project.toml"),
+            toml::to_string(&crate::project::ProjectConfig::default()).unwrap(),
+        )
+        .unwrap();
+        let options = CheckOptions {
+            project: root.clone(),
+            project_explicit: true,
+            collectors: vec!["apparmor".into()],
+            collector_options: Default::default(),
+            json: true,
+        };
+        let value = serde_json::to_value(check_report(&options, true).unwrap()).unwrap();
+        assert_eq!(value["project"]["initialized"], true);
+        assert_eq!(resolve_project(&root.join("child"), false).unwrap().0, root);
+        assert!(resolve_project(&root.join("child"), true).is_err());
+        let helper = value["collectors"][0]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|feature| feature["name"] == "AppArmor helper")
+            .unwrap();
+        assert_eq!(
+            helper["remediation"]["working_directory"],
+            root.to_str().unwrap()
+        );
+        assert_eq!(
+            helper["remediation"]["command"],
+            json!(["asb", "tool", "install", "apparmor-core"])
+        );
+        std::fs::remove_file(root.join(".asb/project.toml")).unwrap();
+        std::fs::remove_dir(root.join("child")).unwrap();
+        std::fs::remove_dir(root.join(".asb")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_check_rejects_non_utf8_project_path_without_panicking() {
+        use std::os::unix::ffi::OsStringExt;
+        let parent = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        std::fs::create_dir(&parent).unwrap();
+        let root = parent.join(OsString::from_vec(b"project-\xff".to_vec()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join(".asb")).unwrap();
+        std::fs::write(
+            root.join(".asb/project.toml"),
+            toml::to_string(&crate::project::ProjectConfig::default()).unwrap(),
+        )
+        .unwrap();
+        let options = CheckOptions {
+            project: root.clone(),
+            project_explicit: true,
+            collectors: vec!["landlock".into()],
+            collector_options: Default::default(),
+            json: true,
+        };
+        let error = check(&options, false).unwrap_err();
+        assert!(error.contains("project paths must be UTF-8"), "{error}");
+        std::fs::remove_file(root.join(".asb/project.toml")).unwrap();
+        std::fs::remove_dir(root.join(".asb")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir(parent).unwrap();
     }
 
     #[test]
