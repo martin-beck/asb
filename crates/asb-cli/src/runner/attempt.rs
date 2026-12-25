@@ -1476,6 +1476,11 @@ impl<'a> CompletedAttempt<'a> {
         // official grading, or later post-processing while another admitted
         // peer is still executing or measuring.
         if let Some(barrier) = context.options.settlement_barrier {
+            #[cfg(test)]
+            phases::entry_test_support::observe_campaign_settlement(
+                &context.project_root,
+                phases::entry_test_support::CampaignSettlementPhase::LocalBarrier,
+            );
             barrier
                 .arrive(context.options.replica)
                 .map_err(|error| settlement_failure(error, &settled.issues))?;

@@ -605,7 +605,12 @@ impl<'a> Driver<'a> {
                     }
                     match peer.endpoint.read(&mut peer.incoming[peer.incoming_len..]) {
                         Ok(0) => return self.coordinator.fail(Unavailable::MissingReceipt),
-                        Ok(_) if !pending => {
+                        Ok(_)
+                            if !matches!(
+                                self.coordinator.status(),
+                                Status::Pending { waiting, .. } if waiting.contains(name)
+                            ) =>
+                        {
                             return self.coordinator.fail(Unavailable::UnexpectedReceipt);
                         }
                         Ok(count) => peer.incoming_len += count,
@@ -674,6 +679,9 @@ impl<'a> Driver<'a> {
         }
         let status = self.coordinator.status();
         if status == Status::Ready {
+            if self.peers.values().any(|peer| peer.incoming_len != 0) {
+                return self.coordinator.fail(Unavailable::UnexpectedReceipt);
+            }
             self.pending_deadline = None;
         }
         status
@@ -1342,6 +1350,54 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn partial_unsolicited_frame_after_last_ack_fails_immediately() {
+        let begin = boundary(1, 1, BoundaryKind::Begin);
+        let (mut driver, mut a, mut b, _cancel) = setup();
+        request(&mut driver, &mut a, &mut b, begin);
+        let ack = encode(begin, Message::Observed);
+        a.write_all(&ack).unwrap();
+        assert!(matches!(driver.drive(), Status::Pending { .. }));
+        b.write_all(&ack).unwrap();
+        b.write_all(&ack[..1]).unwrap();
+        assert_eq!(
+            driver.drive(),
+            Status::Unavailable(Unavailable::UnexpectedReceipt)
+        );
+    }
+
+    #[test]
+    fn partial_duplicate_from_acknowledged_peer_fails_before_other_receipt() {
+        for first_is_a in [true, false] {
+            for separate_read in [true, false] {
+                let begin = boundary(1, 1, BoundaryKind::Begin);
+                let (mut driver, mut a, mut b, _cancel) = setup();
+                request(&mut driver, &mut a, &mut b, begin);
+                let ack = encode(begin, Message::Observed);
+                let (first, other) = if first_is_a {
+                    (&mut a, &mut b)
+                } else {
+                    (&mut b, &mut a)
+                };
+                first.write_all(&ack).unwrap();
+                if separate_read {
+                    assert!(matches!(driver.drive(), Status::Pending { .. }));
+                }
+                first.write_all(&ack[..1]).unwrap();
+                assert_eq!(
+                    driver.drive(),
+                    Status::Unavailable(Unavailable::UnexpectedReceipt),
+                    "first_is_a={first_is_a}, separate_read={separate_read}"
+                );
+                other.write_all(&ack).unwrap();
+                assert_eq!(
+                    driver.request(boundary(2, 1, BoundaryKind::End)),
+                    Status::Unavailable(Unavailable::UnexpectedReceipt)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unsolicited_receipt_before_full_request_is_rejected() {
         let begin = boundary(1, 1, BoundaryKind::Begin);
         for offset in [0, FRAME_BYTES - 1] {
@@ -1487,20 +1543,27 @@ pub(super) mod tests {
         let (cancel, _cancel_peer) = UnixStream::pair().unwrap();
         let mut driver =
             Driver::with_producers(NONCE, vec![("landlock", producer)], cancel).unwrap();
-        for boundary in [
-            boundary(1, 1, BoundaryKind::Begin),
-            boundary(2, 1, BoundaryKind::End),
-        ] {
-            assert!(matches!(driver.request(boundary), Status::Pending { .. }));
-            while matches!(driver.coordinator.status(), Status::Pending { .. }) {
-                assert!(!matches!(driver.drive(), Status::Unavailable(_)));
-            }
+        assert!(matches!(
+            driver.request(boundary(1, 1, BoundaryKind::Begin)),
+            Status::Pending { .. }
+        ));
+        while matches!(driver.coordinator.status(), Status::Pending { .. }) {
+            assert!(!matches!(driver.drive(), Status::Unavailable(_)));
         }
-        assert_eq!(driver.peers["landlock"].incoming_len, 1);
-        assert_eq!(
-            driver.close_producer_writes(),
-            Status::Unavailable(Unavailable::UnexpectedReceipt)
-        );
+        assert!(matches!(
+            driver.request(boundary(2, 1, BoundaryKind::End)),
+            Status::Pending { .. }
+        ));
+        let mut status = driver.drive();
+        while matches!(status, Status::Pending { .. }) {
+            status = driver.drive();
+        }
+        // The extra byte can arrive in the same read cycle or later. Once
+        // observed, it must invalidate the handshake before close succeeds.
+        if status == Status::Ready {
+            status = driver.drive();
+        }
+        assert_eq!(status, Status::Unavailable(Unavailable::UnexpectedReceipt));
         let completions = driver.stop_producers();
         assert_eq!(completions.len(), 1);
         assert_eq!(completions[0].1.guardian_cleanup_confirmed, Some(true));

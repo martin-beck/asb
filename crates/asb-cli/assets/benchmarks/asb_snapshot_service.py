@@ -25,6 +25,10 @@ _MARKER = re.compile(rb'tool-(begin|end):([A-Za-z0-9_-]{1,80})(?::([0-9]+):([0-9
 REPLAY_ORDER_WAIT_SECONDS = 30
 MAX_PROGRESS_BOUNDARIES = 4096
 _PRIVATE_PYTHON = '/opt/asb-private/tools/python3'
+MAX_REPLAY_WITNESS_EVENTS = 8192
+MAX_REPLAY_WITNESS_DROPPED = 4294967295
+REPLAY_WITNESS_NAME = 'snapshot-replay-apply-witness.json'
+_NATIVE_OPERATION = re.compile(r'([a-z][a-z0-9-]{0,31})-(0|[1-9][0-9]{0,15})')
 
 
 def _replay_progress(position, phase, elapsed_ns=None):
@@ -333,6 +337,71 @@ class SnapshotApplier:
         self(self.previous + 1)
 
 
+class ReplayApplyWitness:
+    """Bounded, opt-in observation of replay application, not task ownership.
+
+    Thread IDs are userspace candidates without generation or namespace proof.
+    A future kernel witness must independently establish task identity. No alias,
+    arguments, paths or tool output are retained.
+    """
+    def __init__(self, limit=MAX_REPLAY_WITNESS_EVENTS):
+        if (not isinstance(limit, int) or isinstance(limit, bool)
+                or not 0 <= limit <= MAX_REPLAY_WITNESS_EVENTS):
+            raise ValueError('replay witness event limit is invalid')
+        self.limit = limit
+        self.events = []
+        self.dropped = 0
+        self.dropped_saturated = False
+
+    def observe(self, phase, alias, sequence, outcome=None):
+        if len(self.events) >= self.limit:
+            if self.dropped < MAX_REPLAY_WITNESS_DROPPED:
+                self.dropped += 1
+            else:
+                self.dropped_saturated = True
+            return
+        match = _NATIVE_OPERATION.fullmatch(alias)
+        ordinal = int(match.group(2)) if match else None
+        # JavaScript's native broker ordinals are safe integers.
+        if ordinal is not None and ordinal > 9007199254740991:
+            ordinal = None
+        self.events.append({
+            'schema_version': 1,
+            'kind': 'snapshot-replay-apply',
+            'phase': phase,
+            'snapshot_sequence': sequence,
+            'native_ordinal_candidate': ordinal,
+            'ordinal_source': 'alias-unverified' if ordinal is not None else 'unknown',
+            'thread_id_candidate': threading.get_native_id(),
+            'identity_source': 'userspace-unverified',
+            'monotonic_ns': time.monotonic_ns(),
+            'clock_domain': 'supervisor-monotonic-unverified',
+            'outcome': outcome,
+        })
+
+    def snapshot(self):
+        return {'schema_version': 1, 'events': [dict(event) for event in self.events],
+                'dropped': self.dropped, 'dropped_saturated': self.dropped_saturated,
+                'scope': 'snapshot-apply-only', 'causal_attribution': False}
+
+
+def publish_replay_witness(path, service):
+    """Best-effort exclusive receipt; incomplete publication is never replay failure."""
+    if path is None or service.witness_receipt is None:
+        return
+    try:
+        receipt = service.witness_receipt.snapshot()
+        receipt['observer_failures'] = service.witness_failures
+        data = json.dumps(receipt, separators=(',', ':')).encode('ascii')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, 'wb') as output:
+            output.write(data)
+            output.flush()
+    except Exception:
+        # Preserve any existing or partial receipt; this is optional evidence.
+        pass
+
+
 class SnapshotReplay:
     """Apply recorded tool-end boundaries and the final replay workspace state.
 
@@ -340,7 +409,7 @@ class SnapshotReplay:
     the actual application mechanism. This protocol is an offline prototype.
     """
     def __init__(self, boundaries, apply, order_wait_seconds=REPLAY_ORDER_WAIT_SECONDS, finalize=None, boundary=None,
-                 after_apply=None):
+                 after_apply=None, witness=None):
         self.boundaries = list(boundaries)
         if any(not isinstance(item, tuple) or len(item) != 2 or
                not isinstance(item[0], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', item[0]) or
@@ -354,6 +423,9 @@ class SnapshotReplay:
         self.finalize = finalize
         self.boundary = boundary or nullcontext
         self.after_apply = after_apply
+        self.witness = witness
+        self.witness_receipt = witness
+        self.witness_failures = 0
         self.order_wait_seconds = order_wait_seconds
         self.position = 0
         self.waiting = {}
@@ -361,6 +433,17 @@ class SnapshotReplay:
         self.closed = False
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
+
+    def _witness(self, phase, alias, sequence, outcome=None):
+        if self.witness is None:
+            return
+        try:
+            self.witness.observe(phase, alias, sequence, outcome)
+        except Exception:
+            # Observation is never a replay prerequisite. A broken observer is
+            # disabled for the remainder of this attempt and reported as loss.
+            self.witness_failures += 1
+            self.witness = None
 
     def marker(self, action, alias, process=None, thread=None):
         with self.changed:
@@ -392,7 +475,13 @@ class SnapshotReplay:
                     with self.boundary() as guard:
                         frozen = time.monotonic_ns()
                         _replay_progress(self.position,'apply-start',frozen-started)
-                        self.apply(sequence)
+                        self._witness('begin', alias, sequence)
+                        try:
+                            self.apply(sequence)
+                        except BaseException:
+                            self._witness('end', alias, sequence, 'failed')
+                            raise
+                        self._witness('end', alias, sequence, 'completed')
                         if self.after_apply is not None:self.after_apply(guard)
                         if guard is not None:guard.check()
                         applied = time.monotonic_ns()
