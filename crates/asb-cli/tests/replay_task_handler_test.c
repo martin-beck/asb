@@ -19,18 +19,23 @@
 struct marker { uint64_t attempt, operation, phase, generation, leader_generation, monotonic_ns; uint32_t pid, tid; };
 struct lifetime { uint64_t generation,operation; };
 struct lifecycle { uint64_t kind,parent_generation,generation,operation,monotonic_ns;uint32_t parent_tid,tid; };
-static struct marker event;
-static struct lifecycle forked,exited;
-static unsigned seen,forks,exits;
+static struct marker event,first_begin,first_end;
+static struct lifecycle forked,exited,handler_exit;
+static unsigned seen,forks,exits,handler_exits,unexpected;
 static int receive(void *context, void *data, size_t size) {
     (void)context;
     if(size==sizeof(event)){memcpy(&event,data,size);seen++;return 0;}
     if(size==sizeof(struct lifecycle)){
         struct lifecycle *item=data;
+        /* This controlled fixture admits just the first handler and its one
+           child. Never discard unknown operations or lifecycle identities. */
         if(item->kind==1 && item->operation==2){forked=*item;forks++;}
-        if(item->kind==2 && item->operation==2){exited=*item;exits++;}
+        else if(item->kind==2 && item->operation==2){exited=*item;exits++;}
+        else if(item->kind==2 && item->operation==0){handler_exit=*item;handler_exits++;}
+        else unexpected++;
         return 0;
     }
+    unexpected++;
     return -1;
 }
 static uint64_t ticks(uint32_t pid) {
@@ -95,9 +100,11 @@ int main(int argc,char **argv) {
         printf("sequence=%u phase=%s tid=%u generation=%llu leader_generation=%llu\n",seq,phase,tid,
                (unsigned long long)event.generation,(unsigned long long)event.leader_generation);
         if(i==0){
+            first_begin=event;
             struct lifetime seed={.generation=event.generation,.operation=2};
             if(bpf_map_update_elem(bpf_object__find_map_fd_by_name(obj,"tasks"),&event.tid,&seed,BPF_NOEXIST)){result=21;goto cleanup;}
         }
+        if(i==1)first_end=event;
         if(getenv("ASB_TEST_CANCEL_BLOCKED")){result=20;goto cleanup;}
         if(write(input[1],"CONTINUE\n",9)!=9){result=13;goto cleanup;}
     }
@@ -113,11 +120,43 @@ int main(int argc,char **argv) {
         result=26;goto cleanup;
     }
     if(!WIFEXITED(outsider_status)||WEXITSTATUS(outsider_status)){result=26;goto cleanup;}
+    /* A seeded handler and its descendant are the only admitted tasks. */
+    struct lifetime outsider_lifetime;
+    uint32_t outsider_tid=(uint32_t)outsider;
+    errno=0;
+    if(bpf_map_lookup_elem(bpf_object__find_map_fd_by_name(obj,"tasks"),&outsider_tid,&outsider_lifetime)==0 || errno!=ENOENT){result=27;goto cleanup;}
     unsigned late_pid;
     if(line(output[0],text,sizeof(text)) || sscanf(text,"{\"late_child_alive\": true, \"pid\": %u}",&late_pid)!=1){result=14;goto cleanup;}
-    if(ring_buffer__poll(ring,1000)<0 || forks!=1 || forked.tid!=late_pid || !forked.generation || forked.operation!=2){result=22;goto cleanup;}
+    if(ring_buffer__poll(ring,1000)<0 || unexpected || forks!=1 || exits || handler_exits!=1 ||
+       forked.tid!=late_pid || forked.tid==outsider_tid || !forked.generation || forked.operation!=2 ||
+       forked.parent_tid!=first_begin.tid || forked.parent_generation!=first_begin.generation ||
+       first_end.tid!=first_begin.tid || first_end.generation!=first_begin.generation ||
+       handler_exit.tid!=first_begin.tid || handler_exit.generation!=first_begin.generation ||
+       handler_exit.tid==outsider_tid || handler_exit.parent_tid || handler_exit.parent_generation ||
+       handler_exit.monotonic_ns<=first_end.monotonic_ns ||
+       forked.monotonic_ns<first_begin.monotonic_ns || forked.monotonic_ns>first_end.monotonic_ns){
+        fprintf(stderr,"fork mismatch: unexpected=%u forks=%u exits=%u handler_exits=%u child=%u/%u outsider=%u generation=%llu operation=%llu parent=%u/%u generation=%llu/%llu begin=%llu fork=%llu end=%llu\n",
+                unexpected,forks,exits,handler_exits,forked.tid,late_pid,outsider_tid,(unsigned long long)forked.generation,
+                (unsigned long long)forked.operation,forked.parent_tid,first_begin.tid,
+                (unsigned long long)forked.parent_generation,(unsigned long long)first_begin.generation,
+                (unsigned long long)first_begin.monotonic_ns,(unsigned long long)forked.monotonic_ns,
+                (unsigned long long)first_end.monotonic_ns);
+        result=22;goto cleanup;}
     if(line(output[0],text,sizeof(text)) || strcmp(text,"CHILD_EXITED\n")){result=23;goto cleanup;}
-    if(ring_buffer__poll(ring,1000)<0 || exits!=1 || exited.tid!=late_pid || exited.generation!=forked.generation){result=24;goto cleanup;}
+    if(ring_buffer__poll(ring,1000)<0 || unexpected || forks!=1 || exits!=1 || handler_exits!=1 ||
+       exited.tid!=late_pid || exited.tid==outsider_tid || exited.generation!=forked.generation ||
+       exited.operation!=2 || exited.parent_tid || exited.parent_generation ||
+       exited.monotonic_ns<=first_end.monotonic_ns || exited.monotonic_ns<forked.monotonic_ns){result=24;goto cleanup;}
+    /* Stop new fork and exit observations before the final map/ring check.
+       This is a bounded fixture check, not proof of callback quiescence. */
+    if(bpf_link__destroy(fork_link)){fork_link=NULL;result=29;goto cleanup;}
+    fork_link=NULL;
+    if(bpf_link__destroy(exit_link)){exit_link=NULL;result=29;goto cleanup;}
+    exit_link=NULL;
+    if(ring_buffer__poll(ring,0)<0 || unexpected || forks!=1 || exits!=1 || handler_exits!=1){result=29;goto cleanup;}
+    uint32_t key;
+    if(bpf_map_get_next_key(bpf_object__find_map_fd_by_name(obj,"tasks"),NULL,&key)==0 || errno!=ENOENT ||
+       forked.parent_tid==outsider_tid || handler_exit.tid==outsider_tid || exited.tid==outsider_tid){result=28;goto cleanup;}
     if(write(input[1],"DONE\n",5)!=5){result=25;goto cleanup;}
     uint32_t zero=0;uint64_t drops=0;
     if(bpf_map_lookup_elem(bpf_object__find_map_fd_by_name(obj,"drops"),&zero,&drops)||drops){result=15;goto cleanup;}

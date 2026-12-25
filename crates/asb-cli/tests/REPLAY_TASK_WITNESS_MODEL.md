@@ -81,8 +81,13 @@ descendant escaping the test process group or every possible interruption race.
 An extended local fixture seeds the observed first handler task generation in
 a test BPF map and tracks its fork and exit events. The child spawned during
 apply remained alive after apply end; its fork and exit generations matched,
-and the fork retained the operation candidate. An unrelated controller child
-was not admitted. The test checks ring/admission loss counters. The seed is
+and the fork retained the operation candidate. The fork's parent TID and full
+generation match the seeded handler, and the child exit occurs after the first
+apply-end marker. An unrelated controller child is absent from the task map and
+the retained lifecycle records. Unexpected kinds, operations, identities or
+extra lifecycle events fail this controlled fixture; its own handler exit with
+cleared operation is checked separately. The test checks ring/admission loss
+counters, but final detachment and a zero poll do not prove callback quiescence. The seed is
 supplied after observing the marker, not established by production custody;
 fork tracepoints are globally attached but filter to the tiny admitted map.
 Unobserved lifecycle paths, late descendant work, map races, kernel-generated
