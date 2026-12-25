@@ -84,7 +84,8 @@ apply remained alive after apply end; its fork and exit generations matched,
 and the fork retained the operation candidate. The fork's parent TID and full
 generation match the seeded handler, and the child exit occurs after the first
 apply-end marker. An unrelated controller child is absent from the task map and
-the retained lifecycle records. Unexpected kinds, operations, identities or
+the retained lifecycle records; it remains alive behind a pipe while the map is
+checked, then is released and reaped. Unexpected kinds, operations, identities or
 extra lifecycle events fail this controlled fixture; its own handler exit with
 cleared operation is checked separately. The test checks ring/admission loss
 counters, but final detachment and a zero poll do not prove callback quiescence. The seed is

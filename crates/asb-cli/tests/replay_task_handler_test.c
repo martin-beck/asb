@@ -58,7 +58,7 @@ int main(int argc,char **argv) {
     if(argc!=5)return 2;
     signal(SIGPIPE,SIG_IGN);
     if(prctl(PR_SET_CHILD_SUBREAPER,1))return 3;
-    int input[2],output[2],result=0,marker_fd=-1;pid_t child=-1;
+    int input[2],output[2],result=0,marker_fd=-1,outsider_pipe[2]={-1,-1};pid_t child=-1,outsider=-1;
     struct bpf_object *obj=NULL;struct bpf_link *link=NULL,*fork_link=NULL,*exit_link=NULL;struct ring_buffer *ring=NULL;
     if(pipe(input)||pipe(output))return 3;
     child=fork();if(child<0)return 4;
@@ -108,23 +108,23 @@ int main(int argc,char **argv) {
         if(getenv("ASB_TEST_CANCEL_BLOCKED")){result=20;goto cleanup;}
         if(write(input[1],"CONTINUE\n",9)!=9){result=13;goto cleanup;}
     }
-    pid_t outsider=fork();
+    if(pipe(outsider_pipe)){result=26;goto cleanup;}
+    outsider=fork();
     if(outsider<0){result=26;goto cleanup;}
-    if(!outsider)_exit(0);
-    int outsider_status;pid_t outsider_wait=0;
-    for(int i=0;i<100 && !outsider_wait;i++){outsider_wait=waitpid(outsider,&outsider_status,WNOHANG);if(!outsider_wait)usleep(10000);}
-    if(outsider_wait!=outsider){
-        kill(outsider,SIGKILL);outsider_wait=0;
-        for(int i=0;i<100 && !outsider_wait;i++){outsider_wait=waitpid(outsider,&outsider_status,WNOHANG);if(!outsider_wait)usleep(10000);}
-        if(outsider_wait!=outsider)fprintf(stderr,"outsider cleanup unconfirmed\n");
-        result=26;goto cleanup;
-    }
-    if(!WIFEXITED(outsider_status)||WEXITSTATUS(outsider_status)){result=26;goto cleanup;}
-    /* A seeded handler and its descendant are the only admitted tasks. */
+    if(!outsider){char release;close(outsider_pipe[1]);
+        _exit(read(outsider_pipe[0],&release,1)==1 && release=='X' ? 0 : 1);}
+    close(outsider_pipe[0]);outsider_pipe[0]=-1;
+    /* Check while the unrelated child is alive, before exit can remove it. */
     struct lifetime outsider_lifetime;
     uint32_t outsider_tid=(uint32_t)outsider;
     errno=0;
     if(bpf_map_lookup_elem(bpf_object__find_map_fd_by_name(obj,"tasks"),&outsider_tid,&outsider_lifetime)==0 || errno!=ENOENT){result=27;goto cleanup;}
+    if(write(outsider_pipe[1],"X",1)!=1){result=26;goto cleanup;}
+    close(outsider_pipe[1]);outsider_pipe[1]=-1;
+    int outsider_status;pid_t outsider_wait=0;
+    for(int i=0;i<100 && !outsider_wait;i++){outsider_wait=waitpid(outsider,&outsider_status,WNOHANG);if(!outsider_wait)usleep(10000);}
+    if(outsider_wait!=outsider || !WIFEXITED(outsider_status)||WEXITSTATUS(outsider_status)){result=26;goto cleanup;}
+    outsider=-1;
     unsigned late_pid;
     if(line(output[0],text,sizeof(text)) || sscanf(text,"{\"late_child_alive\": true, \"pid\": %u}",&late_pid)!=1){result=14;goto cleanup;}
     if(ring_buffer__poll(ring,1000)<0 || unexpected || forks!=1 || exits || handler_exits!=1 ||
@@ -162,6 +162,11 @@ int main(int argc,char **argv) {
     if(bpf_map_lookup_elem(bpf_object__find_map_fd_by_name(obj,"drops"),&zero,&drops)||drops){result=15;goto cleanup;}
     puts("actual handlers matched; late child fork and exit generation matched; lineage not causal");
 cleanup:
+    if(outsider_pipe[0]>=0)close(outsider_pipe[0]);
+    if(outsider_pipe[1]>=0)close(outsider_pipe[1]);
+    if(outsider>0){int status;pid_t waited=waitpid(outsider,&status,WNOHANG);
+        if(!waited){kill(outsider,SIGKILL);for(int i=0;i<100 && !waited;i++){waited=waitpid(outsider,&status,WNOHANG);if(!waited)usleep(10000);}}
+        if(waited!=outsider && !(waited<0 && errno==ECHILD)){fprintf(stderr,"outsider cleanup unconfirmed\n");if(!result)result=26;}}
     if(result && write(input[1],"CANCEL\n",7)<0 && errno!=EPIPE)
         fprintf(stderr,"cancellation delivery unconfirmed\n");
     if(ring)ring_buffer__free(ring);
