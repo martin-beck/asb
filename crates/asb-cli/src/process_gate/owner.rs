@@ -79,6 +79,15 @@ impl TraceState {
             true
         }
     }
+
+    fn admit_or_interrupt(&mut self, newly_requested: bool) -> bool {
+        self.started = true;
+        self.pending_interrupt || newly_requested
+    }
+
+    fn remove_terminal(&mut self, pid: libc::pid_t) -> u64 {
+        self.tracees.remove(&pid).expect("known terminal tracee")
+    }
 }
 
 impl Owner {
@@ -448,6 +457,12 @@ impl Owner {
             return self.finish_interrupted_launcher(child, &principal, control);
         }
         attach_lifecycle_trace(root)?;
+        #[cfg(test)]
+        ATTACH_READY.with(|slot| {
+            if let Some(sender) = slot.borrow_mut().take() {
+                sender.send(()).unwrap();
+            }
+        });
         let mut state = TraceState::new(root);
         let mut descriptors = [
             libc::pollfd {
@@ -471,6 +486,8 @@ impl Owner {
                 revents: 0,
             },
         ];
+        #[cfg(test)]
+        let mut defer_initial_stop = true;
         loop {
             if self.cancelled()? {
                 let _ = self.abort_tracees(
@@ -484,14 +501,27 @@ impl Owner {
                     "native gate execution cancelled or owner exited",
                 ));
             }
-            let next = match self.take_trace_events(
-                &mut state,
-                trace,
-                &ready.release,
-                &root_executable,
-                &principal,
-                &mut control,
-            ) {
+            #[cfg(test)]
+            let defer = defer_initial_stop && test_defer_attach_stop();
+            #[cfg(test)]
+            if defer {
+                descriptors[2].fd = -1;
+            }
+            #[cfg(not(test))]
+            let defer = false;
+            let next = if defer {
+                Ok(None)
+            } else {
+                self.take_trace_events(
+                    &mut state,
+                    trace,
+                    &ready.release,
+                    &root_executable,
+                    &principal,
+                    &mut control,
+                )
+            };
+            let next = match next {
                 Ok(next) => next,
                 Err(error) => {
                     let _ = self.abort_tracees(
@@ -523,10 +553,19 @@ impl Owner {
                 }
                 None => false,
             };
-            if interrupt {
-                if !state.request_interrupt_before_start() {
-                    self.interrupt_principal(&principal, control.as_deref_mut())?;
-                }
+            if interrupt && !state.request_interrupt_before_start() {
+                self.interrupt_principal(&principal, control.as_deref_mut())?;
+            }
+            #[cfg(test)]
+            if defer && interrupt {
+                defer_initial_stop = false;
+                descriptors[2].fd = self.child_events.as_raw_fd();
+                ATTACH_INTERRUPT_CONSUMED.with(|slot| {
+                    if let Some(sender) = slot.borrow_mut().take() {
+                        sender.send(()).unwrap();
+                    }
+                });
+                continue;
             }
             // `SIGCHLD` writes child_events for every ptrace transition. This
             // blocks until a real lifecycle, ownership, or control event—no
@@ -570,9 +609,8 @@ impl Owner {
             let Some((pid, status)) = wait_known_tracee(&state.tracees)? else {
                 return Ok(None);
             };
-            let process = state.tracees[&pid];
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-                state.tracees.remove(&pid);
+                let process = state.remove_terminal(pid);
                 if state.exited.insert(process) {
                     record(
                         trace,
@@ -591,6 +629,7 @@ impl Owner {
                 }
                 continue;
             }
+            let process = state.tracees[&pid];
             if !libc::WIFSTOPPED(status) {
                 continue;
             }
@@ -610,7 +649,6 @@ impl Owner {
                     None,
                     root_executable.clone(),
                 )?;
-                state.started = true;
                 let interrupt = if state.pending_interrupt {
                     true
                 } else {
@@ -626,7 +664,7 @@ impl Owner {
                 // Admission is committed at this control read. An interrupt
                 // observed here stops the launcher; a later request is handled
                 // as an interrupt of the admitted principal.
-                if interrupt {
+                if state.admit_or_interrupt(interrupt) {
                     self.interrupt_principal(principal, control.as_deref_mut())?;
                     // The launcher has not executed user code. Terminate it
                     // even if its inherited SIGINT mask or disposition would
@@ -646,7 +684,11 @@ impl Owner {
                             return Err(error);
                         }
                     }
-                    ptrace_continue(pid, 0)?;
+                    if let Err(error) = ptrace_continue(pid, 0)
+                        && error.raw_os_error() != Some(libc::ESRCH)
+                    {
+                        return Err(error);
+                    }
                     continue;
                 }
                 ptrace_continue(pid, 0)?;
@@ -1133,11 +1175,20 @@ fn test_interrupt_barrier() {
 #[cfg(test)]
 thread_local! {
     static INTERRUPT_TEST_BARRIER: std::cell::RefCell<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = const { std::cell::RefCell::new(None) };
+    static DEFER_ATTACH_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ATTACH_READY: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+    static ATTACH_INTERRUPT_CONSUMED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_defer_attach_stop() -> bool {
+    DEFER_ATTACH_STOP.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
 mod wait_tests {
     use super::*;
+    use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
     use std::time::{Duration, Instant};
 
@@ -1146,9 +1197,164 @@ mod wait_tests {
         let mut state = TraceState::new(123);
         assert!(state.request_interrupt_before_start());
         assert!(state.pending_interrupt);
-        state.started = true;
-        assert!(state.pending_interrupt);
+        assert!(state.admit_or_interrupt(false));
         assert!(!state.request_interrupt_before_start());
+    }
+
+    #[test]
+    fn terminal_tracee_is_removed_before_a_fallible_exit_record() {
+        let mut state = TraceState::new(123);
+        let process = state.remove_terminal(123);
+        let record_result: io::Result<()> = Err(io::Error::other("injected trace write failure"));
+        assert!(record_result.is_err());
+        assert_eq!(process, crate::agents::native_trace::ROOT_PROCESS);
+        assert!(!state.tracees.contains_key(&123));
+    }
+
+    #[test]
+    fn interrupt_before_attach_stop_is_settled_without_client_release() {
+        use crate::agents::native_trace::{GateWriter, Operation, Transcript};
+        use std::os::fd::AsRawFd;
+
+        const ISOLATED: &str = "ASB_TRACE_ATTACH_STOP_ISOLATED";
+        if std::env::var_os(ISOLATED).is_none() {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "process_gate::owner::wait_tests::interrupt_before_attach_stop_is_settled_without_client_release",
+                    "--nocapture",
+                ])
+                .env(ISOLATED, "1");
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut isolated = KillOnDrop(command.spawn().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(status) = isolated.0.try_wait().unwrap() {
+                    assert!(
+                        status.success(),
+                        "isolated attach-stop test failed: {status}"
+                    );
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    // This process group contains only the isolated test and
+                    // the fixture it spawned.
+                    let result = unsafe { libc::kill(-(isolated.0.id() as i32), libc::SIGKILL) };
+                    let error = (result != 0).then(io::Error::last_os_error);
+                    let _ = isolated.0.wait();
+                    panic!(
+                        "isolated attach-stop test exceeded its deadline; group kill: {error:?}"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        for blocked in [false, true] {
+            let (mut parent, socket) = super::super::control::Parent::pair().unwrap();
+            let mut control =
+                super::super::control::ChildControl::from_test_socket(socket).unwrap();
+            control.ready().unwrap();
+            parent.poll(std::process::id()).unwrap();
+            let (signal_sent, received) = std::sync::mpsc::channel();
+            let (consumed, acknowledged) = std::sync::mpsc::channel();
+            let requester = std::thread::spawn(move || {
+                received.recv_timeout(Duration::from_secs(5)).unwrap();
+                parent
+                    .interrupt(Instant::now() + Duration::from_secs(5))
+                    .unwrap();
+                acknowledged.recv_timeout(Duration::from_secs(5)).unwrap();
+                parent
+            });
+            let mut command = Command::new("/usr/bin/python3");
+            let readiness = super::super::prepare_trace_readiness(&mut command).unwrap();
+            let release_fd = readiness.release.as_raw_fd();
+            let started_fd = readiness.started.as_raw_fd();
+            command.arg("-c").arg("import os,struct,sys\nr=int(sys.argv[1]); s=int(sys.argv[2])\nos.write(s,struct.pack('Q',1))\nos.read(r,8)\nopen(sys.argv[3],'w').write('client started')\n")
+                .arg(release_fd.to_string())
+                .arg(started_fd.to_string());
+            let path = std::env::temp_dir().join(format!(
+                "asb-trace-attach-barrier-{}-{blocked}",
+                std::process::id()
+            ));
+            let marker = path.with_extension("marker");
+            command.arg(&marker);
+            unsafe {
+                command.pre_exec(move || {
+                    if blocked {
+                        let mut signals = std::mem::zeroed::<libc::sigset_t>();
+                        libc::sigemptyset(&mut signals);
+                        libc::sigaddset(&mut signals, libc::SIGINT);
+                        if libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = KillOnDrop(command.spawn().unwrap());
+            let owner = Owner {
+                process: pin(std::process::id() as libc::pid_t).unwrap(),
+                cancellation: event().unwrap(),
+                child_events: event().unwrap(),
+                watcher_done: event().unwrap(),
+                watcher: -1,
+            };
+            owner.install_child_waker().unwrap();
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            let mut trace = GateWriter::for_test(file);
+            DEFER_ATTACH_STOP.with(|defer| defer.set(true));
+            ATTACH_READY.with(|slot| *slot.borrow_mut() = Some(signal_sent));
+            ATTACH_INTERRUPT_CONSUMED.with(|slot| *slot.borrow_mut() = Some(consumed));
+            let status = owner
+                .wait_traced(
+                    &mut child.0,
+                    Some(&mut control),
+                    &mut trace,
+                    &readiness,
+                    None,
+                )
+                .unwrap();
+            DEFER_ATTACH_STOP.with(|defer| defer.set(false));
+            let mut parent = requester.join().unwrap();
+            parent.poll(std::process::id()).unwrap();
+            assert!(parent.acknowledged);
+            assert_eq!(
+                parent.exited,
+                Some(crate::process_termination::ProcessTermination::Signal(
+                    libc::SIGKILL
+                ))
+            );
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+            assert!(!marker.exists());
+            drop(trace);
+            let transcript = Transcript::decode(&std::fs::read(&path).unwrap()).unwrap();
+            assert!(
+                transcript
+                    .events()
+                    .iter()
+                    .any(|event| event.operation == Operation::ProcessStart)
+            );
+            assert!(
+                !transcript
+                    .events()
+                    .iter()
+                    .any(|event| event.operation == Operation::ProcessExec)
+            );
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     struct KillOnDrop(Child);

@@ -507,10 +507,8 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
                 .as_mut()
                 .ok_or_else(|| io::Error::other("agent-only measurement control is missing"))?
                 .principal(child.id())?;
-            if trace.is_some() {
-                if !owner.wait_for_principal_resume(&mut child, control.as_mut())? {
-                    return owner.interrupt_before_trace(&mut child, control.as_mut());
-                }
+            if trace.is_some() && !owner.wait_for_principal_resume(&mut child, control.as_mut())? {
+                return owner.interrupt_before_trace(&mut child, control.as_mut());
             }
         }
         let status = if let Some(trace) = trace.as_mut() {
