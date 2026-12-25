@@ -22,6 +22,8 @@ from asb_staging import upload
 
 SNAPSHOT_PYTHON = '/opt/asb-private/tools/python3/python3'
 SNAPSHOT_PATH = 'PATH=/usr/sbin:/usr/bin:/sbin:/bin'
+REPLAY_WITNESS_NAME = 'snapshot-replay-apply-witness.json'
+REPLAY_WITNESS_LIMIT = 4 * 1024 * 1024
 _DIFF_LINE_LIMIT = 16 * 1024
 _DIFF_RECORD_LIMIT = 100000
 _IDENTITY_OUTPUT_LIMIT = 64 * 1024**3
@@ -39,6 +41,74 @@ _GATE_RELEASE = re.compile(r'/tmp/\.asb-gate-release-[0-9a-f]{32}')
 _RUNTIME_ROOTS = ('/opt/asb-project', '/opt/asb-runtime', '/opt/asb-private')
 _VOLATILE_RUNTIME_ROOTS = (PurePosixPath('/opt/asb-private/attempt'),
                            PurePosixPath('/opt/asb-private/agent-state'))
+
+
+def _witness_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:raise ValueError('duplicate witness key')
+        result[key] = value
+    return result
+
+
+def _canonical_replay_witness(data):
+    receipt = json.loads(data, object_pairs_hook=_witness_pairs)
+    keys = {'schema_version','events','dropped','dropped_saturated','scope',
+            'causal_attribution','observer_failures'}
+    if not isinstance(receipt,dict) or set(receipt) != keys:
+        raise ValueError('invalid witness fields')
+    integer = lambda value, low, high: type(value) is int and low <= value <= high
+    if (type(receipt['schema_version']) is not int or receipt['schema_version'] != 1
+            or receipt['scope'] != 'snapshot-apply-only' or receipt['causal_attribution'] is not False
+            or type(receipt['dropped_saturated']) is not bool
+            or not integer(receipt['dropped'],0,4294967295)
+            or not integer(receipt['observer_failures'],0,1)
+            or not isinstance(receipt['events'],list) or len(receipt['events']) > 8192):
+        raise ValueError('invalid witness header')
+    fields = {'schema_version','kind','phase','snapshot_sequence','native_ordinal_candidate',
+              'ordinal_source','thread_id_candidate','identity_source','monotonic_ns','clock_domain','outcome'}
+    events = []
+    for event in receipt['events']:
+        if not isinstance(event,dict) or set(event) != fields:
+            raise ValueError('invalid witness event fields')
+        ordinal = event['native_ordinal_candidate']
+        if (type(event['schema_version']) is not int or event['schema_version'] != 1
+                or event['kind'] != 'snapshot-replay-apply' or event['phase'] not in ('begin','end')
+                or not integer(event['snapshot_sequence'],1,9007199254740991)
+                or not (ordinal is None or integer(ordinal,0,9007199254740991))
+                or event['ordinal_source'] != ('unknown' if ordinal is None else 'alias-unverified')
+                or not integer(event['thread_id_candidate'],1,4294967295)
+                or event['identity_source'] != 'userspace-unverified'
+                or not integer(event['monotonic_ns'],0,18446744073709551615)
+                or event['clock_domain'] != 'supervisor-monotonic-unverified'
+                or (event['phase'] == 'begin' and event['outcome'] is not None)
+                or (event['phase'] == 'end' and event['outcome'] not in ('completed','failed'))):
+            raise ValueError('invalid witness event')
+        events.append({key:event[key] for key in sorted(fields)})
+    canonical = {key:receipt[key] for key in sorted(keys) if key != 'events'}
+    canonical['events'] = events
+    canonical['custody'] = 'untrusted-task-writable-storage'
+    canonical['supervisor_origin_verified'] = False
+    return json.dumps(canonical,separators=(',',':'),sort_keys=True).encode('ascii')
+
+
+def retain_replay_witness(task):
+    """Copy optional bounded evidence without overwriting an existing artifact."""
+    try:
+        source = task.workspace.snapshot_storage/REPLAY_WITNESS_NAME
+        fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            data = stream.read(REPLAY_WITNESS_LIMIT + 1)
+        if len(data) > REPLAY_WITNESS_LIMIT:
+            return
+        data = _canonical_replay_witness(data)
+        fd = os.open(task.artifacts/REPLAY_WITNESS_NAME,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+    except Exception:
+        # A missing, conflicting, or damaged optional receipt never fails replay.
+        pass
 
 
 def _process_start_ticks(pid):
@@ -1192,7 +1262,8 @@ class IsolatedSnapshot:
                 '--socket','/asb-snapshot-storage/snapshot.sock','--output','/asb-snapshot-storage/snapshot-streams',
                 '--freeze-socket','/asb-snapshot-storage/freeze-control.sock',
                 '--btrfs',tools['btrfs'],'--mkfs',tools['mkfs.btrfs'],'--rsync',tools['rsync']]
-            if replay:args += ['--replay-archive','/asb-snapshot-storage/workspace-snapshots.tar']
+            if replay:args += ['--replay-archive','/asb-snapshot-storage/workspace-snapshots.tar',
+                               '--replay-witness','/asb-snapshot-storage/'+REPLAY_WITNESS_NAME]
             if typed_entry:args += ['--typed-entry']
             for root in extra_roots:args += ['--extra-root',root]
             self.process=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log)
@@ -1471,6 +1542,7 @@ class IsolatedSnapshot:
                 ready=selector.select(600)
             if not ready or self.process.stdout.readline()!=b'SAVED\n':
                 raise ExecutionError('snapshot workspace did not settle; inspect snapshot-supervisor.log')
+            if self.replay:retain_replay_witness(self.task)
             if not deferred:
                 for index,path in enumerate(self.roots):
                     if (path == '/run/adduser' and self.legacy_root is not None
@@ -1553,7 +1625,8 @@ class GuestSnapshot:
             '--output','/asb-snapshot-storage/snapshot-streams','--btrfs',tools['btrfs'],
             '--mkfs',tools['mkfs.btrfs'],'--rsync',tools['rsync'],'--apply-final']
         if replay:
-            args += ['--replay-archive','/asb-snapshot-storage/workspace-snapshots.tar']
+            args += ['--replay-archive','/asb-snapshot-storage/workspace-snapshots.tar',
+                     '--replay-witness','/asb-snapshot-storage/'+REPLAY_WITNESS_NAME]
         if direct_send:
             args += ['--direct-send']
         for root in extra_roots:
@@ -1609,6 +1682,7 @@ class GuestSnapshot:
                     raise ExecutionError('snapshot workspace did not settle after '+reason+'; inspect '+', '.join(logs)+' and snapshot-supervisor.log')
                 raise ExecutionError('snapshot workspace did not settle; inspect snapshot-supervisor.log')
             if self.replay:
+                retain_replay_witness(self.task)
                 return
             require_captured_container_state(self.docker_command, self.task.workspace.container.id,
                                              self.roots, 'changed', self.mutation_baseline)
