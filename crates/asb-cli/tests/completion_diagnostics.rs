@@ -20,7 +20,7 @@ impl Project {
             .join("../../target/completion-diagnostic-fixtures");
         fs::create_dir_all(&parent).unwrap();
         let root = fixture_namespace::allocate(&parent, "").unwrap();
-        for directory in [".asb", "tools", "workloads", "commands"] {
+        for directory in [".asb", "tools", "workloads", "commands", "launches"] {
             fs::create_dir_all(root.join(directory)).unwrap();
         }
         let root = root.canonicalize().unwrap();
@@ -54,9 +54,18 @@ sys.stderr.write('\nASB_HTTP_STATUS=200\nASB_PROXY_STATUS=0\nASB_CONTENT_TYPE=ap
         let agent = root.join("fixture-client");
         fixture_writer::write_file(&root, &agent,format!(r#"#!/usr/bin/python3
 from pathlib import Path
-import os,sys
+import os,sys,tempfile
 root=Path(os.environ['HOME'])
-with (root/'launches').open('a') as output: output.write(str(Path.cwd())+'\n')
+if os.environ.get('FIXTURE_ACCOUNTING_BARRIER'):
+    import time
+    fd,_=tempfile.mkstemp(prefix='ready-',dir=root/'ready')
+    os.close(fd)
+    deadline=time.monotonic()+30
+    while not (root/'release').exists():
+        if time.monotonic()>deadline: sys.exit(92)
+        time.sleep(0.005)
+fd,_=tempfile.mkstemp(prefix='launch-',dir=root/'launches')
+with os.fdopen(fd,'w') as output: output.write(str(Path.cwd())+'\n')
 if {grade}:
     Path('src/parser.py').write_text("def parse_path(value: str) -> list[str]:\n    return [segment for segment in value.split('/') if segment]\n")
 fault={fault:?}
@@ -70,7 +79,11 @@ if fault=='parallel-failure':
     sys.exit(7 if Path.cwd().parent.name.endswith('benchmark-a') else 9)
 checkpoint=root/'sweep-results/.checkpoint'
 if fault=='continuation':
-    (Path.cwd().parent/'.asb-completions').write_text('fixture blocks metadata')
+    blocker=Path.cwd().parent/'.asb-completions'
+    try:
+        with blocker.open('x') as output: output.write('fixture blocks metadata')
+    except FileExistsError:
+        if not blocker.is_file(): raise
 if fault=='replica': (checkpoint/'replicas').write_text('fixture blocks receipt publication')
 if fault=='group': (checkpoint/'completed').write_text('fixture blocks group publication')
 if fault=='input-final':
@@ -97,10 +110,21 @@ sys.exit({exit})
             .unwrap()
     }
     fn launches(&self) -> usize {
-        fs::read_to_string(self.0.join("launches"))
+        fs::read_dir(self.0.join("launches")).unwrap().count()
+    }
+    fn launch_workspaces(&self) -> Vec<PathBuf> {
+        let mut paths = fs::read_dir(self.0.join("launches"))
             .unwrap()
-            .lines()
-            .count()
+            .map(|entry| {
+                PathBuf::from(
+                    fs::read_to_string(entry.unwrap().path())
+                        .unwrap()
+                        .trim_end(),
+                )
+            })
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths
     }
 }
 impl Drop for Project {
@@ -119,6 +143,54 @@ fn json_lines(output: &Output) -> Vec<Value> {
 }
 
 #[test]
+fn concurrent_fixture_clients_record_every_invocation_and_share_the_blocker() {
+    let project = Project::new(false, false, 1, "continuation");
+    let workspace = project.0.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(project.0.join("ready")).unwrap();
+    let output = Command::new("/usr/bin/python3")
+        .arg("-c")
+        .arg(
+            r#"
+import os,subprocess,time
+from pathlib import Path
+root=Path(os.environ['HOME'])
+children=[]
+try:
+    for _ in range(32):
+        children.append(subprocess.Popen([str(root/'fixture-client')]))
+    deadline=time.monotonic()+30
+    while len(list((root/'ready').iterdir())) < 32:
+        if time.monotonic()>deadline: raise RuntimeError('clients did not reach barrier')
+        time.sleep(0.005)
+    (root/'release').write_text('release')
+    deadline=time.monotonic()+30
+    for child in children:
+        status=child.wait(timeout=max(0.01,deadline-time.monotonic()))
+        if status: raise RuntimeError(f'client exited {status}')
+finally:
+    for child in children:
+        if child.poll() is None: child.kill()
+    for child in children: child.wait()
+"#,
+        )
+        .current_dir(&workspace)
+        .isolated_env()
+        .env("HOME", &project.0)
+        .env("FIXTURE_ACCOUNTING_BARRIER", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "fixture clients failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(project.launches(), 32);
+    assert_eq!(project.launch_workspaces(), vec![workspace; 32]);
+    assert!(project.0.join(".asb-completions").is_file());
+}
+
+#[test]
 fn blocked_task_record_preserves_each_grade_primary_failure_and_concurrent_json_summary() {
     for grade in [true, false] {
         for process_failure in [true, false] {
@@ -133,13 +205,30 @@ fn blocked_task_record_preserves_each_grade_primary_failure_and_concurrent_json_
                 assert_eq!(
                     output.status.success(),
                     grade && !process_failure,
-                    "{}",
+                    "grade={grade}, process_failure={process_failure}, json={json}; stdout={} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
                 assert_eq!(
                     project.launches(),
                     4,
-                    "metadata must never retry the client"
+                    "metadata must never retry the client; grade={grade}, process_failure={process_failure}, json={json}; stdout={} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let expected_workspaces = (1..=4)
+                    .map(|index| {
+                        project.0.join(format!(
+                            "results/benchmark-runs/run-001/workspace-concurrency-{index}"
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    project.launch_workspaces(),
+                    expected_workspaces,
+                    "each replica must launch exactly once; grade={grade}, process_failure={process_failure}, json={json}; stdout={} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
                 );
                 if json {
                     let lines = json_lines(&output);
