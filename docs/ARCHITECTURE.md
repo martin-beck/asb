@@ -1,5 +1,14 @@
 # Architecture
 
+Snapshot replay offers an opt-in bounded application witness for an embedding
+caller. It records before and after the synchronous snapshot apply operation,
+including a snapshot sequence and, where its alias has the native marker shape,
+an unverified ordinal candidate. Userspace thread identifiers and alias-derived
+ordinals are not kernel task generations, semantic operation identities, or
+causal attribution. The witness retains no paths, aliases or tool contents;
+overflow is counted. An observer failure disables observation without changing
+replay. The witness is not enabled or published by the production launchers.
+
 Snapshot replay's best-effort Docker network receipt classifies matching
 container network-attachment events as observed, none in the returned history,
 or unknown. A bounded valid prefix can retain a positive observation even if

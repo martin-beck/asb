@@ -21,7 +21,8 @@ from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'assets/benchmarks'))
-from asb_snapshot_service import MarkerServer,SnapshotService,SnapshotReplay,SnapshotApplier,snapshot_sync_command
+from asb_snapshot_service import (MarkerServer,SnapshotService,SnapshotReplay,SnapshotApplier,
+                                  ReplayApplyWitness,snapshot_sync_command)
 import asb_snapshot_service
 import asb_snapshot_control
 import asb_snapshot_send
@@ -1673,6 +1674,60 @@ class SnapshotServiceTest(unittest.TestCase):
                 with self.assertRaisesRegex(ExecutionError, 'project Python'):
                     GuestSnapshot(task,tools,(0,0),['docker'],time.monotonic()+5)
             popen.assert_not_called()
+
+    def test_replay_apply_witness_preserves_ordinal_and_sequence(self):
+        witness=ReplayApplyWitness();applied=[]
+        service=SnapshotReplay([('pi-7',2),('opencode-3',3),('legacy',4)],applied.append,witness=witness)
+        for alias in ('pi-7','opencode-3','legacy'):
+            service.marker('end',alias)
+        service.finish();receipt=witness.snapshot()
+        self.assertEqual(applied,[2,3,4])
+        self.assertFalse(receipt['causal_attribution'])
+        self.assertEqual(receipt['dropped'],0)
+        self.assertEqual([(event['phase'],event['snapshot_sequence'],event['native_ordinal_candidate'])
+                          for event in receipt['events']],
+                         [('begin',2,7),('end',2,7),('begin',3,3),('end',3,3),
+                          ('begin',4,None),('end',4,None)])
+        self.assertTrue(all(event['identity_source']=='userspace-unverified' for event in receipt['events']))
+        self.assertNotIn('legacy',json.dumps(receipt))
+
+    def test_replay_apply_witness_orders_overlapping_markers(self):
+        witness=ReplayApplyWitness();waiting=threading.Event()
+        service=SnapshotReplay([('pi-4',2),('pi-1',3)],lambda _:None,witness=witness)
+        wait=service.changed.wait
+        def observed_wait(timeout=None):
+            waiting.set();return wait(timeout)
+        with patch.object(service.changed,'wait',side_effect=observed_wait):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                later=pool.submit(service.marker,'end','pi-1')
+                self.assertTrue(waiting.wait(2))
+                self.assertEqual(service.marker('end','pi-4'),2)
+                self.assertEqual(later.result(timeout=2),3)
+        service.finish()
+        self.assertEqual([event['native_ordinal_candidate'] for event in witness.snapshot()['events']],
+                         [4,4,1,1])
+
+    def test_replay_apply_witness_is_bounded_and_fail_open(self):
+        witness=ReplayApplyWitness(limit=1)
+        service=SnapshotReplay([('pi-1',2)],lambda _:None,witness=witness)
+        self.assertEqual(service.marker('end','pi-1'),2);service.finish()
+        self.assertEqual((len(witness.events),witness.dropped),(1,1))
+        class Broken:
+            def observe(self,*_args):raise OSError('unavailable')
+        service=SnapshotReplay([('pi-1',2)],lambda _:None,witness=Broken())
+        self.assertEqual(service.marker('end','pi-1'),2);service.finish()
+        self.assertEqual(service.witness_failures,1)
+        self.assertIsNone(service.witness)
+        for limit in (-1,True,asb_snapshot_service.MAX_REPLAY_WITNESS_EVENTS+1):
+            with self.assertRaises(ValueError):ReplayApplyWitness(limit)
+
+    def test_replay_apply_witness_reports_apply_failure_without_changing_it(self):
+        witness=ReplayApplyWitness()
+        def fail(_):raise RuntimeError('apply failed')
+        service=SnapshotReplay([('pi-0',2)],fail,witness=witness)
+        with self.assertRaisesRegex(RuntimeError,'apply failed'):service.marker('end','pi-0')
+        self.assertEqual([event['outcome'] for event in witness.events],[None,'failed'])
+        with self.assertRaisesRegex(RuntimeError,'unconsumed or failed'):service.finish()
 
     def test_replay_waits_for_predecessor_within_bounded_order_window(self):
         applied=[];waiting=threading.Event()
