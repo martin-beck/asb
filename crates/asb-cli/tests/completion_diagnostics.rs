@@ -202,6 +202,31 @@ fn blocked_task_record_preserves_each_grade_primary_failure_and_concurrent_json_
                     vec!["run", "benchmark.toml"]
                 };
                 let output = project.run(&args);
+                let replica_diagnostics = || {
+                    (1..=4)
+                        .map(|index| {
+                            let path = project.0.join(format!(
+                                "results/benchmark-runs/run-001/run-concurrency-{index}.log"
+                            ));
+                            let diagnostic = fs::read_to_string(path)
+                                .ok()
+                                .and_then(|text| {
+                                    text.lines()
+                                        .last()
+                                        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+                                })
+                                .map(|value| {
+                                    format!(
+                                        "process_success={} stderr={}",
+                                        value["process_success"], value["stderr"]
+                                    )
+                                })
+                                .unwrap_or_else(|| "log unavailable or invalid".into());
+                            format!("replica {index}: {diagnostic}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
                 assert_eq!(
                     output.status.success(),
                     grade && !process_failure,
@@ -212,9 +237,10 @@ fn blocked_task_record_preserves_each_grade_primary_failure_and_concurrent_json_
                 assert_eq!(
                     project.launches(),
                     4,
-                    "metadata must never retry the client; grade={grade}, process_failure={process_failure}, json={json}; stdout={} stderr={}",
+                    "metadata must never retry the client; grade={grade}, process_failure={process_failure}, json={json}; stdout={} stderr={}; {}",
                     String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
+                    String::from_utf8_lossy(&output.stderr),
+                    replica_diagnostics()
                 );
                 let expected_workspaces = (1..=4)
                     .map(|index| {
