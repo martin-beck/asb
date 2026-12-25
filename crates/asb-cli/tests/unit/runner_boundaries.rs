@@ -128,6 +128,384 @@ fn ordinary_run_error_aborts_a_waiting_sweep_settlement_peer() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn bounded_settlement_fixture(
+    mut command: Command,
+    timeout: Duration,
+    timeout_ready: Option<&Path>,
+    diagnostics: &Path,
+) -> (std::process::ExitStatus, bool, String) {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    // Both streams go to one owned regular file, so a verbose failure cannot
+    // block the child on an unread pipe. Display is bounded on readback.
+    let log = std::fs::File::create(diagnostics).unwrap();
+    command
+        .process_group(0)
+        .stdout(Stdio::from(log.try_clone().unwrap()))
+        .stderr(Stdio::from(log));
+    let mut child = command.spawn().unwrap();
+    let pid = i32::try_from(child.id()).unwrap();
+    let start_deadline = Instant::now() + Duration::from_secs(30);
+    let mut deadline = timeout_ready.is_none().then(|| Instant::now() + timeout);
+    let mut held_process = None;
+    let (observed, timed_out) = loop {
+        // waitid(WNOWAIT) observes terminal state without releasing the group
+        // leader's PID, allowing cleanup even after an assertion failure.
+        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if waited != 0 {
+            break (false, false);
+        }
+        if deadline.is_none() && timeout_ready.is_some_and(Path::exists) {
+            let ready = timeout_ready.expect("checked ready path");
+            let held_pid = std::fs::read_to_string(ready)
+                .ok()
+                .and_then(|value| value.trim().parse::<i32>().ok())
+                .filter(|value| *value > 0);
+            held_process = held_pid.and_then(|pid| {
+                // SAFETY: pidfd_open returns a new descriptor for this PID.
+                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+                // SAFETY: a successful pidfd_open returns a new owned fd.
+                (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+            });
+            if held_process.is_some() {
+                // The adversarial fixture waits for this acknowledgement
+                // before its group leader exits.
+                let _ = std::fs::write(ready.with_extension("ack"), b"ready");
+            }
+            deadline = Some(Instant::now() + timeout);
+        }
+        if unsafe { info.si_pid() } == pid {
+            break (true, false);
+        }
+        if deadline.map_or_else(
+            || Instant::now() >= start_deadline,
+            |end| Instant::now() >= end,
+        ) {
+            break (false, true);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The leader is still unreaped, so its group ID remains reserved. Signal
+    // the controlled fixture group on both failure and timeout, not only on
+    // the happy path. Empty collector selection avoids separate-group helpers.
+    let term = unsafe { libc::kill(-pid, libc::SIGTERM) };
+    let term_error = (term != 0).then(std::io::Error::last_os_error);
+    if !observed {
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    let kill = unsafe { libc::kill(-pid, libc::SIGKILL) };
+    let kill_error = (kill != 0).then(std::io::Error::last_os_error);
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < reap_deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break None,
+        }
+    };
+    if status.is_none() {
+        // Never block the test indefinitely on an uninterruptible child.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    let mut bytes = Vec::new();
+    if let Ok(file) = std::fs::File::open(diagnostics) {
+        let _ = file.take(65_536).read_to_end(&mut bytes);
+    }
+    let output = String::from_utf8_lossy(&bytes).into_owned();
+    if timeout_ready.is_some() {
+        let held = held_process.expect("could not pin held fixture agent");
+        let mut poll = libc::pollfd {
+            fd: held.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll references one live descriptor and a valid pollfd.
+        assert_eq!(
+            unsafe { libc::poll(&mut poll, 1, 3000) },
+            1,
+            "held agent survived fixture cleanup; {output}"
+        );
+        assert_ne!(
+            poll.revents & libc::POLLIN,
+            0,
+            "held agent exit was not confirmed; {output}"
+        );
+    }
+    for (name, error) in [("SIGTERM", term_error), ("SIGKILL", kill_error)] {
+        assert!(
+            error
+                .as_ref()
+                .is_none_or(|error| error.raw_os_error() == Some(libc::ESRCH)),
+            "{name} fixture group: {error:?}; {output}"
+        );
+    }
+    (
+        status.expect("fixture child could not be reaped within deadline"),
+        timed_out,
+        output,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn settlement_watchdog_cleans_descendant_after_leader_exits() {
+    use crate::test_support::IsolatedEnvironment;
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    let ready = root.join("ready");
+    let script_path = root.join("leader.sh");
+    std::fs::write(
+        &script_path,
+        "#!/bin/sh\nsleep 30 &\nprintf '%s' \"$!\" > \"$1.tmp\"\nmv \"$1.tmp\" \"$1\"\nwhile [ ! -f \"$2\" ]; do sleep 0.02; done\nexit 9\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(&script_path);
+    command
+        .isolated_env()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .arg(&ready)
+        .arg(ready.with_extension("ack"));
+    let (status, timed_out, output) = bounded_settlement_fixture(
+        command,
+        Duration::from_secs(5),
+        Some(&ready),
+        &root.join("diagnostics"),
+    );
+    assert!(
+        !timed_out,
+        "leader failed to exit before deadline: {output}"
+    );
+    assert_eq!(status.code(), Some(9), "{output}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_local_and_sweep_settlement_skip_grading_and_clean_up() {
+    use crate::test_support::IsolatedEnvironment;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar};
+
+    if std::env::var_os("ASB_SETTLEMENT_INTERRUPT_CASE").is_none() {
+        let executable = std::env::current_exe().unwrap();
+        let runtime = executable.parent().unwrap().parent().unwrap().join("asb");
+        for case in ["local", "sweep", "timeout"] {
+            let timeout_namespace = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-settlement-interrupt-watchdog-",
+            )
+            .unwrap();
+            let timeout_ready = timeout_namespace.join("ready");
+            let mut command = Command::new(&executable);
+            command
+                .isolated_env()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("ASB_RUNTIME_EXECUTABLE", &runtime)
+                .env("ASB_SETTLEMENT_INTERRUPT_CASE", case)
+                .env("ASB_SETTLEMENT_TIMEOUT_READY", &timeout_ready)
+                .args([
+                    "--exact",
+                    "runner::boundary_tests::interrupted_local_and_sweep_settlement_skip_grading_and_clean_up",
+                    "--nocapture",
+                ]);
+            let (status, timed_out, output) = bounded_settlement_fixture(
+                command,
+                Duration::from_secs(if case == "timeout" { 1 } else { 45 }),
+                (case == "timeout").then_some(timeout_ready.as_path()),
+                &timeout_namespace.join("diagnostics"),
+            );
+            assert_eq!(timed_out, case == "timeout", "{case}: {status}; {output}");
+            assert!(
+                case == "timeout" || status.success(),
+                "{case}: {status}; {output}"
+            );
+            std::fs::remove_dir_all(&timeout_namespace).unwrap();
+        }
+        return;
+    }
+    let case = std::env::var("ASB_SETTLEMENT_INTERRUPT_CASE").unwrap();
+    let _interruption_guard = crate::interruption::Guard::install();
+    let _disk = crate::disk_space::test_available_mib(100_000);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/settlement-interrupt-fixtures")
+        .join(workloads::TaskIdentity::local("interrupt", None).attempt_id);
+    std::fs::create_dir_all(&root).unwrap();
+    let fixture = Fixture(root.canonicalize().unwrap());
+    let root = &fixture.0;
+    std::env::set_current_dir(root).unwrap();
+    std::fs::create_dir(root.join(".asb")).unwrap();
+    let project = project::ProjectConfig {
+        tools_dir: "tools".into(),
+        workloads_dir: "workloads".into(),
+        workspace_dir: "workspace".into(),
+        ..Default::default()
+    };
+    std::fs::write(
+        root.join(".asb/project.toml"),
+        toml::to_string(&project).unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("workloads")).unwrap();
+    workloads::populate(&root.join("workloads")).unwrap();
+    let agent = root.join("tools/pi/bin/pi");
+    std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    let node = crate::tools::host_executable(Path::new("node")).unwrap();
+    let script = r#"#!NODE_PLACEHOLDER
+const fs=require('node:fs');
+const root=ROOT_PLACEHOLDER;
+const hold=HOLD_PLACEHOLDER;
+const replica=Number(process.cwd().match(/concurrency-(\d+)$/)[1]);
+const body={model:'fixture',tools:[{type:'function',function:{name:'fixture',parameters:{type:'object'}}}],messages:[]};
+(async()=>{
+ const response=await fetch(process.env.OPENAI_BASE_URL+'/chat/completions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+ if(!response.ok)throw new Error('fixture replay request');
+ await response.text();
+ fs.writeFileSync(root+'/agent-'+replica,String(process.pid));
+ if(hold&&replica===2)while(true)await new Promise(resolve=>setTimeout(resolve,20));
+ fs.writeFileSync(process.env.ASB_PI_SUMMARY_PATH,JSON.stringify({schema_version:1,completed:true,steps:1,usage_complete:false,final_answer:'src/cli.py src/registry.py lookup'}));
+ console.log(JSON.stringify({type:'agent_end',messages:[{role:'assistant',content:[{type:'text',text:'src/cli.py src/registry.py lookup'}]}]}));
+})().catch(error=>{console.error(error.message);process.exitCode=9;});
+"#
+    .replace("NODE_PLACEHOLDER", node.to_str().unwrap())
+    .replace("HOLD_PLACEHOLDER", if case != "sweep" { "true" } else { "false" })
+    .replace("ROOT_PLACEHOLDER", &serde_json::to_string(root).unwrap());
+    std::fs::write(&agent, script).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config_path = root.join("benchmark.toml");
+    std::fs::write(&config_path,"agent='pi'\nprovider='openrouter'\nmodel='fixture'\nworkload='repository-navigation'\nconcurrency=2\nworkspace='workspace'\nlog_file='run.log'\n[measurements]\nenabled=true\ndirectory='measurements'\ncollectors=[]\n").unwrap();
+    let config: BenchmarkConfig =
+        toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    let body = serde_json::json!({"model":"fixture","tools":[{"type":"function","function":{"name":"fixture","parameters":{"type":"object"}}}],"messages":[]});
+    let cassette = root.join("input.jsonl");
+    let trace = serde_json::json!({"request":{"method":"POST","url":"/v1/chat/completions","body":body.to_string()},"response":{"status":200,"headers":{"content-type":"application/json"},"body":"{}"}});
+    std::fs::write(&cassette, format!("{trace}\n")).unwrap();
+    let original_cassette = std::fs::read(&cassette).unwrap();
+    let admission = batch::Admission::for_test(2, vec![1, 2], Duration::from_secs(10)).unwrap();
+    let sweep = Arc::new(batch::SettlementBarrier::for_test(3, Duration::from_secs(10)).unwrap());
+    let sweep_member = batch::SweepSettlement::selected(Arc::clone(&sweep), 1, 3).unwrap();
+    let grading = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new((Mutex::new(false), Condvar::new()));
+    let callback = {
+        let grading = Arc::clone(&grading);
+        let observed = Arc::clone(&observed);
+        let case = case.clone();
+        Arc::new(move |phase| {
+            use super::test_support::CampaignSettlementPhase as Phase;
+            if phase == Phase::BeforeGrading {
+                grading.fetch_add(1, Ordering::SeqCst);
+            }
+            if (case != "sweep" && phase == Phase::LocalBarrier)
+                || (case == "sweep" && phase == Phase::BeforeSweepBarrier)
+            {
+                let (lock, changed) = &*observed;
+                *lock.lock().unwrap() = true;
+                changed.notify_all();
+            }
+        })
+    };
+    let _probe = super::test_support::CampaignSettlementProbeScope::new(root, callback);
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut output = Vec::new();
+            let result = run_admitted_batch(
+                &config_path,
+                config,
+                RunOptions {
+                    mode: Some(tape::Mode::Replay),
+                    cassette: cassette.to_str(),
+                    sweep_settlement: (case == "sweep").then_some(&sweep_member),
+                    ..Default::default()
+                },
+                &admission,
+                &mut output,
+                &Mutex::new(BTreeSet::new()),
+            );
+            (result, output)
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (lock, changed) = &*observed;
+        let seen = lock.lock().unwrap();
+        let (seen, _) = changed
+            .wait_timeout_while(seen, Duration::from_secs(30), |seen| !*seen)
+            .unwrap();
+        assert!(*seen, "replica did not reach target settlement boundary");
+        drop(seen);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let barrier = if case != "sweep" {
+            admission.settlement()
+        } else {
+            sweep.as_ref()
+        };
+        assert!(
+            barrier.wait_for_arrivals(1, remaining),
+            "replica did not enter target barrier"
+        );
+        assert!(root.join("agent-2").exists(), "peer did not run");
+        if case == "timeout" {
+            // Exercise the parent's timeout cleanup while a real agent is held.
+            let ready = PathBuf::from(std::env::var_os("ASB_SETTLEMENT_TIMEOUT_READY").unwrap());
+            let pending = ready.with_extension("pending");
+            std::fs::write(&pending, std::fs::read(root.join("agent-2")).unwrap()).unwrap();
+            std::fs::rename(pending, ready).unwrap();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &std::process::id().to_string()])
+                .status()
+                .unwrap()
+                .success(),
+            "could not interrupt the isolated fixture process"
+        );
+        worker.join().unwrap()
+    });
+    let error = result.0.unwrap_err().to_string();
+    assert!(error.contains("ASB interruption requested"), "{error}");
+    if case == "local" {
+        assert!(
+            error.contains(
+                "ASB interruption requested graceful agent shutdown; owned work was settled"
+            ),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        grading.load(Ordering::SeqCst),
+        0,
+        "grading began after interruption"
+    );
+    for replica in 1..=2 {
+        let pid = std::fs::read_to_string(root.join(format!("agent-{replica}"))).unwrap();
+        assert!(
+            !Path::new("/proc").join(pid.trim()).exists(),
+            "owned agent {replica} survived"
+        );
+    }
+    assert_eq!(std::fs::read(&cassette).unwrap(), original_cassette);
+}
+
 #[test]
 fn single_reused_result_renders_without_provider_project_or_agent_startup() {
     let _disk = crate::disk_space::test_available_mib(100_000);

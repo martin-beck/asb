@@ -248,6 +248,7 @@ fn actual_sweeps_stop_after_presentation_failure_but_settle_groups_and_partial_r
             Arc::new(move |phase| {
                 let mut probe = state.lock().unwrap();
                 match phase {
+                    crate::runner::test_support::CampaignSettlementPhase::LocalBarrier => {}
                     crate::runner::test_support::CampaignSettlementPhase::BeforeSweepBarrier => {
                         probe.before_barrier += 1
                     }
@@ -296,6 +297,7 @@ fn actual_sweeps_stop_after_presentation_failure_but_settle_groups_and_partial_r
                 let (lock, ready) = &*state;
                 let mut probe = lock.lock().unwrap();
                 match phase {
+                    crate::runner::test_support::CampaignSettlementPhase::LocalBarrier => {}
                     crate::runner::test_support::CampaignSettlementPhase::BeforeSweepBarrier => {
                         probe.before_barrier += 1
                     }
