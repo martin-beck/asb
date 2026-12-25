@@ -116,6 +116,15 @@ pub(crate) struct StandaloneFeature {
     pub name: &'static str,
     pub result: Result<(), String>,
     pub description: &'static str,
+    /// Advisory setup action, shown only while this feature is unavailable.
+    pub remediation: Option<StandaloneRemediation>,
+}
+
+pub(crate) struct StandaloneRemediation {
+    pub description: &'static str,
+    pub command: Option<Vec<&'static str>>,
+    pub requires_privilege: bool,
+    pub persistent: bool,
 }
 
 pub(crate) fn standalone_lsm(name: &str) -> Result<(), String> {
@@ -159,11 +168,15 @@ pub(crate) fn standalone_tool(
 }
 
 pub(crate) fn standalone_privilege(name: &str) -> Result<(), String> {
-    if crate::measurements::passwordless_sudo_available() {
+    standalone_privilege_result(name, crate::measurements::passwordless_sudo_available())
+}
+
+fn standalone_privilege_result(name: &str, available: bool) -> Result<(), String> {
+    if available {
         Ok(())
     } else {
         Err(format!(
-            "non-interactive sudo is unavailable; ask an administrator about access to {name}; tracing helpers are privileged"
+            "`sudo -n true` failed; the current {name} collector route requires this check, and helper-only sudo policies are not supported. Ask the host administrator; tracing helpers are privileged"
         ))
     }
 }
@@ -492,6 +505,14 @@ pub(crate) trait CollectorAdapter: Sync {
         _: &StandaloneOptions,
     ) -> Option<Result<(), String>> {
         None
+    }
+    /// Readiness summary for diagnostics. Overrides must not launch collectors.
+    fn standalone_diagnostic_check(
+        &self,
+        tools: Option<&Path>,
+        options: &StandaloneOptions,
+    ) -> Option<Result<(), String>> {
+        self.standalone_check(tools, options)
     }
     /// Independent, collector-owned feature and host prerequisite checks.
     fn standalone_features(
@@ -1085,6 +1106,14 @@ mod tests {
                     .any(|feature| feature.name.ends_with("privilege"))
             );
         }
+    }
+
+    #[test]
+    fn standalone_privilege_failure_describes_the_actual_check() {
+        let error = standalone_privilege_result("apparmor-core", false).unwrap_err();
+        assert!(error.contains("sudo -n true"));
+        assert!(error.contains("helper-only sudo policies are not supported"));
+        assert!(!error.contains("direct probe failed"));
     }
 
     #[test]

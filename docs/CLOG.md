@@ -6,6 +6,8 @@ host and the chosen ASB project:
 
 ```sh
 clog check --project-dir /path/to/project
+clog check --project-dir /path/to/project --collector landlock --json
+clog setup --project-dir /path/to/project --collector landlock
 clog run --project-dir /path/to/project --output ./clog-results -- command arg
 clog attach --project-dir /path/to/project --output ./attached-results PID [PID...]
 ```
@@ -15,6 +17,24 @@ prerequisites are available is selected. Repeat `--collector apparmor` or
 `--collector landlock` to require specific collectors instead. A missing
 explicitly selected collector is an error. Hook attachment is verified during
 the run, not by `clog check`; a prerequisite check is not a coverage proof.
+
+`clog check` and `clog setup` accept repeated `--collector` options to inspect
+only selected standalone collectors and `--json` for a versioned structured
+result. The check returns successfully when diagnostics were produced, even
+when a collector is unavailable; inspect its `ready` field. `clog setup` is a
+preview only: it does not install tools, change host settings, or execute its
+suggested commands. It shows collector-owned actions for unavailable features,
+including whether each may require privilege or persistent changes in JSON.
+Run project-local helper installation commands from the reported project root.
+Kernel configuration, LSM boot selection, sysfs and sudo advice must be checked
+against the host; changing a kernel or boot configuration may require a reboot.
+An explicit `--project-dir` must name the project root; without it, Clog finds
+an initialized parent project. The same selection applies to checks and
+capture. JSON output requires a UTF-8 project path and otherwise fails with a
+diagnostic. These checks do not attempt eBPF attachment and do not provide a
+least-privilege authorization probe. Optional complain-profile checks read
+the visible AppArmor profile list without starting a helper; an unreadable list
+leaves the status unknown.
 
 `clog attach` observes already-running process roots and their descendants until
 the last explicitly listed root exits, even if other descendants remain alive.
