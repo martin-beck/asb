@@ -40,7 +40,8 @@ class TaskWitness:
         self.active[task] = operation
 
     def end(self, task, operation):
-        if self.loss or self.active.get(task) != operation:
+        if (self.loss or type(operation) is not int or operation < 0 or
+                task not in self.active or self.active[task] != operation):
             self.lost();return
         del self.active[task]
         self.ended.add(operation)
@@ -54,7 +55,7 @@ class TaskWitness:
 
     def exit(self, task):
         if self.loss:return
-        if task not in self.tasks or task in self.active:
+        if task == self.root or task not in self.tasks or task in self.active:
             self.lost();return
         del self.tasks[task]
 

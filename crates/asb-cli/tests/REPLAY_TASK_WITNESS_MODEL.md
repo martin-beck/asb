@@ -5,6 +5,11 @@ It is not a producer, a BPF-verifier test, or a production attribution path.
 The model tracks only observed fork lineage, never causal ownership. A child
 retains its initiating operation label after handler end, and is reported as
 late until its own observed exit. A lifecycle loss invalidates all joins.
+Root exit is treated as loss of custody, including when descendants remain;
+all current and future joins become unavailable. This conservative model does
+not implement a clean root-completion protocol or re-admission. Operation IDs
+are nonnegative integers, not booleans; malformed or unmatched end records
+invalidate the model rather than raising or yielding partial attribution.
 
 A production producer still needs all of the following:
 
@@ -33,6 +38,54 @@ A production producer still needs all of the following:
 
 Run the model with `python3 -B crates/asb-cli/tests/replay_task_witness_model_test.py`.
 The model is deliberately not wired into ASB reports or CI.
+
+## Opt-in Linux fixture recipe
+
+These commands are for an isolated, trusted Linux development host with kernel
+BTF at `/sys/kernel/btf/vmlinux`, BPF and uprobe support, and permission to
+load and attach BPF programs. They do not run in normal CI and do not invoke
+Perfetto. `sudo` is used only for the two bounded test executions, not to
+install packages or change persistent kernel settings. Inspect the sources
+before running privileged fixtures. On Debian/Ubuntu, the build dependencies
+are available as `clang`, `llvm`, `gcc`, `libbpf-dev`, `libelf-dev`, `zlib1g-dev`,
+`pkg-config`, `bpftool`, `python3` and `coreutils`; use equivalent distribution
+packages elsewhere. A Clang installation must support `-target bpf`.
+
+From the checkout root, make a unique project-local scratch directory. The
+fixture socket path must be short enough for a Unix-domain socket:
+
+```bash
+set -euo pipefail
+fixture_dir=$(mktemp -d "$PWD/replay-witness.XXXXXXXX")
+test_dir="$PWD/crates/asb-cli/tests"
+test -r /sys/kernel/btf/vmlinux
+case "$(uname -m)" in
+  x86_64) bpf_arch=x86 ;;
+  aarch64) bpf_arch=arm64 ;;
+  *) printf 'Unsupported fixture architecture: %s\n' "$(uname -m)" >&2; exit 1 ;;
+esac
+bpftool btf dump file /sys/kernel/btf/vmlinux format c > "$fixture_dir/vmlinux.h"
+clang -target bpf -O2 -g -D"__TARGET_ARCH_$bpf_arch" -I"$fixture_dir" -I/usr/include/$(gcc -dumpmachine) \
+  -c "$test_dir/replay_task_uprobe.bpf.c" -o "$fixture_dir/replay_task_uprobe.bpf.o"
+cc -shared -fPIC -O2 "$test_dir/replay_task_uprobe_marker.c" -o "$fixture_dir/marker.so"
+cc -std=c11 -O2 -Wall -Wextra -Werror "$test_dir/replay_task_uprobe_test.c" \
+  -o "$fixture_dir/uprobe-test" $(pkg-config --cflags --libs libbpf) -ldl -lpthread
+cc -std=c11 -O2 -Wall -Wextra -Werror "$test_dir/replay_task_handler_test.c" \
+  -o "$fixture_dir/handler-test" $(pkg-config --cflags --libs libbpf)
+sudo timeout --signal=TERM --kill-after=5s 30s "$fixture_dir/uprobe-test" \
+  "$fixture_dir/replay_task_uprobe.bpf.o" "$fixture_dir/marker.so"
+sudo timeout --signal=TERM --kill-after=5s 30s "$fixture_dir/handler-test" \
+  "$fixture_dir/replay_task_uprobe.bpf.o" "$fixture_dir/marker.so" \
+  "$test_dir/replay_task_handler_fixture.py" "$fixture_dir/control.sock"
+```
+
+Both tests must exit zero; a timeout, missing BTF, unsupported compiler or
+kernel, denied privilege, attachment error, verifier rejection, loss, or
+unconfirmed cleanup is a failed or unavailable qualification, not a pass.
+The scratch directory and any diagnostics are retained for inspection. Check
+fixture-owned processes and BPF links after an interrupted run. These global
+fork/exit tracepoints are filtered by the fixture's small admitted task map;
+run only where such temporary privileged instrumentation is acceptable.
 
 ## Handler marker prototype
 

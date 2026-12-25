@@ -53,5 +53,40 @@ class ReplayTaskWitnessTest(unittest.TestCase):
         witness=TaskWitness(root);witness.fork(root,handler);witness.fork(root,Task(2,201))
         self.assertTrue(witness.loss)
 
+    def test_invalid_operation_end_is_loss_and_never_raises(self):
+        for operation in (None,False,True,-1,0,1,'0'):
+            with self.subTest(operation=operation):
+                root=Task(1,100);handler=Task(2,200);witness=TaskWitness(root)
+                witness.fork(root,handler);witness.end(handler,operation)
+                self.assertTrue(witness.loss)
+                self.assertIsNone(witness.observed_lineage(handler))
+                self.assertIsNone(witness.outstanding_after_end())
+
+    def test_boolean_end_does_not_match_integer_operation(self):
+        for operation,invalid in ((0,False),(1,True)):
+            with self.subTest(operation=operation):
+                root=Task(1,100);handler=Task(2,200);witness=TaskWitness(root)
+                witness.fork(root,handler);witness.begin(handler,operation)
+                witness.end(handler,invalid)
+                self.assertTrue(witness.loss)
+                self.assertIsNone(witness.observed_lineage(handler))
+
+    def test_valid_zero_operation_ends(self):
+        root=Task(1,100);handler=Task(2,200);child=Task(3,300);witness=TaskWitness(root)
+        witness.fork(root,handler);witness.begin(handler,0);witness.fork(handler,child)
+        witness.end(handler,0)
+        self.assertFalse(witness.loss)
+        self.assertTrue(witness.observed_lineage(child)['after_apply_end'])
+
+    def test_root_exit_invalidates_live_and_future_joins(self):
+        root=Task(1,100);handler=Task(2,200);child=Task(3,300);witness=TaskWitness(root)
+        witness.fork(root,handler);witness.begin(handler,7);witness.fork(handler,child)
+        witness.end(handler,7);witness.exit(root)
+        self.assertTrue(witness.loss)
+        self.assertIsNone(witness.observed_lineage(child))
+        self.assertIsNone(witness.outstanding_after_end())
+        witness.fork(handler,Task(4,400))
+        self.assertIsNone(witness.observed_lineage(Task(4,400)))
+
 
 if __name__ == '__main__':unittest.main()
