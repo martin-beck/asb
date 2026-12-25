@@ -60,7 +60,16 @@ library inode, checks bounded child waiting and ring overflow, and has explicit
 normal/error cleanup. A deliberate SIGTERM left no BPF links or fixture
 processes. Tick comparison cannot exclude same-tick PID reuse; the experiment
 does not validate path substitution before opening the library, a real snapshot
-handler, interruption during every setup stage, or supervisor custody.
+handler in production, interruption during every setup stage, or supervisor custody.
+
+A separate local fixture drives the actual `MarkerServer` and `SnapshotReplay`
+with a test-only ctypes observer and synthetic apply callback. Two concurrent
+requests arrive out of order and produce four kernel marker events on their
+respective handler threads; the live `/proc` start ticks match the kernel task
+and leader generations. A subprocess outlives the first apply boundary. The
+fixture observes its existence, not kernel descendant lineage or ownership.
+The probe remains PID-scoped and the synthetic fixture excludes another
+process. This does not qualify the production launch or collector join.
 
 Production should stage a pinned marker library privately in the supervisor,
 open and retain its exact inode, attach before allowing handler work, and

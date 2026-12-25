@@ -1,4 +1,5 @@
 /* Test-only same-process uprobe fixture; does not qualify supervisor custody. */
+#define _GNU_SOURCE
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <dlfcn.h>
@@ -94,14 +95,15 @@ int main(int argc, char **argv)
     while (!worker_ready) {
         if (pthread_cond_timedwait(&changed,&lock,&deadline) == ETIMEDOUT) {
             worker_release=1;pthread_cond_signal(&changed);pthread_mutex_unlock(&lock);
-            pthread_join(thread,NULL);result=8;goto cleanup_ring;
+            result=8;goto cleanup_ring;
         }
     }
     pthread_mutex_unlock(&lock);
     expected_ticks=start_ticks(expected_tid);expected_leader_ticks=start_ticks(getpid());
     int observed=ring_buffer__poll(ring,1000);
     pthread_mutex_lock(&lock);worker_release=1;pthread_cond_signal(&changed);pthread_mutex_unlock(&lock);
-    if (pthread_join(thread,NULL)) { result=8;goto cleanup_ring; }
+    clock_gettime(CLOCK_REALTIME,&deadline);deadline.tv_sec += 2;
+    if (pthread_timedjoin_np(thread,NULL,&deadline)) { result=8;goto cleanup_ring; }
     if (!expected_ticks || !expected_leader_ticks || observed < 0 || seen != 1) { result=9;goto cleanup_ring; }
     pid_t child = fork();
     if (child < 0) { result=11;goto cleanup_ring; }
@@ -109,7 +111,12 @@ int main(int argc, char **argv)
     int status;
     pid_t waited=0;
     for (int i=0;i<100 && !waited;i++) { waited=waitpid(child,&status,WNOHANG); if (!waited) usleep(10000); }
-    if (waited != child) { kill(child,SIGKILL); waitpid(child,&status,0); result=12;goto cleanup_ring; }
+    if (waited != child) {
+        kill(child,SIGKILL);waited=0;
+        for (int i=0;i<100 && !waited;i++) { waited=waitpid(child,&status,WNOHANG);if(!waited)usleep(10000); }
+        if(waited!=child)fprintf(stderr,"child cleanup unconfirmed\n");
+        result=12;goto cleanup_ring;
+    }
     if (!WIFEXITED(status) || WEXITSTATUS(status)) { result=12;goto cleanup_ring; }
     if (ring_buffer__poll(ring, 100) < 0 || seen != 1) { result=13;goto cleanup_ring; }
     expected_tid = (uint32_t)syscall(SYS_gettid);
