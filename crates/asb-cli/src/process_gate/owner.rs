@@ -54,6 +54,7 @@ struct TraceState {
     newborn: BTreeSet<libc::pid_t>,
     exited: BTreeSet<u64>,
     started: bool,
+    pending_interrupt: bool,
     root_status: Option<std::process::ExitStatus>,
 }
 
@@ -65,7 +66,17 @@ impl TraceState {
             newborn: BTreeSet::new(),
             exited: BTreeSet::new(),
             started: false,
+            pending_interrupt: false,
             root_status: None,
+        }
+    }
+
+    fn request_interrupt_before_start(&mut self) -> bool {
+        if self.started {
+            false
+        } else {
+            self.pending_interrupt = true;
+            true
         }
     }
 }
@@ -138,7 +149,8 @@ impl Owner {
     pub(super) fn wait_for_principal_resume(
         &self,
         child: &mut std::process::Child,
-    ) -> io::Result<()> {
+        mut control: Option<&mut super::control::ChildControl>,
+    ) -> io::Result<bool> {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if self.cancelled()? {
@@ -151,6 +163,11 @@ impl Owner {
                     "measured principal exited before trace admission",
                 ));
             }
+            match control.as_mut().map(|control| control.take_interrupt()) {
+                Some(Ok(true)) => return Ok(false),
+                Some(Err(_)) => control = None,
+                _ => {}
+            }
             let status = std::fs::read_to_string(format!("/proc/{}/status", child.id()))?;
             let state = status
                 .lines()
@@ -158,7 +175,7 @@ impl Owner {
                 .and_then(|line| line.split_whitespace().nth(1));
             match state {
                 Some("T") => (),
-                Some(_) => return Ok(()),
+                Some(_) => return Ok(true),
                 None => return Err(io::Error::other("measured principal state is unavailable")),
             }
             if Instant::now() >= deadline {
@@ -168,6 +185,159 @@ impl Owner {
                 ));
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub(super) fn interrupt_before_trace(
+        &self,
+        child: &mut std::process::Child,
+        mut control: Option<&mut super::control::ChildControl>,
+    ) -> io::Result<std::process::ExitStatus> {
+        let principal = pin(child.id() as libc::pid_t)?;
+        self.interrupt_principal(&principal, control.as_deref_mut())?;
+        // A stopped measured launcher must run to receive its pending signal.
+        if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGCONT) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        self.finish_interrupted_launcher(child, &principal, control)
+    }
+
+    fn finish_interrupted_launcher(
+        &self,
+        child: &mut std::process::Child,
+        principal: &OwnedFd,
+        mut control: Option<&mut super::control::ChildControl>,
+    ) -> io::Result<std::process::ExitStatus> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                if let Some(control) = control.as_mut() {
+                    control.exited(status)?;
+                }
+                return Ok(status);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                principal.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        self.wait(child, control)
+    }
+
+    fn wait_for_trace_launcher(
+        &self,
+        child: &mut std::process::Child,
+        principal: &OwnedFd,
+        started: &OwnedFd,
+        mut control: Option<&mut super::control::ChildControl>,
+    ) -> io::Result<bool> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut descriptors = [
+            libc::pollfd {
+                fd: self.process.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.cancellation.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: principal.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: started.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: control.as_ref().map_or(-1, |control| control.descriptor()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            if self.cancelled()? {
+                return Err(io::Error::other(
+                    "native gate owner exited during trace admission",
+                ));
+            }
+            if let Some(status) = child.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "native trace launcher exited before readiness: {status}"
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "native trace launcher readiness deadline exceeded",
+                ));
+            }
+            let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
+            let result = unsafe {
+                libc::poll(
+                    descriptors.as_mut_ptr(),
+                    descriptors.len() as libc::nfds_t,
+                    timeout.max(1),
+                )
+            };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if self.cancelled()? {
+                return Err(io::Error::other(
+                    "native gate owner exited during trace admission",
+                ));
+            }
+            if descriptors[4].revents != 0 {
+                match control.as_mut().map(|control| control.take_interrupt()) {
+                    Some(Ok(true)) => {
+                        return Ok(false);
+                    }
+                    Some(Err(_)) => {
+                        control = None;
+                        descriptors[4].fd = -1;
+                    }
+                    _ => {}
+                }
+            }
+            if descriptors[3].revents & libc::POLLIN != 0 {
+                let mut value = 0_u64;
+                let read = unsafe {
+                    libc::read(
+                        started.as_raw_fd(),
+                        (&mut value as *mut u64).cast(),
+                        std::mem::size_of_val(&value),
+                    )
+                };
+                if read == std::mem::size_of_val(&value) as isize && value == 1 {
+                    return Ok(true);
+                }
+                return Err(io::Error::other("invalid native trace launcher readiness"));
+            }
         }
     }
 
@@ -263,11 +433,20 @@ impl Owner {
         child: &mut std::process::Child,
         mut control: Option<&mut super::control::ChildControl>,
         trace: &mut crate::agents::native_trace::GateWriter,
-        ready: &OwnedFd,
+        ready: &super::TraceReadiness,
         root_executable: Option<crate::agents::native_trace::Blob>,
     ) -> io::Result<std::process::ExitStatus> {
         let root = child.id() as libc::pid_t;
         let principal = pin(root)?;
+        if !self.wait_for_trace_launcher(
+            child,
+            &principal,
+            &ready.started,
+            control.as_deref_mut(),
+        )? {
+            self.interrupt_principal(&principal, control.as_deref_mut())?;
+            return self.finish_interrupted_launcher(child, &principal, control);
+        }
         attach_lifecycle_trace(root)?;
         let mut state = TraceState::new(root);
         let mut descriptors = [
@@ -294,15 +473,34 @@ impl Owner {
         ];
         loop {
             if self.cancelled()? {
-                let _ = self.abort_tracees(&mut state, trace, ready, &root_executable);
+                let _ = self.abort_tracees(
+                    &mut state,
+                    trace,
+                    &ready.release,
+                    &root_executable,
+                    &principal,
+                );
                 return Err(io::Error::other(
                     "native gate execution cancelled or owner exited",
                 ));
             }
-            let next = match self.take_trace_events(&mut state, trace, ready, &root_executable) {
+            let next = match self.take_trace_events(
+                &mut state,
+                trace,
+                &ready.release,
+                &root_executable,
+                &principal,
+                &mut control,
+            ) {
                 Ok(next) => next,
                 Err(error) => {
-                    let _ = self.abort_tracees(&mut state, trace, ready, &root_executable);
+                    let _ = self.abort_tracees(
+                        &mut state,
+                        trace,
+                        &ready.release,
+                        &root_executable,
+                        &principal,
+                    );
                     return Err(error);
                 }
             };
@@ -326,7 +524,9 @@ impl Owner {
                 None => false,
             };
             if interrupt {
-                self.interrupt_principal(&principal, control.as_deref_mut())?;
+                if !state.request_interrupt_before_start() {
+                    self.interrupt_principal(&principal, control.as_deref_mut())?;
+                }
             }
             // `SIGCHLD` writes child_events for every ptrace transition. This
             // blocks until a real lifecycle, ownership, or control event—no
@@ -356,6 +556,8 @@ impl Owner {
         trace: &mut crate::agents::native_trace::GateWriter,
         ready: &OwnedFd,
         root_executable: &Option<crate::agents::native_trace::Blob>,
+        principal: &OwnedFd,
+        control: &mut Option<&mut super::control::ChildControl>,
     ) -> io::Result<Option<std::process::ExitStatus>> {
         loop {
             if state.tracees.is_empty() {
@@ -370,6 +572,7 @@ impl Owner {
             };
             let process = state.tracees[&pid];
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                state.tracees.remove(&pid);
                 if state.exited.insert(process) {
                     record(
                         trace,
@@ -378,7 +581,6 @@ impl Owner {
                         None,
                     )?;
                 }
-                state.tracees.remove(&pid);
                 if pid == state.root {
                     if !state.started {
                         return Err(io::Error::other(
@@ -395,6 +597,11 @@ impl Owner {
             let signal = libc::WSTOPSIG(status);
             let event = status >> 16;
             if !state.started && pid == state.root && signal == libc::SIGSTOP && event == 0 {
+                if self.cancelled()? {
+                    return Err(io::Error::other(
+                        "native gate execution cancelled before trace release",
+                    ));
+                }
                 set_lifecycle_options(pid)?;
                 record_with_request(
                     trace,
@@ -404,7 +611,50 @@ impl Owner {
                     root_executable.clone(),
                 )?;
                 state.started = true;
+                let interrupt = if state.pending_interrupt {
+                    true
+                } else {
+                    match control.as_mut().map(|control| control.take_interrupt()) {
+                        Some(Ok(value)) => value,
+                        Some(Err(_)) => {
+                            *control = None;
+                            false
+                        }
+                        None => false,
+                    }
+                };
+                // Admission is committed at this control read. An interrupt
+                // observed here stops the launcher; a later request is handled
+                // as an interrupt of the admitted principal.
+                if interrupt {
+                    self.interrupt_principal(principal, control.as_deref_mut())?;
+                    // The launcher has not executed user code. Terminate it
+                    // even if its inherited SIGINT mask or disposition would
+                    // otherwise leave it blocked on the release descriptor.
+                    let result = unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            principal.as_raw_fd(),
+                            libc::SIGKILL,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0,
+                        )
+                    };
+                    if result != 0 {
+                        let error = io::Error::last_os_error();
+                        if error.raw_os_error() != Some(libc::ESRCH) {
+                            return Err(error);
+                        }
+                    }
+                    ptrace_continue(pid, 0)?;
+                    continue;
+                }
                 ptrace_continue(pid, 0)?;
+                if self.cancelled()? {
+                    return Err(io::Error::other(
+                        "native gate execution cancelled before trace release",
+                    ));
+                }
                 release_trace_launcher(ready)?;
                 continue;
             }
@@ -498,18 +748,29 @@ impl Owner {
         trace: &mut crate::agents::native_trace::GateWriter,
         ready: &OwnedFd,
         root_executable: &Option<crate::agents::native_trace::Blob>,
+        principal: &OwnedFd,
     ) -> io::Result<()> {
         for pid in state.tracees.keys().copied() {
             // SIGKILL is not a replay policy decision: the gate itself is
             // already being cancelled. It makes an actively traced task enter
             // the same ptrace exit path which the sole gate reaps below.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
+            if pid == state.root {
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        principal.as_raw_fd(),
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                };
+            } else {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
             }
         }
         while !state.tracees.is_empty() {
             if self
-                .take_trace_events(state, trace, ready, root_executable)?
+                .take_trace_events(state, trace, ready, root_executable, principal, &mut None)?
                 .is_some()
             {
                 break;
@@ -879,6 +1140,16 @@ mod wait_tests {
     use super::*;
     use std::process::{Child, Command};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn interrupt_consumed_before_attach_stop_is_retained_until_admission() {
+        let mut state = TraceState::new(123);
+        assert!(state.request_interrupt_before_start());
+        assert!(state.pending_interrupt);
+        state.started = true;
+        assert!(state.pending_interrupt);
+        assert!(!state.request_interrupt_before_start());
+    }
 
     struct KillOnDrop(Child);
     impl Drop for KillOnDrop {

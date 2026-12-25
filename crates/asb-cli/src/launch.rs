@@ -88,6 +88,7 @@ impl ProcessLaunch {
     pub(crate) fn measured(&self, gate: &Path) -> (Command, CommandRoute) {
         let (mut command, route) = self.gated(Some(gate), "__asb-measure-launch");
         command.env_remove("ASB_NATIVE_TRACE_READY_FD");
+        command.env_remove("ASB_NATIVE_TRACE_STARTED_FD");
         (command, route)
     }
 

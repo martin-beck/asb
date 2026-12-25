@@ -365,6 +365,67 @@ fn actual_observation_distinguishes_codes_from_signals_without_interruption() {
 }
 
 #[test]
+fn traced_gate_runs_each_concurrent_client_once_after_readiness() {
+    let scope = test_support::Scope::new();
+    let directory = root();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    for iteration in 0..8 {
+        let mut gates = Vec::new();
+        for replica in 0..4 {
+            let path = directory.join(format!("{iteration}-{replica}"));
+            std::fs::create_dir_all(path.join("native-trace")).unwrap();
+            let marker = path.join("client-started");
+            let script = format!("printf 'started\\n' >> {}", marker.display());
+            let (mut command, route) = command(&binary, "/bin/sh", &["-c".into(), script]);
+            let channel =
+                crate::agents::native_trace::prepare_gate_channel(&mut command, &path).unwrap();
+            let gate = Admission::new(route.validate_gate(&mut command).unwrap())
+                .unwrap()
+                .spawn()
+                .unwrap();
+            gates.push((gate, channel, path, marker));
+        }
+        for (gate, _, _, _) in &mut gates {
+            gate.resume().unwrap();
+        }
+        for (mut gate, _channel, path, marker) in gates {
+            let status = gate.wait().unwrap();
+            let mut stderr = String::new();
+            gate.take_stderr()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            assert!(status.success(), "{status}: {stderr}");
+            assert_eq!(std::fs::read_to_string(marker).unwrap(), "started\n");
+            let trace = crate::agents::native_trace::Transcript::decode(
+                &std::fs::read(path.join("native-trace/native-trace.jsonl")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                trace
+                    .events()
+                    .iter()
+                    .map(|event| &event.operation)
+                    .collect::<Vec<_>>(),
+                vec![
+                    &crate::agents::native_trace::Operation::ProcessStart,
+                    &crate::agents::native_trace::Operation::ProcessExec,
+                    &crate::agents::native_trace::Operation::ProcessExit,
+                ]
+            );
+        }
+    }
+    scope.wait_finished();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn actual_gate_writes_opaque_root_lifecycle_to_its_sealed_trace_channel() {
     let root = root().join(format!(
         "native-trace-{}-{}",
@@ -1505,6 +1566,117 @@ fn natural_descendants_finish_before_guardian_returns() {
         "done"
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn interrupt_stopped_measured_traced_principal_never_executes_client() {
+    let scope = test_support::Scope::new();
+    let directory = root();
+    std::fs::create_dir_all(directory.join("native-trace")).unwrap();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(
+        &binary,
+        "/bin/sh",
+        &["-c".into(), "touch client-started".into()],
+    );
+    command.current_dir(&directory);
+    let _channel =
+        crate::agents::native_trace::prepare_gate_channel(&mut command, &directory).unwrap();
+    let mut gate =
+        Admission::with_measured_principal_control(route.validate_gate(&mut command).unwrap())
+            .unwrap()
+            .spawn()
+            .unwrap();
+    gate.start_measured_principal().unwrap();
+    gate.interrupt_principal(Instant::now() + Duration::from_secs(5))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = gate.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "interrupted gate did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(!status.success());
+    assert!(!directory.join("client-started").exists());
+    assert_eq!(
+        gate.principal_observation().process_termination,
+        Some(crate::process_termination::ProcessTermination::Signal(
+            libc::SIGINT
+        ))
+    );
+    drop(gate);
+    scope.wait_finished();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn interrupt_stopped_measured_traced_principal_with_blocked_sigint_is_bounded() {
+    use std::os::unix::process::CommandExt;
+
+    let scope = test_support::Scope::new();
+    let directory = root();
+    std::fs::create_dir_all(directory.join("native-trace")).unwrap();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(
+        &binary,
+        "/bin/sh",
+        &["-c".into(), "touch client-started".into()],
+    );
+    command.current_dir(&directory);
+    unsafe {
+        command.pre_exec(|| {
+            let mut signals = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut signals);
+            libc::sigaddset(&mut signals, libc::SIGINT);
+            if libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let _channel =
+        crate::agents::native_trace::prepare_gate_channel(&mut command, &directory).unwrap();
+    let mut gate =
+        Admission::with_measured_principal_control(route.validate_gate(&mut command).unwrap())
+            .unwrap()
+            .spawn()
+            .unwrap();
+    gate.start_measured_principal().unwrap();
+    gate.interrupt_principal(Instant::now() + Duration::from_secs(5))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = gate.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "interrupted gate did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(!status.success());
+    assert!(!directory.join("client-started").exists());
+    assert_eq!(
+        gate.principal_observation().process_termination,
+        Some(crate::process_termination::ProcessTermination::Signal(
+            libc::SIGKILL
+        ))
+    );
+    drop(gate);
+    scope.wait_finished();
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
