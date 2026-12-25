@@ -22,6 +22,7 @@ cancelled=threading.Event()
 waiting=threading.Event()
 control=threading.Condition()
 permits=0
+done=threading.Event()
 
 
 def control_reader():
@@ -29,6 +30,7 @@ def control_reader():
     for command in sys.stdin:
         with control:
             if command == 'CONTINUE\n':permits += 1
+            elif command == 'DONE\n':done.set();control.notify_all();return
             elif command == 'CANCEL\n':cancelled.set()
             else:cancelled.set()
             control.notify_all()
@@ -85,7 +87,10 @@ try:
     if any(client.is_alive() for client in clients) or results != {'pi-4':b'2\n','pi-1':b'3\n'}:
         raise RuntimeError('fixture requests did not settle')
     service.finish()
-    print(json.dumps({'late_child_alive':child is not None and child.poll() is None}),flush=True)
+    print(json.dumps({'late_child_alive':child is not None and child.poll() is None,'pid':child.pid}),flush=True)
+    if child.wait(timeout=4)!=0:raise RuntimeError('fixture child failed')
+    print('CHILD_EXITED',flush=True)
+    if not done.wait(3):raise RuntimeError('fixture observer did not settle')
 finally:
     with control:
         cancelled.set();control.notify_all()

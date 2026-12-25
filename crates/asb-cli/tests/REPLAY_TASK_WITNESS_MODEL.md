@@ -78,6 +78,17 @@ deliberate cancellation at a blocked boundary exited with the expected test
 status and left no fixture process or BPF link. This is not a proof against a
 descendant escaping the test process group or every possible interruption race.
 
+An extended local fixture seeds the observed first handler task generation in
+a test BPF map and tracks its fork and exit events. The child spawned during
+apply remained alive after apply end; its fork and exit generations matched,
+and the fork retained the operation candidate. An unrelated controller child
+was not admitted. The test checks ring/admission loss counters. The seed is
+supplied after observing the marker, not established by production custody;
+fork tracepoints are globally attached but filter to the tiny admitted map.
+Unobserved lifecycle paths, late descendant work, map races, kernel-generated
+workers and complete capture remain unqualified. This is lineage evidence,
+not proof that all child work belongs to the operation.
+
 Production should stage a pinned marker library privately in the supervisor,
 open and retain its exact inode, attach before allowing handler work, and
 verify the expected process lifetime with a pidfd and a kernel-observed root
