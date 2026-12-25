@@ -338,6 +338,7 @@ static SHARED_PROVIDERS: std::sync::Mutex<
 /// production execution path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CampaignSettlementPhase {
+    LocalBarrier,
     BeforeSweepBarrier,
     BeforeGrading,
 }
