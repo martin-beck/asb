@@ -54,6 +54,13 @@ as untrusted input. The program loaded successfully without a verifier error;
 no verbose verifier log was requested. The test process exited and `bpftool
 link show` showed no retained links. This is a local feasibility result only,
 not an arm64, supervisor-custody, collector or turn-attribution qualification.
+The expanded fixture keeps the worker alive while comparing probed task and
+leader generations to `/proc` start ticks, pins and compares the loaded
+library inode, checks bounded child waiting and ring overflow, and has explicit
+normal/error cleanup. A deliberate SIGTERM left no BPF links or fixture
+processes. Tick comparison cannot exclude same-tick PID reuse; the experiment
+does not validate path substitution before opening the library, a real snapshot
+handler, interruption during every setup stage, or supervisor custody.
 
 Production should stage a pinned marker library privately in the supervisor,
 open and retain its exact inode, attach before allowing handler work, and
