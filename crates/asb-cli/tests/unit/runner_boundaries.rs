@@ -128,7 +128,7 @@ fn ordinary_run_error_aborts_a_waiting_sweep_settlement_peer() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn bounded_settlement_fixture(
     mut command: Command,
@@ -137,6 +137,7 @@ fn bounded_settlement_fixture(
     diagnostics: &Path,
 ) -> (std::process::ExitStatus, bool, String) {
     use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
@@ -151,6 +152,7 @@ fn bounded_settlement_fixture(
     let pid = i32::try_from(child.id()).unwrap();
     let start_deadline = Instant::now() + Duration::from_secs(30);
     let mut deadline = timeout_ready.is_none().then(|| Instant::now() + timeout);
+    let mut held_process = None;
     let (observed, timed_out) = loop {
         // waitid(WNOWAIT) observes terminal state without releasing the group
         // leader's PID, allowing cleanup even after an assertion failure.
@@ -166,11 +168,27 @@ fn bounded_settlement_fixture(
         if waited != 0 {
             break (false, false);
         }
+        if deadline.is_none() && timeout_ready.is_some_and(Path::exists) {
+            let ready = timeout_ready.expect("checked ready path");
+            let held_pid = std::fs::read_to_string(ready)
+                .ok()
+                .and_then(|value| value.trim().parse::<i32>().ok())
+                .filter(|value| *value > 0);
+            held_process = held_pid.and_then(|pid| {
+                // SAFETY: pidfd_open returns a new descriptor for this PID.
+                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+                // SAFETY: a successful pidfd_open returns a new owned fd.
+                (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+            });
+            if held_process.is_some() {
+                // The adversarial fixture waits for this acknowledgement
+                // before its group leader exits.
+                let _ = std::fs::write(ready.with_extension("ack"), b"ready");
+            }
+            deadline = Some(Instant::now() + timeout);
+        }
         if unsafe { info.si_pid() } == pid {
             break (true, false);
-        }
-        if deadline.is_none() && timeout_ready.is_some_and(Path::exists) {
-            deadline = Some(Instant::now() + timeout);
         }
         if deadline.map_or_else(
             || Instant::now() >= start_deadline,
@@ -211,6 +229,25 @@ fn bounded_settlement_fixture(
         let _ = file.take(65_536).read_to_end(&mut bytes);
     }
     let output = String::from_utf8_lossy(&bytes).into_owned();
+    if timeout_ready.is_some() {
+        let held = held_process.expect("could not pin held fixture agent");
+        let mut poll = libc::pollfd {
+            fd: held.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll references one live descriptor and a valid pollfd.
+        assert_eq!(
+            unsafe { libc::poll(&mut poll, 1, 3000) },
+            1,
+            "held agent survived fixture cleanup; {output}"
+        );
+        assert_ne!(
+            poll.revents & libc::POLLIN,
+            0,
+            "held agent exit was not confirmed; {output}"
+        );
+    }
     for (name, error) in [("SIGTERM", term_error), ("SIGKILL", kill_error)] {
         assert!(
             error
@@ -226,7 +263,42 @@ fn bounded_settlement_fixture(
     )
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+#[test]
+fn settlement_watchdog_cleans_descendant_after_leader_exits() {
+    use crate::test_support::IsolatedEnvironment;
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    let ready = root.join("ready");
+    let script_path = root.join("leader.sh");
+    std::fs::write(
+        &script_path,
+        "#!/bin/sh\nsleep 30 &\nprintf '%s' \"$!\" > \"$1.tmp\"\nmv \"$1.tmp\" \"$1\"\nwhile [ ! -f \"$2\" ]; do sleep 0.02; done\nexit 9\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(&script_path);
+    command
+        .isolated_env()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .arg(&ready)
+        .arg(ready.with_extension("ack"));
+    let (status, timed_out, output) = bounded_settlement_fixture(
+        command,
+        Duration::from_secs(5),
+        Some(&ready),
+        &root.join("diagnostics"),
+    );
+    assert!(
+        !timed_out,
+        "leader failed to exit before deadline: {output}"
+    );
+    assert_eq!(status.code(), Some(9), "{output}");
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn interrupted_local_and_sweep_settlement_skip_grading_and_clean_up() {
     use crate::test_support::IsolatedEnvironment;
@@ -267,17 +339,6 @@ fn interrupted_local_and_sweep_settlement_skip_grading_and_clean_up() {
                 case == "timeout" || status.success(),
                 "{case}: {status}; {output}"
             );
-            if case == "timeout" {
-                let pid = std::fs::read_to_string(&timeout_ready).unwrap();
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while Path::new("/proc").join(pid.trim()).exists() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                assert!(
-                    !Path::new("/proc").join(pid.trim()).exists(),
-                    "held agent survived timeout: {output}"
-                );
-            }
             std::fs::remove_dir_all(&timeout_namespace).unwrap();
         }
         return;
@@ -402,11 +463,10 @@ const body={model:'fixture',tools:[{type:'function',function:{name:'fixture',par
         assert!(root.join("agent-2").exists(), "peer did not run");
         if case == "timeout" {
             // Exercise the parent's timeout cleanup while a real agent is held.
-            std::fs::write(
-                std::env::var_os("ASB_SETTLEMENT_TIMEOUT_READY").unwrap(),
-                std::fs::read(root.join("agent-2")).unwrap(),
-            )
-            .unwrap();
+            let ready = PathBuf::from(std::env::var_os("ASB_SETTLEMENT_TIMEOUT_READY").unwrap());
+            let pending = ready.with_extension("pending");
+            std::fs::write(&pending, std::fs::read(root.join("agent-2")).unwrap()).unwrap();
+            std::fs::rename(pending, ready).unwrap();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
             }
