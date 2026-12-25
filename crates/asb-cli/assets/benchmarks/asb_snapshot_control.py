@@ -22,6 +22,8 @@ from asb_staging import upload
 
 SNAPSHOT_PYTHON = '/opt/asb-private/tools/python3/python3'
 SNAPSHOT_PATH = 'PATH=/usr/sbin:/usr/bin:/sbin:/bin'
+REPLAY_WITNESS_NAME = 'snapshot-replay-apply-witness.json'
+REPLAY_WITNESS_LIMIT = 4 * 1024 * 1024
 _DIFF_LINE_LIMIT = 16 * 1024
 _DIFF_RECORD_LIMIT = 100000
 _IDENTITY_OUTPUT_LIMIT = 64 * 1024**3
@@ -39,6 +41,28 @@ _GATE_RELEASE = re.compile(r'/tmp/\.asb-gate-release-[0-9a-f]{32}')
 _RUNTIME_ROOTS = ('/opt/asb-project', '/opt/asb-runtime', '/opt/asb-private')
 _VOLATILE_RUNTIME_ROOTS = (PurePosixPath('/opt/asb-private/attempt'),
                            PurePosixPath('/opt/asb-private/agent-state'))
+
+
+def retain_replay_witness(task):
+    """Copy optional bounded evidence without overwriting an existing artifact."""
+    try:
+        source = task.workspace.snapshot_storage/REPLAY_WITNESS_NAME
+        fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            data = stream.read(REPLAY_WITNESS_LIMIT + 1)
+        if len(data) > REPLAY_WITNESS_LIMIT:
+            return
+        receipt = json.loads(data)
+        if (not isinstance(receipt, dict) or receipt.get('schema_version') != 1
+                or receipt.get('causal_attribution') is not False):
+            return
+        fd = os.open(task.artifacts/REPLAY_WITNESS_NAME,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+    except Exception:
+        # A missing, conflicting, or damaged optional receipt never fails replay.
+        pass
 
 
 def _process_start_ticks(pid):
@@ -1192,7 +1216,8 @@ class IsolatedSnapshot:
                 '--socket','/asb-snapshot-storage/snapshot.sock','--output','/asb-snapshot-storage/snapshot-streams',
                 '--freeze-socket','/asb-snapshot-storage/freeze-control.sock',
                 '--btrfs',tools['btrfs'],'--mkfs',tools['mkfs.btrfs'],'--rsync',tools['rsync']]
-            if replay:args += ['--replay-archive','/asb-snapshot-storage/workspace-snapshots.tar']
+            if replay:args += ['--replay-archive','/asb-snapshot-storage/workspace-snapshots.tar',
+                               '--replay-witness','/asb-snapshot-storage/'+REPLAY_WITNESS_NAME]
             if typed_entry:args += ['--typed-entry']
             for root in extra_roots:args += ['--extra-root',root]
             self.process=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log)
@@ -1471,6 +1496,7 @@ class IsolatedSnapshot:
                 ready=selector.select(600)
             if not ready or self.process.stdout.readline()!=b'SAVED\n':
                 raise ExecutionError('snapshot workspace did not settle; inspect snapshot-supervisor.log')
+            if self.replay:retain_replay_witness(self.task)
             if not deferred:
                 for index,path in enumerate(self.roots):
                     if (path == '/run/adduser' and self.legacy_root is not None
@@ -1553,7 +1579,8 @@ class GuestSnapshot:
             '--output','/asb-snapshot-storage/snapshot-streams','--btrfs',tools['btrfs'],
             '--mkfs',tools['mkfs.btrfs'],'--rsync',tools['rsync'],'--apply-final']
         if replay:
-            args += ['--replay-archive','/asb-snapshot-storage/workspace-snapshots.tar']
+            args += ['--replay-archive','/asb-snapshot-storage/workspace-snapshots.tar',
+                     '--replay-witness','/asb-snapshot-storage/'+REPLAY_WITNESS_NAME]
         if direct_send:
             args += ['--direct-send']
         for root in extra_roots:
@@ -1609,6 +1636,7 @@ class GuestSnapshot:
                     raise ExecutionError('snapshot workspace did not settle after '+reason+'; inspect '+', '.join(logs)+' and snapshot-supervisor.log')
                 raise ExecutionError('snapshot workspace did not settle; inspect snapshot-supervisor.log')
             if self.replay:
+                retain_replay_witness(self.task)
                 return
             require_captured_container_state(self.docker_command, self.task.workspace.container.id,
                                              self.roots, 'changed', self.mutation_baseline)

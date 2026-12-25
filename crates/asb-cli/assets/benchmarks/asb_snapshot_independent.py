@@ -10,7 +10,8 @@ import time
 from asb_execution import ExecutionError, verify_container_cpu_set
 from asb_snapshot_control import (SNAPSHOT_PATH, capture_mutation_baseline, required_tools,
                                   require_captured_container_state, require_runtime_identity,
-                                  runtime_identity, _new_identity_witness, check_custody)
+                                  runtime_identity, _new_identity_witness, check_custody,
+                                  REPLAY_WITNESS_NAME, retain_replay_witness)
 from asb_resources import owned_resource
 from asb_staging import upload
 
@@ -57,7 +58,8 @@ class IndependentSnapshot:
                       '--btrfs',tools['btrfs'],'--mkfs',tools['mkfs.btrfs'],'--rsync',tools['rsync'],
                       '--apply-final']
             if replay:
-                common += ['--replay-archive','/asb-snapshot-storage/workspace-snapshots.tar']
+                common += ['--replay-archive','/asb-snapshot-storage/workspace-snapshots.tar',
+                           '--replay-witness','/asb-snapshot-storage/'+REPLAY_WITNESS_NAME]
             for root in extra_roots:
                 common += ['--extra-root',root]
             container = task.workspace.container
@@ -169,6 +171,8 @@ class IndependentSnapshot:
     def close(self):
         try:
             self._settle(b'STOP\n')
+            if self.replay:
+                retain_replay_witness(self.task)
             output, _ = self.preparer.communicate(b'CLEANUP\n', timeout=600)
             if self.preparer.returncode or output != b'CLEANED\n':
                 raise ExecutionError('snapshot preparer did not settle; inspect snapshot-supervisor.log')

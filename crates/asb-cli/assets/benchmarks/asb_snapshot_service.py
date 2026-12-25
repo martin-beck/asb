@@ -26,6 +26,7 @@ REPLAY_ORDER_WAIT_SECONDS = 30
 MAX_PROGRESS_BOUNDARIES = 4096
 _PRIVATE_PYTHON = '/opt/asb-private/tools/python3'
 MAX_REPLAY_WITNESS_EVENTS = 8192
+REPLAY_WITNESS_NAME = 'snapshot-replay-apply-witness.json'
 _NATIVE_OPERATION = re.compile(r'([a-z][a-z0-9-]{0,31})-(0|[1-9][0-9]{0,15})')
 
 
@@ -376,6 +377,23 @@ class ReplayApplyWitness:
                 'dropped': self.dropped, 'causal_attribution': False}
 
 
+def publish_replay_witness(path, service):
+    """Best-effort exclusive receipt; incomplete publication is never replay failure."""
+    if path is None or service.witness_receipt is None:
+        return
+    try:
+        receipt = service.witness_receipt.snapshot()
+        receipt['observer_failures'] = service.witness_failures
+        data = json.dumps(receipt, separators=(',', ':')).encode('ascii')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, 'wb') as output:
+            output.write(data)
+            output.flush()
+    except Exception:
+        # Preserve any existing or partial receipt; this is optional evidence.
+        pass
+
+
 class SnapshotReplay:
     """Apply recorded tool-end boundaries and the final replay workspace state.
 
@@ -398,6 +416,7 @@ class SnapshotReplay:
         self.boundary = boundary or nullcontext
         self.after_apply = after_apply
         self.witness = witness
+        self.witness_receipt = witness
         self.witness_failures = 0
         self.order_wait_seconds = order_wait_seconds
         self.position = 0

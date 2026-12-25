@@ -15,7 +15,8 @@ import time
 
 from asb_snapshot_service import (MarkerServer, SnapshotService, SnapshotReplay,
                                   SnapshotApplier, export_snapshot_streams,
-                                  load_replay_boundaries, snapshot_sync_command)
+                                  load_replay_boundaries, snapshot_sync_command,
+                                  ReplayApplyWitness, publish_replay_witness)
 from asb_snapshot_workspace import SnapshotWorkspace, replay_roots
 
 
@@ -132,6 +133,7 @@ def main(argv=None):
     parser.add_argument('--apply-final',action='store_true')
     parser.add_argument('--direct-send',action='store_true')
     parser.add_argument('--replay-archive')
+    parser.add_argument('--replay-witness')
     parser.add_argument('--extra-root', action='append', default=[])
     args=parser.parse_args(argv)
     root=Path(args.root);root.mkdir(parents=True,exist_ok=False)
@@ -152,7 +154,8 @@ def main(argv=None):
             roots = replay_roots(store/'snapshot-00000001', args.target, args.extra_root)
             mounted=workspace.restore_baseline(store/'snapshot-00000001')
             applier = SnapshotApplier(store, mounted, sync_command)
-            service = SnapshotReplay(boundaries, applier, finalize=applier.apply_final)
+            service = SnapshotReplay(boundaries, applier, finalize=applier.apply_final,
+                                     witness=ReplayApplyWitness() if args.replay_witness else None)
         for index, target in enumerate(roots):
             source = mounted/str(index) if len(roots) > 1 else mounted
             subprocess.run(['mount','--bind',str(source),target],check=True,timeout=60)
@@ -174,6 +177,8 @@ def main(argv=None):
             server.interrupt_clients()
             server.server_close();worker.join();server=None
             Path(args.socket).unlink(missing_ok=True)
+        if args.replay_archive:
+            publish_replay_witness(args.replay_witness, service)
         service=None
         if not args.replay_archive:
             export_snapshot_streams(store,args.output,[args.btrfs],direct_send=args.direct_send)

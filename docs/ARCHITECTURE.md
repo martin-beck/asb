@@ -7,7 +7,11 @@ an unverified ordinal candidate. Userspace thread identifiers and alias-derived
 ordinals are not kernel task generations, semantic operation identities, or
 causal attribution. The witness retains no paths, aliases or tool contents;
 overflow is counted. An observer failure disables observation without changing
-replay. The witness is not enabled or published by the production launchers.
+replay. Replay supervisors publish this optional receipt after successful
+snapshot settlement, and the controller retains it in the attempt artifacts
+without replacing existing files. Missing, damaged, interrupted, or conflicting
+receipts do not fail replay. This diagnostic is not consumed by collectors or
+the turn-attribution join.
 
 Snapshot replay's best-effort Docker network receipt classifies matching
 container network-attachment events as observed, none in the returned history,
