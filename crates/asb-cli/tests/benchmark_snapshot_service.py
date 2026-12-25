@@ -21,7 +21,8 @@ from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'assets/benchmarks'))
-from asb_snapshot_service import MarkerServer,SnapshotService,SnapshotReplay,SnapshotApplier,snapshot_sync_command
+from asb_snapshot_service import (MarkerServer,SnapshotService,SnapshotReplay,SnapshotApplier,
+                                  ReplayApplyWitness,snapshot_sync_command)
 import asb_snapshot_service
 import asb_snapshot_control
 import asb_snapshot_send
@@ -76,6 +77,7 @@ class SnapshotServiceTest(unittest.TestCase):
             isolated.process=SimpleNamespace(stdin=io.BytesIO(),stdout=io.BytesIO(b'SAVED\n'),
                                              communicate=lambda *a,**k:(b'',None),returncode=0)
             isolated.roots=();isolated.replay=True;isolated.baseline_path=None
+            isolated.task=SimpleNamespace(workspace=SimpleNamespace(snapshot_storage=Path(directory)),artifacts=Path(directory))
             class Selector:
                 def __enter__(self):return self
                 def __exit__(self,*_):pass
@@ -1674,6 +1676,145 @@ class SnapshotServiceTest(unittest.TestCase):
                     GuestSnapshot(task,tools,(0,0),['docker'],time.monotonic()+5)
             popen.assert_not_called()
 
+    def test_replay_apply_witness_preserves_ordinal_and_sequence(self):
+        witness=ReplayApplyWitness();applied=[]
+        service=SnapshotReplay([('pi-7',2),('opencode-3',3),('legacy',4)],applied.append,witness=witness)
+        for alias in ('pi-7','opencode-3','legacy'):
+            service.marker('end',alias)
+        service.finish();receipt=witness.snapshot()
+        self.assertEqual(applied,[2,3,4])
+        self.assertFalse(receipt['causal_attribution'])
+        self.assertEqual(receipt['scope'],'snapshot-apply-only')
+        self.assertEqual(receipt['dropped'],0)
+        self.assertEqual([(event['phase'],event['snapshot_sequence'],event['native_ordinal_candidate'])
+                          for event in receipt['events']],
+                         [('begin',2,7),('end',2,7),('begin',3,3),('end',3,3),
+                          ('begin',4,None),('end',4,None)])
+        self.assertTrue(all(event['identity_source']=='userspace-unverified' for event in receipt['events']))
+        self.assertTrue(all(event['clock_domain']=='supervisor-monotonic-unverified' for event in receipt['events']))
+        self.assertNotIn('legacy',json.dumps(receipt))
+
+    def test_replay_apply_witness_orders_overlapping_markers(self):
+        witness=ReplayApplyWitness();waiting=threading.Event()
+        service=SnapshotReplay([('pi-4',2),('pi-1',3)],lambda _:None,witness=witness)
+        wait=service.changed.wait
+        def observed_wait(timeout=None):
+            waiting.set();return wait(timeout)
+        with patch.object(service.changed,'wait',side_effect=observed_wait):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                later=pool.submit(service.marker,'end','pi-1')
+                self.assertTrue(waiting.wait(2))
+                self.assertEqual(service.marker('end','pi-4'),2)
+                self.assertEqual(later.result(timeout=2),3)
+        service.finish()
+        self.assertEqual([event['native_ordinal_candidate'] for event in witness.snapshot()['events']],
+                         [4,4,1,1])
+
+    def test_replay_apply_witness_is_bounded_and_fail_open(self):
+        witness=ReplayApplyWitness(limit=1)
+        service=SnapshotReplay([('pi-1',2)],lambda _:None,witness=witness)
+        self.assertEqual(service.marker('end','pi-1'),2);service.finish()
+        self.assertEqual((len(witness.events),witness.dropped),(1,1))
+        witness.dropped=asb_snapshot_service.MAX_REPLAY_WITNESS_DROPPED
+        witness.observe('end','pi-1',2)
+        self.assertTrue(witness.snapshot()['dropped_saturated'])
+        class Broken:
+            def observe(self,*_args):raise OSError('unavailable')
+        service=SnapshotReplay([('pi-1',2)],lambda _:None,witness=Broken())
+        self.assertEqual(service.marker('end','pi-1'),2);service.finish()
+        self.assertEqual(service.witness_failures,1)
+        self.assertIsNone(service.witness)
+        for limit in (-1,True,asb_snapshot_service.MAX_REPLAY_WITNESS_EVENTS+1):
+            with self.assertRaises(ValueError):ReplayApplyWitness(limit)
+
+    def test_replay_apply_witness_reports_apply_failure_without_changing_it(self):
+        witness=ReplayApplyWitness()
+        def fail(_):raise RuntimeError('apply failed')
+        service=SnapshotReplay([('pi-0',2)],fail,witness=witness)
+        with self.assertRaisesRegex(RuntimeError,'apply failed'):service.marker('end','pi-0')
+        self.assertEqual([event['outcome'] for event in witness.events],[None,'failed'])
+        with self.assertRaisesRegex(RuntimeError,'unconsumed or failed'):service.finish()
+
+    def test_replay_witness_receipt_is_exclusive_and_retained(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);storage=root/'storage';storage.mkdir();artifacts=root/'artifacts';artifacts.mkdir()
+            witness=ReplayApplyWitness();service=SnapshotReplay([('pi-1',2)],lambda _:None,witness=witness)
+            service.marker('end','pi-1');service.finish()
+            source=storage/asb_snapshot_service.REPLAY_WITNESS_NAME
+            asb_snapshot_service.publish_replay_witness(source,service)
+            receipt=json.loads(source.read_text())
+            self.assertFalse(receipt['causal_attribution']);self.assertEqual(receipt['observer_failures'],0)
+            self.assertEqual(source.stat().st_mode & 0o777,0o600)
+            asb_snapshot_service.publish_replay_witness(source,service)
+            self.assertEqual(json.loads(source.read_text()),receipt)
+            task=SimpleNamespace(workspace=SimpleNamespace(snapshot_storage=storage),artifacts=artifacts)
+            asb_snapshot_control.retain_replay_witness(task)
+            target=artifacts/asb_snapshot_service.REPLAY_WITNESS_NAME
+            retained=json.loads(target.read_text())
+            self.assertEqual(retained['custody'],'untrusted-task-writable-storage')
+            self.assertFalse(retained['supervisor_origin_verified'])
+            self.assertEqual(retained['events'],receipt['events'])
+            source.write_text('{"changed":true}')
+            asb_snapshot_control.retain_replay_witness(task)
+            self.assertEqual(json.loads(target.read_text()),retained)
+
+    def test_replay_witness_retention_refuses_bad_sources_without_failing(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);storage=root/'storage';storage.mkdir();artifacts=root/'artifacts';artifacts.mkdir()
+            task=SimpleNamespace(workspace=SimpleNamespace(snapshot_storage=storage),artifacts=artifacts)
+            source=storage/asb_snapshot_service.REPLAY_WITNESS_NAME
+            asb_snapshot_control.retain_replay_witness(task)
+            source.write_text('{invalid')
+            asb_snapshot_control.retain_replay_witness(task)
+            source.write_text(json.dumps({'schema_version':1,'causal_attribution':True}))
+            asb_snapshot_control.retain_replay_witness(task)
+            with patch.object(asb_snapshot_control,'REPLAY_WITNESS_LIMIT',2):
+                asb_snapshot_control.retain_replay_witness(task)
+            self.assertFalse((artifacts/source.name).exists())
+
+    def test_replay_witness_publication_survives_observer_failure(self):
+        class Broken(ReplayApplyWitness):
+            def observe(self,*_args):raise OSError('unavailable')
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            service=SnapshotReplay([('pi-1',2)],lambda _:None,witness=Broken())
+            self.assertEqual(service.marker('end','pi-1'),2);service.finish()
+            path=Path(directory)/'receipt'
+            asb_snapshot_service.publish_replay_witness(path,service)
+            receipt=json.loads(path.read_text())
+            self.assertEqual(receipt['observer_failures'],1)
+            self.assertEqual(receipt['events'],[])
+
+    def test_replay_witness_rejects_spoofed_extra_fields_and_invalid_types(self):
+        witness=ReplayApplyWitness();service=SnapshotReplay([('pi-1',2)],lambda _:None,witness=witness)
+        service.marker('end','pi-1');service.finish()
+        receipt=witness.snapshot();receipt['observer_failures']=0
+        def encoded(value):return json.dumps(value).encode()
+        malicious=json.loads(encoded(receipt));malicious['transcript']='private tool output'
+        with self.assertRaises(ValueError):asb_snapshot_control._canonical_replay_witness(encoded(malicious))
+        malicious=json.loads(encoded(receipt));malicious['schema_version']=True
+        with self.assertRaises(ValueError):asb_snapshot_control._canonical_replay_witness(encoded(malicious))
+        malicious=json.loads(encoded(receipt));malicious['events'][0]['tool_output']='private'
+        with self.assertRaises(ValueError):asb_snapshot_control._canonical_replay_witness(encoded(malicious))
+        malicious=json.loads(encoded(receipt));malicious['events'][0]['thread_id_candidate']=True
+        with self.assertRaises(ValueError):asb_snapshot_control._canonical_replay_witness(encoded(malicious))
+        with self.assertRaises(ValueError):
+            asb_snapshot_control._canonical_replay_witness(b'{"schema_version":1,"schema_version":1}')
+
+    def test_replay_witness_storage_collision_cannot_claim_verified_origin(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);storage=root/'storage';storage.mkdir();artifacts=root/'artifacts';artifacts.mkdir()
+            witness=ReplayApplyWitness();service=SnapshotReplay([('pi-1',2)],lambda _:None,witness=witness)
+            service.marker('end','pi-1');service.finish()
+            source=storage/asb_snapshot_service.REPLAY_WITNESS_NAME
+            spoof=witness.snapshot();spoof['observer_failures']=0
+            source.write_text(json.dumps(spoof))
+            asb_snapshot_service.publish_replay_witness(source,service)
+            task=SimpleNamespace(workspace=SimpleNamespace(snapshot_storage=storage),artifacts=artifacts)
+            asb_snapshot_control.retain_replay_witness(task)
+            retained=json.loads((artifacts/source.name).read_text())
+            self.assertFalse(retained['supervisor_origin_verified'])
+            self.assertEqual(retained['custody'],'untrusted-task-writable-storage')
+
     def test_replay_waits_for_predecessor_within_bounded_order_window(self):
         applied=[];waiting=threading.Event()
         service=SnapshotReplay([('first',2),('second',3)],applied.append)
@@ -1851,7 +1992,7 @@ class SnapshotServiceTest(unittest.TestCase):
                 def prepare(self,_source,*_args,**_kwargs):return workspace
                 def restore_baseline(self,_baseline):return workspace
                 def close(self):closed.append(True)
-            def replay(boundaries,apply,order_wait_seconds=None,finalize=None):
+            def replay(boundaries,apply,order_wait_seconds=None,finalize=None,**_kwargs):
                 service=SnapshotReplay(boundaries,apply,finalize=finalize);wait=service.changed.wait
                 def observed_wait(timeout=None):waiting.set();return wait(timeout)
                 service.changed.wait=observed_wait

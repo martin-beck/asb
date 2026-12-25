@@ -17,7 +17,8 @@ from asb_snapshot_guest import receive_archive, unmount_when_idle
 from asb_snapshot_service import (MarkerServer, SnapshotApplier, SnapshotReplay,
                                   SnapshotService, export_snapshot_streams,
                                   load_replay_boundaries, snapshot_python_command,
-                                  snapshot_sync_command)
+                                  snapshot_sync_command, ReplayApplyWitness,
+                                  publish_replay_witness)
 from asb_snapshot_workspace import (SnapshotWorkspace, replay_roots, write_typed_entry_layout,
                                     reconcile_isolated_replay_roots)
 
@@ -147,7 +148,8 @@ def isolated(args):
             applier = SnapshotApplier(store, live, snapshot_sync_command(args.rsync))
             service = SnapshotReplay(boundaries, applier, finalize=applier.apply_final,
                                      boundary=lambda:BoundaryGuard(args.freeze_socket),
-                                     after_apply=(lambda guard:guard.transfer_entry(restore=True)) if args.typed_entry else None)
+                                     after_apply=(lambda guard:guard.transfer_entry(restore=True)) if args.typed_entry else None,
+                                     witness=ReplayApplyWitness() if getattr(args,'replay_witness',None) else None)
         else:
             def capture(destination):
                 subprocess.run(snapshot_sync_command(args.rsync)+['-aHAX','--inplace','--checksum','--delete',
@@ -167,6 +169,8 @@ def isolated(args):
         service.finish()
         server.interrupt_clients();server.server_close();worker.join();server=None
         Path(args.socket).unlink(missing_ok=True)
+        if args.replay_archive:
+            publish_replay_witness(getattr(args,'replay_witness',None), service)
         service = None
         if not args.replay_archive:
             export_snapshot_streams(store,args.output,[args.btrfs])
@@ -201,7 +205,8 @@ def custody(args):
     if args.replay_archive:
         sync_command = snapshot_sync_command(args.rsync)
         applier = SnapshotApplier(store, mounted, sync_command)
-        service = SnapshotReplay(load_replay_boundaries(store), applier, finalize=applier.apply_final)
+        service = SnapshotReplay(load_replay_boundaries(store), applier, finalize=applier.apply_final,
+                                 witness=ReplayApplyWitness() if getattr(args,'replay_witness',None) else None)
     else:
         service = SnapshotService(mounted, store, [args.btrfs])
     server = MarkerServer(args.socket, service)
@@ -241,6 +246,8 @@ def custody(args):
                 raise RuntimeError('snapshot custodian stopped without complete settlement')
             else:
                 service.finish()
+                if args.replay_archive:
+                    publish_replay_witness(getattr(args,'replay_witness',None), service)
                 settled = True
         finally:
             server.interrupt_clients()
@@ -269,6 +276,7 @@ def main():
     parser.add_argument('--apply-final', action='store_true')
     parser.add_argument('--verify-mount', action='store_true')
     parser.add_argument('--replay-archive')
+    parser.add_argument('--replay-witness')
     parser.add_argument('--extra-root', action='append', default=[])
     parser.add_argument('--source-root')
     parser.add_argument('--freeze-socket')

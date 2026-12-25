@@ -1,5 +1,24 @@
 # Architecture
 
+Snapshot replay offers an opt-in bounded application witness for an embedding
+caller. It records before and after the synchronous snapshot apply operation,
+including a snapshot sequence and, where its alias has the native marker shape,
+an unverified ordinal candidate. Userspace thread identifiers and alias-derived
+ordinals are not kernel task generations, semantic operation identities, or
+causal attribution. The supervisor monotonic clock is unverified and is not
+joined to collector clocks. A completed outcome refers only to the apply call,
+not the subsequent guard, thaw or snapshot settlement. The witness retains no
+paths, aliases or tool contents; overflow is counted with saturation reported.
+An observer failure disables observation without changing
+replay. Replay supervisors publish this optional receipt after successful
+snapshot settlement, and the controller retains it in the attempt artifacts
+without replacing existing files. The storage is task-writable: the retained
+candidate is strictly schema-validated and explicitly marks supervisor origin
+unverified, including when a task pre-created a colliding receipt. Missing,
+damaged, interrupted, or conflicting
+receipts do not fail replay. This diagnostic is not consumed by collectors or
+the turn-attribution join.
+
 Snapshot replay's best-effort Docker network receipt classifies matching
 container network-attachment events as observed, none in the returned history,
 or unknown. A bounded valid prefix can retain a positive observation even if
