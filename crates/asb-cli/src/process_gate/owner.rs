@@ -381,9 +381,10 @@ impl Owner {
                 state.tracees.remove(&pid);
                 if pid == state.root {
                     if !state.started {
-                        return Err(io::Error::other(
-                            "native trace principal exited before lifecycle observation started",
-                        ));
+                        return Err(io::Error::other(format!(
+                            "native trace principal exited before lifecycle observation started: {:?}",
+                            std::process::ExitStatus::from_raw(status)
+                        )));
                     }
                     state.root_status = Some(std::process::ExitStatus::from_raw(status));
                 }
