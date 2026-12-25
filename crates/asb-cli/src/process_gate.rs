@@ -25,6 +25,8 @@ use sha2::{Digest, Sha256};
 #[cfg(target_os = "linux")]
 const TRACE_READY_FD: &str = "ASB_NATIVE_TRACE_READY_FD";
 #[cfg(target_os = "linux")]
+const TRACE_STARTED_FD: &str = "ASB_NATIVE_TRACE_STARTED_FD";
+#[cfg(target_os = "linux")]
 const MEASURE_PRINCIPAL: &str = "ASB_GATE_MEASURE_PRINCIPAL";
 #[cfg(target_os = "linux")]
 const NATURAL_DESCENDANTS: &str = "ASB_GATE_NATURAL_DESCENDANTS";
@@ -505,8 +507,8 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
                 .as_mut()
                 .ok_or_else(|| io::Error::other("agent-only measurement control is missing"))?
                 .principal(child.id())?;
-            if trace.is_some() {
-                owner.wait_for_principal_resume(&mut child)?;
+            if trace.is_some() && !owner.wait_for_principal_resume(&mut child, control.as_mut())? {
+                return owner.interrupt_before_trace(&mut child, control.as_mut());
             }
         }
         let status = if let Some(trace) = trace.as_mut() {
@@ -685,6 +687,7 @@ fn measured_target_command(
 ) -> io::Result<Command> {
     let mut command = Command::new(executable()?);
     command.env_remove(TRACE_READY_FD);
+    command.env_remove(TRACE_STARTED_FD);
     command
         .arg("__asb-measure-launch")
         .arg(crate::launch::FORMAT);
@@ -782,7 +785,9 @@ pub(crate) fn measure_launch(args: &[OsString]) -> std::process::ExitCode {
         return std::process::ExitCode::from(2);
     }
     #[cfg(target_os = "linux")]
-    if std::env::var_os(TRACE_READY_FD).is_some() && !wait_for_trace_attachment() {
+    if (std::env::var_os(TRACE_READY_FD).is_some() || std::env::var_os(TRACE_STARTED_FD).is_some())
+        && !wait_for_trace_attachment()
+    {
         return std::process::ExitCode::from(2);
     }
     let mut launch = crate::launch::ProcessLaunch::new(program);
@@ -838,61 +843,121 @@ pub(crate) fn trace_launch(args: &[OsString]) -> std::process::ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_trace_readiness(command: &mut Command) -> io::Result<OwnedFd> {
+struct TraceReadiness {
+    release: OwnedFd,
+    started: OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_trace_readiness(command: &mut Command) -> io::Result<TraceReadiness> {
     use std::os::unix::process::CommandExt;
 
-    let descriptor = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
-    if descriptor < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let ready = unsafe { OwnedFd::from_raw_fd(descriptor) };
-    command.env(TRACE_READY_FD, descriptor.to_string());
+    let event = || {
+        let descriptor = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        if descriptor < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+        }
+    };
+    use std::os::fd::AsRawFd;
+    let release = event()?;
+    let started = event()?;
+    let descriptors = [release.as_raw_fd(), started.as_raw_fd()];
+    command.env(TRACE_READY_FD, descriptors[0].to_string());
+    command.env(TRACE_STARTED_FD, descriptors[1].to_string());
     unsafe {
         command.pre_exec(move || {
-            let flags = libc::fcntl(descriptor, libc::F_GETFD);
-            if flags < 0 || libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                return Err(io::Error::last_os_error());
+            for descriptor in descriptors {
+                let flags = libc::fcntl(descriptor, libc::F_GETFD);
+                if flags < 0
+                    || libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
     }
-    Ok(ready)
+    Ok(TraceReadiness { release, started })
 }
 
 #[cfg(target_os = "linux")]
 fn wait_for_trace_attachment() -> bool {
-    let Some(value) = std::env::var_os(TRACE_READY_FD) else {
-        return false;
-    };
-    unsafe { std::env::remove_var(TRACE_READY_FD) };
-    let Some(descriptor) = value
-        .to_str()
-        .and_then(|value| value.parse::<i32>().ok())
-        .filter(|descriptor| *descriptor >= 3)
-    else {
-        return false;
-    };
-    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
-    if flags < 0 || unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
-    {
-        return false;
-    }
-    let mut value = 0_u64;
-    loop {
-        let result = unsafe {
-            libc::read(
-                descriptor,
-                (&mut value as *mut u64).cast::<libc::c_void>(),
-                std::mem::size_of_val(&value),
-            )
+    let result = (|| -> io::Result<()> {
+        let parse = |name| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse::<i32>().ok())
+                .filter(|fd| *fd >= 3)
+                .ok_or_else(|| io::Error::other("invalid native trace readiness descriptor"))
         };
-        if result == std::mem::size_of_val(&value) as isize {
-            return value == 1;
+        let started = parse(TRACE_STARTED_FD)?;
+        let release = parse(TRACE_READY_FD)?;
+        unsafe {
+            std::env::remove_var(TRACE_STARTED_FD);
+            std::env::remove_var(TRACE_READY_FD);
         }
-        if result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
+        if started == release {
+            return Err(io::Error::other(
+                "aliased native trace readiness descriptors",
+            ));
         }
-        return false;
+        for descriptor in [started, release] {
+            let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+            if flags < 0
+                || unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let value = 1_u64;
+        loop {
+            let written = unsafe {
+                libc::write(
+                    started,
+                    (&value as *const u64).cast(),
+                    std::mem::size_of_val(&value),
+                )
+            };
+            if written == std::mem::size_of_val(&value) as isize {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if written < 0 && error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        unsafe { libc::close(started) };
+        let mut value = 0_u64;
+        loop {
+            let read = unsafe {
+                libc::read(
+                    release,
+                    (&mut value as *mut u64).cast(),
+                    std::mem::size_of_val(&value),
+                )
+            };
+            if read == std::mem::size_of_val(&value) as isize && value == 1 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if read < 0 && error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(if read < 0 {
+                error
+            } else {
+                io::Error::other("invalid native trace release")
+            });
+        }
+    })();
+    if let Err(error) = result {
+        eprintln!("asb native trace readiness failed: {error}");
+        false
+    } else {
+        true
     }
 }
 
