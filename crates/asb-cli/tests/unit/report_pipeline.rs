@@ -1039,8 +1039,9 @@ fn apparmor_evidence_extends_existing_report_with_escaped_turn_details() {
     let html = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
     assert!(html.contains("AppArmor observations"));
     assert!(html.contains(
-        "Captured hook events: Unavailable. Candidate rules: Unavailable. Attributed completed-turn events: Unavailable."
+        "Captured hook events: Unavailable. Candidate rules: Unavailable. Inline audit sample events in recorded turn windows: Unavailable."
     ));
+    assert!(html.contains("This is not the full-stream count"));
     assert!(!html.contains("hook &lt;gap&gt;"));
     assert!(!html.contains("agent&lt;one&gt;"));
     assert!(!html.contains("file_open&lt;script&gt;"));
@@ -1895,7 +1896,8 @@ fn typed_apparmor_without_standalone_keeps_missing_counts_unavailable() {
     )
     .unwrap();
     assert!(!html.contains("/tmp/* r,"));
-    assert!(!html.contains("Attributed completed-turn events: 1"));
+    assert!(!html.contains("Inline audit sample events in recorded turn windows: 1"));
+    assert!(!html.contains("Inline audit sample events in recorded turn windows:"));
     assert!(html.contains("<h1>AppArmor interface usage</h1>"));
 }
 
