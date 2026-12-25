@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,13 +40,16 @@ static int line(int fd,char *out,size_t cap) {
 }
 int main(int argc,char **argv) {
     if(argc!=5)return 2;
+    signal(SIGPIPE,SIG_IGN);
+    if(prctl(PR_SET_CHILD_SUBREAPER,1))return 3;
     int input[2],output[2],result=0,marker_fd=-1;pid_t child=-1;
     struct bpf_object *obj=NULL;struct bpf_link *link=NULL;struct ring_buffer *ring=NULL;
     if(pipe(input)||pipe(output))return 3;
     child=fork();if(child<0)return 4;
-    if(!child){dup2(input[0],0);dup2(output[1],1);close(input[0]);close(input[1]);close(output[0]);close(output[1]);
+    if(!child){if(setpgid(0,0))_exit(126);dup2(input[0],0);dup2(output[1],1);close(input[0]);close(input[1]);close(output[0]);close(output[1]);
         execlp("python3","python3","-B",argv[3],argv[2],argv[4],NULL);_exit(127);}
     close(input[0]);close(output[1]);
+    if(setpgid(child,child) && errno!=EACCES){result=4;goto cleanup;}
     char text[512];unsigned long long dev,ino;
     if(line(output[0],text,sizeof(text)) || sscanf(text,"{\"ready\": true, \"device\": %llu, \"inode\": %llu}",&dev,&ino)!=2){result=5;goto cleanup;}
     marker_fd=open(argv[2],O_RDONLY|O_CLOEXEC|O_NOFOLLOW);struct stat st;
@@ -58,6 +62,7 @@ int main(int argc,char **argv) {
     if(!link || libbpf_get_error(link)){link=NULL;result=9;goto cleanup;}
     ring=ring_buffer__new(bpf_object__find_map_fd_by_name(obj,"events"),receive,NULL,NULL);
     if(!ring || write(input[1],"START\n",6)!=6){result=10;goto cleanup;}
+    if(getenv("ASB_TEST_CANCEL")){result=19;goto cleanup;}
     for(unsigned i=0;i<4;i++) {
         unsigned tid,seq;char phase[16];
         if(line(output[0],text,sizeof(text)) || sscanf(text,"{\"tid\": %u, \"sequence\": %u, \"phase\": \"%15[^\"]\"}",&tid,&seq,phase)!=3){result=11;goto cleanup;}
@@ -69,6 +74,7 @@ int main(int argc,char **argv) {
            event.leader_generation/(1000000000ULL/(uint64_t)hz)!=leader_ticks){result=12;goto cleanup;}
         printf("sequence=%u phase=%s tid=%u generation=%llu leader_generation=%llu\n",seq,phase,tid,
                (unsigned long long)event.generation,(unsigned long long)event.leader_generation);
+        if(getenv("ASB_TEST_CANCEL_BLOCKED")){result=20;goto cleanup;}
         if(write(input[1],"CONTINUE\n",9)!=9){result=13;goto cleanup;}
     }
     if(line(output[0],text,sizeof(text)) || strcmp(text,"{\"late_child_alive\": true}\n")){result=14;goto cleanup;}
@@ -76,16 +82,23 @@ int main(int argc,char **argv) {
     if(bpf_map_lookup_elem(bpf_object__find_map_fd_by_name(obj,"drops"),&zero,&drops)||drops){result=15;goto cleanup;}
     puts("actual handlers matched; concurrent ordered requests and late child observed; lineage not attributed");
 cleanup:
+    if(result && write(input[1],"CANCEL\n",7)<0 && errno!=EPIPE)
+        fprintf(stderr,"cancellation delivery unconfirmed\n");
     if(ring)ring_buffer__free(ring);
     if(link)bpf_link__destroy(link);
     if(obj)bpf_object__close(obj);
     if(marker_fd>=0)close(marker_fd);
     close(input[1]);close(output[0]);
     if(child>0){int status;pid_t waited=0;for(int i=0;i<200 && !waited;i++){waited=waitpid(child,&status,WNOHANG);if(!waited)usleep(10000);}
-        if(waited!=child){kill(child,SIGKILL);waited=0;
+        if(waited!=child){kill(-child,SIGKILL);waited=0;
             for(int i=0;i<100 && !waited;i++){waited=waitpid(child,&status,WNOHANG);if(!waited)usleep(10000);}
             if(waited!=child)fprintf(stderr,"handler cleanup unconfirmed\n");
             if(!result)result=16;}
-        else if((!WIFEXITED(status)||WEXITSTATUS(status))&&!result)result=17;}
+        else if((!WIFEXITED(status)||WEXITSTATUS(status))&&!result)result=17;
+        if(kill(-child,0)==0 || errno!=ESRCH){
+            kill(-child,SIGKILL);
+            for(int i=0;i<100;i++){while(waitpid(-child,&status,WNOHANG)>0){}if(kill(-child,0)<0 && errno==ESRCH)break;usleep(10000);}
+            if(kill(-child,0)==0 || errno!=ESRCH){fprintf(stderr,"owned process group cleanup unconfirmed\n");if(!result)result=18;}
+        }}
     return result;
 }

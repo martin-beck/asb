@@ -70,6 +70,13 @@ and leader generations. A subprocess outlives the first apply boundary. The
 fixture observes its existence, not kernel descendant lineage or ownership.
 The probe remains PID-scoped and the synthetic fixture excludes another
 process. This does not qualify the production launch or collector join.
+The fixture now waits for the later request to enter the replay condition
+instead of assuming a scheduling delay. Control EOF or cancellation releases
+the observer before replay invalidation; the test controller ignores SIGPIPE,
+owns a dedicated process group, and reports unconfirmed bounded cleanup. A
+deliberate cancellation at a blocked boundary exited with the expected test
+status and left no fixture process or BPF link. This is not a proof against a
+descendant escaping the test process group or every possible interruption race.
 
 Production should stage a pinned marker library privately in the supervisor,
 open and retain its exact inode, attach before allowing handler work, and
