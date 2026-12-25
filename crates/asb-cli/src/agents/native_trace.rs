@@ -195,6 +195,11 @@ pub(crate) struct GateWriter {
 
 #[cfg(unix)]
 impl GateWriter {
+    #[cfg(test)]
+    pub(crate) fn for_test(file: File) -> Self {
+        Self { file, events: 0 }
+    }
+
     /// Take the descriptor passed by `prepare_gate_channel` and make it
     /// close-on-exec before the client command is constructed.
     pub(crate) fn from_environment() -> Result<Option<Self>, Error> {
