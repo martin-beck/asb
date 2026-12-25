@@ -605,7 +605,12 @@ impl<'a> Driver<'a> {
                     }
                     match peer.endpoint.read(&mut peer.incoming[peer.incoming_len..]) {
                         Ok(0) => return self.coordinator.fail(Unavailable::MissingReceipt),
-                        Ok(_) if !matches!(self.coordinator.status(), Status::Pending { .. }) => {
+                        Ok(_)
+                            if !matches!(
+                                self.coordinator.status(),
+                                Status::Pending { waiting, .. } if waiting.contains(name)
+                            ) =>
+                        {
                             return self.coordinator.fail(Unavailable::UnexpectedReceipt);
                         }
                         Ok(count) => peer.incoming_len += count,
@@ -674,6 +679,9 @@ impl<'a> Driver<'a> {
         }
         let status = self.coordinator.status();
         if status == Status::Ready {
+            if self.peers.values().any(|peer| peer.incoming_len != 0) {
+                return self.coordinator.fail(Unavailable::UnexpectedReceipt);
+            }
             self.pending_deadline = None;
         }
         status
@@ -1355,6 +1363,38 @@ pub(super) mod tests {
             driver.drive(),
             Status::Unavailable(Unavailable::UnexpectedReceipt)
         );
+    }
+
+    #[test]
+    fn partial_duplicate_from_acknowledged_peer_fails_before_other_receipt() {
+        for first_is_a in [true, false] {
+            for separate_read in [true, false] {
+                let begin = boundary(1, 1, BoundaryKind::Begin);
+                let (mut driver, mut a, mut b, _cancel) = setup();
+                request(&mut driver, &mut a, &mut b, begin);
+                let ack = encode(begin, Message::Observed);
+                let (first, other) = if first_is_a {
+                    (&mut a, &mut b)
+                } else {
+                    (&mut b, &mut a)
+                };
+                first.write_all(&ack).unwrap();
+                if separate_read {
+                    assert!(matches!(driver.drive(), Status::Pending { .. }));
+                }
+                first.write_all(&ack[..1]).unwrap();
+                assert_eq!(
+                    driver.drive(),
+                    Status::Unavailable(Unavailable::UnexpectedReceipt),
+                    "first_is_a={first_is_a}, separate_read={separate_read}"
+                );
+                other.write_all(&ack).unwrap();
+                assert_eq!(
+                    driver.request(boundary(2, 1, BoundaryKind::End)),
+                    Status::Unavailable(Unavailable::UnexpectedReceipt)
+                );
+            }
+        }
     }
 
     #[test]
