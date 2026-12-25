@@ -33,3 +33,36 @@ A production producer still needs all of the following:
 
 Run the model with `python3 -B crates/asb-cli/tests/replay_task_witness_model_test.py`.
 The model is deliberately not wired into ASB reports or CI.
+
+## Handler marker prototype
+
+`replay_task_uprobe_marker.c`, `replay_task_uprobe.bpf.c` and
+`replay_task_uprobe_test.c` are an isolated same-process experiment. The
+shared library exports a synchronous no-op function; a uprobe captures the
+actual caller's host PID/TID, kernel task and leader start generations, a
+monotonic timestamp and numeric marker arguments. The reader verifies that
+the observed TID is the calling worker thread and checks the ring drop map.
+It does not authenticate the numeric arguments, establish task custody, or
+join any collector events. PID-scoped attach and the library inode are test
+fixture properties, not a production lifecycle solution.
+
+Production should stage a pinned marker library privately in the supervisor,
+open and retain its exact inode, attach before allowing handler work, and
+verify the expected process lifetime with a pidfd and a kernel-observed root
+generation. The controller must pass an opaque attempt/operation identifier
+through the existing broker and verify its correspondence separately; the
+probe observing a call is not proof of that mapping. A marker missing at
+either edge, ring loss, root mismatch or failure to attach leaves joins
+unavailable, without changing replay. Never load a library from agent paths.
+
+Use a distinct supervisor collector instance/root, armed before the supervisor
+creates its request threads. Preserve agent and supervisor scope labels and
+avoid double counting. Root identity must include boot/PID namespace context;
+existing tick-based root admission alone is insufficient. A fork ring record
+must be reserved before child admission, include parent/child kernel start
+generations, and count reservation/admission failure. Landlock needs a new
+versioned frame and decoder for this record as well as generation-qualified
+exit evidence; neither its current fork admission nor AppArmor's existing
+fork-only stream establishes complete settlement. Test nonleader exec,
+io-wq/SQPOLL, missed events, same-tick reuse, exit races, and late children.
+Until these gaps are qualified, results remain observed lineage candidates.
