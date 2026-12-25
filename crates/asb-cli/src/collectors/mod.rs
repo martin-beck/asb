@@ -122,9 +122,22 @@ pub(crate) struct StandaloneFeature {
 
 pub(crate) struct StandaloneRemediation {
     pub description: &'static str,
-    pub command: Option<Vec<&'static str>>,
+    pub action: Option<StandaloneSetupAction>,
     pub requires_privilege: bool,
     pub persistent: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum StandaloneSetupAction {
+    InstallTool(&'static str),
+}
+
+impl StandaloneSetupAction {
+    pub(crate) fn command(self) -> Vec<&'static str> {
+        match self {
+            Self::InstallTool(name) => vec!["asb", "tool", "install", name],
+        }
+    }
 }
 
 pub(crate) fn standalone_lsm(name: &str) -> Result<(), String> {

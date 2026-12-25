@@ -324,7 +324,9 @@ impl CollectorAdapter for LandlockCoreCollector {
         tools: Option<&Path>,
         _: &crate::collectors::StandaloneOptions,
     ) -> Vec<crate::collectors::StandaloneFeature> {
-        use crate::collectors::{self, StandaloneFeature, StandaloneRemediation};
+        use crate::collectors::{
+            self, StandaloneFeature, StandaloneRemediation, StandaloneSetupAction,
+        };
         vec![
             StandaloneFeature {
                 name: "Landlock LSM",
@@ -332,7 +334,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                 description: "Active Landlock security module",
                 remediation: Some(StandaloneRemediation {
                     description: "Consult the host administrator: enabling Landlock may require a kernel with Landlock support and a boot configuration change followed by a reboot.",
-                    command: None,
+                    action: None,
                     requires_privilege: true,
                     persistent: true,
                 }),
@@ -343,7 +345,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                 description: "Kernel type information for CO-RE probes",
                 remediation: Some(StandaloneRemediation {
                     description: "Ensure sysfs is mounted and use a kernel exposing vmlinux BTF; changing the kernel may require a reboot.",
-                    command: None,
+                    action: None,
                     requires_privilege: true,
                     persistent: true,
                 }),
@@ -359,7 +361,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                 description: "Current project helper and BPF object",
                 remediation: Some(StandaloneRemediation {
                     description: "Install or update the project-local helper in the selected ASB project.",
-                    command: Some(vec!["asb", "tool", "install", "landlock-core"]),
+                    action: Some(StandaloneSetupAction::InstallTool("landlock-core")),
                     requires_privilege: false,
                     persistent: true,
                 }),
@@ -370,7 +372,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                 description: "Non-interactive helper privilege prerequisite",
                 remediation: Some(StandaloneRemediation {
                     description: "Ask the host administrator about the current ASB non-interactive sudo requirement; tracing helpers have privileged access. Helper-only sudo policies are not yet supported.",
-                    command: None,
+                    action: None,
                     requires_privilege: true,
                     persistent: true,
                 }),

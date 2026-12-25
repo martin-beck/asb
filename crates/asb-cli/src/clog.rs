@@ -1,5 +1,5 @@
 //! Standalone process-tree collector logging.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use sha2::{Digest, Sha256};
 
-const HELP: &str = "Usage: clog check [--project-dir DIR] [--collector NAME]... [--json] [--apparmor-complain]\n       clog setup [--project-dir DIR] [--collector NAME]... [--json] [--apparmor-complain]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... [--apparmor-complain] -- PROGRAM [ARG]...\n       clog attach [--project-dir DIR] [--output DIR] [--collector NAME]... PID...\n\nSetup previews suggested actions and never changes the host. Runs use available standalone collectors by default. AppArmor observes the existing profile unless --apparmor-complain explicitly requests a transition. The selected ASB project must have collector tools installed.\n";
+const HELP: &str = "Usage: clog check [--project-dir DIR] [--collector NAME]... [--json] [--apparmor-complain]\n       clog setup [--project-dir DIR] [--collector NAME]... [--json | --apply --yes] [--apparmor-complain]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... [--apparmor-complain] -- PROGRAM [ARG]...\n       clog attach [--project-dir DIR] [--output DIR] [--collector NAME]... PID...\n\nSetup previews suggested actions; --apply --yes installs supported helpers into the configured tools directory. Other host changes remain manual. Runs use available standalone collectors by default. AppArmor observes the existing profile unless --apparmor-complain explicitly requests a transition. The selected ASB project must have collector tools installed.\n";
 
 struct Options {
     project: PathBuf,
@@ -33,6 +33,7 @@ struct CheckOptions {
     collectors: Vec<String>,
     collector_options: crate::collectors::StandaloneOptions,
     json: bool,
+    apply: bool,
 }
 
 fn parse(args: Vec<OsString>) -> Result<Request, String> {
@@ -54,6 +55,8 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
     let mut collectors = Vec::new();
     let mut command = None;
     let mut json = false;
+    let mut apply = false;
+    let mut yes = false;
     let mut pids = Vec::new();
     let mut collector_options = crate::collectors::StandaloneOptions {
         attach,
@@ -77,6 +80,8 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
                 project_explicit = true;
             }
             Some("--json") if check && !json => json = true,
+            Some("--apply") if setup && !apply => apply = true,
+            Some("--yes") if setup && !yes => yes = true,
             Some("--apparmor-complain") if !attach => {
                 if collector_options.apparmor_complain {
                     return Err("duplicate --apparmor-complain".into());
@@ -110,6 +115,12 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
         }
     }
     if check {
+        if apply != yes {
+            return Err("setup requires both --apply and --yes to make changes".into());
+        }
+        if apply && json {
+            return Err("--json is available for setup preview only".into());
+        }
         if collector_options.apparmor_complain
             && !collectors.is_empty()
             && !collectors.iter().any(|name| name == "apparmor")
@@ -122,6 +133,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
             collectors,
             collector_options,
             json,
+            apply,
         };
         return Ok(if setup {
             Request::Setup(options)
@@ -255,6 +267,8 @@ struct CheckReport {
     features: Vec<AppFeature>,
     collectors: Vec<CollectorCheck>,
     qualification: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup_effects: Option<&'static str>,
 }
 
 #[derive(serde::Serialize)]
@@ -269,6 +283,7 @@ struct AppFeature {
 struct ProjectCheck {
     initialized: bool,
     root: Option<PathBuf>,
+    tools_directory: Option<PathBuf>,
     error: Option<String>,
 }
 
@@ -297,6 +312,8 @@ struct RemediationCheck {
     working_directory: Option<PathBuf>,
     requires_privilege: bool,
     persistent: bool,
+    #[serde(skip)]
+    action: Option<crate::collectors::StandaloneSetupAction>,
 }
 
 fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, String> {
@@ -308,6 +325,7 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                 ProjectCheck {
                     initialized: true,
                     root: Some(root),
+                    tools_directory: Some(tools.clone()),
                     error: None,
                 },
                 Some(tools),
@@ -317,6 +335,7 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
             ProjectCheck {
                 initialized: false,
                 root: None,
+                tools_directory: None,
                 error: Some(error.to_string()),
             },
             None,
@@ -358,10 +377,11 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                     let remediation = if reason.is_some() {
                         feature.remediation.map(|action| RemediationCheck {
                             description: action.description,
-                            working_directory: action.command.as_ref().and(project_check.root.clone()),
-                            command: action.command,
+                            working_directory: action.action.and(project_check.root.clone()),
+                            command: action.action.map(|action| action.command()),
                             requires_privilege: action.requires_privilege,
                             persistent: action.persistent,
+                            action: action.action,
                         })
                     } else {
                         None
@@ -403,7 +423,8 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
             },
         ],
         collectors,
-        qualification: "Prerequisites are not an attachment probe or a guarantee of capture coverage; setup is advisory and changes nothing.",
+        qualification: "Prerequisites are not an attachment probe or a guarantee of capture coverage; the displayed setup plan has not changed anything.",
+        setup_effects: setup.then_some("Apply builds and replaces helper files in the configured tools directory, retains installer logs under the project root, and retains installer lock files beside destinations. Symlinks may redirect paths and lock files; protect the project and tools tree from concurrent modification. Failed or interrupted actions may leave partial files."),
     })
 }
 
@@ -417,10 +438,16 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
         return Ok(());
     }
     if setup {
-        println!("Setup preview only; no changes will be made.");
+        println!("Setup plan; only typed helper installation actions can be applied.");
     }
     if let Some(error) = &report.project.error {
         println!("Project unavailable: {error}");
+    }
+    if setup && let Some(tools) = &report.project.tools_directory {
+        println!("Configured tools directory: {}", tools.display());
+    }
+    if let Some(effects) = report.setup_effects {
+        println!("{effects}");
     }
     println!(
         "{:<24} {:<12} {:<12} Description / enablement",
@@ -488,6 +515,94 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
         );
     }
     println!("{}", report.qualification);
+    if setup && options.apply {
+        apply_setup(options, &report)?;
+    }
+    Ok(())
+}
+
+fn setup_actions(report: &CheckReport) -> BTreeSet<crate::collectors::StandaloneSetupAction> {
+    report
+        .collectors
+        .iter()
+        .flat_map(|collector| &collector.features)
+        .filter_map(|feature| feature.remediation.as_ref()?.action)
+        .collect()
+}
+
+fn apply_setup(options: &CheckOptions, report: &CheckReport) -> Result<(), String> {
+    let _interruption = crate::interruption::Guard::install();
+    crate::interruption::check().map_err(|error| error.to_string())?;
+    let (root, config) = resolve_project(&options.project, options.project_explicit)
+        .map_err(|error| error.to_string())?;
+    if report.project.root.as_ref() != Some(&root) {
+        return Err("project changed after the setup plan was generated; retry setup".into());
+    }
+    let tools = crate::project::resolve(&root, &config.tools_dir);
+    if report.project.tools_directory.as_ref() != Some(&tools) {
+        return Err(
+            "tools directory changed after the setup plan was generated; retry setup".into(),
+        );
+    }
+    let context = crate::install::process::OperationContext::load(&root)
+        .map_err(|error| error.into_public().to_string())?;
+    let context_tools = crate::project::resolve(context.root(), &context.project().tools_dir);
+    if context.root() != root || context_tools != tools {
+        return Err(
+            "project configuration changed after the setup plan was generated; retry setup".into(),
+        );
+    }
+    let actions = setup_actions(report);
+    if actions.is_empty() {
+        println!(
+            "No automatic helper installation actions are needed. Other unavailable features require manual attention."
+        );
+        return Ok(());
+    }
+    println!(
+        "Applying helper installations in configured tools directory: {}",
+        tools.display()
+    );
+    std::io::stdout()
+        .flush()
+        .map_err(|error| error.to_string())?;
+    for action in actions {
+        crate::interruption::check()
+            .map_err(|error| format!("{error}; earlier successful actions remain installed"))?;
+        match action {
+            crate::collectors::StandaloneSetupAction::InstallTool(name) => {
+                let mut progress = |_, _| {};
+                let result = crate::install::tool_in(
+                    &context,
+                    crate::install::ToolInstallOptions {
+                        name: name.into(),
+                        source: None,
+                        dir: Some(tools.clone()),
+                        dry_run: false,
+                    },
+                    &mut std::io::stdout(),
+                    &mut progress,
+                );
+                let diagnostic = context.report_diagnostics(&mut std::io::stdout());
+                result.map_err(|error| {
+                    format!(
+                        "installing {name} failed: {}; earlier successful actions remain installed; partial build or replacement files may remain under {}, and installer logs under {}",
+                        error.into_public(), tools.display(), root.display()
+                    )
+                })?;
+                diagnostic.map_err(|error| error.to_string())?;
+                if crate::interruption::requested() {
+                    return Err(format!(
+                        "interrupted after installing {name}; it remains installed, and installer logs remain under {}",
+                        root.display()
+                    ));
+                }
+            }
+        }
+    }
+    println!(
+        "Helper installation actions completed; run `clog check` again. Other unavailable features require manual attention."
+    );
     Ok(())
 }
 
@@ -1516,6 +1631,13 @@ mod tests {
         );
         assert!(parse(args(&["setup", "--json", "--json"])).is_err());
         assert!(parse(args(&["run", "--json", "--", "true"])).is_err());
+        assert!(parse(args(&["setup", "--apply"])).is_err());
+        assert!(parse(args(&["setup", "--yes"])).is_err());
+        assert!(parse(args(&["setup", "--apply", "--yes", "--json"])).is_err());
+        assert!(parse(args(&["check", "--apply", "--yes"])).is_err());
+        assert!(
+            matches!(parse(args(&["setup", "--apply", "--yes"])), Ok(Request::Setup(options)) if options.apply)
+        );
     }
 
     #[test]
@@ -1529,6 +1651,7 @@ mod tests {
             collectors: vec!["landlock".into()],
             collector_options: Default::default(),
             json: true,
+            apply: false,
         };
         let report = check_report(&options, true).unwrap();
         let value = serde_json::to_value(&report).unwrap();
@@ -1538,6 +1661,7 @@ mod tests {
         assert_eq!(value["collectors"].as_array().unwrap().len(), 1);
         assert_eq!(value["collectors"][0]["id"], "landlock");
         assert_eq!(value["collectors"][0]["ready"], false);
+        assert_eq!(setup_actions(&report).len(), 1);
         let helper = value["collectors"][0]["features"]
             .as_array()
             .unwrap()
@@ -1570,6 +1694,7 @@ mod tests {
             collectors: vec!["apparmor".into()],
             collector_options: Default::default(),
             json: true,
+            apply: false,
         };
         let value = serde_json::to_value(check_report(&options, true).unwrap()).unwrap();
         assert_eq!(value["project"]["initialized"], true);
@@ -1589,8 +1714,51 @@ mod tests {
             helper["remediation"]["command"],
             json!(["asb", "tool", "install", "apparmor-core"])
         );
+        assert_eq!(
+            value["project"]["tools_directory"],
+            root.join(".asb-tools").to_str().unwrap()
+        );
         std::fs::remove_file(root.join(".asb/project.toml")).unwrap();
         std::fs::remove_dir(root.join("child")).unwrap();
+        std::fs::remove_dir(root.join(".asb")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn setup_apply_rejects_missing_or_changed_project_without_installation() {
+        let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join(".asb")).unwrap();
+        let config_path = root.join(".asb/project.toml");
+        std::fs::write(
+            &config_path,
+            toml::to_string(&crate::project::ProjectConfig::default()).unwrap(),
+        )
+        .unwrap();
+        let options = CheckOptions {
+            project: root.clone(),
+            project_explicit: true,
+            collectors: vec!["landlock".into()],
+            collector_options: Default::default(),
+            json: false,
+            apply: true,
+        };
+        let report = check_report(&options, true).unwrap();
+        let changed = crate::project::ProjectConfig {
+            tools_dir: "different-tools".into(),
+            ..Default::default()
+        };
+        std::fs::write(&config_path, toml::to_string(&changed).unwrap()).unwrap();
+        assert!(
+            apply_setup(&options, &report)
+                .unwrap_err()
+                .contains("tools directory changed")
+        );
+        assert!(!root.join("different-tools").exists());
+        assert!(!root.join(".asb-tools").exists());
+        std::fs::remove_file(&config_path).unwrap();
+        assert!(apply_setup(&options, &report).is_err());
+        assert!(!root.join("different-tools").exists());
         std::fs::remove_dir(root.join(".asb")).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
@@ -1615,6 +1783,7 @@ mod tests {
             collectors: vec!["landlock".into()],
             collector_options: Default::default(),
             json: true,
+            apply: false,
         };
         let error = check(&options, false).unwrap_err();
         assert!(error.contains("project paths must be UTF-8"), "{error}");
