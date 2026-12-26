@@ -221,6 +221,13 @@ ownership must be assessed by the host administrator. A sudo-free
 root/capability route is not yet supported. Check results do not prove that the
 helper's actual argument-bearing invocation is authorized.
 
+The optional replay-marker observer invokes each helper directly using the same
+helper-scoped sudo policy, and transfers its private control socket through
+standard input. Sudo policies that proxy standard input for I/O logging may
+prevent Unix descriptor transfer; in that case marker observation is unavailable
+and reports the startup error. The observer remains unqualified and does not
+establish complete or causal attribution.
+
 Landlock observations describe uses of interfaces that may be restricted by
 Landlock; they do not establish that the process is enrolled in a Landlock
 policy or that Landlock allowed or denied an operation. The collector attempts

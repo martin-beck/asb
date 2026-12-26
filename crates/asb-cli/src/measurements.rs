@@ -2371,6 +2371,22 @@ impl Session {
         producer::command(&mut launch)
     }
 
+    /// Marker mode passes its socket through sudo as stdin directly to the
+    /// authorized helper, without elevating the ASB executable.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replay_marker_collector_command(
+        &self,
+        name: &str,
+    ) -> Result<(Command, crate::launch::CommandRoute), String> {
+        let executable = self.executable(name);
+        if !executable.is_absolute() {
+            return Err(format!(
+                "replay marker collector {name} requires an absolute project-local helper path"
+            ));
+        }
+        self.collector_command(name)
+    }
+
     /// A collector adapter may retry its own target-specific probe through an
     /// already configured passwordless sudo route. Generic orchestration never
     /// decides which collector needs elevation.

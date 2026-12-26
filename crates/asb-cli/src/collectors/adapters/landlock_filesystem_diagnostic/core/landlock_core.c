@@ -882,8 +882,12 @@ int main(int argc, char **argv) {
   }
   bool replay_marker = argc > boundary_at && !strcmp(argv[boundary_at], "--replay-marker-fd");
   if (replay_marker) boundary_at++;
-  if (argc != boundary_at && argc != boundary_at + 2) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID [--attach-existing] [--boundary-fd FD]\n"); return 2; }
+  bool marker_stdin = replay_marker && argc == boundary_at + 1 && !strcmp(argv[boundary_at], "--boundary-stdin");
+  if (!marker_stdin && argc != boundary_at && argc != boundary_at + 2) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID [--attach-existing] [--boundary-fd FD]\n"); return 2; }
   struct boundary_channel boundary = { .fd = -1, .next = 1, .turn = 1 };
+  if (marker_stdin && (boundary.fd = replay_marker_stdin_channel()) < 0) {
+    fprintf(stderr, "landlock-core: replay marker stdin must be a connected private Unix stream; check sudo I/O logging and policy\n"); return 2;
+  }
   if (argc == boundary_at + 2 && (strcmp(argv[boundary_at], "--boundary-fd") || (boundary.fd = boundary_fd(argv[boundary_at + 1])) < 0)) {
     fprintf(stderr, "landlock-core: boundary channel must be a connected Unix stream descriptor\n"); return 2;
   }

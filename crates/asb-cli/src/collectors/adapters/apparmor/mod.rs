@@ -1328,7 +1328,9 @@ impl measurements::Session {
         #[cfg(target_os = "linux")]
         let channel = self.boundary_channels_requested || self.replay_marker_descriptor.is_some();
         #[cfg(target_os = "linux")]
-        let (mut command, route) = if channel {
+        let (mut command, route) = if self.replay_marker_descriptor.is_some() {
+            self.replay_marker_collector_command("apparmor-core")?
+        } else if channel {
             self.boundary_collector_command("apparmor-core")?
         } else {
             self.collector_command("apparmor-core")?
@@ -1346,7 +1348,7 @@ impl measurements::Session {
         }
         #[cfg(target_os = "linux")]
         if self.replay_marker_descriptor.is_some() {
-            command.arg("--replay-marker-fd");
+            command.args(["--replay-marker-fd", "--boundary-stdin"]);
         }
         let captures = [
             crate::evidence::Capture::create(&self.dir.join("apparmor.stdout"))?,

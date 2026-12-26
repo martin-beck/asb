@@ -513,7 +513,10 @@ pub(in crate::measurements) mod tests {
         for name in ["landlock-core", "apparmor-core"] {
             let bin = tool_dir.join(name).join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            std::fs::write(bin.join(name), "fixture").unwrap();
+            let helper = bin.join(name);
+            std::fs::write(&helper, "fixture").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         session.tool_dir = Some(tool_dir.clone());
         let (command, _) = session.boundary_collector_command("landlock-core").unwrap();
@@ -534,6 +537,14 @@ pub(in crate::measurements) mod tests {
             arguments[arguments.len() - 1],
             tool_dir.join("apparmor-core/bin/apparmor-core")
         );
+        let (command, _) = session.replay_marker_collector_command("apparmor-core").unwrap();
+        let arguments = command.get_args().collect::<Vec<_>>();
+        assert_eq!(&arguments[3..6], &["sudo", "-n", "--"]);
+        assert_eq!(arguments[6], tool_dir.join("apparmor-core/bin/apparmor-core"));
+        assert!(!arguments.iter().any(|arg| *arg == "__asb-collector-channel"));
+        let (command, _) = session.replay_marker_collector_command("landlock-core").unwrap();
+        let arguments = command.get_args().collect::<Vec<_>>();
+        assert_eq!(arguments[3], tool_dir.join("landlock-core/bin/landlock-core"));
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
 

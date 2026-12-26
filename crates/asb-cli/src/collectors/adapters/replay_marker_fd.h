@@ -11,6 +11,42 @@
 #include <unistd.h>
 #include <fcntl.h>
 
+/* sudo preserves stdio but normally closes other inherited descriptors. */
+static __attribute__((unused)) int replay_marker_stdin_channel(void)
+{
+    int channel = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (channel < 0) return -1;
+    int null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (null_fd < 0 || (null_fd != STDIN_FILENO && dup2(null_fd, STDIN_FILENO) < 0)) {
+        if (null_fd >= 0) close(null_fd);
+        close(channel);
+        return -1;
+    }
+    if (null_fd != STDIN_FILENO) close(null_fd);
+    int type = 0;
+    socklen_t len = sizeof(type);
+    struct sockaddr_storage peer;
+    socklen_t peer_len = sizeof(peer);
+    struct stat status, stdio;
+    if (getsockopt(channel, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_STREAM ||
+        getpeername(channel, (struct sockaddr *)&peer, &peer_len) || peer.ss_family != AF_UNIX ||
+        fstat(channel, &status)) {
+        close(channel);
+        return -1;
+    }
+    for (int fd = 0; fd <= 2; fd++)
+        if (!fstat(fd, &stdio) && status.st_dev == stdio.st_dev && status.st_ino == stdio.st_ino) {
+            close(channel);
+            return -1;
+        }
+    int flags = fcntl(channel, F_GETFL);
+    if (flags < 0 || fcntl(channel, F_SETFL, flags | O_NONBLOCK)) {
+        close(channel);
+        return -1;
+    }
+    return channel;
+}
+
 static __attribute__((unused)) int receive_replay_marker_fd(int socket_fd)
 {
     char byte = 0;
