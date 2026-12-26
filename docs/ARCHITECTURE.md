@@ -93,7 +93,9 @@ native replay, a controller-recorded attempt identifier can be compared with
 the run and marker attempt, and an agent-observed ordinal and snapshot sequence
 can be matched to a semantic turn. These matches are observational and
 unverified; they do not satisfy the independent witness required by the
-experimental qualified join above. Loss, unavailable binding, failed applies,
+experimental qualified join above. The versioned operation-document binding
+must match the current run's controller attempt; historical or stale identity
+documents without a matching binding remain unassigned. Loss, unavailable binding, failed applies,
 boundary-crossing and overlapping observations remain unassigned. Marker and
 hook quality and collector settlement are reported separately. This does not
 establish causality, cover agent tool execution or account for events that were

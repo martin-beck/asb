@@ -1192,6 +1192,7 @@ pub(crate) struct State {
     pub semantic_marker_timing: Option<SemanticMarkerTiming>,
     pub proxy_call_key: Option<[u8; 32]>,
     pub replay_observation: Option<NativeReplayIdentity>,
+    pub replay_attempt: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1946,6 +1947,7 @@ pub(crate) fn publish(
     let semantic_marker_timing = state.semantic_marker_timing.clone();
     let proxy_call_key = state.proxy_call_key;
     let replay_observation = state.replay_observation.clone();
+    let replay_attempt = state.replay_attempt.clone();
     drop(state);
     let boundary_validation = raw_boundaries
         .as_ref()
@@ -2309,6 +2311,12 @@ pub(crate) fn publish(
         "proxy_join_diagnostics":proxy_join_diagnostics,
         "limitations":"Semantic operations are emitted only by an adapter. A provider-cassette observation is linked to a current-turn tool result only by a unique matching keyed call-ID digest on both sides; ambiguous or absent identities remain unassigned. This establishes identity correspondence, not that replay-time provider delivery caused the tool result: native replay may supply it independently. Observed operation records identify their collector event within this capture; the link does not establish causal ownership, capture completeness, or correctness of every source field. Source classification applies to the overall source subset. This document does not establish intent, completeness, isolation, or task correctness.",
     });
+    if replay_identity.is_some()
+        && let Some(attempt) = replay_attempt
+    {
+        document["native_replay_controller_attempt_v1"] =
+            serde_json::json!({"schema_version":1,"attempt_id":attempt});
+    }
     publish_operation_document_with_replay_identity(
         &session.dir,
         within_record_limit,
@@ -4805,6 +4813,7 @@ mod tests {
                 ];
                 state.proxy_call_key = Some(key);
                 state.replay_observation = guest.replay_observation;
+                state.replay_attempt = Some("asb-00000000000000010000000000000002".into());
             }
             publish(&mut session, Some(2), &[]).unwrap();
             let text = std::fs::read_to_string(dir.join("operation-events.json")).unwrap();
@@ -4819,6 +4828,61 @@ mod tests {
             assert_eq!(
                 identity["assigned"][0]["broker_observed_snapshot_sequence"],
                 2
+            );
+            let attempt = "asb-00000000000000010000000000000002";
+            assert_eq!(
+                output["native_replay_controller_attempt_v1"]["attempt_id"],
+                attempt
+            );
+            let observation = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified",
+                "controller_attempt":attempt,"settlement_status":"settled-unqualified",
+                "target":{"pid":42,"start_time_ticks":100},"collectors":{
+                  "apparmor":{"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach",
+                    "markers":[
+                      {"sequence":1,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":1,"generation":10,"leader_generation":10,"monotonic_ns":100,"pid":42,"tid":42},
+                      {"sequence":3,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":2,"generation":10,"leader_generation":10,"monotonic_ns":200,"pid":42,"tid":42}],
+                    "events":[{"sequence":2,"pid":42,"tid":42,"generation":10,"leader_generation":10,"hook_id":7,"entry_ns":120,"exit_ns":130}]},
+                  "landlock":{"status":"unavailable"}}});
+            let mut run = serde_json::json!({"supervisor_observation":observation,"native_replay_consumed":true,
+                "replay_selection":{"tools":"native-snapshot"},"task":{"attempt_id":attempt}});
+            let report = crate::compare::test_supervisor_run_report(&dir, &run).unwrap();
+            assert_eq!(
+                report["collectors"]["apparmor"]["assigned"],
+                serde_json::json!([{"turn":1,"hook_id":7,"count":1}])
+            );
+            let next_attempt = "asb-00000000000000010000000000000003";
+            run["task"]["attempt_id"] = next_attempt.into();
+            run["supervisor_observation"]["controller_attempt"] = next_attempt.into();
+            for marker in run["supervisor_observation"]["collectors"]["apparmor"]["markers"]
+                .as_array_mut()
+                .unwrap()
+            {
+                marker["attempt_lo"] = 3.into();
+            }
+            session
+                .state::<State>()
+                .borrow_mut()
+                .boundaries
+                .as_mut()
+                .unwrap()
+                .completed = false;
+            assert!(publish(&mut session, Some(2), &[]).is_err());
+            let stale = crate::compare::test_supervisor_run_report(&dir, &run).unwrap();
+            assert_eq!(
+                stale["collectors"]["apparmor"]["assigned"],
+                serde_json::json!([])
+            );
+            {
+                let state = session.state::<State>();
+                let mut state = state.borrow_mut();
+                state.boundaries.as_mut().unwrap().completed = true;
+                state.replay_attempt = Some(next_attempt.into());
+            }
+            publish(&mut session, Some(2), &[]).unwrap();
+            let retry = crate::compare::test_supervisor_run_report(&dir, &run).unwrap();
+            assert_eq!(
+                retry["collectors"]["apparmor"]["assigned"],
+                serde_json::json!([{"turn":1,"hook_id":7,"count":1}])
             );
             assert!(!text.contains(call_id));
             assert!(!text.contains(&digest));

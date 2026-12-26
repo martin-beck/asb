@@ -1939,12 +1939,26 @@ fn validate_historical_semantic_operations(
     Ok(())
 }
 
-fn attach_supervisor_run_observation(run: &Value, documents: &mut BTreeMap<String, Value>) {
+pub(super) fn attach_supervisor_run_observation(
+    run: &Value,
+    documents: &mut BTreeMap<String, Value>,
+) {
     let Some(observation) = run.get("supervisor_observation") else {
         return;
     };
+    let attempt = (run["native_replay_consumed"] == true
+        && run["replay_selection"]["tools"] == "native-snapshot")
+        .then(|| run["task"]["attempt_id"].as_str())
+        .flatten();
     let identity = documents
         .get("operation-events")
+        .filter(|document| {
+            let binding = &document["native_replay_controller_attempt_v1"];
+            binding.as_object().is_some_and(|object| object.len() == 2)
+                && binding["schema_version"] == 1
+                && attempt.is_some()
+                && binding["attempt_id"].as_str() == attempt
+        })
         .and_then(|document| document.get("native_replay_observation"))
         .and_then(|value| {
             serde_json::from_value::<crate::measurements::turns::NativeReplayIdentity>(
@@ -1957,10 +1971,7 @@ fn attach_supervisor_run_observation(run: &Value, documents: &mut BTreeMap<Strin
         crate::measurements::supervisor_observation::summarize_with_attempt(
             observation,
             identity.as_ref(),
-            (run["native_replay_consumed"] == true
-                && run["replay_selection"]["tools"] == "native-snapshot")
-                .then(|| run["task"]["attempt_id"].as_str())
-                .flatten(),
+            attempt,
         ),
     );
 }
@@ -2730,7 +2741,8 @@ mod landlock_qualification_tests {
             "replay_selection":{"tools":"native-snapshot"},"task":{"attempt_id":attempt}});
         let mut documents = BTreeMap::from([(
             "operation-events".to_owned(),
-            serde_json::json!({"native_replay_observation":identity}),
+            serde_json::json!({"native_replay_observation":identity,
+                "native_replay_controller_attempt_v1":{"schema_version":1,"attempt_id":attempt}}),
         )]);
         attach_supervisor_run_observation(&run, &mut documents);
         assert_eq!(
@@ -2756,6 +2768,20 @@ mod landlock_qualification_tests {
                 serde_json::json!([])
             );
             run[field] = original;
+        }
+        for binding in [
+            serde_json::Value::Null,
+            serde_json::json!({"schema_version":1,"attempt_id":"asb-00000000000000010000000000000003"}),
+            serde_json::json!({"schema_version":2,"attempt_id":attempt}),
+            serde_json::json!({"schema_version":1,"attempt_id":attempt,"unexpected":true}),
+        ] {
+            documents.get_mut("operation-events").unwrap()["native_replay_controller_attempt_v1"] =
+                binding;
+            attach_supervisor_run_observation(&run, &mut documents);
+            assert_eq!(
+                documents["supervisor-observation-report"]["collectors"]["apparmor"]["assigned"],
+                serde_json::json!([])
+            );
         }
     }
 
