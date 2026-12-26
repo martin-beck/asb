@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto';
 
 // Match the maximum number of exchanges representable by native-tool-sidecar.
 export const MAX_REPLAY_OBSERVATIONS = Math.floor((8192 - 4) / 3);
-export const MAX_REPLAY_OBSERVATION_BYTES = 256 * 1024;
+export const MAX_REPLAY_OBSERVATION_BYTES = 512 * 1024;
 export const REPLAY_OBSERVATION_PAGE_ENTRIES = 64;
 
 export function replayObservationFrames(receipt) {
@@ -49,10 +49,20 @@ export function createReplayObserver(agent, keyText, format) {
       if (typeof id === 'string' && Buffer.byteLength(id, 'utf8') > 0 && Buffer.byteLength(id, 'utf8') <= 256) {
         digest = createHmac('sha256', key).update(id, 'utf8').digest('hex');
       }
-      return ordinal => {
+      let entry;
+      const assignment = ordinal => {
         if (entries.length >= MAX_REPLAY_OBSERVATIONS) { overflow = true; return; }
-        entries.push({ordinal, digest});
+        entry = {ordinal, digest};
+        entries.push(entry);
       };
+      // This is the broker's observation of a socket reply, not proof of the
+      // reply's origin or that kernel activity belongs to this operation.
+      assignment.applied = (ordinal, sequence) => {
+        if (entry?.ordinal === ordinal && Number.isSafeInteger(sequence) && sequence >= 2) {
+          entry.snapshot_sequence = sequence;
+        }
+      };
+      return assignment;
     },
     finish(completed) { return {schema_version:2, agent, completed_exchanges:completed, overflow, entries}; },
   };
