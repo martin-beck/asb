@@ -114,6 +114,157 @@ fn command(gate: &Path, program: &str, args: &[String]) -> (Command, crate::laun
 
 struct ReleaseOnDrop(std::path::PathBuf);
 
+fn supervisor_lifecycle_gate(script: String) -> ManagedGate {
+    // As with the other managed-gate tests, run `cargo build --locked` first;
+    // CI builds the guardian binary from the same checkout before testing.
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(&binary, "/usr/bin/python3", &["-c".into(), script]);
+    command.stdin(Stdio::piped());
+    Admission::with_workload_controller(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap()
+}
+
+fn fixture_pidfd(pid: u32) -> std::fs::File {
+    use std::os::fd::FromRawFd;
+
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+    assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    unsafe { std::fs::File::from_raw_fd(fd) }
+}
+
+fn assert_fixture_exited(identity: &std::fs::File) {
+    let mut event = libc::pollfd {
+        fd: identity.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut event, 1, 0) }, 1);
+    assert_ne!(event.revents & libc::POLLIN, 0);
+}
+
+fn wait_for_fixture_file(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "fixture did not publish {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn supervisor_fixture_eof_settles_and_reaps_descendants() {
+    let scope = test_support::Scope::new();
+    let directory = root();
+    let principal = directory.join("principal");
+    let descendant = directory.join("descendant");
+    let ready = directory.join("ready");
+    let settled = directory.join("settled");
+    let script = format!(
+        "import os,signal,sys,time\nfrom pathlib import Path\nPath({:?}).write_text(str(os.getpid()))\np=os.fork()\nif p==0:\n signal.signal(signal.SIGTERM,lambda *_:sys.exit(0))\n Path({:?}).write_text(str(os.getpid()))\n while True:time.sleep(.01)\nwhile not Path({:?}).exists():time.sleep(.005)\nPath({:?}).touch()\nsys.stdin.buffer.read()\nos.kill(p,signal.SIGTERM)\nos.waitpid(p,0)\nPath({:?}).write_text('eof-settled')\n",
+        principal.to_str().unwrap(),
+        descendant.to_str().unwrap(),
+        descendant.to_str().unwrap(),
+        ready.to_str().unwrap(),
+        settled.to_str().unwrap()
+    );
+    let mut gate = supervisor_lifecycle_gate(script);
+    let input = gate.take_stdin().unwrap();
+    gate.resume().unwrap();
+    wait_for_fixture_file(&ready);
+    let principal_pid: u32 = std::fs::read_to_string(&principal)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let descendant_pid: u32 = std::fs::read_to_string(&descendant)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let principal_identity = fixture_pidfd(principal_pid);
+    let descendant_identity = fixture_pidfd(descendant_pid);
+    drop(input);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        if let Some(status) = gate.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "EOF settlement timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success());
+    assert!(gate.receiver.quiescent.is_some());
+    assert_eq!(std::fs::read_to_string(&settled).unwrap(), "eof-settled");
+    assert_fixture_exited(&principal_identity);
+    assert_fixture_exited(&descendant_identity);
+    drop(gate);
+    scope.wait_finished();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn supervisor_fixture_unadmitted_timeout_never_starts_principal() {
+    let scope = test_support::Scope::new();
+    let directory = root();
+    let started = directory.join("must-not-start");
+    let mut gate = supervisor_lifecycle_gate(format!(
+        "from pathlib import Path\nPath({:?}).touch()\n",
+        started.to_str().unwrap()
+    ));
+    let identity = fixture_pidfd(gate.id());
+    let input = gate.take_stdin();
+    drop(input);
+    let _ = gate.cancel_unadmitted_until(Instant::now());
+    if let Some(receipt) = gate.retain_until_reaped() {
+        drop(gate);
+        scope.wait_finished();
+        assert!(receipt.load(std::sync::atomic::Ordering::Acquire));
+    } else {
+        drop(gate);
+        scope.wait_finished();
+    }
+    assert!(!started.exists());
+    assert_fixture_exited(&identity);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn supervisor_fixture_timeout_reports_unconfirmed_until_owned_exit() {
+    let scope = test_support::Scope::new();
+    let directory = root();
+    let ready = directory.join("ready");
+    let settled = directory.join("settled");
+    let script = format!(
+        "import signal,sys,time\nfrom pathlib import Path\ndef stop(*_):\n time.sleep(.4)\n Path({:?}).touch()\n sys.exit(0)\nsignal.signal(signal.SIGTERM,stop)\nPath({:?}).touch()\nwhile True:time.sleep(.01)\n",
+        settled.to_str().unwrap(),
+        ready.to_str().unwrap()
+    );
+    let mut gate = supervisor_lifecycle_gate(script);
+    let input = gate.take_stdin();
+    gate.resume().unwrap();
+    wait_for_fixture_file(&ready);
+    drop(input);
+    let error = gate.stop_until(Instant::now()).unwrap_err().to_string();
+    assert!(
+        error.contains("unconfirmed") && error.contains("wait-only custody"),
+        "{error}"
+    );
+    assert!(gate.child.is_none());
+    drop(gate);
+    scope.wait_finished();
+    assert!(settled.exists());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn cancelled_controller_can_finish_owned_resource_cleanup() {
     let scope = test_support::Scope::new();
