@@ -1,4 +1,6 @@
-use super::{StaticTool, ToolKind, host_executable};
+#[cfg(test)]
+use super::host_executable;
+use super::{StaticTool, ToolKind};
 use crate::Error;
 use crate::install::{
     InstallResult, OperationContext, ProducerDirectory, Purpose, Recipe, make_executable,
@@ -209,14 +211,6 @@ fn hook_header(source: &str) -> Result<String, String> {
     ))
 }
 
-fn missing(what: &str) -> String {
-    format!(
-        "AppArmor CO-RE installation needs {what}. Install it and rerun `asb tool install apparmor-core`. Packages: bpftool clang gcc libbpf-devel libelf-devel zlib-devel (or distro equivalents)."
-    )
-}
-fn prerequisite(name: &str) -> InstallResult<PathBuf> {
-    host_executable(Path::new(name)).ok_or_else(|| Error::Input(missing(name)).into())
-}
 fn target_arch(arch: &str) -> InstallResult<&'static str> {
     match arch {
         "x86_64" => Ok("-D__TARGET_ARCH_x86"),
@@ -235,16 +229,10 @@ fn install(
     }
     let header =
         hook_header(INVENTORY).map_err(|e| Error::Input(format!("AppArmor inventory: {e}")))?;
-    let bpftool = prerequisite("bpftool")?;
-    let clang = prerequisite("clang")?;
-    let cc = host_executable(Path::new("cc"))
-        .or_else(|| host_executable(Path::new("gcc")))
-        .ok_or_else(|| Error::Input(missing("a C compiler")))?;
-    if !Path::new("/usr/include/bpf/libbpf.h").is_file()
-        || !Path::new("/usr/include/bpf/bpf_helpers.h").is_file()
-    {
-        return Err(Error::Input(missing("libbpf development headers")).into());
-    }
+    let super::core_build::Requirements { bpftool, clang, cc } =
+        super::core_build::requirements().map_err(|error| Error::Input(format!(
+            "AppArmor CO-RE installation needs {error}. Install the prerequisites and rerun `asb tool install apparmor-core`.\n{}", super::core_build::package_help()
+        )))?;
     let root = std::path::absolute(root).map_err(crate::io_error)?;
     let destination = root.clone();
     let stage = root.join(format!(".build-{}", super::runtime::unique_id()));

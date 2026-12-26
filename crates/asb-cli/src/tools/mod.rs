@@ -10,6 +10,7 @@ pub(crate) mod bpftrace;
 mod btf_header;
 mod btrfs;
 mod cli2key;
+pub(crate) mod core_build;
 mod flamegraph;
 mod harbor;
 mod http;

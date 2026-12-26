@@ -33,6 +33,14 @@ the selected collectors' missing or stale helpers using ASB's existing tool
 installer. This writes persistent files to the configured tools directory,
 which may be outside the project root. It does not install system packages,
 change kernel or boot settings, configure sudo, or modify AppArmor profiles.
+When a helper is missing or stale, its check also reports missing build tools
+and headers it can detect without compiling. If `apt-get` or `dnf` is on PATH,
+it shows distribution-qualified package commands for review (including
+openEuler's dnf family); their presence
+does not identify the distribution or prove that package names are available.
+These commands require privilege, change system state, and are never run by
+`clog setup --apply`. The preliminary check does not prove compiler BPF target
+support or successful linking; installation performs those checks.
 Installer process logs also remain under the project root in
 `.asb-install-step-*` directories; installation lock files remain beside
 destinations. Symlinks may redirect helper files and lock files outside the
