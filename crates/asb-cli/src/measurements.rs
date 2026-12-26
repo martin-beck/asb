@@ -817,6 +817,7 @@ fn retain_owner_until_custody(
 pub struct Session {
     adapters: Vec<&'static dyn collectors::CollectorAdapter>,
     pub(crate) dir: PathBuf,
+    pub(crate) session_temporal_publication: String,
     pub(crate) _directory_owner: std::sync::Arc<crate::output_lock::OutputLock>,
     pub(crate) project_root: Option<PathBuf>,
     pub(crate) tool_dir: Option<PathBuf>,
@@ -1130,6 +1131,15 @@ impl Session {
             "another measurement session owns this directory; choose a separate measurements directory",
         )?;
         check_measurement_directory(dir)?;
+        // Invalidate prior optional summaries before any new turn publication.
+        // Refuse to start if this cannot be committed: retaining an older
+        // identity would otherwise make stale summaries appear current.
+        let publication =
+            crate::workloads::TaskIdentity::local("session-temporal", None).attempt_id;
+        write_json(
+            &dir.join("session-temporal-current.json"),
+            &serde_json::json!({"schema_version":1,"publication":publication}),
+        )?;
         let unavailable = if ignore_collector {
             collectors::unavailable_preflight(&adapters, &selected, tool_dir)
         } else {
@@ -1189,6 +1199,7 @@ impl Session {
         let mut session = Self {
             adapters,
             dir: dir.to_path_buf(),
+            session_temporal_publication: publication,
             _directory_owner: std::sync::Arc::new(directory_owner),
             project_root: project_root.map(Path::to_path_buf),
             tool_dir: tool_dir.map(Path::to_path_buf),

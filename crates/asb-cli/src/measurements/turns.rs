@@ -1996,8 +1996,7 @@ pub(crate) fn publish(
     let proxy_call_key = state.proxy_call_key;
     let replay_observation = state.replay_observation.clone();
     drop(state);
-    let temporal_publication =
-        crate::workloads::TaskIdentity::local("session-temporal", None).attempt_id;
+    let temporal_publication = session.session_temporal_publication.clone();
     let boundary_validation = raw_boundaries
         .as_ref()
         .map(|boundaries| boundaries.validate(reported));

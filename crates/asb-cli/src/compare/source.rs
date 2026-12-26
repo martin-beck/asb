@@ -416,10 +416,68 @@ mod tests {
             br#"{"schema_version":1,"status":"temporal-observation","publication":"new"}"#,
         )
         .unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        fs::write(
+            root.join("session-temporal-current.json"),
+            br#"{"schema_version":1,"publication":"new"}"#,
+        )
+        .unwrap();
         assert_eq!(
             load()["apparmor-session-temporal"]["status"],
             "temporal-observation"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn new_session_invalidates_previous_pair_before_turn_publication_and_retry() {
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-session-retry-")
+            .unwrap();
+        let load = || {
+            load_collectors(&root, true, &mut BTreeMap::new())
+                .unwrap()
+                .3
+        };
+        let write_pair = |token: &str| {
+            fs::write(
+                root.join("turn-measurements.json"),
+                serde_json::json!({"session_temporal_publication":token}).to_string(),
+            )
+            .unwrap();
+            fs::write(root.join("apparmor-session-temporal.json"),
+                serde_json::json!({"schema_version":1,"status":"temporal-observation","publication":token}).to_string()).unwrap();
+        };
+        let first = crate::measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+        let first_token = first.session_temporal_publication.clone();
+        write_pair(&first_token);
+        assert_eq!(
+            load()["apparmor-session-temporal"]["status"],
+            "temporal-observation"
+        );
+        drop(first);
+
+        let mut second =
+            crate::measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+        let second_token = second.session_temporal_publication.clone();
+        assert_ne!(first_token, second_token);
+        crate::measurements::turns::publish(&mut second, Some(1), &[]).unwrap();
+        let unchanged: Value =
+            serde_json::from_slice(&fs::read(root.join("turn-measurements.json")).unwrap())
+                .unwrap();
+        assert_eq!(unchanged["session_temporal_publication"], first_token);
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        drop(second);
+
+        let retry = crate::measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+        let retry_token = retry.session_temporal_publication.clone();
+        assert_ne!(second_token, retry_token);
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        write_pair(&retry_token);
+        assert_eq!(
+            load()["apparmor-session-temporal"]["status"],
+            "temporal-observation"
+        );
+        drop(retry);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2015,6 +2073,7 @@ pub(super) fn load_collectors_with_hook(
                 file.file_name().and_then(|value| value.to_str()),
                 Some(
                     "run.json"
+                        | "session-temporal-current.json"
                         | "apparmor-complete-event-details.json"
                         | "landlock-raw-verification.json"
                         | "landlock-effective-qualification.json"
@@ -2167,9 +2226,23 @@ pub(super) fn load_collectors_with_hook(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty() && value.len() <= 128)
         .map(str::to_owned);
+    let current_publication = read_text_limit_with_policy(
+        &measurement_dir.join("session-temporal-current.json"),
+        "optional session temporal identity",
+        1024,
+        true,
+    )
+    .ok()
+    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    .and_then(|value| {
+        (value["schema_version"] == 1)
+            .then(|| value["publication"].as_str().map(str::to_owned))
+            .flatten()
+    });
     for name in ["apparmor-session-temporal", "landlock-session-temporal"] {
         if let Some(value) = documents.get_mut(name)
             && (publication.is_none()
+                || publication != current_publication
                 || value.get("publication").and_then(Value::as_str) != publication.as_deref())
         {
             *value = serde_json::json!({"schema_version":1,"status":"unavailable"});
