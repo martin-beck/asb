@@ -22,6 +22,13 @@ by the supervisor path and does not prove that writers have stopped,
 authenticate capture paths, establish collector completeness, authorize
 quarantine promotion, or attribute events to turns.
 
+An unwired controller sink prototype accepts one pipe writer and keeps its
+reader and disk file in the controller. A quota-bounded pump records only the
+observed prefix and returns its file handle only after joining. Stop, timeout,
+EOF, an externally mutable pathname, and retained locks do not prove full
+stream delivery or immutable storage; the prototype grants no publication or
+attribution authority. The service descriptor handoff is not yet integrated.
+
 An experimental, unwired marker-to-identity join retains the string semantic
 operation ID and returns independently qualified pairs separately. It checks
 the collector-specific transport, attempt, clock, supervisor generation,

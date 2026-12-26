@@ -14,6 +14,9 @@ mod boundary_coordinator;
 mod cohort;
 #[cfg(target_os = "linux")]
 mod collector_channel_launcher;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // Private controller sink; transport is not yet wired.
+mod controller_capture_sink;
 mod execution_window;
 #[cfg(target_os = "linux")]
 pub(crate) mod marker_descriptor;
