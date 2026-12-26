@@ -129,6 +129,84 @@ fn package_advice_is_never_executed_by_preview_or_apply() {
 }
 
 #[test]
+fn unavailable_automatic_and_explicit_selection_never_start_workload_or_attach() {
+    let root = project();
+    let marker = root.join("workload-started");
+    let run = clog(
+        &root,
+        &[
+            "run",
+            "--output",
+            "automatic",
+            "--",
+            "/usr/bin/touch",
+            marker.to_str().unwrap(),
+        ],
+    );
+    assert!(!run.status.success());
+    let error = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        error.contains("apparmor unavailable:") && error.contains("landlock unavailable:"),
+        "{error}"
+    );
+    assert!(!marker.exists() && !root.join("automatic").exists());
+
+    let required = clog(
+        &root,
+        &[
+            "run",
+            "--collector",
+            "landlock",
+            "--output",
+            "required",
+            "--",
+            "/usr/bin/touch",
+            marker.to_str().unwrap(),
+        ],
+    );
+    assert!(!required.status.success());
+    assert!(String::from_utf8_lossy(&required.stderr).contains("clog check --collector landlock"));
+    assert!(!marker.exists() && !root.join("required").exists());
+
+    let mut target = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+    let pid = target.id().to_string();
+    let attach = clog(&root, &["attach", "--output", "attached", &pid]);
+    assert!(!attach.status.success());
+    let error = String::from_utf8_lossy(&attach.stderr);
+    if error.contains("cannot open a process descriptor for PID") {
+        assert!(target.try_wait().unwrap().is_none());
+        assert!(!root.join("attached").exists());
+        target.kill().unwrap();
+        target.wait().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    assert!(
+        error.contains("apparmor unavailable:") && error.contains("landlock unavailable:"),
+        "{error}"
+    );
+    assert!(target.try_wait().unwrap().is_none());
+    assert!(!root.join("attached").exists());
+    let required = clog(
+        &root,
+        &[
+            "attach",
+            "--collector",
+            "apparmor",
+            "--output",
+            "required-attach",
+            &pid,
+        ],
+    );
+    assert!(!required.status.success());
+    assert!(String::from_utf8_lossy(&required.stderr).contains("clog check --collector apparmor"));
+    assert!(target.try_wait().unwrap().is_none());
+    target.kill().unwrap();
+    target.wait().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn probe_skips_unavailable_selected_collector_and_refuses_existing_output() {
     let root = project();
     let result = clog(
