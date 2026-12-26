@@ -3266,7 +3266,7 @@ mod tests {
             .observation
             .as_ref()
             .expect("settled supervisor must hand off its bounded observation");
-        assert_eq!(observations["schema_version"], 3);
+        assert_eq!(observations["schema_version"], 2);
         for name in ["apparmor", "landlock"] {
             assert_eq!(
                 observations["collectors"][name]["status"], "observed",
@@ -3276,9 +3276,15 @@ mod tests {
                 observations["collectors"][name]["quality"],
                 "unqualified-live-attach"
             );
-            let totals = &observations["collectors"][name]["hook_totals"];
-            assert!(crate::measurements::valid_supervisor_hook_counts(totals));
-            assert!(totals["observed"].as_u64().unwrap() > 0);
+            let markers = observations["collectors"][name]["markers"]
+                .as_array()
+                .unwrap();
+            assert_eq!(markers.len(), 2);
+            let events = observations["collectors"][name]["events"]
+                .as_array()
+                .unwrap();
+            assert!(!events.is_empty());
+            assert!(events.iter().all(|event| event.get("path").is_none()));
         }
         controller.finish(Duration::from_secs(15)).unwrap();
 

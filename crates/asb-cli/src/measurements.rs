@@ -95,7 +95,6 @@ pub(crate) fn valid_supervisor_hook_counts(value: &serde_json::Value) -> bool {
     sum == observed
 }
 
-#[cfg(test)]
 pub(crate) type SupervisorObservations = (
     Vec<replay_marker::Marker>,
     Vec<SupervisorHookObservation>,
@@ -2043,6 +2042,7 @@ impl Session {
         target: ProcessIdentity,
     ) -> serde_json::Value {
         let mut results = serde_json::Map::new();
+        let mut detailed = serde_json::Map::new();
         for name in ["apparmor", "landlock"] {
             let result = (|| -> Result<_, String> {
                 let mut matching = self
@@ -2061,6 +2061,17 @@ impl Session {
                 }
                 let capture = &mut item.collector.captures[0];
                 capture.freeze()?;
+                let detail = match name {
+                    "apparmor" => collectors::adapters::apparmor::supervisor_marker_observations(
+                        capture.reader()?,
+                        target,
+                    ),
+                    "landlock" => collectors::adapters::landlock::implementation::supervisor_marker_observations(
+                        capture.reader()?,
+                        target,
+                    ),
+                    _ => unreachable!(),
+                };
                 let totals = match name {
                     "apparmor" => collectors::adapters::apparmor::supervisor_hook_totals(
                         capture.reader()?,
@@ -2075,20 +2086,39 @@ impl Session {
                     _ => unreachable!(),
                 };
                 capture.verify_stopped()?;
-                Ok(totals)
+                Ok((detail, totals))
             })();
-            results.insert(
-                name.into(),
-                result.unwrap_or_else(|error| {
+            match result {
+                Ok((detail, totals)) => {
+                    detailed.insert(name.into(), detail.ok().map_or_else(
+                        || serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"}),
+                        |(markers, events, quality, hook_quality)| serde_json::json!({
+                            "status":"observed", "quality":quality, "hook_quality":hook_quality,
+                            "markers":markers, "events":events
+                        }),
+                    ));
+                    results.insert(name.into(), totals);
+                }
+                Err(error) => {
                     if error == "supervisor hook observation limit exceeded"
                         || error == "supervisor marker observation limit exceeded"
                     {
-                        serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"})
+                        results.insert(name.into(), serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"}));
                     } else {
-                        serde_json::json!({"status":"unavailable"})
+                        results.insert(name.into(), serde_json::json!({"status":"unavailable"}));
                     }
-                }),
-            );
+                    detailed.insert(name.into(), serde_json::json!({"status":"unavailable"}));
+                }
+            }
+        }
+        let full = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified","target":target,"collectors":detailed});
+        // Leave headroom for the rest of run.json, whose durable limit is 1 MiB.
+        if ["apparmor", "landlock"]
+            .iter()
+            .all(|name| full["collectors"][name]["reason"] != "observation-size-limit")
+            && serde_json::to_vec(&full).is_ok_and(|bytes| bytes.len() <= 256 * 1024)
+        {
+            return full;
         }
         serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified","target":target,"collectors":results})
     }

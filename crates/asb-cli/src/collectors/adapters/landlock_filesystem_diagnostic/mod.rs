@@ -78,7 +78,6 @@ pub(crate) fn supervisor_hook_totals(
     )
 }
 
-#[cfg(test)]
 pub(crate) fn supervisor_marker_observations(
     reader: impl std::io::Read,
     target: measurements::ProcessIdentity,
