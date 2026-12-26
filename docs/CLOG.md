@@ -20,6 +20,14 @@ prerequisites are available is selected. Repeat `--collector apparmor` or
 explicitly selected collector is an error. Hook attachment is verified during
 the run and by an explicitly requested check probe; a prerequisite check is
 not a coverage proof.
+Automatic `run` and `attach` selection prints why each unavailable collector was
+skipped. A successful selection writes `collector-selection.json` in the output
+root, with the selected collectors and prerequisite observations for all
+standalone collectors. The receipt is written before collector startup and does
+not prove attachment, complete coverage, or absence of event loss; startup may
+still fail. Explicitly selected collectors remain required.
+If writing the receipt fails, the new output directory and a partial receipt
+may remain and collection does not start.
 
 `clog check` and `clog setup` accept repeated `--collector` options to inspect
 only selected standalone collectors and `--json` for a versioned structured
@@ -96,6 +104,19 @@ JSON schema version 2 reports `readiness` as `ready`, `unavailable`, or
 specific probe invocation and do not establish authorization for other modes.
 After any probe failure, later probes are not attempted because cleanup may be
 unconfirmed; inspect or retry them individually.
+
+For administrator-managed, read-only helper installations, the installer lock
+files beside the collector directories must already exist and be readable by
+the Clog user. An administrator can create them by installing the helpers and
+granting read access to `.asb-install-apparmor-core.lock` and
+`.asb-install-landlock-core.lock` in the tools directory. Keep the lock files,
+their parent directories, the helpers, and BPF objects protected from user
+modification. If a collector directory resolves through a symlink, the lock
+beside its resolved destination must also exist, be readable and be protected
+against replacement. Clog holds shared locks while starting collectors, and the ASB
+installer takes exclusive locks. A readable lock does not authorize a helper:
+sudo policy and helper arguments need separate security review. Broad sudoers
+wildcards may grant more privilege than intended.
 
 `clog attach` observes already-running process roots and their descendants until
 the last explicitly listed root exits, even if other descendants remain alive.
