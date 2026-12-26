@@ -157,6 +157,19 @@ leaders and Linux pidfds are required. Processes may keep running after an inter
 last requested root exits. Collector failure stops capture early and is reported
 as an error with the retained evidence path. Recorded integrity losses produce
 a nonzero exit status, even when incomplete reports can be retained.
+For an AppArmor lifecycle-gap failure, preserve the affected root's
+`measurements/apparmor.stdout`, `apparmor.stderr`, and
+any `apparmor-analysis.json`. When analysis and the final receipt were processed
+successfully, the fourth value of `coverage.transport_losses` counts lifecycle
+gaps. In stderr, `bpf_lifecycle_gaps` reports gaps observed by the BPF program;
+individual `residual_task` records identify task slots that could not be confirmed live at
+shutdown, though a failed map lookup may leave identity fields unavailable.
+These best-effort diagnostics can be incomplete, suppressed, or missing; an
+absent line does not establish a zero count. A task absent from `/proc` at
+shutdown does not distinguish a missed exit observation from a shutdown race,
+and a zero BPF count does not prove complete tracking.
+Inspect the retained capture and retry with a fresh output directory if useful;
+do not treat a later successful capture as repairing the earlier one.
 Clog requests all root sessions to stop before processing reports; individual
 collectors stop asynchronously, so this is not an exact shared capture cutoff.
 The common stop-request time is recorded in each `attach-session.json`;
