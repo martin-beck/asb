@@ -1,4 +1,4 @@
-use super::{StaticTool, ToolKind, host_executable};
+use super::{StaticTool, ToolKind};
 use crate::Error;
 use crate::install::{
     InstallResult, OperationContext, ProducerDirectory, Purpose, Recipe, make_executable,
@@ -96,16 +96,8 @@ fn install(
     if !cfg!(target_os = "linux") {
         return Err(Error::Input("Landlock CO-RE collection requires Linux".into()).into());
     }
-    let bpftool = prerequisite("bpftool")?;
-    let clang = prerequisite("clang")?;
-    let cc = host_executable(Path::new("cc"))
-        .or_else(|| host_executable(Path::new("gcc")))
-        .ok_or_else(|| Error::Input(missing("a C compiler")))?;
-    if !Path::new("/usr/include/bpf/libbpf.h").is_file()
-        || !Path::new("/usr/include/bpf/bpf_helpers.h").is_file()
-    {
-        return Err(Error::Input(missing("libbpf development headers")).into());
-    }
+    let super::core_build::Requirements { bpftool, clang, cc } =
+        super::core_build::requirements().map_err(|error| Error::Input(missing(&error)))?;
     let destination = std::path::absolute(root).map_err(crate::io_error)?;
     let stage = destination.join(format!(".build-{}", super::runtime::unique_id()));
     fs::create_dir(&stage).map_err(crate::io_error)?;
@@ -230,10 +222,6 @@ fn write_btf_header(path: &Path, output: &[u8]) -> std::io::Result<()> {
     fs::write(path, output)
 }
 
-fn prerequisite(name: &str) -> InstallResult<PathBuf> {
-    host_executable(Path::new(name)).ok_or_else(|| Error::Input(missing(name)).into())
-}
-
 fn target_arch(architecture: &str) -> InstallResult<&'static str> {
     match architecture {
         "x86_64" => Ok("-D__TARGET_ARCH_x86"),
@@ -252,8 +240,8 @@ fn missing(what: &str) -> String {
     )
 }
 
-fn packages() -> &'static str {
-    "Red Hat/Fedora:\n  sudo dnf install -y bpftool clang gcc libbpf-devel elfutils-libelf-devel zlib-devel\nDebian/Ubuntu:\n  sudo apt-get update && sudo apt-get install -y bpftool clang build-essential libbpf-dev libelf-dev zlib1g-dev\nopenEuler:\n  sudo dnf install -y bpftool clang gcc libbpf-devel elfutils-libelf-devel zlib-devel"
+fn packages() -> String {
+    super::core_build::package_help()
 }
 
 #[cfg(test)]

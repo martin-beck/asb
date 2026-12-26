@@ -345,6 +345,17 @@ impl CollectorAdapter for LandlockCoreCollector {
         let lsm = collectors::standalone_lsm("landlock");
         let lsm_observation =
             collectors::lsm_config_observation_for_failure(&lsm, "CONFIG_SECURITY_LANDLOCK");
+        let helper = collectors::standalone_tool(
+            tools,
+            "landlock-core",
+            "landlock_core.bpf.o",
+            crate::tools::landlock_core::require_current_sources,
+        );
+        let (build_observation, build_advice) = if helper.is_err() {
+            crate::tools::core_build::advice()
+        } else {
+            (None, Vec::new())
+        };
         vec![
             StandaloneFeature {
                 name: "Landlock LSM",
@@ -374,18 +385,13 @@ impl CollectorAdapter for LandlockCoreCollector {
             },
             StandaloneFeature {
                 name: "Landlock helper",
-                result: collectors::standalone_tool(
-                    tools,
-                    "landlock-core",
-                    "landlock_core.bpf.o",
-                    crate::tools::landlock_core::require_current_sources,
-                ),
+                result: helper,
                 description: "Current project helper and BPF object",
                 remediation: Some(StandaloneRemediation {
                     description: "Install or update the project-local helper in the selected ASB project.",
                     action: Some(StandaloneSetupAction::InstallTool("landlock-core")),
-                    advice: Vec::new(),
-                    observation: None,
+                    advice: build_advice,
+                    observation: build_observation,
                     requires_privilege: false,
                     persistent: true,
                 }),

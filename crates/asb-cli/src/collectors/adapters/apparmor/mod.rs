@@ -600,6 +600,17 @@ impl CollectorAdapter for AppArmorCollector {
         let lsm = collectors::standalone_lsm("apparmor");
         let lsm_observation =
             collectors::lsm_config_observation_for_failure(&lsm, "CONFIG_SECURITY_APPARMOR");
+        let helper = collectors::standalone_tool(
+            tools,
+            "apparmor-core",
+            "apparmor_core.bpf.o",
+            crate::tools::apparmor_core::require_current_sources,
+        );
+        let (build_observation, build_advice) = if helper.is_err() {
+            crate::tools::core_build::advice()
+        } else {
+            (None, Vec::new())
+        };
         let mut features = vec![
             StandaloneFeature {
                 name: "AppArmor LSM",
@@ -629,18 +640,13 @@ impl CollectorAdapter for AppArmorCollector {
             },
             StandaloneFeature {
                 name: "AppArmor helper",
-                result: collectors::standalone_tool(
-                    tools,
-                    "apparmor-core",
-                    "apparmor_core.bpf.o",
-                    crate::tools::apparmor_core::require_current_sources,
-                ),
+                result: helper,
                 description: "Current project helper and BPF object",
                 remediation: Some(StandaloneRemediation {
                     description: "Install or update the project-local helper in the selected ASB project.",
                     action: Some(StandaloneSetupAction::InstallTool("apparmor-core")),
-                    advice: Vec::new(),
-                    observation: None,
+                    advice: build_advice,
+                    observation: build_observation,
                     requires_privilege: false,
                     persistent: true,
                 }),
