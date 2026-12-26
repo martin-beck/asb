@@ -23,6 +23,7 @@ struct Options {
 struct SupervisorControl {
     expected: crate::measurements::ProcessIdentity,
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    marker: Option<std::os::fd::OwnedFd>,
 }
 
 #[cfg(target_os = "linux")]
@@ -31,18 +32,18 @@ fn supervisor_ready(control: &SupervisorControl, writer: &mut impl Write) -> Res
     if control.stopped.load(Ordering::Acquire) {
         return Err("supervisor control closed before readiness".into());
     }
-    serde_json::to_writer(
-        &mut *writer,
-        &serde_json::json!({
-            "schema_version": 1,
-            "status": "ready",
-            "pid": control.expected.pid,
-            "start_time_ticks": control.expected.start_time_ticks,
-            "collectors": ["apparmor", "landlock"],
-            "scope": "live-attach-unqualified"
-        }),
-    )
-    .map_err(|error| error.to_string())?;
+    let mut readiness = serde_json::json!({
+        "schema_version": 1,
+        "status": "ready",
+        "pid": control.expected.pid,
+        "start_time_ticks": control.expected.start_time_ticks,
+        "collectors": ["apparmor", "landlock"],
+        "scope": "live-attach-unqualified"
+    });
+    if control.marker.is_some() {
+        readiness["marker_observer"] = serde_json::json!("attached-unqualified");
+    }
+    serde_json::to_writer(&mut *writer, &readiness).map_err(|error| error.to_string())?;
     writer
         .write_all(b"\n")
         .and_then(|()| writer.flush())
@@ -53,7 +54,7 @@ fn supervisor_ready(control: &SupervisorControl, writer: &mut impl Write) -> Res
 fn supervisor_options(
     args: &[OsString],
 ) -> Result<(Options, crate::measurements::ProcessIdentity), String> {
-    if args.len() != 4 {
+    if args.len() != 4 && (args.len() != 5 || args[4] != "--marker-channel") {
         return Err("expected project directory, new output directory, PID and start ticks".into());
     }
     let project = PathBuf::from(&args[0]);
@@ -98,6 +99,17 @@ pub(super) fn supervisor_entry(args: &[OsString]) -> ExitCode {
 
     let result = (|| -> Result<u8, String> {
         let (options, expected) = supervisor_options(args)?;
+        let marker = if args.len() == 5 {
+            use std::os::fd::AsFd;
+            let input = std::io::stdin();
+            Some(
+                crate::measurements::marker_descriptor::receive(input.as_fd()).map_err(
+                    |error| format!("cannot receive supervisor marker descriptor: {error}"),
+                )?,
+            )
+        } else {
+            None
+        };
         let stopped = Arc::new(AtomicBool::new(false));
         let watcher = Arc::clone(&stopped);
         std::thread::spawn(move || {
@@ -107,7 +119,11 @@ pub(super) fn supervisor_entry(args: &[OsString]) -> ExitCode {
         attach(
             options,
             vec![expected.pid],
-            Some(SupervisorControl { expected, stopped }),
+            Some(SupervisorControl {
+                expected,
+                stopped,
+                marker,
+            }),
         )
     })();
     match result {
@@ -1744,6 +1760,10 @@ fn attach(
                     true,
                     options.collector_options,
                 )?;
+            if let Some(marker) = control.as_ref().and_then(|control| control.marker.as_ref()) {
+                session.replay_marker_descriptor =
+                    Some(marker.try_clone().map_err(|error| error.to_string())?);
+            }
             session.event(LifecycleEvent::RunStarted)?;
             session.event(LifecycleEvent::MeasurementsReady)?;
             session.event(LifecycleEvent::AgentSpawn)?;
@@ -2489,6 +2509,7 @@ mod tests {
         let control = SupervisorControl {
             expected,
             stopped: Arc::clone(&stopped),
+            marker: None,
         };
         let mut bytes = Vec::new();
         supervisor_ready(&control, &mut bytes).unwrap();
@@ -2529,6 +2550,7 @@ mod tests {
                 start_time_ticks: current.start_time_ticks + 1,
             },
             stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            marker: None,
         };
         assert!(
             attach(options, vec![current.pid], Some(control))

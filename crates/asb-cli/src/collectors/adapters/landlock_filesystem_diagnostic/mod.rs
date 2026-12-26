@@ -1272,7 +1272,7 @@ impl measurements::Session {
         }
         crate::interruption::check().map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
-        let channel = self.boundary_channels_requested;
+        let channel = self.boundary_channels_requested || self.replay_marker_descriptor.is_some();
         #[cfg(target_os = "linux")]
         let (mut command, route) = if channel {
             self.boundary_collector_command("landlock-core")?
@@ -1286,6 +1286,10 @@ impl measurements::Session {
             command
                 .arg("--attach-existing")
                 .arg(target.start_time_ticks.to_string());
+        }
+        #[cfg(target_os = "linux")]
+        if self.replay_marker_descriptor.is_some() {
+            command.arg("--replay-marker-fd");
         }
         let captures = [
             crate::evidence::Capture::create(&self.dir.join("landlock.stdout"))?,
@@ -1312,6 +1316,13 @@ impl measurements::Session {
                 std::time::Duration::from_secs(15),
             )?
         };
+        #[cfg(target_os = "linux")]
+        if let Some(marker) = self.replay_marker_descriptor.as_ref() {
+            use std::os::fd::AsFd;
+            if let Err(error) = collector.producer.channel_send_marker(marker.as_fd()) {
+                return Err(collector.startup_failure(error, self._directory_owner.clone()));
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         let mut collector = measurements::Collector::spawn_with_startup_timeout(
             CORE_ADAPTER.id(),

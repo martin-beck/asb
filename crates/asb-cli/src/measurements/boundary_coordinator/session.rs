@@ -527,6 +527,8 @@ pub(in crate::measurements) mod tests {
         let (command, _) = session.boundary_collector_command("apparmor-core").unwrap();
         let arguments = command.get_args().collect::<Vec<_>>();
         assert_eq!(&arguments[3..6], &["sudo", "-n", "--"]);
+        assert_ne!(arguments[6], "/proc/self/exe");
+        assert!(std::path::Path::new(arguments[6]).is_absolute());
         assert_eq!(arguments[arguments.len() - 2], "__asb-collector-channel");
         assert_eq!(
             arguments[arguments.len() - 1],

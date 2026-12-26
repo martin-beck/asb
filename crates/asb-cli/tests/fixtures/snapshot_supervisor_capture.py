@@ -6,10 +6,12 @@ The target starts a child after the readiness frame; no agent, workload, or
 causal attribution is qualified by this fixture.
 """
 import argparse
+import array
 import json
 import os
 from pathlib import Path
 import selectors
+import socket
 import struct
 import subprocess
 import sys
@@ -39,13 +41,21 @@ def main():
     parser.add_argument("--asb", type=Path, required=True)
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--marker", type=Path, help="marker shared object to test descriptor handoff")
     args = parser.parse_args()
     if not all(path.is_absolute() for path in (args.asb, args.project, args.output)):
         parser.error("all paths must be absolute")
     target = subprocess.Popen([sys.executable, "-u", "-c", """
-import os,sys
+import ctypes,os,sys
+marker = None
+if len(sys.argv) > 1:
+    marker = ctypes.CDLL(sys.argv[1]).asb_replay_apply_marker
+    marker.argtypes = [ctypes.c_uint64] * 5
 print('WAITING', flush=True)
 sys.stdin.readline()
+if marker: marker(42,43,0,7,1)
+fd=os.open('/etc/passwd',os.O_RDONLY); os.close(fd)
+if marker: marker(42,43,0,7,2)
 pid=os.fork()
 if pid == 0:
     for _ in range(50):
@@ -54,21 +64,39 @@ if pid == 0:
 os.waitpid(pid,0)
 print('DONE '+str(pid),flush=True)
 sys.stdin.readline()
-"""], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+""", *([str(args.marker)] if args.marker else [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     collector = None
+    control = None
     outsider = None
     try:
         if line_until(target.stdout, 10) != b"WAITING\n":
             raise RuntimeError("target did not reach pre-handler barrier")
         stat = Path(f"/proc/{target.pid}/stat").read_text()
         ticks = int(stat.rsplit(")", 1)[1].split()[19])
-        collector = subprocess.Popen([str(args.asb), "__asb-supervisor-collect",
-            str(args.project), str(args.output), str(target.pid), str(ticks)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        command = [str(args.asb), "__asb-supervisor-collect",
+                   str(args.project), str(args.output), str(target.pid), str(ticks)]
+        if args.marker:
+            control, child_control = socket.socketpair()
+            command.append("--marker-channel")
+            collector = subprocess.Popen(command, stdin=child_control, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
+            child_control.close()
+            descriptor = os.open(args.marker, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                control.sendmsg([b"M"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                          array.array("i", [descriptor]))])
+            finally:
+                os.close(descriptor)
+        else:
+            collector = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
         ready = json.loads(line_until(collector.stdout, 180))
-        if ready != {"schema_version": 1, "status": "ready", "pid": target.pid,
-                     "start_time_ticks": ticks, "collectors": ["apparmor", "landlock"],
-                     "scope": "live-attach-unqualified"}:
+        expected = {"schema_version": 1, "status": "ready", "pid": target.pid,
+                    "start_time_ticks": ticks, "collectors": ["apparmor", "landlock"],
+                    "scope": "live-attach-unqualified"}
+        if args.marker:
+            expected["marker_observer"] = "attached-unqualified"
+        if ready != expected:
             raise RuntimeError(f"unexpected collector readiness: {ready}")
         outsider = subprocess.Popen([sys.executable, "-u", "-c", """
 import os,sys
@@ -86,15 +114,19 @@ sys.stdin.readline()
         child_pid = int(done[1])
         if child_pid == outsider_pid or outsider.poll() is not None:
             raise RuntimeError("unrelated process identity was not held live")
-        collector.stdin.close()
+        if control is not None:
+            control.close(); control = None
+        else:
+            collector.stdin.close()
         if collector.wait(timeout=360) != 0:
-            raise RuntimeError("collector did not settle successfully")
+            raise RuntimeError(f"collector did not settle successfully: {collector.stderr.read().decode(errors='replace')}")
         root = args.output / f"pid-{target.pid}"
         receipt = json.loads((root / "attach-session.json").read_text())
         if receipt["stop_reason"] != "controller-stop" or receipt["settlement_status"] != "completed":
             raise RuntimeError(f"collector settlement failed: {receipt}")
         generations = []
         root_generations = []
+        marker_pairs = []
         for name in ("apparmor", "landlock"):
             if (root / "measurements" / f"{name}.stdout").stat().st_size == 0:
                 raise RuntimeError(f"{name} raw capture is empty")
@@ -117,6 +149,26 @@ sys.stdin.readline()
             if len(parent) != 1 or None in parent or 0 in parent:
                 raise RuntimeError(f"{name} missing unique parent generation: {parent}")
             root_generations.append(parent.pop())
+            if args.marker:
+                raw = (root / "measurements" / f"{name}.stdout").read_bytes()
+                offset, markers = 0, []
+                while offset < len(raw):
+                    magic, version, kind, length, stream, sequence, timestamp = struct.unpack_from("<IHHIIQQ", raw, offset)
+                    if magic != 0x41534c4c or stream != 0 or length < 32 or offset + length > len(raw):
+                        raise RuntimeError(f"{name} invalid raw frame")
+                    if kind == (7 if name == "apparmor" else 6):
+                        if version not in ((24, 25, 26) if name == "apparmor" else (7,)) or length != 112:
+                            raise RuntimeError(f"{name} invalid marker frame version or length")
+                        fields = struct.unpack_from("<9Q2I", raw, offset + 32)
+                        if fields[1:5] != (42, 43, 0, 7) or fields[9:] != (target.pid, target.pid) or not 0 < fields[8] <= timestamp:
+                            raise RuntimeError(f"{name} invalid marker identity: {fields}")
+                        markers.append(fields)
+                    offset += length
+                if len(markers) != 2 or [item[5] for item in markers] != [1, 2]:
+                    raise RuntimeError(f"{name} missing marker pair: {markers}")
+                if any(item[6:8] != (root_generations[-1], root_generations[-1]) for item in markers):
+                    raise RuntimeError(f"{name} marker task generation differs from captured root")
+                marker_pairs.append(markers)
         if generations[0] != generations[1]:
             raise RuntimeError("collectors observed different child generations")
         if root_generations[0] != root_generations[1]:
@@ -130,7 +182,7 @@ sys.stdin.readline()
             if len(raw) - offset < 32:
                 raise RuntimeError("truncated Landlock frame")
             magic, version, kind, length, stream, _, _ = struct.unpack_from("<IHHIIQQ", raw, offset)
-            if magic != 0x41534c4c or version != 6 or stream != 0 or length < 32 or offset + length > len(raw):
+            if magic != 0x41534c4c or version != (7 if args.marker else 6) or stream != 0 or length < 32 or offset + length > len(raw):
                 raise RuntimeError("invalid Landlock frame")
             if kind == 5:
                 if length != 112:
@@ -150,7 +202,10 @@ sys.stdin.readline()
                           "qualification": "live attach; no causal or completeness claim"}))
     finally:
         if collector is not None and collector.poll() is None:
-            collector.stdin.close()
+            if control is not None:
+                control.close()
+            elif collector.stdin is not None:
+                collector.stdin.close()
             try: collector.wait(timeout=360)
             except subprocess.TimeoutExpired:
                 collector.kill(); collector.wait()

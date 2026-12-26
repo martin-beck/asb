@@ -81,6 +81,10 @@ pub(super) struct Stream {
     pub events: Vec<Event>,
     pub forks: Vec<Fork>,
     pub exits: Vec<Exit>,
+    #[allow(dead_code)] // Retained for the separately qualified attribution join.
+    pub replay_markers: Vec<crate::measurements::replay_marker::Marker>,
+    #[allow(dead_code)] // Consumed by the pending attribution join.
+    pub replay_marker_status: &'static str,
     pub total_exits: u64,
     pub lifecycle: LifecycleConsistency,
     pub receipts: BTreeMap<u16, u8>,
@@ -348,7 +352,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     }
     let version = number(prefix, 4, 2);
     if number(prefix, 0, 4) != 0x4153_4c4c
-        || !matches!(version, 4..=16 | 18..=23)
+        || !matches!(version, 4..=16 | 18..=26)
         || number(prefix, 6, 2) != 1
         || number(prefix, 8, 4) != (HEADER + if version >= 9 { 24 } else { 0 }) as u64
         || number(prefix, 12, 4) != 0
@@ -376,12 +380,12 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
             || number(frame, 16, 8) != (i + 2) as u64
             || number(frame, 24, 8) == 0
             || number(frame, HEADER, 2) != i as u64
-            || if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23) {
+            || if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26) {
                 !matches!(frame[HEADER + 2], 1..=3)
             } else {
                 frame[HEADER + 2] != 1
             }
-            || (matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23)
+            || (matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
                 && i == 0
                 && frame[HEADER + 2] != 2)
             || frame[HEADER + 3..HEADER + 8] != [0; 5]
@@ -389,7 +393,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
             return Err(format!("AppArmor hook/audit receipt {i} is not attached"));
         }
     }
-    if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23)
+    if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
         && !(1..82).any(|i| prefix[ready_bytes + i * (HEADER + 8) + HEADER + 2] == 1)
     {
         return Err("no compatible AppArmor hooks were attached".into());
@@ -454,6 +458,9 @@ pub(super) fn decode_reader_events_with_losses(
     let mut target = None;
     let mut receipts = BTreeMap::new();
     let mut events = Vec::new();
+    let mut replay_markers = Vec::new();
+    let mut marker_validator = crate::measurements::replay_marker::Validator::default();
+    let mut marker_uncertainty = None;
     let mut forks = Vec::new();
     let mut exits = Vec::new();
     let mut total_exits = 0u64;
@@ -504,10 +511,12 @@ pub(super) fn decode_reader_events_with_losses(
                 (kind, length),
                 (1, 56) | (2, 128) | (2, 680) | (3, 136) | (4, 40) | (5, 88)
             ),
-            19..=23 => matches!(
-                (kind, length),
-                (1, 56) | (2, 128) | (2, 680) | (3, 136) | (4, 40) | (5, 88) | (6, 72)
-            ),
+            19..=26 => {
+                matches!(
+                    (kind, length),
+                    (1, 56) | (2, 128) | (2, 680) | (3, 136) | (4, 40) | (5, 88) | (6, 72)
+                ) || (frame_version >= 24 && kind == 7 && length == 112)
+            }
             _ => false,
         };
         if version.is_none() {
@@ -547,12 +556,13 @@ pub(super) fn decode_reader_events_with_losses(
                 let id = number(body, 0, 2) as u16;
                 if id > HOOKS
                     || id as u64 != sequence - 2
-                    || if matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23) {
+                    || if matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
+                    {
                         !matches!(body[2], 1..=3)
                     } else {
                         body[2] != 1
                     }
-                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23)
+                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
                         && id == 0
                         && body[2] != 2)
                     || body[3..8] != [0; 5]
@@ -573,14 +583,14 @@ pub(super) fn decode_reader_events_with_losses(
                     || (id == 0
                         && length
                             != match frame_version {
-                                6..=16 | 18..=23 => 680,
+                                6..=16 | 18..=26 => 680,
                                 5 => 672,
                                 _ => 664,
                             })
                     || (id != 0 && frame_version == 5 && length != 120)
                     || (id != 0 && frame_version >= 6 && length != 128)
                     || receipts.get(&id) != Some(&1)
-                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23)
+                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
                         && (id == 0 || flags & 4 == 0))
                     || operation != u16::from(id == 0)
                     || flags & !63 != 0
@@ -664,7 +674,7 @@ pub(super) fn decode_reader_events_with_losses(
                     flags,
                     unqualified_return: matches!(
                         frame_version,
-                        8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23
+                        8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26
                     ),
                     values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
                     audit_op,
@@ -758,11 +768,36 @@ pub(super) fn decode_reader_events_with_losses(
                     lifecycle.overflow = true;
                 }
             }
+            7 if frame_version >= 24 && sequence > 83 && losses.is_none() => {
+                if replay_markers.len() == 100_000 {
+                    return Err("AppArmor replay marker limit exceeded".into());
+                }
+                let marker =
+                    crate::measurements::replay_marker::decode(body, sequence, number(&h, 24, 8))?;
+                let expected = target.ok_or("replay marker lacks target receipt")?;
+                if !crate::measurements::replay_marker::matches_target(
+                    &marker,
+                    expected.pid,
+                    expected.start_ticks,
+                    expected.ticks_per_second,
+                ) {
+                    return Err("replay marker differs from target receipt".into());
+                }
+                if marker_uncertainty.is_none()
+                    && let Err(error) = marker_validator.observe(&marker)
+                {
+                    if !allow_losses {
+                        return Err(error);
+                    }
+                    marker_uncertainty = Some(error);
+                }
+                replay_markers.push(marker);
+            }
             3 if sequence > 83 && losses.is_none() => {
                 terminal_ring_poll_zero = match (frame_version, number(body, 40, 8)) {
                     (4..=6, 0) => None,
-                    (7..=16 | 18..=23, 1) => Some(true),
-                    (7..=16 | 18..=23, 2) => Some(false),
+                    (7..=16 | 18..=26, 1) => Some(true),
+                    (7..=16 | 18..=26, 2) => Some(false),
                     _ => return Err("invalid AppArmor terminal ring poll receipt".into()),
                 };
                 let counters: [u64; 5] = std::array::from_fn(|i| number(body, i * 8, 8));
@@ -809,11 +844,29 @@ pub(super) fn decode_reader_events_with_losses(
     }
     if receipts.len() != 82
         || losses.is_none()
-        || (matches!(version, Some(8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23))
-            && !receipts.iter().any(|(id, status)| *id != 0 && *status == 1))
+        || (matches!(
+            version,
+            Some(8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
+        ) && !receipts.iter().any(|(id, status)| *id != 0 && *status == 1))
     {
         return Err("AppArmor stream lacks complete receipts/final integrity".into());
     }
+    if marker_uncertainty.is_none() {
+        marker_uncertainty = marker_validator.finish().err();
+    }
+    let marker_loss = losses.unwrap()[0] != 0 || losses.unwrap()[3] != 0 || losses.unwrap()[4] != 0;
+    if let Some(error) = &marker_uncertainty
+        && (!allow_losses || !marker_loss)
+    {
+        return Err(error.clone());
+    }
+    let replay_marker_status = if version.is_none_or(|version| version < 24) {
+        "not-recorded"
+    } else if marker_loss {
+        "unavailable-recorded-loss"
+    } else {
+        "unqualified-live-attach"
+    };
     let lifecycle = lifecycle.result(
         version.unwrap() as u16,
         target.is_some_and(|value| value.attach),
@@ -824,6 +877,8 @@ pub(super) fn decode_reader_events_with_losses(
         events,
         forks,
         exits,
+        replay_markers,
+        replay_marker_status,
         total_exits,
         lifecycle,
         receipts,
@@ -839,6 +894,69 @@ pub(super) fn decode_reader_events_with_losses(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_marker_is_versioned_bounded_and_loss_checked() {
+        assert_eq!(
+            decode(&complete()).unwrap().replay_marker_status,
+            "not-recorded"
+        );
+        let version = 24;
+        let mut identity = [0u8; 24];
+        identity[0..4].copy_from_slice(&42u32.to_le_bytes());
+        identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+        identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut bytes = versioned_frame(version, 1, 1, &identity);
+        for id in 0..82u16 {
+            let mut receipt = [0u8; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(version, 4, u64::from(id) + 2, &receipt));
+        }
+        let mut marker = [0u8; 80];
+        for (index, value) in [
+            0x4153_4252u64,
+            1,
+            2,
+            3,
+            4,
+            1,
+            1_230_000_000,
+            1_230_000_000,
+            20,
+        ]
+        .iter()
+        .enumerate()
+        {
+            marker[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        marker[72..76].copy_from_slice(&42u32.to_le_bytes());
+        marker[76..80].copy_from_slice(&42u32.to_le_bytes());
+        bytes.extend(versioned_frame(version, 7, 84, &marker));
+        marker[40..48].copy_from_slice(&2u64.to_le_bytes());
+        bytes.extend(versioned_frame(version, 7, 85, &marker));
+        let mut final_body = [0u8; 104];
+        final_body[40] = 1;
+        bytes.extend(versioned_frame(version, 3, 86, &final_body));
+        assert_eq!(decode(&bytes).unwrap().replay_markers.len(), 2);
+        let offset = bytes.len() - 136 - 224;
+        let mut invalid = bytes.clone();
+        invalid[offset + HEADER + 40] = 9;
+        assert!(decode(&invalid).is_err());
+        let mut lossy = bytes.clone();
+        let last = lossy.len() - 136;
+        lossy[last + HEADER] = 1;
+        assert!(decode(&lossy).is_err());
+        assert!(decode_reader_with_losses(&lossy[..], true, |_, _, _| Ok(())).is_ok());
+        let mut missing = bytes.clone();
+        missing.drain(offset + 112..offset + 224);
+        let final_offset = missing.len() - 136;
+        missing[final_offset + 16..final_offset + 24].copy_from_slice(&85u64.to_le_bytes());
+        assert!(decode_reader_with_losses(&missing[..], true, |_, _, _| Ok(())).is_err());
+        missing[final_offset + HEADER] = 1;
+        let partial = decode_reader_with_losses(&missing[..], true, |_, _, _| Ok(())).unwrap();
+        assert_eq!(partial.replay_marker_status, "unavailable-recorded-loss");
+    }
     fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
         versioned_frame(4, kind, sequence, body)
     }
@@ -880,7 +998,8 @@ mod tests {
             for id in 0..82u16 {
                 let mut receipt = [0u8; 8];
                 receipt[0..2].copy_from_slice(&id.to_le_bytes());
-                receipt[2] = if matches!(version, 10 | 12 | 14 | 15 | 16 | 18 | 20..=23) && id == 0
+                receipt[2] = if matches!(version, 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
+                    && id == 0
                 {
                     2
                 } else {
@@ -960,7 +1079,7 @@ mod tests {
 
     #[test]
     fn versioned_exit_records_are_bounded_and_generation_qualified() {
-        for version in 19..=23 {
+        for version in 19..=26 {
             let mut identity = [0u8; 24];
             identity[0..4].copy_from_slice(&42u32.to_le_bytes());
             identity[8..16].copy_from_slice(&123u64.to_le_bytes());
@@ -969,7 +1088,11 @@ mod tests {
             for id in 0..82u16 {
                 let mut receipt = [0u8; 8];
                 receipt[0..2].copy_from_slice(&id.to_le_bytes());
-                receipt[2] = if version >= 20 && id == 0 { 2 } else { 1 };
+                receipt[2] = if matches!(version, 20..=23 | 25..=26) && id == 0 {
+                    2
+                } else {
+                    1
+                };
                 prefix.extend(versioned_frame(version, 4, u64::from(id) + 2, &receipt));
             }
             let mut exit = [0u8; 40];

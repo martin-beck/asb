@@ -15,8 +15,11 @@ mod cohort;
 #[cfg(target_os = "linux")]
 mod collector_channel_launcher;
 mod execution_window;
+#[cfg(target_os = "linux")]
+pub(crate) mod marker_descriptor;
 pub(crate) mod phase_alignment;
 mod producer;
+pub(crate) mod replay_marker;
 #[cfg(target_os = "linux")]
 pub(crate) use collector_channel_launcher::entry as collector_channel_launch;
 #[allow(dead_code)] // Experimental join; controller-owned provenance is not yet available.
@@ -823,6 +826,8 @@ pub struct Session {
     #[cfg(target_os = "linux")]
     pub(crate) boundary_channels_requested: bool,
     #[cfg(target_os = "linux")]
+    pub(crate) replay_marker_descriptor: Option<std::os::fd::OwnedFd>,
+    #[cfg(target_os = "linux")]
     boundary_handshake_incomplete: bool,
     #[cfg(target_os = "linux")]
     boundary_handshake_attempted: bool,
@@ -1193,6 +1198,8 @@ impl Session {
             collectors: Vec::new(),
             #[cfg(target_os = "linux")]
             boundary_channels_requested: false,
+            #[cfg(target_os = "linux")]
+            replay_marker_descriptor: None,
             #[cfg(target_os = "linux")]
             boundary_handshake_incomplete: false,
             #[cfg(target_os = "linux")]
@@ -2348,8 +2355,14 @@ impl Session {
             ));
         }
         let mut launch = if self.sudo_collectors.contains(name) {
+            // /proc/self/exe would name sudo after privilege escalation.
+            let privileged_runtime = if runtime == std::path::Path::new("/proc/self/exe") {
+                std::env::current_exe().map_err(|error| error.to_string())?
+            } else {
+                runtime
+            };
             let mut launch = crate::launch::ProcessLaunch::new("sudo");
-            launch.arg("-n").arg("--").arg(runtime);
+            launch.arg("-n").arg("--").arg(privileged_runtime);
             launch
         } else {
             crate::launch::ProcessLaunch::new(runtime)

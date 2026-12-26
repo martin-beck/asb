@@ -237,6 +237,31 @@ static __always_inline int admitted_current(struct task_lifetime *identity)
     return 1;
 }
 
+struct replay_marker {
+    __u64 tag, attempt_hi, attempt_lo, ordinal, operation, phase;
+    __u64 generation, leader_generation, monotonic_ns;
+    __u32 pid, tid;
+};
+SEC("uprobe") int BPF_KPROBE(landlock_replay_marker, __u64 attempt_hi, __u64 attempt_lo,
+                             __u64 ordinal, __u64 operation, __u64 phase)
+{
+    struct task_lifetime actor = {};
+    if (!admitted_current(&actor)) return 0;
+    struct task_struct *task = (void *)bpf_get_current_task_btf();
+    __u64 generation = BPF_CORE_READ(task, start_boottime);
+    __u64 leader = BPF_CORE_READ(task, group_leader, start_boottime);
+    if (!generation || !leader) { lifecycle_failure(LIFECYCLE_IDENTITY_MISMATCH); return 0; }
+    struct replay_marker *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
+    if (!event) { struct integrity *stats = receipt(); if (stats) __sync_fetch_and_add(&stats->ring_drops, 1); return 0; }
+    event->tag = 0x41534252ULL; event->attempt_hi = attempt_hi; event->attempt_lo = attempt_lo;
+    event->ordinal = ordinal; event->operation = operation; event->phase = phase;
+    event->generation = generation; event->leader_generation = leader;
+    event->monotonic_ns = bpf_ktime_get_ns(); event->pid = actor.tgid;
+    event->tid = (__u32)bpf_get_current_pid_tgid();
+    bpf_ringbuf_submit(event, 0);
+    return 0;
+}
+
 static __always_inline int enter_hook(__u16 hook_id, __u16 operation, __u64 value0,
                                       __u64 value1, __u64 value2, __u64 value3)
 {
