@@ -63,6 +63,22 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
   const markers = [], markerTools = new Map(), markerCompleted = new Map();
   const markerTimes = [];
   const markerBindings = [];
+  const childEvents = [], childBindings = [], childTools = new Map();
+  let childSequence = 0, childToolNumber = 0, childIncomplete = false, childOverflow = false;
+  function childEvent(session, turn, kind, operation) {
+    childSequence++;
+    if (childEvents.length >= 4096) { childOverflow = true; return; }
+    let time;
+    try { time = timestamp(); } catch { childIncomplete = true; }
+    childEvents.push({sequence:childSequence, session, turn, kind,
+      ...(operation ? {operation} : {}), timestamp_ns:time ?? null});
+  }
+  function childDocument() {
+    return {schema_version:1, source:'opencode-plugin-child-callback-v1', clock:'CLOCK_MONOTONIC', ...evidence,
+      timestamp_origin:'adapter-callback-observed', causal_ownership:'unproven',
+      quality:childIncomplete || childOverflow || childTools.size || !sessionValid || [...sessions.values()].some(s => s.id !== 1 && !s.completed) ? 'incomplete' : 'observed',
+      observed_sequences:childSequence, overflow:childOverflow, events:childEvents, bindings:childBindings};
+  }
   let markerTimeValid = true;
   let markerSequence = 0, markerTurn, markerAnomalies = 0, markerOverflow = false, markerNextTool = 0;
   function marker(kind, turn, operation, reason) {
@@ -149,7 +165,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       sessions:[...sessions.values()].map(s => ({id:s.id, parent:s.parent, completed:s.completed && !s.active,
         turns:s.id === 1 ? boundaries.turns : s.turns}))} : undefined;
     writeFileSync(temporary, JSON.stringify({turn_boundaries:boundaries, semantic_operations:operations, semantic_markers:markerDocument(), semantic_marker_timing:markerTimingDocument(),
-      ...(timeline ? {session_timeline:timeline} : {})}), {mode:0o600});
+      ...(timeline ? {session_timeline:timeline, delegated_semantic_callbacks:childDocument()} : {})}), {mode:0o600});
     const fd = openSync(temporary, 'r');
     try { fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(temporary, destination);
@@ -163,7 +179,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
         if (!info || typeof info.id !== 'string' || !info.id || sessions.has(info.id) || sessions.size >= 1024) throw new Error('invalid session');
         const parent = info.parentID == null ? null : sessions.get(info.parentID)?.id;
         if ((sessions.size === 0 && parent !== null) || (sessions.size > 0 && !parent)) throw new Error('unknown parent');
-        sessions.set(info.id, {id:sessions.size + 1, parent, completed:false, failed:false, terminal:false, turns:[], active:undefined, pending:new Set(), tools:new Set()});
+        sessions.set(info.id, {id:sessions.size + 1, parent, completed:false, failed:false, terminal:false, turns:[], active:undefined, pending:new Set(), tools:new Set(), semanticTools:0});
       } else if (event.type === 'session.status') {
         const s = sessions.get(p.sessionID);
         if (s && s.id !== 1) s.completed = p?.status?.type === 'idle' && !s.failed && s.terminal && !s.active && !s.pending.size;
@@ -181,11 +197,33 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
         if (part.type === 'step-start') {
           if (s.active || typeof part.messageID !== 'string' || !part.messageID || turns.length + (active ? 1 : 0) + ++sessionTurns > maxTurns) throw new Error('invalid child step');
           s.active = {message:part.messageID, start:timestamp()};
+          s.semanticTools = 0;
+          childEvent(s.id, s.turns.length + 1, 'turn-start');
           s.completed = false;
           s.terminal = false;
         } else if (part.type === 'tool') {
           if (typeof part.id !== 'string' || !part.id || !s.active || part.messageID !== s.active.message) throw new Error('invalid child tool');
           if (s.tools.has(part.id)) return;
+          const toolKey = `${s.id}\0${part.id}`;
+          const status = part.state?.status;
+          if (status === 'running' && !childTools.has(toolKey)) {
+            if (childTools.size >= 4096) childIncomplete = true;
+            else {
+              const operation = `child-tool-${++childToolNumber}`;
+              childTools.set(toolKey, {operation, turn:s.turns.length + 1, message:part.messageID});
+              childEvent(s.id, s.turns.length + 1, 'tool-start', operation);
+            }
+          } else if (['completed', 'error'].includes(status)) {
+            const tool = childTools.get(toolKey);
+            if (!tool || tool.turn !== s.turns.length + 1 || tool.message !== part.messageID) childIncomplete = true;
+            else {
+              childEvent(s.id, tool.turn, 'tool-end', tool.operation);
+              if (childBindings.length < 2048) childBindings.push({session:s.id, turn:tool.turn, operation:tool.operation,
+                semantic_operation:`session-${s.id}-turn-${tool.turn}-tool-${++s.semanticTools}`});
+              else childOverflow = true;
+              childTools.delete(toolKey);
+            }
+          }
           if (['pending', 'running'].includes(part.state?.status)) s.pending.add(part.id);
           else if (['completed', 'error'].includes(part.state?.status)) { s.pending.delete(part.id); s.tools.add(part.id); }
           else throw new Error('unknown child tool state');
@@ -195,6 +233,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
           const end = timestamp();
           if (end <= s.active.start) throw new Error('invalid child interval');
           s.turns.push({index:s.turns.length + 1, start_ns:s.active.start, end_ns:end});
+          childEvent(s.id, s.turns.length, 'turn-end');
           s.active = undefined;
           s.terminal = ['stop', 'length'].includes(part.reason);
           if (!s.terminal && part.reason !== 'tool-calls') s.failed = true;
