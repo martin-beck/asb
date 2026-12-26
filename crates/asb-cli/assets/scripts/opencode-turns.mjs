@@ -161,8 +161,8 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       turns:turns.map(({finish_reason:_, ...turn}) => turn)};
     mkdirSync(dirname(destination), {recursive:true, mode:0o700});
     const temporary = `${destination}.${process.pid}.tmp`;
-    const timeline = sessionValid && sessions.size ? {schema_version:1, source, clock:'CLOCK_MONOTONIC', clock_domain:evidence.clock_domain,
-      sessions:[...sessions.values()].map(s => ({id:s.id, parent:s.parent, completed:s.completed && !s.active,
+    const timeline = sessions.size ? {schema_version:1, source, clock:'CLOCK_MONOTONIC', clock_domain:evidence.clock_domain,
+      sessions:[...sessions.values()].map(s => ({id:s.id, parent:s.parent, completed:s.id === 1 ? boundaries.completed : sessionValid && s.completed && !s.active,
         turns:s.id === 1 ? boundaries.turns : s.turns}))} : undefined;
     writeFileSync(temporary, JSON.stringify({turn_boundaries:boundaries, semantic_operations:operations, semantic_markers:markerDocument(), semantic_marker_timing:markerTimingDocument(),
       ...(timeline ? {session_timeline:timeline, delegated_semantic_callbacks:childDocument()} : {})}), {mode:0o600});

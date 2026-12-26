@@ -81,6 +81,22 @@ try {
   assert.deepEqual(activeResult.delegated_semantic_callbacks.events.map(event => event.kind), ['turn-start', 'tool-start']);
   assert(!JSON.stringify(activeResult.delegated_semantic_callbacks).includes('private-active'));
 
+  const invalidChild = create('invalid-child-prefix.json');
+  invalidChild.emit('session.created', {info:{id:'child', parentID:'root'}});
+  invalidChild.part({type:'step-start'});
+  invalidChild.emit('message.part.updated', {part:{sessionID:'child', messageID:'m', type:'step-start'}});
+  invalidChild.emit('message.part.updated', {part:{sessionID:'child', messageID:'m', type:'tool', id:'private-active', tool:'read', state:{status:'running'}}});
+  invalidChild.emit('session.created', {info:{id:'private-bad-child', parentID:'missing'}});
+  invalidChild.part({type:'step-finish', reason:'stop'});
+  invalidChild.emit('session.status', {sessionID:'root', status:{type:'idle'}});
+  const invalidResult = invalidChild.read();
+  assert.equal(invalidResult.session_timeline.sessions.length, 2);
+  assert.equal(invalidResult.session_timeline.sessions[1].completed, false);
+  assert.equal(invalidResult.delegated_semantic_callbacks.quality, 'incomplete');
+  assert.deepEqual(invalidResult.delegated_semantic_callbacks.events.map(event => event.kind), ['turn-start', 'tool-start']);
+  assert(!JSON.stringify(invalidResult).includes('private-active'));
+  assert(!JSON.stringify(invalidResult).includes('private-bad-child'));
+
   const lifecycle = create('lifecycle.json');
   lifecycle.part({type:'step-start'});
   const update = (id, status, extra = {}) => lifecycle.part({type:'tool', id, callID:`call-${id}`, tool:'bash', state:{status, input:'private-input', output:'private-output'}, ...extra});
@@ -217,7 +233,8 @@ try {
   invalidParent.part({type:'step-finish', reason:'stop'});
   invalidParent.emit('session.status', {sessionID:'root', status:{type:'idle'}});
   assert.equal(invalidParent.read().turn_boundaries.completed, true);
-  assert.equal(invalidParent.read().session_timeline, undefined);
+  assert.equal(invalidParent.read().session_timeline.sessions.length, 1);
+  assert.equal(invalidParent.read().delegated_semantic_callbacks.quality, 'incomplete');
 
   const childIncomplete = create('child-incomplete.json');
   childIncomplete.emit('session.created', {info:{id:'child', parentID:'root'}});
@@ -264,7 +281,7 @@ try {
   unknown.part({type:'step-start'});
   unknown.emit('message.part.updated', {part:{sessionID:'unknown', messageID:'child', type:'step-start'}});
   finishRoot(unknown);
-  assert.equal(unknown.read().session_timeline, undefined);
+  assert.equal(unknown.read().delegated_semantic_callbacks.quality, 'incomplete');
   assert.equal(unknown.read().turn_boundaries.completed, true);
 
   const pendingChild = create('child-pending-tool.json');
@@ -275,7 +292,7 @@ try {
   pendingChild.emit('message.part.updated', {part:{sessionID:'child', messageID:'child', type:'step-finish', reason:'stop'}});
   pendingChild.emit('session.status', {sessionID:'child', status:{type:'idle'}});
   finishRoot(pendingChild);
-  assert.equal(pendingChild.read().session_timeline, undefined);
+  assert.equal(pendingChild.read().delegated_semantic_callbacks.quality, 'incomplete');
   const lateRootError = create('late-root-error.json');
   childEvents(lateRootError);
   finishRoot(lateRootError);
@@ -286,12 +303,12 @@ try {
   childEvents(resumedRoot);
   finishRoot(resumedRoot);
   resumedRoot.part({type:'step-start', messageID:'m2'});
-  assert.equal(resumedRoot.read().session_timeline, undefined);
+  assert.equal(resumedRoot.read().delegated_semantic_callbacks.quality, 'incomplete');
   const resumedStatus = create('resumed-status.json');
   childEvents(resumedStatus);
   finishRoot(resumedStatus);
   resumedStatus.emit('session.status', {sessionID:'root', status:{type:'busy'}});
-  assert.equal(resumedStatus.read().session_timeline, undefined);
+  assert.equal(resumedStatus.read().delegated_semantic_callbacks.quality, 'incomplete');
   const limit = create('child-limit.json');
   limit.emit('session.created', {info:{id:'child', parentID:'root'}});
   limit.part({type:'step-start'});
@@ -300,7 +317,7 @@ try {
     limit.emit('message.part.updated', {part:{sessionID:'child', messageID:`c${i}`, type:'step-finish', reason:'stop'}});
   }
   finishRoot(limit);
-  assert.equal(limit.read().session_timeline, undefined);
+  assert.equal(limit.read().delegated_semantic_callbacks.quality, 'incomplete');
 
   const overlap = create('overlap.json');
   overlap.part({type:'step-start'});
