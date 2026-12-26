@@ -17,12 +17,18 @@ class Report(html.parser.HTMLParser):
         self.tag = None
         self.groups = []
         self.times = []
+        self.unscoped_times = []
         self.cells = []
         self.column = 0
+        self.page_links = []
 
     def handle_starttag(self, tag, attrs):
         if tag == "tr":
             self.column = 0
+        if tag == "a":
+            href = dict(attrs).get("href", "")
+            if href.startswith("page-") and href.endswith(".html"):
+                self.page_links.append((len(self.groups) - 1, href))
         if tag in ("h2", "td"):
             self.tag = tag
             self.cells = []
@@ -38,8 +44,8 @@ class Report(html.parser.HTMLParser):
                 self.groups.append(value)
                 self.times.append([])
             elif tag == "td":
-                if self.column == 0 and self.times and value.isdigit():
-                    self.times[-1].append(int(value))
+                if self.column == 0 and value.isdigit():
+                    (self.times[-1] if self.times else self.unscoped_times).append(int(value))
                 self.column += 1
             self.tag = None
 
@@ -65,7 +71,16 @@ def run(clog, project, root, name, command, expected_processes, collectors, mode
         if analysis["collector"] != collector or analysis["status"] in ("failed", "unavailable"):
             raise RuntimeError(f"{collector} analysis unavailable")
         report = Report()
-        report.feed((output / f"{collector}.html").read_text())
+        inline = output / f"{collector}.html"
+        index = report_index(output, collector)
+        report.feed(index.read_text())
+        if index != inline:
+            for group, link in report.page_links:
+                page = Report()
+                page.feed((index.parent / link).read_text())
+                if group < 0 or len(page.groups) != 0:
+                    raise RuntimeError(f"{name}: invalid {collector} page association")
+                report.times[group].extend(page.unscoped_times)
         if (len(report.groups) < expected_processes if name == "background"
                 else len(report.groups) != expected_processes):
             qualifier = "at least " if name == "background" else ""
@@ -82,6 +97,11 @@ def run(clog, project, root, name, command, expected_processes, collectors, mode
             if len(tids) < 2:
                 raise RuntimeError(f"{name}: {collector} did not retain both thread identities")
         print(f"{name}: {collector}: {len(report.groups)} process groups")
+
+
+def report_index(output, collector):
+    inline = output / f"{collector}.html"
+    return inline if inline.is_file() else output / f"{collector}-report" / "index.html"
 
 
 def main():
@@ -118,7 +138,7 @@ def main():
     if result.returncode != 7 or (nonzero / "execution-incomplete.json").exists():
         raise RuntimeError("naturally completed nonzero workload was misclassified")
     for collector in collectors:
-        if "INCOMPLETE EXECUTION" in (nonzero / f"{collector}.html").read_text():
+        if "INCOMPLETE EXECUTION" in report_index(nonzero, collector).read_text():
             raise RuntimeError(f"nonzero workload incorrectly marked {collector} report incomplete")
     interrupted = args.output / "interrupted"
     ready = args.output / "interrupted-workload-ready"
@@ -147,7 +167,7 @@ def main():
     if marker.get("complete") is not False or "interrupt" not in marker.get("reason", ""):
         raise RuntimeError("interrupted run did not record its incomplete execution")
     for collector in collectors:
-        report = interrupted / f"{collector}.html"
+        report = report_index(interrupted, collector)
         if not report.is_file():
             raise RuntimeError(f"interrupted run did not finish {collector} report")
         if "INCOMPLETE EXECUTION" not in report.read_text():
