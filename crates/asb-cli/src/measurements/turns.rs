@@ -2098,10 +2098,9 @@ fn publish_operation_document_with_replay_identity(
             result,
             Err(crate::evidence::PublicationError::BeforeCommit(_))
         )
+        && let Err(error) = std::fs::remove_dir_all(pages_path)
     {
-        if let Err(error) = std::fs::remove_dir_all(pages_path) {
-            eprintln!("ASB: unpublished replay identity pages could not be removed: {error}");
-        }
+        eprintln!("ASB: unpublished replay identity pages could not be removed: {error}");
     }
     result.map_err(|error| format!("{}: {error}", document_path.display()))
 }
@@ -2154,9 +2153,7 @@ fn attach_paged_replay_identity_with(
     write_page: impl Fn(&std::path::Path, &[u8]) -> Result<(), String>,
 ) -> Option<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
-    let Some(identity) = identity.filter(|identity| identity.valid()) else {
-        return None;
-    };
+    let identity = identity.filter(|identity| identity.valid())?;
     let pages = identity
         .assigned
         .chunks(REPLAY_IDENTITY_PAGE_ENTRIES)
