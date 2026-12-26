@@ -31,6 +31,8 @@ const MEASURE_PRINCIPAL: &str = "ASB_GATE_MEASURE_PRINCIPAL";
 #[cfg(target_os = "linux")]
 const NATURAL_DESCENDANTS: &str = "ASB_GATE_NATURAL_DESCENDANTS";
 #[cfg(target_os = "linux")]
+const RETRY_BUSY_EXEC: &str = "ASB_GATE_RETRY_BUSY_EXEC";
+#[cfg(target_os = "linux")]
 const ORIGINAL_TERM_BLOCKED: &str = "ASB_GATE_ORIGINAL_TERM_BLOCKED";
 #[cfg(target_os = "linux")]
 pub(crate) const COLLECTOR_CHANNEL_STDIN: &str = "ASB_GATE_COLLECTOR_CHANNEL_STDIN";
@@ -359,6 +361,17 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         std::env::remove_var(NATURAL_DESCENDANTS)
     };
     #[cfg(target_os = "linux")]
+    let retry_busy_exec = match std::env::var(RETRY_BUSY_EXEC) {
+        Ok(value) if value == "direct" && !measured_principal => true,
+        Ok(value) if value == "measured" && natural_descendants => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => return std::process::ExitCode::from(2),
+    };
+    #[cfg(target_os = "linux")]
+    if !natural_descendants {
+        unsafe { std::env::remove_var(RETRY_BUSY_EXEC) };
+    }
+    #[cfg(target_os = "linux")]
     let original_term_blocked = match std::env::var(ORIGINAL_TERM_BLOCKED) {
         Ok(value) if value == "1" && natural_descendants => true,
         Err(std::env::VarError::NotPresent) => false,
@@ -495,7 +508,25 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
             .is_some()
             .then(|| prepare_trace_readiness(&mut command))
             .transpose()?;
-        let mut child = command.spawn()?;
+        let mut child = if retry_busy_exec {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            loop {
+                match command.spawn() {
+                    Err(error)
+                        if error.raw_os_error() == Some(libc::ETXTBSY)
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        if owner.cancelled()? {
+                            return Err(io::Error::other("native gate execution cancelled"));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    result => break result?,
+                }
+            }
+        } else {
+            command.spawn()?
+        };
         if collector_channel_stdin {
             // The guardian must not keep the cooperative peer alive after the
             // principal closes it; its stdin is not needed for supervision.
@@ -775,6 +806,16 @@ pub(crate) fn measure_launch(args: &[OsString]) -> std::process::ExitCode {
         return std::process::ExitCode::from(2);
     };
     #[cfg(target_os = "linux")]
+    let retry_busy_exec = match std::env::var(RETRY_BUSY_EXEC) {
+        Ok(value) if value == "measured" => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => return std::process::ExitCode::from(2),
+    };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        std::env::remove_var(RETRY_BUSY_EXEC)
+    };
+    #[cfg(target_os = "linux")]
     if let Err(error) = prepare_apparmor_transition() {
         eprintln!(
             "asb AppArmor complain-mode transition failed: {error}; check the container's existing AppArmor policy"
@@ -797,7 +838,23 @@ pub(crate) fn measure_launch(args: &[OsString]) -> std::process::ExitCode {
     if let Some(arg0) = arg0 {
         launch.arg0(arg0);
     }
-    let error = launch.direct().exec();
+    let mut command = launch.direct();
+    #[cfg(target_os = "linux")]
+    let error = if retry_busy_exec {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            let error = command.exec();
+            if error.raw_os_error() != Some(libc::ETXTBSY) || std::time::Instant::now() >= deadline
+            {
+                break error;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    } else {
+        command.exec()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let error = command.exec();
     eprintln!("asb measurement launcher could not execute client: {error}");
     std::process::ExitCode::from(127)
 }

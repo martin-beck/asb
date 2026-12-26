@@ -1254,19 +1254,43 @@ impl measurements::Session {
         let root = object
             .parent()
             .ok_or("Landlock collector directory missing")?;
-        let locks = crate::install::destination_keys(root).map_err(|error| error.to_string())?
-            .iter().map(|key| crate::output_lock::OutputLock::acquire_shared_for(
-                key, "another installation owns the Landlock collector; wait for it to finish and retry",
+        let keys = crate::install::destination_keys(root).map_err(|error| error.to_string())?;
+        let mut locks = Vec::new();
+        let mut interrupted = false;
+        for key in &keys {
+            let lock = crate::output_lock::OutputLock::acquire_shared_for_with_check(
+                key,
+                "another installation owns the Landlock collector; wait for it to finish and retry",
                 std::time::Duration::from_secs(30),
-            )).collect::<Result<Vec<_>, _>>()?;
-        crate::interruption::check().map_err(|error| error.to_string())?;
+                || {
+                    self.check_startup_collector_health()?;
+                    if crate::interruption::requested() {
+                        interrupted = true;
+                        return Err("Landlock installation lock wait interrupted".into());
+                    }
+                    Ok(())
+                },
+            );
+            match lock {
+                Ok(lock) => locks.push(lock),
+                Err(error) => {
+                    #[cfg(target_os = "linux")]
+                    self.request_scoped_startup_stops();
+                    if interrupted {
+                        self.mark_startup_interrupted();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.check_startup_interruption()?;
         crate::tools::landlock_core::require_current_sources(root)?;
         if measurements::resolve_executable(self.tool_dir.as_deref(), "landlock-core")
             != root.join("bin/landlock-core")
         {
             return Err("Landlock collector helper changed after preflight; reinstall landlock-core and retry".into());
         }
-        crate::interruption::check().map_err(|error| error.to_string())?;
+        self.check_startup_interruption()?;
         #[cfg(target_os = "linux")]
         let channel = self.boundary_channels_requested;
         #[cfg(target_os = "linux")]
@@ -1317,18 +1341,27 @@ impl measurements::Session {
             captures,
             std::time::Duration::from_secs(15),
         )?;
+        let attach = self.state::<CoreState>().borrow().attach;
         if let Err(error) = wait_for_core_ready(
-            || collector.producer.poll(),
+            || {
+                self.check_startup_collector_health()?;
+                collector.producer.startup_poll()
+            },
             &collector.captures[0],
             &collector.captures[1],
             std::time::Duration::from_secs(120),
             target,
-            self.state::<CoreState>().borrow().attach,
+            attach,
         ) {
-            return Err(collector.startup_failure(
-                format!("Landlock CO-RE collector did not become ready: {error}"),
-                self._directory_owner.clone(),
-            ));
+            return Err(match error {
+                CoreReadinessFailure::Interrupted => {
+                    self.interrupted_collector_startup(collector, "Landlock attachment interrupted")
+                }
+                CoreReadinessFailure::Failed(error) => self.collector_startup_failure(
+                    collector,
+                    format!("Landlock CO-RE collector did not become ready: {error}"),
+                ),
+            });
         }
         drop(locks);
         self.state::<CoreState>().borrow_mut().attached = true;
@@ -1373,14 +1406,17 @@ impl measurements::Session {
             crate::collectors::adapters::bpftrace::DENSE_PROFILE_GATE_STARTUP_TIMEOUT,
         )?;
         if let Err(error) = crate::collectors::adapters::bpftrace::wait_for_profile_ready(
-            || collector.producer.poll(),
+            || {
+                self.check_startup_collector_health()?;
+                collector.producer.startup_poll()
+            },
             &collector.captures[0],
             &collector.captures[1],
             crate::collectors::adapters::bpftrace::DENSE_PROFILE_READY_TIMEOUT,
         ) {
-            return Err(collector.startup_failure(
+            return Err(self.collector_startup_failure(
+                collector,
                 format!("Landlock analysis did not become ready: {error}"),
-                self._directory_owner.clone(),
             ));
         }
         self.state::<State>().borrow_mut().attached = true;
@@ -1809,6 +1845,18 @@ fn core_turn_unattributed_events(
     }
 }
 
+#[derive(Debug)]
+enum CoreReadinessFailure {
+    Interrupted,
+    Failed(String),
+}
+
+impl From<String> for CoreReadinessFailure {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
 fn wait_for_core_ready(
     mut poll: impl FnMut() -> Result<Option<measurements::ProducerCompletion>, String>,
     stdout: &crate::evidence::Capture,
@@ -1816,33 +1864,51 @@ fn wait_for_core_ready(
     timeout: std::time::Duration,
     target: measurements::ProcessIdentity,
     attach: bool,
-) -> Result<(), String> {
+) -> Result<(), CoreReadinessFailure> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if crate::interruption::requested() {
-            return Err("Landlock attachment interrupted".into());
+            if let Some(completion) = poll()? {
+                return Err(CoreReadinessFailure::Failed(format!(
+                    "collector exited during interruption: {:?}; {}",
+                    completion.exit,
+                    completion.error.unwrap_or_default()
+                )));
+            }
+            return Err(CoreReadinessFailure::Interrupted);
         }
         if let Some(completion) = poll()? {
-            return Err(format!(
+            return Err(CoreReadinessFailure::Failed(format!(
                 "collector exited before the CO-RE attachment receipt: {:?}; {}; {}",
                 completion.exit,
                 completion.error.unwrap_or_default(),
                 stderr.startup_diagnostic(4096)?
-            ));
+            )));
         }
         let prefix = stdout.startup_bytes(4096)?;
         if core_protocol::startup_ready(&prefix)? {
+            if let Some(completion) = poll()? {
+                return Err(CoreReadinessFailure::Failed(format!(
+                    "collector exited at the CO-RE attachment receipt: {:?}; {}",
+                    completion.exit,
+                    completion.error.unwrap_or_default()
+                )));
+            }
             let receipt = core_protocol::startup_target(&prefix)?;
             if receipt.pid != target.pid
                 || receipt.start_ticks != target.start_time_ticks
                 || receipt.attach != attach
             {
-                return Err("Landlock helper receipted a different target or capture mode".into());
+                return Err(CoreReadinessFailure::Failed(
+                    "Landlock helper receipted a different target or capture mode".into(),
+                ));
             }
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            return Err("timed out waiting for the CO-RE attachment receipt".into());
+            return Err(CoreReadinessFailure::Failed(
+                "timed out waiting for the CO-RE attachment receipt".into(),
+            ));
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -1875,6 +1941,46 @@ fn hook_attachable(executable: &Path, hook: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod disabled_turn_tests {
     use super::*;
+
+    #[test]
+    fn interrupted_core_readiness_preserves_simultaneous_failure() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-landlock-interrupt-ready-",
+        )
+        .unwrap();
+        let stdout = crate::evidence::Capture::create(&root.join("stdout")).unwrap();
+        let stderr = crate::evidence::Capture::create(&root.join("stderr")).unwrap();
+        let target = measurements::ProcessIdentity::read(std::process::id()).unwrap();
+        crate::interruption::request_for_test();
+        let interrupted = wait_for_core_ready(
+            || Ok(None),
+            &stdout,
+            &stderr,
+            std::time::Duration::from_secs(1),
+            target,
+            false,
+        );
+        let failed = wait_for_core_ready(
+            || Err("independent collector failure".into()),
+            &stdout,
+            &stderr,
+            std::time::Duration::from_secs(1),
+            target,
+            false,
+        );
+        crate::interruption::clear_for_test();
+        assert!(matches!(
+            interrupted,
+            Err(CoreReadinessFailure::Interrupted)
+        ));
+        assert!(
+            matches!(failed, Err(CoreReadinessFailure::Failed(error)) if error.contains("independent collector failure"))
+        );
+        drop(stdout);
+        drop(stderr);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn standalone_adapter_normalizes_historical_sigio_display_only() {

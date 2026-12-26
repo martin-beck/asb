@@ -25,9 +25,114 @@ struct Fault {
     reached: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
 }
+#[cfg(all(test, target_os = "linux"))]
+type TestExitPause = Arc<std::sync::Mutex<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>>>;
 #[cfg(test)]
 thread_local! {
     static FAULT: std::cell::RefCell<Option<Fault>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static WORKER_SPAWN_FAULT: std::cell::RefCell<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>> = const { std::cell::RefCell::new(None) };
+    static STARTUP_STATE_FAULT: std::cell::RefCell<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>> = const { std::cell::RefCell::new(None) };
+    static ADMISSION_CLEANUP_FAULT: std::cell::RefCell<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static STARTUP_FAILURE_STOP_REQUESTS: std::cell::RefCell<Option<Vec<Arc<AtomicBool>>>> = const { std::cell::RefCell::new(None) };
+    static STARTUP_CUSTODY: std::cell::RefCell<Option<StartupCustody>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct StartupCustody {
+    owner: Arc<crate::output_lock::OutputLock>,
+    failure: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct StartupFailureStopGuard {
+    previous_requests: Option<Vec<Arc<AtomicBool>>>,
+    previous_custody: Option<StartupCustody>,
+}
+
+#[cfg(target_os = "linux")]
+impl StartupFailureStopGuard {
+    pub(crate) fn install(
+        requests: Vec<Arc<AtomicBool>>,
+        owner: Arc<crate::output_lock::OutputLock>,
+        failure: Arc<std::sync::Mutex<Option<String>>>,
+    ) -> Self {
+        let previous_requests = STARTUP_FAILURE_STOP_REQUESTS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let previous = slot.take();
+            let mut active = previous.clone().unwrap_or_default();
+            active.extend(requests);
+            *slot = Some(active);
+            previous
+        });
+        let previous_custody = STARTUP_CUSTODY
+            .with(|slot| slot.borrow_mut().replace(StartupCustody { owner, failure }));
+        Self {
+            previous_requests,
+            previous_custody,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StartupFailureStopGuard {
+    fn drop(&mut self) {
+        STARTUP_FAILURE_STOP_REQUESTS
+            .with(|slot| *slot.borrow_mut() = self.previous_requests.take());
+        STARTUP_CUSTODY.with(|slot| *slot.borrow_mut() = self.previous_custody.take());
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn request_startup_failure_stops() {
+    STARTUP_FAILURE_STOP_REQUESTS.with(|slot| {
+        for request in slot.borrow().iter().flatten() {
+            request.store(true, Ordering::Release);
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn register_startup_failure_stop(request: Arc<AtomicBool>) {
+    STARTUP_FAILURE_STOP_REQUESTS.with(|slot| {
+        if let Some(requests) = slot.borrow_mut().as_mut() {
+            requests.push(request);
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn current_startup_owner() -> Option<Arc<crate::output_lock::OutputLock>> {
+    STARTUP_CUSTODY.with(|slot| slot.borrow().as_ref().map(|context| context.owner.clone()))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn record_current_custody_failure(reason: String) {
+    STARTUP_CUSTODY.with(|slot| {
+        if let Some(context) = slot.borrow().as_ref() {
+            *context
+                .failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
+        }
+    });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn inject_worker_spawn_failure(reached: Arc<AtomicBool>, release: Arc<AtomicBool>) {
+    WORKER_SPAWN_FAULT.with(|slot| *slot.borrow_mut() = Some((reached, release)));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn inject_admission_cleanup_failure(reached: Arc<AtomicBool>, release: Arc<AtomicBool>) {
+    ADMISSION_CLEANUP_FAULT.with(|slot| *slot.borrow_mut() = Some((reached, release)));
 }
 
 #[cfg(test)]
@@ -39,6 +144,33 @@ pub(super) fn inject_delayed_capture_cleanup(reached: Arc<AtomicBool>, release: 
             release,
         });
     });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn inject_early_capture_failure(reached: Arc<AtomicBool>, release: Arc<AtomicBool>) {
+    inject_delayed_capture_cleanup(reached, release);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn inject_principal_exit_pause(reached: Arc<AtomicBool>, release: Arc<AtomicBool>) {
+    FAULT.with(|slot| {
+        *slot.borrow_mut() = Some(Fault {
+            kind: "principal-exit",
+            reached,
+            release,
+        })
+    });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn pause_test_principal_exit(
+    producer: &Producer,
+    reached: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+) {
+    if let Some(Active::Process(process)) = producer.active.as_ref() {
+        *process.test_exit_pause.lock().unwrap() = Some((reached, release));
+    }
 }
 
 #[derive(Clone)]
@@ -101,6 +233,13 @@ impl Completion {
         self.interruption_acknowledged_evidence = Some(acknowledged);
         self
     }
+    #[cfg(test)]
+    pub(crate) fn with_custody_receipt(mut self, receipt: Arc<AtomicBool>) -> Self {
+        self.guardian_cleanup_confirmed = Some(false);
+        self.capture_complete = false;
+        self.custody_receipt = Some(receipt);
+        self
+    }
 }
 
 pub(crate) const MAX_STREAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -129,12 +268,99 @@ pub(crate) fn command(
     Ok(launch.native(None))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn natural_command(
+    launch: &mut crate::launch::ProcessLaunch,
+) -> Result<(Command, crate::launch::CommandRoute), String> {
+    command(launch)
+}
+
 pub(crate) struct Producer {
     active: Option<Active>,
     completion: Option<Completion>,
     #[cfg(target_os = "linux")]
     channel: Option<OwnedChannel>,
 }
+
+#[derive(Clone, Copy)]
+enum SpawnMode {
+    Ordinary,
+    #[cfg(target_os = "linux")]
+    OwnedChannel,
+    #[cfg(target_os = "linux")]
+    RetryBusyExecutable,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum StartupPoll {
+    Running,
+    PrincipalExited,
+    CaptureFailed(String),
+    Complete(Completion),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct StartupObservation {
+    principal_state: Arc<AtomicU32>,
+    early_failure: Arc<std::sync::Mutex<Option<String>>>,
+    completion: Arc<std::sync::Mutex<Option<Completion>>>,
+    stop_budget: Duration,
+}
+
+#[cfg(target_os = "linux")]
+impl StartupObservation {
+    pub(crate) fn stop_budget(&self) -> Duration {
+        self.stop_budget
+    }
+    pub(crate) fn terminal(&self) -> Option<Completion> {
+        self.completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    pub(crate) fn stop_preceded_exit(&self) -> Option<bool> {
+        match self.principal_state.load(Ordering::Acquire) {
+            1 => Some(false),
+            u32::MAX => Some(true),
+            _ => None,
+        }
+    }
+    pub(crate) fn capture_failure(&self) -> Option<String> {
+        self.early_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    pub(crate) fn failure(&self) -> Option<String> {
+        if let Some(error) = self
+            .early_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Some(format!("capture failed: {error}; cleanup remains pending"));
+        }
+        if matches!(self.principal_state.load(Ordering::Acquire), 1 | u32::MAX) {
+            if let Some(error) = self
+                .early_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
+                return Some(format!("capture failed: {error}; cleanup remains pending"));
+            }
+            return Some("collector principal exited; cleanup remains pending".into());
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_test_failure(&self) {
+        *self.early_failure.lock().unwrap() = Some("injected capture failure".into());
+    }
+}
+
 enum Active {
     #[cfg(target_os = "linux")]
     Process(Process),
@@ -178,7 +404,25 @@ impl Producer {
             files,
             dependency,
             startup_timeout,
-            false,
+            SpawnMode::Ordinary,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_with_busy_exec_retry(
+        command: &mut Command,
+        route: crate::launch::CommandRoute,
+        policy: Policy,
+        files: [File; 2],
+    ) -> Result<Self, String> {
+        Self::spawn_inner(
+            command,
+            route,
+            policy,
+            files,
+            None,
+            None,
+            SpawnMode::RetryBusyExecutable,
         )
     }
 
@@ -200,7 +444,7 @@ impl Producer {
             files,
             dependency,
             startup_timeout,
-            true,
+            SpawnMode::OwnedChannel,
         )
     }
 
@@ -211,10 +455,12 @@ impl Producer {
         files: [File; 2],
         dependency: Option<Arc<dyn Send + Sync>>,
         startup_timeout: Option<Duration>,
-        request_channel: bool,
+        mode: SpawnMode,
     ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
+            let request_channel = matches!(mode, SpawnMode::OwnedChannel);
+            let retry_busy_exec = matches!(mode, SpawnMode::RetryBusyExecutable);
             // Privileged launchers may suppress forwarding a targeted SIGINT
             // when the sender and their child share a process group.
             command.env("ASB_GATE_SEPARATE_PRINCIPAL_GROUP", "1");
@@ -240,15 +486,25 @@ impl Producer {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
             let gate = route.validate_gate(command).and_then(|validated| {
-                let admission = if request_channel {
+                let admission = if retry_busy_exec {
+                    crate::process_gate::Admission::with_natural_descendants(validated)
+                } else if request_channel {
                     crate::process_gate::Admission::with_measured_principal_control(validated)
                 } else {
                     crate::process_gate::Admission::with_principal_control(validated)
                 };
-                admission.and_then(|admission| match startup_timeout {
-                    Some(timeout) => admission.spawn_with_startup_timeout(timeout),
-                    None => admission.spawn(),
-                })
+                admission
+                    .map(|admission| {
+                        if retry_busy_exec {
+                            admission.with_busy_exec_retry()
+                        } else {
+                            admission
+                        }
+                    })
+                    .and_then(|admission| match startup_timeout {
+                        Some(timeout) => admission.spawn_with_startup_timeout(timeout),
+                        None => admission.spawn(),
+                    })
             });
             // Command retains configured Stdio after spawn, including on failure.
             // Only the spawned guardian and its principal may keep the peer.
@@ -261,27 +517,162 @@ impl Producer {
             let request = Arc::clone(&stopped);
             let principal_state = Arc::new(AtomicU32::new(0));
             let worker_principal_state = Arc::clone(&principal_state);
-            let measured_principal = request_channel;
-            // Allocate the worker before it can resume this stopped guardian.
-            // Failed spawn drops only the unadmitted gate into existing custody.
+            let early_failure = Arc::new(std::sync::Mutex::new(None));
+            let worker_early_failure = Arc::clone(&early_failure);
+            let completion = Arc::new(std::sync::Mutex::new(None));
+            let worker_completion = Arc::clone(&completion);
+            #[cfg(test)]
+            let test_exit_pause = Arc::new(std::sync::Mutex::new(None));
+            #[cfg(test)]
+            let worker_exit_pause = Arc::clone(&test_exit_pause);
+            let measured_principal = request_channel || retry_busy_exec;
+            let natural_descendants = retry_busy_exec;
             let id = gate.id();
+            let pending_gate = Arc::new(std::sync::Mutex::new(Some(gate)));
+            let worker_gate = Arc::clone(&pending_gate);
             #[cfg(test)]
             let fault = FAULT.with(|fault| fault.borrow_mut().take());
+            let worker = move || {
+                let result = capture(
+                    worker_gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                        .expect("collector gate is assigned once"),
+                    files,
+                    policy,
+                    &request,
+                    dependency,
+                    (
+                        measured_principal,
+                        natural_descendants,
+                        &worker_principal_state,
+                    ),
+                    &worker_early_failure,
+                    #[cfg(test)]
+                    &worker_exit_pause,
+                    #[cfg(test)]
+                    fault,
+                );
+                *worker_completion
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result.clone());
+                result
+            };
+            #[cfg(test)]
+            let spawn_fault = WORKER_SPAWN_FAULT.with(|slot| slot.borrow_mut().take());
+            #[cfg(test)]
+            let handle = if spawn_fault.is_some() {
+                drop(worker);
+                Err(io::Error::other("injected collector worker spawn failure"))
+            } else {
+                std::thread::Builder::new()
+                    .name("asb-collector-producer".into())
+                    .spawn(worker)
+            };
+            #[cfg(not(test))]
             let handle = std::thread::Builder::new()
                 .name("asb-collector-producer".into())
-                .spawn(move || {
-                    capture(
-                        gate,
-                        files,
-                        policy,
-                        &request,
-                        dependency,
-                        (measured_principal, &worker_principal_state),
-                        #[cfg(test)]
-                        fault,
-                    )
-                })
-                .map_err(|error| format!("cannot start collector capture worker: {error}; unadmitted guardian cleanup is unconfirmed"))?;
+                .spawn(worker);
+            let handle = match handle {
+                Ok(handle) => handle,
+                Err(error) => {
+                    request_startup_failure_stops();
+                    #[cfg(test)]
+                    if let Some((reached, release)) = spawn_fault {
+                        reached.store(true, Ordering::Release);
+                        while !release.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    let mut gate = pending_gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                        .expect("failed worker retains collector gate");
+                    #[cfg(test)]
+                    let cleanup_fault =
+                        ADMISSION_CLEANUP_FAULT.with(|slot| slot.borrow_mut().take());
+                    let deadline = Instant::now() + GUARDIAN_SETTLEMENT_BUDGET;
+                    #[cfg(test)]
+                    let cleanup = if cleanup_fault.is_some() {
+                        gate.cancel_unadmitted_inject_observation_error()
+                            .expect("fixture collector gate remains unadmitted")
+                            .err()
+                    } else {
+                        None
+                    };
+                    #[cfg(not(test))]
+                    let cleanup: Option<io::Error> = None;
+                    let cleanup =
+                        cleanup.or_else(|| match gate.cancel_unadmitted_until(deadline) {
+                            Some(result) => result.err(),
+                            None => {
+                                let _ = gate.request_cancel();
+                                loop {
+                                    match gate.try_wait() {
+                                        Ok(Some(_)) => break None,
+                                        Ok(None) if Instant::now() < deadline => {
+                                            std::thread::sleep(Duration::from_millis(5));
+                                        }
+                                        Ok(None) => {
+                                            break Some(io::Error::other(
+                                                "collector guardian cleanup deadline exceeded",
+                                            ));
+                                        }
+                                        Err(error) => break Some(error),
+                                    }
+                                }
+                            }
+                        });
+                    if let Some(cleanup) = &cleanup {
+                        let context = STARTUP_CUSTODY.with(|slot| slot.borrow().clone());
+                        if let Some(context) = context {
+                            let receipt = gate.retain_until_reaped();
+                            let mut failure = context
+                                .failure
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *failure = Some(format!(
+                                "collector worker admission cleanup unconfirmed: {cleanup}"
+                            ));
+                            drop(failure);
+                            if let Some(receipt) = receipt {
+                                #[cfg(test)]
+                                if let Some((reached, release)) = cleanup_fault {
+                                    let actual = receipt;
+                                    let held = Arc::new(AtomicBool::new(false));
+                                    let published = held.clone();
+                                    std::thread::spawn(move || {
+                                        reached.store(true, Ordering::Release);
+                                        while !release.load(Ordering::Acquire)
+                                            || !actual.load(Ordering::Acquire)
+                                        {
+                                            std::thread::sleep(Duration::from_millis(5));
+                                        }
+                                        published.store(true, Ordering::Release);
+                                    });
+                                    super::retain_owner_until_custody(held, Some(context.owner));
+                                } else {
+                                    super::retain_owner_until_custody(receipt, Some(context.owner));
+                                }
+                                #[cfg(not(test))]
+                                super::retain_owner_until_custody(receipt, Some(context.owner));
+                            } else {
+                                std::mem::forget(context.owner);
+                            }
+                        }
+                    }
+                    return Err(match cleanup {
+                        Some(cleanup) => format!(
+                            "cannot start collector capture worker: {error}; unadmitted guardian cleanup is unconfirmed: {cleanup}"
+                        ),
+                        None => format!(
+                            "cannot start collector capture worker: {error}; unadmitted guardian cleanup completed"
+                        ),
+                    });
+                }
+            };
             Ok(Self {
                 active: Some(Active::Process(Process {
                     id,
@@ -289,6 +680,10 @@ impl Producer {
                     handle: Some(handle),
                     policy,
                     principal_state,
+                    early_failure,
+                    completion,
+                    #[cfg(test)]
+                    test_exit_pause,
                 })),
                 completion: None,
                 channel,
@@ -303,13 +698,23 @@ impl Producer {
                 files,
                 dependency,
                 startup_timeout,
-                request_channel,
+                mode,
             );
             Err("owned collector process capture requires Linux native gate supervision".into())
         }
     }
     pub fn poll(&mut self) -> Result<Option<Completion>, String> {
+        self.poll_with_owner(None)
+    }
+
+    pub(crate) fn poll_with_owner(
+        &mut self,
+        owner: Option<Arc<crate::output_lock::OutputLock>>,
+    ) -> Result<Option<Completion>, String> {
         if let Some(completion) = &self.completion {
+            if let (Some(receipt), Some(owner)) = (&completion.custody_receipt, owner) {
+                super::retain_owner_until_custody(Arc::clone(receipt), Some(owner));
+            }
             return Ok(Some(completion.clone()));
         }
         #[cfg(target_os = "linux")]
@@ -319,9 +724,99 @@ impl Producer {
                 .as_ref()
                 .is_none_or(|handle| handle.is_finished())
         {
-            return Ok(Some(self.stop()));
+            return Ok(Some(self.stop_before_with_owner(
+                Instant::now() + self.stop_budget(),
+                owner,
+            )));
         }
         Ok(None)
+    }
+
+    pub(crate) fn startup_poll(&mut self) -> Result<Option<Completion>, String> {
+        #[cfg(target_os = "linux")]
+        {
+            match self.startup_state()? {
+                StartupPoll::Running => Ok(None),
+                StartupPoll::PrincipalExited => {
+                    Err("collector principal exited; cleanup remains pending".into())
+                }
+                StartupPoll::CaptureFailed(error) => Err(format!(
+                    "collector capture failed during startup: {error}; cleanup remains pending"
+                )),
+                StartupPoll::Complete(completion) => Ok(Some(completion)),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.poll()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn startup_state(&mut self) -> Result<StartupPoll, String> {
+        if self.worker_finished() {
+            return self
+                .poll()
+                .map(|completion| completion.map_or(StartupPoll::Running, StartupPoll::Complete));
+        }
+        if let Some(error) = self.early_failure() {
+            return Ok(StartupPoll::CaptureFailed(error));
+        }
+        #[cfg(test)]
+        if let Some((reached, release)) = STARTUP_STATE_FAULT.with(|slot| slot.borrow_mut().take())
+        {
+            reached.store(true, Ordering::Release);
+            while !release.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if self.startup_observation().is_some_and(|observation| {
+            matches!(
+                observation.principal_state.load(Ordering::Acquire),
+                1 | u32::MAX
+            )
+        }) {
+            if let Some(error) = self.early_failure() {
+                return Ok(StartupPoll::CaptureFailed(error));
+            }
+            return Ok(StartupPoll::PrincipalExited);
+        }
+        Ok(StartupPoll::Running)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn startup_observation(&self) -> Option<StartupObservation> {
+        match self.active.as_ref() {
+            Some(Active::Process(process)) => Some(StartupObservation {
+                principal_state: Arc::clone(&process.principal_state),
+                early_failure: Arc::clone(&process.early_failure),
+                completion: Arc::clone(&process.completion),
+                stop_budget: process.policy.graceful.unwrap_or_default()
+                    + GUARDIAN_SETTLEMENT_BUDGET,
+            }),
+            #[cfg(test)]
+            Some(Active::Snapshot(_)) => None,
+            None => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn early_failure(&self) -> Option<String> {
+        match self.active.as_ref() {
+            Some(Active::Process(process)) => process
+                .early_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            #[cfg(test)]
+            Some(Active::Snapshot(_)) => None,
+            None => None,
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn inject_test_early_failure(&self) {
+        if let Some(Active::Process(process)) = self.active.as_ref() {
+            *process.early_failure.lock().unwrap() = Some("injected capture failure".into());
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -337,7 +832,7 @@ impl Producer {
             Some(Active::Process(process)) => match process.principal_state.load(Ordering::Acquire)
             {
                 0 => return Err("collector principal admission is pending".into()),
-                1 => {
+                1 | u32::MAX => {
                     self.channel.take();
                     return Err("collector principal has exited".into());
                 }
@@ -465,7 +960,20 @@ impl Producer {
     pub fn stop_before(&mut self, deadline: Instant) -> Completion {
         self.stop_before_with_owner(deadline, None)
     }
-    pub(super) fn stop_before_with_owner(
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn worker_finished(&self) -> bool {
+        match self.active.as_ref() {
+            Some(Active::Process(process)) => process
+                .handle
+                .as_ref()
+                .is_none_or(|handle| handle.is_finished()),
+            #[cfg(test)]
+            Some(Active::Snapshot(_)) => true,
+            None => true,
+        }
+    }
+    pub(crate) fn stop_before_with_owner(
         &mut self,
         deadline: Instant,
         owner: Option<Arc<crate::output_lock::OutputLock>>,
@@ -542,6 +1050,10 @@ struct Process {
     handle: Option<std::thread::JoinHandle<Completion>>,
     policy: Policy,
     principal_state: Arc<AtomicU32>,
+    early_failure: Arc<std::sync::Mutex<Option<String>>>,
+    completion: Arc<std::sync::Mutex<Option<Completion>>>,
+    #[cfg(test)]
+    test_exit_pause: TestExitPause,
 }
 
 #[cfg(target_os = "linux")]
@@ -619,16 +1131,19 @@ fn retain_owner_until_capture_worker_custody(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn capture(
     mut gate: crate::process_gate::ManagedGate,
     mut files: [File; 2],
     policy: Policy,
     stop: &AtomicBool,
     dependency: Option<Arc<dyn Send + Sync>>,
-    principal: (bool, &AtomicU32),
+    principal: (bool, bool, &AtomicU32),
+    early_failure: &std::sync::Mutex<Option<String>>,
+    #[cfg(test)] test_exit_pause: &std::sync::Mutex<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>>,
     #[cfg(test)] fault: Option<Fault>,
 ) -> Completion {
-    let (measured_principal, principal_state) = principal;
+    let (measured_principal, natural_descendants, principal_state) = principal;
     // A principal exit proves the collector itself is no longer producing.
     // Its gate must still publish quiescence before any raw capture is trusted,
     // but a guardian that lingers after that exit can otherwise consume the
@@ -656,8 +1171,12 @@ fn capture(
         if stop.load(Ordering::Acquire) || crate::interruption::requested() {
             return Err("collector cancelled before principal admission".into());
         }
+        #[cfg(test)]
+        if fault.as_ref().is_some_and(|fault| fault.kind == "unadmitted-observation") {
+            return Err("injected failure before collector admission".into());
+        }
         if measured_principal {
-            let principal = gate.start_measured_principal_when(|| !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())?;
+            let principal = gate.start_measured_principal_when(|| !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())?.ok_or("measured principal startup interrupted")?;
             if stop.load(Ordering::Acquire) || crate::interruption::requested() {
                 return Err("collector cancelled before principal admission".into());
             }
@@ -691,12 +1210,26 @@ fn capture(
                     .map_err(|error| error.to_string())?
                     .map(|principal| principal.status());
             }
-            if exit.is_some() {
-                principal_state.store(1, Ordering::Release);
-            }
             if exit.is_some() && principal_exit_observed.is_none() {
+                principal_state.store(if stop_requested_before_poll { u32::MAX } else { 1 }, Ordering::Release);
                 principal_exit_observed = Some(Instant::now());
                 stop_preceded_terminal_observation = Some(stop_requested_before_poll);
+                #[cfg(test)]
+                if let Some((reached, release)) = test_exit_pause.lock().unwrap().take() {
+                    reached.store(true, Ordering::Release);
+                    while !release.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                #[cfg(test)]
+                if let Some(fault) = &fault
+                    && fault.kind == "principal-exit"
+                {
+                    fault.reached.store(true, Ordering::Release);
+                    while !fault.release.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
             }
             if stop.load(Ordering::Acquire) && !stopped && drain.is_none() {
                 stopped = true;
@@ -727,14 +1260,33 @@ fn capture(
                     .refresh_principal_exit()
                     .map_err(|error| error.to_string())?
                     .map(|principal| principal.status());
-                if exit.is_some() {
-                    principal_state.store(1, Ordering::Release);
+                if exit.is_some() && principal_exit_observed.is_none() {
+                    principal_exit_observed = Some(Instant::now());
+                    stop_preceded_terminal_observation = Some(true);
+                    principal_state.store(u32::MAX, Ordering::Release);
+                    #[cfg(test)]
+                    if let Some((reached, release)) = test_exit_pause.lock().unwrap().take() {
+                        reached.store(true, Ordering::Release);
+                        while !release.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    #[cfg(test)]
+                    if let Some(fault) = &fault
+                        && fault.kind == "principal-exit"
+                    {
+                        fault.reached.store(true, Ordering::Release);
+                        while !fault.release.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
                 }
             }
             if drain.is_none() && grace.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err("collector graceful flush deadline exceeded; forced cancellation cannot prove complete capture".into());
             }
             if drain.is_none()
+                && !natural_descendants
                 && !guardian_cancel_requested
                 && exit.is_some()
                 && guardian_cancellation_due(stopped, principal_exit_observed)
@@ -770,6 +1322,7 @@ fn capture(
             #[cfg(test)]
             if !injected && lengths.iter().any(|length| *length > 0)
                 && let Some(fault) = &fault
+                && fault.kind != "principal-exit"
             {
                 injected = true;
                 fault.reached.store(true, Ordering::Release);
@@ -793,6 +1346,9 @@ fn capture(
                 );
             }
             if drain.is_some() && exit.is_some() && drained.iter().all(|drained| *drained) {
+                if natural_descendants && gate.guardian_failed() {
+                    return Err("collector descendant observation failed; raw capture retained".into());
+                }
                 for file in &mut files {
                     file.flush()
                         .map_err(|error| format!("cannot flush collector capture: {error}"))?;
@@ -810,7 +1366,6 @@ fn capture(
         interruption_in_progress = true;
         Err("collector capture pump panicked; raw capture retained".into())
     });
-    principal_state.store(1, Ordering::Release);
     match outcome {
         Ok(()) => Completion {
             exit,
@@ -825,6 +1380,10 @@ fn capture(
             custody_receipt: None,
         },
         Err(error) => {
+            *early_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.clone());
+            principal_state.store(1, Ordering::Release);
             // Do not hand only the child to the generic reaper: capture files
             // and producer dependencies have the same proof-aware lifetime.
             // Parent settlement is bounded independently; this existing worker
@@ -832,14 +1391,26 @@ fn capture(
             #[cfg(test)]
             if let Some(fault) = &fault {
                 fault.reached.store(true, Ordering::Release);
-                if fault.kind != "cleanup-observation" {
+                if fault.kind != "cleanup-observation" && fault.kind != "unadmitted-observation" {
                     while !fault.release.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
             }
             let cleanup_deadline = Instant::now() + GUARDIAN_SETTLEMENT_BUDGET;
-            let mut cleanup_error = match gate.cancel_unadmitted_until(cleanup_deadline) {
+            #[cfg(test)]
+            let unadmitted = if fault
+                .as_ref()
+                .is_some_and(|fault| fault.kind == "unadmitted-observation")
+            {
+                gate.cancel_unadmitted_inject_observation_error()
+            } else {
+                gate.cancel_unadmitted_until(cleanup_deadline)
+            };
+            #[cfg(not(test))]
+            let unadmitted = gate.cancel_unadmitted_until(cleanup_deadline);
+            let never_admitted = unadmitted.is_some();
+            let mut cleanup_error = match unadmitted {
                 Some(Ok(_)) => {
                     cleanup_confirmed = true;
                     None
@@ -921,17 +1492,23 @@ fn capture(
                         .as_deref()
                         .unwrap_or("collector capture failed")
                 ));
-                if let Some(receipt) = gate.retain_until_reaped() {
-                    retain_failed_capture_until_reaped(
-                        Arc::clone(&receipt),
-                        files,
-                        out,
-                        err,
-                        dependency,
-                        pipes_nonblocking,
-                    );
-                    completion.custody_receipt = Some(receipt);
-                }
+                let receipt = if gate.quiescence_confirmed() {
+                    Arc::new(AtomicBool::new(true))
+                } else if never_admitted {
+                    gate.retain_until_reaped()
+                        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
+                } else {
+                    gate.retain_until_quiescent()
+                };
+                retain_failed_capture_until_quiescent(
+                    Arc::clone(&receipt),
+                    files,
+                    out,
+                    err,
+                    dependency,
+                    pipes_nonblocking,
+                );
+                completion.custody_receipt = Some(receipt);
             }
             completion
         }
@@ -939,7 +1516,7 @@ fn capture(
 }
 
 #[cfg(target_os = "linux")]
-fn retain_failed_capture_until_reaped(
+fn retain_failed_capture_until_quiescent(
     receipt: Arc<AtomicBool>,
     files: [File; 2],
     out: Option<std::process::ChildStdout>,
@@ -1073,6 +1650,57 @@ pub(super) mod tests {
         let completion = completion.unwrap();
         assert!(completion.capture_complete, "{:?}", completion.error);
         assert_eq!(completion.stop_preceded_terminal_observation, Some(false));
+    }
+
+    #[test]
+    fn startup_observes_principal_exit_without_claiming_guardian_settlement() {
+        let fixture = Fixture::new();
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        FAULT.with(|slot| {
+            *slot.borrow_mut() = Some(Fault {
+                kind: "principal-exit",
+                reached: Arc::clone(&reached),
+                release: Arc::clone(&release),
+            });
+        });
+        let mut producer = fixture.spawn("print('READY', flush=True)", None, false);
+        until(|| reached.load(Ordering::Acquire));
+        assert!(!producer.worker_finished());
+        let error = producer.startup_poll().err();
+        release.store(true, Ordering::Release);
+        assert!(error.unwrap().contains("principal exited"));
+        let completion = producer.stop();
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+    }
+
+    #[test]
+    fn typed_startup_poll_catches_exit_during_observation() {
+        let fixture = Fixture::new();
+        let path = fixture.path.join("release-principal");
+        let script = format!(
+            "import os,time\nprint('READY',flush=True)\nwhile not os.path.exists({:?}): time.sleep(.005)",
+            path.to_string_lossy()
+        );
+        let mut producer = fixture.spawn(&script, None, false);
+        until(|| {
+            std::fs::read(fixture.path.join("stdout")).is_ok_and(|data| data.starts_with(b"READY"))
+        });
+        let observation = producer.startup_observation().unwrap();
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        STARTUP_STATE_FAULT
+            .with(|slot| *slot.borrow_mut() = Some((reached.clone(), release.clone())));
+        let observer = std::thread::spawn(move || {
+            until(|| reached.load(Ordering::Acquire));
+            std::fs::write(path, b"exit").unwrap();
+            until(|| observation.failure().is_some());
+            release.store(true, Ordering::Release);
+        });
+        let result = producer.startup_state().unwrap();
+        observer.join().unwrap();
+        assert!(matches!(result, StartupPoll::PrincipalExited));
+        producer.stop();
     }
 
     #[test]
@@ -1672,6 +2300,9 @@ pub(super) mod tests {
             handle: None,
             policy: long,
             principal_state: Arc::new(AtomicU32::new(0)),
+            early_failure: Arc::new(std::sync::Mutex::new(None)),
+            completion: Arc::new(std::sync::Mutex::new(None)),
+            test_exit_pause: Arc::new(std::sync::Mutex::new(None)),
         };
         let producer = Producer {
             active: Some(Active::Process(process)),
@@ -1928,6 +2559,41 @@ pub(super) mod tests {
             drops.load(Ordering::Acquire) == 1
                 && crate::output_lock::OutputLock::acquire(&lock, "busy").is_ok()
         });
+    }
+
+    #[test]
+    fn unadmitted_reap_failure_releases_resources_after_exact_reap() {
+        let fixture = Fixture::new();
+        let lock = fixture.path.join("unadmitted-owner.lock");
+        let owner = Arc::new(crate::output_lock::OutputLock::acquire(&lock, "busy").unwrap());
+        let reached = Arc::new(AtomicBool::new(false));
+        FAULT.with(|slot| {
+            *slot.borrow_mut() = Some(Fault {
+                kind: "unadmitted-observation",
+                reached: reached.clone(),
+                release: fixture.release.clone(),
+            });
+        });
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut producer = fixture.spawn(
+            "raise AssertionError('must not execute')",
+            Some(Arc::new(Dependency(drops.clone()))),
+            false,
+        );
+        let completion = loop {
+            if let Some(completion) = producer.poll_with_owner(Some(owner.clone())).unwrap() {
+                break completion;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(reached.load(Ordering::Acquire));
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(false));
+        drop(owner);
+        until(|| {
+            drops.load(Ordering::Acquire) == 1
+                && crate::output_lock::OutputLock::acquire(&lock, "busy").is_ok()
+        });
+        assert!(!completion.capture_complete);
     }
 
     #[test]

@@ -120,6 +120,12 @@ impl OwnedReaper {
         receipt
     }
 
+    pub(crate) fn adopt_with_receipt(&self, child: Child) -> Arc<std::sync::atomic::AtomicBool> {
+        let receipt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.adopt_with_policy(child, ReapPolicy::Terminate, Some(Arc::clone(&receipt)));
+        receipt
+    }
+
     fn adopt_with_policy(
         &self,
         child: Child,

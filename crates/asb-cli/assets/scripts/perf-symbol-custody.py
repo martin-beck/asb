@@ -777,7 +777,6 @@ def main():
         with open(request, 'rb', buffering=0) as reader, open(ack, 'wb', buffering=0) as writer:
             if reader.read(7) != b'enable\n':
                 return 2
-            writer.write(b'ack\n')
             current = identity(root)
             if current is None or current[1] != start:
                 if root_fd is not None:
@@ -800,6 +799,7 @@ def main():
                     guest_pid = namespace_pid(root, start)
                     if guest_script and guest_pid:
                         guest_roots = [(guest_pid, start)]
+            writer.write(b'ack\n')
     while not stopping:
         members = tree(members)
         if members is None:

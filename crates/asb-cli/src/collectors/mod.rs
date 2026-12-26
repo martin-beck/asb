@@ -479,6 +479,13 @@ impl PreflightUnavailable {
 pub(crate) struct CollectorStates(BTreeMap<std::any::TypeId, Box<dyn std::any::Any>>);
 
 impl CollectorStates {
+    pub(crate) fn get<T: 'static>(&self) -> Option<std::rc::Rc<std::cell::RefCell<T>>> {
+        self.0
+            .get(&std::any::TypeId::of::<T>())?
+            .downcast_ref::<std::rc::Rc<std::cell::RefCell<T>>>()
+            .cloned()
+    }
+
     pub(crate) fn state<T: Default + 'static>(&mut self) -> std::rc::Rc<std::cell::RefCell<T>> {
         self.0
             .entry(std::any::TypeId::of::<T>())
@@ -492,6 +499,7 @@ impl CollectorStates {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum SharedArtifact {
     StackSamples,
+    ValidatedStackSamples,
     PerfSymbolCache,
 }
 
@@ -690,6 +698,20 @@ pub(crate) struct ReportCommand {
 }
 
 pub(crate) trait CollectorAdapter: Sync {
+    #[cfg(target_os = "linux")]
+    fn staged_stop_handles(
+        &self,
+        _: &crate::measurements::Session,
+    ) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Vec::new()
+    }
+
+    /// Ask any collector-owned, staged producers to stop without waiting.
+    fn request_staged_stop(&self, _: &crate::measurements::Session) {}
+
+    /// Move staged producers into session custody before final settlement.
+    fn admit_staged_for_settlement(&self, _: &mut crate::measurements::Session) {}
+
     fn supports_standalone(&self) -> bool {
         false
     }
@@ -1068,6 +1090,13 @@ pub(crate) trait CollectorAdapter: Sync {
         _session: &mut crate::measurements::Session,
     ) -> Result<(), String> {
         Ok(())
+    }
+    fn invalidate_processed_capture_named(
+        &self,
+        session: &mut crate::measurements::Session,
+        _name: &str,
+    ) -> Result<(), String> {
+        self.invalidate_processed_capture(session)
     }
     fn finish(&self, _session: &mut crate::measurements::Session) -> Result<(), String> {
         Ok(())

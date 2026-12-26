@@ -47,19 +47,15 @@ class CustodyTest(unittest.TestCase):
             thread = threading.Thread(target=execute)
             thread.start()
             os.write(control, b'enable\n')
-            for _ in range(100):
-                try:
-                    if os.read(acknowledgement, 4) == b'ack\n':
-                        break
-                except BlockingIOError:
-                    pass
-                time.sleep(0.01)
-            else:
-                self.fail('symbol helper did not acknowledge activation')
             thread.join(timeout=2)
+            try:
+                ready = os.read(acknowledgement, 4)
+            except BlockingIOError:
+                ready = b''
             os.close(control)
             os.close(acknowledgement)
             self.assertFalse(thread.is_alive())
+            self.assertEqual(ready, b'')
             self.assertEqual(result, [0])
             evidence = json.loads(output.getvalue())
             self.assertEqual(evidence['custody_status'], 'target-exited-before-custody')
@@ -233,19 +229,15 @@ class CustodyTest(unittest.TestCase):
             thread = threading.Thread(target=execute)
             thread.start()
             os.write(control, b'enable\n')
-            for _ in range(100):
-                try:
-                    if os.read(acknowledgement, 4) == b'ack\n':
-                        break
-                except BlockingIOError:
-                    pass
-                time.sleep(0.01)
-            else:
-                self.fail('symbol helper did not acknowledge activation')
             thread.join(timeout=2)
+            try:
+                ready = os.read(acknowledgement, 4)
+            except BlockingIOError:
+                ready = b''
             os.close(control)
             os.close(acknowledgement)
             self.assertFalse(thread.is_alive())
+            self.assertEqual(ready, b'')
             self.assertEqual(result, [2])
             self.assertIn('Cannot access the benchmark process root', stderr.getvalue())
             self.assertIn('denied', stderr.getvalue())

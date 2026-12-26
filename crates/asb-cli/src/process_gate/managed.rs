@@ -38,6 +38,18 @@ impl<'a> Admission<'a> {
         Self::prepare(validated, true, "controlled-principal")
     }
 
+    pub(crate) fn with_busy_exec_retry(self) -> Self {
+        self.command.env(
+            super::RETRY_BUSY_EXEC,
+            if self.role == "natural-descendants" {
+                "measured"
+            } else {
+                "direct"
+            },
+        );
+        self
+    }
+
     /// Request a second, actual-principal gate for agent-only collectors.
     pub(crate) fn with_measured_principal(
         validated: crate::launch::ValidatedGate<'a>,
@@ -119,6 +131,7 @@ impl<'a> Admission<'a> {
         command.env_remove(super::MEASURE_PRINCIPAL);
         command.env_remove(super::WORKLOAD_CLEANUP);
         command.env_remove(super::NATURAL_DESCENDANTS);
+        command.env_remove(super::RETRY_BUSY_EXEC);
         command.env_remove(super::ORIGINAL_TERM_BLOCKED);
         let keeper = OwnedReaper::new("asb-gate-custody").map_err(io::Error::other)?;
         let (receiver, writer) = Receiver::pair()?;
@@ -226,6 +239,16 @@ pub(crate) struct ManagedGate {
     readiness_delay: Option<Duration>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROOF_WORKER_SPAWN_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn inject_proof_worker_spawn_failure() {
+    PROOF_WORKER_SPAWN_FAULT.set(true);
+}
+
 impl ManagedGate {
     #[cfg(test)]
     pub(crate) fn lose_receipt_for_test(&self) {
@@ -270,13 +293,14 @@ impl ManagedGate {
     /// Resume the guardian, then wait for its exact direct principal to stop
     /// before exec. The caller may attach collectors and externally resume it.
     pub(crate) fn start_measured_principal(&mut self) -> io::Result<u32> {
-        self.start_measured_principal_when(|| true)
+        self.start_measured_principal_when(|| true)?
+            .ok_or_else(|| io::Error::other("unconditional principal startup cancelled"))
     }
 
     pub(crate) fn start_measured_principal_when(
         &mut self,
         continue_operation: impl Fn() -> bool,
-    ) -> io::Result<u32> {
+    ) -> io::Result<Option<u32>> {
         self.wait_stopped()?;
         if self.role == "natural-descendants" && !self.receiver.natural_supported {
             return Err(io::Error::other(
@@ -284,12 +308,12 @@ impl ManagedGate {
             ));
         }
         if !self.resume_when(&continue_operation)? {
-            return Err(io::Error::other("measured principal startup interrupted"));
+            return Ok(None);
         }
         let deadline = Instant::now() + MEASURED_PRINCIPAL_STARTUP;
         loop {
             if !continue_operation() {
-                return Err(io::Error::other("measured principal startup interrupted"));
+                return Ok(None);
             }
             let gate = self.id();
             let control = self
@@ -310,7 +334,7 @@ impl ManagedGate {
                     }
                 }
                 if stopped && parent == Some(gate) {
-                    return Ok(pid);
+                    return Ok(Some(pid));
                 }
                 if parent != Some(gate) {
                     return Err(io::Error::other("measured principal changed parent"));
@@ -533,8 +557,48 @@ impl ManagedGate {
         (!self.admitted).then(|| self.stop_starting_before(deadline, Child::try_wait, false))
     }
 
+    /// Kill an unknown, never-admitted launcher without waiting or resuming it.
+    /// The caller must subsequently confirm its exact reap.
+    pub(crate) fn cancel_unadmitted_now(&mut self) -> Option<io::Result<()>> {
+        if self.admitted {
+            return None;
+        }
+        if self.complete.is_some() || self.observed.is_some() {
+            return Some(Ok(()));
+        }
+        Some(
+            self.child
+                .as_mut()
+                .ok_or_else(|| io::Error::other("startup gate no longer owned"))
+                .and_then(Child::kill),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_unadmitted_inject_observation_error(
+        &mut self,
+    ) -> Option<io::Result<ExitStatus>> {
+        (!self.admitted).then(|| {
+            self.stop_starting_before(
+                Instant::now() + CLEANUP,
+                |_| {
+                    Err(io::Error::other(
+                        "injected startup cleanup observation failure",
+                    ))
+                },
+                false,
+            )
+        })
+    }
+
     pub(crate) fn guardian_failed(&self) -> bool {
         self.receiver.guardian_failed
+    }
+
+    /// True only after an admitted guardian's matching quiescence receipt and
+    /// exit status have both been validated.
+    pub(crate) fn quiescence_confirmed(&self) -> bool {
+        self.admitted && self.complete.is_some() && self.receiver.quiescent.is_some()
     }
 
     /// A request acknowledgement is not completion. Callers still need the
@@ -604,6 +668,51 @@ impl ManagedGate {
         self.child
             .take()
             .map(|child| self.keeper.adopt_wait_only_with_receipt(child))
+    }
+
+    /// Retain the complete guardian until its matching quiescence proof is
+    /// observed. A reaped guardian without that proof cannot release owners.
+    pub(crate) fn retain_until_quiescent(self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let proven = Arc::new(AtomicBool::new(false));
+        let receipt = Arc::clone(&proven);
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Self>(0);
+        #[cfg(test)]
+        let inject_failure = PROOF_WORKER_SPAWN_FAULT.replace(false);
+        #[cfg(not(test))]
+        let inject_failure = false;
+        let worker = if inject_failure {
+            Err(io::Error::other(
+                "injected proof custody worker spawn failure",
+            ))
+        } else {
+            std::thread::Builder::new()
+                .name("asb-gate-proof-custody".into())
+                .spawn(move || {
+                    let Ok(mut gate) = receiver.recv() else {
+                        return;
+                    };
+                    loop {
+                        match gate.try_wait() {
+                            Ok(Some(_)) if gate.quiescence_confirmed() => {
+                                receipt.store(true, Ordering::Release);
+                                return;
+                            }
+                            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                            _ => return,
+                        }
+                    }
+                })
+        };
+        if worker.is_err() {
+            std::mem::forget(self);
+        } else if let Err(error) = sender.send(self) {
+            std::mem::forget(error.0);
+        }
+        proven
     }
 
     fn stop_before(&mut self, deadline: Instant) -> io::Result<ExitStatus> {
