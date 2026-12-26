@@ -62,6 +62,9 @@ def run(clog, project, root, name, command, expected_processes, collectors, mode
         raise RuntimeError(f"{name} exited {result.returncode}; evidence: {output}")
     if output.stat().st_mode & 0o077:
         raise RuntimeError(f"{output} is not private")
+    selection = json.loads((output / "collector-selection.json").read_text())
+    if selection["mode"] != "run" or selection["automatic"] or set(selection["selected"]) != set(collectors):
+        raise RuntimeError(f"{name}: incorrect collector selection receipt")
     for collector in collectors:
         measurement = output / "measurements"
         for suffix in ("stdout", "json", "stderr"):

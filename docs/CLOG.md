@@ -20,6 +20,14 @@ prerequisites are available is selected. Repeat `--collector apparmor` or
 explicitly selected collector is an error. Hook attachment is verified during
 the run and by an explicitly requested check probe; a prerequisite check is
 not a coverage proof.
+Automatic `run` and `attach` selection prints why each unavailable collector was
+skipped. A successful selection writes `collector-selection.json` in the output
+root, with the selected collectors and prerequisite observations for all
+standalone collectors. The receipt is written before collector startup and does
+not prove attachment, complete coverage, or absence of event loss; startup may
+still fail. Explicitly selected collectors remain required.
+If writing the receipt fails, the new output directory and a partial receipt
+may remain and collection does not start.
 
 `clog check` and `clog setup` accept repeated `--collector` options to inspect
 only selected standalone collectors and `--json` for a versioned structured
