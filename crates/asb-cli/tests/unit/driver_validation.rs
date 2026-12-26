@@ -65,6 +65,44 @@ fn snapshot_private_mount_keeps_task_bind_visible() {
 }
 
 struct Fixture(PathBuf);
+
+#[test]
+fn replay_identity_observation_supports_both_snapshot_custody_modes() {
+    let fixture = Fixture::new();
+    let mut request = fixture.request();
+    request.tool_replay = true;
+    request.snapshot_private_mount = true;
+    request.observation_key = Some("ab".repeat(32));
+    request.native_tool_launch = Some(
+        serde_json::from_value(serde_json::json!({
+            "native":{"complete":true,"events":1,"bytes":1,"sha256":"00".repeat(32)},
+            "launch_session":"fixture","workspace_effect_sha256":"00".repeat(32),"sessions":[]
+        }))
+        .unwrap(),
+    );
+    for agent in ["pi", "opencode"] {
+        request.config.agent = agent.into();
+        for controller_custody in [false, true] {
+            request.snapshot_controller_custody = controller_custody;
+            assert!(super::replay_identity_observation_enabled(&request));
+        }
+        request.tool_replay = false;
+        assert!(!super::replay_identity_observation_enabled(&request));
+        request.tool_replay = true;
+        request.snapshot_private_mount = false;
+        assert!(!super::replay_identity_observation_enabled(&request));
+        request.snapshot_private_mount = true;
+        request.observation_key = None;
+        assert!(!super::replay_identity_observation_enabled(&request));
+        request.observation_key = Some("ab".repeat(32));
+        let launch = request.native_tool_launch.take();
+        assert!(!super::replay_identity_observation_enabled(&request));
+        request.native_tool_launch = launch;
+    }
+    request.config.agent = "codex".into();
+    assert!(!super::replay_identity_observation_enabled(&request));
+}
+
 impl Fixture {
     fn new() -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
