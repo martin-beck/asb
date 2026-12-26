@@ -4762,6 +4762,54 @@ mod tests {
             pages.push(serde_json::json!({"file":name,"count":1,"sha256":format!("{:x}", Sha256::digest(text.as_bytes()))}));
         }
         write_apparmor_detail_pages(&root, 0, &serde_json::json!({"measurement_directory":root,"phase_windows":{"agent_turns":raw,"execution_window":execution},"manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
+        // Exercise the report consumer using the actual checksum-checked page
+        // accounting, including the independent clock qualification.
+        let sweep = root.join("sweep.toml");
+        fs::write(&sweep, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='opencode'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        fs::create_dir_all(&measurements).unwrap();
+        fs::write(
+            measurements.join("run.json"),
+            r#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        let loaded = source::load_at(sweep.to_str().unwrap(), None, None).unwrap();
+        let mut prepared =
+            PreparedReport::prepare(ValidatedReport::validate(loaded).unwrap()).unwrap();
+        prepared.data.rows[0].collector_documents.insert("apparmor-analysis".into(), json!({"status":"incomplete-live-attach-observations","coverage":{"transport_losses":[1,0,0,0,0]}}));
+        write_turn_report(&root, &prepared).unwrap();
+        let turn_report = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+        assert!(turn_report.contains("<h3>opencode</h3>"));
+        assert!(
+            turn_report
+                .contains("<td>1</td><td>1</td><td>2</td><td>Unavailable</td><td>Unavailable</td>")
+        );
+        assert!(
+            turn_report
+                .contains("<td>2</td><td>0</td><td>1</td><td>Unavailable</td><td>Unavailable</td>")
+        );
+        assert!(turn_report.contains("incomplete-live-attach-observations"));
+        assert!(turn_report.contains("capture loss counters: [1,0,0,0,0]"));
+        for invalid_clock in [false, true] {
+            let mut phase_execution = execution.clone();
+            if invalid_clock {
+                phase_execution["phase_clock_end"]["boot_domain"] = json!("c".repeat(64));
+            }
+            let unqualified = root.join(format!("unqualified-{invalid_clock}"));
+            fs::create_dir(&unqualified).unwrap();
+            write_apparmor_detail_pages(&unqualified, 0, &json!({"measurement_directory":root,
+                "clock_verified":invalid_clock,"phase_windows":{"agent_turns":raw,"execution_window":phase_execution},
+                "manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
+            write_turn_report(&unqualified, &prepared).unwrap();
+            let html = fs::read_to_string(unqualified.join("agent-turn-report.html")).unwrap();
+            assert!(html.contains("turn attribution unavailable"));
+            assert!(!html.contains("<td>1</td><td>1</td><td>2"));
+        }
         let index = fs::read_to_string(root.join("apparmor-details-0-index.html")).unwrap();
         assert!(index.contains("data-turns=\"\" data-audit-turns=\"\" data-unassigned-turns=\"\""));
         let edge_index = index
@@ -4820,6 +4868,12 @@ mod tests {
         assert!(legacy["allocated_turns"].get("2").is_none());
         let legacy_edge = fs::read_to_string(root.join("apparmor-details-1-0.html")).unwrap();
         assert!(legacy_edge.contains("data-allocated-unassigned=\"true\""));
+        fs::write(details.join("page-00001.json"), "{}").unwrap();
+        let changed = root.join("changed-page");
+        fs::create_dir(&changed).unwrap();
+        assert!(write_apparmor_detail_pages(&changed, 0, &json!({"measurement_directory":root,
+            "phase_windows":{"agent_turns":raw,"execution_window":execution},
+            "manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
