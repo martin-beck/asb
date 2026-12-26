@@ -202,10 +202,14 @@ static int destroyed_links;
 static int detach_trace[8], detach_trace_count;
 static bool trace_detach;
 static struct bpf_link *expected_exit_link;
+static struct bpf_link *failure_link;
+static struct bpf_link *released_links[8];
+static size_t released_count;
 static int test_link_destroy(struct bpf_link *link) {
+  if (released_count < sizeof(released_links) / sizeof(released_links[0])) released_links[released_count++] = link;
   if (link) destroyed_links++;
   if (trace_detach) detach_trace[detach_trace_count++] = link == expected_exit_link ? 2 : 4;
-  return link == expected_exit_link && trace_detach ? -EIO : 0;
+  return (link == expected_exit_link && trace_detach) || link == failure_link ? -EIO : 0;
 }
 static uint64_t fake_clock(void) {
   assert(clock_index < clock_count);
@@ -352,6 +356,15 @@ static void check_boundary_flush(void) {
   assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
   channel = (struct boundary_channel){.fd = sockets[0], .next = 1, .turn = 1, .pending = true};
   reader = (struct reader){.expected_marker = 1, .marker_seen = true};
+  instance.detach_errors = 1;
+  assert(boundary_ack(&channel, &instance, &reader) != 0 && channel.pending);
+  assert(recv(sockets[1], reply, sizeof(reply), 0) < 0 && errno == EAGAIN);
+  instance.detach_errors = 0;
+  close(sockets[0]); close(sockets[1]);
+
+  assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
+  channel = (struct boundary_channel){.fd = sockets[0], .next = 1, .turn = 1, .pending = true};
+  reader = (struct reader){.expected_marker = 1, .marker_seen = true};
   FILE *full = fopen("/dev/full", "w");
   assert(full);
   saved = dup(STDOUT_FILENO);
@@ -401,7 +414,71 @@ static void check_exit_detach_timing(void) {
   assert(destroyed_links == 2 && !instance.links_count && !instance.exit_link && clock_index == 2);
   assert(instance.exit_detach_begin_ns == 100 && instance.exit_detach_end_ns == 120);
   assert(instance.exit_destroy_attempted && instance.exit_destroy_result == -EIO && detach_trace_count == 4);
-  assert(detach_trace[0] == 1 && detach_trace[1] == 2 && detach_trace[2] == 3 && detach_trace[3] == 4);
+  assert(detach_trace[0] == 4 && detach_trace[1] == 1 && detach_trace[2] == 2 && detach_trace[3] == 3);
+  assert(instance.detach_errors == 1);
+  release_links(&instance);
+  assert(instance.detach_errors == 1 && destroyed_links == 2);
+  instance = (struct instance){ .links = { first, exit }, .links_count = 2 };
+  destroyed_links = 0; trace_detach = true; detach_trace_count = 0;
+  rollback_links(&instance, 1);
+  trace_detach = false;
+  assert(instance.detach_errors == 1 && instance.links_count == 1 && destroyed_links == 1);
+  release_links(&instance);
+  assert(instance.detach_errors == 1 && !instance.links_count && destroyed_links == 2);
+}
+static void check_detach_failure_receipt(void) {
+  struct bpf_link *fork = (struct bpf_link *)(uintptr_t)1;
+  struct bpf_link *exit = (struct bpf_link *)(uintptr_t)2;
+  struct bpf_link *hook = (struct bpf_link *)(uintptr_t)3;
+  struct bpf_link *links[] = {fork, exit, hook};
+  for (size_t index = 0; index < 3; index++) {
+    struct instance instance = { .links = {fork, exit, hook}, .links_count = 3, .exit_link = exit };
+    struct final total = {};
+    struct reader reader = {};
+    destroyed_links = 0; failure_link = links[index];
+    drain_and_receipt(&instance, &total, &reader);
+    assert(reader.truncations == 2 && destroyed_links == 3 && instance.detach_errors == 1);
+    release_links(&instance);
+    assert(destroyed_links == 3 && instance.detach_errors == 1);
+  }
+  struct instance instance = { .object = (struct bpf_object *)&fake_map,
+    .ring = (struct ring_buffer *)&fake_map, .links = {fork, hook}, .links_count = 2 };
+  struct final total = {};
+  struct reader reader = {};
+  destroyed_links = 0; failure_link = hook;
+  results[0] = 0; count = 1; cursor = 0;
+  rollback_links(&instance, 1);
+  drain_and_receipt(&instance, &total, &reader);
+  assert(reader.truncations == 1 && destroyed_links == 2 && instance.detach_errors == 1 && cursor == 1);
+  total.reader_truncations += reader.truncations;
+  FILE *stream = tmpfile();
+  assert(stream);
+  int saved = dup(STDOUT_FILENO);
+  assert(saved >= 0 && fflush(stdout) == 0 && dup2(fileno(stream), STDOUT_FILENO) >= 0);
+  assert(emit(3, &total, sizeof(total)) == 0 && fflush(stdout) == 0);
+  assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+  assert(fseek(stream, sizeof(struct header), SEEK_SET) == 0);
+  struct final emitted;
+  assert(fread(&emitted, sizeof(emitted), 1, stream) == 1 && emitted.reader_truncations == 1);
+  assert(fclose(stream) == 0);
+  failure_link = NULL;
+}
+static void check_full_detach_order(void) {
+  struct bpf_link *fork = (struct bpf_link *)(uintptr_t)1;
+  struct bpf_link *exec = (struct bpf_link *)(uintptr_t)2;
+  struct bpf_link *exit = (struct bpf_link *)(uintptr_t)3;
+  struct bpf_link *ret = (struct bpf_link *)(uintptr_t)4;
+  struct bpf_link *entry = (struct bpf_link *)(uintptr_t)5;
+  struct instance instance = { .links = {fork, exec, exit, ret, entry}, .links_count = 5, .exit_link = exit };
+  released_count = 0; failure_link = NULL;
+  release_links(&instance);
+  assert(released_count == 5 && released_links[0] == entry && released_links[1] == ret &&
+    released_links[2] == exec && released_links[3] == fork && released_links[4] == exit);
+  assert(!instance.detach_errors && !instance.links_count && !instance.exit_link);
+  instance = (struct instance){ .links = {fork, exec}, .links_count = 2 };
+  released_count = 0;
+  release_links(&instance);
+  assert(released_count == 2 && released_links[0] == exec && released_links[1] == fork);
 }
 static void check_deadline(const int *values, size_t length, const uint64_t *times,
                            size_t time_count, int expected, size_t polls) {
@@ -528,6 +605,8 @@ int main(void) {
   check_kernel_field_capabilities(false);
   check_kernel_field_capabilities(true);
   check_exit_detach_timing();
+  check_detach_failure_receipt();
+  check_full_detach_order();
   char stat_ok[] = "123 (task\nname) S 42 1 1 1 1 8 0 0 0 0 0 0 0 0 0 0 0 0 12345";
   char stat_exiting[] = "123 (task) S 42 1 1 1 1 12 0 0 0 0 0 0 0 0 0 0 0 0 12345";
   char stat_bad[] = "123 (task) S 42 1 1 1 1 invalid";
