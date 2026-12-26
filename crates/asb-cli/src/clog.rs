@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use sha2::{Digest, Sha256};
 
-const HELP: &str = "Usage: clog check [--project-dir DIR] [--collector NAME]... [--json] [--apparmor-complain]\n       clog setup [--project-dir DIR] [--collector NAME]... [--json | --apply --yes] [--apparmor-complain]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... [--apparmor-complain] -- PROGRAM [ARG]...\n       clog attach [--project-dir DIR] [--output DIR] [--collector NAME]... PID...\n\nSetup previews suggested actions; --apply --yes installs supported helpers into the configured tools directory. Other host changes remain manual. Runs use available standalone collectors by default. AppArmor observes the existing profile unless --apparmor-complain explicitly requests a transition. The selected ASB project must have collector tools installed.\n";
+const HELP: &str = "Usage: clog check [--project-dir DIR] [--collector NAME]... [--json] [--probe-output NEWDIR] [--apparmor-complain]\n       clog setup [--project-dir DIR] [--collector NAME]... [--json | --apply --yes] [--apparmor-complain]\n       clog run [--project-dir DIR] [--output DIR] [--collector NAME]... [--apparmor-complain] -- PROGRAM [ARG]...\n       clog attach [--project-dir DIR] [--output DIR] [--collector NAME]... PID...\n\nSetup previews suggested actions; --apply --yes installs supported helpers into the configured tools directory. Other host changes remain manual. Runs use available standalone collectors by default. AppArmor observes the existing profile unless --apparmor-complain explicitly requests a transition. The selected ASB project must have collector tools installed.\n";
 
 struct Options {
     project: PathBuf,
@@ -34,6 +34,7 @@ struct CheckOptions {
     collector_options: crate::collectors::StandaloneOptions,
     json: bool,
     apply: bool,
+    probe_output: Option<PathBuf>,
 }
 
 fn parse(args: Vec<OsString>) -> Result<Request, String> {
@@ -57,6 +58,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
     let mut json = false;
     let mut apply = false;
     let mut yes = false;
+    let mut probe_output = None;
     let mut pids = Vec::new();
     let mut collector_options = crate::collectors::StandaloneOptions {
         attach,
@@ -82,6 +84,13 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
             Some("--json") if check && !json => json = true,
             Some("--apply") if setup && !apply => apply = true,
             Some("--yes") if setup && !yes => yes = true,
+            Some("--probe-output") if mode == "check" && probe_output.is_none() => {
+                probe_output = Some(
+                    args.next()
+                        .ok_or("--probe-output requires a new directory")?
+                        .into(),
+                );
+            }
             Some("--apparmor-complain") if !attach => {
                 if collector_options.apparmor_complain {
                     return Err("duplicate --apparmor-complain".into());
@@ -115,11 +124,17 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
         }
     }
     if check {
+        collector_options.probe = probe_output.is_some();
         if apply != yes {
             return Err("setup requires both --apply and --yes to make changes".into());
         }
         if apply && json {
             return Err("--json is available for setup preview only".into());
+        }
+        if probe_output.is_some() && collector_options.apparmor_complain {
+            return Err(
+                "attachment probes never change AppArmor profiles; omit --apparmor-complain".into(),
+            );
         }
         if collector_options.apparmor_complain
             && !collectors.is_empty()
@@ -134,6 +149,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
             collector_options,
             json,
             apply,
+            probe_output,
         };
         return Ok(if setup {
             Request::Setup(options)
@@ -176,13 +192,23 @@ pub(super) fn entry(args: Vec<OsString>) -> ExitCode {
             print!("{HELP}");
             ExitCode::SUCCESS
         }
-        Ok(Request::Check(options)) => match check(&options, false) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("clog: {error}");
-                ExitCode::from(1)
+        Ok(Request::Check(options)) => {
+            let _guard = options
+                .probe_output
+                .as_ref()
+                .map(|_| crate::interruption::Guard::install());
+            match check(&options, false) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("clog: {error}");
+                    ExitCode::from(if crate::interruption::requested() {
+                        130
+                    } else {
+                        1
+                    })
+                }
             }
-        },
+        }
         Ok(Request::Setup(options)) => match check(&options, true) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -269,6 +295,8 @@ struct CheckReport {
     qualification: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     setup_effects: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_output: Option<PathBuf>,
 }
 
 #[derive(serde::Serialize)]
@@ -294,6 +322,19 @@ struct CollectorCheck {
     ready: bool,
     explanation: String,
     features: Vec<FeatureCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe: Option<ProbeCheck>,
+    #[serde(skip)]
+    probe_prerequisites_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    readiness_qualification: Option<&'static str>,
+}
+
+#[derive(serde::Serialize)]
+struct ProbeCheck {
+    status: &'static str,
+    detail: String,
+    evidence_directory: Option<PathBuf>,
 }
 
 #[derive(serde::Serialize)]
@@ -357,15 +398,23 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                 || options.collectors.iter().any(|id| id == adapter.id())
         })
         .map(|adapter| {
+            if options.probe_output.is_some() && crate::interruption::requested() {
+                return Err("attachment probe interrupted during diagnostics".to_owned());
+            }
             let result = adapter
                 .standalone_diagnostic_check(tools.as_deref(), &options.collector_options)
                 .unwrap_or_else(|| {
                     Err("collector does not implement a standalone readiness check".into())
                 });
+            let probe_prerequisites_ready = result.is_ok();
             let (ready, explanation) = match result {
                 Ok(()) => (
-                    true,
-                    "basic prerequisites found; helper authorization and hook attachment are verified at run time".to_owned(),
+                    !options.collector_options.probe,
+                    if options.collector_options.probe {
+                        "basic prerequisites found; the separate sudo -n true check is not performed during an attachment probe"
+                    } else {
+                        "basic prerequisites found; helper authorization and hook attachment are verified at run time"
+                    }.to_owned(),
                 ),
                 Err(reason) => (false, reason),
             };
@@ -373,8 +422,13 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                 .standalone_features(tools.as_deref(), &options.collector_options)
                 .into_iter()
                 .map(|feature| {
+                    if options.probe_output.is_some() && crate::interruption::requested() {
+                        return Err("attachment probe interrupted during diagnostics".to_owned());
+                    }
                     let reason = feature.result.err();
-                    let remediation = if reason.is_some() {
+                    let deferred_privilege = options.collector_options.probe
+                        && reason.as_deref() == Some(crate::collectors::PROBE_PRIVILEGE_DEFERRED);
+                    let remediation = if reason.is_some() && !deferred_privilege {
                         feature.remediation.map(|action| RemediationCheck {
                             description: action.description,
                             working_directory: action.action.and(project_check.root.clone()),
@@ -386,24 +440,30 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                     } else {
                         None
                     };
-                    FeatureCheck {
+                    Ok(FeatureCheck {
                         name: feature.name,
                         description: feature.description,
                         available: reason.is_none(),
                         reason,
                         remediation,
-                    }
+                    })
                 })
-                .collect();
-            CollectorCheck {
+                .collect::<Result<Vec<_>, String>>()?;
+            if options.probe_output.is_some() && crate::interruption::requested() {
+                return Err("attachment probe interrupted during diagnostics".to_owned());
+            }
+            Ok(CollectorCheck {
                 id: adapter.id(),
                 description: adapter.description(),
                 ready,
                 explanation,
                 features,
-            }
+                probe: None,
+                probe_prerequisites_ready,
+                readiness_qualification: options.collector_options.probe.then_some("normal run readiness is unknown because sudo -n true was not checked"),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
     Ok(CheckReport {
         schema_version: 1,
         kind: if setup { "setup_preview" } else { "check" },
@@ -425,17 +485,23 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
         collectors,
         qualification: "Prerequisites are not an attachment probe or a guarantee of capture coverage; the displayed setup plan has not changed anything.",
         setup_effects: setup.then_some("Apply builds and replaces helper files in the configured tools directory, retains installer logs under the project root, and retains installer lock files beside destinations. Symlinks may redirect paths and lock files; protect the project and tools tree from concurrent modification. Failed or interrupted actions may leave partial files."),
+        probe_output: None,
     })
 }
 
 fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
-    let report = check_report(options, setup)?;
+    let mut report = check_report(options, setup)?;
+    if let Some(output) = &options.probe_output {
+        crate::interruption::check().map_err(|error| error.to_string())?;
+        probe_collectors(options, &mut report, output)?;
+        report.qualification = "Attachment probes exercise selected collectors against an owned stopped process; success does not prove complete coverage or absence of event loss. Raw evidence is retained.";
+    }
     if options.json {
         let json = serde_json::to_string_pretty(&report).map_err(|error| {
             format!("cannot serialize check result (project paths must be UTF-8): {error}")
         })?;
         println!("{json}");
-        return Ok(());
+        return crate::interruption::check().map_err(|error| error.to_string());
     }
     if setup {
         println!("Setup plan; only typed helper installation actions can be applied.");
@@ -471,6 +537,12 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
         );
     }
     for collector in &report.collectors {
+        if let Some(probe) = &collector.probe {
+            println!(
+                "{} attachment probe: {}: {}",
+                collector.id, probe.status, probe.detail
+            );
+        }
         for feature in &collector.features {
             println!(
                 "{:<24} {:<12} {:<12} {}{}",
@@ -506,7 +578,9 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
             "{:<24} {:<12} {:<12} {}",
             collector.id,
             "supported",
-            if collector.ready {
+            if collector.readiness_qualification.is_some() && collector.probe_prerequisites_ready {
+                "unknown"
+            } else if collector.ready {
                 "available"
             } else {
                 "unavailable"
@@ -514,7 +588,13 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
             collector.explanation.replace('\n', " ")
         );
     }
+    if let Some(output) = &report.probe_output {
+        println!("Probe evidence retained in {}", output.display());
+    }
     println!("{}", report.qualification);
+    if options.probe_output.is_some() {
+        crate::interruption::check().map_err(|error| error.to_string())?;
+    }
     if setup && options.apply {
         apply_setup(options, &report)?;
     }
@@ -528,6 +608,282 @@ fn setup_actions(report: &CheckReport) -> BTreeSet<crate::collectors::Standalone
         .flat_map(|collector| &collector.features)
         .filter_map(|feature| feature.remediation.as_ref()?.action)
         .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_collectors(_: &CheckOptions, _: &mut CheckReport, _: &Path) -> Result<(), String> {
+    Err("attachment probes require Linux".into())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn create_probe_directory(output: &Path) -> Result<(PathBuf, Vec<fs::File>), String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Component;
+
+    let output = std::path::absolute(output)
+        .map_err(|error| format!("cannot resolve probe output path: {error}"))?;
+    let name = output
+        .file_name()
+        .ok_or("probe output must name a new directory")?;
+    let parent = output.parent().ok_or("probe output must have a parent")?;
+    let uid = unsafe { libc::geteuid() };
+    let root = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/")
+        .map_err(|error| format!("cannot open filesystem root: {error}"))?;
+    let mut directories = vec![root];
+    let mut path = PathBuf::from("/");
+    for component in parent.components() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err("probe output path must not contain '..'".into()),
+        };
+        let current = directories.last().expect("root directory is open");
+        let metadata = current.metadata().map_err(|error| error.to_string())?;
+        let sticky_writable = metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 != 0;
+        if (metadata.uid() != uid && metadata.uid() != 0)
+            || (metadata.mode() & 0o022 != 0 && !sticky_writable)
+        {
+            return Err(format!("unsafe probe output ancestor {}", path.display()));
+        }
+        let name = CString::new(name.as_bytes()).map_err(|_| "invalid probe output path")?;
+        // Each component is opened relative to its already validated parent, without symlink traversal.
+        let fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "cannot open probe output ancestor {}: {}",
+                path.join(std::ffi::OsStr::from_bytes(name.as_bytes()))
+                    .display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let child = unsafe { fs::File::from_raw_fd(fd) };
+        let child_metadata = child.metadata().map_err(|error| error.to_string())?;
+        if sticky_writable && child_metadata.uid() != uid {
+            return Err(format!("unsafe probe output ancestor {}", path.display()));
+        }
+        path.push(std::ffi::OsStr::from_bytes(name.as_bytes()));
+        directories.push(child);
+    }
+    let parent = directories.last().expect("root directory is open");
+    let metadata = parent.metadata().map_err(|error| error.to_string())?;
+    if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(format!(
+            "probe output parent {} must be owned by the current user and inaccessible to group and others",
+            path.display()
+        ));
+    }
+    let name = CString::new(name.as_bytes()).map_err(|_| "invalid probe output name")?;
+    crate::interruption::check().map_err(|error| error.to_string())?;
+    let result = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
+    path.push(std::ffi::OsStr::from_bytes(name.as_bytes()));
+    if result != 0 {
+        return Err(format!(
+            "cannot create new probe output directory {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "cannot open new probe output directory {}; empty directory retained: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    directories.push(unsafe { fs::File::from_raw_fd(fd) });
+    Ok((path, directories))
+}
+
+#[cfg(target_os = "linux")]
+fn probe_collectors(
+    options: &CheckOptions,
+    report: &mut CheckReport,
+    output: &Path,
+) -> Result<(), String> {
+    let (project, config) = resolve_project(&options.project, options.project_explicit)
+        .map_err(|error| error.to_string())?;
+    crate::interruption::check().map_err(|error| error.to_string())?;
+    let tools = crate::project::resolve(&project, &config.tools_dir);
+    if report.project.root.as_ref() != Some(&project)
+        || report.project.tools_directory.as_ref() != Some(&tools)
+    {
+        return Err("project changed after diagnostics; retry the attachment probe".into());
+    }
+    if options.json && output.to_str().is_none() {
+        return Err("cannot serialize probe output path: paths must be UTF-8".into());
+    }
+    crate::interruption::check().map_err(|error| error.to_string())?;
+    let (output, _output_directories) = create_probe_directory(output)?;
+    if options.json && output.to_str().is_none() {
+        return Err(format!(
+            "cannot serialize canonical probe path; empty output retained at {}",
+            output.display()
+        ));
+    }
+    report.probe_output = Some(output.clone());
+    let mut previous_failed = false;
+    for collector in &mut report.collectors {
+        let adapter = crate::collectors::find(collector.id).expect("registered collector");
+        let evidence = output.join(collector.id);
+        let probe = if crate::interruption::requested() {
+            ProbeCheck {
+                status: "not_attempted",
+                detail: "interruption requested".into(),
+                evidence_directory: None,
+            }
+        } else if previous_failed {
+            ProbeCheck {
+                status: "not_attempted",
+                detail: "a previous probe failed; no further collectors were started".into(),
+                evidence_directory: None,
+            }
+        } else if !adapter.supports_standalone_attachment_probe() {
+            ProbeCheck {
+                status: "unsupported",
+                detail: "collector does not declare a verified standalone attachment probe".into(),
+                evidence_directory: None,
+            }
+        } else if !collector.probe_prerequisites_ready {
+            ProbeCheck {
+                status: "not_attempted",
+                detail: format!("prerequisites unavailable: {}", collector.explanation),
+                evidence_directory: None,
+            }
+        } else {
+            let result = probe_one(
+                &project,
+                &tools,
+                &evidence,
+                adapter,
+                &options.collector_options,
+            );
+            match result {
+                Ok(()) => ProbeCheck { status: "attached", detail: "collector startup verified attachment to an owned stopped process; this does not prove complete coverage or absence of loss".into(), evidence_directory: Some(evidence) },
+                Err(error) => {
+                    previous_failed = true;
+                    ProbeCheck { status: "failed", detail: error, evidence_directory: evidence.exists().then_some(evidence) }
+                },
+            }
+        };
+        collector.probe = Some(probe);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn probe_one(
+    project: &Path,
+    tools: &Path,
+    output: &Path,
+    adapter: &dyn crate::collectors::CollectorAdapter,
+    options: &crate::collectors::StandaloneOptions,
+) -> Result<(), String> {
+    use crate::collectors::LifecycleEvent;
+    let selected = vec![adapter.id().to_owned()];
+    let mut session = crate::measurements::Session::start_with_resolved_collectors_and_parent(
+        project,
+        output,
+        &selected,
+        &selected,
+        Some(tools),
+        None,
+        false,
+        true,
+        *options,
+    )?;
+    let mut gate = None;
+    let result = (|| -> Result<(), String> {
+        crate::interruption::check().map_err(|error| error.to_string())?;
+        session.event(LifecycleEvent::RunStarted)?;
+        let executable = crate::process_gate::executable().map_err(|error| error.to_string())?;
+        let launch = crate::launch::ProcessLaunch::new(&executable);
+        let (mut command, route) = launch.native(Some(&executable));
+        command.env_remove(crate::process_gate::APPARMOR_PROFILE_REQUEST);
+        adapter.standalone_prepare_launch(&mut command, options)?;
+        let target = route.target(&command);
+        session.agent_launch_prepared(&target);
+        let validated = route
+            .validate_gate(&mut command)
+            .map_err(|error| error.to_string())?;
+        let admission = crate::process_gate::Admission::with_natural_descendants(validated)
+            .map_err(|error| error.to_string())?;
+        session.event(LifecycleEvent::MeasurementsReady)?;
+        session.event(LifecycleEvent::AgentSpawn)?;
+        crate::interruption::check().map_err(|error| error.to_string())?;
+        gate = Some(admission.spawn().map_err(|error| error.to_string())?);
+        let gate = gate.as_mut().expect("spawned gate");
+        let pid = gate
+            .start_measured_principal_when(|| !crate::interruption::requested())
+            .map_err(|error| error.to_string())?;
+        crate::interruption::check().map_err(|error| error.to_string())?;
+        let root =
+            crate::measurements::ProcessIdentity::read(pid).ok_or("probe principal disappeared")?;
+        let guardian = crate::measurements::ProcessIdentity::read(gate.id())
+            .ok_or("probe guardian disappeared")?;
+        adapter.standalone_verify_launch(&mut session, pid, options)?;
+        session.event(LifecycleEvent::AgentStarted)?;
+        crate::interruption::check().map_err(|error| error.to_string())?;
+        session.attach_native_principal(root, guardian)?;
+        crate::interruption::check().map_err(|error| error.to_string())?;
+        session.event(LifecycleEvent::AgentExecuteBegin)?;
+        crate::interruption::check().map_err(|error| error.to_string())?;
+        Ok(())
+    })();
+    session.request_standalone_stop();
+    let mut errors = Vec::new();
+    if let Err(error) = result {
+        errors.push(error);
+    }
+    if let Some(gate) = &mut gate
+        && let Err(error) = gate.stop()
+    {
+        errors.push(format!("probe process cleanup unconfirmed: {error}"));
+    }
+    let terminal = if errors.is_empty() {
+        vec![
+            LifecycleEvent::AgentExecuteEnd,
+            LifecycleEvent::AgentExited,
+            LifecycleEvent::RunFinishing,
+        ]
+    } else {
+        vec![LifecycleEvent::RunFailed]
+    };
+    for event in terminal {
+        if let Err(error) = session.event(event) {
+            errors.push(error);
+        }
+    }
+    if let Err(error) = session.finish_standalone() {
+        errors.push(error);
+    }
+    if crate::interruption::requested() {
+        errors.push("attachment probe interrupted".into());
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 fn apply_setup(options: &CheckOptions, report: &CheckReport) -> Result<(), String> {
@@ -1635,6 +1991,19 @@ mod tests {
         assert!(parse(args(&["setup", "--yes"])).is_err());
         assert!(parse(args(&["setup", "--apply", "--yes", "--json"])).is_err());
         assert!(parse(args(&["check", "--apply", "--yes"])).is_err());
+        assert!(parse(args(&["setup", "--probe-output", "out"])).is_err());
+        assert!(
+            parse(args(&[
+                "check",
+                "--probe-output",
+                "out",
+                "--apparmor-complain"
+            ]))
+            .is_err()
+        );
+        assert!(
+            matches!(parse(args(&["check", "--probe-output", "out", "--json"])), Ok(Request::Check(options)) if options.probe_output == Some(PathBuf::from("out")))
+        );
         assert!(
             matches!(parse(args(&["setup", "--apply", "--yes"])), Ok(Request::Setup(options)) if options.apply)
         );
@@ -1652,6 +2021,7 @@ mod tests {
             collector_options: Default::default(),
             json: true,
             apply: false,
+            probe_output: None,
         };
         let report = check_report(&options, true).unwrap();
         let value = serde_json::to_value(&report).unwrap();
@@ -1695,6 +2065,7 @@ mod tests {
             collector_options: Default::default(),
             json: true,
             apply: false,
+            probe_output: None,
         };
         let value = serde_json::to_value(check_report(&options, true).unwrap()).unwrap();
         assert_eq!(value["project"]["initialized"], true);
@@ -1742,6 +2113,7 @@ mod tests {
             collector_options: Default::default(),
             json: false,
             apply: true,
+            probe_output: None,
         };
         let report = check_report(&options, true).unwrap();
         let changed = crate::project::ProjectConfig {
@@ -1784,6 +2156,7 @@ mod tests {
             collector_options: Default::default(),
             json: true,
             apply: false,
+            probe_output: None,
         };
         let error = check(&options, false).unwrap_err();
         assert!(error.contains("project paths must be UTF-8"), "{error}");

@@ -281,7 +281,7 @@ impl Producer {
                         fault,
                     )
                 })
-                .map_err(|error| format!("cannot start collector capture worker: {error}"))?;
+                .map_err(|error| format!("cannot start collector capture worker: {error}; unadmitted guardian cleanup is unconfirmed"))?;
             Ok(Self {
                 active: Some(Active::Process(Process {
                     id,
@@ -653,18 +653,20 @@ fn capture(
             .and_then(|()| super::snapshot::nonblocking(err))
             .map_err(|error| error.to_string())?;
         pipes_nonblocking = true;
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || crate::interruption::requested() {
             return Err("collector cancelled before principal admission".into());
         }
         if measured_principal {
-            let principal = gate.start_measured_principal().map_err(|error| error.to_string())?;
-            if stop.load(Ordering::Acquire) {
+            let principal = gate.start_measured_principal_when(|| !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())?;
+            if stop.load(Ordering::Acquire) || crate::interruption::requested() {
                 return Err("collector cancelled before principal admission".into());
             }
-            gate.resume_measured_principal(principal).map_err(|error| error.to_string())?;
+            if !gate.resume_measured_principal_when(principal, || !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())? {
+                return Err("collector cancelled before principal admission".into());
+            }
             principal_state.store(principal, Ordering::Release);
-        } else {
-            gate.resume().map_err(|error| error.to_string())?;
+        } else if !gate.resume_when(|| !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())? {
+            return Err("collector cancelled before principal admission".into());
         }
         let mut lengths = [0, 0];
         let mut eof = [false; 2];
@@ -837,10 +839,18 @@ fn capture(
                 }
             }
             let cleanup_deadline = Instant::now() + GUARDIAN_SETTLEMENT_BUDGET;
-            let mut cleanup_error = gate
-                .request_cancel()
-                .err()
-                .map(|error| format!("cannot request collector guardian cancellation: {error}"));
+            let mut cleanup_error = match gate.cancel_unadmitted_until(cleanup_deadline) {
+                Some(Ok(_)) => {
+                    cleanup_confirmed = true;
+                    None
+                }
+                Some(Err(error)) => Some(format!(
+                    "cannot settle unadmitted collector guardian: {error}"
+                )),
+                None => gate.request_cancel().err().map(|error| {
+                    format!("cannot request collector guardian cancellation: {error}")
+                }),
+            };
             while !cleanup_confirmed && cleanup_error.is_none() && Instant::now() < cleanup_deadline
             {
                 if pipes_nonblocking {

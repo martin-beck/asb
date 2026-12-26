@@ -108,6 +108,7 @@ pub(crate) struct PreflightContext<'a> {
 pub(crate) struct StandaloneOptions {
     pub apparmor_complain: bool,
     pub attach: bool,
+    pub probe: bool,
 }
 
 /// A collector-owned check. Availability is a prerequisite observation, not
@@ -182,6 +183,13 @@ pub(crate) fn standalone_tool(
 
 pub(crate) fn standalone_privilege(name: &str) -> Result<(), String> {
     standalone_privilege_result(name, crate::measurements::passwordless_sudo_available())
+}
+
+pub(crate) const PROBE_PRIVILEGE_DEFERRED: &str =
+    "not checked separately; the attachment probe tests the configured helper privilege route";
+
+pub(crate) fn standalone_probe_privilege() -> Result<(), String> {
+    Err(PROBE_PRIVILEGE_DEFERRED.into())
 }
 
 fn standalone_privilege_result(name: &str, available: bool) -> Result<(), String> {
@@ -534,6 +542,11 @@ pub(crate) trait CollectorAdapter: Sync {
         _: &StandaloneOptions,
     ) -> Vec<StandaloneFeature> {
         Vec::new()
+    }
+    /// Opt in only when the normal standalone startup verifies an attachment
+    /// receipt for the owned target and retains the underlying evidence.
+    fn supports_standalone_attachment_probe(&self) -> bool {
+        false
     }
     /// Visit validated, complete captured-event pages for standalone reports.
     fn standalone_events(

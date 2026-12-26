@@ -238,6 +238,7 @@ struct CoreState {
 fn core_prerequisites(
     tools: Option<&Path>,
     diagnostic: bool,
+    probe: bool,
 ) -> Result<std::path::PathBuf, String> {
     let tools = tools.ok_or("initialize an ASB project with `asb init`")?;
     let executable = measurements::resolve_executable(Some(tools), "landlock-core");
@@ -246,29 +247,38 @@ fn core_prerequisites(
         return Err("Landlock collection requires the project-local helper and object. Run `asb tool install landlock-core` and retry.".into());
     }
     crate::tools::landlock_core::require_current_sources(&tools.join("landlock-core"))?;
-    if diagnostic {
-        crate::collectors::standalone_privilege("landlock-core")?;
-    } else if !measurements::passwordless_sudo_available() {
-        return Err(measurements::passwordless_sudo_error(
-            "landlock-core",
-            &executable,
-        ));
+    if !probe {
+        if diagnostic {
+            crate::collectors::standalone_privilege("landlock-core")?;
+        } else if !measurements::passwordless_sudo_available() {
+            return Err(measurements::passwordless_sudo_error(
+                "landlock-core",
+                &executable,
+            ));
+        }
     }
     Ok(object)
 }
 
-fn standalone_landlock_check(tools: Option<&Path>, diagnostic: bool) -> Result<(), String> {
+fn standalone_landlock_check(
+    tools: Option<&Path>,
+    diagnostic: bool,
+    probe: bool,
+) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
         return Err("use a supported Linux host".into());
     }
     crate::collectors::standalone_lsm("landlock")?;
     crate::collectors::standalone_btf()?;
-    core_prerequisites(tools, diagnostic)?;
+    core_prerequisites(tools, diagnostic, probe)?;
     Ok(())
 }
 
 impl CollectorAdapter for LandlockCoreCollector {
     fn supports_standalone(&self) -> bool {
+        true
+    }
+    fn supports_standalone_attachment_probe(&self) -> bool {
         true
     }
     fn standalone_events(
@@ -308,21 +318,21 @@ impl CollectorAdapter for LandlockCoreCollector {
     fn standalone_check(
         &self,
         tools: Option<&Path>,
-        _: &crate::collectors::StandaloneOptions,
+        options: &crate::collectors::StandaloneOptions,
     ) -> Option<Result<(), String>> {
-        Some(standalone_landlock_check(tools, false))
+        Some(standalone_landlock_check(tools, false, options.probe))
     }
     fn standalone_diagnostic_check(
         &self,
         tools: Option<&Path>,
-        _: &crate::collectors::StandaloneOptions,
+        options: &crate::collectors::StandaloneOptions,
     ) -> Option<Result<(), String>> {
-        Some(standalone_landlock_check(tools, true))
+        Some(standalone_landlock_check(tools, true, options.probe))
     }
     fn standalone_features(
         &self,
         tools: Option<&Path>,
-        _: &crate::collectors::StandaloneOptions,
+        options: &crate::collectors::StandaloneOptions,
     ) -> Vec<crate::collectors::StandaloneFeature> {
         use crate::collectors::{
             self, StandaloneFeature, StandaloneRemediation, StandaloneSetupAction,
@@ -368,7 +378,11 @@ impl CollectorAdapter for LandlockCoreCollector {
             },
             StandaloneFeature {
                 name: "Landlock privilege",
-                result: collectors::standalone_privilege("landlock-core"),
+                result: if options.probe {
+                    collectors::standalone_probe_privilege()
+                } else {
+                    collectors::standalone_privilege("landlock-core")
+                },
                 description: "Non-interactive helper privilege prerequisite",
                 remediation: Some(StandaloneRemediation {
                     description: "Ask the host administrator about the current ASB non-interactive sudo requirement; tracing helpers have privileged access. Helper-only sudo policies are not yet supported.",
@@ -448,7 +462,7 @@ impl CollectorAdapter for LandlockCoreCollector {
             *context.states.state::<CoreState>().borrow_mut() = state;
             return Ok(());
         }
-        let object = core_prerequisites(context.tool_dir, false)?;
+        let object = core_prerequisites(context.tool_dir, false, context.standalone_options.probe)?;
         context.sudo_collectors.insert("landlock-core".into());
         state.object = Some(object);
         *context.states.state::<CoreState>().borrow_mut() = state;
@@ -1209,12 +1223,14 @@ impl measurements::Session {
                 key, "another installation owns the Landlock collector; wait for it to finish and retry",
                 std::time::Duration::from_secs(30),
             )).collect::<Result<Vec<_>, _>>()?;
+        crate::interruption::check().map_err(|error| error.to_string())?;
         crate::tools::landlock_core::require_current_sources(root)?;
         if measurements::resolve_executable(self.tool_dir.as_deref(), "landlock-core")
             != root.join("bin/landlock-core")
         {
             return Err("Landlock collector helper changed after preflight; reinstall landlock-core and retry".into());
         }
+        crate::interruption::check().map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         let channel = self.boundary_channels_requested;
         #[cfg(target_os = "linux")]
@@ -1767,6 +1783,9 @@ fn wait_for_core_ready(
 ) -> Result<(), String> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
+        if crate::interruption::requested() {
+            return Err("Landlock attachment interrupted".into());
+        }
         if let Some(completion) = poll()? {
             return Err(format!(
                 "collector exited before the CO-RE attachment receipt: {:?}; {}; {}",

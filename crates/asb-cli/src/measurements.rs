@@ -620,6 +620,21 @@ impl Collector {
         }
         #[cfg(target_os = "linux")]
         {
+            if crate::interruption::requested() {
+                let rollback = captures
+                    .iter_mut()
+                    .filter_map(|capture| capture.release_reservation().err())
+                    .collect::<Vec<_>>();
+                return Err(if rollback.is_empty() {
+                    "collector cancelled before producer admission; empty raw captures retained"
+                        .into()
+                } else {
+                    format!(
+                        "collector cancelled before producer admission; empty raw captures retained; reservation rollback failed: {}",
+                        rollback.join("; ")
+                    )
+                });
+            }
             let producer = Producer::spawn_with_dependency_and_startup_timeout(
                 &mut command,
                 route,
@@ -2537,6 +2552,7 @@ fn preflight_collectors(
         states: &mut states,
     };
     for collector in adapters {
+        crate::interruption::check().map_err(|error| error.to_string())?;
         collector.preflight(&mut context)?;
     }
     Ok((sudo_collectors, states))
