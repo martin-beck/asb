@@ -382,6 +382,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn supervisor_temporal_requires_matching_published_run() {
+        let summary = serde_json::json!({"publication":"old","status":"temporal-observation"});
+        let name = "apparmor-supervisor-session-temporal".to_owned();
+        for run in [
+            serde_json::json!({}),
+            serde_json::json!({"supervisor_temporal_publication":"new"}),
+        ] {
+            let mut docs = BTreeMap::from([(name.clone(), summary.clone())]);
+            validate_supervisor_temporal_publication(&run, &mut docs);
+            assert_eq!(docs[&name]["status"], "unavailable");
+        }
+        let mut docs = BTreeMap::from([(name.clone(), summary.clone())]);
+        validate_supervisor_temporal_publication(
+            &serde_json::json!({"supervisor_temporal_publication":"old"}),
+            &mut docs,
+        );
+        assert_eq!(docs[&name], summary);
+    }
+
+    #[test]
     fn optional_session_temporal_evidence_never_blocks_historical_comparison() {
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-optional-session-")
@@ -1317,6 +1337,7 @@ fn load_attempt(
     }
     let (series, host_metadata, components, mut collector_documents) =
         load_collectors(&measurement_dir, measured, &mut metrics)?;
+    validate_supervisor_temporal_publication(&run_value, &mut collector_documents);
     attach_supervisor_run_observation(&run_value, &mut collector_documents);
     super::analysis::regenerate(&mut collector_documents, &mut metrics)?;
     let replay_selection = if grade_only_closed
@@ -1455,6 +1476,24 @@ fn load_attempt(
         artifacts,
         artifact_sources,
     })
+}
+
+fn validate_supervisor_temporal_publication(run: &Value, documents: &mut BTreeMap<String, Value>) {
+    let publication = run
+        .get("supervisor_temporal_publication")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 128);
+    for name in [
+        "apparmor-supervisor-session-temporal",
+        "landlock-supervisor-session-temporal",
+    ] {
+        if let Some(document) = documents.get_mut(name)
+            && (publication.is_none()
+                || document.get("publication").and_then(Value::as_str) != publication)
+        {
+            *document = serde_json::json!({"schema_version":1,"status":"unavailable"});
+        }
+    }
 }
 struct AttemptContext<'a> {
     configuration: &'a Configuration,

@@ -1896,8 +1896,10 @@ fn attach(
             if !sent {
                 eprintln!("clog: optional supervisor observations could not be handed off");
             } else {
-                let stream = crate::measurements::marker_descriptor::sealed_stream(
+                let stream_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let stream = crate::measurements::marker_descriptor::sealed_stream_until(
                     crate::measurements::supervisor_stream::MAX_BYTES,
+                    stream_deadline,
                     |output| session.supervisor_timed_stream(identities[index], output),
                 );
                 if stream
@@ -1905,7 +1907,7 @@ fn attach(
                         crate::measurements::marker_descriptor::send_snapshot_until(
                             std::io::stdin().as_fd(),
                             stream.as_fd(),
-                            std::time::Instant::now() + std::time::Duration::from_secs(2),
+                            stream_deadline,
                             crate::measurements::supervisor_stream::MAX_BYTES as i64,
                         )
                         .map_err(|error| error.to_string())

@@ -120,6 +120,36 @@ pub(crate) fn sealed_stream(
         .map_err(|error| error.to_string())
 }
 
+/// Bound construction as well as transport; a stalled filesystem operation may
+/// still be interrupted by the service guardian at the outer deadline.
+pub(crate) fn sealed_stream_until(
+    limit: usize,
+    deadline: std::time::Instant,
+    build: impl FnOnce(&mut dyn io::Write) -> Result<(), String>,
+) -> Result<std::fs::File, String> {
+    struct DeadlineWriter<'a> {
+        output: &'a mut dyn io::Write,
+        deadline: std::time::Instant,
+    }
+    impl io::Write for DeadlineWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if std::time::Instant::now() >= self.deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "supervisor stream budget expired",
+                ));
+            }
+            self.output.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()
+        }
+    }
+    sealed_stream(limit, |output| {
+        build(&mut DeadlineWriter { output, deadline })
+    })
+}
+
 pub(crate) fn send_snapshot_until(
     socket: BorrowedFd<'_>,
     descriptor: BorrowedFd<'_>,
@@ -315,6 +345,16 @@ mod tests {
     use std::io::Write;
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn sealed_stream_construction_respects_expired_budget() {
+        let result = sealed_stream_until(1024, std::time::Instant::now(), |output| {
+            output
+                .write_all(b"event")
+                .map_err(|error| error.to_string())
+        });
+        assert!(result.unwrap_err().contains("budget expired"));
+    }
 
     #[test]
     fn sealed_snapshot_is_bounded_immutable_and_roundtrips() {

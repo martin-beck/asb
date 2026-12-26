@@ -7,7 +7,9 @@ use super::{
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsFd;
 
-pub(crate) const MAX_BYTES: usize = 256 * 1024 * 1024;
+// memfd pages consume system memory. High-volume captures exceeding this
+// per-replica budget remain explicitly unavailable, never silently truncated.
+pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"ASBSUP01";
 const EVENT_BYTES: usize = 51;
 
@@ -58,6 +60,11 @@ pub(crate) fn end(output: &mut dyn Write) -> Result<(), String> {
     write(output, &[3])
 }
 
+/// A failed section can follow partial events; the receiver discards them.
+pub(crate) fn collector_unavailable(output: &mut dyn Write, collector: u8) -> Result<(), String> {
+    write(output, &[4, collector])
+}
+
 fn read_u64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().expect("fixed field"))
 }
@@ -101,6 +108,7 @@ pub(crate) fn summarize(
     let mut seen = [0u64; 2];
     let mut previous = [0u64; 2];
     let mut losses = [false; 2];
+    let mut unavailable = [false; 2];
     loop {
         let mut tag = [0u8; 1];
         reader
@@ -135,9 +143,10 @@ pub(crate) fn summarize(
                 seen[current] = seen[current]
                     .checked_add(1)
                     .ok_or("supervisor event count overflow")?;
-                counters[current].observe(
+                counters[current].observe_hook(
                     clock.normalize(event.entry_ns),
                     clock.normalize(event.exit_ns),
+                    Some(event.hook_id),
                 );
             }
             2 if current < 2 => {
@@ -165,11 +174,26 @@ pub(crate) fn summarize(
                 }
                 break;
             }
+            4 if current < 2 => {
+                let mut collector = [0u8; 1];
+                reader
+                    .read_exact(&mut collector)
+                    .map_err(|_| "truncated supervisor unavailable frame")?;
+                if collector[0] as usize != current {
+                    return Err("supervisor collector order mismatch".into());
+                }
+                unavailable[current] = true;
+                current += 1;
+            }
             _ => return Err("invalid supervisor stream order".into()),
         }
     }
     Ok(std::array::from_fn(|index| {
         let name = ["apparmor", "landlock"][index];
+        if unavailable[index] {
+            return serde_json::json!({"schema_version":1,"collector":name,"status":"unavailable",
+                "reason":"supervisor collector capture unavailable"});
+        }
         let mut document = counters[index].document(name);
         document["scope"] = serde_json::json!(
             "live-attached supervisor hook intervals; temporal overlap is not causal ownership"
@@ -177,6 +201,17 @@ pub(crate) fn summarize(
         document["capture_quality"] = serde_json::json!({"live_attach":true,"admission_precedes_execution":false,"reader_drained":false,"recorded_hook_loss":losses[index]});
         document
     }))
+}
+
+pub(crate) fn has_valid_turn_evidence(
+    boundaries: Option<&Boundaries>,
+    reported: Option<u64>,
+    operations: &[super::turns::SemanticOperation],
+) -> bool {
+    boundaries.is_some_and(|boundaries| {
+        boundaries.validate(reported).is_ok()
+            && super::turns::validate_semantic_operations(operations, boundaries).is_ok()
+    })
 }
 
 #[cfg(test)]
@@ -286,5 +321,116 @@ mod tests {
             end(output)
         }).unwrap();
         assert!(summarize(&bad_count, target, &boundaries, &sessions, &execution).is_err());
+    }
+
+    #[test]
+    fn supervisor_stream_discards_partial_collector_and_keeps_other_hook_counts() {
+        let (boundaries, sessions, execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let stream = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+            header(output, target)?;
+            let mut item = SupervisorHookObservation {
+                sequence: 1,
+                pid: 100,
+                tid: 101,
+                generation: 1,
+                leader_generation: 1,
+                hook_id: 7,
+                entry_ns: 11,
+                exit_ns: 12,
+            };
+            event(output, 0, &item)?;
+            collector_unavailable(output, 0)?;
+            event(output, 1, &item)?;
+            item.sequence = 2;
+            item.hook_id = 8;
+            event(output, 1, &item)?;
+            collector_end(
+                output,
+                1,
+                &serde_json::json!({"hook_totals":{"observed":2},
+                "hook_quality":"unavailable-recorded-loss"}),
+            )?;
+            end(output)
+        })
+        .unwrap();
+        let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+        assert_eq!(result[0]["status"], "unavailable");
+        assert_eq!(result[1]["observed"], 2);
+        assert_eq!(
+            result[1]["by_session_turn"][0]["hooks"],
+            serde_json::json!([
+            {"hook_id":7,"events":1}, {"hook_id":8,"events":1}])
+        );
+        assert_eq!(result[1]["capture_quality"]["recorded_hook_loss"], true);
+        assert!(result[1]["scope"].as_str().unwrap().contains("not causal"));
+    }
+
+    #[test]
+    fn supervisor_stream_rejects_wrong_partial_collector_and_truncated_frames() {
+        let (boundaries, sessions, execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        for bytes in [&[4, 1][..], &[4][..]] {
+            let stream = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+                header(output, target)?;
+                write(output, bytes)
+            })
+            .unwrap();
+            assert!(summarize(&stream, target, &boundaries, &sessions, &execution).is_err());
+        }
+    }
+
+    #[test]
+    fn supervisor_stream_requires_valid_reported_turns_and_semantic_operations() {
+        let (boundaries, _, _) = fixture();
+        assert!(has_valid_turn_evidence(Some(&boundaries), Some(2), &[]));
+        assert!(!has_valid_turn_evidence(Some(&boundaries), Some(3), &[]));
+        assert!(!has_valid_turn_evidence(None, Some(2), &[]));
+        let bad = super::super::turns::SemanticOperation {
+            id: "invalid".into(),
+            turn: 999,
+            parent: None,
+            kind: "agent.turn".into(),
+            source: "invalid".into(),
+            proxy_call_id_sha256: None,
+            native_call_id_sha256: None,
+        };
+        assert!(!has_valid_turn_evidence(Some(&boundaries), Some(2), &[bad]));
+    }
+
+    #[test]
+    fn supervisor_stream_explicitly_fails_above_memory_budget() {
+        assert!(
+            marker_descriptor::sealed_stream(128, |output| {
+                header(
+                    output,
+                    ProcessIdentity {
+                        pid: 42,
+                        start_time_ticks: 100,
+                    },
+                )?;
+                let event = SupervisorHookObservation {
+                    sequence: 1,
+                    pid: 42,
+                    tid: 42,
+                    generation: 1,
+                    leader_generation: 1,
+                    hook_id: 7,
+                    entry_ns: 11,
+                    exit_ns: 12,
+                };
+                for _ in 0..10 {
+                    super::event(output, 0, &event)?;
+                }
+                Ok(())
+            })
+            .is_err()
+        );
     }
 }

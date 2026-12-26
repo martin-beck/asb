@@ -2340,8 +2340,35 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
             return None;
         }
         total = total.checked_add(events)?;
+        let hooks = if let Some(hooks) = turn.get("hooks") {
+            let hooks = hooks.as_array()?;
+            if hooks.len() > crate::measurements::MAX_SUPERVISOR_HOOK_KIND + 1 {
+                return None;
+            }
+            let mut ids = std::collections::BTreeSet::new();
+            let mut sum = 0u64;
+            let mut labels = Vec::new();
+            for hook in hooks {
+                let id = hook.get("hook_id")?.as_u64()?;
+                let count = hook.get("events")?.as_u64()?;
+                if id > crate::measurements::MAX_SUPERVISOR_HOOK_KIND as u64
+                    || count == 0
+                    || !ids.insert(id)
+                {
+                    return None;
+                }
+                sum = sum.checked_add(count)?;
+                labels.push(format!("{id}: {count}"));
+            }
+            if !hooks.is_empty() && sum != events {
+                return None;
+            }
+            labels.join(", ")
+        } else {
+            String::new()
+        };
         rows.push_str(&format!(
-            "<tr><td>{session}</td><td>{index}</td><td>{events}</td></tr>"
+            "<tr><td>{session}</td><td>{index}</td><td>{events}</td><td>{hooks}</td></tr>"
         ));
     }
     if total != observed {
@@ -2349,7 +2376,7 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
     }
     let quality = session_temporal_quality(document.get("capture_quality"), collector);
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p>{quality}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p>{quality}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>"
     ))
 }
 

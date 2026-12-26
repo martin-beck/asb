@@ -1997,9 +1997,19 @@ pub(crate) fn publish(
     let replay_observation = state.replay_observation.clone();
     drop(state);
     #[cfg(target_os = "linux")]
-    if let Some(stream) = session.supervisor_stream.take() {
+    let supervisor_stream = session.supervisor_stream.take();
+    #[cfg(target_os = "linux")]
+    let supervisor_target = session.supervisor_stream_target.take();
+    #[cfg(target_os = "linux")]
+    if let Some(stream) = supervisor_stream.filter(|_| {
+        super::supervisor_stream::has_valid_turn_evidence(
+            raw_boundaries.as_ref(),
+            reported,
+            &semantic_operations,
+        )
+    }) {
         let execution = session.execution_window_document();
-        let target = session.supervisor_stream_target.take();
+        let target = supervisor_target;
         let result = target
             .zip(raw_boundaries.as_ref().zip(sessions.as_ref()))
             .ok_or_else(|| "session timeline unavailable".to_owned())
@@ -2008,14 +2018,20 @@ pub(crate) fn publish(
                     &stream, target, boundaries, sessions, &execution,
                 )
             });
+        // The supervisor summaries share one publication: a partial or failed
+        // write cannot make either previous summary appear current.
+        let publication =
+            crate::workloads::TaskIdentity::local("supervisor-temporal", None).attempt_id;
+        let mut published = true;
         for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
-            let document = match &result {
+            let mut document = match &result {
                 Ok(documents) => documents[index].clone(),
                 Err(_) => {
                     serde_json::json!({"schema_version":1,"collector":name,"status":"unavailable",
                     "reason":"supervisor stream or common session clock unavailable"})
                 }
             };
+            document["publication"] = serde_json::json!(publication);
             if super::write_json(
                 &session
                     .dir
@@ -2024,8 +2040,12 @@ pub(crate) fn publish(
             )
             .is_err()
             {
+                published = false;
                 eprintln!("ASB: optional supervisor temporal summary unavailable");
             }
+        }
+        if published {
+            session.supervisor_temporal_publication = Some(publication);
         }
     }
     for (name, collector) in [
@@ -2033,12 +2053,14 @@ pub(crate) fn publish(
         ("landlock-session-temporal.json", "landlock"),
     ] {
         let path = session.dir.join(name);
-        if path.exists() {
-            super::write_json(
+        if path.exists()
+            && super::write_json(
                 &path,
                 &serde_json::json!({"schema_version":1,"collector":collector,"status":"unavailable",
                     "reason":"session temporal observations have not been established for this measurement publication"}),
-            )?;
+            ).is_err()
+        {
+            eprintln!("ASB: optional session temporal reset unavailable");
         }
     }
     let boundary_validation = raw_boundaries
@@ -4137,6 +4159,55 @@ mod tests {
         publish(&mut session, Some(2), &[]).unwrap();
         assert!(dir.join("agent-semantic-markers.json").is_dir());
         assert!(dir.join("agent-turns.json").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn optional_temporal_reset_failure_does_not_suppress_turns() {
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-temporal-reset-")
+            .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        std::fs::create_dir(dir.join("apparmor-session-temporal.json")).unwrap();
+        session.state::<State>().borrow_mut().boundaries = Some(boundaries());
+        publish(&mut session, Some(2), &[]).unwrap();
+        assert!(dir.join("agent-turns.json").is_file());
+        assert!(dir.join("operation-events.json").is_file());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn optional_supervisor_partial_write_does_not_authorize_either_summary() {
+        let dir =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-partial-")
+                .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        std::fs::create_dir(dir.join("landlock-supervisor-session-temporal.json")).unwrap();
+        let boundaries = boundaries();
+        let timeline = SessionTimeline::pi_root(&boundaries);
+        {
+            let state = session.state::<State>();
+            let mut state = state.borrow_mut();
+            state.boundaries = Some(boundaries);
+            state.sessions = Some(timeline);
+        }
+        let stream = super::super::marker_descriptor::sealed_stream(1024, |output| {
+            output
+                .write_all(b"invalid")
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+        session.supervisor_stream = Some(stream);
+        session.supervisor_stream_target = Some(super::super::ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        });
+        publish(&mut session, Some(2), &[]).unwrap();
+        assert!(session.supervisor_temporal_publication.is_none());
+        assert!(dir.join("agent-turns.json").is_file());
+        assert!(dir.join("operation-events.json").is_file());
+        drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

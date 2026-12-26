@@ -95,6 +95,23 @@ pub(crate) fn valid_supervisor_hook_counts(value: &serde_json::Value) -> bool {
     sum == observed
 }
 
+#[cfg(target_os = "linux")]
+fn attach_supervisor_temporal_publication(
+    record: &mut serde_json::Value,
+    publication: Option<&str>,
+) {
+    let Some(publication) = publication else {
+        return;
+    };
+    record["supervisor_temporal_publication"] = serde_json::json!(publication);
+    if crate::evidence::json_bytes(record).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
+        record
+            .as_object_mut()
+            .unwrap()
+            .remove("supervisor_temporal_publication");
+    }
+}
+
 pub(crate) type SupervisorObservations = (
     Vec<replay_marker::Marker>,
     Vec<SupervisorHookObservation>,
@@ -1017,6 +1034,8 @@ pub struct Session {
     #[cfg(target_os = "linux")]
     pub(crate) supervisor_stream_target: Option<ProcessIdentity>,
     #[cfg(target_os = "linux")]
+    supervisor_temporal_publication: Option<String>,
+    #[cfg(target_os = "linux")]
     boundary_handshake_incomplete: bool,
     #[cfg(target_os = "linux")]
     boundary_handshake_attempted: bool,
@@ -1395,6 +1414,8 @@ impl Session {
             supervisor_stream: None,
             #[cfg(target_os = "linux")]
             supervisor_stream_target: None,
+            #[cfg(target_os = "linux")]
+            supervisor_temporal_publication: None,
             #[cfg(target_os = "linux")]
             boundary_handshake_incomplete: false,
             #[cfg(target_os = "linux")]
@@ -1993,9 +2014,6 @@ impl Session {
         {
             measurement.accept_supervisor_observation(self.supervisor_observation.take());
         }
-        observe(write_json(&self.dir.join("run.json"), &measurement));
-        // The optional receipt is not duplicated into the aggregate summary.
-        measurement.supervisor_observation = None;
         if self.run_started {
             observe(write_json(
                 &self.dir.join("lifecycle.json"),
@@ -2011,6 +2029,18 @@ impl Session {
             measurement.steps,
             measurement.tool_calls,
         ));
+        let run_record = serde_json::to_value(&measurement)
+            .map(|mut record| {
+                #[cfg(target_os = "linux")]
+                attach_supervisor_temporal_publication(
+                    &mut record,
+                    self.supervisor_temporal_publication.as_deref(),
+                );
+                record
+            })
+            .map_err(|error| error.to_string());
+        observe(run_record.and_then(|record| write_json(&self.dir.join("run.json"), &record)));
+        measurement.supervisor_observation = None;
         observe(write_json(
             &self.dir.join("execution-window.json"),
             &self.execution_window_document(),
@@ -2142,42 +2172,48 @@ impl Session {
     ) -> Result<(), String> {
         supervisor_stream::header(output, target)?;
         for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
-            let mut matching = self
-                .stopped_collectors
-                .iter_mut()
-                .filter(|item| item.collector.name == *name);
-            let item = matching
-                .next()
-                .ok_or("supervisor collector did not settle")?;
-            if matching.next().is_some()
-                || !item.completion.capture_complete
-                || item.completion.guardian_cleanup_confirmed != Some(true)
-                || item.completion.error.is_some()
-            {
-                return Err("supervisor collector settlement unavailable".into());
-            }
-            let capture = &mut item.collector.captures[0];
-            capture.freeze()?;
-            let mut emit = |event: &SupervisorHookObservation| {
-                supervisor_stream::event(output, index as u8, event)
-            };
-            let totals = match *name {
-                "apparmor" => collectors::adapters::apparmor::supervisor_hook_stream(
-                    capture.reader()?,
-                    target,
-                    &mut emit,
-                )?,
-                "landlock" => {
-                    collectors::adapters::landlock::implementation::supervisor_hook_stream(
+            let result = (|| -> Result<(), String> {
+                let mut matching = self
+                    .stopped_collectors
+                    .iter_mut()
+                    .filter(|item| item.collector.name == *name);
+                let item = matching
+                    .next()
+                    .ok_or("supervisor collector did not settle")?;
+                if matching.next().is_some()
+                    || !item.completion.capture_complete
+                    || item.completion.guardian_cleanup_confirmed != Some(true)
+                    || item.completion.error.is_some()
+                {
+                    return Err("supervisor collector settlement unavailable".into());
+                }
+                let capture = &mut item.collector.captures[0];
+                capture.freeze()?;
+                let mut emit = |event: &SupervisorHookObservation| {
+                    supervisor_stream::event(output, index as u8, event)
+                };
+                let totals = match *name {
+                    "apparmor" => collectors::adapters::apparmor::supervisor_hook_stream(
                         capture.reader()?,
                         target,
                         &mut emit,
-                    )?
-                }
-                _ => unreachable!(),
-            };
-            capture.verify_stopped()?;
-            supervisor_stream::collector_end(output, index as u8, &totals)?;
+                    )?,
+                    "landlock" => {
+                        collectors::adapters::landlock::implementation::supervisor_hook_stream(
+                            capture.reader()?,
+                            target,
+                            &mut emit,
+                        )?
+                    }
+                    _ => unreachable!(),
+                };
+                capture.verify_stopped()?;
+                supervisor_stream::collector_end(output, index as u8, &totals)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                supervisor_stream::collector_unavailable(output, index as u8)?;
+            }
         }
         supervisor_stream::end(output)
     }
@@ -2371,6 +2407,11 @@ impl Session {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        attach_supervisor_temporal_publication(
+            &mut record,
+            self.supervisor_temporal_publication.as_deref(),
+        );
         write_json(&self.dir.join("run.json"), &record)?;
         if let Some(record) = record.as_object_mut() {
             record.remove("supervisor_observation");
@@ -3133,6 +3174,18 @@ mod tests {
         let mut invalid_event = event;
         invalid_event.hook_id = (MAX_SUPERVISOR_HOOK_KIND + 1) as u16;
         assert!(totals.observe(&invalid_event).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn optional_supervisor_publication_never_expands_run_past_limit() {
+        let mut run = serde_json::json!({"payload":"x".repeat(1024 * 1024 - 30)});
+        let original = run.clone();
+        attach_supervisor_temporal_publication(&mut run, Some("token"));
+        assert_eq!(run, original);
+        let mut small = serde_json::json!({});
+        attach_supervisor_temporal_publication(&mut small, Some("token"));
+        assert_eq!(small["supervisor_temporal_publication"], "token");
     }
 
     #[cfg(target_os = "linux")]
