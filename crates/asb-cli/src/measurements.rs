@@ -21,6 +21,13 @@ pub(crate) mod marker_descriptor;
 pub(crate) const MAX_SUPERVISOR_OBSERVATION_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_SUPERVISOR_HOOK_EVENTS: usize = 65_536;
 
+pub(crate) type SupervisorObservations = (
+    Vec<replay_marker::Marker>,
+    Vec<SupervisorHookObservation>,
+    &'static str,
+    &'static str,
+);
+
 /// Path-free observed hook interval, using boot-time task generations.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
