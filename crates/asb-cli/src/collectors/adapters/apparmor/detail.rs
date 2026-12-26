@@ -1577,6 +1577,54 @@ mod tests {
     }
 
     #[test]
+    fn report_reconciles_nonzero_and_truncated_exit_counts() {
+        let version = 19;
+        let inventory = super::super::hooks().unwrap();
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-exit-receipts-")
+                .unwrap();
+        let mut bytes = receipt_test_stream(version);
+        bytes.truncate(bytes.len() - (32 + 104));
+        for index in 0..=65_536u32 {
+            let mut exit = [0u8; 40];
+            exit[0..4].copy_from_slice(&12u32.to_le_bytes());
+            exit[4..8].copy_from_slice(&(index + 1).to_le_bytes());
+            for (offset, value) in [
+                (8, 3u64),
+                (16, 30_000_000),
+                (24, 30_000_000),
+                (32, 40_000_000),
+            ] {
+                exit[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend(versioned_frame(version, 6, u64::from(index) + 85, &exit));
+        }
+        let mut terminal = [0u8; 104];
+        terminal[40] = 1;
+        bytes.extend(versioned_frame(version, 3, 65_622, &terminal));
+        std::fs::write(root.join("apparmor.stdout"), &bytes).unwrap();
+        let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+        let stream = protocol::decode_reader(&bytes[..]).unwrap();
+        assert_eq!(stream.total_exits, 65_537);
+        assert_eq!(stream.exits.len(), 65_536);
+        assert_eq!(stream.lifecycle.label(), "unavailable-identity-bound");
+        let mut analysis = receipt_test_analysis(version, &inventory, &published.manifest);
+        analysis["coverage"]["task_exit_records"] = json!(stream.total_exits);
+        analysis["coverage"]["task_exit_records_retained"] = json!(stream.exits.len());
+        analysis["coverage"]["task_lifecycle_consistency"] = json!(stream.lifecycle.label());
+        let verify = |value: &Value| {
+            verify_report_with_analysis(&root, &published.manifest, &inventory, Some(value))
+        };
+        verify(&analysis).unwrap();
+        analysis["coverage"]["task_exit_records_retained"] = json!(stream.total_exits);
+        assert!(verify(&analysis).is_err());
+        analysis["coverage"]["task_exit_records_retained"] = json!(stream.exits.len());
+        analysis["coverage"]["task_exit_records"] = json!(stream.exits.len());
+        assert!(verify(&analysis).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn turn_observations_reconcile_full_raw_counts_and_unavailable_attribution() {
         let inventory = super::super::hooks().unwrap();
         let mut bytes = versioned_frame(7, 1, 1, &[]);

@@ -255,12 +255,11 @@ impl LifecycleCheck {
     }
 
     fn parent_fork(&mut self, fork: &Fork) {
-        if let Some(task) = self.tasks.get(&fork.parent_tid) {
-            if task.birth == fork.parent_start_boottime_ns.unwrap()
-                && task.exit_ns.is_some_and(|end| fork.fork_ns >= end)
-            {
-                self.contradictory = true;
-            }
+        if let Some(task) = self.tasks.get(&fork.parent_tid)
+            && task.birth == fork.parent_start_boottime_ns.unwrap()
+            && task.exit_ns.is_some_and(|end| fork.fork_ns >= end)
+        {
+            self.contradictory = true;
         }
     }
 
@@ -268,12 +267,11 @@ impl LifecycleCheck {
         if event.pid == event.tid && event.process_start_boottime_ns != event.start_boottime_ns {
             self.contradictory = true;
         }
-        if let Some(task) = self.tasks.get(&event.tid) {
-            if task.birth == event.start_boottime_ns.unwrap()
-                && task.exit_ns.is_some_and(|end| event.exit_ns >= end)
-            {
-                self.contradictory = true;
-            }
+        if let Some(task) = self.tasks.get(&event.tid)
+            && task.birth == event.start_boottime_ns.unwrap()
+            && task.exit_ns.is_some_and(|end| event.exit_ns >= end)
+        {
+            self.contradictory = true;
         }
         self.task(
             event.tid,
