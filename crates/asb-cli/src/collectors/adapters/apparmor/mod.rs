@@ -597,15 +597,19 @@ impl CollectorAdapter for AppArmorCollector {
         use crate::collectors::{
             self, StandaloneFeature, StandaloneRemediation, StandaloneSetupAction,
         };
+        let lsm = collectors::standalone_lsm("apparmor");
+        let lsm_observation =
+            collectors::lsm_config_observation_for_failure(&lsm, "CONFIG_SECURITY_APPARMOR");
         let mut features = vec![
             StandaloneFeature {
                 name: "AppArmor LSM",
-                result: collectors::standalone_lsm("apparmor"),
+                result: lsm,
                 description: "Active AppArmor security module",
                 remediation: Some(StandaloneRemediation {
                     description: "Consult the host administrator: enabling AppArmor may require a kernel with AppArmor support and a boot configuration change followed by a reboot.",
                     action: None,
                     advice: collectors::lsm_inspection_advice(),
+                    observation: lsm_observation,
                     requires_privilege: true,
                     persistent: true,
                 }),
@@ -618,6 +622,7 @@ impl CollectorAdapter for AppArmorCollector {
                     description: "Ensure sysfs is mounted and use a kernel exposing vmlinux BTF; changing the kernel may require a reboot.",
                     action: None,
                     advice: collectors::btf_inspection_advice(),
+                    observation: None,
                     requires_privilege: true,
                     persistent: true,
                 }),
@@ -635,6 +640,7 @@ impl CollectorAdapter for AppArmorCollector {
                     description: "Install or update the project-local helper in the selected ASB project.",
                     action: Some(StandaloneSetupAction::InstallTool("apparmor-core")),
                     advice: Vec::new(),
+                    observation: None,
                     requires_privilege: false,
                     persistent: true,
                 }),
@@ -655,6 +661,7 @@ impl CollectorAdapter for AppArmorCollector {
                     },
                     action: None,
                     advice: Vec::new(),
+                    observation: None,
                     requires_privilege: true,
                     persistent: true,
                 }),
@@ -670,6 +677,7 @@ impl CollectorAdapter for AppArmorCollector {
                     description: "Inspect the installed profile and host policy before loading it; complain mode can weaken confinement. See docs/APPARMOR_ANALYSIS.md.",
                     action: None,
                     advice: Vec::new(),
+                    observation: None,
                     requires_privilege: true,
                     persistent: true,
                 }),
