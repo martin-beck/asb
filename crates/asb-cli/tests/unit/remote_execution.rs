@@ -214,7 +214,7 @@ closed()
             completed_grade: None,
             settlement: None,
             artifacts: self.0.join("attempt"),
-            supervisor_diagnostic_writer: None,
+            supervisor_diagnostic: None,
             #[cfg(target_os = "linux")]
             supervisor_collector: None,
         }
@@ -666,27 +666,20 @@ fn malformed_optional_supervisor_event_does_not_abort_execution() {
             )
             .is_ok()
     );
-    session
-        .supervisor_diagnostic_writer
-        .take()
-        .unwrap()
-        .join()
-        .unwrap();
-    let diagnostic: Value = serde_json::from_slice(
-        &fs::read(
-            session
-                .artifacts
-                .join("supervisor-collector-settlement.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(diagnostic["status"], "unavailable-malformed-event");
-    assert_eq!(diagnostic["causal_attribution"], false);
+    assert_eq!(
+        session.supervisor_diagnostic,
+        Some("unavailable-malformed-event")
+    );
+    assert!(
+        !session
+            .artifacts
+            .join("supervisor-collector-settlement.json")
+            .exists()
+    );
 }
 
 #[test]
-fn optional_supervisor_diagnostic_write_failure_does_not_abort() {
+fn optional_supervisor_diagnostic_needs_no_writable_artifact() {
     let fixture = Fixture::new();
     let mut session = fixture.session(
         &[
@@ -728,6 +721,16 @@ fn optional_supervisor_diagnostic_write_failure_does_not_abort() {
                 fixture.prepared()
             )
             .is_ok()
+    );
+    assert_eq!(
+        session.supervisor_diagnostic,
+        Some("unavailable-malformed-event")
+    );
+    assert!(
+        !session
+            .artifacts
+            .join("supervisor-collector-settlement.json")
+            .exists()
     );
 }
 
@@ -785,14 +788,52 @@ fn contended_optional_diagnostic_does_not_delay_or_abort_execution() {
             .is_ok()
     );
     assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        session.supervisor_diagnostic,
+        Some("unavailable-malformed-event")
+    );
+    let path = session.artifacts.join(name);
+    session.cancel().unwrap();
+    drop(session);
     drop(lock);
-    session
-        .supervisor_diagnostic_writer
-        .take()
-        .unwrap()
-        .join()
-        .unwrap();
-    assert!(session.artifacts.join(name).is_file());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!path.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn contended_optional_diagnostic_settlement_stays_in_memory_after_finalization() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(&[], "stopped-preserved");
+    fs::create_dir_all(&session.artifacts).unwrap();
+    let name = "supervisor-collector-settlement.json";
+    let path = session.artifacts.join(name);
+    let existing = b"existing evidence must remain unchanged";
+    fs::write(&path, existing).unwrap();
+    let key = format!("{:x}", Sha256::digest(name.as_bytes()));
+    let lock = crate::output_lock::OutputLock::acquire(
+        &session.artifacts.join(format!(".asb-evidence-{key}.lock")),
+        "fixture publisher owns this destination",
+    )
+    .unwrap();
+    session.supervisor_diagnostic("unavailable-malformed-event");
+    assert_eq!(
+        session.supervisor_diagnostic,
+        Some("unavailable-malformed-event")
+    );
+    session.supervisor_collector = Some(super::tests::supervisor_fixture(
+        "import sys; sys.stdin.buffer.read()",
+    ));
+    let started = Instant::now();
+    session.settle_supervisor_collector(started + Duration::from_secs(8));
+    assert_eq!(session.supervisor_diagnostic, Some("settled-unqualified"));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(fs::read(&path).unwrap(), existing);
+    session.cancel().unwrap();
+    drop(session);
+    drop(lock);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(fs::read(&path).unwrap(), existing);
 }
 
 #[cfg(target_os = "linux")]
@@ -1661,26 +1702,16 @@ fn protocol_errors_preserve_original_reason_and_cancel_instead_of_grading() {
         #[cfg(target_os = "linux")]
         {
             assert!(session.supervisor_collector.is_none());
-            session
-                .supervisor_diagnostic_writer
-                .take()
-                .unwrap()
-                .join()
-                .unwrap();
-            let receipt: Value = serde_json::from_slice(
-                &fs::read(
-                    session
-                        .artifacts
-                        .join("supervisor-collector-settlement.json"),
-                )
-                .unwrap(),
-            )
-            .unwrap();
             assert!(matches!(
-                receipt["status"].as_str(),
+                session.supervisor_diagnostic,
                 Some("settled-unqualified" | "unavailable-settlement-timeout")
             ));
-            assert_eq!(receipt["causal_attribution"], false);
+            assert!(
+                !session
+                    .artifacts
+                    .join("supervisor-collector-settlement.json")
+                    .exists()
+            );
         }
         assert_eq!(fixture.operations(), ["agent", "cancel"]);
         assert!(session.completed_grade.is_none());
