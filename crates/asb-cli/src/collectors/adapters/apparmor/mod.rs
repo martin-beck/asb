@@ -14,15 +14,7 @@ mod protocol;
 pub(crate) fn supervisor_marker_observations(
     reader: impl std::io::Read,
     target: measurements::ProcessIdentity,
-) -> Result<
-    (
-        Vec<measurements::replay_marker::Marker>,
-        Vec<measurements::SupervisorHookObservation>,
-        &'static str,
-        &'static str,
-    ),
-    String,
-> {
+) -> Result<measurements::SupervisorObservations, String> {
     let mut events = Vec::new();
     let stream = protocol::decode_reader_events_with_losses(reader, true, |event| {
         if events.len() >= measurements::MAX_SUPERVISOR_HOOK_EVENTS {

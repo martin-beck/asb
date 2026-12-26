@@ -32,15 +32,7 @@ mod report;
 pub(crate) fn supervisor_marker_observations(
     reader: impl std::io::Read,
     target: measurements::ProcessIdentity,
-) -> Result<
-    (
-        Vec<measurements::replay_marker::Marker>,
-        Vec<measurements::SupervisorHookObservation>,
-        &'static str,
-        &'static str,
-    ),
-    String,
-> {
+) -> Result<measurements::SupervisorObservations, String> {
     let mut markers = Vec::new();
     let mut events = Vec::new();
     let stream = core_protocol::visit_with_marker_observations(
