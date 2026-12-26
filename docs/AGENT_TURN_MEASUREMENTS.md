@@ -153,6 +153,15 @@ are not retained in published operation evidence. Missing or duplicate IDs
 remain unassigned; identity correspondence does not prove that a replay-time
 provider response caused the tool execution or identify collector events.
 
+For native snapshot replay, the optional private broker observation can also
+link a replay ordinal to a semantic tool result by unique keyed call identity.
+It is available in both isolated controller custody and in-guest custody, when
+the native broker settles and its bounded receipt is complete. This is only an
+identity correspondence, not a process-generation witness: it does not join the
+snapshot supervisor or a collector event to an agent turn. Missing or invalid
+receipts remain unavailable; controller-custody support does not establish full
+replay, callback, descendant, or collector coverage.
+
 The registered semantic hierarchy is deliberately small and extensible only
 by an explicit schema change: `agent.turn`, `model.response`, `tool.call`,
 filesystem read/write, process execution, network request, source-control,
