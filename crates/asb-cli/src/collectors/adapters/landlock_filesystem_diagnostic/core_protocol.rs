@@ -1708,10 +1708,27 @@ mod tests {
         };
         let mut attached = bytes.clone();
         attached[HEADER_BYTES + 4..HEADER_BYTES + 8].copy_from_slice(&1u32.to_le_bytes());
-        let (markers, _events, quality) =
+        let (markers, _events, quality, hook_quality) =
             super::super::supervisor_marker_observations(&attached[..], target).unwrap();
         assert_eq!(markers.len(), 2);
         assert_eq!(quality, "unqualified-live-attach");
+        assert_eq!(hook_quality, "unqualified-live-attach");
+        for index in 0..5 {
+            let mut lost = attached.clone();
+            let body = final_offset + 2 * (HEADER_BYTES + 80) + HEADER_BYTES;
+            lost[body + index * 8] = 1;
+            let (_, _, marker_quality, hook_quality) =
+                super::super::supervisor_marker_observations(&lost[..], target).unwrap();
+            assert_eq!(hook_quality, "unavailable-recorded-loss");
+            assert_eq!(
+                marker_quality,
+                if index == 1 || index == 2 {
+                    "unqualified-live-attach"
+                } else {
+                    "unavailable-recorded-loss"
+                }
+            );
+        }
         assert!(
             super::super::supervisor_marker_observations(
                 &attached[..],

@@ -19,6 +19,7 @@ pub(crate) fn supervisor_marker_observations(
         Vec<measurements::replay_marker::Marker>,
         Vec<measurements::SupervisorHookObservation>,
         &'static str,
+        &'static str,
     ),
     String,
 > {
@@ -52,7 +53,17 @@ pub(crate) fn supervisor_marker_observations(
     }) {
         return Err("supervisor AppArmor capture target mismatch".into());
     }
-    Ok((stream.replay_markers, events, stream.replay_marker_status))
+    let hook_quality = if stream.losses.iter().any(|count| *count != 0) {
+        "unavailable-recorded-loss"
+    } else {
+        "unqualified-live-attach"
+    };
+    Ok((
+        stream.replay_markers,
+        events,
+        stream.replay_marker_status,
+        hook_quality,
+    ))
 }
 
 #[cfg(test)]

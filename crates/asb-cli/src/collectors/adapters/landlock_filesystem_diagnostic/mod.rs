@@ -37,6 +37,7 @@ pub(crate) fn supervisor_marker_observations(
         Vec<measurements::replay_marker::Marker>,
         Vec<measurements::SupervisorHookObservation>,
         &'static str,
+        &'static str,
     ),
     String,
 > {
@@ -83,7 +84,18 @@ pub(crate) fn supervisor_marker_observations(
     }) {
         return Err("supervisor Landlock capture target mismatch".into());
     }
-    Ok((markers, events, stream.replay_marker_status))
+    let integrity = &stream.integrity;
+    let hook_quality = if integrity.ring_buffer_drops != 0
+        || integrity.correlation_overflows != 0
+        || integrity.unmatched_entries != 0
+        || integrity.lifecycle_gaps != 0
+        || integrity.reader_truncations != 0
+    {
+        "unavailable-recorded-loss"
+    } else {
+        "unqualified-live-attach"
+    };
+    Ok((markers, events, stream.replay_marker_status, hook_quality))
 }
 
 #[cfg(test)]

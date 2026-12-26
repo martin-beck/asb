@@ -361,12 +361,65 @@ impl RunMeasurement<'_> {
         // Sweep checkpoint recovery has a 1 MiB run-record limit. Optional
         // evidence must never make an otherwise valid run exceed that limit.
         self.supervisor_observation = observation;
-        if self.supervisor_observation.is_some()
-            && crate::evidence::json_bytes(self).map_or(true, |bytes| bytes.len() > 1024 * 1024)
-        {
-            self.supervisor_observation = None;
+        for name in ["apparmor", "landlock"] {
+            if self.supervisor_observation.is_none()
+                || crate::evidence::json_bytes(self).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
+            {
+                return;
+            }
+            if let Some(item) = self
+                .supervisor_observation
+                .as_mut()
+                .and_then(|value| value.get_mut("collectors"))
+                .and_then(|value| value.get_mut(name))
+            {
+                *item =
+                    serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"});
+            }
+        }
+        if crate::evidence::json_bytes(self).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
+            self.supervisor_observation = Some(
+                serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"}),
+            );
+            if crate::evidence::json_bytes(self).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
+                self.supervisor_observation = None;
+            }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn bound_supervisor_transport(mut value: serde_json::Value) -> serde_json::Value {
+    for name in ["apparmor", "landlock"] {
+        if serde_json::to_vec(&value)
+            .is_ok_and(|bytes| bytes.len() <= MAX_SUPERVISOR_OBSERVATION_BYTES)
+        {
+            return value;
+        }
+        if let Some(item) = value
+            .get_mut("collectors")
+            .and_then(|items| items.get_mut(name))
+        {
+            *item = serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"});
+        }
+    }
+    value
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn supervisor_transport_overflow_preserves_other_collector_and_reason() {
+    let value = serde_json::json!({"schema_version":2,"collectors":{
+        "apparmor":{"events":"x".repeat(MAX_SUPERVISOR_OBSERVATION_BYTES)},
+        "landlock":{"status":"observed"}
+    }});
+    let bounded = bound_supervisor_transport(value);
+    assert_eq!(
+        bounded["collectors"]["apparmor"]["reason"],
+        "observation-size-limit"
+    );
+    assert_eq!(bounded["collectors"]["landlock"]["status"], "observed");
+    assert!(serde_json::to_vec(&bounded).unwrap().len() <= MAX_SUPERVISOR_OBSERVATION_BYTES);
 }
 
 #[derive(Serialize)]
@@ -1925,7 +1978,7 @@ impl Session {
                 }
                 let capture = &mut item.collector.captures[0];
                 capture.freeze()?;
-                let (markers, events, status) = match name {
+                let (markers, events, status, hook_quality) = match name {
                     "apparmor" => collectors::adapters::apparmor::supervisor_marker_observations(capture.reader()?, target)?,
                     "landlock" => collectors::adapters::landlock::implementation::supervisor_marker_observations(capture.reader()?, target)?,
                     _ => unreachable!(),
@@ -1935,12 +1988,20 @@ impl Session {
                 }
                 capture.verify_stopped()?;
                 Ok(
-                    serde_json::json!({"status":"observed", "quality":status, "markers":markers, "events":events}),
+                    serde_json::json!({"status":"observed", "quality":status, "hook_quality":hook_quality, "markers":markers, "events":events}),
                 )
             })();
             results.insert(
                 name.into(),
-                result.unwrap_or_else(|_| serde_json::json!({"status":"unavailable"})),
+                result.unwrap_or_else(|error| {
+                    if error == "supervisor hook observation limit exceeded"
+                        || error == "supervisor marker observation limit exceeded"
+                    {
+                        serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"})
+                    } else {
+                        serde_json::json!({"status":"unavailable"})
+                    }
+                }),
             );
         }
         serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified","target":target,"collectors":results})
@@ -2107,12 +2168,32 @@ impl Session {
         #[cfg(target_os = "linux")]
         if let Some(observation) = self.supervisor_observation.take() {
             record["supervisor_observation"] = observation;
+            for name in ["apparmor", "landlock"] {
+                if crate::evidence::json_bytes(&record)
+                    .is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
+                {
+                    break;
+                }
+                if let Some(item) = record
+                    .get_mut("supervisor_observation")
+                    .and_then(|value| value.get_mut("collectors"))
+                    .and_then(|value| value.get_mut(name))
+                {
+                    *item = serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"});
+                }
+            }
             if crate::evidence::json_bytes(&record).map_or(true, |bytes| bytes.len() > 1024 * 1024)
             {
-                record
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("supervisor_observation");
+                record["supervisor_observation"] =
+                    serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"});
+                if crate::evidence::json_bytes(&record)
+                    .map_or(true, |bytes| bytes.len() > 1024 * 1024)
+                {
+                    record
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("supervisor_observation");
+                }
             }
         }
         write_json(&self.dir.join("run.json"), &record)?;
@@ -4091,7 +4172,18 @@ mod tests {
         bounded_run.accept_supervisor_observation(Some(
             serde_json::json!({"oversize": "x".repeat(1024 * 1024)}),
         ));
-        assert!(bounded_run.supervisor_observation.is_none());
+        assert_eq!(
+            bounded_run.supervisor_observation.as_ref().unwrap()["reason"],
+            "observation-size-limit"
+        );
+        let mut bounded_run = run.clone();
+        bounded_run.accept_supervisor_observation(Some(serde_json::json!({"schema_version":2,"collectors":{"apparmor":{"events":"x".repeat(1024 * 1024)},"landlock":{"status":"observed"}}})));
+        let bounded = bounded_run.supervisor_observation.as_ref().unwrap();
+        assert_eq!(
+            bounded["collectors"]["apparmor"]["reason"],
+            "observation-size-limit"
+        );
+        assert_eq!(bounded["collectors"]["landlock"]["status"], "observed");
         assert!(crate::evidence::json_bytes(&bounded_run).is_ok());
         session
             .event(collectors::LifecycleEvent::RunFinishing)

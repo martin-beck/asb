@@ -110,32 +110,44 @@ fn valid_supervisor_observation(
             let Some(item) = collectors.get(*name).and_then(Value::as_object) else {
                 return false;
             };
-            if item.len() == 1 && item.get("status") == Some(&json!("unavailable")) {
-                return true;
+            if item.get("status") == Some(&json!("unavailable")) {
+                return item.len() == 1
+                    || (item.len() == 2
+                        && item.get("reason") == Some(&json!("observation-size-limit")));
             }
             let quality = item.get("quality").and_then(Value::as_str);
-            item.len() == if version == Some(2) { 4 } else { 3 }
+            let mut sequences = std::collections::BTreeSet::new();
+            item.len() == if version == Some(2) { 5 } else { 3 }
                 && item.get("status") == Some(&json!("observed"))
                 && (version == Some(1)
-                    || item
-                        .get("events")
-                        .and_then(Value::as_array)
-                        .is_some_and(|events| {
-                            if events.len() > crate::measurements::MAX_SUPERVISOR_HOOK_EVENTS {
-                                return false;
-                            }
-                            let mut previous = 0;
-                            events.iter().all(|value| {
-                                serde_json::from_value::<
-                                    crate::measurements::SupervisorHookObservation,
-                                >(value.clone())
-                                .is_ok_and(|event| {
-                                    let ordered = event.sequence > previous;
-                                    previous = event.sequence;
-                                    ordered && event.valid()
+                    || (item
+                        .get("hook_quality")
+                        .and_then(Value::as_str)
+                        .is_some_and(|quality| {
+                            matches!(
+                                quality,
+                                "unavailable-recorded-loss" | "unqualified-live-attach"
+                            )
+                        })
+                        && item
+                            .get("events")
+                            .and_then(Value::as_array)
+                            .is_some_and(|events| {
+                                if events.len() > crate::measurements::MAX_SUPERVISOR_HOOK_EVENTS {
+                                    return false;
+                                }
+                                let mut previous = 0;
+                                events.iter().all(|value| {
+                                    serde_json::from_value::<
+                                        crate::measurements::SupervisorHookObservation,
+                                    >(value.clone())
+                                    .is_ok_and(|event| {
+                                        let ordered = event.sequence > previous;
+                                        previous = event.sequence;
+                                        ordered && event.valid() && sequences.insert(event.sequence)
+                                    })
                                 })
-                            })
-                        }))
+                            })))
                 && item
                     .get("markers")
                     .and_then(Value::as_array)
@@ -157,6 +169,7 @@ fn valid_supervisor_observation(
                                 let ordered = marker.sequence > previous;
                                 previous = marker.sequence;
                                 ordered
+                                    && sequences.insert(marker.sequence)
                                     && marker.pid == expected.pid
                                     && marker.tid > 0
                                     && marker.generation > 0
@@ -2714,6 +2727,12 @@ impl Session {
             self.settle_supervisor_collector(Instant::now() + SUPERVISOR_SETTLEMENT_BUDGET);
         }
         #[cfg(target_os = "linux")]
+        if self.supervisor_observation.is_none()
+            && let Some(status) = self.supervisor_diagnostic
+        {
+            self.supervisor_observation = Some(json!({"status":"unavailable", "reason":status}));
+        }
+        #[cfg(target_os = "linux")]
         if let (Some(observation), Some(session)) = (
             self.supervisor_observation.take(),
             context.measurements.as_deref_mut(),
@@ -3464,7 +3483,7 @@ mod tests {
             start_time_ticks: 100,
         };
         let event = serde_json::json!({"sequence":5,"pid":42,"tid":42,"generation":10,"leader_generation":10,"hook_id":1,"entry_ns":20,"exit_ns":21});
-        let good = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified","target":target,"collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach","markers":[],"events":[event.clone()]},"landlock":{"status":"unavailable"}}});
+        let good = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified","target":target,"collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach","markers":[],"events":[event.clone()]},"landlock":{"status":"unavailable"}}});
         assert!(super::valid_supervisor_observation(&good, target));
         let mut bad = good.clone();
         bad["collectors"]["apparmor"]["events"][0]["path"] = serde_json::json!("private");
@@ -3474,6 +3493,10 @@ mod tests {
         assert!(!super::valid_supervisor_observation(&bad, target));
         bad = good.clone();
         bad["collectors"]["apparmor"]["events"] = serde_json::json!([event.clone(), event]);
+        assert!(!super::valid_supervisor_observation(&bad, target));
+        bad = good.clone();
+        bad["collectors"]["apparmor"]["quality"] = serde_json::json!("unavailable-recorded-loss");
+        bad["collectors"]["apparmor"]["markers"] = serde_json::json!([{"sequence":5,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":7,"phase":1,"generation":10,"leader_generation":10,"monotonic_ns":11,"pid":42,"tid":42}]);
         assert!(!super::valid_supervisor_observation(&bad, target));
     }
 

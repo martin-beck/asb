@@ -1875,7 +1875,9 @@ fn attach(
             .is_some()
         {
             use std::os::fd::AsFd;
-            let observation = session.supervisor_marker_observations(identities[index]);
+            let observation = crate::measurements::bound_supervisor_transport(
+                session.supervisor_marker_observations(identities[index]),
+            );
             let sent = serde_json::to_vec(&observation).ok().is_some_and(|bytes| {
                 crate::measurements::marker_descriptor::sealed_snapshot(
                     &bytes,
