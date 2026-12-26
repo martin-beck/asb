@@ -245,6 +245,7 @@ pub(crate) struct ReportVerification {
     pub raw_capture_bound: bool,
     pub turn_clock_reconciled: bool,
     pub integrity_losses: Option<IntegrityLosses>,
+    pub lifecycle_reconciliation: Option<&'static str>,
     pub captured_events: Option<u64>,
     pub candidate_events: Option<u64>,
 }
@@ -343,6 +344,7 @@ pub(crate) fn verify_report_details_and_qualification(
             raw_capture_bound: false,
             turn_clock_reconciled: false,
             integrity_losses: None,
+            lifecycle_reconciliation: None,
             captured_events: None,
             candidate_events: None,
         });
@@ -464,6 +466,27 @@ pub(crate) fn verify_report_details_and_qualification(
     if analysis["captured_hook_events"].as_u64() != Some(stream.event_count as u64) {
         return Err("Landlock raw capture event count differs from analysis".into());
     }
+    match (
+        stream.lifecycle,
+        analysis["coverage"].get("lifecycle_records"),
+    ) {
+        (Some(counts), Some(record))
+            if record
+                == &json!({
+                    "forks": counts.forks, "exits": counts.exits, "complete_ancestry": false
+                }) => {}
+        (None, None) => {}
+        _ => return Err("Landlock lifecycle coverage differs from raw capture".into()),
+    }
+    if analysis["coverage"].get("lifecycle_reconciliation")
+        != stream
+            .lifecycle_reconciliation
+            .map(|status| json!(status))
+            .as_ref()
+    {
+        return Err("Landlock lifecycle reconciliation status differs from raw capture".into());
+    }
+    verify_lifecycle_completeness(&analysis["coverage"], stream.lifecycle_reconciliation)?;
     if match pages.as_mut() {
         Some(cursor) => cursor.next()?.is_some(),
         None => inline.next().is_some(),
@@ -633,6 +656,7 @@ pub(crate) fn verify_report_details_and_qualification(
             raw_capture_bound: analysis.get("raw_capture_sha256").is_some(),
             turn_clock_reconciled: false,
             integrity_losses: Some(integrity_losses),
+            lifecycle_reconciliation: stream.lifecycle_reconciliation,
             captured_events: Some(stream.event_count as u64),
             candidate_events: Some(derived_event_count as u64),
         });
@@ -692,6 +716,7 @@ pub(crate) fn verify_report_details_and_qualification(
             raw_capture_bound: analysis.get("raw_capture_sha256").is_some(),
             turn_clock_reconciled: false,
             integrity_losses: Some(integrity_losses),
+            lifecycle_reconciliation: stream.lifecycle_reconciliation,
             captured_events: Some(stream.event_count as u64),
             candidate_events: Some(derived_event_count as u64),
         })
@@ -912,6 +937,7 @@ pub(crate) fn verify_report_details_and_qualification(
                 raw_capture_bound: analysis.get("raw_capture_sha256").is_some(),
                 turn_clock_reconciled: true,
                 integrity_losses: Some(integrity_losses),
+                lifecycle_reconciliation: stream.lifecycle_reconciliation,
                 captured_events: Some(stream.event_count as u64),
                 candidate_events: Some(derived_event_count as u64),
             });
@@ -987,9 +1013,30 @@ pub(crate) fn verify_report_details_and_qualification(
         raw_capture_bound: analysis.get("raw_capture_sha256").is_some(),
         turn_clock_reconciled: true,
         integrity_losses: Some(integrity_losses),
+        lifecycle_reconciliation: stream.lifecycle_reconciliation,
         captured_events: Some(stream.event_count as u64),
         candidate_events: Some(derived_event_count as u64),
     })
+}
+
+fn verify_lifecycle_completeness(
+    coverage: &Value,
+    reconciliation: Option<&str>,
+) -> Result<(), String> {
+    if matches!(
+        reconciliation,
+        Some(
+            "unavailable-identity-limit" | "unavailable-recorded-loss" | "unqualified-live-attach"
+        )
+    ) && (coverage["complete_for_declared_surface"] == true
+        || coverage["complete_for_available_surface"] == true)
+    {
+        return Err(
+            "Landlock coverage cannot be complete when lifecycle reconciliation is unavailable"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn verify_terminal_ring_poll(coverage: &Value, outcome: Option<bool>) -> Result<(), String> {
@@ -1004,6 +1051,26 @@ fn verify_terminal_ring_poll(coverage: &Value, outcome: Option<bool>) -> Result<
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn incomplete_lifecycle_cannot_claim_complete_coverage() {
+        let incomplete =
+            json!({"complete_for_declared_surface":false,"complete_for_available_surface":false});
+        let complete =
+            json!({"complete_for_declared_surface":true,"complete_for_available_surface":true});
+        for status in [
+            "unavailable-identity-limit",
+            "unavailable-recorded-loss",
+            "unqualified-live-attach",
+        ] {
+            assert!(verify_lifecycle_completeness(&incomplete, Some(status)).is_ok());
+            assert!(verify_lifecycle_completeness(&complete, Some(status)).is_err());
+        }
+        assert!(verify_lifecycle_completeness(&complete, None).is_ok());
+        assert!(
+            verify_lifecycle_completeness(&complete, Some("no-contradiction-observed")).is_ok()
+        );
+    }
 
     fn assert_coverage_reconciles(root: &Path, analysis: &Value, document: &Value) {
         let mut complete = document.clone();

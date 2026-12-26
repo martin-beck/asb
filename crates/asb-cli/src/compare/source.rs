@@ -2568,6 +2568,7 @@ pub(super) fn load_collectors_with_hook(
             serde_json::json!({"status":status,"classification_complete":verification.classification_complete,
                 "classification_reconciled":verification.classification_reconciled,
                 "raw_capture_bound":verification.raw_capture_bound,"turn_clock_reconciled":verification.turn_clock_reconciled,
+                "lifecycle_reconciliation":verification.lifecycle_reconciliation,
                 "integrity_losses":verification.integrity_losses}),
         );
         documents.insert(
@@ -2577,6 +2578,7 @@ pub(super) fn load_collectors_with_hook(
                 "classification_complete":verification.classification_complete,
                 "raw_capture_bound":if status == "raw-capture-unavailable" {None} else {Some(verification.raw_capture_bound)},
                 "integrity_losses":verification.integrity_losses,
+                "lifecycle_reconciliation":verification.lifecycle_reconciliation,
                 "count_scope":if status == "raw-capture-unavailable" || !verification.classification_complete {"unknown"} else {"classified-candidate-subset"},
                 "recorded_status":analysis["coverage"]["status"],
                 "retained_capture_reconciliation":status}),

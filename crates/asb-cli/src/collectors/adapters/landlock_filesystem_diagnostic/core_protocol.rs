@@ -20,10 +20,13 @@ const GENERATION_VERSION: u16 = 2;
 const PROCESS_GENERATION_VERSION: u16 = 3;
 const DRAIN_OUTCOME_VERSION: u16 = 4;
 const TARGET_RECEIPT_VERSION: u16 = 5;
+const LIFECYCLE_VERSION: u16 = 6;
+const LIFECYCLE_BYTES: usize = 80;
 const HEADER_BYTES: usize = 32;
 // Keep decoded event storage bounded independently of the 64 MiB wire limit.
 // This accommodates paged evidence beyond the former 65,536-event limit.
 const MAX_EVENTS: usize = 100_000;
+const MAX_LIFECYCLE_IDENTITIES: usize = 100_000;
 pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
 const EVENT_BYTES: usize = 80;
 const GENERATION_EVENT_BYTES: usize = 88;
@@ -65,6 +68,221 @@ pub(super) enum FrameKind {
     Event,
     Final,
     HookReceipt,
+    Lifecycle,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LifecycleKind {
+    Fork,
+    Exit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LifecycleEvent {
+    pub sequence: u64,
+    pub kind: LifecycleKind,
+    pub parent_tgid: u32,
+    pub parent_tid: u32,
+    pub child_tgid: u32,
+    pub child_tid: u32,
+    pub parent_start_ticks: u64,
+    pub child_start_ticks: u64,
+    pub parent_generation: u64,
+    pub child_generation: u64,
+    pub parent_process_generation: u64,
+    pub child_process_generation: u64,
+    pub timestamp_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct LifecycleCounts {
+    pub forks: usize,
+    pub exits: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LifecycleIdentity {
+    tgid: u32,
+    ticks: u64,
+    generation: u64,
+    process_generation: u64,
+}
+
+#[derive(Default)]
+struct LifecycleReconciler {
+    tasks: BTreeMap<u32, (LifecycleIdentity, bool, u64)>,
+}
+
+fn validate_lifecycle_ticks(event: &LifecycleEvent, target: TargetReceipt) -> Result<(), String> {
+    let ticks_match = |generation: u64, ticks: u64| {
+        u128::from(generation) * u128::from(target.ticks_per_second) / 1_000_000_000
+            == u128::from(ticks)
+    };
+    if !ticks_match(event.child_generation, event.child_start_ticks)
+        || (event.kind == LifecycleKind::Fork
+            && !ticks_match(event.parent_generation, event.parent_start_ticks))
+    {
+        return Err("Landlock lifecycle generation and start ticks conflict".into());
+    }
+    Ok(())
+}
+
+impl LifecycleReconciler {
+    fn observe(
+        &mut self,
+        event: &LifecycleEvent,
+        target: Option<TargetReceipt>,
+    ) -> Result<(), String> {
+        let target = target.ok_or("lifecycle record lacks a target receipt")?;
+        validate_lifecycle_ticks(event, target)?;
+        let child = LifecycleIdentity {
+            tgid: event.child_tgid,
+            ticks: event.child_start_ticks,
+            generation: event.child_generation,
+            process_generation: event.child_process_generation,
+        };
+        match event.kind {
+            LifecycleKind::Fork => {
+                let parent = LifecycleIdentity {
+                    tgid: event.parent_tgid,
+                    ticks: event.parent_start_ticks,
+                    generation: event.parent_generation,
+                    process_generation: event.parent_process_generation,
+                };
+                if let Some((known, alive, started)) = self.tasks.get(&event.parent_tid) {
+                    if *known != parent || !alive || event.timestamp_ns < *started {
+                        return Err(
+                            "Landlock fork parent lifecycle identity or ordering conflicts".into(),
+                        );
+                    }
+                } else if event.parent_tid == target.pid {
+                    if parent.tgid != target.pid || parent.ticks != target.start_ticks {
+                        return Err("Landlock fork root identity conflicts with target".into());
+                    }
+                } else if !target.attach {
+                    return Err(
+                        "Landlock fork has an unknown parent outside live attachment".into(),
+                    );
+                }
+                if (event.parent_tid == event.parent_tgid
+                    && parent.generation != parent.process_generation)
+                    || (event.child_tid == event.child_tgid
+                        && child.generation != child.process_generation)
+                    || (event.child_tgid == event.parent_tgid
+                        && child.process_generation != parent.process_generation)
+                {
+                    return Err("Landlock fork process generation conflicts".into());
+                }
+                if let Some((known, alive, _)) = self.tasks.get(&event.child_tid) {
+                    // A live-attach snapshot can admit a child before its fork
+                    // record reaches this reader. Keep its already-observed state.
+                    if target.attach && *known == child {
+                        return Ok(());
+                    }
+                    if *alive || known.generation == child.generation {
+                        return Err("Landlock duplicate or overlapping fork identity".into());
+                    }
+                }
+                let new_identities = usize::from(!self.tasks.contains_key(&event.parent_tid))
+                    + usize::from(!self.tasks.contains_key(&event.child_tid));
+                if self.tasks.len().saturating_add(new_identities) > MAX_LIFECYCLE_IDENTITIES {
+                    return Err("Landlock lifecycle identity limit exceeded".into());
+                }
+                self.tasks
+                    .entry(event.parent_tid)
+                    .or_insert((parent, true, 0));
+                self.tasks
+                    .insert(event.child_tid, (child, true, event.timestamp_ns));
+            }
+            LifecycleKind::Exit => {
+                if event.child_tid == event.child_tgid
+                    && child.generation != child.process_generation
+                {
+                    return Err("Landlock exit process generation conflicts".into());
+                }
+                if let Some((known, alive, started)) = self.tasks.get_mut(&event.child_tid) {
+                    if *known != child || !*alive || event.timestamp_ns < *started {
+                        return Err("Landlock exit lifecycle identity or ordering conflicts".into());
+                    }
+                    *alive = false;
+                } else {
+                    if event.child_tid == target.pid {
+                        if child.tgid != target.pid || child.ticks != target.start_ticks {
+                            return Err("Landlock exit root identity conflicts with target".into());
+                        }
+                    } else if !target.attach {
+                        return Err(
+                            "Landlock exit has an unknown origin outside live attachment".into(),
+                        );
+                    }
+                    if self.tasks.len() >= MAX_LIFECYCLE_IDENTITIES {
+                        return Err("Landlock lifecycle identity limit exceeded".into());
+                    }
+                    self.tasks.insert(event.child_tid, (child, false, 0));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn lifecycle_event(body: &[u8], sequence: u64, observed_ns: u64) -> Result<LifecycleEvent, String> {
+    if body.len() != LIFECYCLE_BYTES || u32_at(body, 20)? != 0 {
+        return Err("invalid Landlock lifecycle frame length or reserved bits".into());
+    }
+    let kind = match u32_at(body, 0)? {
+        1 => LifecycleKind::Fork,
+        2 => LifecycleKind::Exit,
+        _ => return Err("invalid Landlock lifecycle event kind".into()),
+    };
+    let event = LifecycleEvent {
+        sequence,
+        kind,
+        parent_tgid: u32_at(body, 4)?,
+        parent_tid: u32_at(body, 8)?,
+        child_tgid: u32_at(body, 12)?,
+        child_tid: u32_at(body, 16)?,
+        parent_start_ticks: u64_at(body, 24)?,
+        child_start_ticks: u64_at(body, 32)?,
+        parent_generation: u64_at(body, 40)?,
+        child_generation: u64_at(body, 48)?,
+        parent_process_generation: u64_at(body, 56)?,
+        child_process_generation: u64_at(body, 64)?,
+        timestamp_ns: u64_at(body, 72)?,
+    };
+    if event.child_tgid == 0
+        || event.child_tid == 0
+        || event.child_start_ticks == 0
+        || event.child_generation == 0
+        || event.child_process_generation == 0
+        || event.timestamp_ns == 0
+        || observed_ns < event.timestamp_ns
+    {
+        return Err("invalid Landlock lifecycle child identity or timestamp".into());
+    }
+    match kind {
+        LifecycleKind::Fork
+            if event.parent_tgid == 0
+                || event.parent_tid == 0
+                || event.parent_tid == event.child_tid
+                || event.parent_start_ticks == 0
+                || event.parent_generation == 0
+                || event.parent_process_generation == 0 =>
+        {
+            return Err("invalid Landlock fork parent identity".into());
+        }
+        LifecycleKind::Exit
+            if event.parent_tgid != 0
+                || event.parent_tid != 0
+                || event.parent_start_ticks != 0
+                || event.parent_generation != 0
+                || event.parent_process_generation != 0 =>
+        {
+            return Err("invalid Landlock exit parent fields".into());
+        }
+        _ => {}
+    }
+    Ok(event)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -519,7 +737,7 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
         return Ok(false);
     }
     let version = u16_at(bytes, 4)?;
-    let ready_body = if version == TARGET_RECEIPT_VERSION {
+    let ready_body = if version >= TARGET_RECEIPT_VERSION {
         24
     } else {
         0
@@ -544,6 +762,7 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
                     | PROCESS_GENERATION_VERSION
                     | DRAIN_OUTCOME_VERSION
                     | TARGET_RECEIPT_VERSION
+                    | LIFECYCLE_VERSION
             )
             || u16_at(header, 4)? != version
             || u32_at(header, 12)? != 0
@@ -587,7 +806,12 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
 }
 
 pub(super) fn startup_target(bytes: &[u8]) -> Result<TargetReceipt, String> {
-    if !startup_ready(bytes)? || u16_at(bytes, 4)? != TARGET_RECEIPT_VERSION {
+    if !startup_ready(bytes)?
+        || !matches!(
+            u16_at(bytes, 4)?,
+            TARGET_RECEIPT_VERSION | LIFECYCLE_VERSION
+        )
+    {
         return Err("Landlock helper lacks a target identity receipt".into());
     }
     target_receipt(&bytes[HEADER_BYTES..HEADER_BYTES + 24])
@@ -677,6 +901,7 @@ pub(super) struct Stream {
     pub events: Vec<Event>,
     pub hooks: Vec<HookReceipt>,
     pub integrity: Integrity,
+    pub lifecycle: Option<Vec<LifecycleEvent>>,
 }
 
 /// Summary of a fully validated stream without retaining its event payloads.
@@ -686,6 +911,8 @@ pub(super) struct StreamSummary {
     pub event_count: usize,
     pub hooks: Vec<HookReceipt>,
     pub integrity: Integrity,
+    pub lifecycle: Option<LifecycleCounts>,
+    pub lifecycle_reconciliation: Option<&'static str>,
     pub sha256: [u8; 32],
 }
 
@@ -725,9 +952,19 @@ pub(super) fn visit<R: Read>(
 }
 
 pub(super) fn visit_with_losses<R: Read>(
+    reader: R,
+    allow_losses: bool,
+    event: impl FnMut(Event) -> Result<(), String>,
+) -> Result<StreamSummary, String> {
+    visit_lifecycle_with_losses(reader, allow_losses, event, |_| Ok(()))
+}
+
+/// Lifecycle callbacks, like hook callbacks, are provisional until the final receipt validates.
+pub(super) fn visit_lifecycle_with_losses<R: Read>(
     mut reader: R,
     allow_losses: bool,
     mut event: impl FnMut(Event) -> Result<(), String>,
+    mut lifecycle: impl FnMut(LifecycleEvent) -> Result<(), String>,
 ) -> Result<StreamSummary, String> {
     let mut consumed = 0usize;
     let mut ready = false;
@@ -735,6 +972,10 @@ pub(super) fn visit_with_losses<R: Read>(
     let mut version = None;
     let mut final_receipt = None;
     let mut event_count = 0usize;
+    let mut lifecycle_counts = LifecycleCounts::default();
+    let mut lifecycle_state = LifecycleReconciler::default();
+    let mut lifecycle_uncertainty = None;
+    let mut lifecycle_limit_exceeded = false;
     let mut hooks = BTreeMap::new();
     let mut sequence = 0u64;
     let mut digest = Sha256::new();
@@ -764,6 +1005,7 @@ pub(super) fn visit_with_losses<R: Read>(
                 | PROCESS_GENERATION_VERSION
                 | DRAIN_OUTCOME_VERSION
                 | TARGET_RECEIPT_VERSION
+                | LIFECYCLE_VERSION
         ) || version.is_some_and(|value| value != frame_version)
         {
             return Err("unknown or mixed Landlock CO-RE version".into());
@@ -771,7 +1013,7 @@ pub(super) fn visit_with_losses<R: Read>(
         version = Some(frame_version);
         let expected = match kind {
             FrameKind::Ready => {
-                if frame_version == TARGET_RECEIPT_VERSION {
+                if frame_version >= TARGET_RECEIPT_VERSION {
                     24
                 } else {
                     0
@@ -780,6 +1022,8 @@ pub(super) fn visit_with_losses<R: Read>(
             FrameKind::Event => event_bytes(frame_version),
             FrameKind::Final => final_bytes(frame_version),
             FrameKind::HookReceipt => HOOK_RECEIPT_BYTES,
+            FrameKind::Lifecycle if frame_version == LIFECYCLE_VERSION => LIFECYCLE_BYTES,
+            FrameKind::Lifecycle => return Err("lifecycle frame requires Landlock v6".into()),
         };
         if u32_at(&header, 0)? != MAGIC || length != HEADER_BYTES + expected {
             return Err("unknown or malformed Landlock CO-RE frame".into());
@@ -799,7 +1043,7 @@ pub(super) fn visit_with_losses<R: Read>(
         digest.update(body);
         match kind {
             FrameKind::Ready if !ready && final_receipt.is_none() => {
-                if frame_version == TARGET_RECEIPT_VERSION {
+                if frame_version >= TARGET_RECEIPT_VERSION {
                     target = Some(target_receipt(body)?);
                 }
                 ready = true;
@@ -874,6 +1118,34 @@ pub(super) fn visit_with_losses<R: Read>(
                     ],
                 })?;
             }
+            FrameKind::Lifecycle
+                if ready && final_receipt.is_none() && hooks.len() == EXPECTED_HOOK_RECEIPTS =>
+            {
+                let record = lifecycle_event(body, current_sequence, monotonic_ns)?;
+                validate_lifecycle_ticks(
+                    &record,
+                    target.ok_or("lifecycle record lacks a target receipt")?,
+                )?;
+                if !lifecycle_limit_exceeded && lifecycle_uncertainty.is_none() {
+                    if let Err(error) = lifecycle_state.observe(&record, target) {
+                        if error == "Landlock lifecycle identity limit exceeded" {
+                            lifecycle_limit_exceeded = true;
+                        } else if !allow_losses {
+                            return Err(error);
+                        } else {
+                            lifecycle_uncertainty = Some(error);
+                        }
+                    }
+                }
+                let count = match record.kind {
+                    LifecycleKind::Fork => &mut lifecycle_counts.forks,
+                    LifecycleKind::Exit => &mut lifecycle_counts.exits,
+                };
+                *count = count
+                    .checked_add(1)
+                    .ok_or("Landlock lifecycle count overflow")?;
+                lifecycle(record)?;
+            }
             FrameKind::Final
                 if ready && final_receipt.is_none() && hooks.len() == EXPECTED_HOOK_RECEIPTS =>
             {
@@ -896,9 +1168,29 @@ pub(super) fn visit_with_losses<R: Read>(
     let integrity = final_receipt
         .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".to_string())?;
     integrity.validate(allow_losses)?;
+    if let Some(error) = &lifecycle_uncertainty {
+        if integrity.ring_buffer_drops == 0 && integrity.lifecycle_gaps == 0 {
+            return Err(error.clone());
+        }
+    }
     Ok(StreamSummary {
         target,
         event_count,
+        lifecycle: (version == Some(LIFECYCLE_VERSION)).then_some(lifecycle_counts),
+        lifecycle_reconciliation: (version == Some(LIFECYCLE_VERSION)).then_some(
+            if lifecycle_limit_exceeded {
+                "unavailable-identity-limit"
+            } else if lifecycle_uncertainty.is_some()
+                || integrity.ring_buffer_drops != 0
+                || integrity.lifecycle_gaps != 0
+            {
+                "unavailable-recorded-loss"
+            } else if target.is_some_and(|target| target.attach) {
+                "unqualified-live-attach"
+            } else {
+                "no-contradiction-observed"
+            },
+        ),
         sha256: digest.finalize().into(),
         hooks: hooks
             .into_iter()
@@ -925,6 +1217,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     let mut stream_version = None;
     let mut final_receipt = None;
     let mut events = Vec::new();
+    let mut lifecycle = Vec::new();
+    let mut lifecycle_state = LifecycleReconciler::default();
     let mut hooks = BTreeMap::new();
     let mut sequence: u64 = 0;
     while offset < bytes.len() {
@@ -947,6 +1241,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     | PROCESS_GENERATION_VERSION
                     | DRAIN_OUTCOME_VERSION
                     | TARGET_RECEIPT_VERSION
+                    | LIFECYCLE_VERSION
             )
             || stream_version.is_some_and(|value| value != version)
             || !(HEADER_BYTES..=MAX_BYTES).contains(&length)
@@ -967,10 +1262,10 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
             FrameKind::Ready
                 if !ready
                     && final_receipt.is_none()
-                    && (body.is_empty() && version != TARGET_RECEIPT_VERSION
-                        || body.len() == 24 && version == TARGET_RECEIPT_VERSION) =>
+                    && (body.is_empty() && version < TARGET_RECEIPT_VERSION
+                        || body.len() == 24 && version >= TARGET_RECEIPT_VERSION) =>
             {
-                if version == TARGET_RECEIPT_VERSION {
+                if version >= TARGET_RECEIPT_VERSION {
                     target = Some(target_receipt(body)?);
                 }
                 ready = true
@@ -1027,6 +1322,22 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     ],
                 });
             }
+            FrameKind::Lifecycle
+                if version == LIFECYCLE_VERSION
+                    && ready
+                    && final_receipt.is_none()
+                    && hooks.len() == EXPECTED_HOOK_RECEIPTS
+                    && body.len() == LIFECYCLE_BYTES =>
+            {
+                if lifecycle.len() == MAX_EVENTS {
+                    return Err(
+                        "Landlock lifecycle event limit exceeded; preserve the raw capture".into(),
+                    );
+                }
+                let record = lifecycle_event(body, current_sequence, monotonic_ns)?;
+                lifecycle_state.observe(&record, target)?;
+                lifecycle.push(record);
+            }
             FrameKind::Final
                 if ready
                     && final_receipt.is_none()
@@ -1076,6 +1387,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     Ok(Stream {
         target,
         events,
+        lifecycle: (stream_version == Some(LIFECYCLE_VERSION)).then_some(lifecycle),
         hooks: hooks
             .into_iter()
             .map(|(hook_id, (status, generic_dispatcher))| HookReceipt {
@@ -1090,9 +1402,10 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
 
 fn event_bytes(version: u16) -> usize {
     match version {
-        PROCESS_GENERATION_VERSION | DRAIN_OUTCOME_VERSION | TARGET_RECEIPT_VERSION => {
-            PROCESS_GENERATION_EVENT_BYTES
-        }
+        PROCESS_GENERATION_VERSION
+        | DRAIN_OUTCOME_VERSION
+        | TARGET_RECEIPT_VERSION
+        | LIFECYCLE_VERSION => PROCESS_GENERATION_EVENT_BYTES,
         GENERATION_VERSION => GENERATION_EVENT_BYTES,
         _ => EVENT_BYTES,
     }
@@ -1102,6 +1415,7 @@ fn process_generation(version: u16, body: &[u8]) -> Result<Option<u64>, String> 
     if version != PROCESS_GENERATION_VERSION
         && version != DRAIN_OUTCOME_VERSION
         && version != TARGET_RECEIPT_VERSION
+        && version != LIFECYCLE_VERSION
     {
         return Ok(None);
     }
@@ -1114,11 +1428,17 @@ fn process_generation(version: u16, body: &[u8]) -> Result<Option<u64>, String> 
 
 fn final_bytes(version: u16) -> usize {
     FINAL_BYTES
-        + usize::from(version == DRAIN_OUTCOME_VERSION || version == TARGET_RECEIPT_VERSION) * 8
+        + usize::from(matches!(
+            version,
+            DRAIN_OUTCOME_VERSION | TARGET_RECEIPT_VERSION | LIFECYCLE_VERSION
+        )) * 8
 }
 
 fn terminal_ring_poll(version: u16, body: &[u8]) -> Result<Option<bool>, String> {
-    if version != DRAIN_OUTCOME_VERSION && version != TARGET_RECEIPT_VERSION {
+    if !matches!(
+        version,
+        DRAIN_OUTCOME_VERSION | TARGET_RECEIPT_VERSION | LIFECYCLE_VERSION
+    ) {
         return Ok(None);
     }
     match u64_at(body, FINAL_BYTES)? {
@@ -1158,6 +1478,7 @@ fn frame_kind(value: u16) -> Result<FrameKind, String> {
         2 => Ok(FrameKind::Event),
         3 => Ok(FrameKind::Final),
         4 => Ok(FrameKind::HookReceipt),
+        5 => Ok(FrameKind::Lifecycle),
         _ => Err("unknown Landlock CO-RE frame kind".into()),
     }
 }
@@ -1372,6 +1693,348 @@ mod tests {
             offset += length;
         }
         bytes
+    }
+
+    fn lifecycle_stream() -> (Vec<u8>, usize) {
+        let mut identity = [0u8; 24];
+        identity[0..4].copy_from_slice(&42u32.to_le_bytes());
+        identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+        identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut bytes = frame(1, 0, 1, 1, &identity);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        let fork_offset = bytes.len();
+        let mut fork = [0u8; LIFECYCLE_BYTES];
+        for (offset, value) in [(0, 1u32), (4, 42), (8, 42), (12, 43), (16, 43)] {
+            fork[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (offset, value) in [
+            (24, 123u64),
+            (32, 124),
+            (40, 1_230_000_000),
+            (48, 1_240_000_000),
+            (56, 1_230_000_000),
+            (64, 1_240_000_000),
+            (72, 20),
+        ] {
+            fork[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        sequence += 1;
+        bytes.extend(frame(5, 0, sequence, 21, &fork));
+        let mut exit = fork;
+        exit[0..4].copy_from_slice(&2u32.to_le_bytes());
+        exit[4..12].fill(0);
+        exit[24..32].fill(0);
+        exit[40..48].fill(0);
+        exit[56..64].fill(0);
+        exit[72..80].copy_from_slice(&22u64.to_le_bytes());
+        sequence += 1;
+        bytes.extend(frame(5, 0, sequence, 23, &exit));
+        let mut final_body = [0u8; FINAL_BYTES + 8];
+        final_body[FINAL_BYTES..].copy_from_slice(&1u64.to_le_bytes());
+        sequence += 1;
+        bytes.extend(frame(3, 0, sequence, 24, &final_body));
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let length =
+                u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            bytes[offset + 4..offset + 6].copy_from_slice(&LIFECYCLE_VERSION.to_le_bytes());
+            offset += length;
+        }
+        (bytes, fork_offset)
+    }
+
+    #[test]
+    fn lifecycle_round_trips_and_rejects_malformed_or_lossy_streams() {
+        let (bytes, fork_offset) = lifecycle_stream();
+        let decoded = decode(&bytes).unwrap();
+        let records = decoded.lifecycle.unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].kind, LifecycleKind::Fork);
+        assert_eq!(records[0].child_generation, 1_240_000_000);
+        assert_eq!(records[1].kind, LifecycleKind::Exit);
+        let mut visited = Vec::new();
+        let summary = visit_lifecycle_with_losses(
+            &bytes[..],
+            false,
+            |_| Ok(()),
+            |record| {
+                visited.push(record);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(visited, records);
+        assert_eq!(
+            summary.lifecycle,
+            Some(LifecycleCounts { forks: 1, exits: 1 })
+        );
+        assert!(startup_target(&bytes).is_ok());
+        for body_offset in [0, 4, 12, 20, 32, 40, 48, 56, 64, 72] {
+            let mut malformed = bytes.clone();
+            malformed[fork_offset + HEADER_BYTES + body_offset
+                ..fork_offset + HEADER_BYTES + body_offset + 4]
+                .fill(0);
+            if body_offset == 20 {
+                malformed[fork_offset + HEADER_BYTES + body_offset] = 1;
+            }
+            assert!(decode(&malformed).is_err(), "body offset {body_offset}");
+            assert!(
+                visit(&malformed[..], |_| Ok(())).is_err(),
+                "body offset {body_offset}"
+            );
+        }
+        let mut lossy = bytes.clone();
+        let final_body = lossy.len() - (FINAL_BYTES + 8);
+        lossy[final_body] = 1;
+        assert!(decode(&lossy).is_err());
+        assert!(visit(&lossy[..], |_| Ok(())).is_err());
+        assert!(visit_with_losses(&lossy[..], true, |_| Ok(())).is_ok());
+        assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn lifecycle_rejects_duplicate_and_conflicting_records_in_both_decoders() {
+        let (bytes, fork_offset) = lifecycle_stream();
+        let exit_offset = fork_offset + HEADER_BYTES + LIFECYCLE_BYTES;
+        let mut duplicate = bytes.clone();
+        duplicate[exit_offset + HEADER_BYTES..exit_offset + HEADER_BYTES + LIFECYCLE_BYTES]
+            .copy_from_slice(
+                &bytes[fork_offset + HEADER_BYTES..fork_offset + HEADER_BYTES + LIFECYCLE_BYTES],
+            );
+        let mut changed_generation = bytes.clone();
+        changed_generation[exit_offset + HEADER_BYTES + 48..exit_offset + HEADER_BYTES + 56]
+            .copy_from_slice(&1002u64.to_le_bytes());
+        let mut early_exit = bytes.clone();
+        early_exit[exit_offset + HEADER_BYTES + 72..exit_offset + HEADER_BYTES + 80]
+            .copy_from_slice(&19u64.to_le_bytes());
+        let mut mismatched_process = bytes.clone();
+        mismatched_process[fork_offset + HEADER_BYTES + 64..fork_offset + HEADER_BYTES + 72]
+            .copy_from_slice(&1003u64.to_le_bytes());
+        for invalid in [
+            duplicate,
+            changed_generation,
+            early_exit,
+            mismatched_process,
+        ] {
+            assert!(decode(&invalid).is_err());
+            assert!(visit(&invalid[..], |_| Ok(())).is_err());
+        }
+    }
+
+    #[test]
+    fn lifecycle_reused_tid_requires_receipted_loss_for_diagnostics() {
+        let (bytes, fork_offset) = lifecycle_stream();
+        let exit_offset = fork_offset + HEADER_BYTES + LIFECYCLE_BYTES;
+        let mut reused = bytes.clone();
+        reused[HEADER_BYTES + 4..HEADER_BYTES + 8].copy_from_slice(&1u32.to_le_bytes());
+        reused[exit_offset + HEADER_BYTES..exit_offset + HEADER_BYTES + LIFECYCLE_BYTES]
+            .copy_from_slice(
+                &bytes[fork_offset + HEADER_BYTES..fork_offset + HEADER_BYTES + LIFECYCLE_BYTES],
+            );
+        for offset in [48, 64] {
+            reused[exit_offset + HEADER_BYTES + offset..exit_offset + HEADER_BYTES + offset + 8]
+                .copy_from_slice(&1_240_000_001u64.to_le_bytes());
+        }
+        assert!(visit_with_losses(&reused[..], true, |_| Ok(())).is_err());
+        assert!(decode(&reused).is_err());
+        let final_body = reused.len() - (FINAL_BYTES + 8);
+        reused[final_body] = 1;
+        assert_eq!(
+            visit_with_losses(&reused[..], true, |_| Ok(()))
+                .unwrap()
+                .lifecycle_reconciliation,
+            Some("unavailable-recorded-loss")
+        );
+        assert!(visit(&reused[..], |_| Ok(())).is_err());
+        assert!(decode(&reused).is_err());
+        reused[final_body] = 0;
+        reused[final_body + 24] = 1;
+        assert_eq!(
+            visit_with_losses(&reused[..], true, |_| Ok(()))
+                .unwrap()
+                .lifecycle_reconciliation,
+            Some("unavailable-recorded-loss")
+        );
+        assert!(visit(&reused[..], |_| Ok(())).is_err());
+        reused[final_body + 24] = 0;
+        reused[final_body + 8] = 1;
+        assert!(visit_with_losses(&reused[..], true, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn lifecycle_receipted_loss_without_observed_conflict_still_disables_reconciliation() {
+        let (mut bytes, _) = lifecycle_stream();
+        let final_body = bytes.len() - (FINAL_BYTES + 8);
+        for offset in [0, 24] {
+            bytes[final_body + offset] = 1;
+            let summary = visit_with_losses(&bytes[..], true, |_| Ok(())).unwrap();
+            assert_eq!(
+                summary.lifecycle_reconciliation,
+                Some("unavailable-recorded-loss")
+            );
+            assert!(visit(&bytes[..], |_| Ok(())).is_err());
+            bytes[final_body + offset] = 0;
+        }
+    }
+
+    #[test]
+    fn lifecycle_high_churn_preserves_partial_stream_with_explicit_limit_status() {
+        let (template, fork_offset) = lifecycle_stream();
+        let frame_bytes = HEADER_BYTES + LIFECYCLE_BYTES;
+        let exit_offset = fork_offset + frame_bytes;
+        let mut bytes = template[..fork_offset].to_vec();
+        let mut sequence = u64::from_le_bytes(
+            bytes[fork_offset - 40 + 16..fork_offset - 40 + 24]
+                .try_into()
+                .unwrap(),
+        );
+        for index in 0..MAX_LIFECYCLE_IDENTITIES {
+            let tid = u32::try_from(index + 43).unwrap();
+            let generation = 1_240_000_000 + index as u64;
+            for source in [fork_offset, exit_offset] {
+                let mut record = template[source..source + frame_bytes].to_vec();
+                sequence += 1;
+                record[16..24].copy_from_slice(&sequence.to_le_bytes());
+                for offset in [12, 16] {
+                    record[HEADER_BYTES + offset..HEADER_BYTES + offset + 4]
+                        .copy_from_slice(&tid.to_le_bytes());
+                }
+                for offset in [48, 64] {
+                    record[HEADER_BYTES + offset..HEADER_BYTES + offset + 8]
+                        .copy_from_slice(&generation.to_le_bytes());
+                }
+                bytes.extend(record);
+            }
+        }
+        let mut final_frame = template[exit_offset + frame_bytes..].to_vec();
+        sequence += 1;
+        final_frame[16..24].copy_from_slice(&sequence.to_le_bytes());
+        bytes.extend(final_frame);
+        assert!(bytes.len() < MAX_BYTES);
+        let summary = visit(&bytes[..], |_| Ok(())).unwrap();
+        assert_eq!(
+            summary.lifecycle_reconciliation,
+            Some("unavailable-identity-limit")
+        );
+        assert_eq!(summary.lifecycle.unwrap().forks, MAX_LIFECYCLE_IDENTITIES);
+        assert_eq!(summary.lifecycle.unwrap().exits, MAX_LIFECYCLE_IDENTITIES);
+        assert!(decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn lifecycle_unknown_live_attach_origin_remains_unknown() {
+        let (bytes, fork_offset) = lifecycle_stream();
+        let fork_end = fork_offset + HEADER_BYTES + LIFECYCLE_BYTES;
+        let mut attached = bytes.clone();
+        attached[HEADER_BYTES + 4..HEADER_BYTES + 8].copy_from_slice(&1u32.to_le_bytes());
+        attached.drain(fork_offset..fork_end);
+        for offset in [fork_offset, fork_offset + HEADER_BYTES + LIFECYCLE_BYTES] {
+            let sequence =
+                u64::from_le_bytes(attached[offset + 16..offset + 24].try_into().unwrap());
+            attached[offset + 16..offset + 24].copy_from_slice(&(sequence - 1).to_le_bytes());
+        }
+        assert_eq!(decode(&attached).unwrap().lifecycle.unwrap().len(), 1);
+        assert!(visit(&attached[..], |_| Ok(())).is_ok());
+        attached[HEADER_BYTES + 4..HEADER_BYTES + 8].fill(0);
+        assert!(decode(&attached).is_err());
+        assert!(visit(&attached[..], |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn lifecycle_live_attach_allows_delayed_birth_after_observed_child_exit() {
+        let (bytes, fork_offset) = lifecycle_stream();
+        let frame_bytes = HEADER_BYTES + LIFECYCLE_BYTES;
+        let exit_offset = fork_offset + frame_bytes;
+        let mut attached = bytes.clone();
+        attached[HEADER_BYTES + 4..HEADER_BYTES + 8].copy_from_slice(&1u32.to_le_bytes());
+        let fork = bytes[fork_offset..exit_offset].to_vec();
+        let exit = bytes[exit_offset..exit_offset + frame_bytes].to_vec();
+        attached[fork_offset..exit_offset].copy_from_slice(&exit);
+        attached[exit_offset..exit_offset + frame_bytes].copy_from_slice(&fork);
+        let first = u64::from_le_bytes(
+            bytes[fork_offset + 16..fork_offset + 24]
+                .try_into()
+                .unwrap(),
+        );
+        attached[fork_offset + 16..fork_offset + 24].copy_from_slice(&first.to_le_bytes());
+        attached[exit_offset + 16..exit_offset + 24].copy_from_slice(&(first + 1).to_le_bytes());
+        let summary = visit(&attached[..], |_| Ok(())).unwrap();
+        assert_eq!(
+            summary.lifecycle_reconciliation,
+            Some("unqualified-live-attach")
+        );
+        assert_eq!(
+            summary.lifecycle.unwrap(),
+            LifecycleCounts { forks: 1, exits: 1 }
+        );
+        assert!(decode(&attached).is_ok());
+        attached[HEADER_BYTES + 4..HEADER_BYTES + 8].fill(0);
+        assert!(visit(&attached[..], |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn lifecycle_generation_ticks_must_match_even_with_recorded_loss() {
+        let (bytes, fork_offset) = lifecycle_stream();
+        for generation_offset in [40, 48] {
+            let mut invalid = bytes.clone();
+            invalid[fork_offset + HEADER_BYTES + generation_offset
+                ..fork_offset + HEADER_BYTES + generation_offset + 8]
+                .copy_from_slice(&1u64.to_le_bytes());
+            let final_body = invalid.len() - (FINAL_BYTES + 8);
+            invalid[final_body] = 1;
+            assert!(visit_with_losses(&invalid[..], true, |_| Ok(())).is_err());
+            assert!(decode(&invalid).is_err());
+        }
+        let target = TargetReceipt {
+            pid: 1,
+            attach: true,
+            start_ticks: 1,
+            ticks_per_second: u64::MAX,
+        };
+        let mut event = lifecycle_event(
+            &bytes[fork_offset + HEADER_BYTES..fork_offset + HEADER_BYTES + LIFECYCLE_BYTES],
+            1,
+            21,
+        )
+        .unwrap();
+        event.child_generation = u64::MAX;
+        event.child_start_ticks = u64::MAX;
+        assert!(validate_lifecycle_ticks(&event, target).is_err());
+    }
+
+    #[test]
+    fn lifecycle_parent_fork_must_follow_its_own_known_fork() {
+        let (bytes, fork_offset) = lifecycle_stream();
+        let parent = lifecycle_event(
+            &bytes[fork_offset + HEADER_BYTES..fork_offset + HEADER_BYTES + LIFECYCLE_BYTES],
+            1,
+            21,
+        )
+        .unwrap();
+        let target = TargetReceipt {
+            pid: 42,
+            attach: false,
+            start_ticks: 123,
+            ticks_per_second: 100,
+        };
+        let mut state = LifecycleReconciler::default();
+        state.observe(&parent, Some(target)).unwrap();
+        let mut child_fork = parent.clone();
+        child_fork.parent_tgid = 43;
+        child_fork.parent_tid = 43;
+        child_fork.parent_start_ticks = 124;
+        child_fork.parent_generation = 1_240_000_000;
+        child_fork.parent_process_generation = 1_240_000_000;
+        child_fork.child_tgid = 44;
+        child_fork.child_tid = 44;
+        child_fork.child_start_ticks = 125;
+        child_fork.child_generation = 1_250_000_000;
+        child_fork.child_process_generation = 1_250_000_000;
+        child_fork.timestamp_ns = 19;
+        assert!(state.observe(&child_fork, Some(target)).is_err());
+        child_fork.timestamp_ns = 21;
+        assert!(state.observe(&child_fork, Some(target)).is_ok());
     }
 
     #[test]
