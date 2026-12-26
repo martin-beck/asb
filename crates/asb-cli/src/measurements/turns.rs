@@ -1240,6 +1240,18 @@ struct ReplayIdentityPages {
 }
 
 impl NativeReplayIdentity {
+    /// Validated projection only; it is not proof of broker or controller custody.
+    pub(super) fn join_assignments(&self) -> impl Iterator<Item = (u64, &str, u64, Option<u64>)> {
+        self.assigned.iter().map(|item| {
+            (
+                item.ordinal,
+                item.semantic_operation.as_str(),
+                item.turn,
+                item.broker_observed_snapshot_sequence,
+            )
+        })
+    }
+
     pub(crate) fn encode_pages(&self) -> Result<Vec<u8>, String> {
         if !self.valid() {
             return Err("invalid replay identity".into());
