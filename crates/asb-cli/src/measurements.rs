@@ -20,6 +20,8 @@ mod producer;
 #[cfg(target_os = "linux")]
 pub(crate) use collector_channel_launcher::entry as collector_channel_launch;
 mod snapshot;
+#[allow(dead_code)] // Standalone infrastructure; real evidence is not yet wired or qualified.
+pub(crate) mod turn_attribution;
 pub(crate) mod turns;
 pub(crate) use execution_window::monotonic_ns;
 pub(crate) use producer::MAX_PROCESS_STOP_BUDGET;
