@@ -130,9 +130,9 @@ const PROBE_LOSS_SCOPE_PARTIAL: &str = "Kernel kprobe and kretprobe misses are n
 const PROBE_LOSS_SCOPE_REVIEWED: &str = "Kernel probe misses and callback quiescence are not independently accounted; zero transport losses do not establish complete capture.";
 fn probe_mechanism(version: u16) -> Option<(&'static str, &'static str)> {
     match version {
-        15 | 21 => Some(("sched_prepare_exec", "ordinary-kprobe")),
+        15 | 21 | 25 => Some(("sched_prepare_exec", "ordinary-kprobe")),
         16 | 22 => Some(("begin_new_exec", "kprobe-multi")),
-        18 | 23 => Some(("begin_new_exec", "ordinary-kprobe")),
+        18 | 23 | 26 => Some(("begin_new_exec", "ordinary-kprobe")),
         _ => None,
     }
 }
@@ -980,7 +980,7 @@ impl CollectorAdapter for AppArmorCollector {
             .values()
             .filter(|status| **status == 1)
             .count();
-        let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23);
+        let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26);
         state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
         if !partial && detail.manifest["audit_events"].as_u64() != Some(state.audit_events) {
             return Err(
@@ -1326,9 +1326,11 @@ impl measurements::Session {
         }
         crate::interruption::check().map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
-        let channel = self.boundary_channels_requested;
+        let channel = self.boundary_channels_requested || self.replay_marker_descriptor.is_some();
         #[cfg(target_os = "linux")]
-        let (mut command, route) = if channel {
+        let (mut command, route) = if self.replay_marker_descriptor.is_some() {
+            self.replay_marker_collector_command("apparmor-core")?
+        } else if channel {
             self.boundary_collector_command("apparmor-core")?
         } else {
             self.collector_command("apparmor-core")?
@@ -1343,6 +1345,10 @@ impl measurements::Session {
             command
                 .arg("--attach-existing")
                 .arg(target.start_time_ticks.to_string());
+        }
+        #[cfg(target_os = "linux")]
+        if self.replay_marker_descriptor.is_some() {
+            command.args(["--replay-marker-fd", "--boundary-stdin"]);
         }
         let captures = [
             crate::evidence::Capture::create(&self.dir.join("apparmor.stdout"))?,
@@ -1374,6 +1380,13 @@ impl measurements::Session {
                 policy,
             )?
         };
+        #[cfg(target_os = "linux")]
+        if let Some(marker) = self.replay_marker_descriptor.as_ref() {
+            use std::os::fd::AsFd;
+            if let Err(error) = collector.producer.channel_send_marker(marker.as_fd()) {
+                return Err(collector.startup_failure(error, self._directory_owner.clone()));
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         let mut collector =
             measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(

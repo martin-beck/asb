@@ -30,6 +30,17 @@ A future adapter must
 independently bind agent source and session to the controller witness; the
 prototype does not yet establish those bindings or any real provenance.
 
+An opt-in supervisor collector can receive a pinned marker descriptor and
+observe snapshot-apply markers in the same AppArmor and Landlock streams as
+their security events. These streams are live attachments: their marker status
+remains `unqualified-live-attach`, even when transport loss counters are zero
+and the final ring poll is empty. Neither initial tree completeness nor
+callback quiescence at shutdown is proven. This status must not be converted to
+the experimental join's `Complete` input; apply association remains unavailable
+until a separate, independently verified capture qualification exists. Marker
+pairs identify synchronous supervisor apply calls, not the original agent tool
+execution or its causal effects.
+
 Snapshot replay offers an opt-in bounded application witness for an embedding
 caller. It records before and after the synchronous snapshot apply operation,
 including a snapshot sequence and, where its alias has the native marker shape,

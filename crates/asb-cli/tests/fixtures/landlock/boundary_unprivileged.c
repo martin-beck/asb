@@ -7,6 +7,7 @@ static int boundary_request_marker(struct instance *, uint64_t);
 static int boundary_integrity_ok(struct instance *, struct reader *);
 #include "landlock_core.c"
 #include <assert.h>
+#include <sys/wait.h>
 
 static int raced_peer = -1;
 static unsigned char raced_request[40];
@@ -52,6 +53,24 @@ static void ack(int peer, struct boundary_channel *channel, struct instance *ins
 }
 
 int main(void) {
+  pid_t stdin_test = fork();
+  assert(stdin_test >= 0);
+  if (!stdin_test) {
+    int pair[2], pipefd[2]; char byte = 0;
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    assert(dup2(pair[0], STDIN_FILENO) == STDIN_FILENO); close(pair[0]);
+    int fd = replay_marker_stdin_channel();
+    assert(fd >= 3 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    assert(read(STDIN_FILENO, &byte, 1) == 0);
+    assert(write(pair[1], "X", 1) == 1 && read(fd, &byte, 1) == 1 && byte == 'X');
+    close(fd); close(pair[1]);
+    assert(pipe(pipefd) == 0 && dup2(pipefd[0], STDIN_FILENO) == STDIN_FILENO);
+    close(pipefd[0]); close(pipefd[1]);
+    assert(replay_marker_stdin_channel() < 0);
+    _exit(0);
+  }
+  int status;
+  assert(waitpid(stdin_test, &status, 0) == stdin_test && WIFEXITED(status) && WEXITSTATUS(status) == 0);
   int sockets[2]; unsigned char request[40], byte;
   struct boundary_channel channel; struct reader reader = {0}; struct instance instance = {0};
   (void)fallback_next; (void)halt;
