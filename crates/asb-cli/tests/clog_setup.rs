@@ -1,0 +1,164 @@
+//! Clog setup CLI contracts with isolated projects and no system installation.
+#![cfg(target_os = "linux")]
+
+#[path = "support/fixture_namespace.rs"]
+mod fixture_namespace;
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn project() -> std::path::PathBuf {
+    let root = fixture_namespace::allocate(&std::env::temp_dir(), "clog-setup-cli-").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(root.join(".asb")).unwrap();
+    fs::write(
+        root.join(".asb/project.toml"),
+        "tools_dir = 'tools'\nworkloads_dir = 'workloads'\nworkspace_dir = 'workspace'\n",
+    )
+    .unwrap();
+    root
+}
+
+fn clog(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_clog"))
+        .current_dir(root)
+        .env("PATH", root.join("empty-path"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn preview_and_missing_consent_do_not_install() {
+    let root = project();
+    let preview = clog(&root, &["setup", "--collector", "landlock", "--json"]);
+    assert!(preview.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(value["kind"], "setup_preview");
+    assert!(value["setup_effects"].as_str().unwrap().contains("logs"));
+    let text = clog(&root, &["setup", "--collector", "landlock"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("lock files") && text.contains("partial files"));
+    assert!(!root.join("tools").exists());
+    for args in [vec!["setup", "--apply"], vec!["setup", "--yes"]] {
+        assert!(!clog(&root, &args).status.success());
+        assert!(!root.join("tools").exists());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_selected_install_reports_partial_state_and_preserves_other_collector() {
+    let root = project();
+    let result = clog(
+        &root,
+        &["setup", "--collector", "landlock", "--apply", "--yes"],
+    );
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("installing landlock-core failed"), "{error}");
+    assert!(
+        error.contains("partial build or replacement files"),
+        "{error}"
+    );
+    assert!(!root.join("tools/apparmor-core").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn probe_skips_unavailable_selected_collector_and_refuses_existing_output() {
+    let root = project();
+    let result = clog(
+        &root,
+        &[
+            "check",
+            "--collector",
+            "landlock",
+            "--json",
+            "--probe-output",
+            "probe",
+        ],
+    );
+    assert!(result.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(value["collectors"].as_array().unwrap().len(), 1);
+    assert_eq!(value["collectors"][0]["probe"]["status"], "not_attempted");
+    assert_eq!(value["collectors"][0]["readiness"], "unavailable");
+    assert_eq!(value["collectors"][0]["ready"], false);
+    assert!(root.join("probe").is_dir());
+    fs::write(root.join("probe/sentinel"), b"preserve").unwrap();
+    let repeated = clog(&root, &["check", "--probe-output", "probe"]);
+    assert!(!repeated.status.success());
+    assert_eq!(fs::read(root.join("probe/sentinel")).unwrap(), b"preserve");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn probe_rejects_nonprivate_output_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = project();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = clog(&root, &["check", "--probe-output", "probe"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("inaccessible to group and others"));
+    assert!(!root.join("probe").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn probe_rejects_untrusted_writable_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = project();
+    let outer = root.join("shared");
+    let private = outer.join("private");
+    fs::create_dir(&outer).unwrap();
+    fs::set_permissions(&outer, fs::Permissions::from_mode(0o777)).unwrap();
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = clog(&root, &["check", "--probe-output", "shared/private/probe"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("unsafe probe output ancestor"));
+    assert!(!private.join("probe").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn probe_rejects_symlink_ancestors_and_parent_traversal() {
+    use std::os::unix::fs::symlink;
+    let root = project();
+    fs::create_dir(root.join("private")).unwrap();
+    symlink("private", root.join("link")).unwrap();
+    for path in ["link/probe", "private/../probe"] {
+        let result = clog(&root, &["check", "--probe-output", path]);
+        assert!(!result.status.success(), "unexpected success for {path}");
+    }
+    assert!(!root.join("private/probe").exists());
+    assert!(!root.join("probe").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn probe_accepts_searchable_only_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = project();
+    let outer = root.join("searchable");
+    let private = outer.join("private");
+    fs::create_dir(&outer).unwrap();
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&outer, fs::Permissions::from_mode(0o111)).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = clog(
+        &root,
+        &["check", "--probe-output", "searchable/private/probe"],
+    );
+    fs::set_permissions(&outer, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(private.join("probe").is_dir());
+    fs::remove_dir_all(root).unwrap();
+}

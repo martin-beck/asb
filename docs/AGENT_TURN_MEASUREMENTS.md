@@ -153,6 +153,15 @@ are not retained in published operation evidence. Missing or duplicate IDs
 remain unassigned; identity correspondence does not prove that a replay-time
 provider response caused the tool execution or identify collector events.
 
+For native snapshot replay, the optional private broker observation can also
+link a replay ordinal to a semantic tool result by unique keyed call identity.
+It is available in both isolated controller custody and in-guest custody, when
+the native broker settles and its bounded receipt is complete. This is only an
+identity correspondence, not a process-generation witness: it does not join the
+snapshot supervisor or a collector event to an agent turn. Missing or invalid
+receipts remain unavailable; controller-custody support does not establish full
+replay, callback, descendant, or collector coverage.
+
 The registered semantic hierarchy is deliberately small and extensible only
 by an explicit schema change: `agent.turn`, `model.response`, `tool.call`,
 filesystem read/write, process execution, network request, source-control,
@@ -312,3 +321,27 @@ and `turn_source`/`turn_observations` in the owning collector. Keep process
 scope and clock proof independent, preserve units and missing values, and add
 both accepting and rejecting tests. Do not assign arbitrary host samples or
 divide final totals by turn duration.
+
+## Landlock lifecycle evidence
+
+Landlock CO-RE wire version 6 adds generation-qualified fork and exit records.
+They carry kernel boot-time task and process generations and kernel monotonic
+timestamps, and share the hook stream's sequence and loss receipt. Lifecycle
+callbacks remain provisional until the final receipt validates. Ring-buffer
+loss is reported even when the ordinary child admission can proceed.
+
+Reconciliation retains at most 100,000 task identities. If that bound is
+reached, retained events remain available but lifecycle reconciliation is
+explicitly marked unavailable; no kernel loss is invented. Recorded ring or
+lifecycle losses likewise make reconciliation unavailable, including when no
+contradiction appears in the retained events. A no-contradiction result is not
+proof of complete ancestry or complete observation. Live-attach lifecycle
+reconciliation is always unqualified because snapshot admission can overlap
+fork and exit events.
+
+These records do not by themselves establish per-turn ownership or complete
+ancestry. Live attachment can admit existing tasks without fork records,
+admission still compares tick-resolution identities, and the final ring poll is
+not proof that all kernel callbacks are quiescent. Async work may execute
+outside the admitted task tree. Consumers must not infer causal turn joins or
+claim complete lifecycle coverage from a zero loss count alone.

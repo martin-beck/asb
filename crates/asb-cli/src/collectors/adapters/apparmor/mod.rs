@@ -130,9 +130,9 @@ const PROBE_LOSS_SCOPE_PARTIAL: &str = "Kernel kprobe and kretprobe misses are n
 const PROBE_LOSS_SCOPE_REVIEWED: &str = "Kernel probe misses and callback quiescence are not independently accounted; zero transport losses do not establish complete capture.";
 fn probe_mechanism(version: u16) -> Option<(&'static str, &'static str)> {
     match version {
-        15 => Some(("sched_prepare_exec", "ordinary-kprobe")),
-        16 => Some(("begin_new_exec", "kprobe-multi")),
-        18 => Some(("begin_new_exec", "ordinary-kprobe")),
+        15 | 21 => Some(("sched_prepare_exec", "ordinary-kprobe")),
+        16 | 22 => Some(("begin_new_exec", "kprobe-multi")),
+        18 | 23 => Some(("begin_new_exec", "ordinary-kprobe")),
         _ => None,
     }
 }
@@ -367,7 +367,6 @@ fn file_rule_candidate(event: &protocol::Event) -> Option<String> {
     (!permissions.is_empty()).then(|| format!("\"{path}\" {permissions},"))
 }
 
-#[cfg(test)]
 fn profile_is_complain(profiles: &str) -> bool {
     let expected = format!("{PROFILE} (complain)");
     profiles
@@ -380,25 +379,92 @@ fn profile_is_complain(profiles: &str) -> bool {
         == [expected]
 }
 
-fn require_complain_profile(executable: &Path) -> Result<(), String> {
-    let status = std::process::Command::new("sudo")
-        .arg("-n")
-        .arg(executable)
-        .arg("--check-profile")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|error| format!("cannot check loaded AppArmor profile: {error}"))?;
-    if !status.success() {
-        return Err(format!(
-            "AppArmor collector requires the {PROFILE} profile in complain mode. Load the profile installed with apparmor-core using `sudo apparmor_parser -a -K <project-tools>/apparmor-core/asb-observe-complain.profile` and retry; never replace an existing profile without checking its owner."
-        ));
+fn verified_profile_helper<T>(
+    tools: Option<&Path>,
+    launch: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let tools = tools.ok_or("initialize an ASB project with `asb init`")?;
+    let root = tools.join("apparmor-core");
+    let _installation_locks = lock_installation(&root)?;
+    crate::tools::apparmor_core::require_current_sources(&root)?;
+    let executable = root.join("bin/apparmor-core");
+    launch(&executable)
+}
+
+fn profile_probe_result(success: bool) -> Result<(), String> {
+    if success {
+        Ok(())
+    } else {
+        Err(format!(
+            "AppArmor complain profile status is unknown: the non-interactive privileged profile check failed. The {PROFILE} profile may be missing, unreadable, or not in complain mode, or sudo may deny this helper invocation. Inspect host policy and helper authorization before making any profile change; loading a complain profile can weaken confinement."
+        ))
+    }
+}
+
+fn require_complain_profile(tools: Option<&Path>) -> Result<(), String> {
+    let status = verified_profile_helper(tools, |executable| {
+        std::process::Command::new("sudo")
+            .arg("-n")
+            .arg(executable)
+            .arg("--check-profile")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|error| format!("cannot check loaded AppArmor profile: {error}"))
+    })?;
+    profile_probe_result(status.success())
+}
+
+fn check_complain_profile_without_helper() -> Result<(), String> {
+    let profiles = std::fs::read_to_string("/sys/kernel/security/apparmor/profiles")
+        .map_err(|error| format!("unknown: cannot inspect loaded AppArmor profiles ({error})"))?;
+    if !profile_is_complain(&profiles) {
+        return Err("asb-observe-complain is not uniquely visible in complain mode; inspect host policy before loading a profile".into());
+    }
+    let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
+        .map_err(|error| format!("unknown: cannot inspect current AppArmor label: {error}"))?;
+    if !matches!(
+        label.trim(),
+        "unconfined" | "unconfined (unconfined)" | "asb-observe-complain (complain)"
+    ) {
+        return Err("refusing to replace an existing AppArmor profile".into());
     }
     Ok(())
 }
 
-fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String> {
+fn standalone_apparmor_check(
+    tools: Option<&Path>,
+    options: &crate::collectors::StandaloneOptions,
+    diagnostic: bool,
+) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err("use a supported Linux host".into());
+    }
+    core_prerequisites(tools, true, options.scoped_sudo)?;
+    if options.apparmor_complain {
+        if diagnostic {
+            check_complain_profile_without_helper()?;
+        } else {
+            require_complain_profile(tools)?;
+            let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
+                .map_err(|error| format!("cannot inspect current AppArmor label: {error}"))?;
+            if !matches!(
+                label.trim(),
+                "unconfined" | "unconfined (unconfined)" | "asb-observe-complain (complain)"
+            ) {
+                return Err("refusing to replace an existing AppArmor profile".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn core_prerequisites(
+    tools: Option<&Path>,
+    diagnostic: bool,
+    probe: bool,
+) -> Result<std::path::PathBuf, String> {
     crate::collectors::standalone_lsm("apparmor")?;
     if !Path::new("/sys/kernel/btf/vmlinux").is_file() {
         return Err("enable kernel BTF and mount sysfs".into());
@@ -410,11 +476,15 @@ fn core_prerequisites(tools: Option<&Path>) -> Result<std::path::PathBuf, String
         return Err("AppArmor collection requires the project-local helper and object. Run `asb tool install apparmor-core` and retry.".into());
     }
     crate::tools::apparmor_core::require_current_sources(&tools.join("apparmor-core"))?;
-    if !measurements::passwordless_sudo_available() {
-        return Err(measurements::passwordless_sudo_error(
-            "apparmor-core",
-            &executable,
-        ));
+    if !probe {
+        if diagnostic {
+            crate::collectors::standalone_privilege("apparmor-core")?;
+        } else if !measurements::passwordless_sudo_available() {
+            return Err(measurements::passwordless_sudo_error(
+                "apparmor-core",
+                &executable,
+            ));
+        }
     }
     Ok(object)
 }
@@ -444,6 +514,9 @@ fn hooks() -> Result<Vec<String>, String> {
 
 impl CollectorAdapter for AppArmorCollector {
     fn supports_standalone(&self) -> bool {
+        true
+    }
+    fn supports_standalone_attachment_probe(&self) -> bool {
         true
     }
     fn standalone_prepare_launch(
@@ -507,44 +580,47 @@ impl CollectorAdapter for AppArmorCollector {
         tools: Option<&Path>,
         options: &crate::collectors::StandaloneOptions,
     ) -> Option<Result<(), String>> {
-        Some((|| {
-            if !cfg!(target_os = "linux") {
-                return Err("use a supported Linux host".into());
-            }
-            core_prerequisites(tools)?;
-            if options.apparmor_complain {
-                require_complain_profile(&measurements::resolve_executable(
-                    tools,
-                    "apparmor-core",
-                ))?;
-                let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
-                    .map_err(|error| format!("cannot inspect current AppArmor label: {error}"))?;
-                if !matches!(
-                    label.trim(),
-                    "unconfined" | "unconfined (unconfined)" | "asb-observe-complain (complain)"
-                ) {
-                    return Err("refusing to replace an existing AppArmor profile".into());
-                }
-            }
-            Ok(())
-        })())
+        Some(standalone_apparmor_check(tools, options, false))
+    }
+    fn standalone_diagnostic_check(
+        &self,
+        tools: Option<&Path>,
+        options: &crate::collectors::StandaloneOptions,
+    ) -> Option<Result<(), String>> {
+        Some(standalone_apparmor_check(tools, options, true))
     }
     fn standalone_features(
         &self,
         tools: Option<&Path>,
         options: &crate::collectors::StandaloneOptions,
     ) -> Vec<crate::collectors::StandaloneFeature> {
-        use crate::collectors::{self, StandaloneFeature};
+        use crate::collectors::{
+            self, StandaloneFeature, StandaloneRemediation, StandaloneSetupAction,
+        };
         let mut features = vec![
             StandaloneFeature {
                 name: "AppArmor LSM",
                 result: collectors::standalone_lsm("apparmor"),
                 description: "Active AppArmor security module",
+                remediation: Some(StandaloneRemediation {
+                    description: "Consult the host administrator: enabling AppArmor may require a kernel with AppArmor support and a boot configuration change followed by a reboot.",
+                    action: None,
+                    advice: collectors::lsm_inspection_advice(),
+                    requires_privilege: true,
+                    persistent: true,
+                }),
             },
             StandaloneFeature {
                 name: "AppArmor BTF",
                 result: collectors::standalone_btf(),
                 description: "Kernel type information for CO-RE probes",
+                remediation: Some(StandaloneRemediation {
+                    description: "Ensure sysfs is mounted and use a kernel exposing vmlinux BTF; changing the kernel may require a reboot.",
+                    action: None,
+                    advice: collectors::btf_inspection_advice(),
+                    requires_privilege: true,
+                    persistent: true,
+                }),
             },
             StandaloneFeature {
                 name: "AppArmor helper",
@@ -555,36 +631,48 @@ impl CollectorAdapter for AppArmorCollector {
                     crate::tools::apparmor_core::require_current_sources,
                 ),
                 description: "Current project helper and BPF object",
+                remediation: Some(StandaloneRemediation {
+                    description: "Install or update the project-local helper in the selected ASB project.",
+                    action: Some(StandaloneSetupAction::InstallTool("apparmor-core")),
+                    advice: Vec::new(),
+                    requires_privilege: false,
+                    persistent: true,
+                }),
             },
             StandaloneFeature {
                 name: "AppArmor privilege",
-                result: collectors::standalone_privilege("apparmor-core"),
-                description: "Non-interactive helper privilege prerequisite",
+                result: if options.scoped_sudo {
+                    collectors::standalone_probe_privilege()
+                } else {
+                    collectors::standalone_privilege("apparmor-core")
+                },
+                description: "Helper authorization is checked during collector startup",
+                remediation: Some(StandaloneRemediation {
+                    description: if options.scoped_sudo {
+                        "Ask the host administrator to authorize the exact helper invocation; tracing helpers have privileged access."
+                    } else {
+                        "Automatic selection requires sudo -n true; alternatively select --collector apparmor explicitly and ask the administrator to authorize its exact helper invocation. Tracing helpers have privileged access."
+                    },
+                    action: None,
+                    advice: Vec::new(),
+                    requires_privilege: true,
+                    persistent: true,
+                }),
             },
         ];
         if options.apparmor_complain {
-            let result =
-                require_complain_profile(&measurements::resolve_executable(tools, "apparmor-core"))
-                    .and_then(|()| {
-                        let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
-                            .map_err(|error| {
-                                format!("cannot inspect current AppArmor label: {error}")
-                            })?;
-                        if matches!(
-                            label.trim(),
-                            "unconfined"
-                                | "unconfined (unconfined)"
-                                | "asb-observe-complain (complain)"
-                        ) {
-                            Ok(())
-                        } else {
-                            Err("refusing to replace an existing AppArmor profile".into())
-                        }
-                    });
+            let result = check_complain_profile_without_helper();
             features.push(StandaloneFeature {
                 name: "Complain profile",
                 result,
                 description: "Requested optional workload profile transition",
+                remediation: Some(StandaloneRemediation {
+                    description: "Inspect the installed profile and host policy before loading it; complain mode can weaken confinement. See docs/APPARMOR_ANALYSIS.md.",
+                    action: None,
+                    advice: Vec::new(),
+                    requires_privilege: true,
+                    persistent: true,
+                }),
             });
         }
         features
@@ -673,7 +761,11 @@ impl CollectorAdapter for AppArmorCollector {
                 ));
             }
             hooks()?;
-            let object = core_prerequisites(context.tool_dir)?;
+            let object = core_prerequisites(
+                context.tool_dir,
+                context.standalone,
+                context.standalone && context.standalone_options.scoped_sudo,
+            )?;
             if !context.standalone {
                 let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
                     .map_err(|error| format!("cannot qualify AppArmor kernel release: {error}"))?;
@@ -690,10 +782,7 @@ impl CollectorAdapter for AppArmorCollector {
                     Some(read_apparmor_label("/proc/self/attr/apparmor/current")?);
             }
             if !context.standalone || context.standalone_options.apparmor_complain {
-                require_complain_profile(&measurements::resolve_executable(
-                    context.tool_dir,
-                    "apparmor-core",
-                ))?;
+                require_complain_profile(context.tool_dir)?;
             }
             context.sudo_collectors.insert("apparmor-core".into());
             state.object = Some(object);
@@ -840,7 +929,7 @@ impl CollectorAdapter for AppArmorCollector {
             .values()
             .filter(|status| **status == 1)
             .count();
-        let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18);
+        let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23);
         state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
         if !partial && detail.manifest["audit_events"].as_u64() != Some(state.audit_events) {
             return Err(
@@ -884,6 +973,10 @@ impl CollectorAdapter for AppArmorCollector {
                 "coverage":{"linux_release":std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_owned()),"inventory_release":"7.3.8","inventory_hooks":inventory.len(),
                     "lineage_receipt_version":1,
                     "lineage_root_identity_v1":state.root_identity,
+                    "task_exit_records":if stream.version >= 19 { Some(stream.total_exits) } else { None },
+                    "task_exit_records_retained":if stream.version >= 19 { Some(stream.exits.len()) } else { None },
+                    "task_lifecycle_consistency":if stream.version >= 19 { Some(stream.lifecycle.label()) } else { None },
+                    "task_exit_scope":"Observed task exits only; no completeness or causal ownership is established",
                     "attached_hook_and_audit_receipts":attached,"hook_receipts":hook_receipts,"transport_losses":stream.losses,
                     "portability_scope":if partial { "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable." } else { "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven." },
                     "exec_lifecycle_scope":if partial { EXEC_SCOPE_PARTIAL } else { EXEC_SCOPE_REVIEWED },
@@ -1173,12 +1266,14 @@ impl measurements::Session {
             .parent()
             .ok_or("AppArmor collector directory missing")?;
         let installation_locks = lock_installation(root)?;
+        crate::interruption::check().map_err(|error| error.to_string())?;
         crate::tools::apparmor_core::require_current_sources(root)?;
         if measurements::resolve_executable(self.tool_dir.as_deref(), "apparmor-core")
             != root.join("bin/apparmor-core")
         {
             return Err("AppArmor collector helper changed after preflight; reinstall apparmor-core and retry".into());
         }
+        crate::interruption::check().map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         let channel = self.boundary_channels_requested;
         #[cfg(target_os = "linux")]
@@ -1241,6 +1336,12 @@ impl measurements::Session {
             )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
+            if crate::interruption::requested() {
+                return Err(collector.startup_failure(
+                    "AppArmor attachment interrupted".into(),
+                    self._directory_owner.clone(),
+                ));
+            }
             let polled = match collector.producer.poll() {
                 Ok(polled) => polled,
                 Err(error) => {
@@ -1267,7 +1368,14 @@ impl measurements::Session {
             };
             match protocol::ready(&prefix) {
                 Ok(true) => {
-                    let receipt = protocol::ready_target(&prefix)?;
+                    let receipt = match protocol::ready_target(&prefix) {
+                        Ok(receipt) => receipt,
+                        Err(error) => {
+                            return Err(
+                                collector.startup_failure(error, self._directory_owner.clone())
+                            );
+                        }
+                    };
                     if receipt.pid != target.pid
                         || receipt.start_ticks != target.start_time_ticks
                         || receipt.attach != self.state::<State>().borrow().attach
@@ -1573,6 +1681,44 @@ fn attributed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complain_profile_never_launches_missing_or_stale_project_helper() {
+        use std::cell::Cell;
+        let called = Cell::new(false);
+        assert!(
+            verified_profile_helper(None, |_| {
+                called.set(true);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!called.get());
+
+        let tools =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-profile-helper-")
+                .unwrap();
+        let helper = tools.join("apparmor-core/bin");
+        std::fs::create_dir_all(&helper).unwrap();
+        std::fs::write(helper.join("apparmor-core"), b"not a verified helper").unwrap();
+        assert!(
+            verified_profile_helper(Some(&tools), |_| {
+                called.set(true);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn denied_profile_check_does_not_claim_profile_is_missing() {
+        let error = profile_probe_result(false).unwrap_err();
+        assert!(error.contains("status is unknown"));
+        assert!(error.contains("sudo may deny"));
+        assert!(error.contains("before making any profile change"));
+        assert!(profile_probe_result(true).is_ok());
+    }
 
     #[test]
     fn collector_launch_uses_installer_destination_lock() {

@@ -68,6 +68,9 @@ static void check_buffered_transport(void) {
   struct event event = {.hook_id = 1, .process_start_boottime_ns = 123};
   struct reader reader = {};
   for (unsigned i = 0; i < 100000; i++) assert(receive(&reader, &event, sizeof(event)) == 0);
+  struct lifecycle_event lifecycle = {.kind = 1, .child_tid = 123, .child_start_boottime_ns = 456};
+  assert(receive(&reader, &lifecycle, sizeof(lifecycle)) == 0);
+  assert(receive(&reader, &lifecycle, sizeof(lifecycle) - 1) == -1 && reader.truncations == 1);
   struct final terminal = {.drain_outcome = 1};
   assert(emit(3, &terminal, sizeof(terminal)) == 0 && fflush(stdout) == 0);
   assert(fseek(capture, 0, SEEK_END) == 0);
@@ -88,10 +91,15 @@ static void check_buffered_transport(void) {
       assert(header.length == sizeof(header) + sizeof(decoded));
       memcpy(&decoded, data + position + sizeof(header), sizeof(decoded));
       assert(decoded.hook_id == 1 && decoded.process_start_boottime_ns == 123);
+    } else if (header.kind == 5) {
+      struct lifecycle_event decoded;
+      assert(header.length == sizeof(header) + sizeof(decoded));
+      memcpy(&decoded, data + position + sizeof(header), sizeof(decoded));
+      assert(decoded.kind == 1 && decoded.child_tid == 123 && decoded.child_start_boottime_ns == 456);
     }
     position += header.length;
   }
-  assert(position == (size_t)length && expected == 100036);
+  assert(position == (size_t)length && expected == 100037);
   assert(munmap((void *)data, length) == 0);
   assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
   assert(fclose(capture) == 0);

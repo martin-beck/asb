@@ -508,6 +508,16 @@ fn context_accounting_summary(label: &str, value: Option<&Value>) -> String {
         }
     );
     if let Some(phases) = value["phases"].as_object() {
+        // These are disjoint classifier outcomes, not assignments of gap or
+        // boundary-crossing activity to a causal turn.
+        let phase = |name: &str| phases.get(name).and_then(Value::as_u64).unwrap_or(0);
+        let before = phase("startup") + phase("before-first-turn");
+        let after = phase("teardown") + phase("after-last-turn");
+        html.push_str(&format!(
+            "<p>Raw-window partition: wholly inside a turn {raw}; crossing a turn boundary {}; between turns {}; before first turn {before}; after last turn {after}; outside execution {}; crossing execution boundary {}; unclassified {}; clock or context unavailable {unknown}.</p>",
+            phase("boundary-crossing"), phase("inter-turn"), phase("outside-execution"),
+            phase("execution-boundary-crossing"), phase("unclassified")
+        ));
         let details = phases
             .iter()
             .map(|(phase, count)| format!("{}: {}", escape(phase), report_u64(count)))
@@ -518,6 +528,18 @@ fn context_accounting_summary(label: &str, value: Option<&Value>) -> String {
         }
     }
     html
+}
+
+fn context_capture_losses(label: &str, value: Option<&Value>) -> String {
+    let losses = value.filter(|value| !value.is_null());
+    format!(
+        "<p>{} recorded capture loss counters: {}. These counters do not establish complete capture or shutdown.</p>",
+        escape(label),
+        escape(&losses.map_or_else(
+            || "unavailable".into(),
+            |value| { serde_json::to_string(value).unwrap_or_else(|_| "unavailable".into()) }
+        ))
+    )
 }
 
 fn render_context_comparison(apparmor: Option<&Value>, landlock: Option<&Value>) -> String {
@@ -770,6 +792,7 @@ fn landlock_artifact_qualification(verification: Option<&Value>) -> Value {
         },
         "turn_clock_reconciled": verification.and_then(|value| value["turn_clock_reconciled"].as_bool()),
         "classification_complete": verification.and_then(|value| value["classification_complete"].as_bool()),
+        "lifecycle_reconciliation": verification.and_then(|value| value.get("lifecycle_reconciliation")).cloned().unwrap_or(Value::Null),
         "integrity_losses": verification.and_then(|value| value.get("integrity_losses")).cloned().unwrap_or(Value::Null),
         "observation_completeness": "unproven"
     })
@@ -1775,6 +1798,22 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                         escape(&serde_json::to_string(&qualification["integrity_losses"]).unwrap_or_default())
                     ));
                 }
+                if row
+                    .collector_documents
+                    .get("landlock-raw-verification")
+                    .is_some_and(|verification| {
+                        matches!(
+                            verification["lifecycle_reconciliation"].as_str(),
+                            Some(
+                                "unavailable-identity-limit"
+                                    | "unavailable-recorded-loss"
+                                    | "unqualified-live-attach"
+                            )
+                        )
+                    })
+                {
+                    html.push_str("<p><strong>Landlock lifecycle reconciliation unavailable:</strong> retained events do not establish complete ancestry or task identity continuity.</p>");
+                }
                 match turn_document.and_then(|turns| landlock_turn_scope(turns, "landlock")) {
                     Some(LandlockTurnScope::Legacy) => html.push_str("<p><strong>Legacy phase-enriched evidence:</strong> recorded turn assignments can include startup or teardown outside raw logical turns. Shared temporal context does not establish causal ownership.</p>"),
                     Some(LandlockTurnScope::Unknown) => html.push_str("<p><strong>Unknown Landlock turn scope:</strong> the recorded scope is missing, malformed, conflicting or unrecognized; recorded assignments are not raw-turn counts.</p>"),
@@ -2123,6 +2162,18 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             apparmor_context.as_ref(),
             landlock_context.as_ref(),
         ));
+        if apparmor_context.is_some() || landlock_context.is_some() {
+            html.push_str(&context_capture_losses(
+                "AppArmor",
+                apparmor.and_then(|document| document["coverage"].get("transport_losses")),
+            ));
+            html.push_str(&context_capture_losses(
+                "Landlock",
+                row.collector_documents
+                    .get("landlock-raw-verification")
+                    .and_then(|document| document.get("integrity_losses")),
+            ));
+        }
         html.push_str("</section>");
     }
     html.push_str("</main></body></html>");
@@ -2654,7 +2705,7 @@ fn render_apparmor_section(
         .and_then(report_count);
     let rules = document.and_then(|value| value["candidate_rules"].as_array());
     html.push_str(&format!(
-        "<p><strong>Status:</strong> {}. Captured hook events: {}. Candidate rules: {}. Attributed completed-turn events: {}.</p>",
+        "<p><strong>Status:</strong> {}. Captured hook events: {}. Candidate rules: {}. Inline audit sample events in recorded turn windows: {}. This is not the full-stream count; see shared temporal accounting below when available.</p>",
         escape(status),
         captured.map_or_else(|| "Unavailable".into(), |value| value.to_string()),
         rules.map_or_else(|| "Unavailable".into(), |value| value.len().to_string()),
@@ -3680,6 +3731,53 @@ mod tests {
         assert!(html.contains("not all unqualified raw observations"));
         assert!(!html.contains("100.0%"));
         assert!(!html.contains("<td>3</td>"));
+    }
+
+    #[test]
+    fn temporal_summary_partitions_raw_windows_without_causal_claims() {
+        for (envelope, phases, before, after) in [
+            (
+                true,
+                json!({"turn":2,"boundary-crossing":1,"inter-turn":3,"startup":4,"teardown":5,"outside-execution":6,"execution-boundary-crossing":7,"unclassified":8,"clock-unavailable":9}),
+                4,
+                5,
+            ),
+            (
+                false,
+                json!({"turn":2,"boundary-crossing":1,"inter-turn":3,"before-first-turn":4,"after-last-turn":5,"unclassified":8,"clock-unavailable":9}),
+                4,
+                5,
+            ),
+        ] {
+            let events = phases
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|value| value.as_u64().unwrap())
+                .sum::<u64>();
+            let allocated = if envelope { 14 } else { 5 };
+            let value = json!({"events":events,"excluded_events":0,"source_qualified":true,"context_available":true,
+                "execution_envelope_available":envelope,"phases":phases,"raw_turns":{"1":2},"allocated_turns":{"1":allocated}});
+            let html = context_accounting_summary("Landlock", Some(&value));
+            assert!(html.contains(&format!("wholly inside a turn 2; crossing a turn boundary 1; between turns 3; before first turn {before}; after last turn {after}")));
+            assert!(html.contains("unclassified 8; clock or context unavailable 9"));
+            assert!(html.contains("Attribution is incomplete"));
+        }
+        let missing = json!({"events":4,"source_qualified":true,"context_available":false});
+        assert!(
+            !context_accounting_summary("Landlock", Some(&missing))
+                .contains("Raw-window partition")
+        );
+        let unverified = json!({"events":4,"source_qualified":false,"context_available":true});
+        assert!(
+            !context_accounting_summary("Landlock", Some(&unverified))
+                .contains("Raw-window partition")
+        );
+        assert!(context_capture_losses("AppArmor", None).contains("unavailable"));
+        assert!(
+            context_capture_losses("Landlock", Some(&json!({"lost":2})))
+                .contains("&quot;lost&quot;:2")
+        );
     }
 
     #[test]
@@ -4750,9 +4848,13 @@ mod tests {
         assert!(html.contains("4096 of 5000 audit events"));
         assert!(html.contains("inline counts exclude the remaining events"));
         assert!(html.contains("when verified and available"));
+        assert!(html.contains("Inline audit sample events in recorded turn windows"));
+        assert!(html.contains("not the full-stream count"));
+        assert!(!html.contains("Attributed completed-turn events"));
         let complete = serde_json::json!({"audit_details_truncated":false});
         assert!(
-            !render_apparmor_section(Some(&complete), None, None).contains("Inline audit sample")
+            !render_apparmor_section(Some(&complete), None, None)
+                .contains("inline counts exclude the remaining events")
         );
     }
 

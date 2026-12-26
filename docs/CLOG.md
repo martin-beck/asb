@@ -6,6 +6,10 @@ host and the chosen ASB project:
 
 ```sh
 clog check --project-dir /path/to/project
+clog check --project-dir /path/to/project --collector landlock --json
+clog check --project-dir /path/to/project --collector landlock --probe-output ./clog-probe --json
+clog setup --project-dir /path/to/project --collector landlock
+clog setup --project-dir /path/to/project --collector landlock --apply --yes
 clog run --project-dir /path/to/project --output ./clog-results -- command arg
 clog attach --project-dir /path/to/project --output ./attached-results PID [PID...]
 ```
@@ -14,7 +18,70 @@ The output directory must not already exist. By default, every collector whose
 prerequisites are available is selected. Repeat `--collector apparmor` or
 `--collector landlock` to require specific collectors instead. A missing
 explicitly selected collector is an error. Hook attachment is verified during
-the run, not by `clog check`; a prerequisite check is not a coverage proof.
+the run and by an explicitly requested check probe; a prerequisite check is
+not a coverage proof.
+
+`clog check` and `clog setup` accept repeated `--collector` options to inspect
+only selected standalone collectors and `--json` for a versioned structured
+result. The check returns successfully when diagnostics were produced, even
+when a collector is unavailable; inspect its `ready` field. `clog setup` alone
+is a preview: it does not install tools, change host settings, or execute its
+suggested commands. It shows collector-owned actions for unavailable features,
+including whether each may require privilege or persistent changes in JSON.
+After reviewing the plan, `clog setup --apply --yes` builds and installs only
+the selected collectors' missing or stale helpers using ASB's existing tool
+installer. This writes persistent files to the configured tools directory,
+which may be outside the project root. It does not install system packages,
+change kernel or boot settings, configure sudo, or modify AppArmor profiles.
+Installer process logs also remain under the project root in
+`.asb-install-step-*` directories; installation lock files remain beside
+destinations. Symlinks may redirect helper files and lock files outside the
+configured tools directory; do not let untrusted users modify the project or
+tools tree during setup.
+Installation stops on the first failure; earlier successful actions and partial
+build or replacement files may remain. Clog checks for interruption between
+installer actions; a terminal signal may also cancel an active installer
+process. Filesystem stalls may delay settlement indefinitely.
+Re-run `clog check` afterwards: successful installation does not mean all
+prerequisites are satisfied. JSON is supported for preview, not apply.
+Kernel configuration, LSM boot selection, sysfs and sudo advice must be checked
+against the host; changing a kernel or boot configuration may require a reboot.
+For unavailable LSM and BTF prerequisites, `check` and `setup` also show
+read-only inspection commands, including the running kernel's configuration
+file when it is present. These commands are advisory and are never run by
+`setup --apply`; boot settings and security-module activation require an
+administrator to assess the existing policy and reboot when necessary.
+In JSON, remediation-level privilege and persistence flags describe the host
+change; each advisory command has its own effect flags.
+An explicit `--project-dir` must name the project root; without it, Clog finds
+an initialized parent project. The same selection applies to checks and
+capture. JSON output requires a UTF-8 project path and otherwise fails with a
+diagnostic. Default checks do not attempt eBPF attachment and do not provide a
+least-privilege authorization probe. Optional complain-profile checks read
+the visible AppArmor profile list without starting a helper; an unreadable list
+leaves the status unknown. To explicitly test attachment, add
+`--probe-output NEWDIR`: Clog creates a private directory, starts each selected
+supported collector against its own stopped, ASB-owned process, verifies its
+startup receipt, stops the collector, and retains the evidence. The probe does
+require the new directory's parent to be owned by the current user and
+inaccessible to group and others. Ancestors must be owned by root or the
+current user and not writable by others unless sticky with a current-user-owned
+direct child. Path components must not be symlinks or `..`; protect the path
+against concurrent modification by other processes using the same account. It
+does not transition AppArmor profiles and cannot be combined with
+`--apparmor-complain`. Per-collector results distinguish an attached probe from
+unavailable prerequisites, unsupported probes and failures. Probe success is
+not proof of complete coverage or absence of event loss. Like ordinary checks,
+the command reports diagnostics successfully even when a collector is not ready;
+inspect the result fields. The probe tests the helper's configured sudo route
+directly. With explicit collector selection, privilege is unknown until collector
+startup; `run` and `attach` can fail even when basic prerequisites are present.
+JSON schema version 2 reports `readiness` as `ready`, `unavailable`, or
+`unknown`, and each feature has a corresponding `status`. The `ready` and
+`available` fields are null when unknown. Probe results apply only to the
+specific probe invocation and do not establish authorization for other modes.
+After any probe failure, later probes are not attempted because cleanup may be
+unconfirmed; inspect or retry them individually.
 
 `clog attach` observes already-running process roots and their descendants until
 the last explicitly listed root exits, even if other descendants remain alive.
@@ -75,10 +142,16 @@ prove that it can load or attach. Kernels missing required BPF, BTF, attach-cook
 may not support the helper at all. Both collectors need kernel BTF and noninteractive
 privilege for their helpers. `clog check` reports the first missing prerequisite
 in its collector summary as well as independent host prerequisite rows and
-enablement advice supplied by each collector. The current ASB privilege route
-requires `sudo -n true`; it does not support helper-only sudo policies or a
-sudo-free root/capability route. Check results do not prove that the helper's
-actual argument-bearing invocation is authorized.
+enablement advice supplied by each collector. When collectors are selected
+explicitly, standalone Clog invokes each helper through noninteractive sudo and
+checks the actual invocation at startup; helper-scoped sudo policies can work
+without authorizing `sudo -n true`. Automatic collector selection still uses
+the existing `sudo -n true` prerequisite, so select authorized collectors with
+`--collector` when using a scoped policy. Such
+helpers have significant tracing privileges and their arguments and executable
+ownership must be assessed by the host administrator. A sudo-free
+root/capability route is not yet supported. Check results do not prove that the
+helper's actual argument-bearing invocation is authorized.
 
 Clog waits for the principal and its descendants to finish. It writes one HTML
 report per collector, grouping events by PID and kernel process-leader start

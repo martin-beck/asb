@@ -281,7 +281,7 @@ impl Producer {
                         fault,
                     )
                 })
-                .map_err(|error| format!("cannot start collector capture worker: {error}"))?;
+                .map_err(|error| format!("cannot start collector capture worker: {error}; unadmitted guardian cleanup is unconfirmed"))?;
             Ok(Self {
                 active: Some(Active::Process(Process {
                     id,
@@ -653,18 +653,20 @@ fn capture(
             .and_then(|()| super::snapshot::nonblocking(err))
             .map_err(|error| error.to_string())?;
         pipes_nonblocking = true;
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || crate::interruption::requested() {
             return Err("collector cancelled before principal admission".into());
         }
         if measured_principal {
-            let principal = gate.start_measured_principal().map_err(|error| error.to_string())?;
-            if stop.load(Ordering::Acquire) {
+            let principal = gate.start_measured_principal_when(|| !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())?;
+            if stop.load(Ordering::Acquire) || crate::interruption::requested() {
                 return Err("collector cancelled before principal admission".into());
             }
-            gate.resume_measured_principal(principal).map_err(|error| error.to_string())?;
+            if !gate.resume_measured_principal_when(principal, || !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())? {
+                return Err("collector cancelled before principal admission".into());
+            }
             principal_state.store(principal, Ordering::Release);
-        } else {
-            gate.resume().map_err(|error| error.to_string())?;
+        } else if !gate.resume_when(|| !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())? {
+            return Err("collector cancelled before principal admission".into());
         }
         let mut lengths = [0, 0];
         let mut eof = [false; 2];
@@ -837,10 +839,18 @@ fn capture(
                 }
             }
             let cleanup_deadline = Instant::now() + GUARDIAN_SETTLEMENT_BUDGET;
-            let mut cleanup_error = gate
-                .request_cancel()
-                .err()
-                .map(|error| format!("cannot request collector guardian cancellation: {error}"));
+            let mut cleanup_error = match gate.cancel_unadmitted_until(cleanup_deadline) {
+                Some(Ok(_)) => {
+                    cleanup_confirmed = true;
+                    None
+                }
+                Some(Err(error)) => Some(format!(
+                    "cannot settle unadmitted collector guardian: {error}"
+                )),
+                None => gate.request_cancel().err().map(|error| {
+                    format!("cannot request collector guardian cancellation: {error}")
+                }),
+            };
             while !cleanup_confirmed && cleanup_error.is_none() && Instant::now() < cleanup_deadline
             {
                 if pipes_nonblocking {
@@ -1431,69 +1441,10 @@ pub(super) mod tests {
         exercise_managed_launcher(true);
     }
 
-    pub(crate) fn validate_landlock_fixture_capture(capture: &[u8]) -> Result<(), &'static str> {
-        let mut offset = 0usize;
-        let mut sequence = 1u64;
-        let mut hooks = 0u16;
-        let mut finished = false;
-        while offset < capture.len() {
-            let header = capture.get(offset..offset + 32).ok_or("truncated header")?;
-            let u16_at = |at| u16::from_ne_bytes(header[at..at + 2].try_into().unwrap());
-            let u32_at = |at| u32::from_ne_bytes(header[at..at + 4].try_into().unwrap());
-            let u64_at = |at| u64::from_ne_bytes(header[at..at + 8].try_into().unwrap());
-            if u32_at(0) != 0x4153_4c4c
-                || u16_at(4) != 2
-                || u32_at(12) != 0
-                || u64_at(16) != sequence
-                || u64_at(24) == 0
-                || finished
-            {
-                return Err("invalid capture header or frame order");
-            }
-            let length = usize::try_from(u32_at(8)).map_err(|_| "invalid frame length")?;
-            let end = offset.checked_add(length).ok_or("frame length overflow")?;
-            if length < 32 || end > capture.len() {
-                return Err("truncated frame");
-            }
-            let body = &capture[offset + 32..end];
-            match u16_at(6) {
-                1 if sequence == 1 && body.is_empty() => {}
-                4 if sequence > 1 && hooks < 33 && body.len() == 8 => {
-                    hooks += 1;
-                    let id = u16::from_ne_bytes(body[..2].try_into().unwrap());
-                    if id != hooks || !matches!(body[2], 1 | 2) {
-                        return Err("invalid hook receipt");
-                    }
-                }
-                2 if hooks == 33 && body.len() == 88 => {}
-                3 if hooks == 33 && body.len() == 48 => {
-                    if body[..40]
-                        .chunks_exact(8)
-                        .any(|counter| u64::from_ne_bytes(counter.try_into().unwrap()) != 0)
-                    {
-                        return Err("nonzero final integrity counter");
-                    }
-                    let diagnostics = u64::from_ne_bytes(body[40..48].try_into().unwrap());
-                    let version = 1u64 << 63;
-                    let causes = 511u64;
-                    if diagnostics != 0
-                        && (diagnostics & version == 0
-                            || diagnostics & !(version | causes) != 0
-                            || diagnostics & causes != 0)
-                    {
-                        return Err("invalid final lifecycle diagnostics");
-                    }
-                    finished = true;
-                }
-                _ => return Err("invalid capture frame"),
-            }
-            offset = end;
-            sequence += 1;
-        }
-        if !finished {
-            return Err("missing final receipt");
-        }
-        Ok(())
+    pub(crate) fn validate_landlock_fixture_capture(capture: &[u8]) -> Result<(), String> {
+        crate::collectors::adapters::landlock::implementation::validate_complete_fixture_capture(
+            capture,
+        )
     }
 
     #[test]
@@ -1538,6 +1489,58 @@ pub(super) mod tests {
         let mut duplicate = capture.clone();
         duplicate[32 + 16] = 1;
         assert!(validate_landlock_fixture_capture(&duplicate).is_err());
+
+        let mut v6 = Vec::new();
+        let mut append_v6 = |kind: u16, body: &[u8], sequence: u64| {
+            v6.extend_from_slice(&0x4153_4c4cu32.to_le_bytes());
+            v6.extend_from_slice(&6u16.to_le_bytes());
+            v6.extend_from_slice(&kind.to_le_bytes());
+            v6.extend_from_slice(&(32u32 + body.len() as u32).to_le_bytes());
+            v6.extend_from_slice(&0u32.to_le_bytes());
+            v6.extend_from_slice(&sequence.to_le_bytes());
+            v6.extend_from_slice(&100u64.to_le_bytes());
+            v6.extend_from_slice(body);
+        };
+        let mut target = [0u8; 24];
+        target[..4].copy_from_slice(&42u32.to_le_bytes());
+        target[8..16].copy_from_slice(&123u64.to_le_bytes());
+        target[16..24].copy_from_slice(&100u64.to_le_bytes());
+        append_v6(1, &target, 1);
+        for id in 1u16..=33 {
+            let mut receipt = [0u8; 8];
+            receipt[..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            append_v6(4, &receipt, u64::from(id) + 1);
+        }
+        let mut fork = [0u8; 80];
+        for (offset, value) in [(0, 1u32), (4, 42), (8, 42), (12, 43), (16, 43)] {
+            fork[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (offset, value) in [
+            (24, 123u64),
+            (32, 124),
+            (40, 1_230_000_000),
+            (48, 1_240_000_000),
+            (56, 1_230_000_000),
+            (64, 1_240_000_000),
+            (72, 20),
+        ] {
+            fork[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        append_v6(5, &fork, 35);
+        let mut final_receipt = [0u8; 56];
+        final_receipt[48..56].copy_from_slice(&1u64.to_le_bytes());
+        append_v6(3, &final_receipt, 36);
+        assert!(validate_landlock_fixture_capture(&v6).is_ok());
+        let mut lost = v6.clone();
+        let final_body = lost.len() - 56;
+        lost[final_body] = 1;
+        assert!(validate_landlock_fixture_capture(&lost).is_err());
+        let mut bad_lifecycle = v6.clone();
+        let fork_body = 32 + 24 + 33 * (32 + 8) + 32;
+        bad_lifecycle[fork_body + 48..fork_body + 56].fill(0);
+        assert!(validate_landlock_fixture_capture(&bad_lifecycle).is_err());
+        assert!(validate_landlock_fixture_capture(&v6[..v6.len() - 1]).is_err());
     }
 
     #[test]

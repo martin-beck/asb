@@ -108,6 +108,8 @@ pub(crate) struct PreflightContext<'a> {
 pub(crate) struct StandaloneOptions {
     pub apparmor_complain: bool,
     pub attach: bool,
+    pub probe: bool,
+    pub scoped_sudo: bool,
 }
 
 /// A collector-owned check. Availability is a prerequisite observation, not
@@ -116,6 +118,108 @@ pub(crate) struct StandaloneFeature {
     pub name: &'static str,
     pub result: Result<(), String>,
     pub description: &'static str,
+    /// Advisory setup action, shown only while this feature is unavailable.
+    pub remediation: Option<StandaloneRemediation>,
+}
+
+pub(crate) struct StandaloneRemediation {
+    pub description: &'static str,
+    pub action: Option<StandaloneSetupAction>,
+    /// Advisory commands are displayed only; setup never executes them.
+    pub advice: Vec<StandaloneAdvice>,
+    pub requires_privilege: bool,
+    pub persistent: bool,
+}
+
+pub(crate) struct StandaloneAdvice {
+    pub description: &'static str,
+    pub command: Vec<String>,
+    pub requires_privilege: bool,
+    pub persistent: bool,
+}
+
+pub(crate) fn lsm_inspection_advice() -> Vec<StandaloneAdvice> {
+    lsm_inspection_advice_for(running_kernel_config())
+}
+
+fn lsm_inspection_advice_for(config: Option<String>) -> Vec<StandaloneAdvice> {
+    let mut advice = vec![
+        StandaloneAdvice {
+            description: "Inspect the active LSM list (securityfs must be mounted).",
+            command: vec!["cat".into(), "/sys/kernel/security/lsm".into()],
+            requires_privilege: false,
+            persistent: false,
+        },
+        StandaloneAdvice {
+            description: "Inspect the current kernel boot arguments before changing the LSM order.",
+            command: vec!["cat".into(), "/proc/cmdline".into()],
+            requires_privilege: false,
+            persistent: false,
+        },
+    ];
+    if let Some(path) = config {
+        advice.push(StandaloneAdvice {
+            description: "Inspect enabled or explicitly disabled LSM options; an absent option is unknown, not necessarily disabled.",
+            command: vec!["grep".into(), "-E".into(), "^#? ?CONFIG_(SECURITY_APPARMOR|SECURITY_LANDLOCK|LSM)(=| is not set$)".into(), path],
+            requires_privilege: false,
+            persistent: false,
+        });
+    }
+    advice
+}
+
+pub(crate) fn btf_inspection_advice() -> Vec<StandaloneAdvice> {
+    btf_inspection_advice_for(running_kernel_config())
+}
+
+fn btf_inspection_advice_for(config: Option<String>) -> Vec<StandaloneAdvice> {
+    let mut advice = vec![StandaloneAdvice {
+        description: "Inspect the running kernel's BTF file (sysfs must be mounted).",
+        command: vec!["ls".into(), "-l".into(), "/sys/kernel/btf/vmlinux".into()],
+        requires_privilege: false,
+        persistent: false,
+    }];
+    if let Some(path) = config {
+        advice.push(StandaloneAdvice {
+            description: "Inspect enabled or explicitly disabled BTF configuration; an absent option is unknown, not necessarily disabled.",
+            command: vec![
+                "grep".into(),
+                "-E".into(),
+                "^#? ?CONFIG_DEBUG_INFO_BTF(=| is not set$)".into(),
+                path,
+            ],
+            requires_privilege: false,
+            persistent: false,
+        });
+    }
+    advice
+}
+
+fn running_kernel_config() -> Option<String> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    let release = release.trim();
+    if release.is_empty()
+        || !release
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+    {
+        return None;
+    }
+    let path = format!("/boot/config-{release}");
+    Path::new(&path).is_file().then_some(path)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum StandaloneSetupAction {
+    InstallTool(&'static str),
+}
+
+impl StandaloneSetupAction {
+    pub(crate) fn command(self) -> Vec<&'static str> {
+        match self {
+            Self::InstallTool(name) => vec!["asb", "tool", "install", name],
+        }
+    }
 }
 
 pub(crate) fn standalone_lsm(name: &str) -> Result<(), String> {
@@ -159,11 +263,22 @@ pub(crate) fn standalone_tool(
 }
 
 pub(crate) fn standalone_privilege(name: &str) -> Result<(), String> {
-    if crate::measurements::passwordless_sudo_available() {
+    standalone_privilege_result(name, crate::measurements::passwordless_sudo_available())
+}
+
+pub(crate) const PROBE_PRIVILEGE_DEFERRED: &str =
+    "not checked separately; collector startup tests the configured helper privilege route";
+
+pub(crate) fn standalone_probe_privilege() -> Result<(), String> {
+    Err(PROBE_PRIVILEGE_DEFERRED.into())
+}
+
+fn standalone_privilege_result(name: &str, available: bool) -> Result<(), String> {
+    if available {
         Ok(())
     } else {
         Err(format!(
-            "non-interactive sudo is unavailable; ask an administrator about access to {name}; tracing helpers are privileged"
+            "`sudo -n true` failed; automatic selection of {name} requires this check. Explicit --collector selection can use a helper-scoped policy; ask the host administrator because tracing helpers are privileged"
         ))
     }
 }
@@ -493,6 +608,14 @@ pub(crate) trait CollectorAdapter: Sync {
     ) -> Option<Result<(), String>> {
         None
     }
+    /// Readiness summary for diagnostics. Overrides must not launch collectors.
+    fn standalone_diagnostic_check(
+        &self,
+        tools: Option<&Path>,
+        options: &StandaloneOptions,
+    ) -> Option<Result<(), String>> {
+        self.standalone_check(tools, options)
+    }
     /// Independent, collector-owned feature and host prerequisite checks.
     fn standalone_features(
         &self,
@@ -500,6 +623,11 @@ pub(crate) trait CollectorAdapter: Sync {
         _: &StandaloneOptions,
     ) -> Vec<StandaloneFeature> {
         Vec::new()
+    }
+    /// Opt in only when the normal standalone startup verifies an attachment
+    /// receipt for the owned target and retains the underlying evidence.
+    fn supports_standalone_attachment_probe(&self) -> bool {
+        false
     }
     /// Visit validated, complete captured-event pages for standalone reports.
     fn standalone_events(
@@ -1062,6 +1190,52 @@ mod tests {
     }
 
     #[test]
+    fn config_inspection_commands_show_disabled_options_without_mutation() {
+        let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        std::fs::create_dir(&root).unwrap();
+        let config = root.join("config-test");
+        std::fs::write(&config, "# CONFIG_SECURITY_APPARMOR is not set\nCONFIG_SECURITY_LANDLOCK=y\n# CONFIG_DEBUG_INFO_BTF is not set\n").unwrap();
+        for (advice, expected) in [
+            (
+                lsm_inspection_advice_for(Some(config.to_string_lossy().into_owned())),
+                "# CONFIG_SECURITY_APPARMOR is not set",
+            ),
+            (
+                btf_inspection_advice_for(Some(config.to_string_lossy().into_owned())),
+                "# CONFIG_DEBUG_INFO_BTF is not set",
+            ),
+        ] {
+            let command = &advice.last().unwrap().command;
+            let output = std::process::Command::new(&command[0])
+                .args(&command[1..])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
+            assert!(!advice.last().unwrap().requires_privilege);
+            assert!(!advice.last().unwrap().persistent);
+        }
+        std::fs::write(
+            &config,
+            "CONFIG_LSM_MMAP_MIN_ADDR=65536\nCONFIG_DEBUG_INFO_BTF_MODULES=y\n",
+        )
+        .unwrap();
+        for advice in [
+            lsm_inspection_advice_for(Some(config.to_string_lossy().into_owned())),
+            btf_inspection_advice_for(Some(config.to_string_lossy().into_owned())),
+        ] {
+            let command = &advice.last().unwrap().command;
+            let output = std::process::Command::new(&command[0])
+                .args(&command[1..])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn standalone_diagnostics_are_collector_owned_and_independent() {
         for name in ["apparmor", "landlock"] {
             let collector = find(name).unwrap();
@@ -1079,12 +1253,37 @@ mod tests {
             assert!(helper.result.as_ref().unwrap_err().contains("asb init"));
             assert!(features.iter().any(|feature| feature.name.ends_with("LSM")));
             assert!(features.iter().any(|feature| feature.name.ends_with("BTF")));
+            for suffix in ["LSM", "BTF"] {
+                let remediation = features
+                    .iter()
+                    .find(|feature| feature.name.ends_with(suffix))
+                    .unwrap()
+                    .remediation
+                    .as_ref()
+                    .unwrap();
+                assert!(remediation.action.is_none());
+                assert!(!remediation.advice.is_empty());
+                assert!(
+                    remediation
+                        .advice
+                        .iter()
+                        .all(|advice| !advice.command.is_empty())
+                );
+            }
             assert!(
                 features
                     .iter()
                     .any(|feature| feature.name.ends_with("privilege"))
             );
         }
+    }
+
+    #[test]
+    fn standalone_privilege_failure_describes_the_actual_check() {
+        let error = standalone_privilege_result("apparmor-core", false).unwrap_err();
+        assert!(error.contains("sudo -n true"));
+        assert!(error.contains("Explicit --collector selection"));
+        assert!(!error.contains("direct probe failed"));
     }
 
     #[test]
