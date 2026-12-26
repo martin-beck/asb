@@ -15,6 +15,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -68,6 +69,7 @@ sys.stdin.readline()
     collector = None
     control = None
     outsider = None
+    collector_errors = None
     try:
         if line_until(target.stdout, 10) != b"WAITING\n":
             raise RuntimeError("target did not reach pre-handler barrier")
@@ -75,11 +77,14 @@ sys.stdin.readline()
         ticks = int(stat.rsplit(")", 1)[1].split()[19])
         command = [str(args.asb), "__asb-supervisor-collect",
                    str(args.project), str(args.output), str(target.pid), str(ticks)]
+        # A diagnostic burst must not fill an unread pipe and block readiness
+        # or settlement. Keep only a bounded tail in any exception.
+        collector_errors = tempfile.TemporaryFile()
         if args.marker:
             control, child_control = socket.socketpair()
             command.append("--marker-channel")
             collector = subprocess.Popen(command, stdin=child_control, stdout=subprocess.PIPE,
-                                         stderr=subprocess.PIPE)
+                                         stderr=collector_errors)
             child_control.close()
             descriptor = os.open(args.marker, os.O_RDONLY | os.O_CLOEXEC)
             try:
@@ -89,7 +94,7 @@ sys.stdin.readline()
                 os.close(descriptor)
         else:
             collector = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=subprocess.PIPE)
+                                         stderr=collector_errors)
         ready = json.loads(line_until(collector.stdout, 180))
         expected = {"schema_version": 1, "status": "ready", "pid": target.pid,
                     "start_time_ticks": ticks, "collectors": ["apparmor", "landlock"],
@@ -119,7 +124,9 @@ sys.stdin.readline()
         else:
             collector.stdin.close()
         if collector.wait(timeout=360) != 0:
-            raise RuntimeError(f"collector did not settle successfully: {collector.stderr.read().decode(errors='replace')}")
+            collector_errors.seek(0, os.SEEK_END)
+            collector_errors.seek(max(0, collector_errors.tell() - 8192))
+            raise RuntimeError(f"collector did not settle successfully: {collector_errors.read().decode(errors='replace')}")
         root = args.output / f"pid-{target.pid}"
         receipt = json.loads((root / "attach-session.json").read_text())
         if receipt["stop_reason"] != "controller-stop" or receipt["settlement_status"] != "completed":
@@ -219,6 +226,8 @@ sys.stdin.readline()
             try: target.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 target.kill(); target.wait()
+        if collector_errors is not None:
+            collector_errors.close()
 
 
 if __name__ == "__main__":
