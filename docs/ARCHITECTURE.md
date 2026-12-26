@@ -4,8 +4,9 @@ An experimental, unwired marker-to-identity join retains the string semantic
 operation ID and returns independently qualified pairs separately. It checks
 the collector-specific transport, attempt, clock, supervisor generation,
 handler generation, broker snapshot sequence and identity correspondence.
-Only a controller-witnessed unrelated exchange is ignored; an unexplained or
-cross-scope marker invalidates the stream. Independently validated aggregate
+Unrelated, failed, incomplete, mismatched, unexplained, or cross-scope markers
+invalidate this collector stream until an ambiguity-only interval inventory is
+implemented. Independently validated aggregate
 capture and lifecycle statuses accompany each pair, even when incomplete or
 unavailable; they cannot establish marker integrity or broker correspondence. Task-writable
 identity pages and their checksums cannot supply controller provenance; no

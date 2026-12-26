@@ -75,6 +75,7 @@ pub(super) enum JoinError {
     WrongCollector,
     InvalidTransportOrder,
     UnknownMarker,
+    UnresolvedMarkerScope,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,9 +115,9 @@ pub(super) fn read_identity(
         .transpose()
 }
 
-/// Returns one result per independently owned broker assignment. A good pair
-/// survives unrelated missing/failed pairs, but malformed global transport and
-/// unmatched marker records invalidate the stream. Aggregate capture and
+/// Returns one result per independently owned broker assignment. Until every
+/// observed interval can participate in ambiguity detection, unrelated or
+/// unqualified pairs invalidate this collector stream. Aggregate capture and
 /// lifecycle uncertainty does not authorize malformed pairs or missing
 /// custody; it accompanies every retained result. Results are not causal.
 pub(super) fn join(
@@ -175,15 +176,14 @@ pub(super) fn join(
         }
         previous = item.transport_sequence;
         if !trusted.contains_key(&item.marker.ordinal) {
-            // Only a controller-witnessed unrelated exchange is ignorable, and
-            // only in the same attempt, clock and supervisor scope. Unknown
-            // ordinals are a stream integrity problem, not an empty match.
+            // Until all marker intervals can be indexed, a witnessed but
+            // unrelated operation may overlap any retained operation.
             if evidence.unrelated_ordinals.contains(&item.marker.ordinal)
                 && item.marker.attempt == evidence.attempt
                 && item.marker.clock == evidence.clock
                 && valid_task(item.marker.task, evidence)
             {
-                continue;
+                return Err(JoinError::UnresolvedMarkerScope);
             }
             return Err(JoinError::UnknownMarker);
         }
@@ -261,6 +261,12 @@ pub(super) fn join(
             })
         })();
         results.push(AssignmentResult { ordinal, result });
+    }
+    // A missing, failed, malformed, or semantically unmatched operation may
+    // still overlap a successful one. Withhold the entire collector stream
+    // until a complete ambiguity-only interval inventory is implemented.
+    if results.iter().any(|item| item.result.is_err()) {
+        return Err(JoinError::UnresolvedMarkerScope);
     }
     Ok(results)
 }
@@ -358,19 +364,13 @@ mod tests {
     }
 
     #[test]
-    fn partial_pairs_do_not_discard_proven_pairs() {
+    fn missing_or_failed_pairs_withhold_the_stream() {
         let (identity, evidence, mut markers) = fixture(3);
         markers[3].marker.phase = MarkerPhase::Failed;
         markers.pop();
-        let result = join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap();
-        assert!(result[0].result.is_ok());
         assert_eq!(
-            result[1].result.as_ref().unwrap_err(),
-            &Unavailable::FailedApply
-        );
-        assert_eq!(
-            result[2].result.as_ref().unwrap_err(),
-            &Unavailable::MissingMarker
+            join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap_err(),
+            JoinError::UnresolvedMarkerScope
         );
     }
 
@@ -419,11 +419,8 @@ mod tests {
                 _ => bad[1].marker.phase = MarkerPhase::Begin,
             }
             assert_eq!(
-                join(&identity, Collector::AppArmor, &bad, Some(&evidence)).unwrap()[0]
-                    .result
-                    .as_ref()
-                    .unwrap_err(),
-                &Unavailable::MarkerMismatch
+                join(&identity, Collector::AppArmor, &bad, Some(&evidence)).unwrap_err(),
+                JoinError::UnresolvedMarkerScope
             );
         }
         let mut duplicate = markers.clone();
@@ -432,11 +429,8 @@ mod tests {
             marker: markers[1].marker,
         });
         assert_eq!(
-            join(&identity, Collector::AppArmor, &duplicate, Some(&evidence)).unwrap()[0]
-                .result
-                .as_ref()
-                .unwrap_err(),
-            &Unavailable::DuplicateMarker
+            join(&identity, Collector::AppArmor, &duplicate, Some(&evidence)).unwrap_err(),
+            JoinError::UnresolvedMarkerScope
         );
     }
 
@@ -445,20 +439,14 @@ mod tests {
         let (identity, mut evidence, markers) = fixture(1);
         evidence.assignments[0].semantic_id = "different-operation".into();
         assert_eq!(
-            join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap()[0]
-                .result
-                .as_ref()
-                .unwrap_err(),
-            &Unavailable::IdentityMismatch
+            join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap_err(),
+            JoinError::UnresolvedMarkerScope
         );
         evidence.assignments[0].semantic_id = "turn-1-tool-0".into();
         evidence.assignments[0].turn.turn = 2;
         assert_eq!(
-            join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap()[0]
-                .result
-                .as_ref()
-                .unwrap_err(),
-            &Unavailable::IdentityMismatch
+            join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap_err(),
+            JoinError::UnresolvedMarkerScope
         );
     }
 
@@ -489,10 +477,9 @@ mod tests {
             JoinError::UnknownMarker
         );
         evidence.unrelated_ordinals.insert(7);
-        assert!(
-            join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap()[0]
-                .result
-                .is_ok()
+        assert_eq!(
+            join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap_err(),
+            JoinError::UnresolvedMarkerScope
         );
         markers[2].marker.attempt = Attempt([3; 16]);
         assert_eq!(
@@ -538,11 +525,8 @@ mod tests {
                 malformed = markers.clone();
                 malformed[1].marker.sequence += 1;
                 assert_eq!(
-                    join(&identity, Collector::AppArmor, &malformed, Some(&evidence)).unwrap()[0]
-                        .result
-                        .as_ref()
-                        .unwrap_err(),
-                    &Unavailable::MarkerMismatch
+                    join(&identity, Collector::AppArmor, &malformed, Some(&evidence)).unwrap_err(),
+                    JoinError::UnresolvedMarkerScope
                 );
             }
         }
@@ -556,14 +540,9 @@ mod tests {
         let mut bad = markers.clone();
         bad[1].marker.phase = MarkerPhase::Failed;
         bad.pop();
-        let result = join(&identity, Collector::AppArmor, &bad, Some(&evidence)).unwrap();
         assert_eq!(
-            result[0].result.as_ref().unwrap_err(),
-            &Unavailable::FailedApply
-        );
-        assert_eq!(
-            result[1].result.as_ref().unwrap_err(),
-            &Unavailable::MissingMarker
+            join(&identity, Collector::AppArmor, &bad, Some(&evidence)).unwrap_err(),
+            JoinError::UnresolvedMarkerScope
         );
         evidence.assignments[0].sequence = evidence.assignments[1].sequence;
         assert_eq!(
@@ -584,11 +563,8 @@ mod tests {
             evidence.capture = quality;
             evidence.assignments[0].marker_completeness = MarkerCompleteness::Unavailable;
             assert_eq!(
-                join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap()[0]
-                    .result
-                    .as_ref()
-                    .unwrap_err(),
-                &Unavailable::UnverifiedMarkerCompleteness
+                join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap_err(),
+                JoinError::UnresolvedMarkerScope
             );
             evidence.assignments[0].marker_completeness = MarkerCompleteness::IndependentlyVerified;
             assert!(
@@ -602,12 +578,73 @@ mod tests {
                 marker: markers[0].marker,
             });
             assert_eq!(
-                join(&identity, Collector::AppArmor, &duplicate, Some(&evidence)).unwrap()[0]
-                    .result
-                    .as_ref()
-                    .unwrap_err(),
-                &Unavailable::DuplicateMarker
+                join(&identity, Collector::AppArmor, &duplicate, Some(&evidence)).unwrap_err(),
+                JoinError::UnresolvedMarkerScope
             );
         }
+    }
+
+    #[test]
+    fn rejected_or_unrelated_overlaps_never_reach_the_classifier() {
+        use super::super::turn_attribution::{Classifier, Event, Interval, Scope, TurnWindow};
+        for quality in [EvidenceStatus::Complete, EvidenceStatus::Incomplete] {
+            for case in 0..3 {
+                let (identity, mut evidence, mut markers) = fixture(2);
+                evidence.capture = quality;
+                for assignment in &mut evidence.assignments {
+                    assignment.marker_completeness = MarkerCompleteness::IndependentlyVerified;
+                }
+                markers[0].marker.timestamp = 10;
+                markers[1].marker.timestamp = 40;
+                markers[2].marker.timestamp = 20;
+                markers[3].marker.timestamp = 30;
+                match case {
+                    0 => {
+                        evidence.assignments.pop();
+                        evidence.unrelated_ordinals.insert(1);
+                    }
+                    1 => markers[3].marker.phase = MarkerPhase::Failed,
+                    _ => evidence.assignments[1].semantic_id = "different-operation".into(),
+                }
+                assert_eq!(
+                    join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap_err(),
+                    JoinError::UnresolvedMarkerScope
+                );
+            }
+        }
+        let (identity, evidence, markers) = fixture(1);
+        let operations = join(&identity, Collector::AppArmor, &markers, Some(&evidence))
+            .unwrap()
+            .into_iter()
+            .map(|item| item.result.unwrap().operation)
+            .collect();
+        let classifier = Classifier::new(
+            evidence.attempt,
+            evidence.clock,
+            vec![TurnWindow {
+                id: TurnId {
+                    session: 1,
+                    turn: 1,
+                },
+                interval: Interval { start: 0, end: 100 },
+            }],
+            operations,
+        )
+        .unwrap();
+        let marker = markers[0].marker;
+        let event = Event {
+            attempt: evidence.attempt,
+            clock: evidence.clock,
+            task: Some(marker.task),
+            scope: Scope::Supervisor,
+            capture: EvidenceStatus::Complete,
+            lifecycle: EvidenceStatus::Complete,
+            interval: Interval { start: 1, end: 2 },
+        };
+        // Equality at either boundary is never credited.
+        assert!(matches!(
+            classifier.classify(event).supervisor_apply,
+            super::super::turn_attribution::Association::Unattributed(_)
+        ));
     }
 }
