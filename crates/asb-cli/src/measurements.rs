@@ -17,6 +17,8 @@ mod collector_channel_launcher;
 mod execution_window;
 #[cfg(target_os = "linux")]
 pub(crate) mod marker_descriptor;
+#[cfg(target_os = "linux")]
+pub(crate) const MAX_SUPERVISOR_OBSERVATION_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) mod phase_alignment;
 mod producer;
 pub(crate) mod replay_marker;
@@ -828,6 +830,8 @@ pub struct Session {
     #[cfg(target_os = "linux")]
     pub(crate) replay_marker_descriptor: Option<std::os::fd::OwnedFd>,
     #[cfg(target_os = "linux")]
+    pub(crate) supervisor_observation: Option<serde_json::Value>,
+    #[cfg(target_os = "linux")]
     boundary_handshake_incomplete: bool,
     #[cfg(target_os = "linux")]
     boundary_handshake_attempted: bool,
@@ -1200,6 +1204,8 @@ impl Session {
             boundary_channels_requested: false,
             #[cfg(target_os = "linux")]
             replay_marker_descriptor: None,
+            #[cfg(target_os = "linux")]
+            supervisor_observation: None,
             #[cfg(target_os = "linux")]
             boundary_handshake_incomplete: false,
             #[cfg(target_os = "linux")]
@@ -1761,6 +1767,7 @@ impl Session {
 
     /// Finish collectors and write the run record and aggregate summary.
     pub fn finish<'a>(mut self, mut measurement: RunMeasurement<'a>) -> Result<(), String> {
+        self.publish_supervisor_observation();
         let mut errors = Vec::new();
         let mut observe = |result: Result<(), String>| {
             if let Err(error) = result {
@@ -1843,6 +1850,63 @@ impl Session {
         }
     }
 
+    fn publish_supervisor_observation(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(observation) = self.supervisor_observation.take()
+            && let Err(error) = write_json(
+                &self.dir.join("supervisor-marker-observation.json"),
+                &observation,
+            )
+        {
+            eprintln!("ASB: optional supervisor observation unavailable: {error}");
+        }
+    }
+
+    /// Project only validated markers from the exact stopped capture handles.
+    /// This does not establish complete capture or semantic turn ownership.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn supervisor_marker_observations(
+        &mut self,
+        target: ProcessIdentity,
+    ) -> serde_json::Value {
+        let mut results = serde_json::Map::new();
+        for name in ["apparmor", "landlock"] {
+            let result = (|| -> Result<_, String> {
+                let mut matching = self
+                    .stopped_collectors
+                    .iter_mut()
+                    .filter(|item| item.collector.name == name);
+                let item = matching.next().ok_or("collector did not settle")?;
+                if matching.next().is_some() {
+                    return Err("duplicate collector settlement".into());
+                }
+                if !item.completion.capture_complete
+                    || item.completion.guardian_cleanup_confirmed != Some(true)
+                    || item.completion.error.is_some()
+                {
+                    return Err("collector settlement unavailable".into());
+                }
+                let capture = &mut item.collector.captures[0];
+                capture.freeze()?;
+                let (markers, status) = match name {
+                    "apparmor" => collectors::adapters::apparmor::supervisor_marker_observations(capture.reader()?, target)?,
+                    "landlock" => collectors::adapters::landlock::implementation::supervisor_marker_observations(capture.reader()?, target)?,
+                    _ => unreachable!(),
+                };
+                if markers.len() > 8192 {
+                    return Err("supervisor marker observation limit exceeded".into());
+                }
+                capture.verify_stopped()?;
+                Ok(serde_json::json!({"status":"observed", "quality":status, "markers":markers}))
+            })();
+            results.insert(
+                name.into(),
+                result.unwrap_or_else(|_| serde_json::json!({"status":"unavailable"})),
+            );
+        }
+        serde_json::json!({"schema_version":1,"scope":"live-attach-unqualified","target":target,"collectors":results})
+    }
+
     /// Settle collectors without creating benchmark or agent-turn records.
     pub(crate) fn finish_standalone(mut self) -> Result<(), String> {
         let mut errors = Vec::new();
@@ -1878,6 +1942,7 @@ impl Session {
         mut measurement: RunMeasurement<'a>,
     ) -> Result<Vec<String>, String> {
         let mut errors = Vec::new();
+        self.publish_supervisor_observation();
         if let Err(error) = self.stop_collector_processes(false) {
             errors.push(error);
         }
@@ -2711,6 +2776,24 @@ fn clock_ticks_per_second() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_observations_do_not_claim_missing_collectors() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-observation-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let target = ProcessIdentity::read(std::process::id()).unwrap();
+        let value = session.supervisor_marker_observations(target);
+        assert_eq!(value["scope"], "live-attach-unqualified");
+        assert_eq!(value["collectors"]["apparmor"]["status"], "unavailable");
+        assert_eq!(value["collectors"]["landlock"]["status"], "unavailable");
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

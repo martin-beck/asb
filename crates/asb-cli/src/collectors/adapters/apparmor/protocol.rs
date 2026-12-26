@@ -939,6 +939,27 @@ mod tests {
         final_body[40] = 1;
         bytes.extend(versioned_frame(version, 3, 86, &final_body));
         assert_eq!(decode(&bytes).unwrap().replay_markers.len(), 2);
+        let target = crate::measurements::ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 123,
+        };
+        assert!(super::super::supervisor_marker_observations(&bytes[..], target).is_err());
+        let mut attached = bytes.clone();
+        attached[HEADER + 4..HEADER + 8].copy_from_slice(&1u32.to_le_bytes());
+        let (markers, quality) =
+            super::super::supervisor_marker_observations(&attached[..], target).unwrap();
+        assert_eq!(markers.len(), 2);
+        assert_eq!(quality, "unqualified-live-attach");
+        assert!(
+            super::super::supervisor_marker_observations(
+                &attached[..],
+                crate::measurements::ProcessIdentity {
+                    pid: 42,
+                    start_time_ticks: 124
+                }
+            )
+            .is_err()
+        );
         let offset = bytes.len() - 136 - 224;
         let mut invalid = bytes.clone();
         invalid[offset + HEADER + 40] = 9;

@@ -29,6 +29,34 @@ mod program;
 pub(crate) mod replay_observer;
 mod report;
 
+pub(crate) fn supervisor_marker_observations(
+    reader: impl std::io::Read,
+    target: measurements::ProcessIdentity,
+) -> Result<(Vec<measurements::replay_marker::Marker>, &'static str), String> {
+    let mut markers = Vec::new();
+    let stream = core_protocol::visit_with_marker_observations(
+        reader,
+        true,
+        |_| Ok(()),
+        |_| Ok(()),
+        |marker| {
+            if markers.len() >= 8192 {
+                return Err("supervisor marker observation limit exceeded".into());
+            }
+            markers.push(marker);
+            Ok(())
+        },
+    )?;
+    if stream.target.is_none_or(|receipt| {
+        receipt.pid != target.pid
+            || receipt.start_ticks != target.start_time_ticks
+            || !receipt.attach
+    }) {
+        return Err("supervisor Landlock capture target mismatch".into());
+    }
+    Ok((markers, stream.replay_marker_status))
+}
+
 #[cfg(test)]
 pub(crate) fn boundary_fixture_ready(capture: &[u8]) -> Result<bool, String> {
     core_protocol::startup_ready(capture)

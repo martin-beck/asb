@@ -1,6 +1,7 @@
 //! Kernel-observed snapshot-apply markers. These records are not causal proof.
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Marker {
     pub sequence: u64,
     pub attempt_hi: u64,

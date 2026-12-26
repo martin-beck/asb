@@ -1702,6 +1702,26 @@ mod tests {
         .unwrap();
         assert_eq!(captured.len(), 2);
         assert_eq!(summary.replay_marker_count, 2);
+        let target = crate::measurements::ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 123,
+        };
+        let mut attached = bytes.clone();
+        attached[HEADER_BYTES + 4..HEADER_BYTES + 8].copy_from_slice(&1u32.to_le_bytes());
+        let (markers, quality) =
+            super::super::supervisor_marker_observations(&attached[..], target).unwrap();
+        assert_eq!(markers.len(), 2);
+        assert_eq!(quality, "unqualified-live-attach");
+        assert!(
+            super::super::supervisor_marker_observations(
+                &attached[..],
+                crate::measurements::ProcessIdentity {
+                    pid: 42,
+                    start_time_ticks: 124
+                }
+            )
+            .is_err()
+        );
         let mut invalid = bytes.clone();
         invalid[final_offset + HEADER_BYTES + 40] = 9;
         assert!(decode(&invalid).is_err());

@@ -49,6 +49,32 @@ struct SupervisorCollector {
     marker_input: Option<std::os::unix::net::UnixStream>,
     _pidfd: std::os::fd::OwnedFd,
     owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
+    target: crate::measurements::ProcessIdentity,
+    observation: Option<Value>,
+}
+
+#[cfg(target_os = "linux")]
+fn receive_supervisor_snapshot(
+    channel: &std::os::unix::net::UnixStream,
+    expected: crate::measurements::ProcessIdentity,
+    deadline: Instant,
+) -> std::io::Result<Option<Value>> {
+    use std::os::fd::AsFd;
+    let fd = crate::measurements::marker_descriptor::receive_until(channel.as_fd(), deadline)?;
+    crate::measurements::marker_descriptor::validate_sealed(
+        fd.as_fd(),
+        crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES as i64,
+    )?;
+    let mut bytes = Vec::new();
+    std::fs::File::from(fd)
+        .take((crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(|value| valid_supervisor_observation(value, expected)))
 }
 
 #[cfg(target_os = "linux")]
@@ -57,6 +83,84 @@ fn supervisor_ready(value: &Value, expected: crate::measurements::ProcessIdentit
     let mut marker = plain.clone();
     marker["marker_observer"] = json!("attached-unqualified");
     *value == plain || *value == marker
+}
+
+#[cfg(target_os = "linux")]
+fn valid_supervisor_observation(
+    value: &Value,
+    expected: crate::measurements::ProcessIdentity,
+) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.len() != 4
+        || value["schema_version"] != 1
+        || value["scope"] != "live-attach-unqualified"
+        || value["target"]
+            != json!({"pid":expected.pid,"start_time_ticks":expected.start_time_ticks})
+    {
+        return false;
+    }
+    let Some(collectors) = value["collectors"].as_object() else {
+        return false;
+    };
+    collectors.len() == 2
+        && ["apparmor", "landlock"].iter().all(|name| {
+            let Some(item) = collectors.get(*name).and_then(Value::as_object) else {
+                return false;
+            };
+            if item.len() == 1 && item.get("status") == Some(&json!("unavailable")) {
+                return true;
+            }
+            let quality = item.get("quality").and_then(Value::as_str);
+            item.len() == 3
+                && item.get("status") == Some(&json!("observed"))
+                && item
+                    .get("markers")
+                    .and_then(Value::as_array)
+                    .is_some_and(|markers| {
+                        if markers.len() > 8192 {
+                            return false;
+                        }
+                        if quality == Some("not-recorded") && !markers.is_empty() {
+                            return false;
+                        }
+                        let mut validator =
+                            crate::measurements::replay_marker::Validator::default();
+                        let mut previous = 0;
+                        markers.iter().all(|value| {
+                            serde_json::from_value::<crate::measurements::replay_marker::Marker>(
+                                value.clone(),
+                            )
+                            .is_ok_and(|marker| {
+                                let ordered = marker.sequence > previous;
+                                previous = marker.sequence;
+                                ordered
+                                    && marker.pid == expected.pid
+                                    && marker.tid > 0
+                                    && marker.generation > 0
+                                    && marker.leader_generation > 0
+                                    && marker.monotonic_ns > 0
+                                    && marker.operation > 0
+                                    && marker.operation <= 9_007_199_254_740_991
+                                    && marker.ordinal <= 9_007_199_254_740_991
+                                    && (marker.pid != marker.tid
+                                        || marker.generation == marker.leader_generation)
+                                    && (1..=3).contains(&marker.phase)
+                                    && (marker.attempt_hi != 0 || marker.attempt_lo != 0)
+                                    && (quality == Some("unavailable-recorded-loss")
+                                        || validator.observe(&marker).is_ok())
+                            })
+                        }) && (quality == Some("unavailable-recorded-loss")
+                            || validator.finish().is_ok())
+                    })
+                && quality.is_some_and(|quality| {
+                    matches!(
+                        quality,
+                        "not-recorded" | "unavailable-recorded-loss" | "unqualified-live-attach"
+                    )
+                })
+        })
 }
 
 fn optional_supervisor_token(event: &Value) -> Option<&str> {
@@ -108,10 +212,44 @@ impl SupervisorCollector {
 
     fn settle(&mut self, deadline: Instant) -> &'static str {
         drop(self.input.take());
-        drop(self.marker_input.take());
+        if let Some(channel) = self.marker_input.as_ref() {
+            let _ = channel.shutdown(std::net::Shutdown::Write);
+        }
+        let mut received = None;
         loop {
+            if received.is_none()
+                && let Some(channel) = self.marker_input.as_ref()
+            {
+                let poll_deadline = deadline.min(Instant::now() + Duration::from_millis(1));
+                match receive_supervisor_snapshot(channel, self.target, poll_deadline) {
+                    Ok(value) => {
+                        received = value;
+                        self.marker_input.take();
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::TimedOut
+                            || error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => {
+                        self.marker_input.take();
+                    }
+                }
+            }
             match self.gate.try_wait() {
-                Ok(Some(status)) if status.success() => return "settled-unqualified",
+                Ok(Some(status)) if status.success() => {
+                    if received.is_none()
+                        && let Some(channel) = self.marker_input.take()
+                    {
+                        received = receive_supervisor_snapshot(
+                            &channel,
+                            self.target,
+                            Instant::now() + Duration::from_millis(1),
+                        )
+                        .ok()
+                        .flatten();
+                    }
+                    self.observation = received;
+                    return "settled-unqualified";
+                }
                 Ok(Some(_)) => return "unavailable-service-failed",
                 Err(_) => {
                     self.retain_owner();
@@ -264,6 +402,8 @@ impl SupervisorCollector {
             marker_input,
             _pidfd: pidfd,
             owner: Some(owner),
+            target: expected,
+            observation: None,
         })
     }
 
@@ -1293,6 +1433,8 @@ struct Session {
     artifacts: PathBuf,
     supervisor_diagnostic: Option<&'static str>,
     #[cfg(target_os = "linux")]
+    supervisor_observation: Option<Value>,
+    #[cfg(target_os = "linux")]
     supervisor_collector: Option<SupervisorCollector>,
     #[cfg(target_os = "linux")]
     marker_transport: Option<std::os::unix::net::UnixStream>,
@@ -1689,6 +1831,8 @@ fn launch_inner(
         artifacts,
         supervisor_diagnostic: None,
         #[cfg(target_os = "linux")]
+        supervisor_observation: None,
+        #[cfg(target_os = "linux")]
         supervisor_collector: None,
         #[cfg(target_os = "linux")]
         marker_transport,
@@ -1776,6 +1920,9 @@ impl Session {
     fn settle_supervisor_collector(&mut self, deadline: Instant) {
         if let Some(mut collector) = self.supervisor_collector.take() {
             let status = collector.settle(deadline);
+            if let Some(observation) = collector.observation.take() {
+                self.supervisor_observation = Some(observation);
+            }
             self.supervisor_diagnostic(status);
         }
     }
@@ -2539,6 +2686,13 @@ impl Session {
         if result.is_ok() {
             self.settle_supervisor_collector(Instant::now() + SUPERVISOR_SETTLEMENT_BUDGET);
         }
+        #[cfg(target_os = "linux")]
+        if let (Some(observation), Some(session)) = (
+            self.supervisor_observation.take(),
+            context.measurements.as_deref_mut(),
+        ) {
+            session.supervisor_observation = Some(observation);
+        }
         if result.is_err() && self.preparation_active {
             self.preparation_active = false;
             if let Some(session) = context.measurements.as_deref_mut() {
@@ -3165,6 +3319,8 @@ mod tests {
             marker_input: None,
             _pidfd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
             owner: None,
+            target: crate::measurements::ProcessIdentity::read(std::process::id()).unwrap(),
+            observation: None,
         }
     }
 
@@ -3182,6 +3338,117 @@ mod tests {
             stalled.settle(std::time::Instant::now() + std::time::Duration::from_millis(100)),
             "unavailable-settlement-timeout"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_observation_schema_rejects_wrong_scope_target_and_extra_data() {
+        let target = crate::measurements::ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let good = serde_json::json!({"schema_version":1,"scope":"live-attach-unqualified","target":{"pid":42,"start_time_ticks":100},"collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach","markers":[]},"landlock":{"status":"unavailable"}}});
+        assert!(super::valid_supervisor_observation(&good, target));
+        for (field, value) in [
+            ("scope", serde_json::json!("complete")),
+            (
+                "target",
+                serde_json::json!({"pid":42,"start_time_ticks":101}),
+            ),
+            ("extra", serde_json::json!(true)),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            assert!(!super::valid_supervisor_observation(&bad, target));
+        }
+        let mut bad = good.clone();
+        bad["collectors"]["apparmor"]["markers"] = serde_json::json!(vec![0; 8193]);
+        assert!(!super::valid_supervisor_observation(&bad, target));
+        bad = good.clone();
+        bad["collectors"]["landlock"]["raw"] = serde_json::json!("private");
+        assert!(!super::valid_supervisor_observation(&bad, target));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_observation_keeps_individual_markers_and_explicit_loss() {
+        let target = crate::measurements::ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let begin = serde_json::json!({"sequence":5,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":7,"phase":1,"generation":10,"leader_generation":10,"monotonic_ns":11,"pid":42,"tid":42});
+        let mut end = begin.clone();
+        end["sequence"] = serde_json::json!(6);
+        end["phase"] = serde_json::json!(2);
+        end["monotonic_ns"] = serde_json::json!(12);
+        let mut observation = serde_json::json!({"schema_version":1,"scope":"live-attach-unqualified","target":{"pid":42,"start_time_ticks":100},"collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach","markers":[begin.clone(),end.clone()]},"landlock":{"status":"unavailable"}}});
+        assert!(super::valid_supervisor_observation(&observation, target));
+        observation["collectors"]["apparmor"]["markers"] = serde_json::json!([end.clone()]);
+        assert!(!super::valid_supervisor_observation(&observation, target));
+        observation["collectors"]["apparmor"]["quality"] =
+            serde_json::json!("unavailable-recorded-loss");
+        assert!(super::valid_supervisor_observation(&observation, target));
+        observation["collectors"]["apparmor"]["markers"] =
+            serde_json::json!([end.clone(), begin.clone()]);
+        assert!(!super::valid_supervisor_observation(&observation, target));
+        observation["collectors"]["apparmor"]["quality"] = serde_json::json!("not-recorded");
+        observation["collectors"]["apparmor"]["markers"] = serde_json::json!([begin]);
+        assert!(!super::valid_supervisor_observation(&observation, target));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_settlement_receives_sealed_observation_from_real_child() {
+        use std::os::fd::OwnedFd;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let (parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let target = crate::measurements::ProcessIdentity::read(std::process::id()).unwrap();
+        let observation = serde_json::json!({"schema_version":1,"scope":"live-attach-unqualified","target":target,"collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach","markers":[]},"landlock":{"status":"unavailable"}}});
+        let script = format!(
+            r#"import array,fcntl,os,socket,sys
+s=socket.socket(fileno=0)
+assert s.recv(1)==b''
+fd=os.memfd_create('observation',os.MFD_ALLOW_SEALING)
+os.write(fd,{payload:?}.encode())
+fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
+ro=os.open('/proc/self/fd/'+str(fd),os.O_RDONLY)
+s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
+"#,
+            payload = observation.to_string()
+        );
+        let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/python3");
+        launch.arg("-u").arg("-c").arg(script);
+        let (mut command, route) = launch.native(Some(&binary));
+        command
+            .stdin(Stdio::from(OwnedFd::from(child)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut gate = crate::process_gate::Admission::with_workload_controller(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        gate.resume().unwrap();
+        let mut collector = supervisor_fixture("import sys; sys.stdin.buffer.read()");
+        let _ = collector.settle(Instant::now() + Duration::from_secs(8));
+        collector.gate = gate;
+        collector.input = None;
+        collector.marker_input = Some(parent);
+        collector.observation = None;
+        assert_eq!(
+            collector.settle(Instant::now() + Duration::from_secs(8)),
+            "settled-unqualified"
+        );
+        assert_eq!(collector.observation, Some(observation));
     }
 
     #[cfg(target_os = "linux")]
@@ -4572,6 +4839,8 @@ sys.stdout.write(result['project_configuration'])
             settlement: None,
             artifacts: "retained-attempt".into(),
             supervisor_diagnostic: None,
+            #[cfg(target_os = "linux")]
+            supervisor_observation: None,
             #[cfg(target_os = "linux")]
             supervisor_collector: None,
             #[cfg(target_os = "linux")]
