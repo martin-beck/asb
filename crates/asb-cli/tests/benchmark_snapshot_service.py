@@ -1234,6 +1234,41 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual([x[-1] for x in calls if x[0]=='rsync'],[str(extra)+'/',str(target)+'/'])
             self.assertEqual(closed,[True]);self.assertFalse(socket_path.exists())
 
+    def test_guest_helper_final_copy_requires_successful_stop_and_settlement(self):
+        for mode in ('eof', 'invalid-command', 'finish-failure', 'export-failure', 'stop'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+                root=Path(directory);mounted=root/'mounted';mounted.mkdir()
+                target=root/'task';target.mkdir();path=root/'marker.sock'
+                calls=[];closed=[];invalidated=[]
+                class Workspace:
+                    def __init__(self,*_args):pass
+                    def prepare(self,_source):return mounted
+                    def close(self):closed.append(True)
+                def finish():
+                    if mode == 'finish-failure':raise RuntimeError('fixture settlement failed')
+                service=SimpleNamespace(finish=finish,invalidate=lambda:invalidated.append(True))
+                def export(*_args,**_kwargs):
+                    if mode == 'export-failure':raise RuntimeError('fixture export failed')
+                args=['--target',str(target),'--root',str(root/'storage'),'--socket',str(path),
+                      '--output',str(root/'out'),'--btrfs','btrfs','--mkfs','mkfs',
+                      '--rsync','rsync','--apply-final']
+                command = '' if mode == 'eof' else 'ABORT\n' if mode == 'invalid-command' else 'STOP\n'
+                with patch.object(asb_snapshot_guest,'SnapshotWorkspace',Workspace), \
+                     patch.object(asb_snapshot_guest,'SnapshotService',return_value=service), \
+                     patch.object(asb_snapshot_guest,'export_snapshot_streams',side_effect=export), \
+                     patch.object(asb_snapshot_guest,'unmount_when_idle',side_effect=lambda target:calls.append(['umount',target])), \
+                     patch.object(asb_snapshot_guest.subprocess,'run',side_effect=lambda argv,**_kwargs:calls.append(argv)), \
+                     patch.object(asb_snapshot_guest.sys,'stdin',io.StringIO(command)), \
+                     patch.object(asb_snapshot_guest.sys,'stdout',io.StringIO()):
+                    if mode == 'stop':
+                        asb_snapshot_guest.main(args)
+                    else:
+                        with self.assertRaises(RuntimeError):asb_snapshot_guest.main(args)
+                self.assertEqual([call for call in calls if call[0]=='umount'],[['umount',str(target)]])
+                self.assertEqual(len([call for call in calls if call[0]=='rsync']),int(mode == 'stop'))
+                self.assertEqual(closed,[True]);self.assertFalse(path.exists())
+                if mode != 'stop':self.assertTrue(invalidated or mode == 'export-failure')
+
     def test_guest_rejects_recording_without_matching_root_manifest(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory).resolve();mounted=root/'mounted';mounted.mkdir()
