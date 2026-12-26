@@ -111,6 +111,19 @@ pub(crate) struct ApplyOperation {
     pub(crate) marker_completeness: MarkerCompleteness,
 }
 
+/// A validated interval that can block an association but cannot supply one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AmbiguousApply {
+    pub(crate) begin: Marker,
+    pub(crate) end: Marker,
+}
+
+#[derive(Clone, Copy)]
+enum ApplyWindow {
+    Qualified(usize),
+    Ambiguous,
+}
+
 /// A producer must independently validate this evidence; marker-pair syntax
 /// or the absence of observed duplicates cannot establish completeness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -173,6 +186,7 @@ pub(crate) enum Unattributed {
     NoWindow,
     Boundary,
     OverlappingWindows,
+    AmbiguousApply,
     FailedApply,
     UnverifiedMarkerCompleteness,
 }
@@ -217,7 +231,8 @@ pub(crate) struct Classifier {
     attempt: Attempt,
     clock: Clock,
     turns: WindowIndex<TurnId>,
-    operations: BTreeMap<Task, WindowIndex<ApplyOperation>>,
+    operations: BTreeMap<Task, WindowIndex<ApplyWindow>>,
+    qualified: Vec<ApplyOperation>,
 }
 
 /// Sorted starts and a max-end tree allow us to stop after two intersections.
@@ -304,10 +319,22 @@ impl Classifier {
         turns: Vec<TurnWindow>,
         operations: Vec<ApplyOperation>,
     ) -> Result<Self, InputError> {
+        Self::with_ambiguities(attempt, clock, turns, operations, Vec::new())
+    }
+
+    pub(crate) fn with_ambiguities(
+        attempt: Attempt,
+        clock: Clock,
+        turns: Vec<TurnWindow>,
+        operations: Vec<ApplyOperation>,
+        ambiguities: Vec<AmbiguousApply>,
+    ) -> Result<Self, InputError> {
         if attempt.0 == [0; 16] || clock.0 == [0; 16] {
             return Err(InputError::InvalidIdentity);
         }
-        if turns.len() > MAX_WINDOWS || operations.len() > MAX_WINDOWS {
+        if turns.len() > MAX_WINDOWS
+            || operations.len().saturating_add(ambiguities.len()) > MAX_WINDOWS
+        {
             return Err(InputError::TooManyWindows);
         }
         let mut turn_ids = BTreeSet::new();
@@ -357,22 +384,59 @@ impl Classifier {
                 return Err(InputError::DuplicateSequence);
             }
         }
+        for ambiguity in &ambiguities {
+            let begin = ambiguity.begin;
+            let end = ambiguity.end;
+            if begin.attempt != attempt || end.attempt != attempt {
+                return Err(InputError::AttemptMismatch);
+            }
+            if begin.clock != clock || end.clock != clock {
+                return Err(InputError::ClockMismatch);
+            }
+            if begin.phase != MarkerPhase::Begin
+                || !matches!(end.phase, MarkerPhase::Completed | MarkerPhase::Failed)
+                || !(2..=9_007_199_254_740_991).contains(&begin.sequence)
+                || begin.ordinal != end.ordinal
+                || begin.sequence != end.sequence
+                || !begin.task.valid()
+                || begin.task != end.task
+                || begin.timestamp >= end.timestamp
+            {
+                return Err(InputError::InvalidMarkerPair);
+            }
+            if !ordinals.insert(begin.ordinal) {
+                return Err(InputError::DuplicateOrdinal);
+            }
+            if !sequences.insert(begin.sequence) {
+                return Err(InputError::DuplicateSequence);
+            }
+        }
         let turns = WindowIndex::new(
             turns
                 .into_iter()
                 .map(|turn| (turn.interval, turn.id))
                 .collect(),
         );
-        let mut by_task: BTreeMap<Task, Vec<(Interval, ApplyOperation)>> = BTreeMap::new();
-        for operation in operations {
+        let mut by_task: BTreeMap<Task, Vec<(Interval, ApplyWindow)>> = BTreeMap::new();
+        for (index, operation) in operations.iter().enumerate() {
             by_task.entry(operation.begin.task).or_default().push((
                 Interval {
                     start: operation.begin.timestamp,
                     end: operation.end.timestamp,
                 },
-                operation,
+                ApplyWindow::Qualified(index),
             ));
         }
+        for ambiguity in ambiguities {
+            by_task.entry(ambiguity.begin.task).or_default().push((
+                Interval {
+                    start: ambiguity.begin.timestamp,
+                    end: ambiguity.end.timestamp,
+                },
+                ApplyWindow::Ambiguous,
+            ));
+        }
+        let operations_data = operations;
         let operations = by_task
             .into_iter()
             .map(|(task, windows)| (task, WindowIndex::new(windows)))
@@ -382,6 +446,7 @@ impl Classifier {
             clock,
             turns,
             operations,
+            qualified: operations_data,
         })
     }
 
@@ -429,12 +494,19 @@ impl Classifier {
                         index.classify(event.interval)
                     });
                 let supervisor_apply = match result {
-                    Association::Associated(op)
-                        if op.marker_completeness != MarkerCompleteness::Verified =>
+                    Association::Associated(ApplyWindow::Ambiguous) => {
+                        Association::Unattributed(Unattributed::AmbiguousApply)
+                    }
+                    Association::Associated(ApplyWindow::Qualified(index))
+                        if self.qualified[index].marker_completeness
+                            != MarkerCompleteness::Verified =>
                     {
                         Association::Unattributed(Unattributed::UnverifiedMarkerCompleteness)
                     }
-                    Association::Associated(op) if op.end.phase == MarkerPhase::Completed => {
+                    Association::Associated(ApplyWindow::Qualified(index))
+                        if self.qualified[index].end.phase == MarkerPhase::Completed =>
+                    {
+                        let op = self.qualified[index];
                         Association::Associated(ApplyObservation {
                             turn: op.turn,
                             operation: op.operation,
