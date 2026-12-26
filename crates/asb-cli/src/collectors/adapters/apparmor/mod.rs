@@ -417,15 +417,13 @@ fn require_complain_profile(tools: Option<&Path>) -> Result<(), String> {
 }
 
 fn check_complain_profile_without_helper() -> Result<(), String> {
-    let profiles =
-        std::fs::read_to_string("/sys/kernel/security/apparmor/profiles").map_err(|error| {
-            format!("cannot inspect loaded AppArmor profiles ({error}); profile status is unknown")
-        })?;
+    let profiles = std::fs::read_to_string("/sys/kernel/security/apparmor/profiles")
+        .map_err(|error| format!("unknown: cannot inspect loaded AppArmor profiles ({error})"))?;
     if !profile_is_complain(&profiles) {
         return Err("asb-observe-complain is not uniquely visible in complain mode; inspect host policy before loading a profile".into());
     }
     let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
-        .map_err(|error| format!("cannot inspect current AppArmor label: {error}"))?;
+        .map_err(|error| format!("unknown: cannot inspect current AppArmor label: {error}"))?;
     if !matches!(
         label.trim(),
         "unconfined" | "unconfined (unconfined)" | "asb-observe-complain (complain)"
@@ -443,7 +441,7 @@ fn standalone_apparmor_check(
     if !cfg!(target_os = "linux") {
         return Err("use a supported Linux host".into());
     }
-    core_prerequisites(tools, diagnostic, options.probe)?;
+    core_prerequisites(tools, true, options.scoped_sudo)?;
     if options.apparmor_complain {
         if diagnostic {
             check_complain_profile_without_helper()?;
@@ -643,14 +641,18 @@ impl CollectorAdapter for AppArmorCollector {
             },
             StandaloneFeature {
                 name: "AppArmor privilege",
-                result: if options.probe {
+                result: if options.scoped_sudo {
                     collectors::standalone_probe_privilege()
                 } else {
                     collectors::standalone_privilege("apparmor-core")
                 },
-                description: "Non-interactive helper privilege prerequisite",
+                description: "Helper authorization is checked during collector startup",
                 remediation: Some(StandaloneRemediation {
-                    description: "Ask the host administrator about the current ASB non-interactive sudo requirement; tracing helpers have privileged access. Helper-only sudo policies are not yet supported.",
+                    description: if options.scoped_sudo {
+                        "Ask the host administrator to authorize the exact helper invocation; tracing helpers have privileged access."
+                    } else {
+                        "Automatic selection requires sudo -n true; alternatively select --collector apparmor explicitly and ask the administrator to authorize its exact helper invocation. Tracing helpers have privileged access."
+                    },
                     action: None,
                     advice: Vec::new(),
                     requires_privilege: true,
@@ -759,8 +761,11 @@ impl CollectorAdapter for AppArmorCollector {
                 ));
             }
             hooks()?;
-            let object =
-                core_prerequisites(context.tool_dir, false, context.standalone_options.probe)?;
+            let object = core_prerequisites(
+                context.tool_dir,
+                context.standalone,
+                context.standalone && context.standalone_options.scoped_sudo,
+            )?;
             if !context.standalone {
                 let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
                     .map_err(|error| format!("cannot qualify AppArmor kernel release: {error}"))?;
