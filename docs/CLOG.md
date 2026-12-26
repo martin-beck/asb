@@ -25,7 +25,8 @@ skipped. A successful selection writes `collector-selection.json` in the output
 root, with the selected collectors and prerequisite observations for all
 standalone collectors. The receipt is written before collector startup and does
 not prove attachment, complete coverage, or absence of event loss; startup may
-still fail. Explicitly selected collectors remain required.
+still fail. Automatically selected and explicitly selected collectors are
+required at startup; authorization failures are not silently skipped.
 If writing the receipt fails, the new output directory and a partial receipt
 may remain and collection does not start.
 
@@ -96,7 +97,7 @@ unavailable prerequisites, unsupported probes and failures. Probe success is
 not proof of complete coverage or absence of event loss. Like ordinary checks,
 the command reports diagnostics successfully even when a collector is not ready;
 inspect the result fields. The probe tests the helper's configured sudo route
-directly. With explicit collector selection, privilege is unknown until collector
+directly. With automatic or explicit collector selection, privilege is unknown until collector
 startup; `run` and `attach` can fail even when basic prerequisites are present.
 JSON schema version 3 reports `readiness` as `ready`, `unavailable`, or
 `unknown`, and each feature has a corresponding `status`. The `ready` and
@@ -110,8 +111,8 @@ application feature list, `available` is null when this result is unknown;
 this nullable application feature is the schema change from version 2.
 After any probe failure, later probes are not attempted because cleanup may be
 unconfirmed; inspect or retry them individually.
-When helper authorization is unknown or the automatic sudo check fails,
-collector-owned advice shows a selected-collector probe command for the
+When helper authorization is unknown, collector-owned advice shows a
+selected-collector probe command for the
 resolved project. It creates a private temporary directory and retains the
 diagnostic captures there. If `/tmp` is unsuitable as a trusted probe
 ancestor, set `CLOG_PROBE_PARENT` to another suitable absolute directory before
@@ -207,13 +208,15 @@ prove that it can load or attach. Kernels missing required BPF, BTF, attach-cook
 may not support the helper at all. Both collectors need kernel BTF and noninteractive
 privilege for their helpers. `clog check` reports the first missing prerequisite
 in its collector summary as well as independent host prerequisite rows and
-enablement advice supplied by each collector. When collectors are selected
-explicitly, standalone Clog invokes each helper through noninteractive sudo and
-checks the actual invocation at startup; helper-scoped sudo policies can work
-without authorizing `sudo -n true`. Automatic collector selection still uses
-the existing `sudo -n true` prerequisite, so select authorized collectors with
-`--collector` when using a scoped policy. Such
-helpers have significant tracing privileges and their arguments and executable
+enablement advice supplied by each collector. Standalone Clog invokes each
+selected helper through noninteractive sudo and checks the actual invocation at
+startup; helper-scoped sudo policies can work without authorizing `sudo -n true`.
+Automatic selection considers basic prerequisites, not authorization. If a
+selected helper cannot start, capture fails; for `run`, the workload remains
+gated. Select collectors explicitly when only some helpers are authorized. Such
+authorization for tracing does not imply authorization for AppArmor's separate
+`--check-profile` invocation, which is also required for `--apparmor-complain`.
+Helpers have significant tracing privileges and their arguments and executable
 ownership must be assessed by the host administrator. A sudo-free
 root/capability route is not yet supported. Check results do not prove that the
 helper's actual argument-bearing invocation is authorized.
@@ -278,8 +281,10 @@ ASB_APPARMOR_CAPTURE_MIB=1 python3 scripts/test_clog_e2e.py \
 ```
 
 Use `--collector apparmor` or `--collector landlock` to require only those
-collectors. On an isolated guest with the complain profile installed, repeat
-with `--apparmor-complain` and a different output directory to compare modes.
+collectors. Use `--automatic` to test automatic selection while requiring both
+collectors in the resulting receipt. On an isolated guest with the complain
+profile installed, repeat with `--apparmor-complain` and a different output
+directory to compare modes.
 Hook calls are eBPF observations, but exact counts can differ across executions;
 profile-dependent decisions, audit records, and workload behavior can also
 differ. Matching counts do not establish equivalent policy or full coverage.
