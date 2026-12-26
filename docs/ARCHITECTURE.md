@@ -30,6 +30,13 @@ invalidate the underlying replay. Their latest status is kept only in the
 controller session; no settlement receipt is published, and an absent receipt
 does not establish that collection or cleanup succeeded.
 
+When a marker-enabled supervisor collector settles, ASB separately attempts
+to transfer bounded AppArmor and Landlock marker observations from the exact
+stopped capture handles. Each collector is independently unavailable if its
+producer or decoder did not settle. The transfer is optional and its scope is
+always `live-attach-unqualified`; observations do not prove complete coverage,
+turn membership, or causality. No raw collector records are transferred.
+
 An internal per-producer observation is available only after the capture pump
 has flushed and joined, the process guardian has confirmed quiescence, and
 each producer output pipe returned EOF during the pump. The EOF observations

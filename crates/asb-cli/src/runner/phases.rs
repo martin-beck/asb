@@ -765,6 +765,7 @@ pub(super) fn finish_measurements(
         }
     }
     let measured = measurements::RunMeasurement {
+        supervisor_observation: None,
         approximate_replay: result.approximate_replay,
         ignored_failures: &result.disposition.ignored_failures,
         replay_selection: result.replay_selection,

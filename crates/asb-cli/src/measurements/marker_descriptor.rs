@@ -23,6 +23,12 @@ pub(crate) fn send_sealed_until(
     descriptor: BorrowedFd<'_>,
     deadline: std::time::Instant,
 ) -> io::Result<()> {
+    validate_sealed(descriptor, 1_048_576)?;
+    send_with_deadline(socket, descriptor, deadline)
+}
+
+/// Verify an immutable bounded regular file received over a private channel.
+pub(crate) fn validate_sealed(descriptor: BorrowedFd<'_>, limit: i64) -> io::Result<()> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(descriptor.as_raw_fd(), &mut stat) } < 0 {
         return Err(io::Error::last_os_error());
@@ -31,7 +37,7 @@ pub(crate) fn send_sealed_until(
     let flags = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFL) };
     let required = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG
-        || !(1..=1_048_576).contains(&stat.st_size)
+        || !(1..=limit).contains(&stat.st_size)
         || seals < 0
         || seals & required != required
         || flags < 0
@@ -43,6 +49,40 @@ pub(crate) fn send_sealed_until(
             "marker descriptor must be a bounded read-only sealed file",
         ));
     }
+    Ok(())
+}
+
+/// Create a read-only sealed snapshot before handing it to another process.
+pub(crate) fn sealed_snapshot(bytes: &[u8], limit: usize) -> io::Result<std::fs::File> {
+    use std::io::Write;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot size exceeds limit",
+        ));
+    }
+    let name = std::ffi::CString::new("asb-supervisor-observations").unwrap();
+    let fd =
+        unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    file.write_all(bytes)?;
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+pub(crate) fn send_snapshot_until(
+    socket: BorrowedFd<'_>,
+    descriptor: BorrowedFd<'_>,
+    deadline: std::time::Instant,
+    limit: i64,
+) -> io::Result<()> {
+    validate_sealed(descriptor, limit)?;
     send_with_deadline(socket, descriptor, deadline)
 }
 
@@ -231,6 +271,33 @@ mod tests {
     use std::io::Write;
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn sealed_snapshot_is_bounded_immutable_and_roundtrips() {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::time::{Duration, Instant};
+        assert!(sealed_snapshot(&[], 3).is_err());
+        assert!(sealed_snapshot(b"large", 3).is_err());
+        let file = sealed_snapshot(b"observations", 32).unwrap();
+        validate_sealed(file.as_fd(), 32).unwrap();
+        assert!(validate_sealed(file.as_fd(), 3).is_err());
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        send_snapshot_until(
+            sender.as_fd(),
+            file.as_fd(),
+            Instant::now() + Duration::from_secs(1),
+            32,
+        )
+        .unwrap();
+        let received = receive(receiver.as_fd()).unwrap();
+        validate_sealed(received.as_fd(), 32).unwrap();
+        let mut received = std::fs::File::from(received);
+        received.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = Vec::new();
+        received.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"observations");
+        assert!(received.write_all(b"changed").is_err());
+    }
 
     #[test]
     fn sealed_marker_send_rejects_unsealed_and_respects_deadline() {
