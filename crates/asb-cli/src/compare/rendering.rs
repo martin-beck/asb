@@ -2272,6 +2272,12 @@ fn render_session_temporal_summaries(documents: &BTreeMap<String, Value>) -> Str
         let Some(document) = documents.get(name) else {
             continue;
         };
+        if document["status"] == "unavailable" {
+            html.push_str(&format!(
+                "<p>{label} observed session timing unavailable.</p>"
+            ));
+            continue;
+        }
         let Some(summary) = session_temporal_summary(document, collector) else {
             html.push_str(&format!(
                 "<p>{label} observed session timing unavailable: invalid recorded summary.</p>"
@@ -2322,9 +2328,91 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
     if total != observed {
         return None;
     }
+    let quality = session_temporal_quality(document.get("capture_quality"), collector);
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p><table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p>{quality}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
     ))
+}
+
+fn session_temporal_quality(quality: Option<&Value>, collector: &str) -> String {
+    let Some(quality) = quality.and_then(Value::as_object) else {
+        return "<p>Capture quality: unknown.</p>".into();
+    };
+    let bool_label = |key| match quality.get(key).and_then(Value::as_bool) {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let mut result = format!(
+        "<p>Capture quality: live attach {}; admission before execution {}; reader drained {}.",
+        bool_label("live_attach"),
+        bool_label("admission_precedes_execution"),
+        bool_label("reader_drained")
+    );
+    if collector == "apparmor" {
+        let losses = quality
+            .get("transport_losses")
+            .and_then(Value::as_array)
+            .filter(|values| values.len() == 5)
+            .and_then(|values| values.iter().map(Value::as_u64).collect::<Option<Vec<_>>>());
+        match losses {
+            Some(values) => result.push_str(&format!(
+                " Transport loss counters: {}.",
+                values
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            None => result.push_str(" Transport loss counters: unknown."),
+        }
+        let lifecycle = quality
+            .get("lifecycle_consistency")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                matches!(
+                    *value,
+                    "unavailable-legacy"
+                        | "unavailable-live-attach"
+                        | "no-contradiction-observed"
+                        | "contradictory-observations"
+                        | "unavailable-order-ambiguity"
+                        | "unavailable-identity-bound"
+                )
+            })
+            .unwrap_or("unknown");
+        result.push_str(&format!(" Lifecycle consistency: {lifecycle}."));
+    } else {
+        for (key, label) in [
+            ("ring_buffer_drops", "ring buffer drops"),
+            ("correlation_overflows", "correlation overflows"),
+            ("unmatched_entries", "unmatched entries"),
+            ("lifecycle_gaps", "lifecycle gaps"),
+            ("reader_truncations", "reader truncations"),
+        ] {
+            let value = quality
+                .get(key)
+                .and_then(Value::as_u64)
+                .map_or_else(|| "unknown".into(), |value| value.to_string());
+            result.push_str(&format!(" {label}: {value}."));
+        }
+        let lifecycle = quality
+            .get("lifecycle_reconciliation")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                matches!(
+                    *value,
+                    "no-contradiction-observed"
+                        | "unqualified-live-attach"
+                        | "unavailable-identity-limit"
+                        | "unavailable-recorded-loss"
+                )
+            })
+            .unwrap_or("unknown");
+        result.push_str(&format!(" Lifecycle reconciliation: {lifecycle}."));
+    }
+    result.push_str("</p>");
+    result
 }
 
 fn render_landlock_event_attribution(
@@ -3841,6 +3929,28 @@ mod tests {
         ]);
         assert!(session_temporal_summary(&malformed, "apparmor").is_none());
         assert!(session_temporal_summary(&valid, "landlock").is_none());
+        let mut quality = valid.clone();
+        quality["capture_quality"] = serde_json::json!({"live_attach":true,
+            "admission_precedes_execution":false,"reader_drained":false,
+            "transport_losses":[1,2,3,4,5],"lifecycle_consistency":"unavailable-live-attach"});
+        let summary = session_temporal_summary(&quality, "apparmor").unwrap();
+        assert!(summary.contains("live attach yes"));
+        assert!(summary.contains("Transport loss counters: 1, 2, 3, 4, 5"));
+        assert!(summary.contains("Lifecycle consistency: unavailable-live-attach"));
+        quality["capture_quality"]["lifecycle_consistency"] = "<script>private</script>".into();
+        assert!(
+            session_temporal_summary(&quality, "apparmor")
+                .unwrap()
+                .contains("Lifecycle consistency: unknown")
+        );
+        quality["collector"] = "landlock".into();
+        quality["capture_quality"] = serde_json::json!({"ring_buffer_drops":7,"reader_truncations":1,
+            "lifecycle_reconciliation":"unavailable-recorded-loss"});
+        let summary = session_temporal_summary(&quality, "landlock").unwrap();
+        assert!(summary.contains("ring buffer drops: 7"));
+        assert!(summary.contains("correlation overflows: unknown"));
+        assert!(summary.contains("reader truncations: 1"));
+        assert!(summary.contains("Lifecycle reconciliation: unavailable-recorded-loss"));
     }
 
     #[test]
