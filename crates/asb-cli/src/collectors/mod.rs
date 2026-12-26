@@ -224,6 +224,28 @@ pub(crate) struct StandaloneAdvice {
     pub persistent: bool,
 }
 
+pub(crate) fn scoped_privilege_advice(
+    collector: &'static str,
+    project: Option<&Path>,
+) -> Vec<StandaloneAdvice> {
+    let Some(project) = project.and_then(Path::to_str) else {
+        return Vec::new();
+    };
+    vec![StandaloneAdvice {
+        description: "Creates a private temporary directory and retains diagnostic captures there. If /tmp is not a trusted probe ancestor, set CLOG_PROBE_PARENT to a suitable absolute directory. Inspect the reported probe status: this tests only the probe invocation, not authorization for run, attach, or AppArmor complain mode.",
+        command: vec![
+            "sh".into(),
+            "-c".into(),
+            "p=$(mktemp -d \"${CLOG_PROBE_PARENT:-/tmp}/clog-probe.XXXXXXXX\") || exit; printf 'Probe temporary directory: %s\\n' \"$p\"; clog check --project-dir \"$1\" --collector \"$2\" --probe-output \"$p/capture\"".into(),
+            "clog-probe".into(),
+            project.into(),
+            collector.into(),
+        ],
+        requires_privilege: true,
+        persistent: true,
+    }]
+}
+
 pub(crate) fn lsm_inspection_advice() -> Vec<StandaloneAdvice> {
     lsm_inspection_advice_for(running_kernel_config())
 }
@@ -707,6 +729,7 @@ pub(crate) trait CollectorAdapter: Sync {
         &self,
         _: Option<&Path>,
         _: &StandaloneOptions,
+        _: Option<&Path>,
     ) -> Vec<StandaloneFeature> {
         Vec::new()
     }
@@ -1396,7 +1419,7 @@ mod tests {
     fn standalone_diagnostics_are_collector_owned_and_independent() {
         for name in ["apparmor", "landlock"] {
             let collector = find(name).unwrap();
-            let features = collector.standalone_features(None, &StandaloneOptions::default());
+            let features = collector.standalone_features(None, &StandaloneOptions::default(), None);
             assert_eq!(features.len(), 4);
             assert!(
                 features

@@ -338,6 +338,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         &self,
         tools: Option<&Path>,
         options: &crate::collectors::StandaloneOptions,
+        project: Option<&Path>,
     ) -> Vec<crate::collectors::StandaloneFeature> {
         use crate::collectors::{
             self, StandaloneFeature, StandaloneRemediation, StandaloneSetupAction,
@@ -411,7 +412,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                         "Automatic selection requires sudo -n true; alternatively select --collector landlock explicitly and ask the administrator to authorize its exact helper invocation. Tracing helpers have privileged access."
                     },
                     action: None,
-                    advice: Vec::new(),
+                    advice: collectors::scoped_privilege_advice("landlock", project),
                     observation: None,
                     requires_privilege: true,
                     persistent: true,

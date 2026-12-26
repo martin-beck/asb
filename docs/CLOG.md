@@ -110,6 +110,14 @@ application feature list, `available` is null when this result is unknown;
 this nullable application feature is the schema change from version 2.
 After any probe failure, later probes are not attempted because cleanup may be
 unconfirmed; inspect or retry them individually.
+When helper authorization is unknown or the automatic sudo check fails,
+collector-owned advice shows a selected-collector probe command for the
+resolved project. It creates a private temporary directory and retains the
+diagnostic captures there. If `/tmp` is unsuitable as a trusted probe
+ancestor, set `CLOG_PROBE_PARENT` to another suitable absolute directory before
+running the command. Inspect the reported probe status: the command
+tests only the probe invocation, not every possible run or attach argument or
+AppArmor complain mode.
 
 For administrator-managed, read-only helper installations, the installer lock
 files beside the collector directories must already exist and be readable by
@@ -196,6 +204,23 @@ helpers have significant tracing privileges and their arguments and executable
 ownership must be assessed by the host administrator. A sudo-free
 root/capability route is not yet supported. Check results do not prove that the
 helper's actual argument-bearing invocation is authorized.
+
+Landlock observations describe uses of interfaces that may be restricted by
+Landlock; they do not establish that the process is enrolled in a Landlock
+policy or that Landlock allowed or denied an operation. The collector attempts
+the available implementation hooks and records their individual attachment
+states in `landlock-analysis.json`. When certain direct hooks are unavailable,
+it can use generic security-dispatcher probes for capability, capability-set,
+mmap-address and memory-accounting observations. These fallbacks are identified
+in the coverage receipt and do not make an unavailable direct hook complete;
+their results can combine effects from multiple security modules. The memory
+fallback also includes kernel allocation accounting. A limited namespace-copy
+fallback can record requests when its direct hook is unavailable, but does not
+cover all namespace operations or establish a Landlock decision. A zero
+transport-loss count does not establish coverage of unavailable hooks. Current
+Landlock captures are `observed-incomplete` because callback quiescence at
+shutdown is unproven; they cannot support a claim that no other relevant events
+occurred.
 
 Clog waits for the principal and its descendants to finish. It writes one HTML
 report per collector, grouping events by PID and kernel process-leader start
