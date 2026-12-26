@@ -104,7 +104,7 @@ fn verify_analysis_receipts(
     inventory: &[String],
     stream: &protocol::Stream,
 ) -> Result<(), String> {
-    let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18);
+    let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23);
     let modern = partial
         || ["portability_scope", "hook_receipts", "inventory_release"]
             .iter()
@@ -159,6 +159,26 @@ fn verify_analysis_receipts(
     )?;
     check(coverage, "inventory_hooks", json!(inventory.len()), modern)?;
     check(coverage, "transport_losses", json!(stream.losses), modern)?;
+    if stream.version >= 19 {
+        check(
+            coverage,
+            "task_exit_records",
+            json!(stream.total_exits),
+            true,
+        )?;
+        check(
+            coverage,
+            "task_lifecycle_consistency",
+            json!(stream.lifecycle.label()),
+            true,
+        )?;
+        check(
+            coverage,
+            "task_exit_scope",
+            json!("Observed task exits only; no completeness or causal ownership is established"),
+            true,
+        )?;
+    }
     check(coverage, "reader_drained", json!(false), modern)?;
     check(
         coverage,
@@ -1165,7 +1185,7 @@ pub(super) fn publish(
         "audit_attribution":{"inside":audit_counts[0],"crossing":audit_counts[1],"outside":audit_counts[2],"clock_unavailable":audit_counts[3]},
         "limitations":"Captured hook events only; temporal turn membership does not establish causal ownership, syscall outcomes, or complete policy requirements."
     });
-    if matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18) {
+    if matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23) {
         manifest.as_object_mut().unwrap().remove("audit_events");
         manifest
             .as_object_mut()
@@ -1448,7 +1468,7 @@ mod tests {
     }
 
     fn receipt_test_stream(version: u16) -> Vec<u8> {
-        let partial = matches!(version, 8 | 15 | 16 | 18);
+        let partial = matches!(version, 8 | 15 | 16 | 18 | 20..=23);
         let mut target = [0u8; 24];
         target[..4].copy_from_slice(&12u32.to_le_bytes());
         target[8..16].copy_from_slice(&3u64.to_le_bytes());
@@ -1476,8 +1496,13 @@ mod tests {
         if partial {
             event[42..44].copy_from_slice(&4u16.to_le_bytes());
         }
-        event[80..88].copy_from_slice(&123u64.to_le_bytes());
-        event[88..96].copy_from_slice(&100u64.to_le_bytes());
+        let (birth, leader_birth) = if version >= 19 {
+            (30_000_000u64, 30_000_000u64)
+        } else {
+            (123u64, 100u64)
+        };
+        event[80..88].copy_from_slice(&birth.to_le_bytes());
+        event[88..96].copy_from_slice(&leader_birth.to_le_bytes());
         bytes.extend(versioned_frame(version, 2, 84, &event));
         let mut terminal = vec![0u8; if version >= 13 { 104 } else { 48 }];
         terminal[40] = 1;
@@ -1486,7 +1511,7 @@ mod tests {
     }
 
     fn receipt_test_analysis(version: u16, inventory: &[String], manifest: &Value) -> Value {
-        let partial = matches!(version, 8 | 15 | 16 | 18);
+        let partial = matches!(version, 8 | 15 | 16 | 18 | 20..=23);
         let receipts: Vec<_> = (0..82usize)
             .map(|id| {
                 json!({
@@ -1506,6 +1531,9 @@ mod tests {
                 "attached_hook_and_audit_receipts":if partial { 1 } else { 82 },
                 "inventory_hooks":inventory.len(),
                 "transport_losses":[0,0,0,0,0],
+                "task_exit_records":if version >= 19 { Some(0) } else { None },
+                "task_lifecycle_consistency":if version >= 19 { Some("no-contradiction-observed") } else { None },
+                "task_exit_scope":"Observed task exits only; no completeness or causal ownership is established",
                 "shutdown_residuals":if version >= 11 { json!({"inflight":0,"depths":0}) } else { Value::Null },
                 "correlation_causes":if version >= 11 { json!([0,0,0,0,0]) } else { Value::Null },
                 "reader_drained":false,
@@ -1924,7 +1952,7 @@ mod tests {
     #[test]
     fn report_reconciles_hook_receipts_and_qualifications() {
         let inventory = super::super::hooks().unwrap();
-        for version in [7, 8, 15, 16, 18] {
+        for version in [7, 8, 15, 16, 18, 19, 20, 21, 22, 23] {
             let root =
                 crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-receipts-")
                     .unwrap();
@@ -1936,7 +1964,18 @@ mod tests {
                 verify_report_with_analysis(&root, manifest, &inventory, Some(value))
             };
             verify(&analysis, &published.manifest).unwrap();
-            if version >= 15 {
+            if version >= 19 {
+                let mut missing = analysis.clone();
+                missing["coverage"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("task_exit_records");
+                assert!(verify(&missing, &published.manifest).is_err());
+                let mut forged = analysis.clone();
+                forged["coverage"]["task_exit_records"] = json!(1);
+                assert!(verify(&forged, &published.manifest).is_err());
+            }
+            if matches!(version, 15 | 16 | 18 | 21 | 22 | 23) {
                 for field in [
                     "probe_mechanism",
                     "exec_lifecycle_scope",
@@ -2226,7 +2265,7 @@ mod tests {
     fn standalone_events_verifies_raw_capture_and_analysis_before_visiting() {
         use crate::collectors::CollectorAdapter;
         let inventory = super::super::hooks().unwrap();
-        for version in [7, 8, 15, 16, 18] {
+        for version in [7, 8, 15, 16, 18, 19, 20, 21, 22, 23] {
             let root = crate::fixture_namespace::allocate(
                 &std::env::temp_dir(),
                 "apparmor-standalone-receipts-",

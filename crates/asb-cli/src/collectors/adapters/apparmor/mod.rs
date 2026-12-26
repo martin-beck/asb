@@ -130,9 +130,9 @@ const PROBE_LOSS_SCOPE_PARTIAL: &str = "Kernel kprobe and kretprobe misses are n
 const PROBE_LOSS_SCOPE_REVIEWED: &str = "Kernel probe misses and callback quiescence are not independently accounted; zero transport losses do not establish complete capture.";
 fn probe_mechanism(version: u16) -> Option<(&'static str, &'static str)> {
     match version {
-        15 => Some(("sched_prepare_exec", "ordinary-kprobe")),
-        16 => Some(("begin_new_exec", "kprobe-multi")),
-        18 => Some(("begin_new_exec", "ordinary-kprobe")),
+        15 | 21 => Some(("sched_prepare_exec", "ordinary-kprobe")),
+        16 | 22 => Some(("begin_new_exec", "kprobe-multi")),
+        18 | 23 => Some(("begin_new_exec", "ordinary-kprobe")),
         _ => None,
     }
 }
@@ -919,7 +919,7 @@ impl CollectorAdapter for AppArmorCollector {
             .values()
             .filter(|status| **status == 1)
             .count();
-        let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18);
+        let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23);
         state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
         if !partial && detail.manifest["audit_events"].as_u64() != Some(state.audit_events) {
             return Err(
@@ -963,6 +963,9 @@ impl CollectorAdapter for AppArmorCollector {
                 "coverage":{"linux_release":std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_owned()),"inventory_release":"7.3.8","inventory_hooks":inventory.len(),
                     "lineage_receipt_version":1,
                     "lineage_root_identity_v1":state.root_identity,
+                    "task_exit_records":if stream.version >= 19 { Some(stream.total_exits) } else { None },
+                    "task_lifecycle_consistency":if stream.version >= 19 { Some(stream.lifecycle.label()) } else { None },
+                    "task_exit_scope":"Observed task exits only; no completeness or causal ownership is established",
                     "attached_hook_and_audit_receipts":attached,"hook_receipts":hook_receipts,"transport_losses":stream.losses,
                     "portability_scope":if partial { "Partial symbol observations only; the inventory, hook signatures and audit decoding are not qualified for this kernel. Hook return values and audit details are unavailable." } else { "Reviewed 7.3.8 inventory; runtime registration and completeness remain unproven." },
                     "exec_lifecycle_scope":if partial { EXEC_SCOPE_PARTIAL } else { EXEC_SCOPE_REVIEWED },

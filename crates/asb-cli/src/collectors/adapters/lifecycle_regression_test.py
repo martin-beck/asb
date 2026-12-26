@@ -40,7 +40,7 @@ typedef uint32_t __u32;
 typedef uint64_t __u64;
 typedef uint16_t __u16;
 typedef uint8_t __u8;
-struct task_struct { __u32 pid, tgid; __u64 start_boottime; };
+struct task_struct { __u32 pid, tgid; __u64 start_boottime; struct task_struct *group_leader; };
 struct linux_binprm {};
 struct lifetime { __u32 tgid, pad; __u64 start_ticks; };
 struct task_lifetime { __u32 tgid; __u64 start_ticks; };
@@ -53,6 +53,7 @@ struct fork_event {
     __u64 parent_start_ticks, child_start_ticks, fork_ns;
     __u64 parent_start_boottime_ns, child_start_boottime_ns;
 };
+struct exit_event { __u32 tgid, tid; __u64 start_ticks, start_boottime_ns, process_start_boottime_ns, exit_ns; };
 struct integrity { __u64 lifecycle_gaps, lifecycle_causes, unmatched_entries; };
 static int admitted_tasks, root_task, depths, inflight, events, live_attach;
 enum { BPF_NOEXIST = 1, MAX_DEPTH = 8, APPARMOR_HOOK_COUNT = 81, LIFECYCLE_IDENTITY_MISMATCH = 1,
@@ -61,6 +62,7 @@ static struct lifetime app_slot, app_root;
 static struct task_lifetime land_slot;
 static struct task_lifetime land_root, current;
 static struct fork_event record;
+static struct exit_event exit_record;
 static struct integrity integrity;
 static __u64 root_seen, clock_value, drops, gaps, unmatched_entries, live_attach_value;
 static __u32 app_depth;
@@ -69,7 +71,7 @@ static int slot_tid, deleted, reserve_failure, update_failure, reserved, submitt
 static bool for_landlock;
 static bool identity_available = true, root_available = true;
 #define ROOT_SLOT 0
-#define BPF_CORE_READ(task, field) ((task)->field)
+#define BPF_CORE_READ(task, field, ...) ((task)->field __VA_OPT__(->__VA_ARGS__))
 #define LOSS(field) (++field)
 static __u64 ticks(struct task_struct *task) { return task->start_boottime; }
 static __u64 task_start_ticks(struct task_struct *task) { return ticks(task); }
@@ -105,14 +107,16 @@ static int bpf_map_update_elem(const void *map, const void *key, const void *val
     else app_slot = *(const struct lifetime *)value;
     return 0;
 }
-static struct fork_event *bpf_ringbuf_reserve(const void *map, unsigned long size, int flags) {
-    assert(map == &events && size == sizeof(record) && flags == 0);
+static void *bpf_ringbuf_reserve(const void *map, unsigned long size, int flags) {
+    assert(map == &events && (size == sizeof(record) || size == sizeof(exit_record)) && flags == 0);
     if (reserve_failure) return 0;
     reserved++;
-    return &record;
+    return size == sizeof(record) ? (void *)&record : (void *)&exit_record;
 }
-static void bpf_ringbuf_submit(struct fork_event *event, int flags) {
-    assert(event == &record && !flags && reserved && slot_tid == (int)record.child_tid);
+static void bpf_ringbuf_submit(void *event, int flags) {
+    assert(!flags && reserved);
+    if (event == &record) assert(slot_tid == (int)record.child_tid);
+    else assert(event == &exit_record && slot_tid == (int)exit_record.tid);
     submitted++;
 }
 static void bpf_ringbuf_discard(struct fork_event *event, int flags) {
@@ -143,13 +147,21 @@ static int landlock_current(struct task_lifetime *identity) { @LAND_CURRENT@ }
 int main(void) {
     struct task_struct old = { .pid = 9, .tgid = 9, .start_boottime = 10 };
     struct task_struct child = { .pid = 11, .tgid = 11, .start_boottime = 20 };
+    old.group_leader = &old; child.group_leader = &child;
     slot_tid = 9; app_slot = (struct lifetime){ .tgid = 9, .start_ticks = 11 };
     app_root = (struct lifetime){ .tgid = 1, .start_ticks = 1 };
     assert(apparmor_exit(&old) == 0 && gaps == 1 && deleted == 0 && slot_tid == 9);
     assert(app_slot.start_ticks == 11);
     app_slot.start_ticks = 10; app_depth = 1; app_pending = 1;
     assert(apparmor_exit(&old) == 0 && gaps == 1 && deleted == 1 && slot_tid == 0);
+    assert(exit_record.tgid == 9 && exit_record.tid == 9 && exit_record.start_ticks == 10 &&
+           exit_record.start_boottime_ns == 10 && exit_record.process_start_boottime_ns == 10 &&
+           exit_record.exit_ns == 1 && submitted == 1);
     assert(!app_pending && app_depth_deleted == 1 && unmatched_entries == 1);
+    slot_tid = 9; app_slot = (struct lifetime){ .tgid = 9, .start_ticks = 10 };
+    reserve_failure = 1;
+    assert(apparmor_exit(&old) == 0 && drops == 1 && slot_tid == 0);
+    reserve_failure = 0; drops = 0; reserved = submitted = 0; clock_value = 0;
     struct task_struct exec = { .pid = 9, .tgid = 9, .start_boottime = 10 };
     slot_tid = 11; app_slot = (struct lifetime){ .tgid = 9, .start_ticks = 20 };
     struct task_struct thread = { .pid = 11, .tgid = 9, .start_boottime = 20 };
