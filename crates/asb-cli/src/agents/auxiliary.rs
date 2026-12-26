@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 // The sidecar admits at most floor((8192 - 4) / 3) exchanges.
 pub(crate) const MAX_REPLAY_OBSERVATIONS: usize = (8192 - 4) / 3;
-const OBSERVATION_LIMIT: usize = 256 * 1024;
-const OBSERVATION_PAGE_BYTES: usize = 8192;
+const OBSERVATION_LIMIT: usize = 512 * 1024;
+const OBSERVATION_PAGE_BYTES: usize = 16 * 1024;
 const OBSERVATION_PAGE_ENTRIES: usize = 64;
 
 #[derive(serde::Deserialize)]
@@ -45,6 +45,9 @@ pub(crate) struct ReplayObservation {
 pub(crate) struct ReplayExchange {
     pub(crate) ordinal: u64,
     pub(crate) digest: Option<String>,
+    /// Broker-observed socket response; not independent supervisor evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) snapshot_sequence: Option<u64>,
 }
 
 impl ReplayObservation {
@@ -57,6 +60,9 @@ impl ReplayObservation {
             && self.entries.iter().enumerate().all(|(index, entry)| {
                 entry.ordinal == index as u64
                     && entry.ordinal < self.completed_exchanges
+                    && entry
+                        .snapshot_sequence
+                        .is_none_or(|sequence| (2..=9_007_199_254_740_991).contains(&sequence))
                     && entry.digest.as_ref().is_none_or(|digest| {
                         digest.len() == 64
                             && digest
@@ -82,6 +88,7 @@ mod replay_observation_limits_test {
                 .map(|ordinal| ReplayExchange {
                     ordinal: ordinal as u64,
                     digest: Some(format!("{ordinal:064x}")),
+                    snapshot_sequence: Some(9_007_199_254_740_991),
                 })
                 .collect(),
         };
@@ -111,6 +118,7 @@ mod replay_observation_limits_test {
         oversized.entries.push(ReplayExchange {
             ordinal: MAX_REPLAY_OBSERVATIONS as u64,
             digest: None,
+            snapshot_sequence: None,
         });
         assert!(!oversized.valid());
         assert!(ReplayObservation::decode(&vec![b'x'; OBSERVATION_LIMIT + 1]).is_none());
@@ -123,6 +131,7 @@ mod replay_observation_limits_test {
                 .map(|ordinal| ReplayExchange {
                     ordinal,
                     digest: None,
+                    snapshot_sequence: None,
                 })
                 .collect::<Vec<_>>();
             let mut frames = entries.chunks(64).enumerate().map(|(index, entries)| serde_json::json!({"schema_version":3,"kind":"page","index":index,"entries":entries})).collect::<Vec<_>>();
@@ -171,7 +180,7 @@ mod replay_observation_limits_test {
             "import {{writeSync}} from 'node:fs'; import {{writeReplayObservation}} from '{}'; \
              process.stdout.write('READY\\n'); \
              process.stdin.once('data',async()=>{{ \
-             const entries=Array.from({{length:{MAX_REPLAY_OBSERVATIONS}}},(_,ordinal)=>({{ordinal,digest:'a'.repeat(64)}})); \
+             const entries=Array.from({{length:{MAX_REPLAY_OBSERVATIONS}}},(_,ordinal)=>({{ordinal,digest:'a'.repeat(64),snapshot_sequence:Number.MAX_SAFE_INTEGER}})); \
              const frames=[]; for(let i=0;i<entries.length;i+=64) frames.push({{schema_version:3,kind:'page',index:frames.length,entries:entries.slice(i,i+64)}}); \
              frames.push({{schema_version:3,kind:'end',pages:frames.length,agent:'pi',completed_exchanges:entries.length,overflow:false}}); \
              for(const item of frames) await writeReplayObservation(Number(process.env.ASB_NATIVE_REPLAY_OBSERVATION_FD),Buffer.from(JSON.stringify(item)+'\\n'),writeSync,()=>new Promise(r=>setTimeout(r,5))); }});",
@@ -798,6 +807,7 @@ mod tests {
         assert_eq!(receipt.agent, "opencode");
         assert_eq!(receipt.completed_exchanges, 1);
         assert_eq!(receipt.entries[0].ordinal, 0);
+        assert_eq!(receipt.entries[0].snapshot_sequence, Some(2));
         assert_eq!(
             receipt.entries[0].digest.as_deref(),
             Some("476e566e92fbae2a0a2a96b2703e99b8d7dd1c1a39b61c97b66223bbca7605e1")

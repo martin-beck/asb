@@ -274,6 +274,20 @@ fn native_replay_broker_guest_controller_report_paging_integration() {
                 state.replay_observation = imported;
             }
             turns::publish(&mut session, Some(70), &[]).unwrap();
+            let published: Value = serde_json::from_slice(
+                &fs::read(measurements.join("operation-events.json")).unwrap(),
+            )
+            .unwrap();
+            if case != "partial" {
+                let observations = published["native_replay_snapshot_sequences_v1"]["observations"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(observations.len(), if case == "mismatch" { 69 } else { 70 });
+                assert_eq!(
+                    observations[0]["sequence"],
+                    if case == "mismatch" { 3 } else { 2 }
+                );
+            }
             run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
             let report = fixture.0.join("results/sweep-comparison");
             let html = fs::read_to_string(report.join("landlock-analysis-report.html")).unwrap();
@@ -294,6 +308,8 @@ fn native_replay_broker_guest_controller_report_paging_integration() {
                 let content = fs::read_to_string(report.join(file)).unwrap();
                 assert!(!content.contains("private-call-"));
                 assert!(!content.contains(&"2a".repeat(32)));
+                assert!(!content.contains("broker_observed_snapshot_sequence"));
+                assert!(!content.contains("native_replay_snapshot_sequences_v1"));
             }
         }
     }

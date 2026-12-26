@@ -1210,6 +1210,8 @@ struct NativeReplayAssignment {
     ordinal: u64,
     semantic_operation: String,
     turn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    broker_observed_snapshot_sequence: Option<u64>,
 }
 
 const REPLAY_IDENTITY_PAGE_ENTRIES: usize = 64;
@@ -1334,6 +1336,9 @@ impl NativeReplayIdentity {
             && self.assigned.iter().all(|item| {
                 item.ordinal < self.completed_exchanges
                     && item.turn > 0
+                    && item
+                        .broker_observed_snapshot_sequence
+                        .is_none_or(|sequence| (2..=9_007_199_254_740_991).contains(&sequence))
                     && !item.semantic_operation.is_empty()
                     && item.semantic_operation.len() <= 128
                     && item
@@ -1419,6 +1424,12 @@ pub(crate) fn validate_native_replay_identity_pages(
 ) -> Result<Option<serde_json::Value>, String> {
     use sha2::{Digest, Sha256};
     let Some(value) = document.get("native_replay_observation_pages") else {
+        if document
+            .get("native_replay_snapshot_sequences_v1")
+            .is_some()
+        {
+            return Err("replay snapshot sequences lack paged identity evidence".into());
+        }
         return Ok(None);
     };
     if document.get("native_replay_observation").is_some() {
@@ -1519,7 +1530,55 @@ pub(crate) fn validate_native_replay_identity_pages(
     inline["native_replay_observation"] =
         serde_json::to_value(identity).map_err(|_| "cannot encode replay identity")?;
     validate_native_replay_identity_document(&inline)?;
-    Ok(inline.get("native_replay_observation").cloned())
+    let mut identity: NativeReplayIdentity =
+        serde_json::from_value(inline["native_replay_observation"].clone())
+            .map_err(|_| "cannot decode replay identity")?;
+    if let Some(value) = document.get("native_replay_snapshot_sequences_v1") {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Sequences {
+            schema_version: u8,
+            observations: Vec<Sequence>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Sequence {
+            ordinal: u64,
+            sequence: u64,
+        }
+        let sequences: Sequences = serde_json::from_value(value.clone())
+            .map_err(|_| "malformed replay snapshot sequences")?;
+        if sequences.schema_version != 1 || sequences.observations.len() > identity.assigned.len() {
+            return Err("invalid replay snapshot sequence count or version".into());
+        }
+        let mut previous = None;
+        let mut seen_sequences = std::collections::BTreeSet::new();
+        for observation in sequences.observations {
+            if previous.is_some_and(|ordinal| ordinal >= observation.ordinal)
+                || !(2..=9_007_199_254_740_991).contains(&observation.sequence)
+                || !seen_sequences.insert(observation.sequence)
+            {
+                return Err("invalid replay snapshot sequence or order".into());
+            }
+            let assignment = identity
+                .assigned
+                .binary_search_by_key(&observation.ordinal, |item| item.ordinal)
+                .ok()
+                .and_then(|index| identity.assigned.get_mut(index))
+                .ok_or("replay snapshot sequence has no identity assignment")?;
+            if assignment
+                .broker_observed_snapshot_sequence
+                .replace(observation.sequence)
+                .is_some()
+            {
+                return Err("duplicate replay snapshot sequence".into());
+            }
+            previous = Some(observation.ordinal);
+        }
+    }
+    serde_json::to_value(identity)
+        .map(Some)
+        .map_err(|_| "cannot encode replay identity".into())
 }
 
 /// Bounded adapter callback order. This does not synchronize kernel events.
@@ -2178,6 +2237,21 @@ fn attach_paged_replay_identity_with(
 ) -> Option<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
     let identity = identity.filter(|identity| identity.valid())?;
+    // Keep the published version-1 identity compatible with older strict readers.
+    // Sequence observations are optional, independently versioned evidence.
+    let sequences = identity
+        .assigned
+        .iter()
+        .filter_map(|item| {
+            item.broker_observed_snapshot_sequence
+                .map(|sequence| serde_json::json!({"ordinal": item.ordinal, "sequence": sequence}))
+        })
+        .collect::<Vec<_>>();
+    let mut legacy_identity = identity.clone();
+    for assignment in &mut legacy_identity.assigned {
+        assignment.broker_observed_snapshot_sequence = None;
+    }
+    let identity = &legacy_identity;
     let pages = identity
         .assigned
         .chunks(REPLAY_IDENTITY_PAGE_ENTRIES)
@@ -2284,6 +2358,19 @@ fn attach_paged_replay_identity_with(
         );
         return None;
     }
+    if !sequences.is_empty() {
+        document.as_object_mut()?.insert(
+            "native_replay_snapshot_sequences_v1".into(),
+            serde_json::json!({"schema_version": 1, "observations": sequences}),
+        );
+        if crate::evidence::json_bytes(document)
+            .map_or(true, |bytes| bytes.len() > MAX_OPERATION_DOCUMENT_BYTES)
+        {
+            document
+                .as_object_mut()?
+                .remove("native_replay_snapshot_sequences_v1");
+        }
+    }
     Some(path)
 }
 
@@ -2382,6 +2469,7 @@ pub(crate) fn correlate_native_replay_operations(
                     ordinal: entry.ordinal,
                     semantic_operation: operations[0].id.clone(),
                     turn: operations[0].turn,
+                    broker_observed_snapshot_sequence: entry.snapshot_sequence,
                 })
         })
         .collect::<Vec<_>>();
@@ -2863,6 +2951,7 @@ mod tests {
                 .map(|ordinal| ReplayExchange {
                     ordinal: ordinal as u64,
                     digest: Some(format!("{ordinal:064x}")),
+                    snapshot_sequence: Some(ordinal as u64 + 2),
                 })
                 .collect();
             let mut receipt = ReplayObservation {
@@ -2933,6 +3022,7 @@ mod tests {
                 ordinal: MAX_REPLAY_OBSERVATIONS as u64,
                 semantic_operation: "turn-extra-tool-1".into(),
                 turn: MAX_REPLAY_OBSERVATIONS as u64 + 1,
+                broker_observed_snapshot_sequence: None,
             });
             oversized.completed_exchanges += 1;
             assert!(!oversized.valid());
@@ -2942,7 +3032,13 @@ mod tests {
     #[test]
     fn replay_identity_pages_require_complete_ordered_private_and_report_data() {
         use super::*;
-        for count in [0usize, 64, 65, 2048] {
+        for count in [
+            0usize,
+            64,
+            65,
+            2048,
+            crate::agents::auxiliary::MAX_REPLAY_OBSERVATIONS,
+        ] {
             let identity = NativeReplayIdentity {
                 schema_version: 1,
                 agent: "pi".into(),
@@ -2954,6 +3050,9 @@ mod tests {
                         ordinal: ordinal as u64,
                         semantic_operation: format!("turn-{}-tool-1", ordinal + 1),
                         turn: ordinal as u64 + 1,
+                        broker_observed_snapshot_sequence: Some(
+                            9_007_199_254_740_991 - ordinal as u64,
+                        ),
                     })
                     .collect(),
             };
@@ -3003,6 +3102,87 @@ mod tests {
                             .unwrap(),
                     )
                     .join("page-00001.json");
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                #[allow(dead_code)]
+                struct LegacyAssignment {
+                    ordinal: u64,
+                    semantic_operation: String,
+                    turn: u64,
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                #[allow(dead_code)]
+                struct LegacyPage {
+                    schema_version: u8,
+                    index: usize,
+                    assigned: Vec<LegacyAssignment>,
+                }
+                let _: LegacyPage = serde_json::from_slice(&std::fs::read(&page).unwrap()).unwrap();
+                let resolved = validate_native_replay_identity_pages(&root, &document)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    resolved["assigned"][0]["broker_observed_snapshot_sequence"],
+                    9_007_199_254_740_991u64
+                );
+                let mut legacy_document = document.clone();
+                legacy_document
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("native_replay_snapshot_sequences_v1");
+                let legacy = validate_native_replay_identity_pages(&root, &legacy_document)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    legacy["assigned"][0]
+                        .get("broker_observed_snapshot_sequence")
+                        .is_none()
+                );
+                let mut bad_sequences = document.clone();
+                bad_sequences["native_replay_snapshot_sequences_v1"]["observations"][0]["ordinal"] =
+                    serde_json::json!(count);
+                assert!(validate_native_replay_identity_pages(&root, &bad_sequences).is_err());
+                let mut bad_sequences = document.clone();
+                bad_sequences["native_replay_snapshot_sequences_v1"]["observations"][0]["sequence"] =
+                    serde_json::json!(1);
+                assert!(validate_native_replay_identity_pages(&root, &bad_sequences).is_err());
+                let mut duplicate_sequences = document.clone();
+                let duplicate =
+                    duplicate_sequences["native_replay_snapshot_sequences_v1"]["observations"][0]
+                        .clone();
+                duplicate_sequences["native_replay_snapshot_sequences_v1"]["observations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(duplicate);
+                assert!(
+                    validate_native_replay_identity_pages(&root, &duplicate_sequences).is_err()
+                );
+                let mut unsupported = document.clone();
+                unsupported["native_replay_snapshot_sequences_v1"]["schema_version"] =
+                    serde_json::json!(2);
+                assert!(validate_native_replay_identity_pages(&root, &unsupported).is_err());
+                let mut orphan = document.clone();
+                orphan
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("native_replay_observation_pages");
+                assert!(validate_native_replay_identity_pages(&root, &orphan).is_err());
+                if count > 1 {
+                    let mut duplicate_value = document.clone();
+                    let first = duplicate_value["native_replay_snapshot_sequences_v1"]["observations"][0]["sequence"].clone();
+                    duplicate_value["native_replay_snapshot_sequences_v1"]["observations"][1]["sequence"] =
+                        first;
+                    assert!(
+                        validate_native_replay_identity_pages(&root, &duplicate_value).is_err()
+                    );
+                    let mut reordered = document.clone();
+                    reordered["native_replay_snapshot_sequences_v1"]["observations"]
+                        .as_array_mut()
+                        .unwrap()
+                        .swap(0, 1);
+                    assert!(validate_native_replay_identity_pages(&root, &reordered).is_err());
+                }
                 let mut missing = document.clone();
                 missing["native_replay_observation_pages"]["pages"]
                     .as_array_mut()
@@ -3041,7 +3221,13 @@ mod tests {
     #[test]
     fn replay_identity_private_pages_round_trip_within_budget() {
         use super::*;
-        for count in [0usize, 64, 65, 2048] {
+        for count in [
+            0usize,
+            64,
+            65,
+            2048,
+            crate::agents::auxiliary::MAX_REPLAY_OBSERVATIONS,
+        ] {
             let identity = NativeReplayIdentity {
                 schema_version: 1,
                 agent: "opencode".into(),
@@ -3053,6 +3239,7 @@ mod tests {
                         ordinal: ordinal as u64,
                         semantic_operation: format!("turn-{}-tool-1", ordinal + 1),
                         turn: ordinal as u64 + 1,
+                        broker_observed_snapshot_sequence: Some(9_007_199_254_740_991),
                     })
                     .collect(),
             };
@@ -3083,6 +3270,7 @@ mod tests {
                 ordinal: 0,
                 semantic_operation: "turn-1-tool-1".into(),
                 turn: 1,
+                broker_observed_snapshot_sequence: None,
             }],
         };
         let mut document = serde_json::json!({"payload":"x".repeat(MAX_OPERATION_DOCUMENT_BYTES)});
@@ -3134,6 +3322,7 @@ mod tests {
                 ordinal: 0,
                 semantic_operation: "turn-1-tool-1".into(),
                 turn: 1,
+                broker_observed_snapshot_sequence: None,
             }],
         };
         let document = || {
@@ -3183,6 +3372,7 @@ mod tests {
                 ordinal: 0,
                 semantic_operation: "turn-1-tool-1".into(),
                 turn: 1,
+                broker_observed_snapshot_sequence: None,
             }],
         };
         let document = || {
@@ -3255,6 +3445,7 @@ mod tests {
                 ordinal: 0,
                 semantic_operation: "turn-1-tool-1".into(),
                 turn: 1,
+                broker_observed_snapshot_sequence: None,
             }],
         };
         let document = || {
@@ -3332,6 +3523,7 @@ mod tests {
                 ordinal: 0,
                 semantic_operation: "turn-1-tool-1".into(),
                 turn: 1,
+                broker_observed_snapshot_sequence: None,
             }],
             unassigned_count: 0,
         };
@@ -3402,6 +3594,10 @@ mod tests {
         let mut raw = valid.clone();
         raw["native_replay_observation"]["digest"] = serde_json::json!("secret");
         assert!(validate_native_replay_identity_document(&raw).is_err());
+        let mut bad_sequence = valid.clone();
+        bad_sequence["native_replay_observation"]["assigned"][0]["broker_observed_snapshot_sequence"] =
+            serde_json::json!(1);
+        assert!(validate_native_replay_identity_document(&bad_sequence).is_err());
     }
     #[test]
     fn replay_identity_is_unique_attempt_local_and_private_for_both_adapters() {
@@ -3432,6 +3628,7 @@ mod tests {
                 entries: vec![ReplayExchange {
                     ordinal: 0,
                     digest: Some(digest.clone()),
+                    snapshot_sequence: Some(2),
                 }],
             };
             let joined = correlate_native_replay_operations(
@@ -3441,6 +3638,10 @@ mod tests {
             );
             assert_eq!(joined.assigned.len(), 1);
             assert_eq!(joined.unassigned_count, 0);
+            assert_eq!(
+                joined.assigned[0].broker_observed_snapshot_sequence,
+                Some(2)
+            );
             assert!(!serde_json::to_string(&joined).unwrap().contains(&digest));
             let mut normalized_only = operation.clone();
             normalized_only.native_call_id_sha256 = None;
@@ -3478,6 +3679,7 @@ mod tests {
             receipt.entries.push(ReplayExchange {
                 ordinal: 1,
                 digest: Some(digest.clone()),
+                snapshot_sequence: None,
             });
             assert!(
                 correlate_native_replay_operations(
@@ -4129,6 +4331,7 @@ mod tests {
                 entries: vec![ReplayExchange {
                     ordinal: 0,
                     digest: Some(digest.clone()),
+                    snapshot_sequence: Some(2),
                 }],
             };
             #[derive(serde::Deserialize)]
@@ -4213,10 +4416,16 @@ mod tests {
             publish(&mut session, Some(2), &[]).unwrap();
             let text = std::fs::read_to_string(dir.join("operation-events.json")).unwrap();
             let output: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert!(validate_native_replay_identity_pages(&dir, &output).is_ok());
+            let identity = validate_native_replay_identity_pages(&dir, &output)
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 output["native_replay_observation_pages"]["pages"][0]["count"],
                 1
+            );
+            assert_eq!(
+                identity["assigned"][0]["broker_observed_snapshot_sequence"],
+                2
             );
             assert!(!text.contains(call_id));
             assert!(!text.contains(&digest));

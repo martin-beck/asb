@@ -22,7 +22,8 @@ try {
   const request=i=>count === 1 ? {tool:'read'} : {tool:'read',index:i,...(agent === 'pi' ? {call_id:`private-call-${i}`} : {})};
   const callId=i=>count === 1 ? 'private-call' : `private-call-${i}`;
   writeFileSync(sidecar,encodeSidecar(Array.from({length:count},(_,i)=>({ordinal:i,request:request(i),outcome:{ok:true,value:'value'}})),digest('bundle'),digest('archive'),agent));
-  const server=createServer(client=>client.once('data',()=>client.end('1\n')));
+  let sequence=2;
+  const server=createServer(client=>client.once('data',()=>client.end(`${sequence++}\n`)));
   await new Promise(resolve=>server.listen(marker,resolve));
   const fd=Number(process.env.ASB_NATIVE_REPLAY_OBSERVATION_FD);
   const child=spawn(process.execPath,[service,socket,program,sidecar,archive,marker],{stdio:['pipe','pipe','inherit',fd],env:{...process.env,ASB_NATIVE_REPLAY_OBSERVATION_FD:'3'}});
