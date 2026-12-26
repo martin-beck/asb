@@ -10,6 +10,10 @@ clock errors are labeled incomplete. It is not a kernel synchronization,
 cross-process identity, actual tool-execution boundary, or causal ownership
 proof. OpenCode delegated sessions are not included. Missing or invalid timing
 is optional and never invalidates the run or its existing turn evidence.
+An optional partial mapping connects marker-local tool IDs to semantic IDs
+only through matching adapter-private in-memory call/part identities. Raw IDs
+are not published. Missing or ambiguous identities remain unmapped; the mapping
+is an adapter observation, not an authenticated or causal join.
 
 Experimental supervisor captures use unique project-local quarantine directories,
 not normal attempt evidence. Until writer quiescence and promotion are proven,

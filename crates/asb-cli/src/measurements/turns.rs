@@ -1644,10 +1644,25 @@ pub(crate) struct SemanticMarkerTiming {
     causal_ownership: String,
     quality: String,
     timestamps: Vec<Option<u64>>,
+    bindings: Vec<SemanticMarkerBinding>,
+    binding_quality: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SemanticMarkerBinding {
+    marker_operation: String,
+    semantic_operation: String,
+    turn: u64,
 }
 
 impl SemanticMarkerTiming {
-    pub(crate) fn valid(&self, markers: &SemanticMarkers, boundaries: &Boundaries) -> bool {
+    pub(crate) fn valid(
+        &self,
+        markers: &SemanticMarkers,
+        boundaries: &Boundaries,
+        operations: &[SemanticOperation],
+    ) -> bool {
         if self.schema_version != 1
             || self.source != markers.source
             || self.clock != "CLOCK_MONOTONIC"
@@ -1668,8 +1683,38 @@ impl SemanticMarkerTiming {
             )
             || self.timestamps.len() != markers.markers.len()
             || self.timestamps.len() > 4096
+            || self.bindings.len() > 2048
+            || !matches!(self.binding_quality.as_str(), "partial" | "ambiguous")
         {
             return false;
+        }
+        if self.binding_quality == "ambiguous" && !self.bindings.is_empty() {
+            return false;
+        }
+        let mut marker_ids = std::collections::BTreeSet::new();
+        let mut semantic_ids = std::collections::BTreeSet::new();
+        for binding in &self.bindings {
+            if !marker_ids.insert(&binding.marker_operation)
+                || !semantic_ids.insert(&binding.semantic_operation)
+                || !markers.markers.iter().any(|marker| {
+                    marker.kind == "tool-start"
+                        && marker.turn == Some(binding.turn)
+                        && marker.operation.as_ref() == Some(&binding.marker_operation)
+                })
+                || !markers.markers.iter().any(|marker| {
+                    marker.kind == "tool-end"
+                        && marker.turn == Some(binding.turn)
+                        && marker.operation.as_ref() == Some(&binding.marker_operation)
+                })
+                || !operations.iter().any(|operation| {
+                    operation.id == binding.semantic_operation
+                        && operation.turn == binding.turn
+                        && operation.kind != "agent.turn"
+                        && operation.kind != "model.response"
+                })
+            {
+                return false;
+            }
         }
         let mut previous = 0;
         let mut all_valid = true;
@@ -1930,7 +1975,9 @@ pub(crate) fn publish(
         accepted_markers
             .as_ref()
             .zip(raw_boundaries.as_ref())
-            .is_some_and(|(markers, boundaries)| timing.valid(markers, boundaries))
+            .is_some_and(|(markers, boundaries)| {
+                timing.valid(markers, boundaries, &semantic_operations)
+            })
     });
     let timing_path = session.dir.join("agent-semantic-marker-timing.json");
     let timing_result = if let Some(timing) = timing {
@@ -4020,9 +4067,9 @@ mod tests {
             "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
             "kernel_monotonic_boot_domain":"b".repeat(64),"session_scope":"primary-session-only",
             "timestamp_origin":"adapter-callback-observed","causal_ownership":"unproven",
-            "quality":"complete-callback-stream","timestamps":[9,19,21,29]});
+            "quality":"complete-callback-stream","timestamps":[9,19,21,29],"bindings":[],"binding_quality":"partial"});
         let timing: SemanticMarkerTiming = serde_json::from_value(document.clone()).unwrap();
-        assert!(timing.valid(&markers, &turns));
+        assert!(timing.valid(&markers, &turns, &[]));
         for change in ["schema", "clock", "scope", "length", "order", "unknown"] {
             let mut bad = document.clone();
             match change {
@@ -4035,7 +4082,7 @@ mod tests {
             }
             assert!(
                 serde_json::from_value::<SemanticMarkerTiming>(bad)
-                    .map_or(true, |timing| !timing.valid(&markers, &turns)),
+                    .map_or(true, |timing| !timing.valid(&markers, &turns, &[])),
                 "{change}"
             );
         }
@@ -4045,7 +4092,7 @@ mod tests {
         assert!(
             serde_json::from_value::<SemanticMarkerTiming>(partial)
                 .unwrap()
-                .valid(&markers, &turns)
+                .valid(&markers, &turns, &[])
         );
 
         let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-marker-timing-")

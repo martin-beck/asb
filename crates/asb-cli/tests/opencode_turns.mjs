@@ -69,6 +69,10 @@ try {
   assert.equal(timing.timestamps.length, observed.markers.length);
   assert(timing.timestamps.every((value, index, list) => value > 0 && (!index || value >= list[index - 1])));
   assert.equal(timing.causal_ownership, 'unproven');
+  assert.deepEqual(timing.bindings, [
+    {marker_operation:'tool-2', semantic_operation:'turn-1-tool-1', turn:1},
+    {marker_operation:'tool-1', semantic_operation:'turn-1-tool-2', turn:1},
+  ]);
   assert(!JSON.stringify(timing).includes('private'));
 
   const duplicate = create('late-duplicate.json');

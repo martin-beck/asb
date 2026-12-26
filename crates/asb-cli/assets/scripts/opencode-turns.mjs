@@ -62,6 +62,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
   // Marker evidence is optional and cannot change the turn stream.
   const markers = [], markerTools = new Map(), markerCompleted = new Map();
   const markerTimes = [];
+  const markerBindings = [];
   let markerTimeValid = true;
   let markerSequence = 0, markerTurn, markerAnomalies = 0, markerOverflow = false, markerNextTool = 0;
   function marker(kind, turn, operation, reason) {
@@ -87,7 +88,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
     return {schema_version:1, source:'opencode-plugin-lifecycle-v1', clock:'CLOCK_MONOTONIC', ...evidence,
       session_scope:'primary-session-only', timestamp_origin:'adapter-callback-observed', causal_ownership:'unproven',
       quality:markerTimeValid && markerDocument().completed ? 'complete-callback-stream' : 'incomplete',
-      timestamps:markerTimes};
+      timestamps:markerTimes, bindings:markerBindings, binding_quality:'partial'};
   }
   function markerTool(part) {
     const id = part?.id, status = part?.state?.status;
@@ -262,7 +263,12 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       operations.push({id, turn:index, parent:null, kind:'agent.turn', source});
       operations.push({id:`${id}-model`, turn:index, parent:id, kind:'model.response', source});
       let ordinal = 0;
-      for (const {kind, digest} of active.tools.values()) operations.push({id:`${id}-tool-${++ordinal}`, turn:index, parent:id, kind, source, ...(digest ? {proxy_call_id_sha256:digest, native_call_id_sha256:digest} : {})});
+      for (const [partId, {kind, digest}] of active.tools) {
+        const semantic = `${id}-tool-${++ordinal}`;
+        operations.push({id:semantic, turn:index, parent:id, kind, source, ...(digest ? {proxy_call_id_sha256:digest, native_call_id_sha256:digest} : {})});
+        const markerOperation = markerCompleted.get(partId)?.operation;
+        if (markerOperation && markerBindings.length < 2048) markerBindings.push({marker_operation:markerOperation, semantic_operation:semantic, turn:index});
+      }
       active = undefined;
       write();
     }
