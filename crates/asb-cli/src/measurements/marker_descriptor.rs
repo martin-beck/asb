@@ -10,6 +10,44 @@ const FRAME: u8 = b'M';
 /// Send precisely one descriptor. A successful send is not an attachment receipt.
 #[allow(dead_code)] // Used by the opt-in supervisor marker handoff.
 pub(crate) fn send(socket: BorrowedFd<'_>, descriptor: BorrowedFd<'_>) -> io::Result<()> {
+    send_with_deadline(
+        socket,
+        descriptor,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
+}
+
+/// Send a sealed marker descriptor without extending the caller's deadline.
+#[allow(dead_code)] // Controller binding is introduced separately.
+pub(crate) fn send_sealed_until(
+    socket: BorrowedFd<'_>,
+    descriptor: BorrowedFd<'_>,
+    deadline: std::time::Instant,
+) -> io::Result<()> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(descriptor.as_raw_fd(), &mut stat) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let seals = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GET_SEALS) };
+    let required = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+        || !(1..=1_048_576).contains(&stat.st_size)
+        || seals < 0
+        || seals & required != required
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "marker descriptor must be a bounded sealed file",
+        ));
+    }
+    send_with_deadline(socket, descriptor, deadline)
+}
+
+fn send_with_deadline(
+    socket: BorrowedFd<'_>,
+    descriptor: BorrowedFd<'_>,
+    deadline: std::time::Instant,
+) -> io::Result<()> {
     let mut byte = FRAME;
     let mut iov = libc::iovec {
         iov_base: (&mut byte as *mut u8).cast(),
@@ -36,16 +74,61 @@ pub(crate) fn send(socket: BorrowedFd<'_>, descriptor: BorrowedFd<'_>) -> io::Re
         libc::CMSG_DATA(header)
             .cast::<libc::c_int>()
             .write_unaligned(descriptor.as_raw_fd());
-        let count = libc::sendmsg(socket.as_raw_fd(), &message, libc::MSG_NOSIGNAL);
-        if count == 1 {
-            Ok(())
-        } else if count < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Err(io::Error::new(
+        loop {
+            wait(socket, libc::POLLOUT, deadline)?;
+            let count = libc::sendmsg(
+                socket.as_raw_fd(),
+                &message,
+                libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+            );
+            if count == 1 {
+                return Ok(());
+            }
+            if count < 0 {
+                let error = io::Error::last_os_error();
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) {
+                    continue;
+                }
+                return Err(error);
+            }
+            return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "marker descriptor frame was not sent",
-            ))
+            ));
+        }
+    }
+}
+
+fn wait(socket: BorrowedFd<'_>, events: i16, deadline: std::time::Instant) -> io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "marker descriptor handoff timed out",
+            ));
+        }
+        let mut pollfd = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        let millis = remaining
+            .as_millis()
+            .saturating_add(1)
+            .min(i32::MAX as u128) as i32;
+        let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
+        if result > 0 {
+            return Ok(());
+        }
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
         }
     }
 }
@@ -167,6 +250,68 @@ mod tests {
     use std::io::Write;
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn sealed_marker_send_rejects_unsealed_and_respects_deadline() {
+        use std::os::fd::FromRawFd;
+        use std::time::{Duration, Instant};
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let plain = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(
+            send_sealed_until(
+                sender.as_fd(),
+                plain.as_fd(),
+                Instant::now() + Duration::from_secs(1)
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let name = std::ffi::CString::new("asb-marker-test").unwrap();
+        let fd = unsafe {
+            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        assert!(fd >= 0);
+        let mut marker = unsafe { std::fs::File::from_raw_fd(fd) };
+        marker.write_all(b"fixture").unwrap();
+        let seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        assert_eq!(
+            unsafe { libc::fcntl(marker.as_raw_fd(), libc::F_ADD_SEALS, seals) },
+            0
+        );
+        send_sealed_until(
+            sender.as_fd(),
+            marker.as_fd(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        let received = receive(receiver.as_fd()).unwrap();
+        assert_eq!(std::fs::File::from(received).metadata().unwrap().len(), 7);
+        assert_eq!(
+            send_sealed_until(sender.as_fd(), marker.as_fd(), Instant::now())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        sender.set_nonblocking(true).unwrap();
+        let mut stream = &sender;
+        loop {
+            match stream.write(&[0; 4096]) {
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fill socket: {error}"),
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(100);
+        assert_eq!(
+            send_sealed_until(sender.as_fd(), marker.as_fd(), deadline)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(Instant::now() < deadline + Duration::from_secs(1));
+    }
 
     #[test]
     fn marker_descriptor_roundtrip_preserves_inode_and_cloexec() {
