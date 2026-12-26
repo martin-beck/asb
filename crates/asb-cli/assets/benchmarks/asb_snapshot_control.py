@@ -1328,9 +1328,12 @@ class IsolatedSnapshot:
                         os.close(self.marker_fd);self.marker_fd=None
                     self.marker_readiness={'status':'library-unavailable','kernel_observer':'unavailable',
                                            'causal_attribution':False,'reason':type(error).__name__}
-                self.log.write((json.dumps({'event':'replay-marker-preparation',**self.marker_readiness},
-                                           separators=(',',':'))+'\n').encode('ascii'))
-                self.log.flush()
+                try:
+                    self.log.write((json.dumps({'event':'replay-marker-preparation',**self.marker_readiness},
+                                               separators=(',',':'))+'\n').encode('ascii'))
+                    self.log.flush()
+                except Exception:
+                    pass
             if replay and typed_entry:
                 upload(container,'/opt/asb-private',[
                     ('asb_snapshot_entry.py',(Path(__file__).parent/'asb_snapshot_entry.py').read_bytes(),0o600)],

@@ -960,6 +960,56 @@ class SnapshotServiceTest(unittest.TestCase):
                     self.assertEqual(status['status'],'library-unavailable')
                 popen.call_args.kwargs['stderr'].close()
 
+    def test_isolated_replay_marker_diagnostic_failure_does_not_abort_preparation(self):
+        from unittest.mock import Mock
+        for failure in ('write','flush'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+                root=Path(directory);container=Mock();sidecar=Mock()
+                container.id='task-id';container.attrs={'Image':'sha256:'+'a'*64}
+                container.exec_run.return_value=SimpleNamespace(exit_code=0,output=b'directory\n')
+                sidecar.id='side-id';sidecar.exec_run.return_value=SimpleNamespace(exit_code=0)
+                client=Mock();client.containers.create.return_value=sidecar
+                task=SimpleNamespace(artifacts=root,attempt='attempt',client=client,journal=Mock(),
+                    workspace=SimpleNamespace(container=container,snapshot_storage=root))
+                tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
+                       'python3':'/opt/asb-private/tools/python3/python3'}
+                process=SimpleNamespace(stdout=io.BytesIO(b'READY:{"roots":["/testbed"],"typed_entry":false}\n'),stdin=io.BytesIO())
+                server=SimpleNamespace(serve_forever=lambda:None)
+                class BrokenLog(io.BytesIO):
+                    def fileno(self):return 2
+                    def write(self,data):
+                        if failure == 'write':raise OSError('injected diagnostic failure')
+                        return super().write(data)
+                    def flush(self):
+                        if failure == 'flush':raise OSError('injected diagnostic failure')
+                        return super().flush()
+                log=BrokenLog()
+                original_fdopen=os.fdopen
+                def open_log(fd,mode,*args,**kwargs):
+                    if mode == 'wb':
+                        os.close(fd)
+                        return log
+                    return original_fdopen(fd,mode,*args,**kwargs)
+                with patch.dict(os.environ,{'ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED':'1','ASB_EXPERIMENTAL_REPLAY_MARKER':'1'}), \
+                     patch.object(asb_snapshot_control.os,'fdopen',side_effect=open_log), \
+                     patch.object(asb_snapshot_control,'container_generation',return_value=(42,'start')), \
+                     patch.object(asb_snapshot_control,'_process_start_ticks',return_value=1), \
+                     patch.object(asb_snapshot_control,'_namespace_pid',return_value=(43,'start')), \
+                     patch.object(asb_snapshot_control,'_owned_task_cgroup',side_effect=['task','side']), \
+                     patch.object(asb_snapshot_control,'FreezeServer',return_value=server), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'_copy_runtime'), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'_helper'), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'_check_generation'), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'check'), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'abort'), \
+                     patch.object(asb_snapshot_control,'_build_marker_library',side_effect=OSError('unavailable')), \
+                     patch.object(asb_snapshot_control.selectors,'DefaultSelector') as selector, \
+                     patch.object(asb_snapshot_control.subprocess,'Popen',return_value=process):
+                    selector.return_value.__enter__.return_value.select.return_value=[True]
+                    snapshot=asb_snapshot_control.IsolatedSnapshot(task,tools,None,['docker'],time.monotonic()+5,replay=True)
+                self.assertEqual(snapshot.marker_readiness['status'],'library-unavailable')
+                self.assertEqual(snapshot.roots,('/testbed',))
+
     def test_typed_entry_rejects_task_visible_metadata_before_allocation(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory)/'not-created'
