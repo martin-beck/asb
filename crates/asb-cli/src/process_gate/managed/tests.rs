@@ -115,6 +115,8 @@ fn command(gate: &Path, program: &str, args: &[String]) -> (Command, crate::laun
 struct ReleaseOnDrop(std::path::PathBuf);
 
 fn supervisor_lifecycle_gate(script: String) -> ManagedGate {
+    // As with the other managed-gate tests, run `cargo build --locked` first;
+    // CI builds the guardian binary from the same checkout before testing.
     let binary = std::env::current_exe()
         .unwrap()
         .parent()
@@ -128,6 +130,24 @@ fn supervisor_lifecycle_gate(script: String) -> ManagedGate {
         .unwrap()
         .spawn()
         .unwrap()
+}
+
+fn fixture_pidfd(pid: u32) -> std::fs::File {
+    use std::os::fd::FromRawFd;
+
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+    assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    unsafe { std::fs::File::from_raw_fd(fd) }
+}
+
+fn assert_fixture_exited(identity: &std::fs::File) {
+    let mut event = libc::pollfd {
+        fd: identity.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut event, 1, 0) }, 1);
+    assert_ne!(event.revents & libc::POLLIN, 0);
 }
 
 fn wait_for_fixture_file(path: &Path) {
@@ -170,6 +190,8 @@ fn supervisor_fixture_eof_settles_and_reaps_descendants() {
         .unwrap()
         .parse()
         .unwrap();
+    let principal_identity = fixture_pidfd(principal_pid);
+    let descendant_identity = fixture_pidfd(descendant_pid);
     drop(input);
     let deadline = Instant::now() + Duration::from_secs(8);
     let status = loop {
@@ -182,8 +204,8 @@ fn supervisor_fixture_eof_settles_and_reaps_descendants() {
     assert!(status.success());
     assert!(gate.receiver.quiescent.is_some());
     assert_eq!(std::fs::read_to_string(&settled).unwrap(), "eof-settled");
-    assert!(!Path::new(&format!("/proc/{principal_pid}")).exists());
-    assert!(!Path::new(&format!("/proc/{descendant_pid}")).exists());
+    assert_fixture_exited(&principal_identity);
+    assert_fixture_exited(&descendant_identity);
     drop(gate);
     scope.wait_finished();
     std::fs::remove_dir_all(directory).unwrap();
@@ -198,7 +220,7 @@ fn supervisor_fixture_unadmitted_timeout_never_starts_principal() {
         "from pathlib import Path\nPath({:?}).touch()\n",
         started.to_str().unwrap()
     ));
-    let pid = gate.id();
+    let identity = fixture_pidfd(gate.id());
     let input = gate.take_stdin();
     drop(input);
     let _ = gate.cancel_unadmitted_until(Instant::now());
@@ -211,7 +233,7 @@ fn supervisor_fixture_unadmitted_timeout_never_starts_principal() {
         scope.wait_finished();
     }
     assert!(!started.exists());
-    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    assert_fixture_exited(&identity);
     std::fs::remove_dir_all(directory).unwrap();
 }
 
