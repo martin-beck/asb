@@ -1181,6 +1181,29 @@ fn landlock_report_file(prepared: &PreparedReport) -> Option<String> {
         .then_some("landlock-analysis-report.html".into())
 }
 
+fn has_security_collector_evidence(documents: &BTreeMap<String, Value>) -> bool {
+    [
+        "apparmor",
+        "apparmor-analysis",
+        "apparmor-complete-event-details",
+        "landlock",
+        "landlock-analysis",
+        "landlock-filesystem-diagnostic",
+        "landlock-filesystem-diagnostic-analysis",
+    ]
+    .iter()
+    .any(|name| documents.contains_key(*name))
+        || documents
+            .get("turn-measurements")
+            .and_then(|document| document.get("collectors"))
+            .and_then(Value::as_object)
+            .is_some_and(|collectors| {
+                ["apparmor", "landlock", "landlock-filesystem-diagnostic"]
+                    .iter()
+                    .any(|name| collectors.contains_key(*name))
+            })
+}
+
 fn turn_graph_files(prepared: &PreparedReport) -> Vec<String> {
     let count = turn_metric_keys(prepared).len();
     (0..count)
@@ -2874,6 +2897,13 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         html.push_str(
             "<section><a href=\"landlock-analysis-report.html\">Interface analysis</a></section>",
         );
+    }
+    if prepared
+        .data
+        .rows
+        .iter()
+        .any(|row| has_security_collector_evidence(&row.collector_documents))
+    {
         html.push_str(&render_turn_collector_summary(stage, &prepared.data.rows));
     }
     if let [row] = prepared.data.rows.as_slice() {
@@ -3741,6 +3771,85 @@ mod tests {
         assert!(!html.contains("<td>1</td><td>2"));
         assert!(!html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn security_turn_summary_visibility_is_independent_of_interface_page() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "security-turn-presence-")
+                .unwrap();
+        let manifest = root.join("sweep.toml");
+        fs::write(&manifest, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='pi'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        fs::create_dir_all(&measurements).unwrap();
+        fs::write(
+            measurements.join("run.json"),
+            r#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        let loaded = source::load_at(manifest.to_str().unwrap(), None, None).unwrap();
+        let mut prepared =
+            PreparedReport::prepare(ValidatedReport::validate(loaded).unwrap()).unwrap();
+        let cases = [
+            (
+                "apparmor",
+                json!({"apparmor":{"status":"unavailable"}}),
+                true,
+                true,
+            ),
+            (
+                "landlock",
+                json!({"landlock":{"status":"unavailable"}}),
+                true,
+                true,
+            ),
+            ("both", json!({"apparmor":{},"landlock":{}}), true, true),
+            ("absent", json!({"runtime":{}}), false, false),
+            (
+                "legacy-turn-only",
+                json!({"turn-measurements":{"collectors":{"landlock":{"status":"partial"}}}}),
+                true,
+                false,
+            ),
+            (
+                "malformed-turns",
+                json!({"turn-measurements":{"collectors":"apparmor"}}),
+                false,
+                false,
+            ),
+            (
+                "malformed-apparmor",
+                json!({"apparmor":"invalid"}),
+                true,
+                true,
+            ),
+        ];
+        for (name, value, summary, link) in cases {
+            prepared.data.rows[0].collector_documents = serde_json::from_value(value).unwrap();
+            let stage = root.join(name);
+            fs::create_dir(&stage).unwrap();
+            write_turn_report(&stage, &prepared).unwrap();
+            let html = fs::read_to_string(stage.join("agent-turn-report.html")).unwrap();
+            assert_eq!(
+                html.contains("Security collector observations by agent"),
+                summary,
+                "{name}"
+            );
+            assert_eq!(
+                html.contains("href=\"landlock-analysis-report.html\""),
+                link,
+                "{name}"
+            );
+            if summary {
+                assert!(html.contains("temporal accounting unavailable"), "{name}");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
