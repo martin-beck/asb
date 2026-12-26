@@ -211,19 +211,18 @@ impl SupervisorCollector {
             }
             return Err("supervisor guardian did not start before deadline".into());
         }
-        if let (Some(channel), Some(marker)) = (marker_input.as_ref(), marker) {
-            if crate::measurements::marker_descriptor::send_sealed_until(
+        if let (Some(channel), Some(marker)) = (marker_input.as_ref(), marker)
+            && crate::measurements::marker_descriptor::send_sealed_until(
                 channel.as_fd(),
                 marker,
                 deadline,
             )
             .is_err()
-            {
-                drop(marker_input.take());
-                let _ = gate.request_cancel();
-                retain_supervisor_owner(&mut gate, owner);
-                return Err("supervisor marker descriptor handoff failed".into());
-            }
+        {
+            drop(marker_input.take());
+            let _ = gate.request_cancel();
+            retain_supervisor_owner(&mut gate, owner);
+            return Err("supervisor marker descriptor handoff failed".into());
         }
         let result =
             Self::await_readiness(&mut stdout, &pidfd, expected, deadline, marker.is_some());
