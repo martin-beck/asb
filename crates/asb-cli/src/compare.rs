@@ -512,16 +512,25 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
             }
         }
     }
-    // Older operation documents may retain private call identity digests.
-    // Keep the original evidence in place but never link it from a report.
-    let private_operation_document = measurement_dir.join("operation-events.json");
-    let private_operation_identity = private_operation_document.canonicalize().ok();
+    // Older operation documents and standalone supervisor receipts may retain
+    // private identities. Keep the evidence but do not publish aliases either.
+    let private_documents = [
+        "operation-events.json",
+        "supervisor-marker-observation.json",
+    ]
+    .map(|name| measurement_dir.join(name));
+    let private_document_identities: BTreeSet<_> = private_documents
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
     #[cfg(unix)]
-    let private_operation_inode = {
+    let private_document_inodes: BTreeSet<_> = {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(&private_operation_document)
-            .ok()
+        private_documents
+            .iter()
+            .filter_map(|path| fs::metadata(path).ok())
             .map(|metadata| (metadata.dev(), metadata.ino()))
+            .collect()
     };
     // Measurement artifacts are the primary evidence for a comparison. Add
     // them before the bounded recursive inventory so a large external
@@ -548,7 +557,7 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
     files
         .into_iter()
         .filter(|path| path.file_name().and_then(|name| name.to_str()) != Some("run.json"))
-        .filter(|path| path != &private_operation_document)
+        .filter(|path| !private_documents.contains(path))
         .filter(|path| {
             !path.components().any(|component| {
                 component
@@ -560,7 +569,7 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
         })
         .filter_map(|path| {
             let physical = path.canonicalize().ok()?;
-            if private_operation_identity.as_ref() == Some(&physical)
+            if private_document_identities.contains(&physical)
                 || private_identity_paths.contains(&physical)
             {
                 return None;
@@ -568,10 +577,8 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if private_operation_inode.is_some_and(|identity| {
-                    fs::metadata(&physical)
-                        .ok()
-                        .is_some_and(|metadata| (metadata.dev(), metadata.ino()) == identity)
+                if fs::metadata(&physical).ok().is_some_and(|metadata| {
+                    private_document_inodes.contains(&(metadata.dev(), metadata.ino()))
                 }) {
                     return None;
                 }
@@ -2510,6 +2517,77 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    #[test]
+    fn report_ignores_stale_supervisor_receipt_and_private_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-private-receipt-")
+                .unwrap();
+        let measurements = root.join("sweep-results/000-one/measurements");
+        std::fs::create_dir_all(&measurements).unwrap();
+        std::fs::write(
+            root.join("one.toml"),
+            "agent='codex'\nworkload='bug-fix'\nprovider='local'\nmodel='m'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("sweep.toml"), "configs=['one.toml']\n").unwrap();
+        let run_path = measurements.join("run.json");
+        let mut run =
+            json!({"status":"completed","success":true,"success_rate":1.0,"elapsed_ms":12});
+        std::fs::write(&run_path, run.to_string()).unwrap();
+        let receipt = measurements.join("supervisor-marker-observation.json");
+        std::fs::write(&receipt, r#"{"private":"stale-supervisor-secret"}"#).unwrap();
+        std::fs::hard_link(&receipt, measurements.join("hard-alias.txt")).unwrap();
+        symlink(
+            "supervisor-marker-observation.json",
+            measurements.join("link-alias.txt"),
+        )
+        .unwrap();
+        std::fs::write(measurements.join("public.txt"), "public evidence").unwrap();
+
+        let check = |has_current: bool| {
+            super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+            let report =
+                std::fs::read_to_string(root.join("results/sweep-comparison/report.html")).unwrap();
+            let comparison =
+                std::fs::read_to_string(root.join("results/sweep-comparison/comparison.json"))
+                    .unwrap();
+            for output in [&report, &comparison] {
+                for private in [
+                    "supervisor-marker-observation",
+                    "hard-alias",
+                    "link-alias",
+                    "stale-supervisor-secret",
+                ] {
+                    assert!(
+                        !output.contains(private),
+                        "private artifact exposed: {private}"
+                    );
+                }
+                assert!(output.contains("public.txt"));
+            }
+            let analysis = root.join("results/sweep-comparison/landlock-analysis-report.html");
+            if has_current {
+                let html = std::fs::read_to_string(analysis).unwrap();
+                assert!(html.contains("settled-unqualified"));
+                assert!(!html.contains("stale-supervisor-secret"));
+            } else if analysis.exists() {
+                assert!(
+                    !std::fs::read_to_string(analysis)
+                        .unwrap()
+                        .contains("Replay supervisor observations")
+                );
+            }
+        };
+        check(false);
+        run["supervisor_observation"] = json!({"schema_version":2,"scope":"live-attach-unqualified","settlement_status":"settled-unqualified","target":{"pid":42,"start_time_ticks":100},"collectors":{"apparmor":{"status":"unavailable"},"landlock":{"status":"unavailable"}}});
+        std::fs::write(&run_path, run.to_string()).unwrap();
+        check(true);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn another_collector_can_render_a_primary_viewer_link() {

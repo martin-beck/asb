@@ -238,7 +238,7 @@ pub(crate) struct Classifier {
 /// Sorted starts and a max-end tree allow us to stop after two intersections.
 /// The zero sentinel is safe for empty subtrees because subtree bounds are
 /// checked independently; timestamps themselves may legitimately be zero.
-struct WindowIndex<T> {
+pub(super) struct WindowIndex<T> {
     windows: Vec<(Interval, T)>,
     tree: Vec<u64>,
     leaves: usize,
@@ -252,7 +252,7 @@ struct Search {
 }
 
 impl<T: Copy> WindowIndex<T> {
-    fn new(mut windows: Vec<(Interval, T)>) -> Self {
+    pub(super) fn new(mut windows: Vec<(Interval, T)>) -> Self {
         windows.sort_unstable_by_key(|(interval, _)| (interval.start, interval.end));
         let leaves = windows.len().next_power_of_two();
         let mut tree = vec![0; leaves * 2];
@@ -269,7 +269,7 @@ impl<T: Copy> WindowIndex<T> {
         }
     }
 
-    fn classify(&self, event: Interval) -> Association<T> {
+    pub(super) fn classify(&self, event: Interval) -> Association<T> {
         let eligible = self
             .windows
             .partition_point(|(window, _)| window.start <= event.end);
