@@ -43,6 +43,12 @@ def identity(pid):
     return int(raw[1]), int(raw[19])
 
 
+def alive(descriptor):
+    poller = select.poll()
+    poller.register(descriptor, select.POLLIN)
+    return not poller.poll(0)
+
+
 def owner(asb, directory, mode):
     principal = """import os,signal,sys,time
 from pathlib import Path
@@ -117,6 +123,8 @@ def main():
         process = subprocess.Popen([sys.executable, __file__, "--owner", str(args.asb), name, args.mode],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         descriptors = []
+        owner_descriptor = os.pidfd_open(process.pid)
+        owner_identity = identity(process.pid)
         settled = False
         admitted = False
         try:
@@ -132,13 +140,21 @@ def main():
                 raise RuntimeError("injected pidfd acquisition failure")
             expected_parents = [process.pid, pids[0], pids[1]]
             for pid, parent in zip(pids, expected_parents):
+                if not alive(owner_descriptor) or identity(process.pid) != owner_identity:
+                    raise RuntimeError("fixture owner changed during pinning")
+                if descriptors and not all(alive(fd) for fd in descriptors):
+                    raise RuntimeError("fixture ancestor exited during pinning")
                 before = identity(pid)
                 if before[0] != parent:
                     raise RuntimeError("fixture process parent changed before pinning")
                 descriptor = os.pidfd_open(pid)
-                descriptors.append(descriptor)
-                if identity(pid) != before:
-                    raise RuntimeError("fixture process generation changed during pinning")
+                try:
+                    if identity(pid) != before or not alive(descriptor):
+                        raise RuntimeError("fixture process generation changed during pinning")
+                    descriptors.append(descriptor)
+                except BaseException:
+                    os.close(descriptor)
+                    raise
                 if args.fail_after_pins == len(descriptors):
                     raise RuntimeError("injected pidfd acquisition failure")
             process.kill()
@@ -148,6 +164,8 @@ def main():
                 guardian.register(descriptors[0], select.POLLIN)
                 if guardian.poll(1000):
                     raise RuntimeError("guardian did not retain custody through timeout")
+                if not all(alive(descriptor) for descriptor in descriptors):
+                    raise RuntimeError("fixture subtree exited during the timeout observation")
                 # This is explicitly unconfirmed, not successful settlement.
                 for descriptor in reversed(descriptors[1:]):
                     try:
@@ -197,6 +215,7 @@ def main():
                         print("guardian cleanup remains unconfirmed", file=sys.stderr, flush=True)
             for descriptor in descriptors:
                 os.close(descriptor)
+            os.close(owner_descriptor)
 
 
 if __name__ == "__main__":
