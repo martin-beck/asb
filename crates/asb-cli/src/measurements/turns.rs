@@ -2244,10 +2244,11 @@ pub(crate) fn publish(
         eprintln!("ASB: optional semantic marker timing could not be published");
     }
     let delegated = delegated_callbacks.as_ref().filter(|callbacks| {
-        raw_boundaries
-            .as_ref()
-            .zip(sessions.as_ref())
-            .is_some_and(|(boundaries, sessions)| callbacks.valid(boundaries, sessions))
+        boundary_validation.as_ref().is_some_and(Result::is_ok)
+            && raw_boundaries
+                .as_ref()
+                .zip(sessions.as_ref())
+                .is_some_and(|(boundaries, sessions)| callbacks.valid(boundaries, sessions))
     });
     let delegated_path = session.dir.join("agent-delegated-callbacks.json");
     let delegated_result = if let Some(delegated) = delegated {
@@ -4576,6 +4577,29 @@ mod tests {
         .unwrap();
         assert_eq!(actual["bindings"][0]["operation"], "child-tool-1");
         assert_eq!(actual["causal_ownership"], "unproven");
+        assert!(publish(&mut session, Some(1), &[]).is_err());
+        let unavailable: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("agent-delegated-callbacks.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unavailable["status"], "unavailable");
+        {
+            let cell = session.state::<State>();
+            let mut state = cell.borrow_mut();
+            state.boundaries.as_mut().unwrap().completed = false;
+            state.sessions.as_mut().unwrap().sessions[0].completed = false;
+        }
+        std::fs::write(
+            dir.join("agent-delegated-callbacks.json"),
+            br#"{"quality":"observed"}"#,
+        )
+        .unwrap();
+        assert!(publish(&mut session, Some(2), &[]).is_err());
+        let unavailable: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("agent-delegated-callbacks.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unavailable["status"], "unavailable");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
