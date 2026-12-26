@@ -426,6 +426,8 @@ s=socket.socket(fileno=int(os.environ.pop('ASB_CONTROLLER_MARKER_FD')))
 fd=os.memfd_create('test-marker',os.MFD_ALLOW_SEALING)
 os.write(fd,b'marker')
 fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
+readonly=os.open('/proc/self/fd/'+str(fd),os.O_RDONLY|os.O_CLOEXEC)
+os.close(fd);fd=readonly
 i=os.fstat(fd)
 s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[fd]))])
 print(json.dumps(dict(event='ready',device=i.st_dev,inode=i.st_ino)),flush=True)

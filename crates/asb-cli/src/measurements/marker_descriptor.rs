@@ -18,7 +18,6 @@ pub(crate) fn send(socket: BorrowedFd<'_>, descriptor: BorrowedFd<'_>) -> io::Re
 }
 
 /// Send a sealed marker descriptor without extending the caller's deadline.
-#[allow(dead_code)] // Controller binding is introduced separately.
 pub(crate) fn send_sealed_until(
     socket: BorrowedFd<'_>,
     descriptor: BorrowedFd<'_>,
@@ -29,15 +28,19 @@ pub(crate) fn send_sealed_until(
         return Err(io::Error::last_os_error());
     }
     let seals = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GET_SEALS) };
+    let flags = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFL) };
     let required = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG
         || !(1..=1_048_576).contains(&stat.st_size)
         || seals < 0
         || seals & required != required
+        || flags < 0
+        || flags & libc::O_ACCMODE != libc::O_RDONLY
+        || flags & libc::O_PATH != 0
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "marker descriptor must be a bounded sealed file",
+            "marker descriptor must be a bounded read-only sealed file",
         ));
     }
     send_with_deadline(socket, descriptor, deadline)
@@ -282,6 +285,17 @@ mod tests {
             unsafe { libc::fcntl(marker.as_raw_fd(), libc::F_ADD_SEALS, seals) },
             0
         );
+        assert_eq!(
+            send_sealed_until(
+                sender.as_fd(),
+                marker.as_fd(),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let marker = std::fs::File::open(format!("/proc/self/fd/{}", marker.as_raw_fd())).unwrap();
         send_sealed_until(
             sender.as_fd(),
             marker.as_fd(),

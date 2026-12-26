@@ -1362,8 +1362,8 @@ class IsolatedSnapshot:
                         frame=read_control_frame(peer,marker_deadline)
                     finally:os.close(peer_fd)
                     # The supervisor remains blocked while its candidate host
-                    # identity is checked. No observer exists yet, so the
-                    # subsequent response always disables marker calls.
+                    # identity and the optional observer are checked. Even an
+                    # attached observer does not establish causal ownership.
                     pinned=None
                     try:
                         self._check_generation()

@@ -224,6 +224,13 @@ impl SupervisorCollector {
             retain_supervisor_owner(&mut gate, owner);
             return Err("supervisor marker descriptor handoff failed".into());
         }
+        if crate::interruption::requested() {
+            drop(input.take());
+            drop(marker_input.take());
+            let _ = gate.request_cancel();
+            retain_supervisor_owner(&mut gate, owner);
+            return Err("supervisor collector startup interrupted".into());
+        }
         let result =
             Self::await_readiness(&mut stdout, &pidfd, expected, deadline, marker.is_some());
         if let Err(error) = result {
@@ -2833,6 +2840,251 @@ mod execution_tests;
 #[cfg(test)]
 mod tests {
     use crate::workloads::session::LaunchReadiness;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code)] // Operates only on descriptors owned by this opt-in fixture.
+    fn real_controller_supervisor_marker_collectors_guest_fixture() {
+        use std::os::fd::{AsFd, AsRawFd};
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+
+        let Some(root) = std::env::var_os("ASB_CONTROLLER_MARKER_FIXTURE") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let project = std::env::var_os("ASB_CONTROLLER_MARKER_PROJECT")
+            .map(std::path::PathBuf::from)
+            .expect("fixture project must be set");
+        assert!(root.is_absolute() && project.is_absolute());
+        std::fs::create_dir(&root).expect("fixture output must be new");
+        let source = root.join("marker.c");
+        let marker = root.join("marker.so");
+        std::fs::write(
+            &source,
+            include_bytes!("../../assets/benchmarks/asb_replay_kernel_marker.c"),
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-O2", "-o"])
+            .arg(&marker)
+            .arg(&source)
+            .status()
+            .expect("marker fixture compiler must start");
+        assert!(compiled.success());
+        let target = root.join("target.py");
+        std::fs::write(
+            &target,
+            include_bytes!("../../tests/fixtures/snapshot_controller_marker_target.py"),
+        )
+        .unwrap();
+
+        let mut command = super::ControllerCommand::new("python3").unwrap();
+        command.arg("-u").arg(&target).arg(&marker);
+        let (parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = child.as_raw_fd();
+        command.env(crate::process_gate::CONTROLLER_MARKER_FD, fd.to_string());
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut controller = super::Controller::spawn(&mut command).unwrap();
+        drop(child);
+        let event = controller
+            .receive(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(
+            super::EventKind::of(&event),
+            Some(super::EventKind::SnapshotSupervisor)
+        );
+        let descriptor = crate::measurements::marker_descriptor::receive_until(
+            parent.as_fd(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(descriptor.as_raw_fd(), &mut stat) }, 0);
+        assert_eq!(event["device"].as_u64(), Some(stat.st_dev));
+        assert_eq!(event["inode"].as_u64(), Some(stat.st_ino));
+        let invalid_capture = root.join("invalid-capture");
+        std::fs::create_dir(&invalid_capture).unwrap();
+        let invalid_owner = std::sync::Arc::new(
+            crate::output_lock::OutputLock::acquire_retained(
+                &invalid_capture.join(".owner.lock"),
+                "fixture capture is owned",
+            )
+            .unwrap(),
+        );
+        let invalid = std::fs::File::open("/dev/null").unwrap();
+        let started = Instant::now();
+        assert!(
+            super::SupervisorCollector::start(
+                &project,
+                &invalid_capture,
+                invalid_owner,
+                &event,
+                started + Duration::from_secs(3),
+                Some(invalid.as_fd()),
+            )
+            .is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let cancelled_capture = root.join("cancelled-capture");
+        std::fs::create_dir(&cancelled_capture).unwrap();
+        let cancelled_owner = std::sync::Arc::new(
+            crate::output_lock::OutputLock::acquire_retained(
+                &cancelled_capture.join(".owner.lock"),
+                "fixture capture is owned",
+            )
+            .unwrap(),
+        );
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        crate::interruption::request_from_for_test(cancel);
+        let started = Instant::now();
+        let cancelled = super::SupervisorCollector::start(
+            &project,
+            &cancelled_capture,
+            cancelled_owner,
+            &event,
+            started + Duration::from_secs(3),
+            Some(descriptor.as_fd()),
+        );
+        crate::interruption::clear_for_test();
+        assert!(cancelled.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let capture = root.join("capture");
+        std::fs::create_dir(&capture).unwrap();
+        let owner = std::sync::Arc::new(
+            crate::output_lock::OutputLock::acquire_retained(
+                &capture.join(".owner.lock"),
+                "fixture capture is owned",
+            )
+            .unwrap(),
+        );
+        let mut collector = super::SupervisorCollector::start(
+            &project,
+            &capture,
+            owner,
+            &event,
+            Instant::now() + Duration::from_secs(120),
+            Some(descriptor.as_fd()),
+        )
+        .expect("both supervisor marker collectors must attach");
+        assert!(
+            controller
+                .send_optional(
+                    &super::Request::SupervisorAck {
+                        token: event["token"].as_str().unwrap(),
+                        status: "ready",
+                    }
+                    .value()
+                    .unwrap()
+                )
+                .unwrap()
+        );
+        let completed = controller
+            .receive(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(
+            super::EventKind::of(&completed),
+            Some(super::EventKind::Completed)
+        );
+        assert_eq!(
+            collector.settle(Instant::now() + Duration::from_secs(120)),
+            "settled-unqualified"
+        );
+        controller.finish(Duration::from_secs(15)).unwrap();
+
+        let pid = event["pid"].as_u64().unwrap();
+        let directory = capture
+            .join("supervisor-collectors")
+            .join(format!("pid-{pid}"));
+        let mut common_generation = None;
+        for (name, kind, versions) in [
+            ("apparmor", 7u16, &[24u16, 25, 26][..]),
+            ("landlock", 6u16, &[7u16][..]),
+        ] {
+            let raw = std::fs::read(
+                directory
+                    .join("measurements")
+                    .join(format!("{name}.stdout")),
+            )
+            .unwrap();
+            let mut offset = 0;
+            let mut phases = Vec::new();
+            let mut generation = None;
+            while offset < raw.len() {
+                assert!(raw.len() - offset >= 32, "truncated {name} frame");
+                let header = &raw[offset..];
+                let u16_at = |n| u16::from_le_bytes(header[n..n + 2].try_into().unwrap());
+                let u32_at = |n| u32::from_le_bytes(header[n..n + 4].try_into().unwrap());
+                let u64_at = |n| u64::from_le_bytes(header[n..n + 8].try_into().unwrap());
+                let length = u32_at(8) as usize;
+                assert_eq!(u32_at(0), 0x4153_4c4c);
+                assert!(length >= 32 && offset + length <= raw.len());
+                if u16_at(6) == kind {
+                    assert!(versions.contains(&u16_at(4)));
+                    assert_eq!(length, 112);
+                    assert_eq!(
+                        (u64_at(40), u64_at(48), u64_at(56), u64_at(64)),
+                        (42, 43, 0, 7)
+                    );
+                    assert_eq!((u32_at(104), u32_at(108)), (pid as u32, pid as u32));
+                    assert_ne!(u64_at(80), 0);
+                    assert_eq!(u64_at(80), u64_at(88));
+                    if let Some(previous) = generation {
+                        assert_eq!(previous, u64_at(80));
+                    }
+                    generation = Some(u64_at(80));
+                    phases.push(u64_at(72));
+                }
+                offset += length;
+            }
+            assert_eq!(phases, [1, 2], "{name} must observe the exact marker pair");
+            let generation = generation.unwrap();
+            if let Some(previous) = common_generation {
+                assert_eq!(previous, generation, "collector generations must agree");
+            }
+            common_generation = Some(generation);
+            let page_dir = directory.join("measurements").join(if name == "apparmor" {
+                "apparmor-event-details"
+            } else {
+                "landlock-hook-details"
+            });
+            let mut matching_hook = false;
+            for entry in std::fs::read_dir(page_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                    continue;
+                }
+                let page: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                for event in page["events"].as_array().unwrap() {
+                    if event["actor"]["pid"].as_u64() == Some(pid)
+                        && event["actor"]["tid"].as_u64() == Some(pid)
+                        && event["actor"]["process_start_boottime_ns"].as_u64() == Some(generation)
+                        && event["actor"]["start_boottime_ns"].as_u64() == Some(generation)
+                        && (event["hook"] == "file_open" || event["dispatcher"] == "file_open")
+                    {
+                        matching_hook = true;
+                    }
+                }
+            }
+            assert!(
+                matching_hook,
+                "{name} must observe file_open for the exact marker task"
+            );
+        }
+        println!(
+            "fixture capture: {} (live attach unqualified; no causal claim)",
+            capture.display()
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[allow(unsafe_code)] // Pin only the current test process for the fixture.
