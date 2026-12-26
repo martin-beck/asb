@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import struct
 import subprocess
 import sys
 import time
@@ -105,7 +106,8 @@ sys.stdin.readline()
             if any(event["actor"]["pid"] == outsider_pid for event in events):
                 raise RuntimeError(f"{name} observed the unrelated process")
             observed = {event["actor"]["process_start_boottime_ns"] for event in events
-                        if event["actor"]["pid"] == child_pid}
+                        if event["actor"]["pid"] == child_pid and
+                        event.get("hook", event.get("dispatcher")) == "file_open"}
             if len(observed) != 1 or None in observed or 0 in observed:
                 raise RuntimeError(f"{name} missing unique child generation: {observed}")
             generations.append(observed.pop())
@@ -114,6 +116,25 @@ sys.stdin.readline()
         landlock = json.loads((root / "measurements" / "landlock-analysis.json").read_text())
         if landlock["coverage"]["lifecycle_records"]["forks"] < 1:
             raise RuntimeError("Landlock did not observe the post-readiness child")
+        raw = (root / "measurements" / "landlock.stdout").read_bytes()
+        offset, forks = 0, []
+        while offset < len(raw):
+            if len(raw) - offset < 32:
+                raise RuntimeError("truncated Landlock frame")
+            magic, version, kind, length, stream, _, _ = struct.unpack_from("<IHHIIQQ", raw, offset)
+            if magic != 0x41534c4c or version != 6 or stream != 0 or length < 32 or offset + length > len(raw):
+                raise RuntimeError("invalid Landlock frame")
+            if kind == 5:
+                if length != 112:
+                    raise RuntimeError("invalid Landlock lifecycle frame")
+                fields = struct.unpack_from("<6I7Q", raw, offset + 32)
+                if fields[0] == 1:
+                    forks.append(fields)
+            offset += length
+        if not any(frame[1] == target.pid and frame[2] == target.pid and
+                   frame[3] == child_pid and frame[4] == child_pid and
+                   frame[11] == generations[0] for frame in forks):
+            raise RuntimeError("Landlock did not observe the exact parent-child generation")
         print(json.dumps({"status": "passed", "output": str(args.output),
                           "qualification": "live attach; no causal or completeness claim"}))
     finally:

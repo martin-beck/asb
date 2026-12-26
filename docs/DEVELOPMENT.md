@@ -9,7 +9,8 @@ and a pinned-root recheck. Closing its input requests bounded settlement. An
 opt-in real-kernel fixture is `crates/asb-cli/tests/fixtures/snapshot_supervisor_capture.py`;
 it requires an isolated Linux guest with both collectors installed and takes
 absolute `--asb`, `--project`, and fresh `--output` paths. It checks matching
-child-generation events in both streams and an unrelated-process exclusion;
+child-generation file-open events in both streams, their exact Landlock fork
+parent, and an unrelated-process exclusion while that process remains alive;
 it does not exercise a replay or an agent. Live-attach incompleteness,
 loss, a tick-based root match, and unknown causal ownership remain explicit;
 readiness does not prove complete ancestry or permit per-turn attribution.
