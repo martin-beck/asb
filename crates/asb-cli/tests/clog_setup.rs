@@ -61,6 +61,38 @@ fn preview_and_missing_consent_do_not_install() {
 }
 
 #[test]
+fn apparmor_check_includes_kernel_qualification_without_changing_readiness() {
+    let root = project();
+    let output = clog(&root, &["check", "--collector", "apparmor", "--json"]);
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let collector = &value["collectors"][0];
+    assert_eq!(collector["id"], "apparmor");
+    assert_eq!(collector["readiness"], "unavailable");
+    let qualification = &collector["qualifications"][0];
+    assert_eq!(qualification["name"], "AppArmor kernel inventory");
+    assert!(
+        qualification["observation"]
+            .as_str()
+            .unwrap()
+            .starts_with("Kernel release")
+    );
+    let setup = clog(&root, &["setup", "--collector", "apparmor", "--json"]);
+    let setup: serde_json::Value = serde_json::from_slice(&setup.stdout).unwrap();
+    assert_eq!(
+        setup["collectors"][0]["qualifications"],
+        collector["qualifications"]
+    );
+    assert_eq!(setup["collectors"][0]["readiness"], collector["readiness"]);
+    let text = clog(&root, &["check", "--collector", "apparmor"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("AppArmor kernel inventory"));
+    let landlock = clog(&root, &["check", "--collector", "landlock", "--json"]);
+    let landlock: serde_json::Value = serde_json::from_slice(&landlock.stdout).unwrap();
+    assert!(landlock["collectors"][0].get("qualifications").is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn failed_selected_install_reports_partial_state_and_preserves_other_collector() {
     let root = project();
     let result = clog(

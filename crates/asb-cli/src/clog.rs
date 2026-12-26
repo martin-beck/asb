@@ -502,12 +502,20 @@ struct CollectorCheck {
     readiness: &'static str,
     explanation: String,
     features: Vec<FeatureCheck>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    qualifications: Vec<QualificationCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     probe: Option<ProbeCheck>,
     #[serde(skip)]
     probe_prerequisites_ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     readiness_qualification: Option<&'static str>,
+}
+
+#[derive(serde::Serialize)]
+struct QualificationCheck {
+    name: &'static str,
+    observation: String,
 }
 
 impl CollectorCheck {
@@ -690,6 +698,10 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                 explanation,
                 readiness_qualification: (readiness == "unknown").then_some("readiness is unknown until the missing observations are verified"),
                 features,
+                qualifications: adapter.standalone_qualifications().into_iter().map(|qualification| QualificationCheck {
+                    name: qualification.name,
+                    observation: qualification.observation,
+                }).collect(),
                 probe: None,
                 probe_prerequisites_ready,
             })
@@ -768,6 +780,17 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
         );
     }
     for collector in &report.collectors {
+        for qualification in &collector.qualifications {
+            println!(
+                "{}: {}",
+                qualification.name,
+                qualification
+                    .observation
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .collect::<String>()
+            );
+        }
         if let Some(probe) = &collector.probe {
             println!(
                 "{} attachment probe: {}: {}",
@@ -2749,6 +2772,7 @@ mod tests {
                 readiness: "unknown",
                 explanation: "not checked".into(),
                 features: Vec::new(),
+                qualifications: Vec::new(),
                 probe: None,
                 probe_prerequisites_ready: true,
                 readiness_qualification: Some("not checked"),
