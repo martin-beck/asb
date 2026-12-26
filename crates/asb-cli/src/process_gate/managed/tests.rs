@@ -212,6 +212,52 @@ fn supervisor_fixture_eof_settles_and_reaps_descendants() {
 }
 
 #[test]
+fn supervisor_fixture_socket_descriptor_handoff_observes_controller_eof() {
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+
+    let scope = test_support::Scope::new();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let script = "import array,os,socket,sys\ns=socket.socket(fileno=0)\ndata,anc,flags,_=s.recvmsg(1,socket.CMSG_SPACE(4))\nassert data==b'M' and not flags and len(anc)==1\nfds=array.array('i');fds.frombytes(anc[0][2][:4]);os.close(fds[0])\nprint('READY',flush=True)\nassert s.recv(1)==b''\nprint('EOF',flush=True)\n";
+    let (mut command, route) = command(&binary, "/usr/bin/python3", &["-c".into(), script.into()]);
+    let (controller, principal) = UnixStream::pair().unwrap();
+    command.stdin(Stdio::from(std::os::fd::OwnedFd::from(principal)));
+    let mut gate = Admission::with_workload_controller(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    gate.resume().unwrap();
+    let descriptor = std::fs::File::open("/dev/null").unwrap();
+    crate::measurements::marker_descriptor::send(controller.as_fd(), descriptor.as_fd()).unwrap();
+    let mut output = std::io::BufReader::new(gate.take_stdout().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut output, &mut line).unwrap();
+    assert_eq!(line, "READY\n");
+    drop(controller);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        if let Some(status) = gate.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "socket EOF settlement timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success());
+    line.clear();
+    std::io::BufRead::read_line(&mut output, &mut line).unwrap();
+    assert_eq!(line, "EOF\n");
+    assert!(gate.receiver.quiescent.is_some());
+    drop(gate);
+    scope.wait_finished();
+}
+
+#[test]
 fn supervisor_fixture_unadmitted_timeout_never_starts_principal() {
     let scope = test_support::Scope::new();
     let directory = root();
