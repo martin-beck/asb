@@ -86,6 +86,7 @@ struct instance {
   uint64_t exit_detach_begin_ns, exit_detach_end_ns;
   int exit_destroy_result;
   bool exit_destroy_attempted;
+  uint64_t detach_errors;
   struct ring_buffer *ring;
   struct bpf_integrity receipt;
 };
@@ -403,17 +404,24 @@ static int seed(struct bpf_object *object, const struct task_lifetime *root, con
     bpf_map_update_elem(bpf_map__fd(live), &index, &live_value, BPF_ANY) ||
     bpf_map_update_elem(bpf_map__fd(mmap), &index, minimum, BPF_ANY);
 }
+static void rollback_links(struct instance *instance, size_t before) {
+  while (instance->links_count > before)
+    if (bpf_link__destroy(instance->links[--instance->links_count])) instance->detach_errors++;
+}
 static void release_links(struct instance *instance) {
+  struct bpf_link *exit_link = instance->exit_link;
+  instance->exit_link = NULL;
   while (instance->links_count) {
     struct bpf_link *link = instance->links[--instance->links_count];
-    bool exit_link = link && link == instance->exit_link;
-    if (exit_link) { instance->exit_destroy_attempted = true; instance->exit_detach_begin_ns = monotonic_ns(); }
-    int result = bpf_link__destroy(link);
-    if (exit_link) {
-      instance->exit_detach_end_ns = monotonic_ns();
-      instance->exit_destroy_result = result;
-      instance->exit_link = NULL;
-    }
+    if (link == exit_link) continue;
+    if (bpf_link__destroy(link)) instance->detach_errors++;
+  }
+  if (exit_link) {
+    instance->exit_destroy_attempted = true;
+    instance->exit_detach_begin_ns = monotonic_ns();
+    instance->exit_destroy_result = bpf_link__destroy(exit_link);
+    instance->exit_detach_end_ns = monotonic_ns();
+    if (instance->exit_destroy_result) instance->detach_errors++;
   }
 }
 static void close_instance(struct instance *instance) {
@@ -595,7 +603,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_register")) ||
         attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_registered")) ||
         attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_release"))) {
-      while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
+      rollback_links(instance, before);
       /* Some kernels expose these symbols in BTF but cannot fentry-attach
        * them. SIGIO evidence requires both provenance hooks; omit that one
        * interface rather than rejecting otherwise complete core evidence. */
@@ -611,7 +619,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     size_t before = instance->links_count;
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, exit)) ||
         attach_program(instance, bpf_object__find_program_by_name(instance->object, enter))) {
-      while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
+      rollback_links(instance, before);
       states[index].status = HOOK_ATTACH_FAILED;
     }
   }
@@ -623,7 +631,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     size_t before = instance->links_count;
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, exit)) ||
         attach_program(instance, bpf_object__find_program_by_name(instance->object, enter))) {
-      while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
+      rollback_links(instance, before);
       states[27 + index].fallback = FALLBACK_ATTACH_FAILED;
     }
   }
@@ -656,6 +664,7 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
   uint32_t index = ROOT_SLOT;
   total->drain_outcome = 2;
   release_links(instance);
+  reader->truncations += instance->detach_errors;
   if (!instance->ring) {
     reader->truncations++;
     return;
@@ -751,7 +760,7 @@ static int boundary_integrity_ok(struct instance *instance, struct reader *reade
   uint32_t zero = ROOT_SLOT;
   struct bpf_integrity integrity = {0};
   struct bpf_map *map = bpf_object__find_map_by_name(instance->object, "integrity");
-  return !reader->truncations && map && !bpf_map_lookup_elem(bpf_map__fd(map), &zero, &integrity) &&
+  return !reader->truncations && !instance->detach_errors && map && !bpf_map_lookup_elem(bpf_map__fd(map), &zero, &integrity) &&
     !integrity.ring_drops && !integrity.correlation_overflows && !integrity.unmatched_entries &&
     !integrity.lifecycle_gaps && !integrity.reader_truncations;
 }
@@ -887,7 +896,7 @@ int main(int argc, char **argv) {
   struct hook_state states[HOOK_COUNT] = {0};
   struct instance instance = {0};
   if (load(argv[1], &root, &base, &minimum, &reader, states, &instance, boundary.fd >= 0)) reader.truncations++;
-  if (boundary.fd >= 0 && reader.truncations) {
+  if (boundary.fd >= 0 && (reader.truncations || instance.detach_errors)) {
     fprintf(stderr, "landlock-core: boundary-capable collector failed to load\n");
     close_instance(&instance); close(boundary.fd); return 1;
   }
