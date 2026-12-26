@@ -1,5 +1,19 @@
 # Development
 
+New AppArmor wire versions retain task-exit observations with thread and
+process-leader generations. Exit counts and a bounded observed-identity
+consistency diagnostic are checked against the raw stream; legacy streams
+remain readable. At most 65,536 exit records and task identities are retained
+in memory; larger captures continue decoding with lifecycle consistency marked
+unavailable. Existing fork and raw-byte limits remain unchanged. Live-attach
+is separately unqualified. Ring and lifecycle losses remain explicit. This is
+not a complete graph verifier: missing probes, delayed ring delivery, ID reuse,
+and absent parent/exit records can make its diagnostic incomplete or
+conservative. Exit observations do not establish complete lifetimes, causal
+tool ownership, turn attribution, or that all kernel callbacks have quiesced.
+The opt-in `ASB_TEST_APPARMOR_EXIT_CAPTURE` decoder test can inspect a retained
+raw capture from the focused guest fixture, without proving a general workload.
+
 New semantic-operation documents identify their validation profile. Compare
 rechecks their operation graph against retained raw turn boundaries; legacy
 unversioned graphs use their original broader bounded rules. Historical call

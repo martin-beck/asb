@@ -1,8 +1,12 @@
 /*
- * AppArmor binary protocol v7, little-endian (Linux host endianness required).
- * Header, 32 bytes: magic u32=0x41534c4c, version u16=7, kind u16,
+ * AppArmor binary protocol v19-23, little-endian (Linux host endianness required).
+ * Header, 32 bytes: magic u32=0x41534c4c, version u16, kind u16,
  * total length u32, stream u32=0, sequence u64, CLOCK_MONOTONIC ns u64.
- * Kinds: 1 READY (no body), 2 EVENT (96 hook / 648 audit), 3 FINAL (48), 4 RECEIPT (8), 5 FORK (56).
+ * Kinds: 1 READY (24), 2 EVENT (96 hook / 648 audit), 3 FINAL (104),
+ * 4 RECEIPT (8), 5 FORK (56), 6 EXIT (40).
+ * EXIT contains tgid, tid, start ticks, task start-boottime, leader
+ * start-boottime and monotonic exit timestamp. It is an observation, not
+ * proof of lifetime completeness or causal ownership.
  * Event bodies append task and process-leader start_boottime in nanoseconds after
  * the v4 payload; forks append parent and child start_boottime values after fork_ns.
  * Event offsets: 0 hook_id u16 (0=AppArmor common audit, 1..81=inventory order),
@@ -25,9 +29,9 @@
  * failed). This is not a callback-quiescence or capture-completeness proof.
  * RECEIPT: hook_id u16, status u8 (1 attached, 2 missing, 3 attach failed,
  * 4 load rejected), five zero bytes. Exactly 82 receipts follow READY.
- * Versions 8, 10, 12, 14-16 and 18 permit partial observations. Version 15
- * records ordinary hook probes, 16 records begin_new_exec, and 18 records
- * both fallbacks. Kernel probe misses remain unaccounted.
+ * Versions 20-23 permit partial observations. Version 21 records ordinary
+ * hook probes, 22 records begin_new_exec, and 23 records both fallbacks.
+ * Kernel probe misses remain unaccounted.
  * nonzero first-five integrity counters invalidate evidence, and the drain
  * outcome is checked separately.
  * All events are monotonic entry/return pairs; no audit text timestamps.
@@ -59,6 +63,7 @@ struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream;
 struct event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; char audit_op[32], audit_name[256]; uint32_t profile_status, profile_mode; char profile_name[128], profile_namespace[128]; uint64_t start_boottime_ns, process_start_boottime_ns; };
 struct compact_event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; uint64_t start_boottime_ns, process_start_boottime_ns; };
 struct fork_event { uint32_t parent_tgid, parent_tid, child_tgid, child_tid; uint64_t parent_start_ticks, child_start_ticks, fork_ns, parent_start_boottime_ns, child_start_boottime_ns; };
+struct exit_event { uint32_t tgid, tid; uint64_t start_ticks, start_boottime_ns, process_start_boottime_ns, exit_ns; };
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; };
 struct final_v11 { struct final integrity; uint64_t residual_inflight, residual_depths; uint64_t correlation_causes[5]; };
 struct boundary_marker { uint64_t kind, sequence; };
@@ -70,6 +75,7 @@ struct instance { struct bpf_object *obj; struct bpf_link *links[MAX_LINKS]; siz
 _Static_assert(sizeof(struct header) == 32 && sizeof(struct event) == 648, "wire event ABI");
 _Static_assert(sizeof(struct compact_event) == 96, "compact event ABI");
 _Static_assert(sizeof(struct fork_event) == 56, "wire fork ABI");
+_Static_assert(sizeof(struct exit_event) == 40, "wire exit ABI");
 _Static_assert(sizeof(struct final) == 48 && sizeof(struct receipt) == 8, "wire receipt ABI");
 static volatile sig_atomic_t stopping;
 static bool live_attach_mode;
@@ -176,6 +182,10 @@ static int receive(void *context, void *data, size_t size)
     }
     if (size == sizeof(struct fork_event)) {
         if (emit(5, data, size)) { reader_errors++; return -1; }
+        return 0;
+    }
+    if (size == sizeof(struct exit_event)) {
+        if (emit(6, data, size)) { reader_errors++; return -1; }
         return 0;
     }
     if (size == sizeof(struct compact_event)) {
@@ -415,7 +425,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
                 struct reader *reader, bool boundary_enabled)
 {
     bool reviewed = supported_release();
-    wire_version = reviewed ? 13 : 14;
+    wire_version = reviewed ? 19 : 20;
     if (!apparmor_active()) { fprintf(stderr, "apparmor-core: AppArmor is not listed in active LSMs\n"); return -1; }
     struct btf *btf = btf__parse("/sys/kernel/btf/vmlinux", NULL);
     if (!btf || libbpf_get_error(btf)) {
@@ -443,8 +453,8 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         }
     }
     /* Versions 16/18 are unqualified observations with the pre-exec fallback. */
-    if (!reviewed && prepare_fallback) wire_version = 16;
-    if (ordinary_hook_probes) wire_version = prepare_fallback ? 18 : 15;
+    if (!reviewed && prepare_fallback) wire_version = 22;
+    if (ordinary_hook_probes) wire_version = prepare_fallback ? 23 : 21;
     if (prepare_fallback && reviewed) {
         fprintf(stderr, "apparmor-core: reviewed-kernel pre-exec tracepoint is unavailable\n");
         return -1;
