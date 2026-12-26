@@ -186,7 +186,10 @@ impl SupervisorCollector {
             }
             return Err("missing supervisor readiness stream".into());
         };
-        if !matches!(gate.resume_before(deadline, crate::interruption::requested), Ok(true)) {
+        if !matches!(
+            gate.resume_before(deadline, crate::interruption::requested),
+            Ok(true)
+        ) {
             drop(input.take());
             if !matches!(gate.cancel_unadmitted_until(Instant::now()), Some(Ok(_))) {
                 retain_supervisor_owner(&mut gate, owner);
@@ -241,7 +244,8 @@ impl SupervisorCollector {
                         revents: 0,
                     },
                 ];
-                let result = unsafe { libc::poll(poll.as_mut_ptr(), poll.len() as libc::nfds_t, millis) };
+                let result =
+                    unsafe { libc::poll(poll.as_mut_ptr(), poll.len() as libc::nfds_t, millis) };
                 if result == 0 {
                     continue;
                 }
@@ -283,14 +287,21 @@ impl SupervisorCollector {
 }
 
 #[cfg(target_os = "linux")]
-fn supervisor_capture_quarantine(project: &Path) -> Result<(PathBuf, std::sync::Arc<crate::output_lock::OutputLock>), String> {
+fn supervisor_capture_quarantine(
+    project: &Path,
+) -> Result<(PathBuf, std::sync::Arc<crate::output_lock::OutputLock>), String> {
     use std::os::unix::fs::DirBuilderExt;
     let parent = project.join(".asb").join("supervisor-captures");
     std::fs::create_dir_all(&parent).map_err(|_| "cannot create supervisor capture quarantine")?;
     let path = parent.join(TaskIdentity::local("supervisor-capture", None).attempt_id);
-    std::fs::DirBuilder::new().mode(0o700).create(&path)
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
         .map_err(|_| "cannot create unique supervisor capture quarantine")?;
-    let owner = crate::output_lock::OutputLock::acquire_retained(&path.join(".owner.lock"), "supervisor capture is still owned")?;
+    let owner = crate::output_lock::OutputLock::acquire_retained(
+        &path.join(".owner.lock"),
+        "supervisor capture is still owned",
+    )?;
     Ok((path, std::sync::Arc::new(owner)))
 }
 
@@ -1955,17 +1966,24 @@ impl Session {
                     let mut status = "unavailable";
                     #[cfg(target_os = "linux")]
                     if let Some(startup) = startup.filter(|_| {
-                        !launched && self.snapshot && context.tool_replay
+                        !launched
+                            && self.snapshot
+                            && context.tool_replay
                             && std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER").as_deref()
                                 == Some(std::ffi::OsStr::new("1"))
                             && self.supervisor_collector.is_none()
-                    })
-                        && startup > Instant::now()
+                    }) && startup > Instant::now()
                         && !crate::interruption::requested()
-                        && let Ok((capture, owner)) = supervisor_capture_quarantine(context.project_root)
+                        && let Ok((capture, owner)) =
+                            supervisor_capture_quarantine(context.project_root)
                         && let Ok(collector) = SupervisorCollector::start(
-                            context.project_root, &capture, owner, &event, startup,
-                        ) {
+                            context.project_root,
+                            &capture,
+                            owner,
+                            &event,
+                            startup,
+                        )
+                    {
                         self.supervisor_collector = Some(collector);
                         status = "ready";
                     }
@@ -1978,7 +1996,10 @@ impl Session {
                         return Err("ASB interruption requested controlled workload cleanup".into());
                     }
                     #[cfg(unix)]
-                    if !self.controller.send_optional(&Request::SupervisorAck { token, status }.value()?)? {
+                    if !self
+                        .controller
+                        .send_optional(&Request::SupervisorAck { token, status }.value()?)?
+                    {
                         #[cfg(target_os = "linux")]
                         self.settle_supervisor_collector(Instant::now());
                         self.supervisor_diagnostic("unavailable-ack-backpressure");
@@ -2723,7 +2744,10 @@ mod tests {
         let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/python3");
         launch.arg("-u").arg("-c").arg(script);
         let (mut command, route) = launch.native(Some(&binary));
-        command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let mut gate = crate::process_gate::Admission::with_workload_controller(
             route.validate_gate(&mut command).unwrap(),
         )
@@ -2734,16 +2758,28 @@ mod tests {
         gate.resume().unwrap();
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0) as i32 };
         assert!(fd >= 0);
-        super::SupervisorCollector { gate, input, _pidfd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }, owner: None }
+        super::SupervisorCollector {
+            gate,
+            input,
+            _pidfd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            owner: None,
+        }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn supervisor_collector_settlement_waits_for_eof_and_bounds_stalls() {
         let mut cooperative = supervisor_fixture("import sys; sys.stdin.buffer.read()");
-        assert_eq!(cooperative.settle(std::time::Instant::now() + std::time::Duration::from_secs(8)), "settled-unqualified");
-        let mut stalled = supervisor_fixture("import sys,time; sys.stdin.buffer.read(); time.sleep(60)");
-        assert_eq!(stalled.settle(std::time::Instant::now() + std::time::Duration::from_millis(100)), "unavailable-settlement-timeout");
+        assert_eq!(
+            cooperative.settle(std::time::Instant::now() + std::time::Duration::from_secs(8)),
+            "settled-unqualified"
+        );
+        let mut stalled =
+            supervisor_fixture("import sys,time; sys.stdin.buffer.read(); time.sleep(60)");
+        assert_eq!(
+            stalled.settle(std::time::Instant::now() + std::time::Duration::from_millis(100)),
+            "unavailable-settlement-timeout"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2756,7 +2792,10 @@ mod tests {
             .join(crate::workloads::TaskIdentity::local("stall", None).attempt_id);
         std::fs::create_dir_all(&root).unwrap();
         let ready = root.join("ready");
-        let script = format!("import os,signal,time; from pathlib import Path; signal.signal(signal.SIGTERM,signal.SIG_IGN); Path({:?}).write_text(str(os.getpid())); time.sleep(20)", ready.to_str().unwrap());
+        let script = format!(
+            "import os,signal,time; from pathlib import Path; signal.signal(signal.SIGTERM,signal.SIG_IGN); Path({:?}).write_text(str(os.getpid())); time.sleep(20)",
+            ready.to_str().unwrap()
+        );
         let mut collector = supervisor_fixture(&script);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !ready.exists() {
@@ -2769,11 +2808,32 @@ mod tests {
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
         assert!(raw >= 0);
         let principal = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
-        assert_eq!(crate::measurements::ProcessIdentity::read(pid), Some(identity));
-        assert_eq!(collector.settle(std::time::Instant::now() + std::time::Duration::from_millis(100)), "unavailable-settlement-timeout");
+        assert_eq!(
+            crate::measurements::ProcessIdentity::read(pid),
+            Some(identity)
+        );
+        assert_eq!(
+            collector.settle(std::time::Instant::now() + std::time::Duration::from_millis(100)),
+            "unavailable-settlement-timeout"
+        );
         assert!(std::path::Path::new(&format!("/proc/{guardian}")).exists());
-        assert_eq!(unsafe { libc::syscall(libc::SYS_pidfd_send_signal, principal.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0) }, 0);
-        let mut poll = libc::pollfd { fd: principal.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        assert_eq!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    principal.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            },
+            0
+        );
+        let mut poll = libc::pollfd {
+            fd: principal.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
         assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2789,44 +2849,80 @@ mod tests {
         assert!(fd >= 0);
         let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
         for (script, reason) in [
-            ("print('not-json',flush=True)", "invalid supervisor readiness"),
-            ("import sys,time; sys.stdout.write('{'); sys.stdout.flush(); time.sleep(2)", "startup timed out"),
+            (
+                "print('not-json',flush=True)",
+                "invalid supervisor readiness",
+            ),
+            (
+                "import sys,time; sys.stdout.write('{'); sys.stdout.flush(); time.sleep(2)",
+                "startup timed out",
+            ),
         ] {
-            let mut child = Command::new("/usr/bin/python3").args(["-u", "-c", script])
-                .stdout(Stdio::piped()).spawn().unwrap();
+            let mut child = Command::new("/usr/bin/python3")
+                .args(["-u", "-c", script])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
             let mut output = child.stdout.take().unwrap();
             let start = std::time::Instant::now();
             let error = super::SupervisorCollector::await_readiness(
-                &mut output, &pidfd, expected, start + std::time::Duration::from_millis(250),
-            ).unwrap_err();
+                &mut output,
+                &pidfd,
+                expected,
+                start + std::time::Duration::from_millis(250),
+            )
+            .unwrap_err();
             assert!(error.contains(reason), "{error}");
             assert!(start.elapsed() < std::time::Duration::from_secs(2));
-            if child.try_wait().unwrap().is_none() { child.kill().unwrap(); }
+            if child.try_wait().unwrap().is_none() {
+                child.kill().unwrap();
+            }
             child.wait().unwrap();
         }
     }
 
     #[test]
     fn optional_supervisor_tokens_reject_malformed_without_failing_protocol() {
-        assert_eq!(super::optional_supervisor_token(&super::json!({"token":"0123456789abcdef0123456789abcdef"})), Some("0123456789abcdef0123456789abcdef"));
-        for value in [super::json!({}), super::json!({"token":5}), super::json!({"token":"short"}), super::json!({"token":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"})] {
+        assert_eq!(
+            super::optional_supervisor_token(
+                &super::json!({"token":"0123456789abcdef0123456789abcdef"})
+            ),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        for value in [
+            super::json!({}),
+            super::json!({"token":5}),
+            super::json!({"token":"short"}),
+            super::json!({"token":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}),
+        ] {
             assert!(super::optional_supervisor_token(&value).is_none());
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        for value in [super::json!({}), super::json!({"timeout_ms":"5"}), super::json!({"timeout_ms":5001})] {
+        for value in [
+            super::json!({}),
+            super::json!({"timeout_ms":"5"}),
+            super::json!({"timeout_ms":5001}),
+        ] {
             assert!(super::optional_supervisor_timeout(&value, deadline).is_none());
         }
-        assert!(super::optional_supervisor_timeout(&super::json!({"timeout_ms":5000}), deadline).unwrap() < deadline);
+        assert!(
+            super::optional_supervisor_timeout(&super::json!({"timeout_ms":5000}), deadline)
+                .unwrap()
+                < deadline
+        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn supervisor_capture_owner_is_retained_after_uncertain_cleanup() {
-        let project = std::env::temp_dir().join(crate::workloads::TaskIdentity::local("capture-fixture", None).attempt_id);
+        let project = std::env::temp_dir()
+            .join(crate::workloads::TaskIdentity::local("capture-fixture", None).attempt_id);
         std::fs::create_dir(&project).unwrap();
         let (capture, owner) = super::supervisor_capture_quarantine(&project).unwrap();
         let lock = capture.join(".owner.lock");
-        let mut collector = supervisor_fixture("import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(.8)");
+        let mut collector = supervisor_fixture(
+            "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(.8)",
+        );
         collector.owner = Some(owner);
         let _ = collector.settle(std::time::Instant::now());
         assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
@@ -2839,16 +2935,34 @@ mod tests {
     #[test]
     fn supervisor_capture_death_fixture() {
         use std::process::Stdio;
-        let Some(root) = std::env::var_os("ASB_SUPERVISOR_CAPTURE_DEATH") else { return };
+        let Some(root) = std::env::var_os("ASB_SUPERVISOR_CAPTURE_DEATH") else {
+            return;
+        };
         let root = std::path::PathBuf::from(root);
-        let owner = crate::output_lock::OutputLock::acquire_retained(&root.join("owner.lock"), "busy").unwrap();
-        let binary = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("asb");
+        let owner =
+            crate::output_lock::OutputLock::acquire_retained(&root.join("owner.lock"), "busy")
+                .unwrap();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
         let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/python3");
         launch.arg("-c").arg("import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(60)").arg(root.join("ready"));
         let (mut command, route) = launch.native(Some(&binary));
-        command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         crate::process_gate::retain_install_locks(&mut command, &[owner.raw_fd()]).unwrap();
-        let mut gate = crate::process_gate::Admission::with_workload_controller(route.validate_gate(&mut command).unwrap()).unwrap().spawn().unwrap();
+        let mut gate = crate::process_gate::Admission::with_workload_controller(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
         gate.resume().unwrap();
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
@@ -2858,38 +2972,83 @@ mod tests {
     #[allow(unsafe_code)] // Signal only direct descendants of this test's fixture.
     fn supervisor_capture_lock_survives_controller_death() {
         use std::process::{Command, Stdio};
-        struct Cleanup { parent: std::process::Child, stopped: Vec<i32> }
+        struct Cleanup {
+            parent: std::process::Child,
+            stopped: Vec<i32>,
+        }
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = self.parent.kill(); let _ = self.parent.wait();
-                for pid in &self.stopped { unsafe { libc::kill(*pid, libc::SIGCONT); } }
+                let _ = self.parent.kill();
+                let _ = self.parent.wait();
+                for pid in &self.stopped {
+                    unsafe {
+                        libc::kill(*pid, libc::SIGCONT);
+                    }
+                }
             }
         }
-        let root = std::env::temp_dir().join(crate::workloads::TaskIdentity::local("supervisor-death", None).attempt_id);
+        let root = std::env::temp_dir()
+            .join(crate::workloads::TaskIdentity::local("supervisor-death", None).attempt_id);
         std::fs::create_dir(&root).unwrap();
-        let child = Command::new(std::env::current_exe().unwrap()).args(["--exact", "workloads::remote::tests::supervisor_capture_death_fixture", "--nocapture"])
-            .env("ASB_SUPERVISOR_CAPTURE_DEATH", &root).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let mut cleanup = Cleanup { parent: child, stopped: Vec::new() };
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workloads::remote::tests::supervisor_capture_death_fixture",
+                "--nocapture",
+            ])
+            .env("ASB_SUPERVISOR_CAPTURE_DEATH", &root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut cleanup = Cleanup {
+            parent: child,
+            stopped: Vec::new(),
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !root.join("ready").exists() { assert!(std::time::Instant::now() < deadline); std::thread::sleep(std::time::Duration::from_millis(10)); }
+        while !root.join("ready").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let tasks = std::path::PathBuf::from(format!("/proc/{}/task", cleanup.parent.id()));
-        let guardians: Vec<i32> = std::fs::read_dir(tasks).unwrap().flatten().flat_map(|task| {
-            std::fs::read_to_string(task.path().join("children")).unwrap_or_default().split_whitespace().filter_map(|s| s.parse().ok()).collect::<Vec<_>>()
-        }).collect();
+        let guardians: Vec<i32> = std::fs::read_dir(tasks)
+            .unwrap()
+            .flatten()
+            .flat_map(|task| {
+                std::fs::read_to_string(task.path().join("children"))
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .filter_map(|s| s.parse().ok())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         assert_eq!(guardians.len(), 1);
         let guardian = guardians[0];
         assert_eq!(unsafe { libc::kill(guardian, libc::SIGSTOP) }, 0);
         cleanup.stopped.push(guardian);
-        let children = std::fs::read_to_string(format!("/proc/{guardian}/task/{guardian}/children")).unwrap();
-        for pid in children.split_whitespace().filter_map(|s| s.parse::<i32>().ok()) {
-            if unsafe { libc::kill(pid, libc::SIGSTOP) } == 0 { cleanup.stopped.push(pid); }
+        let children =
+            std::fs::read_to_string(format!("/proc/{guardian}/task/{guardian}/children")).unwrap();
+        for pid in children
+            .split_whitespace()
+            .filter_map(|s| s.parse::<i32>().ok())
+        {
+            if unsafe { libc::kill(pid, libc::SIGSTOP) } == 0 {
+                cleanup.stopped.push(pid);
+            }
         }
-        cleanup.parent.kill().unwrap(); cleanup.parent.wait().unwrap();
+        cleanup.parent.kill().unwrap();
+        cleanup.parent.wait().unwrap();
         assert!(crate::output_lock::OutputLock::acquire(&root.join("owner.lock"), "busy").is_err());
-        for pid in cleanup.stopped.drain(..).rev() { unsafe { libc::kill(pid, libc::SIGCONT); } }
+        for pid in cleanup.stopped.drain(..).rev() {
+            unsafe {
+                libc::kill(pid, libc::SIGCONT);
+            }
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            if crate::output_lock::OutputLock::acquire(&root.join("owner.lock"), "busy").is_ok() { break; }
+            if crate::output_lock::OutputLock::acquire(&root.join("owner.lock"), "busy").is_ok() {
+                break;
+            }
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -2901,14 +3060,20 @@ mod tests {
     #[allow(unsafe_code)] // Pin only this fixture's current process.
     fn supervisor_readiness_interrupts_promptly() {
         use std::os::fd::FromRawFd;
-        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
         use std::process::{Command, Stdio};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
         let expected = crate::measurements::ProcessIdentity::read(std::process::id()).unwrap();
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, expected.pid, 0) as i32 };
         assert!(fd >= 0);
         let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        let mut child = Command::new("/usr/bin/python3").args(["-u", "-c", "import time; time.sleep(5)"])
-            .stdout(Stdio::piped()).spawn().unwrap();
+        let mut child = Command::new("/usr/bin/python3")
+            .args(["-u", "-c", "import time; time.sleep(5)"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut output = child.stdout.take().unwrap();
         let flag = Arc::new(AtomicBool::new(false));
         crate::interruption::request_from_for_test(Arc::clone(&flag));
@@ -2917,8 +3082,13 @@ mod tests {
             flag.store(true, Ordering::Release);
         });
         let start = std::time::Instant::now();
-        let error = super::SupervisorCollector::await_readiness(&mut output, &pidfd, expected,
-            start + std::time::Duration::from_secs(3)).unwrap_err();
+        let error = super::SupervisorCollector::await_readiness(
+            &mut output,
+            &pidfd,
+            expected,
+            start + std::time::Duration::from_secs(3),
+        )
+        .unwrap_err();
         crate::interruption::clear_for_test();
         signal.join().unwrap();
         child.kill().unwrap();
@@ -2931,18 +3101,34 @@ mod tests {
     #[test]
     fn supervisor_unadmitted_deadline_hands_off_without_starting_principal() {
         use std::process::Stdio;
-        let binary = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("asb");
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/remote-supervisor-startup")
             .join(crate::workloads::TaskIdentity::local("startup", None).attempt_id);
         std::fs::create_dir_all(&root).unwrap();
         let marker = root.join("must-not-start");
         let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/python3");
-        launch.arg("-c").arg("import pathlib,sys; pathlib.Path(sys.argv[1]).touch()").arg(&marker);
+        launch
+            .arg("-c")
+            .arg("import pathlib,sys; pathlib.Path(sys.argv[1]).touch()")
+            .arg(&marker);
         let (mut command, route) = launch.native(Some(&binary));
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let mut gate = crate::process_gate::Admission::with_workload_controller(route.validate_gate(&mut command).unwrap())
-            .unwrap().spawn().unwrap();
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut gate = crate::process_gate::Admission::with_workload_controller(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
         drop(gate.take_stdin());
         let start = std::time::Instant::now();
         let _ = gate.cancel_unadmitted_until(start);

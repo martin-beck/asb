@@ -1328,12 +1328,6 @@ class IsolatedSnapshot:
                         os.close(self.marker_fd);self.marker_fd=None
                     self.marker_readiness={'status':'library-unavailable','kernel_observer':'unavailable',
                                            'causal_attribution':False,'reason':type(error).__name__}
-                try:
-                    self.log.write((json.dumps({'event':'replay-marker-preparation',**self.marker_readiness},
-                                               separators=(',',':'))+'\n').encode('ascii'))
-                    self.log.flush()
-                except Exception:
-                    pass
             if replay and typed_entry:
                 upload(container,'/opt/asb-private',[
                     ('asb_snapshot_entry.py',(Path(__file__).parent/'asb_snapshot_entry.py').read_bytes(),0o600)],
@@ -1401,16 +1395,9 @@ class IsolatedSnapshot:
                     self.marker_readiness['supervisor_collector']=observer_status if observer_status in ('ready','unavailable') else 'unavailable'
                     self.marker_readiness['supervisor']='peer-pidfd-pinned-unverified' if pinned is not None else 'unavailable'
                     if pinned is not None:self.marker_readiness['start_ticks']=pinned
-                    self.log.write((json.dumps({'event':'replay-marker-handshake',**self.marker_readiness},
-                                               separators=(',',':'))+'\n').encode('ascii'))
-                    self.log.flush()
                 except Exception as error:
                     self.marker_readiness={'status':'handshake-unavailable','kernel_observer':'unavailable',
                                            'causal_attribution':False,'reason':type(error).__name__}
-                    try:
-                        self.log.write((json.dumps({'event':'replay-marker-handshake',**self.marker_readiness},
-                                                   separators=(',',':'))+'\n').encode('ascii'));self.log.flush()
-                    except Exception:pass
                 finally:
                     for resource in (stream,peer,self.marker_listener):
                         if resource is not None:

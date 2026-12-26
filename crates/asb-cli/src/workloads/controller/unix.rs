@@ -19,8 +19,17 @@ const DROP_CLEANUP_BUDGET: Duration = Duration::from_secs(15);
 fn optional_write_result(result: io::Result<usize>, length: usize) -> Result<bool, String> {
     match result {
         Ok(count) if count == length => Ok(true),
-        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(false),
-        _ => Err("cannot send optional workload request; partial protocol frame is not reusable".into()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(false)
+        }
+        _ => Err(
+            "cannot send optional workload request; partial protocol frame is not reusable".into(),
+        ),
     }
 }
 
@@ -30,9 +39,9 @@ mod optional_write_tests {
 
     #[test]
     fn optional_atomic_write_distinguishes_backpressure_from_partial_frame() {
-        assert_eq!(optional_write_result(Ok(5), 5).unwrap(), true);
-        assert_eq!(optional_write_result(Err(io::ErrorKind::WouldBlock.into()), 5).unwrap(), false);
-        assert_eq!(optional_write_result(Err(io::ErrorKind::Interrupted.into()), 5).unwrap(), false);
+        assert!(optional_write_result(Ok(5), 5).unwrap());
+        assert!(!optional_write_result(Err(io::ErrorKind::WouldBlock.into()), 5).unwrap());
+        assert!(!optional_write_result(Err(io::ErrorKind::Interrupted.into()), 5).unwrap());
         assert!(optional_write_result(Ok(2), 5).is_err());
         assert!(optional_write_result(Ok(0), 5).is_err());
         assert!(optional_write_result(Err(io::ErrorKind::BrokenPipe.into()), 5).is_err());
@@ -146,7 +155,8 @@ impl Controller {
 
     /// Small pipe frames are atomic: a full pipe leaves the protocol untouched.
     pub(crate) fn send_optional(&mut self, request: &Value) -> Result<bool, String> {
-        let mut bytes = serde_json::to_vec(request).map_err(|_| "cannot encode workload request")?;
+        let mut bytes =
+            serde_json::to_vec(request).map_err(|_| "cannot encode workload request")?;
         bytes.push(b'\n');
         if bytes.len() > 512 {
             return Err("optional workload request exceeds atomic frame limit".into());
@@ -158,7 +168,11 @@ impl Controller {
     }
 
     fn send_optional_bytes(&mut self, bytes: &[u8]) -> Result<bool, String> {
-        let result = self.input.as_mut().ok_or("workload controller is closed")?.write(bytes);
+        let result = self
+            .input
+            .as_mut()
+            .ok_or("workload controller is closed")?
+            .write(bytes);
         match optional_write_result(result, bytes.len()) {
             Ok(sent) => Ok(sent),
             Err(error) => {

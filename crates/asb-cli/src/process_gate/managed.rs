@@ -431,10 +431,15 @@ impl ManagedGate {
         let deadline = self.startup_deadline.min(requested_deadline);
         loop {
             if interrupted() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "gate admission interrupted"));
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "gate admission interrupted",
+                ));
             }
             if Instant::now() >= deadline {
-                return Err(incompatible("no valid Hello and stopped readiness before deadline"));
+                return Err(incompatible(
+                    "no valid Hello and stopped readiness before deadline",
+                ));
             }
             self.receiver.poll(self.id()).map_err(incompatible)?;
             let id = self.id();
