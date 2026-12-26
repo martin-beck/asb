@@ -1346,7 +1346,10 @@ impl DelegatedCallbacks {
                     if session.id != event.session || event.turn == 0 {
                         return false;
                     }
-                    let Some(turn) = session.turns.get((event.turn - 1) as usize) else {
+                    let Some(turn) = usize::try_from(event.turn - 1)
+                        .ok()
+                        .and_then(|index| session.turns.get(index))
+                    else {
                         return self.quality == "incomplete"
                             && !session.completed
                             && event.turn == session.turns.len() as u64 + 1
@@ -1365,9 +1368,12 @@ impl DelegatedCallbacks {
                 || (event.kind == "turn-end"
                     && sessions.sessions.iter().any(|session| {
                         session.id == event.session
-                            && session.turns.get(event.turn as usize).is_some_and(|next| {
-                                event.timestamp_ns.is_some_and(|time| time > next.start_ns)
-                            })
+                            && usize::try_from(event.turn)
+                                .ok()
+                                .and_then(|index| session.turns.get(index))
+                                .is_some_and(|next| {
+                                    event.timestamp_ns.is_some_and(|time| time > next.start_ns)
+                                })
                     }))
                 || !matches!(
                     event.kind.as_str(),
@@ -1397,20 +1403,16 @@ impl DelegatedCallbacks {
         let mut seen = std::collections::BTreeSet::new();
         let mut seen_semantic = std::collections::BTreeSet::new();
         for binding in &self.bindings {
+            let mut matching = self
+                .events
+                .iter()
+                .filter(|event| event.operation.as_ref() == Some(&binding.operation));
+            let start = matching.next();
+            let end = matching.next();
             if !seen.insert(&binding.operation)
                 || !seen_semantic.insert(&binding.semantic_operation)
-                || !self.events.iter().any(|event| {
-                    event.session == binding.session
-                        && event.turn == binding.turn
-                        && event.kind == "tool-start"
-                        && event.operation.as_ref() == Some(&binding.operation)
-                })
-                || !self.events.iter().any(|event| {
-                    event.session == binding.session
-                        && event.turn == binding.turn
-                        && event.kind == "tool-end"
-                        && event.operation.as_ref() == Some(&binding.operation)
-                })
+                || !matches!((start, end), (Some(start), Some(end)) if start.kind == "tool-start" && end.kind == "tool-end" && start.session == binding.session && end.session == binding.session && start.turn == binding.turn && end.turn == binding.turn)
+                || matching.next().is_some()
                 || !binding
                     .semantic_operation
                     .strip_prefix(&format!(
@@ -4435,6 +4437,32 @@ mod tests {
         overflow["overflow"] = true.into();
         assert!(
             serde_json::from_value::<DelegatedCallbacks>(overflow)
+                .unwrap()
+                .valid(&root, &sessions)
+        );
+        for duplicate_kind in ["reversed", "duplicate-start", "duplicate-end"] {
+            let mut invalid = value.clone();
+            invalid["quality"] = "incomplete".into();
+            match duplicate_kind {
+                "reversed" => {
+                    invalid["events"][1]["kind"] = "tool-end".into();
+                    invalid["events"][2]["kind"] = "tool-start".into();
+                }
+                "duplicate-start" => invalid["events"][2]["kind"] = "tool-start".into(),
+                _ => invalid["events"][1]["kind"] = "tool-end".into(),
+            }
+            assert!(
+                !serde_json::from_value::<DelegatedCallbacks>(invalid)
+                    .unwrap()
+                    .valid(&root, &sessions),
+                "{duplicate_kind}"
+            );
+        }
+        let mut oversized_turn = value.clone();
+        oversized_turn["quality"] = "incomplete".into();
+        oversized_turn["events"][0]["turn"] = (u64::from(u32::MAX) + 2).into();
+        assert!(
+            !serde_json::from_value::<DelegatedCallbacks>(oversized_turn)
                 .unwrap()
                 .valid(&root, &sessions)
         );
