@@ -32,12 +32,36 @@ mod report;
 pub(crate) fn supervisor_marker_observations(
     reader: impl std::io::Read,
     target: measurements::ProcessIdentity,
-) -> Result<(Vec<measurements::replay_marker::Marker>, &'static str), String> {
+) -> Result<
+    (
+        Vec<measurements::replay_marker::Marker>,
+        Vec<measurements::replay_marker::HookObservation>,
+        &'static str,
+    ),
+    String,
+> {
     let mut markers = Vec::new();
+    let mut events = Vec::new();
     let stream = core_protocol::visit_with_marker_observations(
         reader,
         true,
-        |_| Ok(()),
+        |event| {
+            let observation = measurements::replay_marker::HookObservation {
+                sequence: event.sequence,
+                pid: event.pid,
+                tid: event.tid,
+                generation: event
+                    .start_boottime_ns
+                    .ok_or("hook task generation unavailable")?,
+                leader_generation: event
+                    .process_start_boottime_ns
+                    .ok_or("hook leader generation unavailable")?,
+                hook_id: event.hook_id,
+                entry_ns: event.entry_ns,
+                exit_ns: event.exit_ns,
+            };
+            measurements::replay_marker::retain_hook(&mut events, observation)
+        },
         |_| Ok(()),
         |marker| {
             if markers.len() >= 8192 {
@@ -54,7 +78,7 @@ pub(crate) fn supervisor_marker_observations(
     }) {
         return Err("supervisor Landlock capture target mismatch".into());
     }
-    Ok((markers, stream.replay_marker_status))
+    Ok((markers, events, stream.replay_marker_status))
 }
 
 #[cfg(test)]

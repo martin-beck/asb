@@ -1680,12 +1680,25 @@ mod tests {
         );
         let mut record = frame(6, 0, sequence, 21, &marker);
         record[4..6].copy_from_slice(&REPLAY_MARKER_VERSION.to_le_bytes());
+        let mut hook = event();
+        hook[4..8].copy_from_slice(&42u32.to_le_bytes());
+        hook[8..12].copy_from_slice(&42u32.to_le_bytes());
+        hook[16..24].copy_from_slice(&123u64.to_le_bytes());
+        hook.extend(1_230_000_000u64.to_le_bytes());
+        hook.extend(1_230_000_000u64.to_le_bytes());
+        let mut hook_frame = frame(2, 0, sequence + 1, 31, &hook);
+        hook_frame[4..6].copy_from_slice(&REPLAY_MARKER_VERSION.to_le_bytes());
+        record.extend(hook_frame);
         marker[40..48].copy_from_slice(&2u64.to_le_bytes());
-        let mut end = frame(6, 0, sequence + 1, 21, &marker);
+        marker[64..72].copy_from_slice(&40u64.to_le_bytes());
+        let mut end = frame(6, 0, sequence + 2, 41, &marker);
         end[4..6].copy_from_slice(&REPLAY_MARKER_VERSION.to_le_bytes());
         record.extend(end);
-        bytes[final_offset + 16..final_offset + 24].copy_from_slice(&(sequence + 2).to_le_bytes());
+        bytes[final_offset + 16..final_offset + 24].copy_from_slice(&(sequence + 3).to_le_bytes());
+        bytes[final_offset + 24..final_offset + 32].copy_from_slice(&42u64.to_le_bytes());
         bytes.splice(final_offset..final_offset, record);
+        let end_offset = final_offset + HEADER_BYTES + 80 + HEADER_BYTES + hook.len();
+        let final_frame_offset = end_offset + HEADER_BYTES + 80;
         assert_eq!(decode(&bytes).unwrap().replay_markers.len(), 2);
         assert!(visit(&bytes[..], |_| Ok(())).is_ok());
         let mut captured = Vec::new();
@@ -1708,9 +1721,14 @@ mod tests {
         };
         let mut attached = bytes.clone();
         attached[HEADER_BYTES + 4..HEADER_BYTES + 8].copy_from_slice(&1u32.to_le_bytes());
-        let (markers, quality) =
+        let (markers, events, quality) =
             super::super::supervisor_marker_observations(&attached[..], target).unwrap();
         assert_eq!(markers.len(), 2);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sequence, sequence + 1);
+        assert_eq!(events[0].pid, 42);
+        assert_eq!(events[0].hook_id, 7);
+        assert_eq!(events[0].generation, 1_230_000_000);
         assert_eq!(quality, "unqualified-live-attach");
         assert!(
             super::super::supervisor_marker_observations(
@@ -1727,8 +1745,7 @@ mod tests {
         assert!(decode(&invalid).is_err());
         assert!(visit(&invalid[..], |_| Ok(())).is_err());
         let mut lossy = bytes.clone();
-        let final_body = final_offset + 2 * (HEADER_BYTES + 80) + HEADER_BYTES;
-        lossy[final_body] = 1;
+        lossy[final_frame_offset + HEADER_BYTES] = 1;
         assert!(decode(&lossy).is_err());
         assert!(visit(&lossy[..], |_| Ok(())).is_err());
         let mut provisional = Vec::new();
@@ -1747,11 +1764,12 @@ mod tests {
         );
         assert_eq!(provisional.len(), 2);
         let mut missing = bytes.clone();
-        missing.drain(final_offset + 112..final_offset + 224);
-        let end = final_offset + 112;
-        missing[end + 16..end + 24].copy_from_slice(&(sequence + 1).to_le_bytes());
+        missing.drain(end_offset..end_offset + HEADER_BYTES + 80);
+        let missing_final = final_frame_offset - HEADER_BYTES - 80;
+        missing[missing_final + 16..missing_final + 24]
+            .copy_from_slice(&(sequence + 2).to_le_bytes());
         assert!(visit_with_losses(&missing[..], true, |_| Ok(())).is_err());
-        missing[end + HEADER_BYTES] = 1;
+        missing[missing_final + HEADER_BYTES] = 1;
         let summary = visit_with_losses(&missing[..], true, |_| Ok(())).unwrap();
         assert_eq!(summary.replay_marker_status, "unavailable-recorded-loss");
     }

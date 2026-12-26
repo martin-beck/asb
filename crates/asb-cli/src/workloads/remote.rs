@@ -94,7 +94,7 @@ fn valid_supervisor_observation(
         return false;
     };
     if object.len() != 4
-        || value["schema_version"] != 1
+        || !matches!(value["schema_version"].as_u64(), Some(1 | 2))
         || value["scope"] != "live-attach-unqualified"
         || value["target"]
             != json!({"pid":expected.pid,"start_time_ticks":expected.start_time_ticks})
@@ -113,7 +113,7 @@ fn valid_supervisor_observation(
                 return true;
             }
             let quality = item.get("quality").and_then(Value::as_str);
-            item.len() == 3
+            item.len() == if value["schema_version"] == 2 { 4 } else { 3 }
                 && item.get("status") == Some(&json!("observed"))
                 && item
                     .get("markers")
@@ -154,6 +154,41 @@ fn valid_supervisor_observation(
                         }) && (quality == Some("unavailable-recorded-loss")
                             || validator.finish().is_ok())
                     })
+                && (value["schema_version"] == 1
+                    || item
+                        .get("events")
+                        .and_then(Value::as_array)
+                        .is_some_and(|events| {
+                            if events.len()
+                                > crate::measurements::replay_marker::MAX_HOOK_OBSERVATIONS
+                            {
+                                return false;
+                            }
+                            let mut sequences = std::collections::BTreeSet::new();
+                            if let Some(markers) = item.get("markers").and_then(Value::as_array) {
+                                for marker in markers {
+                                    let Some(sequence) = marker["sequence"].as_u64() else {
+                                        return false;
+                                    };
+                                    if !sequences.insert(sequence) {
+                                        return false;
+                                    }
+                                }
+                            }
+                            let mut previous = 0;
+                            events.iter().all(|value| {
+                                serde_json::from_value::<
+                                    crate::measurements::replay_marker::HookObservation,
+                                >(value.clone())
+                                .is_ok_and(|event| {
+                                    let valid = event.valid()
+                                        && event.sequence > previous
+                                        && sequences.insert(event.sequence);
+                                    previous = event.sequence;
+                                    valid
+                                })
+                            })
+                        }))
                 && quality.is_some_and(|quality| {
                     matches!(
                         quality,
@@ -3201,6 +3236,7 @@ mod tests {
             .observation
             .as_ref()
             .expect("settled supervisor must hand off its bounded observation");
+        assert_eq!(observations["schema_version"], 2);
         for name in ["apparmor", "landlock"] {
             assert_eq!(
                 observations["collectors"][name]["status"], "observed",
@@ -3218,6 +3254,15 @@ mod tests {
             assert_eq!(markers[1]["phase"], 2);
             assert_eq!(markers[0]["ordinal"], 0);
             assert_eq!(markers[1]["ordinal"], 0);
+            let events = observations["collectors"][name]["events"]
+                .as_array()
+                .unwrap();
+            assert!(!events.is_empty(), "{name} must hand off hook observations");
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.as_object().unwrap().len() == 8)
+            );
         }
         controller.finish(Duration::from_secs(15)).unwrap();
 
@@ -3417,6 +3462,26 @@ mod tests {
         assert!(!super::valid_supervisor_observation(&observation, target));
         observation["collectors"]["apparmor"]["quality"] = serde_json::json!("not-recorded");
         observation["collectors"]["apparmor"]["markers"] = serde_json::json!([begin]);
+        assert!(!super::valid_supervisor_observation(&observation, target));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_hook_projection_rejects_bad_sequences_and_private_fields() {
+        let target = crate::measurements::ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let event = serde_json::json!({"sequence":6,"pid":42,"tid":42,"generation":10,"leader_generation":10,"hook_id":1,"entry_ns":11,"exit_ns":12});
+        let mut observation = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified","target":{"pid":42,"start_time_ticks":100},"collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach","markers":[],"events":[event.clone()]},"landlock":{"status":"unavailable"}}});
+        assert!(super::valid_supervisor_observation(&observation, target));
+        observation["collectors"]["apparmor"]["events"][0]["path"] = serde_json::json!("secret");
+        assert!(!super::valid_supervisor_observation(&observation, target));
+        observation["collectors"]["apparmor"]["events"] =
+            serde_json::json!([event.clone(), event.clone()]);
+        assert!(!super::valid_supervisor_observation(&observation, target));
+        observation["collectors"]["apparmor"]["events"] = serde_json::json!([event]);
+        observation["collectors"]["apparmor"]["events"][0]["generation"] = serde_json::json!(0);
         assert!(!super::valid_supervisor_observation(&observation, target));
     }
 

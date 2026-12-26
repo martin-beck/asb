@@ -19,6 +19,13 @@ stopped capture handles. Each collector is independently unavailable if its
 producer or decoder did not settle. The transfer is optional and its scope is
 always `live-attach-unqualified`; observations do not prove complete coverage,
 turn membership, or causality. No raw collector records are transferred.
+Version 2 additionally projects bounded, path-free hook sequence, task
+generation, hook ID and entry/exit timestamps from the same captured streams.
+Missing generations, more than 65,536 hook observations, or a projected
+collector payload over 3 MiB make the affected collector unavailable; no
+truncated prefix is presented as complete. Ring loss and live-attach limitations
+remain explicit. This projection does not supply broker authentication,
+complete task ancestry or causal attribution.
 
 An internal per-producer observation is available only after the capture pump
 has flushed and joined, the process guardian has confirmed quiescence, and

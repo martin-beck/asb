@@ -16,6 +16,72 @@ pub(crate) struct Marker {
     pub tid: u32,
 }
 
+/// Bounded, path-free hook observation from the same collector stream.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HookObservation {
+    pub sequence: u64,
+    pub pid: u32,
+    pub tid: u32,
+    pub generation: u64,
+    pub leader_generation: u64,
+    pub hook_id: u16,
+    pub entry_ns: u64,
+    pub exit_ns: u64,
+}
+
+pub(crate) const MAX_HOOK_OBSERVATIONS: usize = 65_536;
+
+impl HookObservation {
+    pub(crate) fn valid(&self) -> bool {
+        self.sequence != 0
+            && self.pid != 0
+            && self.tid != 0
+            && self.generation != 0
+            && self.leader_generation != 0
+            && (self.pid != self.tid || self.generation == self.leader_generation)
+            && self.entry_ns != 0
+            && self.entry_ns <= self.exit_ns
+    }
+}
+
+pub(crate) fn retain_hook(
+    events: &mut Vec<HookObservation>,
+    observation: HookObservation,
+) -> Result<(), String> {
+    if events.len() >= MAX_HOOK_OBSERVATIONS {
+        return Err("supervisor hook observation limit exceeded".into());
+    }
+    if !observation.valid() {
+        return Err("invalid supervisor hook observation".into());
+    }
+    events.push(observation);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn hook_projection_rejects_invalid_and_overflow_without_partial_append() {
+    let event = HookObservation {
+        sequence: 1,
+        pid: 1,
+        tid: 1,
+        generation: 2,
+        leader_generation: 2,
+        hook_id: 1,
+        entry_ns: 3,
+        exit_ns: 4,
+    };
+    let mut invalid = event.clone();
+    invalid.leader_generation = 3;
+    let mut observations = Vec::new();
+    assert!(retain_hook(&mut observations, invalid).is_err());
+    assert!(observations.is_empty());
+    observations.resize(MAX_HOOK_OBSERVATIONS, event.clone());
+    assert!(retain_hook(&mut observations, event).is_err());
+    assert_eq!(observations.len(), MAX_HOOK_OBSERVATIONS);
+}
+
 #[derive(Eq, PartialEq)]
 struct PairIdentity {
     ordinal: u64,

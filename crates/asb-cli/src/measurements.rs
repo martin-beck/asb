@@ -931,6 +931,20 @@ mod lifecycle_fault_tests;
 #[path = "../tests/unit/collector_custody.rs"]
 mod collector_custody_tests;
 
+#[cfg(target_os = "linux")]
+fn bounded_supervisor_collector_observation(
+    value: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    const MAX_COLLECTOR_BYTES: usize = 3 * 1024 * 1024;
+    let size = serde_json::to_vec(&value)
+        .map_err(|error| format!("cannot serialize supervisor observation: {error}"))?
+        .len();
+    if size > MAX_COLLECTOR_BYTES {
+        return Err("supervisor collector observation byte limit exceeded".into());
+    }
+    Ok(value)
+}
+
 impl Session {
     /// Detect a failed capture while the measured workload is still running.
     /// Polling leaves the producer's terminal receipt in place for settlement.
@@ -1862,7 +1876,7 @@ impl Session {
         }
     }
 
-    /// Project only validated markers from the exact stopped capture handles.
+    /// Project only validated markers and hooks from the exact stopped capture handles.
     /// This does not establish complete capture or semantic turn ownership.
     #[cfg(target_os = "linux")]
     pub(crate) fn supervisor_marker_observations(
@@ -1888,7 +1902,7 @@ impl Session {
                 }
                 let capture = &mut item.collector.captures[0];
                 capture.freeze()?;
-                let (markers, status) = match name {
+                let (markers, events, status) = match name {
                     "apparmor" => collectors::adapters::apparmor::supervisor_marker_observations(capture.reader()?, target)?,
                     "landlock" => collectors::adapters::landlock::implementation::supervisor_marker_observations(capture.reader()?, target)?,
                     _ => unreachable!(),
@@ -1897,14 +1911,16 @@ impl Session {
                     return Err("supervisor marker observation limit exceeded".into());
                 }
                 capture.verify_stopped()?;
-                Ok(serde_json::json!({"status":"observed", "quality":status, "markers":markers}))
+                bounded_supervisor_collector_observation(serde_json::json!({
+                    "status":"observed", "quality":status, "markers":markers, "events":events
+                }))
             })();
             results.insert(
                 name.into(),
                 result.unwrap_or_else(|_| serde_json::json!({"status":"unavailable"})),
             );
         }
-        serde_json::json!({"schema_version":1,"scope":"live-attach-unqualified","target":target,"collectors":results})
+        serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified","target":target,"collectors":results})
     }
 
     /// Settle collectors without creating benchmark or agent-turn records.
@@ -2775,6 +2791,17 @@ fn clock_ticks_per_second() -> Option<u64> {
 }
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_collector_projection_enforces_byte_budget() {
+        let small = serde_json::json!({"events": []});
+        assert_eq!(
+            super::bounded_supervisor_collector_observation(small.clone()),
+            Ok(small)
+        );
+        let oversized = serde_json::json!({"events": "x".repeat(3 * 1024 * 1024)});
+        assert!(super::bounded_supervisor_collector_observation(oversized).is_err());
+    }
     use super::*;
 
     #[cfg(target_os = "linux")]
