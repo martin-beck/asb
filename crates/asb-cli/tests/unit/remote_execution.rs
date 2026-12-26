@@ -214,6 +214,7 @@ closed()
             completed_grade: None,
             settlement: None,
             artifacts: self.0.join("attempt"),
+            supervisor_diagnostic_writer: None,
             #[cfg(target_os = "linux")]
             supervisor_collector: None,
         }
@@ -665,6 +666,12 @@ fn malformed_optional_supervisor_event_does_not_abort_execution() {
             )
             .is_ok()
     );
+    session
+        .supervisor_diagnostic_writer
+        .take()
+        .unwrap()
+        .join()
+        .unwrap();
     let diagnostic: Value = serde_json::from_slice(
         &fs::read(
             session
@@ -724,9 +731,73 @@ fn optional_supervisor_diagnostic_write_failure_does_not_abort() {
     );
 }
 
+#[test]
+fn contended_optional_diagnostic_does_not_delay_or_abort_execution() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(
+        &[
+            json!({"event":"snapshot_supervisor","token":5}),
+            completed(),
+        ],
+        "stopped-preserved",
+    );
+    fs::create_dir_all(&session.artifacts).unwrap();
+    let name = "supervisor-collector-settlement.json";
+    let key = format!("{:x}", Sha256::digest(name.as_bytes()));
+    let lock = crate::output_lock::OutputLock::acquire(
+        &session.artifacts.join(format!(".asb-evidence-{key}.lock")),
+        "fixture publisher owns this destination",
+    )
+    .unwrap();
+    let config = configuration();
+    let project = crate::project::ProjectConfig::default();
+    let connection = connection();
+    let mut context = ExecutionContext {
+        observation_key: None,
+        launch: None,
+        collector_ready: None,
+        config: &config,
+        connection: Some(&connection),
+        project_root: &fixture.0,
+        project_config: &project,
+        replay: false,
+        max_steps: None,
+        tape_cassette: None,
+        tool_replay: false,
+        ignore_tool_mismatch: false,
+        ignore_mcp_mismatch: false,
+        tool_tape_cassette: None,
+        mcp_mode: None,
+        mcp_tape_cassette: None,
+        measurements: None,
+        show_output: false,
+        progress: None,
+    };
+    let started = Instant::now();
+    assert!(
+        session
+            .run_prepared(
+                &mut context,
+                &mut Vec::new(),
+                &connection,
+                fixture.prepared()
+            )
+            .is_ok()
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    drop(lock);
+    session
+        .supervisor_diagnostic_writer
+        .take()
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(session.artifacts.join(name).is_file());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn optional_supervisor_stops_before_blocking_cleanup_callbacks() {
+fn optional_supervisor_stops_after_notifying_launch_peers() {
     use std::cell::Cell;
     struct SlowBoundary<'a> {
         artifacts: &'a Path,
@@ -737,17 +808,7 @@ fn optional_supervisor_stops_before_blocking_cleanup_callbacks() {
             Ok(())
         }
         fn abort(&self) {
-            let receipt: Value = serde_json::from_slice(
-                &fs::read(self.artifacts.join("supervisor-collector-settlement.json")).unwrap(),
-            )
-            .unwrap();
-            assert!(
-                receipt["status"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("unavailable-")
-                    || receipt["status"] == "settled-unqualified"
-            );
+            assert!(self.artifacts.is_dir());
             self.observed.set(true);
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -1600,6 +1661,12 @@ fn protocol_errors_preserve_original_reason_and_cancel_instead_of_grading() {
         #[cfg(target_os = "linux")]
         {
             assert!(session.supervisor_collector.is_none());
+            session
+                .supervisor_diagnostic_writer
+                .take()
+                .unwrap()
+                .join()
+                .unwrap();
             let receipt: Value = serde_json::from_slice(
                 &fs::read(
                     session

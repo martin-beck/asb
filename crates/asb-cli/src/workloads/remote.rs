@@ -1232,6 +1232,7 @@ struct Session {
     completed_grade: Option<CompletedGrade>,
     settlement: Option<ResourceSettlement>,
     artifacts: PathBuf,
+    supervisor_diagnostic_writer: Option<std::thread::JoinHandle<()>>,
     #[cfg(target_os = "linux")]
     supervisor_collector: Option<SupervisorCollector>,
 }
@@ -1574,6 +1575,7 @@ fn launch_inner(
         completed_grade: None,
         settlement: None,
         artifacts,
+        supervisor_diagnostic_writer: None,
         #[cfg(target_os = "linux")]
         supervisor_collector: None,
     }))
@@ -1649,13 +1651,24 @@ fn valid_material_digest(digest: &str) -> bool {
 }
 
 impl Session {
-    fn supervisor_diagnostic(&self, status: &str) {
-        if crate::measurements::write_json(
-            &self.artifacts.join("supervisor-collector-settlement.json"),
-            &json!({"schema_version":1,"status":status,"scope":"live-attach-unqualified","causal_attribution":false}),
-        ).is_err() {
-            eprintln!("asb: optional supervisor collector diagnostic is unavailable");
+    fn supervisor_diagnostic(&mut self, status: &'static str) {
+        if self
+            .supervisor_diagnostic_writer
+            .as_ref()
+            .is_some_and(|writer| !writer.is_finished())
+        {
+            return;
         }
+        self.supervisor_diagnostic_writer.take();
+        let path = self.artifacts.join("supervisor-collector-settlement.json");
+        self.supervisor_diagnostic_writer = std::thread::Builder::new()
+            .name("asb-supervisor-diagnostic".into())
+            .spawn(move || {
+                let _ = crate::measurements::write_json(
+                    &path,
+                    &json!({"schema_version":1,"status":status,"scope":"live-attach-unqualified","causal_attribution":false}),
+                );
+            }).ok();
     }
 
     #[cfg(target_os = "linux")]
@@ -2393,7 +2406,8 @@ impl Session {
         context: &mut ExecutionContext<'_>,
         mut result: Result<ExecutionResult, String>,
     ) -> Result<ExecutionResult, String> {
-        if result.is_err() {
+        if let Err(error) = &result {
+            abort_launch_boundaries(context, error);
             self.controller.request_cancel();
             #[cfg(target_os = "linux")]
             self.settle_supervisor_collector(Instant::now());
@@ -2401,9 +2415,6 @@ impl Session {
         #[cfg(target_os = "linux")]
         if result.is_ok() {
             self.settle_supervisor_collector(Instant::now() + SUPERVISOR_SETTLEMENT_BUDGET);
-        }
-        if let Err(error) = &result {
-            abort_launch_boundaries(context, error);
         }
         if result.is_err() && self.preparation_active {
             self.preparation_active = false;
@@ -4167,6 +4178,7 @@ sys.stdout.write(result['project_configuration'])
             completed_grade: None,
             settlement: None,
             artifacts: "retained-attempt".into(),
+            supervisor_diagnostic_writer: None,
             #[cfg(target_os = "linux")]
             supervisor_collector: None,
         }
