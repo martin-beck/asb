@@ -1401,6 +1401,24 @@ pub(crate) fn launch_with_cpu_allocation(
     launch_inner(tool_id, helper, operation, workload, dataset, context, true)
 }
 
+#[cfg(target_os = "linux")]
+fn optional_marker_transport(
+    enabled: bool,
+    pair: impl FnOnce() -> std::io::Result<(
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    )>,
+) -> (
+    Option<std::os::unix::net::UnixStream>,
+    Option<std::os::unix::net::UnixStream>,
+) {
+    if enabled && let Ok((parent, child)) = pair() {
+        (Some(parent), Some(child))
+    } else {
+        (None, None)
+    }
+}
+
 #[allow(unsafe_code)] // Only the private socket's close-on-exec flag changes in the child.
 fn launch_inner(
     tool_id: &str,
@@ -1562,30 +1580,31 @@ fn launch_inner(
     crate::project::apply_network_proxy(&mut command, project_root)
         .map_err(|error| error.to_string())?;
     #[cfg(target_os = "linux")]
-    let (marker_transport, marker_child) = if snapshot
-        && context.native_snapshot_replay
-        && std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-    {
+    let (marker_transport, marker_child) = optional_marker_transport(
+        snapshot
+            && context.native_snapshot_replay
+            && std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+        std::os::unix::net::UnixStream::pair,
+    );
+    #[cfg(target_os = "linux")]
+    if let Some(child) = marker_child.as_ref() {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
-        let (parent, child) =
-            std::os::unix::net::UnixStream::pair().map_err(|error| error.to_string())?;
         let fd = child.as_raw_fd();
         command.env(crate::process_gate::CONTROLLER_MARKER_FD, fd.to_string());
         unsafe {
             command.pre_exec(move || {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                    return Err(std::io::Error::last_os_error());
+                if flags >= 0 {
+                    // This is optional diagnostics. If inheritance fails, the
+                    // child sees a closed descriptor and continues without it.
+                    let _ = libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
                 }
                 Ok(())
             });
         }
-        (Some(parent), Some(child))
-    } else {
-        (None, None)
-    };
+    }
     let mut controller = Controller::spawn(&mut command)?;
     #[cfg(target_os = "linux")]
     drop(marker_child);
@@ -2827,6 +2846,25 @@ mod execution_tests;
 #[cfg(test)]
 mod tests {
     use crate::workloads::session::LaunchReadiness;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn optional_marker_socket_failure_does_not_block_replay() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let called = AtomicBool::new(false);
+        let pair = super::optional_marker_transport(false, || {
+            called.store(true, Ordering::Relaxed);
+            Err(std::io::Error::other("unexpected call"))
+        });
+        assert!(pair.0.is_none() && pair.1.is_none());
+        assert!(!called.load(Ordering::Relaxed));
+        let pair = super::optional_marker_transport(true, || {
+            Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+        });
+        assert!(pair.0.is_none() && pair.1.is_none());
+        let pair = super::optional_marker_transport(true, std::os::unix::net::UnixStream::pair);
+        assert!(pair.0.is_some() && pair.1.is_some());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

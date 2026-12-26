@@ -177,6 +177,43 @@ fn workload_guardian_releases_private_marker_socket_after_principal_exit() {
     scope.wait_finished();
 }
 
+#[test]
+#[allow(unsafe_code)] // Only this fixture's owned socket changes inheritance.
+fn workload_guardian_ignores_marker_socket_lost_before_exec() {
+    use std::os::fd::AsRawFd;
+    let scope = test_support::Scope::new();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let script = "import os; assert 'ASB_CONTROLLER_MARKER_FD' not in os.environ; print('ready')";
+    let (mut command, route) = command(&binary, "/usr/bin/python3", &["-c".into(), script.into()]);
+    let (_parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+    // Rust sockets are CLOEXEC, modelling a failed optional F_SETFD setup.
+    command.env(
+        crate::process_gate::CONTROLLER_MARKER_FD,
+        child.as_raw_fd().to_string(),
+    );
+    let mut gate = Admission::with_workload_controller(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    drop(child);
+    gate.resume().unwrap();
+    assert!(gate.wait().unwrap().success());
+    let mut output = String::new();
+    gate.take_stdout()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert_eq!(output, "ready\n");
+    drop(gate);
+    scope.wait_finished();
+}
+
 fn fixture_pidfd(pid: u32) -> std::fs::File {
     use std::os::fd::FromRawFd;
 

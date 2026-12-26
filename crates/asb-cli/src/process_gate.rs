@@ -493,14 +493,45 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
             command.env_remove("ASB_GATE_SEPARATE_PRINCIPAL_GROUP");
             command.process_group(0);
         }
+        let mut marker_channel = None;
+        if workload_cleanup && let Some(value) = std::env::var_os(CONTROLLER_MARKER_FD) {
+            let fd = value.to_string_lossy().parse::<i32>().unwrap_or(-1);
+            let mut socket_type = 0;
+            let mut socket_type_len = std::mem::size_of::<i32>() as libc::socklen_t;
+            let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut peer_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            if fd < 3
+                || unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_TYPE,
+                        (&mut socket_type as *mut i32).cast(),
+                        &mut socket_type_len,
+                    )
+                } != 0
+                || socket_type != libc::SOCK_STREAM
+                || unsafe {
+                    libc::getpeername(
+                        fd,
+                        (&mut peer as *mut libc::sockaddr_storage).cast(),
+                        &mut peer_len,
+                    )
+                } != 0
+                || peer.ss_family != libc::AF_UNIX as libc::sa_family_t
+            {
+                command.env_remove(CONTROLLER_MARKER_FD);
+            } else {
+                marker_channel = Some(fd);
+            }
+        }
         let trace_ready = trace
             .is_some()
             .then(|| prepare_trace_readiness(&mut command))
             .transpose()?;
         let mut child = command.spawn()?;
-        if workload_cleanup && let Some(value) = std::env::var_os(CONTROLLER_MARKER_FD) {
-            let fd = value.to_string_lossy().parse::<i32>().unwrap_or(-1);
-            if fd >= 3 {
+        if workload_cleanup {
+            if let Some(fd) = marker_channel {
                 unsafe { libc::close(fd) };
             }
             unsafe { std::env::remove_var(CONTROLLER_MARKER_FD) };
