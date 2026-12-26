@@ -447,7 +447,9 @@ impl CollectorAdapter for LandlockCoreCollector {
         true
     }
     fn prioritizes_artifact(&self, name: &str) -> bool {
-        name.starts_with("landlock.") || name.ends_with("landlock-analysis.json")
+        name.starts_with("landlock.")
+            || name.ends_with("landlock-analysis.json")
+            || name.ends_with("landlock-session-temporal.json")
     }
     fn display_artifact(&self, name: &str) -> Option<ArtifactDisplay> {
         name.ends_with("landlock-analysis.json")
@@ -717,6 +719,65 @@ impl CollectorAdapter for LandlockCoreCollector {
     }
     fn supports_phase_enriched_turn_attribution(&self) -> bool {
         false
+    }
+    fn publish_session_temporal_observations(
+        &self,
+        session: &mut measurements::Session,
+        boundaries: &turns::Boundaries,
+        sessions: Option<&turns::SessionTimeline>,
+        publication: &str,
+    ) -> Result<(), String> {
+        if !session.state::<CoreState>().borrow().enabled {
+            return Ok(());
+        }
+        let state = session.state::<CoreState>();
+        let state = state.borrow();
+        let sessions = sessions.ok_or("session timeline unavailable")?;
+        let clock =
+            turns::qualified_turn_clock(state.clock.as_ref(), boundaries.kernel_monotonic_clock())
+                .ok_or("session temporal clock unavailable")?;
+        let capture = state
+            .capture
+            .as_ref()
+            .ok_or("Landlock raw capture unavailable")?;
+        let mut counter =
+            measurements::turn_attribution::SessionCounter::new(boundaries, sessions)?;
+        let mut observed = 0u64;
+        let summary = core_protocol::visit_with_losses(
+            std::io::BufReader::new(capture.reader()?),
+            state.attach,
+            |event| {
+                counter.observe(
+                    clock.normalize(event.entry_ns),
+                    clock.normalize(event.exit_ns),
+                );
+                observed += 1;
+                Ok(())
+            },
+        )?;
+        capture.verify_stopped()?;
+        if state.capture_summary.as_ref() != Some(&summary)
+            || observed != summary.event_count as u64
+        {
+            return Err("Landlock capture changed during session observation".into());
+        }
+        let mut document = counter.document("landlock");
+        document["publication"] = serde_json::json!(publication);
+        document["capture_quality"] = serde_json::json!({
+            "admission_precedes_execution":state.attached && !state.attach,
+            "live_attach":state.attach,
+            "ring_buffer_drops":summary.integrity.ring_buffer_drops,
+            "correlation_overflows":summary.integrity.correlation_overflows,
+            "unmatched_entries":summary.integrity.unmatched_entries,
+            "lifecycle_gaps":summary.integrity.lifecycle_gaps,
+            "reader_truncations":summary.integrity.reader_truncations,
+            "lifecycle_reconciliation":summary.lifecycle_reconciliation,
+            "reader_drained":false
+        });
+        measurements::write_json(
+            &session.dir.join("landlock-session-temporal.json"),
+            &document,
+        )
     }
     fn publish_streamed_turn_events(
         &self,

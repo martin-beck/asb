@@ -381,6 +381,48 @@ pub(super) fn validate_external_svg(path: &Path, artifact: &str) -> Result<(), E
 mod tests {
     use super::*;
 
+    #[test]
+    fn optional_session_temporal_evidence_never_blocks_historical_comparison() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-optional-session-")
+                .unwrap();
+        let load = || {
+            load_collectors(&root, true, &mut BTreeMap::new())
+                .unwrap()
+                .3
+        };
+        assert!(!load().contains_key("apparmor-session-temporal"));
+        let path = root.join("apparmor-session-temporal.json");
+        fs::write(&path, b"{invalid").unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        fs::write(&path, br#"{"schema_version":1,"status":"unavailable"}"#).unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        fs::write(
+            &path,
+            br#"{"schema_version":1,"status":"temporal-observation","publication":"old"}"#,
+        )
+        .unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        fs::write(
+            root.join("turn-measurements.json"),
+            br#"{"session_temporal_publication":"new"}"#,
+        )
+        .unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        fs::write(
+            &path,
+            br#"{"schema_version":1,"status":"temporal-observation","publication":"new"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load()["apparmor-session-temporal"]["status"],
+            "temporal-observation"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn shared_evidence_snapshots_reject_symlinks_and_oversized_targets() {
@@ -1987,6 +2029,22 @@ pub(super) fn load_collectors_with_hook(
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or("collector");
+        if matches!(
+            name,
+            "apparmor-session-temporal" | "landlock-session-temporal"
+        ) {
+            let value = read_text_limit_with_policy(
+                &file,
+                "optional session temporal evidence",
+                1024 * 1024,
+                true,
+            )
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or_else(|| serde_json::json!({"schema_version":1,"status":"unavailable"}));
+            documents.insert(name.to_owned(), value);
+            continue;
+        }
         let collector = if matches!(
             name,
             "agent-turns"
@@ -2103,6 +2161,20 @@ pub(super) fn load_collectors_with_hook(
         }
     }
     after_load();
+    let publication = documents
+        .get("turn-measurements")
+        .and_then(|value| value.get("session_temporal_publication"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .map(str::to_owned);
+    for name in ["apparmor-session-temporal", "landlock-session-temporal"] {
+        if let Some(value) = documents.get_mut(name)
+            && (publication.is_none()
+                || value.get("publication").and_then(Value::as_str) != publication.as_deref())
+        {
+            *value = serde_json::json!({"schema_version":1,"status":"unavailable"});
+        }
+    }
     validate_recorded_semantic_operations(&mut documents)?;
     let mut apparmor_details_verified = false;
     if let Some(collector) = pending_apparmor_analysis

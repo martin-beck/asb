@@ -215,7 +215,12 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
             Ok(boundaries) if artifacts.operations.is_empty() => artifacts
                 .errors
                 .push("Pi completed turn boundaries without semantic operation evidence".into()),
-            Ok(boundaries) => artifacts.turns = Some(boundaries),
+            Ok(boundaries) => {
+                artifacts.sessions = Some(crate::measurements::turns::SessionTimeline::pi_root(
+                    &boundaries,
+                ));
+                artifacts.turns = Some(boundaries);
+            }
             Err(error) => artifacts.errors.push(error),
         }
     }

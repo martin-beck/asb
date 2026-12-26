@@ -2154,6 +2154,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 None,
             ));
         }
+        html.push_str(&render_session_temporal_summaries(&row.collector_documents));
         html.push_str(&render_apparmor_section(
             apparmor,
             typed_apparmor,
@@ -2260,6 +2261,158 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
     }
     html.push_str("</main></body></html>");
     fs::write(stage.join("landlock-analysis-report.html"), html).map_err(crate::io_error)
+}
+
+fn render_session_temporal_summaries(documents: &BTreeMap<String, Value>) -> String {
+    let mut html = String::new();
+    for (name, collector, label) in [
+        ("apparmor-session-temporal", "apparmor", "AppArmor"),
+        ("landlock-session-temporal", "landlock", "Landlock"),
+    ] {
+        let Some(document) = documents.get(name) else {
+            continue;
+        };
+        if document["status"] == "unavailable" {
+            html.push_str(&format!(
+                "<p>{label} observed session timing unavailable.</p>"
+            ));
+            continue;
+        }
+        let Some(summary) = session_temporal_summary(document, collector) else {
+            html.push_str(&format!(
+                "<p>{label} observed session timing unavailable: invalid recorded summary.</p>"
+            ));
+            continue;
+        };
+        html.push_str(&format!(
+            "<details><summary>{label} observed session timing (recorded, unverified)</summary><p>Time-window matches do not establish causal ownership or complete session or capture coverage. The recorded summary has not been independently reconciled against the source stream.</p>{summary}</details>"
+        ));
+    }
+    html
+}
+
+fn session_temporal_summary(document: &Value, collector: &str) -> Option<String> {
+    if document.get("schema_version")?.as_u64()? != 1
+        || document.get("collector")?.as_str()? != collector
+        || document.get("status")?.as_str()? != "temporal-observation"
+    {
+        return None;
+    }
+    let observed = document.get("observed")?.as_u64()?;
+    let outside = document.get("outside_observed_windows")?.as_u64()?;
+    let boundary = document.get("boundary")?.as_u64()?;
+    let overlapping = document.get("overlapping_windows")?.as_u64()?;
+    let invalid = document.get("invalid_clock_or_interval")?.as_u64()?;
+    let turns = document.get("by_session_turn")?.as_array()?;
+    if turns.len() > 4096 {
+        return None;
+    }
+    let mut total = outside
+        .checked_add(boundary)?
+        .checked_add(overlapping)?
+        .checked_add(invalid)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rows = String::new();
+    for turn in turns {
+        let session = turn.get("session")?.as_u64()?;
+        let index = turn.get("turn")?.as_u64()?;
+        let events = turn.get("events")?.as_u64()?;
+        if session == 0 || index == 0 || events == 0 || !seen.insert((session, index)) {
+            return None;
+        }
+        total = total.checked_add(events)?;
+        rows.push_str(&format!(
+            "<tr><td>{session}</td><td>{index}</td><td>{events}</td></tr>"
+        ));
+    }
+    if total != observed {
+        return None;
+    }
+    let quality = session_temporal_quality(document.get("capture_quality"), collector);
+    Some(format!(
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p>{quality}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+    ))
+}
+
+fn session_temporal_quality(quality: Option<&Value>, collector: &str) -> String {
+    let Some(quality) = quality.and_then(Value::as_object) else {
+        return "<p>Capture quality: unknown.</p>".into();
+    };
+    let bool_label = |key| match quality.get(key).and_then(Value::as_bool) {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let mut result = format!(
+        "<p>Capture quality: live attach {}; admission before execution {}; reader drained {}.",
+        bool_label("live_attach"),
+        bool_label("admission_precedes_execution"),
+        bool_label("reader_drained")
+    );
+    if collector == "apparmor" {
+        let losses = quality
+            .get("transport_losses")
+            .and_then(Value::as_array)
+            .filter(|values| values.len() == 5)
+            .and_then(|values| values.iter().map(Value::as_u64).collect::<Option<Vec<_>>>());
+        match losses {
+            Some(values) => result.push_str(&format!(
+                " Transport loss counters: {}.",
+                values
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            None => result.push_str(" Transport loss counters: unknown."),
+        }
+        let lifecycle = quality
+            .get("lifecycle_consistency")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                matches!(
+                    *value,
+                    "unavailable-legacy"
+                        | "unavailable-live-attach"
+                        | "no-contradiction-observed"
+                        | "contradictory-observations"
+                        | "unavailable-order-ambiguity"
+                        | "unavailable-identity-bound"
+                )
+            })
+            .unwrap_or("unknown");
+        result.push_str(&format!(" Lifecycle consistency: {lifecycle}."));
+    } else {
+        for (key, label) in [
+            ("ring_buffer_drops", "ring buffer drops"),
+            ("correlation_overflows", "correlation overflows"),
+            ("unmatched_entries", "unmatched entries"),
+            ("lifecycle_gaps", "lifecycle gaps"),
+            ("reader_truncations", "reader truncations"),
+        ] {
+            let value = quality
+                .get(key)
+                .and_then(Value::as_u64)
+                .map_or_else(|| "unknown".into(), |value| value.to_string());
+            result.push_str(&format!(" {label}: {value}."));
+        }
+        let lifecycle = quality
+            .get("lifecycle_reconciliation")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                matches!(
+                    *value,
+                    "no-contradiction-observed"
+                        | "unqualified-live-attach"
+                        | "unavailable-identity-limit"
+                        | "unavailable-recorded-loss"
+                )
+            })
+            .unwrap_or("unknown");
+        result.push_str(&format!(" Lifecycle reconciliation: {lifecycle}."));
+    }
+    result.push_str("</p>");
+    result
 }
 
 fn render_landlock_event_attribution(
@@ -3750,6 +3903,55 @@ fn write_histogram_svg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_temporal_report_is_bounded_and_unverified() {
+        let valid = serde_json::json!({
+            "schema_version":1,"collector":"apparmor","status":"temporal-observation",
+            "observed":5,"by_session_turn":[{"session":1,"turn":2,"events":2}],
+            "outside_observed_windows":1,"boundary":1,"overlapping_windows":1,
+            "invalid_clock_or_interval":0,"untrusted":"<script>private</script>"
+        });
+        let documents = BTreeMap::from([("apparmor-session-temporal".to_owned(), valid.clone())]);
+        let html = render_session_temporal_summaries(&documents);
+        assert!(html.contains("AppArmor observed session timing (recorded, unverified)"));
+        assert!(html.contains("<td>1</td><td>2</td><td>2</td>"));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("private"));
+        assert!(html.contains("do not establish causal ownership"));
+        assert!(render_session_temporal_summaries(&BTreeMap::new()).is_empty());
+        let mut malformed = valid.clone();
+        malformed["observed"] = 6.into();
+        assert!(session_temporal_summary(&malformed, "apparmor").is_none());
+        malformed = valid.clone();
+        malformed["by_session_turn"] = serde_json::json!([
+            {"session":1,"turn":2,"events":1}, {"session":1,"turn":2,"events":1}
+        ]);
+        assert!(session_temporal_summary(&malformed, "apparmor").is_none());
+        assert!(session_temporal_summary(&valid, "landlock").is_none());
+        let mut quality = valid.clone();
+        quality["capture_quality"] = serde_json::json!({"live_attach":true,
+            "admission_precedes_execution":false,"reader_drained":false,
+            "transport_losses":[1,2,3,4,5],"lifecycle_consistency":"unavailable-live-attach"});
+        let summary = session_temporal_summary(&quality, "apparmor").unwrap();
+        assert!(summary.contains("live attach yes"));
+        assert!(summary.contains("Transport loss counters: 1, 2, 3, 4, 5"));
+        assert!(summary.contains("Lifecycle consistency: unavailable-live-attach"));
+        quality["capture_quality"]["lifecycle_consistency"] = "<script>private</script>".into();
+        assert!(
+            session_temporal_summary(&quality, "apparmor")
+                .unwrap()
+                .contains("Lifecycle consistency: unknown")
+        );
+        quality["collector"] = "landlock".into();
+        quality["capture_quality"] = serde_json::json!({"ring_buffer_drops":7,"reader_truncations":1,
+            "lifecycle_reconciliation":"unavailable-recorded-loss"});
+        let summary = session_temporal_summary(&quality, "landlock").unwrap();
+        assert!(summary.contains("ring buffer drops: 7"));
+        assert!(summary.contains("correlation overflows: unknown"));
+        assert!(summary.contains("reader truncations: 1"));
+        assert!(summary.contains("Lifecycle reconciliation: unavailable-recorded-loss"));
+    }
 
     #[test]
     fn final_lifecycle_report_preserves_unknowns_and_legacy_evidence() {

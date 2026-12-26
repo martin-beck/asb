@@ -245,6 +245,8 @@ struct State {
     caller_profile_label: Option<String>,
     attach: bool,
     attach_integrity_losses: Option<[u64; 5]>,
+    temporal_losses: Option<[u64; 5]>,
+    temporal_lifecycle: Option<&'static str>,
     root_clock: Option<turns::KernelMonotonicClock>,
     turn_clock: Option<turns::KernelMonotonicClock>,
     events: Vec<protocol::Event>,
@@ -756,7 +758,9 @@ impl CollectorAdapter for AppArmorCollector {
         true
     }
     fn prioritizes_artifact(&self, name: &str) -> bool {
-        name.starts_with("apparmor.") || name.ends_with("apparmor-analysis.json")
+        name.starts_with("apparmor.")
+            || name.ends_with("apparmor-analysis.json")
+            || name.ends_with("apparmor-session-temporal.json")
     }
     fn display_artifact(&self, name: &str) -> Option<ArtifactDisplay> {
         name.ends_with("apparmor-analysis.json")
@@ -917,6 +921,8 @@ impl CollectorAdapter for AppArmorCollector {
         if state.attach && stream.losses.iter().any(|count| *count != 0) {
             state.attach_integrity_losses = Some(stream.losses);
         }
+        state.temporal_losses = Some(stream.losses);
+        state.temporal_lifecycle = Some(stream.lifecycle.label());
         if !state.attached || state.root_clock.is_none() || !state.profile_verified {
             return Err("AppArmor admission, reference clock, or running complain-mode profile was not established".into());
         }
@@ -1077,6 +1083,8 @@ impl CollectorAdapter for AppArmorCollector {
             state.forks.clear();
             state.turn_counts.clear();
             state.timing_partition = None;
+            state.temporal_losses = None;
+            state.temporal_lifecycle = None;
             state.audit_events = 0;
             state.detail_manifest = None;
             state.detail_attribution = None;
@@ -1109,6 +1117,57 @@ impl CollectorAdapter for AppArmorCollector {
     }
     fn supports_phase_enriched_turn_attribution(&self) -> bool {
         false
+    }
+    fn publish_session_temporal_observations(
+        &self,
+        session: &mut measurements::Session,
+        boundaries: &turns::Boundaries,
+        sessions: Option<&turns::SessionTimeline>,
+        publication: &str,
+    ) -> Result<(), String> {
+        if !session.state::<State>().borrow().enabled {
+            return Ok(());
+        }
+        let state = session.state::<State>();
+        let state = state.borrow();
+        let sessions = sessions.ok_or("session timeline unavailable")?;
+        let clock = turns::qualified_turn_clock(
+            state.root_clock.as_ref(),
+            boundaries.kernel_monotonic_clock(),
+        )
+        .ok_or("session temporal clock unavailable")?;
+        let manifest = state
+            .detail_manifest
+            .as_ref()
+            .ok_or("AppArmor event pages unavailable")?;
+        let mut counter =
+            measurements::turn_attribution::SessionCounter::new(boundaries, sessions)?;
+        detail::visit_pages(&session.dir, manifest, |events| {
+            for event in events {
+                counter.observe(
+                    event["entry_kernel_ns"]
+                        .as_u64()
+                        .and_then(|value| clock.normalize(value)),
+                    event["exit_kernel_ns"]
+                        .as_u64()
+                        .and_then(|value| clock.normalize(value)),
+                );
+            }
+            Ok(())
+        })?;
+        let mut document = counter.document("apparmor");
+        document["publication"] = serde_json::json!(publication);
+        document["capture_quality"] = serde_json::json!({
+            "admission_precedes_execution":state.attached && !state.attach,
+            "live_attach":state.attach,
+            "transport_losses":state.temporal_losses,
+            "reader_drained":false,
+            "lifecycle_consistency":state.temporal_lifecycle
+        });
+        measurements::write_json(
+            &session.dir.join("apparmor-session-temporal.json"),
+            &document,
+        )
     }
     fn turn_observations_are_aggregated(&self) -> bool {
         true
