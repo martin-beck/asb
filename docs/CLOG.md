@@ -162,6 +162,18 @@ helper's actual argument-bearing invocation is authorized.
 Clog waits for the principal and its descendants to finish. It writes one HTML
 report per collector, grouping events by PID and kernel process-leader start
 time, with per-process chronological events and type/classification counts.
+Captures with at most 10,000 events use `<collector>.html`; larger captures use
+`<collector>-report/index.html` with linked chronological pages. Open the index
+locally; no web server or JavaScript is needed. Pagination limits event rows to
+512 and 2 MiB of escaped row data per page, but does not reduce the capture's
+total output size or guarantee faster processing. An oversized individual row
+fails report generation and preserves the raw evidence. A failed large report
+may leave a `.<collector>-report.pending` directory; its contents are incomplete
+and should not be treated as a completed report. Protect output directories
+against concurrent modification, including by other processes of the same user;
+pathname checks cannot prevent replacement races. Publication does not sync
+files to durable storage, so a crash or power loss can leave incomplete output
+even after the report directory appears.
 Raw collector streams, analysis JSON, and bounded event-detail JSON pages are
 retained under `measurements/`. Treat all output as sensitive. The output root
 is created with owner-only permissions.
