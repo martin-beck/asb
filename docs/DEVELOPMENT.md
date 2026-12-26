@@ -1428,7 +1428,14 @@ verified rather than treating those assumptions as universal equivalence.
 For workloads retaining processes through evaluation, final capture precedes
 grading but mounts and custody remain live until the owned task is stopped.
 `snapshot-scope.json` distinguishes pending capture, completed capture with
-cleanup pending, and verified cleanup. The opt-in real-Docker fixture
+cleanup pending, and verified cleanup. When agent-tree quiescence cannot be
+confirmed and the owned task container
+must be reset, snapshot custody is interrupted instead of finalizing against
+the replacement container generation. The execution receipt and any bounded
+guest diagnostic logs remain available; the attempt stays incomplete and is
+not a completed snapshot or a grading result. Guest-owned snapshot cleanup
+also skips the final workspace copy after control EOF or failed settlement;
+unmount and workspace cleanup are still attempted. The opt-in real-Docker fixture
 `crates/asb-cli/tests/fixtures/fs_snapshot/isolated_retained.py` exercises a
 retained working-directory holder and requires an installed snapshot toolchain,
 a writable `ASB_SNAPSHOT_TEST_SCRATCH`, and `ASB_SNAPSHOT_IMAGE`.
