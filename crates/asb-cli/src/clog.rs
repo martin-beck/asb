@@ -482,8 +482,10 @@ struct CheckReport {
 struct AppFeature {
     name: &'static str,
     supported: bool,
-    available: bool,
+    available: Option<bool>,
     description: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -696,21 +698,30 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(CheckReport {
-        schema_version: 2,
+        schema_version: 3,
         kind: if setup { "setup_preview" } else { "check" },
         project: project_check,
         features: vec![
             AppFeature {
                 name: "Process capture",
                 supported: true,
-                available: cfg!(target_os = "linux"),
+                available: Some(cfg!(target_os = "linux")),
                 description: "Standalone command and descendant observation",
+                observation: None,
             },
             AppFeature {
                 name: "Reports",
                 supported: true,
-                available: true,
+                available: Some(true),
                 description: "Per-collector HTML and retained machine-readable captures",
+                observation: None,
+            },
+            AppFeature {
+                name: "Live attach pidfd",
+                supported: cfg!(target_os = "linux"),
+                available: (!cfg!(target_os = "linux")).then_some(false),
+                description: "Live attachment requires a process descriptor for each requested root",
+                observation: Some("Not probed by check; attach tests the actual target. If pidfd_open fails, inspect kernel support and seccomp or host security policy; a kernel change or reboot may be required.".into()),
             },
         ],
         collectors,
@@ -752,19 +763,24 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
     );
     for feature in &report.features {
         println!(
-            "{:<24} {:<12} {:<12} {}",
+            "{:<24} {:<12} {:<12} {}{}",
             feature.name,
             if feature.supported {
                 "supported"
             } else {
                 "unsupported"
             },
-            if feature.available {
-                "available"
-            } else {
-                "unavailable"
+            match feature.available {
+                Some(true) => "available",
+                Some(false) => "unavailable",
+                None => "unknown",
             },
-            feature.description
+            feature.description,
+            feature
+                .observation
+                .as_ref()
+                .map(|value| format!(": {value}"))
+                .unwrap_or_default()
         );
     }
     for collector in &report.collectors {
@@ -2781,7 +2797,7 @@ mod tests {
         };
         let report = check_report(&options, true).unwrap();
         let value = serde_json::to_value(&report).unwrap();
-        assert_eq!(value["schema_version"], 2);
+        assert_eq!(value["schema_version"], 3);
         assert_eq!(value["kind"], "setup_preview");
         assert_eq!(value["project"]["initialized"], false);
         assert_eq!(value["collectors"].as_array().unwrap().len(), 1);
