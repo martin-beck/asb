@@ -1261,42 +1261,42 @@ impl DelegatedCallbacks {
         {
             return false;
         }
-        if self.quality == "observed" {
-            if self.events.iter().any(|event| {
-                matches!(event.kind.as_str(), "tool-start" | "tool-end")
-                    != event.operation.is_some()
-            }) {
-                return false;
+        // Even incomplete evidence must be a consistent prefix. A truncated
+        // stream may leave turns or tools open, but cannot reverse or reuse IDs.
+        let mut active_turns = std::collections::BTreeMap::new();
+        let mut observed_turns = std::collections::BTreeSet::new();
+        let mut active_tools = std::collections::BTreeMap::new();
+        let mut started_tools = std::collections::BTreeSet::new();
+        let mut completed_tools = std::collections::BTreeSet::new();
+        for event in &self.events {
+            match event.kind.as_str() {
+                "turn-start"
+                    if observed_turns.insert((event.session, event.turn))
+                        && active_turns.insert(event.session, event.turn).is_none() => {}
+                "turn-end"
+                    if active_turns.remove(&event.session) == Some(event.turn)
+                        && !active_tools
+                            .values()
+                            .any(|(session, _)| *session == event.session) => {}
+                "tool-start"
+                    if active_turns.get(&event.session) == Some(&event.turn)
+                        && event.operation.as_ref().is_some_and(|id| {
+                            started_tools.insert(id.clone())
+                                && active_tools
+                                    .insert(id.clone(), (event.session, event.turn))
+                                    .is_none()
+                        }) => {}
+                "tool-end"
+                    if active_turns.get(&event.session) == Some(&event.turn)
+                        && event.operation.as_ref().is_some_and(|id| {
+                            active_tools.remove(id) == Some((event.session, event.turn))
+                                && completed_tools.insert(id.clone())
+                        }) => {}
+                _ => return false,
             }
-            let mut active_turns = std::collections::BTreeMap::new();
-            let mut observed_turns = std::collections::BTreeSet::new();
-            let mut active_tools = std::collections::BTreeSet::new();
-            let mut completed_tools = std::collections::BTreeSet::new();
-            for event in &self.events {
-                match event.kind.as_str() {
-                    "turn-start"
-                        if observed_turns.insert((event.session, event.turn))
-                            && active_turns.insert(event.session, event.turn).is_none() => {}
-                    "turn-end"
-                        if active_turns.remove(&event.session) == Some(event.turn)
-                            && !active_tools
-                                .iter()
-                                .any(|(session, _, _)| *session == event.session) => {}
-                    "tool-start"
-                        if active_turns.get(&event.session) == Some(&event.turn)
-                            && event.operation.as_ref().is_some_and(|id| {
-                                active_tools.insert((event.session, event.turn, id.clone()))
-                            }) => {}
-                    "tool-end"
-                        if active_turns.get(&event.session) == Some(&event.turn)
-                            && event.operation.as_ref().is_some_and(|id| {
-                                active_tools.remove(&(event.session, event.turn, id.clone()))
-                                    && completed_tools.insert(id.clone())
-                            }) => {}
-                    _ => return false,
-                }
-            }
-            if !active_turns.is_empty()
+        }
+        if self.quality == "observed"
+            && (!active_turns.is_empty()
                 || !active_tools.is_empty()
                 || completed_tools.len() != self.bindings.len()
                 || sessions.sessions.iter().skip(1).any(|session| {
@@ -1304,10 +1304,9 @@ impl DelegatedCallbacks {
                         .turns
                         .iter()
                         .any(|turn| !observed_turns.contains(&(session.id, turn.index)))
-                })
-            {
-                return false;
-            }
+                }))
+        {
+            return false;
         }
         // A missing active turn is permitted only as an incomplete callback
         // prefix with a unique, ordered turn start and no completed turn end.
@@ -4458,6 +4457,44 @@ mod tests {
                 "{duplicate_kind}"
             );
         }
+        for case in [
+            "unbound-reversed",
+            "unbound-duplicate",
+            "end-before-start",
+            "reused-id",
+        ] {
+            let mut invalid = value.clone();
+            invalid["quality"] = "incomplete".into();
+            invalid["bindings"] = serde_json::json!([]);
+            match case {
+                "unbound-reversed" => {
+                    invalid["events"][1]["kind"] = "tool-end".into();
+                    invalid["events"][2]["kind"] = "tool-start".into();
+                }
+                "unbound-duplicate" => invalid["events"][2]["kind"] = "tool-start".into(),
+                "end-before-start" => {
+                    invalid["events"][0]["kind"] = "turn-end".into();
+                    invalid["events"][3]["kind"] = "turn-start".into();
+                }
+                _ => {
+                    let mut events = invalid["events"].as_array().unwrap().clone();
+                    events.insert(
+                        3,
+                        serde_json::json!({"sequence":4,"session":2,"turn":1,
+                        "kind":"tool-start","operation":"child-tool-1","timestamp_ns":17}),
+                    );
+                    events[4]["sequence"] = 5.into();
+                    invalid["events"] = events.into();
+                    invalid["observed_sequences"] = 5.into();
+                }
+            }
+            assert!(
+                !serde_json::from_value::<DelegatedCallbacks>(invalid)
+                    .unwrap()
+                    .valid(&root, &sessions),
+                "{case}"
+            );
+        }
         let mut oversized_turn = value.clone();
         oversized_turn["quality"] = "incomplete".into();
         oversized_turn["events"][0]["turn"] = (u64::from(u32::MAX) + 2).into();
@@ -4556,6 +4593,26 @@ mod tests {
             "bindings":[]});
         let callbacks: DelegatedCallbacks = serde_json::from_value(value.clone()).unwrap();
         assert!(callbacks.valid(&root, &sessions));
+        let mut invalid_tool_end = value.clone();
+        invalid_tool_end["events"][1]["kind"] = "tool-end".into();
+        assert!(
+            !serde_json::from_value::<DelegatedCallbacks>(invalid_tool_end)
+                .unwrap()
+                .valid(&root, &sessions)
+        );
+        let mut duplicate_tool_start = value.clone();
+        let mut duplicate_event = duplicate_tool_start["events"][1].clone();
+        duplicate_event["sequence"] = 3.into();
+        duplicate_tool_start["events"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate_event);
+        duplicate_tool_start["observed_sequences"] = 3.into();
+        assert!(
+            !serde_json::from_value::<DelegatedCallbacks>(duplicate_tool_start)
+                .unwrap()
+                .valid(&root, &sessions)
+        );
         let mut invalid = value;
         invalid["events"][1]["turn"] = 2.into();
         assert!(
