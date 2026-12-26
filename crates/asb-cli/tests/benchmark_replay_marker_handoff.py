@@ -1,6 +1,5 @@
 """Offline descriptor and optional marker-decision integration tests."""
 import array
-import io
 import os
 from pathlib import Path
 import socket
@@ -62,16 +61,18 @@ class MarkerHandoffTest(unittest.TestCase):
                                           (good, True, bytes(16)),
                                           (good, True, b'invalid'),
                                           (b'MARKER:1:2:3\n', True, ATTEMPT)):
-                output = io.BytesIO()
-                result = marker.controller_handshake(frame, fd, output, attempt=attempt,
-                                                     observer_ready=ready)
-                self.assertEqual(output.getvalue(), b'DISABLE\n')
+                output, reader = socket.socketpair()
+                self.addCleanup(output.close); self.addCleanup(reader.close)
+                result = marker.controller_handshake(frame, fd, output, time.monotonic() + 1,
+                                                     attempt=attempt, observer_ready=ready)
+                self.assertEqual(reader.recv(100), b'DISABLE\n')
                 self.assertEqual(result['kernel_observer'], 'unavailable')
                 self.assertFalse(result['causal_attribution'])
-            output = io.BytesIO()
-            result = marker.controller_handshake(good, fd, output, attempt=ATTEMPT,
+            output, reader = socket.socketpair()
+            self.addCleanup(output.close); self.addCleanup(reader.close)
+            result = marker.controller_handshake(good, fd, output, time.monotonic() + 1, attempt=ATTEMPT,
                                                  observer_ready=True)
-            self.assertEqual(output.getvalue(), b'ENABLE:' + ATTEMPT.hex().encode() + b'\n')
+            self.assertEqual(reader.recv(100), b'ENABLE:' + ATTEMPT.hex().encode() + b'\n')
             self.assertEqual(result['kernel_observer'], 'attached-unqualified')
             self.assertFalse(result['causal_attribution'])
         finally:
@@ -81,15 +82,13 @@ class MarkerHandoffTest(unittest.TestCase):
         left, right = socket.socketpair()
         try:
             right.sendall(b'ENABLE:partial')
-            with left.makefile('r', encoding='ascii') as stream:
-                started = time.monotonic()
-                with self.assertRaises(TimeoutError):
-                    marker.supervisor_control(stream, .1)
-                self.assertLess(time.monotonic() - started, 1)
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                marker.read_control_frame(left, started + .1)
+            self.assertLess(time.monotonic() - started, 1)
             right.sendall(b'DISABLE\nSTOP\n')
-            with left.makefile('r', encoding='ascii') as stream:
-                self.assertEqual(marker.supervisor_control(stream, 1), 'DISABLE\n')
-                self.assertEqual(os.read(left.fileno(), 5), b'STOP\n')
+            self.assertEqual(marker.read_control_frame(left, time.monotonic() + 1), b'DISABLE\n')
+            self.assertEqual(left.recv(5), b'STOP\n')
         finally:
             left.close(); right.close()
 
@@ -121,27 +120,80 @@ class MarkerHandoffTest(unittest.TestCase):
         parent, child = socket.socketpair()
         result = []
         def invoke():
-            with child.makefile('r', encoding='ascii') as control, \
-                 child.makefile('w', encoding='ascii') as output:
-                result.append(marker.supervisor_handshake('', output, control,
-                                                         time.monotonic() + .2, child))
+            result.append(marker.supervisor_handshake(child, time.monotonic() + .2))
         worker = threading.Thread(target=invoke)
         worker.start()
         try:
             marker.send_marker_descriptor(parent, fd, time.monotonic() + 1)
             returned = marker.receive_marker_descriptor(parent, time.monotonic() + 1, fd)
             os.close(returned)
-            with parent.makefile('rwb', buffering=0) as stream:
-                marker.read_control_frame(stream, time.monotonic() + 1)
-                stream.write(b'ENABLE:partial')
-                worker.join(timeout=2)
-                self.assertFalse(worker.is_alive())
-                self.assertEqual(result, [None])
-                with self.assertRaises((BrokenPipeError, ConnectionResetError)):
-                    stream.write(b'remainder\nSTOP\n')
+            marker.read_control_frame(parent, time.monotonic() + 1)
+            parent.sendall(b'ENABLE:partial')
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(result, [None])
+            with self.assertRaises((BrokenPipeError, ConnectionResetError)):
+                parent.sendall(b'remainder\nSTOP\n')
         finally:
             parent.close(); child.close(); os.close(fd)
             worker.join(timeout=2)
+
+    def test_full_control_socket_cannot_block_either_decision(self):
+        left, right = socket.socketpair()
+        fd = marker.open_sealed_marker(b'payload')
+        try:
+            left.setblocking(False)
+            while True:
+                try: left.send(b'x' * 4096)
+                except BlockingIOError: break
+            left.settimeout(30)
+            info = os.fstat(fd)
+            frame = f'MARKER:{info.st_dev}:{info.st_ino}:{os.getpid()}\n'.encode()
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                marker.controller_handshake(frame, fd, left, started + .1,
+                                            attempt=ATTEMPT, observer_ready=True)
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertEqual(left.gettimeout(), 30)
+        finally:
+            left.close(); right.close(); os.close(fd)
+
+    def test_supervisor_full_output_buffer_respects_deadline(self):
+        parent, child = socket.socketpair()
+        fd = marker.open_sealed_marker(b'payload')
+        try:
+            child.setblocking(False)
+            while True:
+                try: child.send(b'x' * 4096)
+                except BlockingIOError: break
+            marker.send_marker_descriptor(parent, fd, time.monotonic() + 1)
+            started = time.monotonic()
+            self.assertIsNone(marker.supervisor_handshake(child, started + .1))
+            self.assertLess(time.monotonic() - started, 1)
+        finally:
+            parent.close(); child.close(); os.close(fd)
+
+    def test_supervisor_announcement_blocked_after_descriptor_return(self):
+        parent, child = socket.socketpair()
+        fd = marker.open_sealed_marker(b'payload')
+        original = marker.send_marker_descriptor
+        def return_then_fill(channel, descriptor, deadline):
+            original(channel, descriptor, deadline)
+            channel.setblocking(False)
+            while True:
+                try: channel.send(b'x' * 4096)
+                except BlockingIOError: break
+        try:
+            marker.send_marker_descriptor(parent, fd, time.monotonic() + 1)
+            started = time.monotonic()
+            from unittest.mock import patch
+            with patch.object(marker, 'send_marker_descriptor', side_effect=return_then_fill):
+                self.assertIsNone(marker.supervisor_handshake(child, started + .1))
+            self.assertLess(time.monotonic() - started, 1)
+            returned = marker.receive_marker_descriptor(parent, time.monotonic() + 1, fd)
+            os.close(returned)
+        finally:
+            parent.close(); child.close(); os.close(fd)
 
     def test_descriptor_round_trip_and_enable_across_processes(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
@@ -153,8 +205,7 @@ class MarkerHandoffTest(unittest.TestCase):
             parent, child = socket.socketpair()
             script = ("import os,socket,sys,time; import asb_replay_kernel_marker as m; "
                       "s=socket.socket(fileno=int(sys.argv[1])); "
-                      "r=s.makefile('r',encoding='ascii'); w=s.makefile('w',encoding='ascii'); "
-                      "x=m.supervisor_handshake('',w,r,time.monotonic()+5,s); "
+                      "x=m.supervisor_handshake(s,time.monotonic()+5); "
                       "assert x is not None; x.observe('begin','pi-0',1); "
                       "x.observe('end','pi-0',1,'completed'); x.close()")
             env = dict(os.environ, PYTHONPATH=str(ROOT / 'assets/benchmarks'))
@@ -166,11 +217,10 @@ class MarkerHandoffTest(unittest.TestCase):
                 marker.send_marker_descriptor(parent, fd, time.monotonic() + 5)
                 returned = marker.receive_marker_descriptor(parent, time.monotonic() + 5, fd)
                 os.close(returned)
-                with parent.makefile('rwb', buffering=0) as stream:
-                    frame = marker.read_control_frame(stream, time.monotonic() + 5)
-                    result = marker.controller_handshake(frame, fd, stream, attempt=ATTEMPT,
-                                                         observer_ready=True)
-                    self.assertEqual(result['kernel_observer'], 'attached-unqualified')
+                frame = marker.read_control_frame(parent, time.monotonic() + 5)
+                result = marker.controller_handshake(frame, fd, parent, time.monotonic() + 5,
+                                                     attempt=ATTEMPT, observer_ready=True)
+                self.assertEqual(result['kernel_observer'], 'attached-unqualified')
                 self.assertEqual(process.wait(timeout=5), 0)
             finally:
                 parent.close(); os.close(fd)
