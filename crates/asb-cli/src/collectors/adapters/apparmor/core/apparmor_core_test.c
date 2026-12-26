@@ -12,12 +12,14 @@ static int test_map_fd(const struct bpf_map *);
 static __u32 test_key_size(const struct bpf_map *);
 static int test_lookup(int, const void *, void *);
 static int test_next_key(int, const void *, void *);
+static int test_link_destroy(struct bpf_link *);
 #define ring_buffer__poll test_ring_buffer__poll
 #define bpf_object__find_map_by_name test_find_map
 #define bpf_map__fd test_map_fd
 #define bpf_map__key_size test_key_size
 #define bpf_map_lookup_elem test_lookup
 #define bpf_map_get_next_key test_next_key
+#define bpf_link__destroy test_link_destroy
 #include <stdint.h>
 struct instance;
 static int boundary_request_marker(struct instance *, uint64_t);
@@ -31,6 +33,7 @@ static int boundary_integrity_ok(struct instance *);
 #undef bpf_map__key_size
 #undef bpf_map_lookup_elem
 #undef bpf_map_get_next_key
+#undef bpf_link__destroy
 #include <assert.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
@@ -38,6 +41,41 @@ static int boundary_integrity_ok(struct instance *);
 #include <sys/resource.h>
 
 static bool marker_fails, integrity_fails;
+static struct bpf_link *destroyed[8], *failed_link;
+static size_t destroyed_count;
+static int test_link_destroy(struct bpf_link *link)
+{
+    assert(destroyed_count < sizeof(destroyed) / sizeof(destroyed[0]));
+    destroyed[destroyed_count++] = link;
+    return link == failed_link ? -EIO : 0;
+}
+static void check_detach_order(void)
+{
+    struct bpf_link *fork = (struct bpf_link *)(uintptr_t)1;
+    struct bpf_link *exec = (struct bpf_link *)(uintptr_t)2;
+    struct bpf_link *exit = (struct bpf_link *)(uintptr_t)3;
+    struct bpf_link *ret = (struct bpf_link *)(uintptr_t)4;
+    struct bpf_link *entry = (struct bpf_link *)(uintptr_t)5;
+    struct instance in = { .links = {fork, exec, exit, ret, entry}, .count = 5, .exit_link = exit };
+    destroyed_count = 0; failed_link = fork; reader_errors = 0;
+    detach(&in);
+    assert(destroyed_count == 5 && destroyed[0] == entry && destroyed[1] == ret &&
+           destroyed[2] == exec && destroyed[3] == fork && destroyed[4] == exit);
+    assert(!in.count && !in.exit_link && reader_errors == 1);
+    detach(&in);
+    assert(destroyed_count == 5 && reader_errors == 1);
+    in = (struct instance){ .links = {fork, exec}, .count = 2 };
+    destroyed_count = 0; failed_link = NULL; reader_errors = 0;
+    detach(&in);
+    assert(destroyed_count == 2 && destroyed[0] == exec && destroyed[1] == fork && !reader_errors);
+    in = (struct instance){ .links = {fork, exec}, .count = 2 };
+    destroyed_count = 0; failed_link = exec;
+    rollback_links(&in, 1);
+    assert(destroyed_count == 1 && destroyed[0] == exec && in.count == 1 && reader_errors == 1);
+    detach(&in);
+    assert(destroyed_count == 2 && destroyed[1] == fork && reader_errors == 1);
+    reader_errors = 0; failed_link = NULL;
+}
 static uint64_t requested_marker;
 static void check_exit_frame(void)
 {
@@ -311,6 +349,37 @@ static void check_terminal_receipt(int result, bool has_ring, uint64_t expected)
     assert(emitted.reserved == expected && emitted.ring_drops == 7);
     assert(fclose(stream) == 0);
     reader_errors = 0;
+}
+static void check_detach_failure_receipt(void)
+{
+    struct bpf_link *fork = (struct bpf_link *)(uintptr_t)1;
+    struct bpf_link *exit = (struct bpf_link *)(uintptr_t)2;
+    struct bpf_link *hook = (struct bpf_link *)(uintptr_t)3;
+    struct bpf_link *links[] = {fork, exit, hook};
+    for (size_t index = 0; index < 3; index++) {
+        struct instance instance = { .obj = (struct bpf_object *)&map_integrity,
+            .links = {fork, exit, hook}, .count = 3, .exit_link = exit };
+        destroyed_count = 0; failed_link = links[index]; reader_errors = 0;
+        struct final_v11 result = settle(&instance);
+        assert(result.integrity.reader_truncations == 1 && destroyed_count == 3);
+        detach(&instance);
+        assert(destroyed_count == 3 && reader_errors == 1);
+    }
+    struct instance rollback = { .obj = (struct bpf_object *)&map_integrity,
+        .ring = (struct ring_buffer *)&map_integrity,
+        .links = {fork, hook}, .count = 2 };
+    destroyed_count = 0; failed_link = hook; reader_errors = 0;
+    poll_results[0] = 0; poll_count = 1; poll_index = 0;
+    rollback_links(&rollback, 1);
+    struct final_v11 result = settle(&rollback);
+    assert(result.integrity.reader_truncations == 1 && destroyed_count == 2 && poll_index == 1);
+    FILE *stream = tmpfile();
+    assert(stream && emit_to(stream, 3, &result, sizeof(result)) == 0);
+    assert(fflush(stream) == 0 && fseek(stream, sizeof(struct header), SEEK_SET) == 0);
+    struct final_v11 emitted;
+    assert(fread(&emitted, sizeof(emitted), 1, stream) == 1 && emitted.integrity.reader_truncations == 1);
+    assert(fclose(stream) == 0);
+    reader_errors = 0; failed_link = NULL;
 }
 static void check_diagnostic_pipe(bool closed)
 {
@@ -685,6 +754,8 @@ int main(void)
     const uint64_t clock_reverse[] = {2, 1};
     check_deadline(empty, 1, clock_reverse, 2, -EIO, 0);
     check_settlement_timeout();
+    check_detach_order();
+    check_detach_failure_receipt();
     check_terminal_receipt(0, true, 1);
     check_terminal_receipt(-EIO, true, 2);
     check_terminal_receipt(0, false, 2);

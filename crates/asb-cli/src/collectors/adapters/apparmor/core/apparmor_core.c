@@ -79,7 +79,7 @@ struct reader { uint64_t expected_marker; bool marker_seen; };
 struct receipt { uint16_t id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
 struct lifetime { uint32_t tgid, pad; uint64_t start_ticks; };
 struct target_receipt { uint32_t pid, mode; uint64_t start_ticks, ticks_per_second; };
-struct instance { struct bpf_object *obj; struct bpf_link *links[MAX_LINKS]; size_t count; struct ring_buffer *ring; };
+struct instance { struct bpf_object *obj; struct bpf_link *links[MAX_LINKS]; size_t count; struct bpf_link *exit_link; struct ring_buffer *ring; };
 _Static_assert(sizeof(struct header) == 32 && sizeof(struct event) == 648, "wire event ABI");
 _Static_assert(sizeof(struct compact_event) == 96, "compact event ABI");
 _Static_assert(sizeof(struct fork_event) == 56, "wire fork ABI");
@@ -332,9 +332,21 @@ static bool supported_release(void)
     return !uname(&host) && supported_release_name(host.release);
 }
 static int find_kernel_symbol(const char *path, const char *name, uint64_t *address);
+static void rollback_links(struct instance *in, size_t before)
+{
+    while (in->count > before)
+        if (bpf_link__destroy(in->links[--in->count])) reader_errors++;
+}
 static void detach(struct instance *in)
 {
-    while (in->count) bpf_link__destroy(in->links[--in->count]);
+    struct bpf_link *exit_link = in->exit_link;
+    in->exit_link = NULL;
+    while (in->count) {
+        struct bpf_link *link = in->links[--in->count];
+        if (link == exit_link) continue;
+        if (bpf_link__destroy(link)) reader_errors++;
+    }
+    if (exit_link && bpf_link__destroy(exit_link)) reader_errors++;
 }
 static void close_instance(struct instance *in)
 {
@@ -539,6 +551,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         || attach_trace(in, "apparmor_task_exit")) {
         mark(status, 1, 3); return -1;
     }
+    in->exit_link = in->links[in->count - 1];
     if (prepare_fallback) fprintf(stderr, "apparmor-core: lifecycle pre-exec probe: begin_new_exec (unreviewed kernel)\n");
     if (live_attach_mode && seed_live_tasks(in->obj, root->tgid, root->start_ticks)) { mark(status, 1, 3); return -1; }
     if (reviewed && (attach_symbol(in, "apparmor_audit_exit", "common_lsm_audit", 0, true)
@@ -548,7 +561,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         size_t before = in->count;
         if (attach_symbol(in, "apparmor_exit", apparmor_hooks[i].function, i + 1, true)
             || attach_symbol(in, "apparmor_enter", apparmor_hooks[i].function, i + 1, false)) {
-            while (in->count > before) bpf_link__destroy(in->links[--in->count]);
+            rollback_links(in, before);
             status[i + 1] = 3;
         }
     }
@@ -922,18 +935,17 @@ int main(int argc, char **argv)
     struct instance in = {};
     struct reader reader = {};
     int failed = load(argv[1], argv[2], &root, hz, status, &in, &reader, boundary.fd >= 0);
-    if (replay_marker && !failed) {
+    if (replay_marker && !failed && !reader_errors) {
         char path[64];
         snprintf(path, sizeof(path), "/proc/self/fd/%d", marker_fd);
         struct bpf_program *program = bpf_object__find_program_by_name(in.obj, "apparmor_replay_marker");
         LIBBPF_OPTS(bpf_uprobe_opts, opts, .func_name = "asb_replay_apply_marker");
-        struct bpf_link *link = program ? bpf_program__attach_uprobe_opts(program, root.tgid, path, 0, &opts) : NULL;
-        if (!link || libbpf_get_error(link) || in.count == MAX_LINKS) {
-            if (link && !libbpf_get_error(link)) bpf_link__destroy(link);
+        struct bpf_link *link = program && in.count < MAX_LINKS ? bpf_program__attach_uprobe_opts(program, root.tgid, path, 0, &opts) : NULL;
+        if (!link || libbpf_get_error(link)) {
             failed = 1;
         } else in.links[in.count++] = link;
     }
-    if (boundary.fd >= 0 && failed) {
+    if (boundary.fd >= 0 && (failed || reader_errors)) {
         fprintf(stderr, "apparmor-core: boundary-capable collector failed to load\n");
         if (marker_fd >= 0) close(marker_fd);
         close_instance(&in); close(boundary.fd); return 1;

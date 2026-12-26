@@ -402,7 +402,11 @@ int main(void) {
         self.assertIn("owner_tracking", reader)
         self.assertIn("states[21].status = HOOK_UNSUPPORTED", reader)
         self.assertIn("Some kernels expose these symbols in BTF but cannot fentry-attach", reader)
-        self.assertIn("while (instance->links_count > before) bpf_link__destroy", reader)
+        rollback = reader[reader.index("static void rollback_links"):reader.index("static void release_links")]
+        self.assertIn("while (instance->links_count > before)", rollback)
+        self.assertIn("bpf_link__destroy(instance->links[--instance->links_count])", rollback)
+        self.assertIn("instance->detach_errors++", rollback)
+        self.assertIn("rollback_links(instance, before)", reader)
         drain = reader[reader.index("static void drain_and_receipt"):]
         self.assertIn("if (!instance->ring)", drain)
         self.assertLess(drain.index("if (!instance->ring)"), drain.index("ring_buffer__poll"))

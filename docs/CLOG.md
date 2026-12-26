@@ -257,7 +257,9 @@ is created with owner-only permissions.
 The reports describe captured observations, not complete policy decisions,
 syscall outcomes, or proof that no other events occurred. In particular,
 collector shutdown does not prove a callback-quiescence boundary. Each report
-includes its collector's coverage and qualification details. Collector streams
+includes its collector's coverage and qualification details. AppArmor and
+Landlock detach the fork observer before the exit observer, narrowing one
+shutdown race without proving that callbacks have settled. Collector streams
 are bounded; quota, integrity, or processing failures retain raw evidence and
 cause a nonzero exit. If natural completion fails or the workload is interrupted,
 the run also writes `execution-incomplete.json` and marks any generated HTML as
