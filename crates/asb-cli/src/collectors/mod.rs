@@ -109,6 +109,7 @@ pub(crate) struct StandaloneOptions {
     pub apparmor_complain: bool,
     pub attach: bool,
     pub probe: bool,
+    pub scoped_sudo: bool,
 }
 
 /// A collector-owned check. Availability is a prerequisite observation, not
@@ -266,7 +267,7 @@ pub(crate) fn standalone_privilege(name: &str) -> Result<(), String> {
 }
 
 pub(crate) const PROBE_PRIVILEGE_DEFERRED: &str =
-    "not checked separately; the attachment probe tests the configured helper privilege route";
+    "not checked separately; collector startup tests the configured helper privilege route";
 
 pub(crate) fn standalone_probe_privilege() -> Result<(), String> {
     Err(PROBE_PRIVILEGE_DEFERRED.into())
@@ -277,7 +278,7 @@ fn standalone_privilege_result(name: &str, available: bool) -> Result<(), String
         Ok(())
     } else {
         Err(format!(
-            "`sudo -n true` failed; the current {name} collector route requires this check, and helper-only sudo policies are not supported. Ask the host administrator; tracing helpers are privileged"
+            "`sudo -n true` failed; automatic selection of {name} requires this check. Explicit --collector selection can use a helper-scoped policy; ask the host administrator because tracing helpers are privileged"
         ))
     }
 }
@@ -1281,7 +1282,7 @@ mod tests {
     fn standalone_privilege_failure_describes_the_actual_check() {
         let error = standalone_privilege_result("apparmor-core", false).unwrap_err();
         assert!(error.contains("sudo -n true"));
-        assert!(error.contains("helper-only sudo policies are not supported"));
+        assert!(error.contains("Explicit --collector selection"));
         assert!(!error.contains("direct probe failed"));
     }
 

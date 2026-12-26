@@ -85,6 +85,8 @@ fn probe_skips_unavailable_selected_collector_and_refuses_existing_output() {
     let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(value["collectors"].as_array().unwrap().len(), 1);
     assert_eq!(value["collectors"][0]["probe"]["status"], "not_attempted");
+    assert_eq!(value["collectors"][0]["readiness"], "unavailable");
+    assert_eq!(value["collectors"][0]["ready"], false);
     assert!(root.join("probe").is_dir());
     fs::write(root.join("probe/sentinel"), b"preserve").unwrap();
     let repeated = clog(&root, &["check", "--probe-output", "probe"]);

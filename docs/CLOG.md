@@ -74,10 +74,14 @@ unavailable prerequisites, unsupported probes and failures. Probe success is
 not proof of complete coverage or absence of event loss. Like ordinary checks,
 the command reports diagnostics successfully even when a collector is not ready;
 inspect the result fields. The probe tests the helper's configured sudo route
-directly instead of running the separate `sudo -n true` prerequisite check;
-its privilege prerequisite row is therefore not independently checked. Normal
-`run` and `attach` still require that separate check. Probing uses the same
-collector privilege and can fail even when basic prerequisites are present.
+directly. With explicit collector selection, privilege is unknown until collector
+startup; `run` and `attach` can fail even when basic prerequisites are present.
+JSON schema version 2 reports `readiness` as `ready`, `unavailable`, or
+`unknown`, and each feature has a corresponding `status`. The `ready` and
+`available` fields are null when unknown. Probe results apply only to the
+specific probe invocation and do not establish authorization for other modes.
+After any probe failure, later probes are not attempted because cleanup may be
+unconfirmed; inspect or retry them individually.
 
 `clog attach` observes already-running process roots and their descendants until
 the last explicitly listed root exits, even if other descendants remain alive.
@@ -138,10 +142,16 @@ prove that it can load or attach. Kernels missing required BPF, BTF, attach-cook
 may not support the helper at all. Both collectors need kernel BTF and noninteractive
 privilege for their helpers. `clog check` reports the first missing prerequisite
 in its collector summary as well as independent host prerequisite rows and
-enablement advice supplied by each collector. The current ASB privilege route
-requires `sudo -n true`; it does not support helper-only sudo policies or a
-sudo-free root/capability route. Check results do not prove that the helper's
-actual argument-bearing invocation is authorized.
+enablement advice supplied by each collector. When collectors are selected
+explicitly, standalone Clog invokes each helper through noninteractive sudo and
+checks the actual invocation at startup; helper-scoped sudo policies can work
+without authorizing `sudo -n true`. Automatic collector selection still uses
+the existing `sudo -n true` prerequisite, so select authorized collectors with
+`--collector` when using a scoped policy. Such
+helpers have significant tracing privileges and their arguments and executable
+ownership must be assessed by the host administrator. A sudo-free
+root/capability route is not yet supported. Check results do not prove that the
+helper's actual argument-bearing invocation is authorized.
 
 Clog waits for the principal and its descendants to finish. It writes one HTML
 report per collector, grouping events by PID and kernel process-leader start
