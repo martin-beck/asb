@@ -3191,10 +3191,34 @@ mod tests {
             super::EventKind::of(&completed),
             Some(super::EventKind::Completed)
         );
+        let settlement_started = Instant::now();
         assert_eq!(
-            collector.settle(Instant::now() + Duration::from_secs(120)),
+            collector.settle(settlement_started + Duration::from_secs(30)),
             "settled-unqualified"
         );
+        assert!(settlement_started.elapsed() < Duration::from_secs(30));
+        let observations = collector
+            .observation
+            .as_ref()
+            .expect("settled supervisor must hand off its bounded observation");
+        for name in ["apparmor", "landlock"] {
+            assert_eq!(
+                observations["collectors"][name]["status"], "observed",
+                "{name} settlement must be available"
+            );
+            assert_eq!(
+                observations["collectors"][name]["quality"],
+                "unqualified-live-attach"
+            );
+            let markers = observations["collectors"][name]["markers"]
+                .as_array()
+                .unwrap();
+            assert_eq!(markers.len(), 2, "{name} must hand off both markers");
+            assert_eq!(markers[0]["phase"], 1);
+            assert_eq!(markers[1]["phase"], 2);
+            assert_eq!(markers[0]["ordinal"], 0);
+            assert_eq!(markers[1]["ordinal"], 0);
+        }
         controller.finish(Duration::from_secs(15)).unwrap();
 
         let pid = event["pid"].as_u64().unwrap();
