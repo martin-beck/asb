@@ -443,7 +443,7 @@ fn standalone_apparmor_check(
     if !cfg!(target_os = "linux") {
         return Err("use a supported Linux host".into());
     }
-    core_prerequisites(tools, diagnostic)?;
+    core_prerequisites(tools, diagnostic, options.probe)?;
     if options.apparmor_complain {
         if diagnostic {
             check_complain_profile_without_helper()?;
@@ -465,6 +465,7 @@ fn standalone_apparmor_check(
 fn core_prerequisites(
     tools: Option<&Path>,
     diagnostic: bool,
+    probe: bool,
 ) -> Result<std::path::PathBuf, String> {
     crate::collectors::standalone_lsm("apparmor")?;
     if !Path::new("/sys/kernel/btf/vmlinux").is_file() {
@@ -477,13 +478,15 @@ fn core_prerequisites(
         return Err("AppArmor collection requires the project-local helper and object. Run `asb tool install apparmor-core` and retry.".into());
     }
     crate::tools::apparmor_core::require_current_sources(&tools.join("apparmor-core"))?;
-    if diagnostic {
-        crate::collectors::standalone_privilege("apparmor-core")?;
-    } else if !measurements::passwordless_sudo_available() {
-        return Err(measurements::passwordless_sudo_error(
-            "apparmor-core",
-            &executable,
-        ));
+    if !probe {
+        if diagnostic {
+            crate::collectors::standalone_privilege("apparmor-core")?;
+        } else if !measurements::passwordless_sudo_available() {
+            return Err(measurements::passwordless_sudo_error(
+                "apparmor-core",
+                &executable,
+            ));
+        }
     }
     Ok(object)
 }
@@ -513,6 +516,9 @@ fn hooks() -> Result<Vec<String>, String> {
 
 impl CollectorAdapter for AppArmorCollector {
     fn supports_standalone(&self) -> bool {
+        true
+    }
+    fn supports_standalone_attachment_probe(&self) -> bool {
         true
     }
     fn standalone_prepare_launch(
@@ -634,7 +640,11 @@ impl CollectorAdapter for AppArmorCollector {
             },
             StandaloneFeature {
                 name: "AppArmor privilege",
-                result: collectors::standalone_privilege("apparmor-core"),
+                result: if options.probe {
+                    collectors::standalone_probe_privilege()
+                } else {
+                    collectors::standalone_privilege("apparmor-core")
+                },
                 description: "Non-interactive helper privilege prerequisite",
                 remediation: Some(StandaloneRemediation {
                     description: "Ask the host administrator about the current ASB non-interactive sudo requirement; tracing helpers have privileged access. Helper-only sudo policies are not yet supported.",
@@ -744,7 +754,8 @@ impl CollectorAdapter for AppArmorCollector {
                 ));
             }
             hooks()?;
-            let object = core_prerequisites(context.tool_dir, false)?;
+            let object =
+                core_prerequisites(context.tool_dir, false, context.standalone_options.probe)?;
             if !context.standalone {
                 let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
                     .map_err(|error| format!("cannot qualify AppArmor kernel release: {error}"))?;
@@ -1241,12 +1252,14 @@ impl measurements::Session {
             .parent()
             .ok_or("AppArmor collector directory missing")?;
         let installation_locks = lock_installation(root)?;
+        crate::interruption::check().map_err(|error| error.to_string())?;
         crate::tools::apparmor_core::require_current_sources(root)?;
         if measurements::resolve_executable(self.tool_dir.as_deref(), "apparmor-core")
             != root.join("bin/apparmor-core")
         {
             return Err("AppArmor collector helper changed after preflight; reinstall apparmor-core and retry".into());
         }
+        crate::interruption::check().map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         let channel = self.boundary_channels_requested;
         #[cfg(target_os = "linux")]
@@ -1309,6 +1322,12 @@ impl measurements::Session {
             )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
+            if crate::interruption::requested() {
+                return Err(collector.startup_failure(
+                    "AppArmor attachment interrupted".into(),
+                    self._directory_owner.clone(),
+                ));
+            }
             let polled = match collector.producer.poll() {
                 Ok(polled) => polled,
                 Err(error) => {
@@ -1335,7 +1354,14 @@ impl measurements::Session {
             };
             match protocol::ready(&prefix) {
                 Ok(true) => {
-                    let receipt = protocol::ready_target(&prefix)?;
+                    let receipt = match protocol::ready_target(&prefix) {
+                        Ok(receipt) => receipt,
+                        Err(error) => {
+                            return Err(
+                                collector.startup_failure(error, self._directory_owner.clone())
+                            );
+                        }
+                    };
                     if receipt.pid != target.pid
                         || receipt.start_ticks != target.start_time_ticks
                         || receipt.attach != self.state::<State>().borrow().attach

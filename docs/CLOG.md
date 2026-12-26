@@ -7,6 +7,7 @@ host and the chosen ASB project:
 ```sh
 clog check --project-dir /path/to/project
 clog check --project-dir /path/to/project --collector landlock --json
+clog check --project-dir /path/to/project --collector landlock --probe-output ./clog-probe --json
 clog setup --project-dir /path/to/project --collector landlock
 clog setup --project-dir /path/to/project --collector landlock --apply --yes
 clog run --project-dir /path/to/project --output ./clog-results -- command arg
@@ -17,7 +18,8 @@ The output directory must not already exist. By default, every collector whose
 prerequisites are available is selected. Repeat `--collector apparmor` or
 `--collector landlock` to require specific collectors instead. A missing
 explicitly selected collector is an error. Hook attachment is verified during
-the run, not by `clog check`; a prerequisite check is not a coverage proof.
+the run and by an explicitly requested check probe; a prerequisite check is
+not a coverage proof.
 
 `clog check` and `clog setup` accept repeated `--collector` options to inspect
 only selected standalone collectors and `--json` for a versioned structured
@@ -47,10 +49,28 @@ against the host; changing a kernel or boot configuration may require a reboot.
 An explicit `--project-dir` must name the project root; without it, Clog finds
 an initialized parent project. The same selection applies to checks and
 capture. JSON output requires a UTF-8 project path and otherwise fails with a
-diagnostic. These checks do not attempt eBPF attachment and do not provide a
+diagnostic. Default checks do not attempt eBPF attachment and do not provide a
 least-privilege authorization probe. Optional complain-profile checks read
 the visible AppArmor profile list without starting a helper; an unreadable list
-leaves the status unknown.
+leaves the status unknown. To explicitly test attachment, add
+`--probe-output NEWDIR`: Clog creates a private directory, starts each selected
+supported collector against its own stopped, ASB-owned process, verifies its
+startup receipt, stops the collector, and retains the evidence. The probe does
+require the new directory's parent to be owned by the current user and
+inaccessible to group and others. Ancestors must be owned by root or the
+current user and not writable by others unless sticky with a current-user-owned
+direct child. Path components must not be symlinks or `..`; protect the path
+against concurrent modification by other processes using the same account. It
+does not transition AppArmor profiles and cannot be combined with
+`--apparmor-complain`. Per-collector results distinguish an attached probe from
+unavailable prerequisites, unsupported probes and failures. Probe success is
+not proof of complete coverage or absence of event loss. Like ordinary checks,
+the command reports diagnostics successfully even when a collector is not ready;
+inspect the result fields. The probe tests the helper's configured sudo route
+directly instead of running the separate `sudo -n true` prerequisite check;
+its privilege prerequisite row is therefore not independently checked. Normal
+`run` and `attach` still require that separate check. Probing uses the same
+collector privilege and can fail even when basic prerequisites are present.
 
 `clog attach` observes already-running process roots and their descendants until
 the last explicitly listed root exits, even if other descendants remain alive.

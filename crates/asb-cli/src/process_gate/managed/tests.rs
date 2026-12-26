@@ -917,9 +917,11 @@ fn startup_poll_error_transfers_real_child_custody_without_resuming_it() {
     let mut gate = admission.spawn().unwrap();
     let pid = gate.id();
     let error = gate
-        .stop_starting_before(Instant::now() + Duration::from_secs(1), |_| {
-            Err(io::Error::other("fixture poll failure"))
-        })
+        .stop_starting_before(
+            Instant::now() + Duration::from_secs(1),
+            |_| Err(io::Error::other("fixture poll failure")),
+            true,
+        )
         .unwrap_err()
         .to_string();
     assert!(
@@ -933,6 +935,67 @@ fn startup_poll_error_transfers_real_child_custody_without_resuming_it() {
             .to_string()
             .contains("wait-only custody")
     );
+    drop(gate);
+    scope.wait_finished();
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    assert!(!marker.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn startup_poll_error_preserves_child_for_receipted_custody() {
+    let root = root();
+    let launcher = root.join("stopped-startup");
+    crate::write_test_file(&root, &launcher, "#!/bin/sh\nkill -STOP $$\n").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let scope = test_support::Scope::new();
+    let (mut command, route) = command(&launcher, "/bin/true", &[]);
+    let mut gate = Admission::new(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let pid = gate.id();
+    assert!(
+        gate.stop_starting_before(
+            Instant::now() + Duration::from_secs(1),
+            |_| Err(io::Error::other("fixture poll failure")),
+            false,
+        )
+        .is_err()
+    );
+    let receipt = gate.retain_until_reaped().expect("child still in custody");
+    drop(gate);
+    scope.wait_finished();
+    assert!(receipt.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cancelled_unadmitted_launcher_is_killed_without_being_resumed() {
+    let root = root();
+    let launcher = root.join("legacy");
+    let marker = root.join("must-not-run");
+    crate::write_test_file(
+        &root,
+        &launcher,
+        format!(
+            "#!/bin/sh\nkill -STOP $$\nprintf unsafe > '{}'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let scope = test_support::Scope::new();
+    let (mut command, route) = command(&launcher, "/bin/true", &[]);
+    let mut gate = Admission::new(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let pid = gate.id();
+    gate.cancel_unadmitted_until(Instant::now() + Duration::from_secs(5))
+        .expect("gate has not been admitted")
+        .unwrap();
     drop(gate);
     scope.wait_finished();
     assert!(!Path::new(&format!("/proc/{pid}")).exists());

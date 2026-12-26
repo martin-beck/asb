@@ -99,6 +99,12 @@ impl OutputLock {
         }
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            if shared && crate::interruption::requested() {
+                return Err(format!(
+                    "interrupted while acquiring output lock {}",
+                    path.display()
+                ));
+            }
             match if shared {
                 file.try_lock_shared()
             } else {

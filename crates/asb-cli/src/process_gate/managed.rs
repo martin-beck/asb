@@ -270,15 +270,27 @@ impl ManagedGate {
     /// Resume the guardian, then wait for its exact direct principal to stop
     /// before exec. The caller may attach collectors and externally resume it.
     pub(crate) fn start_measured_principal(&mut self) -> io::Result<u32> {
+        self.start_measured_principal_when(|| true)
+    }
+
+    pub(crate) fn start_measured_principal_when(
+        &mut self,
+        continue_operation: impl Fn() -> bool,
+    ) -> io::Result<u32> {
         self.wait_stopped()?;
         if self.role == "natural-descendants" && !self.receiver.natural_supported {
             return Err(io::Error::other(
                 "runtime gate does not support natural descendant observation",
             ));
         }
-        self.resume()?;
+        if !self.resume_when(&continue_operation)? {
+            return Err(io::Error::other("measured principal startup interrupted"));
+        }
         let deadline = Instant::now() + MEASURED_PRINCIPAL_STARTUP;
         loop {
+            if !continue_operation() {
+                return Err(io::Error::other("measured principal startup interrupted"));
+            }
             let gate = self.id();
             let control = self
                 .control
@@ -514,6 +526,13 @@ impl ManagedGate {
         Ok(())
     }
 
+    pub(crate) fn cancel_unadmitted_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Option<io::Result<ExitStatus>> {
+        (!self.admitted).then(|| self.stop_starting_before(deadline, Child::try_wait, false))
+    }
+
     pub(crate) fn guardian_failed(&self) -> bool {
         self.receiver.guardian_failed
     }
@@ -597,7 +616,7 @@ impl ManagedGate {
             ));
         }
         if !self.admitted {
-            return self.stop_starting_before(deadline, Child::try_wait);
+            return self.stop_starting_before(deadline, Child::try_wait, true);
         } else {
             loop {
                 match self.try_wait() {
@@ -642,6 +661,7 @@ impl ManagedGate {
         &mut self,
         deadline: Instant,
         mut poll: impl FnMut(&mut Child) -> io::Result<Option<ExitStatus>>,
+        handoff_on_failure: bool,
     ) -> io::Result<ExitStatus> {
         // Never TERM or CONT an unknown/legacy stopped launcher. Its watcher
         // may translate TERM into CONT and thereby launch work.
@@ -659,9 +679,14 @@ impl ManagedGate {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    self.handoff();
+                    if handoff_on_failure {
+                        self.handoff();
+                        return Err(io::Error::other(format!(
+                            "cannot confirm startup gate cleanup: {error}; gate retained in wait-only custody"
+                        )));
+                    }
                     return Err(io::Error::other(format!(
-                        "cannot confirm startup gate cleanup: {error}; gate retained in wait-only custody"
+                        "cannot confirm startup gate cleanup: {error}"
                     )));
                 }
             }
@@ -670,10 +695,13 @@ impl ManagedGate {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        self.handoff();
-        Err(io::Error::other(
-            "startup gate cleanup deadline exceeded; gate retained in wait-only custody",
-        ))
+        if handoff_on_failure {
+            self.handoff();
+            return Err(io::Error::other(
+                "startup gate cleanup deadline exceeded; gate retained in wait-only custody",
+            ));
+        }
+        Err(io::Error::other("startup gate cleanup deadline exceeded"))
     }
 }
 
