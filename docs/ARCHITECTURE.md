@@ -13,6 +13,13 @@ invalidate the underlying replay. Their latest status is kept only in the
 controller session; no settlement receipt is published, and an absent receipt
 does not establish that collection or cleanup succeeded.
 
+An internal per-producer writer-quiescence witness is available only after the
+capture pump has joined, its process guardian has confirmed quiescence, and
+both producer output pipes reached EOF. Otherwise it is unavailable. This
+fact is not yet consumed by the supervisor path: it does not authenticate
+capture paths, establish collector completeness, authorize quarantine
+promotion, or attribute events to turns.
+
 An experimental, unwired marker-to-identity join retains the string semantic
 operation ID and returns independently qualified pairs separately. It checks
 the collector-specific transport, attempt, clock, supervisor generation,

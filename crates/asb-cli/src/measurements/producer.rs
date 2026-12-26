@@ -53,8 +53,24 @@ pub(crate) struct Completion {
     pub error: Option<String>,
     pub(crate) stop_preceded_terminal_observation: Option<bool>,
     custody_receipt: Option<Arc<AtomicBool>>,
+    writer_quiescence: WriterQuiescence,
 }
+
+/// A joined pump, a quiescent guardian, and EOF on both producer pipes prove
+/// only that those pipes have no remaining writers. This does not authenticate
+/// capture paths or establish collection, drain, or lifecycle completeness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WriterQuiescence {
+    Confirmed,
+    Unavailable,
+}
+
 impl Completion {
+    #[allow(dead_code)] // Prerequisite for the separately reviewed supervisor path.
+    pub(crate) fn writer_quiescence(&self) -> WriterQuiescence {
+        self.writer_quiescence
+    }
+
     fn failed(exit: Option<ExitStatus>, reason: impl Into<String>) -> Self {
         Self {
             exit,
@@ -67,6 +83,7 @@ impl Completion {
             error: Some(reason.into()),
             stop_preceded_terminal_observation: None,
             custody_receipt: None,
+            writer_quiescence: WriterQuiescence::Unavailable,
         }
     }
     #[cfg(test)]
@@ -86,6 +103,7 @@ impl Completion {
             error: None,
             stop_preceded_terminal_observation: None,
             custody_receipt: None,
+            writer_quiescence: WriterQuiescence::Unavailable,
         }
     }
     #[cfg(test)]
@@ -540,6 +558,7 @@ impl Producer {
                         error: None,
                         stop_preceded_terminal_observation: None,
                         custody_receipt: None,
+                        writer_quiescence: WriterQuiescence::Unavailable,
                     },
                     Err(error) => Completion::failed(None, error),
                 }
@@ -686,6 +705,7 @@ fn capture(
     let mut cleanup_confirmed = false;
     let mut out = gate.take_stdout();
     let mut err = gate.take_stderr();
+    let mut pipe_eof = [false; 2];
     let mut pipes_nonblocking = false;
     let mut interruption_requested = false;
     let mut interruption_requested_evidence = Some(false);
@@ -718,7 +738,6 @@ fn capture(
             return Err("collector cancelled before principal admission".into());
         }
         let mut lengths = [0, 0];
-        let mut eof = [false; 2];
         let mut grace = None;
         let mut stopped = false;
         let mut drain = None;
@@ -811,7 +830,7 @@ fn capture(
                     pipe,
                     &mut files[index],
                     &mut lengths[index],
-                    &mut eof[index],
+                    &mut pipe_eof[index],
                     policy.stream_bytes,
                     grace,
                 )?;
@@ -872,6 +891,11 @@ fn capture(
             error: None,
             stop_preceded_terminal_observation,
             custody_receipt: None,
+            writer_quiescence: if cleanup_confirmed && pipe_eof.into_iter().all(|eof| eof) {
+                WriterQuiescence::Confirmed
+            } else {
+                WriterQuiescence::Unavailable
+            },
         },
         Err(error) => {
             // Do not hand only the child to the generic reaper: capture files
@@ -1881,6 +1905,92 @@ pub(super) mod tests {
             196608
         );
         assert!(producer.stop().capture_complete);
+    }
+
+    #[test]
+    fn writer_quiescence_requires_guardian_and_both_pipe_eofs() {
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn("print('done', flush=True)", None, false);
+        let mut observed = None;
+        until(|| {
+            observed = producer.poll().unwrap();
+            observed.is_some()
+        });
+        let completed = observed.unwrap();
+        assert_eq!(completed.guardian_cleanup_confirmed, Some(true));
+        assert_eq!(completed.writer_quiescence(), WriterQuiescence::Confirmed);
+        assert_eq!(
+            producer.stop().writer_quiescence(),
+            WriterQuiescence::Confirmed
+        );
+    }
+
+    #[test]
+    fn writer_quiescence_does_not_confuse_temporary_drain_with_eof() {
+        use std::os::unix::net::UnixStream;
+
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut output = Vec::new();
+        let mut length = 0;
+        let mut eof = false;
+        assert!(pump(&mut reader, &mut output, &mut length, &mut eof, 1024, None).unwrap());
+        assert!(!eof, "a live writer must not be reported as EOF");
+        drop(writer);
+        assert!(pump(&mut reader, &mut output, &mut length, &mut eof, 1024, None).unwrap());
+        assert!(eof);
+    }
+
+    #[test]
+    fn writer_quiescence_is_unavailable_for_pump_failure_and_timeout() {
+        let fixture = Fixture::new();
+        let mut failed = fixture.spawn("print('write', flush=True)", None, true);
+        let mut observed = None;
+        until(|| {
+            observed = failed.poll().unwrap();
+            observed.is_some()
+        });
+        assert_eq!(
+            observed.unwrap().writer_quiescence(),
+            WriterQuiescence::Unavailable
+        );
+
+        let fixture = Fixture::new();
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::clone(&fixture.release);
+        FAULT.with(|slot| {
+            *slot.borrow_mut() = Some(Fault {
+                kind: "read",
+                reached: Arc::clone(&reached),
+                release,
+            })
+        });
+        let mut delayed = fixture.spawn("print('ready', flush=True)", None, false);
+        until(|| reached.load(Ordering::Acquire));
+        let owner = Arc::new(
+            crate::output_lock::OutputLock::acquire_retained(
+                &fixture.path.join("owner.lock"),
+                "fixture owns capture",
+            )
+            .unwrap(),
+        );
+        let completion = delayed.stop_before_with_owner(Instant::now(), Some(owner));
+        assert_eq!(
+            completion.writer_quiescence(),
+            WriterQuiescence::Unavailable
+        );
+        fixture.release.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn writer_quiescence_remains_unavailable_when_cancelled_before_admission() {
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn("import time; time.sleep(30)", None, false);
+        let completion = producer.stop_before(Instant::now());
+        assert_eq!(
+            completion.writer_quiescence(),
+            WriterQuiescence::Unavailable
+        );
     }
 
     #[test]
