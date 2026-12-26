@@ -110,6 +110,14 @@ application feature list, `available` is null when this result is unknown;
 this nullable application feature is the schema change from version 2.
 After any probe failure, later probes are not attempted because cleanup may be
 unconfirmed; inspect or retry them individually.
+When helper authorization is unknown or the automatic sudo check fails,
+collector-owned advice shows a selected-collector probe command for the
+resolved project. It creates a private temporary directory and retains the
+diagnostic captures there. If `/tmp` is unsuitable as a trusted probe
+ancestor, set `CLOG_PROBE_PARENT` to another suitable absolute directory before
+running the command. Inspect the reported probe status: the command
+tests only the probe invocation, not every possible run or attach argument or
+AppArmor complain mode.
 
 For administrator-managed, read-only helper installations, the installer lock
 files beside the collector directories must already exist and be readable by
