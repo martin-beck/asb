@@ -234,6 +234,13 @@ impl SupervisorCollector {
             retain_supervisor_owner(&mut gate, owner);
             return Err(error);
         }
+        if !matches!(gate.try_wait(), Ok(None)) {
+            drop(input.take());
+            drop(marker_input.take());
+            let _ = gate.request_cancel();
+            retain_supervisor_owner(&mut gate, owner);
+            return Err("supervisor collector exited after readiness".into());
+        }
         Ok(Self {
             gate,
             input,
