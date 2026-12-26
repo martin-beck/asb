@@ -160,9 +160,7 @@ def isolated(args):
                     # shorter attachment budget; leave time for that response.
                     marker_decision_deadline=min(args.kernel_marker_deadline+5,time.monotonic()+5)
                     marker_control.settimeout(max(.001,marker_decision_deadline-time.monotonic()))
-                    with marker_control.makefile('r',encoding='ascii') as control, \
-                         marker_control.makefile('w',encoding='ascii') as output:
-                        marker=supervisor_handshake('/asb-snapshot-storage',output,control,marker_decision_deadline)
+                    marker=supervisor_handshake(marker_control,marker_decision_deadline)
                 except (ImportError,OSError,ValueError,TimeoutError):
                     marker=None
                 finally:

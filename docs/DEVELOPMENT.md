@@ -37,23 +37,19 @@ sequence, and begin/completed/failed phase as separate numeric values. Its
 library is opened through a retained descriptor; callers own the descriptor's
 provenance, immutability, and observer attachment. Loading it can execute code.
 An opt-in `ASB_EXPERIMENTAL_REPLAY_MARKER=1` isolated replay asks the
-controller to compile a bounded marker library into shared snapshot storage.
-Missing compiler or build errors leave it unavailable without failing replay;
-the private supervisor log records build status and `kernel_observer=unavailable`.
-The supervisor opens the shared inode and pauses before starting handlers; a
-dedicated optional Unix socket carries the candidate and decision separately
-from replay lifecycle commands. A failed or timed-out optional connection
-continues without a marker. The controller checks its own open descriptor
-against the reported device/inode, then always disables the marker because
-there is no attached kernel observer. It loads no library before the decision.
-The handshake has been tested across a real node26 Docker bind mount, including
-the matching host/supervisor inode and disabled-observer fallback. The kernel's
-socket peer PID can be checked against the container cgroup and pinned without
-privileged namespace scanning. The pidfd is retained through cleanup and the
-optional handshake shares the existing preparation deadline. This candidate
-is diagnostic and does not prove complete custody. No real workload supervisor or
-production probe has been exercised.
-The handshake is not authenticated root admission or proof of immutability.
+controller to compile a bounded marker library into a sealed anonymous file.
+Missing compiler, sealing support, or build errors leave it unavailable without
+failing replay. The supervisor pauses before starting handlers; a dedicated
+optional Unix socket carries the sealed descriptor and decision separately from
+replay lifecycle commands. The controller authenticates the socket peer against
+the sidecar, checks the returned sealed descriptor and pins the reported task.
+The current integration always sends DISABLE even when an observer is ready.
+It loads no library before the decision, and a failed or timed-out optional
+connection continues without a marker. The sealed-descriptor exchange has an
+offline process fixture, but has not yet been qualified across the production
+container boundary or a real workload supervisor. The retained pidfd and
+bounded handshake are diagnostic and do not prove complete custody.
+The handshake is not authenticated root admission.
 Cross-architecture loading may fail, and collector attachment and attribution
 join are not established. No marker is enabled by normal execution. Failure to
 observe disables the marker without changing replay. The marker encloses only
@@ -69,6 +65,16 @@ status. Sequence must match a separately authenticated attempt-bound broker
 receipt before any semantic turn mapping; neither an alias nor timestamp alone
 is a valid operation identity. Retain ambiguous, late, lost or unjoined events
 as unattributed, and keep supervisor events distinct from agent-tree counts.
+
+The staged `asb_replay_kernel_marker.py` and its marker library provide transport
+building blocks, not qualified attribution. They exchange a sealed marker inode
+over a Unix descriptor channel and can send an ENABLE decision only when the
+caller has independently authenticated the supervisor, checked the returned
+inode and retained a ready observer. Their `observer_ready` input is not proof
+of any of those prerequisites. No production caller enables them yet. A marker
+or `attached-unqualified` receipt does not establish collector completeness,
+operation ownership, or per-turn attribution. The offline protocol fixture is
+`crates/asb-cli/tests/benchmark_replay_marker_handoff.py`.
 
 New AppArmor wire versions retain task-exit observations with thread and
 process-leader generations. Exit counts and a bounded observed-identity

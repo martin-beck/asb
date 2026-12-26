@@ -241,6 +241,14 @@ pub(crate) fn publish_support(root: &std::path::Path) -> Result<(), crate::Error
             include_str!("../../assets/benchmarks/asb_snapshot_handoff.py"),
         ),
         (
+            "asb_replay_kernel_marker.py",
+            include_str!("../../assets/benchmarks/asb_replay_kernel_marker.py"),
+        ),
+        (
+            "asb_replay_kernel_marker.c",
+            include_str!("../../assets/benchmarks/asb_replay_kernel_marker.c"),
+        ),
+        (
             "asb_snapshot_independent.py",
             include_str!("../../assets/benchmarks/asb_snapshot_independent.py"),
         ),

@@ -2,18 +2,56 @@
 
 This does not attach a probe, verify controller custody, or authorize a join.
 Only a caller holding a trusted controller-supplied descriptor may construct it:
-loading the descriptor executes library initialization, and neither its origin
-nor immutability is verified here.
+loading the descriptor executes library initialization. Descriptor exchange
+checks immutability, but peer provenance and observer readiness belong to the
+controller and are not established by this module alone.
 """
 import ctypes
 import os
 import re
+import socket
 import stat
 
 _ALIAS = re.compile(r'(pi|opencode)-(0|[1-9][0-9]{0,15})')
 _MAX_SAFE_INTEGER = 9007199254740991
 _MAX_LIBRARY_BYTES = 1024 * 1024
 _CONTROL_LIMIT = 256
+
+
+def _seal_constants():
+    # Linux UAPI values are stable even when Python was built without the
+    # corresponding fcntl constants; unsupported kernels still reject them.
+    import fcntl
+    return (getattr(fcntl,'F_ADD_SEALS',1033),getattr(fcntl,'F_GET_SEALS',1034),
+            getattr(fcntl,'F_SEAL_WRITE',8) | getattr(fcntl,'F_SEAL_GROW',4)
+            | getattr(fcntl,'F_SEAL_SHRINK',2) | getattr(fcntl,'F_SEAL_SEAL',1))
+
+
+def authenticate_supervisor_peer(peer, sidecar_pid):
+    import select
+    import socket
+    import struct
+    from pathlib import Path
+    if type(sidecar_pid) is not int or sidecar_pid <= 1:
+        raise ValueError('snapshot supervisor sidecar identity is unavailable')
+    credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+    pid, _, _ = struct.unpack('3i', credentials)
+    if pid <= 1:
+        raise ValueError('snapshot supervisor peer PID is unavailable')
+    descriptor = os.pidfd_open(pid)
+    try:
+        poller = select.poll(); poller.register(descriptor, select.POLLIN)
+        if poller.poll(0) or _read_proc(Path(f'/proc/{pid}/cgroup'),4096) != _read_proc(Path(f'/proc/{sidecar_pid}/cgroup'),4096):
+            raise ValueError('snapshot supervisor peer is not live in the sidecar')
+        try:
+            if os.stat(f'/proc/{pid}/ns/pid').st_ino != os.stat(f'/proc/{sidecar_pid}/ns/pid').st_ino:
+                raise ValueError('snapshot supervisor peer namespace changed')
+        except PermissionError:
+            pass
+        return descriptor, pid
+    except BaseException:
+        os.close(descriptor)
+        raise
 
 
 def pin_supervisor(frame, fd, sidecar_pid, peer):
@@ -110,27 +148,126 @@ def open_pinned(path):
         raise
 
 
-def supervisor_handshake(directory, output, control, deadline=None):
+def _wait_channel(channel, deadline, *, write=False):
+    import select
+    import time
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('snapshot marker descriptor handoff timed out')
+    ready = select.select([] if write else [channel], [channel] if write else [], [], remaining)
+    if not (ready[1] if write else ready[0]):
+        raise TimeoutError('snapshot marker descriptor handoff timed out')
+
+
+def send_marker_descriptor(channel, fd, deadline):
+    import array
+    import socket
+    _wait_channel(channel, deadline, write=True)
+    raw = socket.socket(fileno=os.dup(channel.fileno()))
+    try:
+        sent = raw.sendmsg([b'M'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                    array.array('i', [fd]))], socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+    finally:raw.close()
+    if sent != 1:
+        raise OSError('snapshot marker descriptor send was incomplete')
+
+
+def open_sealed_marker(data):
+    import fcntl
+    if not isinstance(data, bytes) or not 1 <= len(data) <= _MAX_LIBRARY_BYTES:
+        raise ValueError('snapshot marker build is invalid')
+    fd = os.memfd_create('asb-replay-marker', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        remaining = memoryview(data)
+        while remaining:
+            count = os.write(fd, remaining)
+            if count <= 0:
+                raise OSError('snapshot marker build write was incomplete')
+            remaining = remaining[count:]
+        add_seals,get_seals,seals = _seal_constants()
+        fcntl.fcntl(fd, add_seals, seals)
+        if fcntl.fcntl(fd, get_seals) & seals != seals:
+            raise ValueError('snapshot marker build is not immutable')
+        readonly = os.open('/proc/self/fd/'+str(fd), os.O_RDONLY | os.O_CLOEXEC)
+        if os.fstat(readonly).st_ino != os.fstat(fd).st_ino:
+            os.close(readonly)
+            raise ValueError('snapshot marker descriptor changed')
+        os.close(fd)
+        return readonly
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def receive_marker_descriptor(channel, deadline, expected_fd=None):
+    import array
+    import fcntl
+    import socket
+    descriptors = array.array('i')
+    received = []
+    try:
+        _wait_channel(channel, deadline)
+        raw = socket.socket(fileno=os.dup(channel.fileno()))
+        try:
+            frame, ancillary, flags, _ = raw.recvmsg(1, socket.CMSG_SPACE(descriptors.itemsize * 8),
+                                                       socket.MSG_CMSG_CLOEXEC | socket.MSG_DONTWAIT)
+        finally:raw.close()
+        valid = True
+        for level, kind, data in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                if len(data) % descriptors.itemsize:
+                    valid = False
+                descriptors.frombytes(data[:len(data) - len(data) % descriptors.itemsize])
+                received.extend(descriptors.tolist())
+                descriptors = array.array('i')
+            else:
+                valid = False
+        if not valid or frame != b'M' or flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC) or len(received) != 1:
+            raise ValueError('invalid snapshot marker descriptor frame')
+        actual = os.fstat(received[0])
+        _,get_seals,seals = _seal_constants()
+        if (not stat.S_ISREG(actual.st_mode) or not 1 <= actual.st_size <= _MAX_LIBRARY_BYTES
+                or fcntl.fcntl(received[0], get_seals) & seals != seals):
+            raise ValueError('snapshot marker descriptor is not sealed')
+        if expected_fd is not None:
+            expected = os.fstat(expected_fd)
+            if ((actual.st_dev, actual.st_ino, actual.st_size)
+                    != (expected.st_dev, expected.st_ino, expected.st_size)):
+                raise ValueError('snapshot marker descriptor does not match held inode')
+        return received.pop()
+    finally:
+        for fd in received:
+            os.close(fd)
+
+
+def _send_frame(channel, frame, deadline):
+    raw = socket.socket(fileno=os.dup(channel.fileno()))
+    try:
+        view = memoryview(frame)
+        while view:
+            _wait_channel(raw, deadline, write=True)
+            try:count = raw.send(view, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+            except BlockingIOError:continue
+            if count <= 0:
+                raise EOFError('snapshot marker channel closed while sending')
+            view = view[count:]
+    finally:raw.close()
+
+
+def supervisor_handshake(channel, deadline):
     """Pause before handler creation; only ENABLE installs the marker.
 
     Device/inode values are candidates until the controller independently
     checks the held inode and pins the host supervisor task. A disabled or
     failed observer must not affect snapshot replay.
     """
-    path = os.path.join(directory, 'snapshot-replay-marker.so')
     fd = None
-    announced = False
-    def remaining():
-        import time
-        return 5 if deadline is None else max(0,min(5,deadline-time.monotonic()))
     try:
-        if remaining() <= 0:return None
-        fd = open_pinned(path)
+        fd = receive_marker_descriptor(channel, deadline)
         info = os.fstat(fd)
-        output.write('MARKER:'+str(info.st_dev)+':'+str(info.st_ino)+':'+str(os.getpid())+'\n')
-        output.flush()
-        announced = True
-        request = supervisor_control(control, remaining())
+        send_marker_descriptor(channel, fd, deadline)
+        _send_frame(channel, f'MARKER:{info.st_dev}:{info.st_ino}:{os.getpid()}\n'.encode('ascii'), deadline)
+        request = read_control_frame(channel, deadline).decode('ascii')
         if request == 'DISABLE\n':return None
         if re.fullmatch(r'ENABLE:[0-9a-f]{32}\n', request):
             attempt = bytes.fromhex(request[7:39])
@@ -138,67 +275,53 @@ def supervisor_handshake(directory, output, control, deadline=None):
                 return ReplayKernelMarker(fd,attempt)
         return None
     except Exception:
-        if not announced:
-            try:
-                output.write('MARKER:UNAVAILABLE\n')
-                output.flush()
-                supervisor_control(control,remaining())
-                return None
-            except Exception:
-                return None
         return None
     finally:
         if fd is not None:os.close(fd)
+        try:channel.shutdown(socket.SHUT_RDWR)
+        except OSError:pass
     return None
 
 
-def supervisor_control(stream, timeout):
-    """Consume only a marker decision, leaving later STOP/CLEANUP untouched."""
-    import io
-    import time
-    if isinstance(stream,io.StringIO):
-        position=stream.tell();line=stream.readline(_CONTROL_LIMIT)
-        if line.startswith(('DISABLE','ENABLE:')):return line
-        stream.seek(position);return ''
-    # Socket makefiles can block in readline after a prefix was delivered.
-    # Read a byte at a time without userspace buffering until the absolute
-    # deadline; the caller closes this dedicated optional channel on failure.
-    try:
-        return read_control_frame(stream,time.monotonic()+max(0,timeout)).decode('ascii')
-    except (TimeoutError,EOFError,UnicodeDecodeError,ValueError):
-        return ''
+def controller_handshake(frame, fd, channel, deadline, *, attempt=None, observer_ready=False):
+    """Send a decision after caller verifies peer, inode, and observer readiness.
 
-
-def controller_handshake(frame, fd, control):
-    """Check a candidate inode and keep observation disabled without a probe."""
+    A ready observer provides only unqualified live-attach evidence. The
+    caller owns authentication, deadline, and retention of the observer.
+    """
     info = os.fstat(fd)
     match = re.fullmatch(rb'MARKER:([0-9]{1,20}):([0-9]{1,20}):([0-9]{1,10})\n', frame)
     status = ('claimed-inode-matches' if match is not None and int(match.group(1)) == info.st_dev
               and int(match.group(2)) == info.st_ino and int(match.group(3)) > 1
               else 'identity-unavailable')
-    control.write(b'DISABLE\n')
-    control.flush()
-    return {'status':status,'kernel_observer':'unavailable','causal_attribution':False}
+    enabled = (status == 'claimed-inode-matches' and observer_ready is True
+               and type(attempt) is bytes and len(attempt) == 16 and any(attempt))
+    try:
+        _send_frame(channel, b'ENABLE:' + attempt.hex().encode('ascii') + b'\n' if enabled else b'DISABLE\n', deadline)
+    except Exception:
+        try:channel.shutdown(socket.SHUT_RDWR)
+        except OSError:pass
+        raise
+    return {'status':status,'kernel_observer':'attached-unqualified' if enabled else 'unavailable',
+            'causal_attribution':False}
 
 
-def read_control_frame(stream, deadline):
+def read_control_frame(channel, deadline):
     """Read one bounded line without buffering beyond its terminating newline."""
-    import selectors
-    import time
-    value = bytearray()
-    with selectors.DefaultSelector() as selector:
-        selector.register(stream, selectors.EVENT_READ)
+    raw = socket.socket(fileno=os.dup(channel.fileno()))
+    try:
+        value = bytearray()
         while len(value) < _CONTROL_LIMIT:
-            remaining = deadline-time.monotonic()
-            if remaining <= 0 or not selector.select(remaining):
-                raise TimeoutError('snapshot marker handshake timed out')
-            byte = os.read(stream.fileno(),1)
+            _wait_channel(raw, deadline)
+            try:byte = raw.recv(1, socket.MSG_DONTWAIT)
+            except BlockingIOError:continue
             if not byte:
                 raise EOFError('snapshot marker handshake ended before readiness')
             value.extend(byte)
             if byte == b'\n':
                 return bytes(value)
-    raise ValueError('snapshot marker handshake exceeds its bound')
+        raise ValueError('snapshot marker handshake exceeds its bound')
+    finally:raw.close()
 
 
 def open_library(fd):

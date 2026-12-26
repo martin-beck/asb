@@ -1288,27 +1288,9 @@ class IsolatedSnapshot:
             self._copy_runtime(container)
             if replay and os.environ.get('ASB_EXPERIMENTAL_REPLAY_MARKER') == '1':
                 try:
+                    from asb_replay_kernel_marker import open_sealed_marker
                     marker_bytes=_build_marker_library(task.artifacts,timeout=_marker_budget(deadline))
-                    # Preserve the exact build only in the controller-owned
-                    # artifacts until the sidecar inode and observer can be
-                    # bound before any supervisor handler is started.
-                    marker_path=task.workspace.snapshot_storage/'snapshot-replay-marker.so'
-                    fd=os.open(marker_path,os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,0o600)
-                    self.marker_fd=fd
-                    with os.fdopen(os.dup(fd),'wb') as output:
-                        output.write(marker_bytes);output.flush();os.fsync(output.fileno())
-                    os.lseek(fd,0,os.SEEK_SET)
-                    info=os.fstat(fd)
-                    if not stat.S_ISREG(info.st_mode) or info.st_size != len(marker_bytes):
-                        raise ValueError('snapshot marker build identity is invalid')
-                    # Dynamic loaders reject an ELF while this process holds
-                    # it open writable. Keep the writer until the path has
-                    # been reopened and both descriptors identify one inode.
-                    pinned=os.open(marker_path,os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-                    pinned_info=os.fstat(pinned)
-                    if (pinned_info.st_dev,pinned_info.st_ino,pinned_info.st_size) != (info.st_dev,info.st_ino,info.st_size):
-                        os.close(pinned);raise ValueError('snapshot marker build changed')
-                    os.close(fd);self.marker_fd=pinned
+                    self.marker_fd=open_sealed_marker(marker_bytes)
                     self.marker_socket_path=task.workspace.snapshot_storage/'replay-observer.sock'
                     storage_fd=os.open(task.workspace.snapshot_storage,os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
                     try:
@@ -1363,13 +1345,22 @@ class IsolatedSnapshot:
             if self.marker_fd is not None:
                 peer=stream=None
                 try:
-                    from asb_replay_kernel_marker import accept_supervisor,controller_handshake,optional_deadline,pin_supervisor,read_control_frame
+                    from asb_replay_kernel_marker import (accept_supervisor,authenticate_supervisor_peer,
+                        controller_handshake,optional_deadline,pin_supervisor,read_control_frame,
+                        receive_marker_descriptor,send_marker_descriptor)
                     peer=accept_supervisor(self.marker_listener,self.process.stdout,marker_accept_deadline)
                     if peer is None:raise ValueError('snapshot marker peer unavailable before supervisor readiness')
                     marker_deadline=optional_deadline(deadline)
                     peer.settimeout(max(.01,marker_deadline-time.monotonic()))
-                    stream=peer.makefile('rwb',buffering=0)
-                    frame=read_control_frame(stream,marker_deadline)
+                    self._check_generation()
+                    peer_fd,_=authenticate_supervisor_peer(peer,self.side_initial[0])
+                    try:
+                        self._check_generation()
+                        send_marker_descriptor(peer,self.marker_fd,marker_deadline)
+                        returned=receive_marker_descriptor(peer,marker_deadline,expected_fd=self.marker_fd)
+                        os.close(returned)
+                        frame=read_control_frame(peer,marker_deadline)
+                    finally:os.close(peer_fd)
                     # The supervisor remains blocked while its candidate host
                     # identity is checked. No observer exists yet, so the
                     # subsequent response always disables marker calls.
@@ -1391,7 +1382,7 @@ class IsolatedSnapshot:
                             observer_status=supervisor_observer(pid,pinned,marker_deadline)
                         except Exception:
                             observer_status='unavailable'
-                    self.marker_readiness=controller_handshake(frame,self.marker_fd,stream)
+                    self.marker_readiness=controller_handshake(frame,self.marker_fd,peer,marker_deadline)
                     self.marker_readiness['supervisor_collector']=observer_status if observer_status in ('ready','unavailable') else 'unavailable'
                     self.marker_readiness['supervisor']='peer-pidfd-pinned-unverified' if pinned is not None else 'unavailable'
                     if pinned is not None:self.marker_readiness['start_ticks']=pinned
