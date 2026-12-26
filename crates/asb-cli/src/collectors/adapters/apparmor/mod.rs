@@ -701,11 +701,7 @@ impl CollectorAdapter for AppArmorCollector {
                 },
                 description: "Helper authorization is checked during collector startup",
                 remediation: Some(StandaloneRemediation {
-                    description: if options.scoped_sudo {
-                        "Ask the host administrator to authorize the exact helper invocation; tracing helpers have privileged access."
-                    } else {
-                        "Automatic selection requires sudo -n true; alternatively select --collector apparmor explicitly and ask the administrator to authorize its exact helper invocation. Tracing helpers have privileged access."
-                    },
+                    description: "Ask the host administrator to authorize the exact helper invocation; tracing helpers have privileged access.",
                     action: None,
                     advice: collectors::scoped_privilege_advice("apparmor", project),
                     observation: None,
