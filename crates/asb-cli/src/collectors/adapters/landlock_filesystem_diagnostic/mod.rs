@@ -29,6 +29,67 @@ mod program;
 pub(crate) mod replay_observer;
 mod report;
 
+pub(crate) fn supervisor_marker_observations(
+    reader: impl std::io::Read,
+    target: measurements::ProcessIdentity,
+) -> Result<measurements::SupervisorObservations, String> {
+    let mut markers = Vec::new();
+    let mut events = Vec::new();
+    let stream = core_protocol::visit_with_marker_observations(
+        reader,
+        true,
+        |event| {
+            if events.len() >= measurements::MAX_SUPERVISOR_HOOK_EVENTS {
+                return Err("supervisor hook observation limit exceeded".into());
+            }
+            let event = measurements::SupervisorHookObservation {
+                sequence: event.sequence,
+                pid: event.pid,
+                tid: event.tid,
+                generation: event.start_boottime_ns.ok_or("missing task generation")?,
+                leader_generation: event
+                    .process_start_boottime_ns
+                    .ok_or("missing leader generation")?,
+                hook_id: event.hook_id,
+                entry_ns: event.entry_ns,
+                exit_ns: event.exit_ns,
+            };
+            if !event.valid() {
+                return Err("invalid supervisor hook identity or interval".into());
+            }
+            events.push(event);
+            Ok(())
+        },
+        |_| Ok(()),
+        |marker| {
+            if markers.len() >= 8192 {
+                return Err("supervisor marker observation limit exceeded".into());
+            }
+            markers.push(marker);
+            Ok(())
+        },
+    )?;
+    if stream.target.is_none_or(|receipt| {
+        receipt.pid != target.pid
+            || receipt.start_ticks != target.start_time_ticks
+            || !receipt.attach
+    }) {
+        return Err("supervisor Landlock capture target mismatch".into());
+    }
+    let integrity = &stream.integrity;
+    let hook_quality = if integrity.ring_buffer_drops != 0
+        || integrity.correlation_overflows != 0
+        || integrity.unmatched_entries != 0
+        || integrity.lifecycle_gaps != 0
+        || integrity.reader_truncations != 0
+    {
+        "unavailable-recorded-loss"
+    } else {
+        "unqualified-live-attach"
+    };
+    Ok((markers, events, stream.replay_marker_status, hook_quality))
+}
+
 #[cfg(test)]
 pub(crate) fn boundary_fixture_ready(capture: &[u8]) -> Result<bool, String> {
     core_protocol::startup_ready(capture)

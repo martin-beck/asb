@@ -1869,6 +1869,34 @@ fn attach(
                 errors.push(error);
             }
         }
+        if control
+            .as_ref()
+            .and_then(|value| value.marker.as_ref())
+            .is_some()
+        {
+            use std::os::fd::AsFd;
+            let observation = crate::measurements::bound_supervisor_transport(
+                session.supervisor_marker_observations(identities[index]),
+            );
+            let sent = serde_json::to_vec(&observation).ok().is_some_and(|bytes| {
+                crate::measurements::marker_descriptor::sealed_snapshot(
+                    &bytes,
+                    crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES,
+                )
+                .is_ok_and(|snapshot| {
+                    crate::measurements::marker_descriptor::send_snapshot_until(
+                        std::io::stdin().as_fd(),
+                        snapshot.as_fd(),
+                        std::time::Instant::now() + std::time::Duration::from_secs(2),
+                        crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES as i64,
+                    )
+                    .is_ok()
+                })
+            });
+            if !sent {
+                eprintln!("clog: optional supervisor observations could not be handed off");
+            }
+        }
         if let Err(error) = session.finish_standalone() {
             errors.push(error);
         }
