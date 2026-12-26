@@ -117,6 +117,188 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn native_replay_broker_guest_controller_report_paging_integration() {
+    use crate::agents::auxiliary::AuxiliaryPlan;
+    use crate::measurements::turns::{self, Boundaries, SemanticOperation, State};
+    use crate::workloads::integration_import_replay_identity;
+    use std::process::Command;
+
+    let supports_python = |candidate: &std::ffi::OsStr| {
+        Command::new(candidate)
+            .args([
+                "-c",
+                "import sys, tomllib; sys.exit(sys.version_info < (3, 11))",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let python = match std::env::var_os("ASB_TEST_PYTHON") {
+        Some(explicit) => {
+            assert!(
+                supports_python(&explicit),
+                "ASB_TEST_PYTHON must name Python 3.11 or newer with tomllib"
+            );
+            explicit
+        }
+        None => {
+            let Some(found) = ["python3", "python3.13", "python3.12", "python3.11"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .find(|candidate| supports_python(candidate))
+            else {
+                eprintln!(
+                    "SKIP native replay integration: Python 3.11+ with tomllib is unavailable; set ASB_TEST_PYTHON to a suitable interpreter"
+                );
+                return;
+            };
+            found
+        }
+    };
+    let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (agent, source) in [
+        ("pi", "pi-extension-turn-end-v1"),
+        ("opencode", "opencode-step-finish-v1"),
+    ] {
+        for case in ["valid", "mismatch", "partial"] {
+            let fixture = Fixture::new();
+            let manifest = fixture.seed("", 1);
+            let mut command = Command::new("node");
+            command
+                .arg(project.join("tests/native_replay_receipt_service.mjs"))
+                .env("ASB_NATIVE_TOOL_AGENT", agent)
+                .env("ASB_RECEIPT_FIXTURE_COUNT", "70");
+            let mut service = AuxiliaryPlan::new(command)
+                .observe_replay(&"2a".repeat(32), "exact")
+                .start_with_diagnostic(Path::new("/dev/null"))
+                .unwrap();
+            service.settle().unwrap();
+            let receipt = service.take_replay_observation().unwrap();
+            assert_eq!(receipt.agent, agent);
+            assert_eq!(receipt.completed_exchanges, 70);
+            let key = [42; 32];
+            let mut operations = Vec::new();
+            for index in 1..=70 {
+                for (id, kind, parent, digest) in [
+                    (format!("turn-{index}"), "agent.turn", None, None),
+                    (
+                        format!("turn-{index}-model"),
+                        "model.response",
+                        Some(format!("turn-{index}")),
+                        None,
+                    ),
+                    (
+                        format!("turn-{index}-tool-1"),
+                        "tool.call",
+                        Some(format!("turn-{index}")),
+                        Some(turns::proxy_call_hmac(
+                            &key,
+                            format!("private-call-{}", index - 1).as_bytes(),
+                        )),
+                    ),
+                ] {
+                    operations.push(SemanticOperation {
+                        id,
+                        turn: index,
+                        parent,
+                        kind: kind.into(),
+                        source: source.into(),
+                        proxy_call_id_sha256: digest.clone(),
+                        native_call_id_sha256: digest,
+                    });
+                }
+            }
+            if case == "mismatch" {
+                operations[2].native_call_id_sha256 = Some("f".repeat(64));
+            }
+            let identity = turns::correlate_native_replay_operations(&operations, &receipt, true);
+            let encoded = identity.encode_pages().unwrap();
+            let pages: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(
+                pages["assigned_count"],
+                if case == "mismatch" { 69 } else { 70 }
+            );
+            assert_eq!(pages["pages"].as_array().unwrap().len(), 2);
+            let guest = fixture.0.join("guest");
+            let output = fixture.0.join("controller");
+            fs::create_dir_all(guest.join("exports")).unwrap();
+            fs::create_dir_all(&output).unwrap();
+            let exported =
+                crate::agents::driver::integration_export_replay_identity(&guest, &encoded)
+                    .unwrap();
+            let metadata_path = fixture.write(
+                "metadata.json",
+                json!({
+                    "schema_version":1,"exit_code":0,"final_response":null,"token_usage":{},
+                    "steps":null,"execution_failure":null,"tree_quiesced":true,
+                    "exported_artifacts":[exported]
+                })
+                .to_string(),
+            );
+            let transfer = Command::new(&python)
+                .arg("-B")
+                .arg(project.join("tests/native_replay_guest_export.py"))
+                .arg(guest.join("exports"))
+                .arg(&output)
+                .arg(metadata_path)
+                .arg(case)
+                .output()
+                .unwrap();
+            assert!(
+                transfer.status.success(),
+                "{}",
+                String::from_utf8_lossy(&transfer.stderr)
+            );
+            let metadata = serde_json::from_slice(&transfer.stdout).unwrap();
+            let imported = integration_import_replay_identity(metadata, &output);
+            assert_eq!(imported.is_some(), case != "partial");
+
+            let measurements = fixture.0.join("sweep-results/000-0/measurements");
+            let mut session =
+                crate::measurements::Session::start_with_collectors(&measurements, &[], None)
+                    .unwrap();
+            let raw: Boundaries = serde_json::from_value(json!({
+                "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+                "completed":true,"turn_end_events":70,"total_turns":70,
+                "turns":(1..=70).map(|i|json!({"index":i,"start_ns":i*100,"end_ns":i*100+50,"tool_calls":1})).collect::<Vec<_>>()
+            })).unwrap();
+            {
+                let state = session.state::<State>();
+                let mut state = state.borrow_mut();
+                state.boundaries = Some(raw);
+                state.operations = operations;
+                state.proxy_call_key = Some(key);
+                state.replay_observation = imported;
+            }
+            turns::publish(&mut session, Some(70), &[]).unwrap();
+            run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+            let report = fixture.0.join("results/sweep-comparison");
+            let html = fs::read_to_string(report.join("landlock-analysis-report.html")).unwrap();
+            if case == "partial" {
+                assert!(!html.contains("Native replay call identity correspondences:"));
+            } else {
+                let assigned = if case == "mismatch" { 69 } else { 70 };
+                assert!(html.contains(&format!(
+                    "Native replay call identity correspondences: {assigned} linked"
+                )));
+                assert!(html.contains("Correspondence is not causal attribution"));
+            }
+            for file in [
+                "landlock-analysis-report.html",
+                "report.html",
+                "comparison.json",
+            ] {
+                let content = fs::read_to_string(report.join(file)).unwrap();
+                assert!(!content.contains("private-call-"));
+                assert!(!content.contains(&"2a".repeat(32)));
+            }
+        }
+    }
+}
+
 #[test]
 fn turn_report_compares_all_phases_without_inventing_missing_measurements() {
     let fixture = Fixture::new();

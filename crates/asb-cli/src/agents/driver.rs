@@ -1431,6 +1431,14 @@ fn export_optional_replay_identity(
     )
 }
 
+#[cfg(test)]
+pub(crate) fn integration_export_replay_identity(
+    run_dir: &Path,
+    bytes: &[u8],
+) -> Option<GuestArtifactReceipt> {
+    export_optional_replay_identity(run_dir, 0, bytes)
+}
+
 fn export_optional_replay_identity_with(
     run_dir: &Path,
     index: usize,
