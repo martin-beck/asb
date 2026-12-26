@@ -9,7 +9,10 @@ import os
 import re
 import secrets
 import selectors
+import shutil
+import socket
 import socketserver
+import stat
 import subprocess
 import sys
 import tarfile
@@ -124,6 +127,43 @@ def _process_start_ticks(pid):
 def _verify_process_ticks(pid, expected):
     if expected is not None and _process_start_ticks(pid) != expected:
         raise ValueError('snapshot process identity changed during namespace handoff')
+
+
+def _read_marker_library(path):
+    fd=os.open(path,os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= 1024*1024:
+            raise ValueError('snapshot replay marker build is invalid')
+        chunks=[];remaining=info.st_size
+        while remaining:
+            chunk=os.read(fd,min(remaining,65536))
+            if not chunk:raise ValueError('snapshot replay marker build is truncated')
+            chunks.append(chunk);remaining-=len(chunk)
+        if os.read(fd,1):raise ValueError('snapshot replay marker build changed')
+        return b''.join(chunks)
+    finally:os.close(fd)
+
+
+def _marker_budget(deadline, maximum=5):
+    # Optional observation must leave preparation its own time to complete.
+    remaining=deadline-time.monotonic()
+    budget=min(maximum,max(0,(remaining-1)/4))
+    if budget < .05:raise TimeoutError('snapshot marker has no optional preparation budget')
+    return budget
+
+
+def _build_marker_library(directory,timeout=5):
+    """Compile a bounded per-attempt marker; never load it in the controller."""
+    compiler=shutil.which('cc')
+    if not compiler:raise ValueError('snapshot replay marker C compiler is unavailable')
+    with tempfile.TemporaryDirectory(prefix='asb-marker-',dir=directory) as build:
+        source=Path(__file__).with_name('asb_replay_kernel_marker.c')
+        output=Path(build)/'marker.so'
+        subprocess.run([compiler,'-shared','-fPIC','-O2',str(source),'-o',str(output)],
+                       stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                       check=True,timeout=timeout)
+        return _read_marker_library(output)
 
 
 def _cgroup_state(directory):
@@ -1182,7 +1222,7 @@ def check_custody(container, initial, processes, python, command):
 
 class IsolatedSnapshot:
     """Keep Btrfs history in an owned container, exposing live roots only."""
-    def __init__(self,task,tools,owner,docker_command,deadline,replay=False,extra_roots=(),target='/testbed',typed_entry=False):
+    def __init__(self,task,tools,owner,docker_command,deadline,replay=False,extra_roots=(),target='/testbed',typed_entry=False,supervisor_observer=None):
         if os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') != '1':
             raise ExecutionError('isolated snapshot custody requires explicit experimental opt-in')
         from asb_resources import owned_resource
@@ -1206,6 +1246,13 @@ class IsolatedSnapshot:
         self.owned_resource=owned_resource
         self.python=required_tools(tools)['python3']
         self.runtime_identity=self.runtime_identity_key=self.runtime_identity_witness=None
+        self.marker_readiness={'status':'not-requested','kernel_observer':'unavailable',
+                               'causal_attribution':False}
+        self.marker_fd=None
+        self.marker_supervisor_pidfd=None
+        self.marker_listener=None
+        self.marker_socket_path=None
+        self.marker_socket_identity=None
         self.mutation_baseline=None
         try:
             container=task.workspace.container
@@ -1239,6 +1286,30 @@ class IsolatedSnapshot:
             setup=self.sidecar.exec_run(['/bin/mkdir','-p','/opt/asb-private','/asb-snapshot-storage/source/0'],user='0')
             if setup.exit_code:raise ExecutionError('snapshot custody preparation failed')
             self._copy_runtime(container)
+            if replay and os.environ.get('ASB_EXPERIMENTAL_REPLAY_MARKER') == '1':
+                try:
+                    from asb_replay_kernel_marker import open_sealed_marker
+                    marker_bytes=_build_marker_library(task.artifacts,timeout=_marker_budget(deadline))
+                    self.marker_fd=open_sealed_marker(marker_bytes)
+                    self.marker_socket_path=task.workspace.snapshot_storage/'replay-observer.sock'
+                    storage_fd=os.open(task.workspace.snapshot_storage,os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                    try:
+                        self.marker_listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+                        self.marker_listener.bind(f'/proc/self/fd/{storage_fd}/replay-observer.sock')
+                        socket_stat=os.stat('replay-observer.sock',dir_fd=storage_fd,follow_symlinks=False)
+                        self.marker_socket_identity=(socket_stat.st_dev,socket_stat.st_ino)
+                        self.marker_listener.listen(1)
+                    finally:os.close(storage_fd)
+                    self.marker_readiness={'status':'controller-built','kernel_observer':'unavailable',
+                                           'causal_attribution':False}
+                except Exception as error:
+                    if self.marker_listener is not None:
+                        self.marker_listener.close();self.marker_listener=None
+                    self._remove_marker_socket()
+                    if self.marker_fd is not None:
+                        os.close(self.marker_fd);self.marker_fd=None
+                    self.marker_readiness={'status':'library-unavailable','kernel_observer':'unavailable',
+                                           'causal_attribution':False,'reason':type(error).__name__}
             if replay and typed_entry:
                 upload(container,'/opt/asb-private',[
                     ('asb_snapshot_entry.py',(Path(__file__).parent/'asb_snapshot_entry.py').read_bytes(),0o600)],
@@ -1264,9 +1335,71 @@ class IsolatedSnapshot:
                 '--btrfs',tools['btrfs'],'--mkfs',tools['mkfs.btrfs'],'--rsync',tools['rsync']]
             if replay:args += ['--replay-archive','/asb-snapshot-storage/workspace-snapshots.tar',
                                '--replay-witness','/asb-snapshot-storage/'+REPLAY_WITNESS_NAME]
+            if self.marker_fd is not None:
+                marker_accept_deadline=deadline-max(6,(deadline-time.monotonic())*.25)
+                args += ['--kernel-marker','--kernel-marker-socket','/asb-snapshot-storage/replay-observer.sock',
+                         '--kernel-marker-deadline',str(marker_accept_deadline)]
             if typed_entry:args += ['--typed-entry']
             for root in extra_roots:args += ['--extra-root',root]
             self.process=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log)
+            if self.marker_fd is not None:
+                peer=stream=None
+                try:
+                    from asb_replay_kernel_marker import (accept_supervisor,authenticate_supervisor_peer,
+                        controller_handshake,optional_deadline,pin_supervisor,read_control_frame,
+                        receive_marker_descriptor,send_marker_descriptor)
+                    peer=accept_supervisor(self.marker_listener,self.process.stdout,marker_accept_deadline)
+                    if peer is None:raise ValueError('snapshot marker peer unavailable before supervisor readiness')
+                    marker_deadline=optional_deadline(deadline)
+                    peer.settimeout(max(.01,marker_deadline-time.monotonic()))
+                    self._check_generation()
+                    peer_fd,_=authenticate_supervisor_peer(peer,self.side_initial[0])
+                    try:
+                        self._check_generation()
+                        send_marker_descriptor(peer,self.marker_fd,marker_deadline)
+                        returned=receive_marker_descriptor(peer,marker_deadline,expected_fd=self.marker_fd)
+                        os.close(returned)
+                        frame=read_control_frame(peer,marker_deadline)
+                    finally:os.close(peer_fd)
+                    # The supervisor remains blocked while its candidate host
+                    # identity is checked. No observer exists yet, so the
+                    # subsequent response always disables marker calls.
+                    pinned=None
+                    try:
+                        self._check_generation()
+                        pidfd,pid,ticks=pin_supervisor(frame,self.marker_fd,self.side_initial[0],peer)
+                        try:
+                            self._check_generation()
+                            pinned=ticks
+                            self.marker_supervisor_pidfd=pidfd
+                        except BaseException:
+                            os.close(pidfd);raise
+                    except (OSError,ValueError,ExecutionError):
+                        pass
+                    observer_status='unavailable'
+                    if pinned is not None and supervisor_observer is not None:
+                        try:
+                            observer_status=supervisor_observer(pid,pinned,marker_deadline)
+                        except Exception:
+                            observer_status='unavailable'
+                    self.marker_readiness=controller_handshake(frame,self.marker_fd,peer,marker_deadline)
+                    self.marker_readiness['supervisor_collector']=observer_status if observer_status in ('ready','unavailable') else 'unavailable'
+                    self.marker_readiness['supervisor']='peer-pidfd-pinned-unverified' if pinned is not None else 'unavailable'
+                    if pinned is not None:self.marker_readiness['start_ticks']=pinned
+                except Exception as error:
+                    self.marker_readiness={'status':'handshake-unavailable','kernel_observer':'unavailable',
+                                           'causal_attribution':False,'reason':type(error).__name__}
+                finally:
+                    for resource in (stream,peer,self.marker_listener):
+                        if resource is not None:
+                            try:resource.close()
+                            except OSError:pass
+                    self.marker_listener=None
+                    if self.marker_fd is not None:
+                        try:os.close(self.marker_fd)
+                        except OSError:pass
+                        self.marker_fd=None
+                    self._remove_marker_socket()
             with selectors.DefaultSelector() as selector:
                 selector.register(self.process.stdout,selectors.EVENT_READ)
                 if not selector.select(max(0,deadline-time.monotonic())):
@@ -1325,7 +1458,7 @@ class IsolatedSnapshot:
             if not self.sidecar.put_archive('/opt/asb-private',archive):
                 raise ExecutionError('snapshot runtime transfer failed')
         files=[]
-        for name in ('asb_snapshot_guest.py','asb_snapshot_service.py','asb_snapshot_send.py','asb_snapshot_handoff.py',
+        for name in ('asb_snapshot_guest.py','asb_snapshot_service.py','asb_replay_kernel_marker.py','asb_snapshot_send.py','asb_snapshot_handoff.py',
                      'asb_snapshot_workspace.py','asb_snapshot_topology.py'):
             files.append((name,(Path(__file__).parent/name).read_bytes(),0o600))
         upload(self.sidecar,'/opt/asb-private',files,temporary_dir=self.task.artifacts,owner=(0,0))
@@ -1508,6 +1641,16 @@ class IsolatedSnapshot:
             if resource is not None:resource.remove(force=True)
             self.sidecar=None
 
+    def _remove_marker_socket(self):
+        path=getattr(self,'marker_socket_path',None)
+        identity=getattr(self,'marker_socket_identity',None)
+        if path is None or identity is None:return
+        try:
+            info=path.lstat()
+            if stat.S_ISSOCK(info.st_mode) and (info.st_dev,info.st_ino)==identity:path.unlink()
+        except OSError:pass
+        self.marker_socket_identity=None
+
     def abort(self):
         try:
             try:
@@ -1521,6 +1664,15 @@ class IsolatedSnapshot:
                 self.process=None
                 if not getattr(self,'_mount_ambiguous',False):self._remove()
         finally:
+            if getattr(self,'marker_listener',None) is not None:
+                self.marker_listener.close();self.marker_listener=None
+            self._remove_marker_socket()
+            if getattr(self,'marker_fd',None) is not None:
+                os.close(self.marker_fd);self.marker_fd=None
+            if getattr(self,'marker_supervisor_pidfd',None) is not None:
+                try:os.close(self.marker_supervisor_pidfd)
+                except OSError:pass
+                self.marker_supervisor_pidfd=None
             if self.freeze_server is not None:
                 self.freeze_server.shutdown();self.freeze_server.server_close();self.freeze_thread.join()
                 (self.task.workspace.snapshot_storage/'freeze-control.sock').unlink(missing_ok=True)
@@ -1612,7 +1764,7 @@ class GuestSnapshot:
         self.runtime_identity_witness=None
         self.log=(task.artifacts/'snapshot-supervisor.log').open('wb')
         files=[]
-        for name in ('asb_snapshot_guest.py','asb_snapshot_service.py','asb_snapshot_send.py','asb_snapshot_handoff.py',
+        for name in ('asb_snapshot_guest.py','asb_snapshot_service.py','asb_replay_kernel_marker.py','asb_snapshot_send.py','asb_snapshot_handoff.py',
                      'asb_snapshot_workspace.py','asb_snapshot_topology.py'):
             files.append((name,(Path(__file__).parent/name).read_bytes(),0o600))
         upload(task.workspace.container,'/opt/asb-private',files,temporary_dir=task.artifacts,owner=owner)

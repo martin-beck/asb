@@ -5,6 +5,7 @@ import json
 import io
 import errno
 import os
+import select
 from pathlib import Path, PurePosixPath
 import socket
 import shutil
@@ -24,6 +25,7 @@ sys.path.insert(0,str(ROOT/'assets/benchmarks'))
 from asb_snapshot_service import (MarkerServer,SnapshotService,SnapshotReplay,SnapshotApplier,
                                   ReplayApplyWitness,snapshot_sync_command)
 import asb_snapshot_service
+import asb_replay_kernel_marker
 import asb_snapshot_control
 import asb_snapshot_send
 import asb_snapshot_handoff
@@ -40,7 +42,254 @@ SCRATCH=Path(os.environ.get('ASB_SNAPSHOT_TEST_SCRATCH', ROOT/'target'/'snapshot
 SCRATCH.mkdir(parents=True,exist_ok=True)
 
 
+def peer_listener(directory):
+    descriptor=os.open(directory,os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    listener=socket.socket(socket.AF_UNIX)
+    try:
+        listener.bind(f'/proc/self/fd/{descriptor}/peer.sock')
+        listener.listen(1)
+        return listener
+    except BaseException:
+        listener.close()
+        raise
+    finally:os.close(descriptor)
+
+
 class SnapshotServiceTest(unittest.TestCase):
+    def test_kernel_marker_encloses_apply_and_is_optional(self):
+        calls=[]
+        class Marker:
+            def observe(self,phase,alias,sequence,outcome=None):
+                calls.append((phase,alias,sequence,outcome))
+        def apply(sequence):calls.append(('apply',sequence))
+        service=SnapshotReplay([('pi-4',2)],apply,kernel_marker=Marker())
+        self.assertEqual(service.marker('end','pi-4'),2)
+        self.assertEqual(calls,[('begin','pi-4',2,None),('apply',2),('end','pi-4',2,'completed')])
+        self.assertEqual(service.kernel_marker_failures,0)
+        class Guard:
+            def __enter__(self):calls.append(('freeze',));return self
+            def check(self):calls.append(('check',))
+            def __exit__(self,*_):calls.append(('thaw',))
+        calls.clear()
+        service=SnapshotReplay([('pi-4',2)],apply,kernel_marker=Marker(),boundary=Guard,
+                               after_apply=lambda _guard:calls.append(('after',)))
+        self.assertEqual(service.marker('end','pi-4'),2)
+        self.assertEqual(calls,[('freeze',),('begin','pi-4',2,None),('apply',2),
+                                ('end','pi-4',2,'completed'),('after',),('check',),('thaw',)])
+        class Broken:
+            def __init__(self):self.closed=False
+            def observe(self,*_args):raise OSError('unavailable')
+            def close(self):self.closed=True
+        broken=Broken()
+        service=SnapshotReplay([('pi-4',2)],apply,kernel_marker=broken)
+        self.assertEqual(service.marker('end','pi-4'),2)
+        self.assertEqual(service.kernel_marker_failures,1)
+        self.assertIsNone(service.kernel_marker)
+        self.assertTrue(broken.closed)
+        class BrokenEnd:
+            def observe(self,phase,*_args):
+                if phase=='end':raise OSError('unavailable')
+        service=SnapshotReplay([('pi-4',2)],apply,kernel_marker=BrokenEnd())
+        self.assertEqual(service.marker('end','pi-4'),2)
+        self.assertEqual(service.kernel_marker_failures,1)
+
+    def test_kernel_marker_records_failure_without_replacing_apply_error(self):
+        calls=[]
+        class Marker:
+            def observe(self,*args):calls.append(args)
+        def apply(_sequence):raise RuntimeError('apply failed')
+        service=SnapshotReplay([('opencode-3',2)],apply,kernel_marker=Marker())
+        with self.assertRaisesRegex(RuntimeError,'apply failed'):service.marker('end','opencode-3')
+        self.assertEqual(calls,[('begin','opencode-3',2,None),('end','opencode-3',2,'failed')])
+
+    def test_kernel_marker_uses_pinned_descriptor_and_separate_ordinal(self):
+        source=ROOT/'assets/benchmarks/asb_replay_kernel_marker.c'
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            library=Path(directory)/'marker.so'
+            subprocess.run(['cc','-shared','-fPIC','-O2',str(source),'-o',str(library)],check=True)
+            fd=os.open(library,os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            attempt=bytes.fromhex('0123456789abcdef123456789abcdef0')
+            try:marker=asb_replay_kernel_marker.ReplayKernelMarker(fd,attempt)
+            finally:os.close(fd)
+            os.unlink(library)
+            marker.observe('begin','pi-4',2)
+            calls=[];marker._marker=lambda *args:calls.append(args)
+            marker.observe('begin','pi-4',2)
+            marker.observe('end','opencode-3',5,'completed')
+            marker.observe('end','pi-0',6,'failed')
+            self.assertEqual(calls,[(0x0123456789abcdef,0x123456789abcdef0,4,2,1),
+                                    (0x0123456789abcdef,0x123456789abcdef0,3,5,2),
+                                    (0x0123456789abcdef,0x123456789abcdef0,0,6,3)])
+            for args in [('begin','pi-01',2,None),('begin','other-1',2,None),
+                         ('begin','pi-1',0,None),('end','pi-1',2,None),
+                         ('begin','pi-9007199254740992',2,None)]:
+                with self.assertRaises(ValueError):marker.observe(*args)
+            marker.close();marker.close()
+            with self.assertRaises(ValueError):marker.observe('begin','pi-1',2)
+            with self.assertRaises(ValueError):asb_replay_kernel_marker.ReplayKernelMarker(0,attempt)
+            with self.assertRaises(ValueError):asb_replay_kernel_marker.ReplayKernelMarker(3,bytes(16))
+            with self.assertRaises(ValueError):asb_replay_kernel_marker.ReplayKernelMarker(3,b'invalid')
+            directory_fd=os.open(directory,os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                with self.assertRaises(ValueError):asb_replay_kernel_marker.ReplayKernelMarker(directory_fd,attempt)
+            finally:os.close(directory_fd)
+
+    def test_controller_builds_marker_with_bounded_regular_output(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            data=asb_snapshot_control._build_marker_library(directory)
+            self.assertTrue(data.startswith(b'\x7fELF'))
+            self.assertLessEqual(len(data),1024*1024)
+            invalid=Path(directory)/'invalid';invalid.mkdir()
+            with self.assertRaises(ValueError):asb_snapshot_control._read_marker_library(invalid)
+            empty=Path(directory)/'empty';empty.touch()
+            with self.assertRaises(ValueError):asb_snapshot_control._read_marker_library(empty)
+            oversized=Path(directory)/'oversized'
+            with oversized.open('wb') as stream:stream.truncate(1024*1024+1)
+            with self.assertRaises(ValueError):asb_snapshot_control._read_marker_library(oversized)
+            link=Path(directory)/'link';link.symlink_to(empty)
+            with self.assertRaises(OSError):asb_snapshot_control._read_marker_library(link)
+            with patch.object(asb_snapshot_control.shutil,'which',return_value=None):
+                with self.assertRaisesRegex(ValueError,'compiler is unavailable'):
+                    asb_snapshot_control._build_marker_library(directory)
+
+    def test_optional_marker_compilation_reserves_preparation_time(self):
+        now=time.monotonic()
+        self.assertLessEqual(asb_snapshot_control._marker_budget(now+3),.5)
+        with self.assertRaises(TimeoutError):asb_snapshot_control._marker_budget(now+.5)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory, \
+             patch.object(asb_snapshot_control.shutil,'which',return_value='/usr/bin/cc'), \
+             patch.object(asb_snapshot_control.subprocess,'run',side_effect=subprocess.TimeoutExpired('cc',.1)) as run:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                asb_snapshot_control._build_marker_library(directory,timeout=.1)
+            self.assertEqual(run.call_args.kwargs['timeout'],.1)
+
+    def test_partial_optional_frame_keeps_preparation_budget(self):
+        left,right=socket.socketpair()
+        try:
+            deadline=time.monotonic()+1.4
+            optional=asb_replay_kernel_marker.optional_deadline(deadline)
+            right.sendall(b'MARKER:')
+            with left.makefile('rb',buffering=0) as stream:
+                with self.assertRaises(TimeoutError):
+                    asb_replay_kernel_marker.read_control_frame(stream,optional)
+            self.assertGreater(deadline-time.monotonic(),1)
+        finally:left.close();right.close()
+
+    def test_controller_timeout_rejects_late_real_connection(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            path=Path(directory)/'snapshot-replay-marker.so'
+            path.write_bytes(asb_snapshot_control._build_marker_library(directory))
+            listener=peer_listener(directory)
+            read_fd,write_fd=os.pipe()
+            with os.fdopen(read_fd,'rb',buffering=0) as stdout:
+                started=threading.Event();finished=threading.Event();failures=[]
+                def supervisor():
+                    started.wait();time.sleep(.12)
+                    client=socket.socket(socket.AF_UNIX)
+                    descriptor=os.open(directory,os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        try:
+                            client.connect(f'/proc/self/fd/{descriptor}/peer.sock')
+                            asb_replay_kernel_marker.supervisor_handshake(client,time.monotonic()+.2)
+                        except OSError:pass
+                    except Exception as error:failures.append(error)
+                    finally:
+                        os.close(descriptor);client.close();finished.set()
+                        os.write(write_fd,b'READY:{}\n')
+                worker=threading.Thread(target=supervisor);worker.start();started.set()
+                try:
+                    self.assertIsNone(asb_replay_kernel_marker.accept_supervisor(listener,stdout,time.monotonic()+.05))
+                    listener.close()
+                    self.assertTrue(select.select([stdout],[],[],1)[0])
+                    self.assertEqual(stdout.readline(),b'READY:{}\n')
+                    self.assertTrue(finished.wait(1));self.assertEqual(failures,[])
+                finally:listener.close();worker.join(timeout=1);os.close(write_fd)
+
+    def test_controller_pins_sealed_supervisor_and_keeps_marker_disabled(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            listener=peer_listener(directory)
+            fd=asb_replay_kernel_marker.open_sealed_marker(b'fixture')
+            script=('import os,socket,sys,time;from asb_replay_kernel_marker import supervisor_handshake;'
+                    's=socket.socket(socket.AF_UNIX);d=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY);'
+                    's.connect("/proc/self/fd/"+str(d)+"/peer.sock");os.close(d);'
+                    'm=supervisor_handshake(s,time.monotonic()+5);s.close();'
+                    'print("ENABLED" if m else "DISABLED",flush=True)')
+            process=subprocess.Popen([sys.executable,'-B','-c',script,directory],
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                env={**os.environ,'PYTHONPATH':str(ROOT/'assets/benchmarks')})
+            peer=None
+            try:
+                peer=asb_replay_kernel_marker.accept_supervisor(listener,process.stdout,time.monotonic()+5)
+                self.assertIsNotNone(peer)
+                authenticated,pid=asb_replay_kernel_marker.authenticate_supervisor_peer(peer,os.getpid())
+                try:
+                    self.assertEqual(pid,process.pid)
+                    deadline=time.monotonic()+5
+                    asb_replay_kernel_marker.send_marker_descriptor(peer,fd,deadline)
+                    returned=asb_replay_kernel_marker.receive_marker_descriptor(peer,deadline,expected_fd=fd)
+                    os.close(returned)
+                    frame=asb_replay_kernel_marker.read_control_frame(peer,deadline)
+                    with self.assertRaises(ValueError):
+                        asb_replay_kernel_marker.pin_supervisor(b'MARKER:1:2:3\n',fd,os.getpid(),peer)
+                    pinned,actual,ticks=asb_replay_kernel_marker.pin_supervisor(frame,fd,os.getpid(),peer)
+                    try:
+                        self.assertEqual(actual,process.pid);self.assertGreater(ticks,0)
+                        receipt=asb_replay_kernel_marker.controller_handshake(frame,fd,peer,deadline)
+                        self.assertEqual(receipt['status'],'claimed-inode-matches')
+                        self.assertEqual(receipt['kernel_observer'],'unavailable')
+                        self.assertFalse(receipt['causal_attribution'])
+                        output,error=process.communicate(timeout=5)
+                        self.assertEqual(process.returncode,0,error.decode(errors='replace'))
+                        self.assertEqual(output,b'DISABLED\n')
+                        poller=select.poll();poller.register(pinned,select.POLLIN)
+                        self.assertTrue(poller.poll(1000))
+                    finally:os.close(pinned)
+                finally:os.close(authenticated)
+            finally:
+                if peer is not None:peer.close()
+                listener.close();os.close(fd)
+                if process.poll() is None:process.kill();process.wait(timeout=5)
+                process.stdout.close();process.stderr.close()
+
+    def test_optional_peer_wait_does_not_consume_ordinary_readiness(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            listener=peer_listener(directory)
+            read_fd,write_fd=os.pipe()
+            try:
+                with os.fdopen(read_fd,'rb',buffering=0) as stdout:
+                    os.write(write_fd,b'READY:{}\n')
+                    self.assertIsNone(asb_replay_kernel_marker.accept_supervisor(listener,stdout,time.monotonic()+1))
+                    self.assertEqual(stdout.readline(),b'READY:{}\n')
+            finally:os.close(write_fd);listener.close()
+
+    def test_silent_optional_peer_preserves_later_supervisor_readiness(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            listener=peer_listener(directory)
+            read_fd,write_fd=os.pipe()
+            timer=threading.Timer(.25,lambda:os.write(write_fd,b'READY:{}\n'))
+            timer.start()
+            try:
+                with os.fdopen(read_fd,'rb',buffering=0) as stdout:
+                    deadline=time.monotonic()+1.4
+                    self.assertIsNone(asb_replay_kernel_marker.accept_supervisor(
+                        listener,stdout,asb_replay_kernel_marker.optional_deadline(deadline)))
+                    ready,_,_=select.select([stdout],[],[],max(0,deadline-time.monotonic()))
+                    self.assertTrue(ready)
+                    self.assertEqual(stdout.readline(),b'READY:{}\n')
+            finally:timer.join();os.close(write_fd);listener.close()
+
+
+    def test_namespace_cleanup_attempts_every_step_after_failures(self):
+        calls=[]
+        def action(name,fail=False):
+            def run():
+                calls.append(name)
+                if fail:raise OSError(name)
+            return run
+        with self.assertRaisesRegex(RuntimeError,'2 step'):
+            asb_snapshot_control._cleanup_actions([action('data',True),action('proc',True),action('scratch')])
+        self.assertEqual(calls,['data','proc','scratch'])
+
     def test_namespace_cleanup_attempts_every_step_after_failures(self):
         calls=[]
         def action(name,fail=False):
@@ -484,6 +733,114 @@ class SnapshotServiceTest(unittest.TestCase):
                 '/opt/asb-private/asb_snapshot_handoff.py','--role','isolated'])
             popen.call_args.kwargs['stderr'].close()
 
+    def test_isolated_replay_builds_optional_marker_in_controller_only(self):
+        from unittest.mock import Mock
+        for enabled,build_error,replay in [(False,False,True),(True,False,True),
+                                           (True,True,True),(True,False,False)]:
+            with self.subTest(enabled=enabled,build_error=build_error,replay=replay), tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+                root=Path(directory);container=Mock();sidecar=Mock()
+                container.id='task-id';container.attrs={'Image':'sha256:'+'a'*64}
+                sidecar.id='side-id';sidecar.exec_run.return_value=SimpleNamespace(exit_code=0)
+                client=Mock();client.containers.create.return_value=sidecar
+                task=SimpleNamespace(artifacts=root,attempt='attempt',client=client,journal=Mock(),
+                    workspace=SimpleNamespace(container=container,snapshot_storage=root))
+                tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
+                       'python3':'/opt/asb-private/tools/python3/python3'}
+                process=SimpleNamespace(stdout=io.BytesIO(b'invalid\n'),
+                                        stdin=io.BytesIO())
+                server=SimpleNamespace(serve_forever=lambda:None)
+                env={'ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED':'1',
+                     'ASB_EXPERIMENTAL_REPLAY_MARKER':'1' if enabled else '0'}
+                with patch.dict(os.environ,env,clear=True), \
+                     patch.object(asb_snapshot_control,'container_generation',return_value=(42,'start')), \
+                     patch.object(asb_snapshot_control,'_process_start_ticks',return_value=1), \
+                     patch.object(asb_snapshot_control,'_namespace_pid',return_value=(43,'start')), \
+                     patch.object(asb_snapshot_control,'_owned_task_cgroup',side_effect=['task','side']), \
+                     patch.object(asb_snapshot_control,'FreezeServer',return_value=server), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'_copy_runtime'), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'_helper'), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'_check_generation'), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'abort'), \
+                     patch.object(asb_snapshot_control,'_build_marker_library',side_effect=OSError('unavailable') if build_error else None,
+                                  return_value=b'marker') as build, \
+                     patch.object(asb_snapshot_control.socket,'socket',side_effect=OSError('unavailable')), \
+                     patch.object(asb_replay_kernel_marker,'read_control_frame',side_effect=lambda stream,_deadline:stream.readline()), \
+                     patch.object(asb_snapshot_control,'upload') as upload, \
+                     patch.object(asb_snapshot_control.selectors,'DefaultSelector') as selector, \
+                     patch.object(asb_snapshot_control.subprocess,'Popen',return_value=process) as popen:
+                    selector.return_value.__enter__.return_value.select.return_value=[True]
+                    with self.assertRaisesRegex(ExecutionError,'custody preparation failed'):
+                        asb_snapshot_control.IsolatedSnapshot(task,tools,None,['docker'],time.monotonic()+5,replay=replay)
+                self.assertEqual(build.call_count,int(enabled and replay))
+                upload.assert_not_called()
+                marker_path=root/'snapshot-replay-marker.so'
+                self.assertFalse(marker_path.exists())
+                if enabled and replay:
+                    entries=[json.loads(line) for line in (root/'snapshot-supervisor.log').read_text().splitlines()]
+                    self.assertFalse(any(entry.get('event','').startswith('replay-marker-') for entry in entries))
+                popen.call_args.kwargs['stderr'].close()
+
+    def test_isolated_replay_marker_diagnostic_does_not_poison_log_or_teardown(self):
+        from unittest.mock import Mock
+        for failure in ('write','flush'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+                root=Path(directory);container=Mock();sidecar=Mock()
+                container.id='task-id';container.attrs={'Image':'sha256:'+'a'*64}
+                container.exec_run.return_value=SimpleNamespace(exit_code=0,output=b'directory\n')
+                sidecar.id='side-id';sidecar.exec_run.return_value=SimpleNamespace(exit_code=0)
+                client=Mock();client.containers.create.return_value=sidecar
+                task=SimpleNamespace(artifacts=root,attempt='attempt',client=client,journal=Mock(),
+                    workspace=SimpleNamespace(container=container,snapshot_storage=root))
+                tools={'btrfs':'/btrfs','mkfs.btrfs':'/mkfs','rsync':'/rsync',
+                       'python3':'/opt/asb-private/tools/python3/python3'}
+                process=SimpleNamespace(stdout=io.BytesIO(b'READY:{"roots":["/testbed"],"typed_entry":false}\n'),
+                                        stdin=io.BytesIO(),poll=lambda:0)
+                server=Mock();server.serve_forever.return_value=None
+                class BrokenLog(io.BytesIO):
+                    def fileno(self):return 2
+                    def write(self,data):
+                        if failure == 'write':self.poisoned=True;raise OSError('injected diagnostic failure')
+                        return super().write(data)
+                    def flush(self):
+                        if failure == 'flush':self.poisoned=True;raise OSError('injected diagnostic failure')
+                        return super().flush()
+                    def close(self):
+                        if getattr(self,'poisoned',False):raise OSError('injected pending diagnostic failure')
+                        return super().close()
+                log=BrokenLog()
+                original_fdopen=os.fdopen
+                def open_log(fd,mode,*args,**kwargs):
+                    if mode == 'wb':
+                        os.close(fd)
+                        return log
+                    return original_fdopen(fd,mode,*args,**kwargs)
+                import asb_resources
+                with patch.dict(os.environ,{'ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED':'1','ASB_EXPERIMENTAL_REPLAY_MARKER':'1'}), \
+                     patch.object(asb_snapshot_control.os,'fdopen',side_effect=open_log), \
+                     patch.object(asb_resources,'owned_resource',return_value=sidecar), \
+                     patch.object(asb_snapshot_control,'container_generation',return_value=(42,'start')), \
+                     patch.object(asb_snapshot_control,'_process_start_ticks',return_value=1), \
+                     patch.object(asb_snapshot_control,'_namespace_pid',return_value=(43,'start')), \
+                     patch.object(asb_snapshot_control,'_owned_task_cgroup',side_effect=['task','side']), \
+                     patch.object(asb_snapshot_control,'FreezeServer',return_value=server), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'_copy_runtime'), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'_helper'), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'_check_generation'), \
+                     patch.object(asb_snapshot_control.IsolatedSnapshot,'check'), \
+                     patch.object(asb_snapshot_control,'_build_marker_library',side_effect=OSError('unavailable')), \
+                     patch.object(asb_snapshot_control.selectors,'DefaultSelector') as selector, \
+                     patch.object(asb_snapshot_control.subprocess,'Popen',return_value=process):
+                    selector.return_value.__enter__.return_value.select.return_value=[True]
+                    snapshot=asb_snapshot_control.IsolatedSnapshot(task,tools,None,['docker'],time.monotonic()+5,replay=True)
+                    self.assertEqual(snapshot.marker_readiness['status'],'library-unavailable')
+                    self.assertEqual(snapshot.roots,('/testbed',))
+                    snapshot.abort()
+                    self.assertTrue(log.closed)
+                    server.shutdown.assert_called_once()
+                    server.server_close.assert_called_once()
+                    sidecar.remove.assert_called_once_with(force=True)
+                    self.assertIsNone(snapshot.process)
+
     def test_typed_entry_rejects_task_visible_metadata_before_allocation(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory)/'not-created'
@@ -523,6 +880,80 @@ class SnapshotServiceTest(unittest.TestCase):
             ready=output.getvalue().splitlines()[0]
             self.assertEqual(json.loads(ready.removeprefix('READY:')),
                              {'roots':names,'typed_entry':False})
+
+    def test_isolated_replay_handshake_precedes_handler_creation(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            base=Path(directory);source=base/'source';(source/'0').mkdir(parents=True)
+            args=SimpleNamespace(freeze_socket='/tmp/freeze',target='/testbed',extra_root=[],
+                typed_entry=False,root=str(base/'owned'),source_root=str(source),size=1024,
+                mkfs='mkfs',btrfs='btrfs',rsync='rsync',replay_archive='archive',
+                socket=str(base/'socket'),kernel_marker=True,kernel_marker_socket='/tmp/marker',
+                kernel_marker_deadline=time.monotonic()+5)
+            steps=[];marker=Mock()
+            def receive(_archive,store,_btrfs):
+                (store/'snapshot-00000001').mkdir(parents=True)
+                return []
+            def create_replay(*_args,**kwargs):
+                steps.append(('service',kwargs.get('kernel_marker')))
+                return Mock()
+            def create_server(*_args):steps.append(('server',));return Mock()
+            with patch.object(asb_snapshot_handoff,'SnapshotWorkspace') as workspace, \
+                 patch.object(asb_snapshot_handoff,'receive_archive',side_effect=receive), \
+                 patch.object(asb_snapshot_handoff,'reconcile_isolated_replay_roots',return_value=(['/testbed'],False)), \
+                 patch.object(asb_snapshot_handoff,'SnapshotApplier'), \
+                 patch.object(asb_snapshot_handoff,'SnapshotReplay',side_effect=create_replay), \
+                 patch.object(asb_snapshot_handoff,'MarkerServer',side_effect=create_server), \
+                 patch.object(asb_snapshot_handoff.socket,'socket'), \
+                 patch.object(asb_replay_kernel_marker,'supervisor_handshake',side_effect=lambda *_:steps.append(('handshake',)) or marker), \
+                 patch.object(asb_snapshot_handoff.subprocess,'run'), \
+                 patch.object(asb_snapshot_handoff,'unmount_when_idle'), \
+                 patch.object(asb_snapshot_handoff.Path,'unlink'), \
+                 patch.object(asb_snapshot_handoff.sys,'stdin',io.StringIO('STOP\nCLEANUP\n')), \
+                 patch.object(asb_snapshot_handoff.sys,'stdout',io.StringIO()):
+                workspace.return_value.prepare.return_value=base/'staging'
+                workspace.return_value.restore_baseline.return_value=base/'staging'
+                asb_snapshot_handoff.isolated(args)
+            self.assertEqual(steps[:3],[('handshake',),('service',marker),('server',)])
+            marker.close.assert_called_once()
+
+    def test_isolated_replay_continues_when_optional_handshake_fails(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            base=Path(directory);source=base/'source';(source/'0').mkdir(parents=True)
+            args=SimpleNamespace(freeze_socket='/tmp/freeze',target='/testbed',extra_root=[],
+                typed_entry=False,root=str(base/'owned'),source_root=str(source),size=1024,
+                mkfs='mkfs',btrfs='btrfs',rsync='rsync',replay_archive='archive',
+                socket=str(base/'socket'),kernel_marker=True,kernel_marker_socket='/missing',
+                kernel_marker_deadline=time.monotonic()+5)
+            def receive(_archive,store,_btrfs):
+                (store/'snapshot-00000001').mkdir(parents=True);return []
+            with patch.object(asb_snapshot_handoff,'SnapshotWorkspace') as workspace, \
+                 patch.object(asb_snapshot_handoff,'receive_archive',side_effect=receive), \
+                 patch.object(asb_snapshot_handoff,'reconcile_isolated_replay_roots',return_value=(['/testbed'],False)), \
+                 patch.object(asb_snapshot_handoff,'SnapshotApplier'), \
+                 patch.object(asb_snapshot_handoff,'SnapshotReplay') as replay, \
+                 patch.object(asb_snapshot_handoff,'MarkerServer'), \
+                 patch.object(asb_snapshot_handoff.socket,'socket',side_effect=OSError('unavailable')), \
+                 patch.object(asb_snapshot_handoff.subprocess,'run'), \
+                 patch.object(asb_snapshot_handoff,'unmount_when_idle'), \
+                 patch.object(asb_snapshot_handoff.Path,'unlink'), \
+                 patch.object(asb_snapshot_handoff.sys,'stdin',io.StringIO('STOP\nCLEANUP\n')), \
+                 patch.object(asb_snapshot_handoff.sys,'stdout',io.StringIO()) as output:
+                workspace.return_value.prepare.return_value=base/'staging'
+                workspace.return_value.restore_baseline.return_value=base/'staging'
+                asb_snapshot_handoff.isolated(args)
+            self.assertIsNone(replay.call_args.kwargs['kernel_marker'])
+            self.assertIn('READY:',output.getvalue())
+            self.assertIn('SAVED\n',output.getvalue())
+
+    def test_isolated_replay_continues_when_marker_import_fails(self):
+        import builtins
+        original=builtins.__import__
+        def guarded(name,*args,**kwargs):
+            if name == 'asb_replay_kernel_marker':raise ImportError('injected')
+            return original(name,*args,**kwargs)
+        with patch.object(builtins,'__import__',side_effect=guarded):
+            self.test_isolated_replay_continues_when_optional_handshake_fails()
 
     def test_typed_entry_refuses_backends_without_external_freezer(self):
         from asb_snapshot_backend import DockerSnapshotTransport, SnapshotRequest

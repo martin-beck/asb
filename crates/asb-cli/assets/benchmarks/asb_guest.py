@@ -796,7 +796,7 @@ def stage_python_package_tree(task, tree, tools, selected):
     task.checked(["test", "-x", venv + "/bin/" + executable])
 
 
-def prepare_agent(task, request, cancelled, resources=None, relays=None, preparation_budget=None, preparation_stage=None):
+def prepare_agent(task, request, cancelled, resources=None, relays=None, preparation_budget=None, preparation_stage=None, supervisor_observer=None):
     """Install the exact selected client independently of provider execution."""
     guest = request.get("request")
     if not isinstance(guest, dict):
@@ -966,6 +966,7 @@ def prepare_agent(task, request, cancelled, resources=None, relays=None, prepara
             deadline=deadline, target=getattr(task.workspace, 'workdir', '/testbed'),
             replay=replay, extra_roots=tuple(extra_roots),
             typed_entry=getattr(task,'_asb_snapshot_typed_entry',False),
+            supervisor_observer=supervisor_observer,
             isolated_custody=os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1',
             independent_custody=os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_CUSTODY') == '1'))
         if (os.environ.get('ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED') == '1'
@@ -1001,7 +1002,7 @@ def propagate_guest_timeout(result, observation):
 
 
 def execute_agent(task, request, before_resume, on_output, cancelled, on_ended=None, preparation_budget=None, on_preparation_failure=None,
-                  on_release_accepted=None, on_activation_accepted=None):
+                  on_release_accepted=None, on_activation_accepted=None, supervisor_observer=None):
     # The relay spans package installation AND agent execution and is closed
     # on success, cancellation and every preparation/execution exception.
     seconds = request.get("preparation_seconds")
@@ -1032,7 +1033,7 @@ def execute_agent(task, request, before_resume, on_output, cancelled, on_ended=N
             task._asb_preparation_budget = preparation_budget
         try:
             return _execute_agent(task, request, before_resume, on_output, cancelled, resources, [], on_ended, preparation_budget, on_release_accepted, on_activation_accepted,
-                                  preparation_stage)
+                                  preparation_stage, supervisor_observer)
         except BaseException as error:
             if preparation_budget is not None:
                 remaining = max(0.0, preparation_budget.deadline - time.monotonic())
@@ -1094,12 +1095,13 @@ def isolate_snapshot_replay_network(task):
 
 
 def _execute_agent(task, request, before_resume, on_output, cancelled, resources, relays, on_ended, preparation_budget, on_release_accepted, on_activation_accepted,
-                   preparation_stage):
+                   preparation_stage, supervisor_observer=None):
     if request.get("network") and getattr(task, 'tool_mode', None) == 'replay':
         raise ExecutionError('replay cannot attach an external task network')
     preparation_stage[0] = "guest-setup"
     task._asb_snapshot_supervisor = None
-    guest,environment = prepare_agent(task,request,cancelled,resources,relays,preparation_budget,preparation_stage)
+    options = {} if supervisor_observer is None else {'supervisor_observer': supervisor_observer}
+    guest,environment = prepare_agent(task,request,cancelled,resources,relays,preparation_budget,preparation_stage,**options)
     prepare_environment = getattr(task, 'agent_environment', None)
     if not getattr(task, 'snapshot', False) and prepare_environment is not None:
         preparation_stage[0] = 'agent-environment'

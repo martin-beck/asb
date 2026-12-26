@@ -18,6 +18,15 @@ _MAX_LIBRARY_BYTES = 1024 * 1024
 _CONTROL_LIMIT = 256
 
 
+def _seal_constants():
+    # Linux UAPI values are stable even when Python was built without the
+    # corresponding fcntl constants; unsupported kernels still reject them.
+    import fcntl
+    return (getattr(fcntl,'F_ADD_SEALS',1033),getattr(fcntl,'F_GET_SEALS',1034),
+            getattr(fcntl,'F_SEAL_WRITE',8) | getattr(fcntl,'F_SEAL_GROW',4)
+            | getattr(fcntl,'F_SEAL_SHRINK',2) | getattr(fcntl,'F_SEAL_SEAL',1))
+
+
 def authenticate_supervisor_peer(peer, sidecar_pid):
     import select
     import socket
@@ -175,9 +184,9 @@ def open_sealed_marker(data):
             if count <= 0:
                 raise OSError('snapshot marker build write was incomplete')
             remaining = remaining[count:]
-        seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
-        if fcntl.fcntl(fd, fcntl.F_GET_SEALS) & seals != seals:
+        add_seals,get_seals,seals = _seal_constants()
+        fcntl.fcntl(fd, add_seals, seals)
+        if fcntl.fcntl(fd, get_seals) & seals != seals:
             raise ValueError('snapshot marker build is not immutable')
         readonly = os.open('/proc/self/fd/'+str(fd), os.O_RDONLY | os.O_CLOEXEC)
         if os.fstat(readonly).st_ino != os.fstat(fd).st_ino:
@@ -216,9 +225,9 @@ def receive_marker_descriptor(channel, deadline, expected_fd=None):
         if not valid or frame != b'M' or flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC) or len(received) != 1:
             raise ValueError('invalid snapshot marker descriptor frame')
         actual = os.fstat(received[0])
-        seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+        _,get_seals,seals = _seal_constants()
         if (not stat.S_ISREG(actual.st_mode) or not 1 <= actual.st_size <= _MAX_LIBRARY_BYTES
-                or fcntl.fcntl(received[0], fcntl.F_GET_SEALS) & seals != seals):
+                or fcntl.fcntl(received[0], get_seals) & seals != seals):
             raise ValueError('snapshot marker descriptor is not sealed')
         if expected_fd is not None:
             expected = os.fstat(expected_fd)

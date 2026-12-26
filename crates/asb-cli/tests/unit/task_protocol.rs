@@ -558,6 +558,7 @@ fn rust_request_and_python_producer_event_spellings_match_the_original_wire() {
             tools_root: Path::new("fixture-tools"),
             bootstrap: &bootstrap,
             measure_target: false,
+            observe_snapshot_supervisor: false,
             project_configuration: "fixture".into(),
             environment: serde_json::Map::new(),
             network: None,
@@ -599,6 +600,7 @@ fn rust_request_and_python_producer_event_spellings_match_the_original_wire() {
         "closed",
         "initial-material",
         "preparation_failed",
+        "snapshot_supervisor",
     ];
     assert_eq!(python["events"], json!(events));
     assert_eq!(
@@ -612,7 +614,8 @@ fn rust_request_and_python_producer_event_spellings_match_the_original_wire() {
             "evaluate",
             "close",
             "cancel",
-            "initial-material"
+            "initial-material",
+            "supervisor_ack"
         ])
     );
     let idle_timeout = std::process::Command::new("python3")

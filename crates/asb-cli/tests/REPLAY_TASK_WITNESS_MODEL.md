@@ -67,7 +67,7 @@ esac
 bpftool btf dump file /sys/kernel/btf/vmlinux format c > "$fixture_dir/vmlinux.h"
 clang -target bpf -O2 -g -D"__TARGET_ARCH_$bpf_arch" -I"$fixture_dir" -I/usr/include/$(gcc -dumpmachine) \
   -c "$test_dir/replay_task_uprobe.bpf.c" -o "$fixture_dir/replay_task_uprobe.bpf.o"
-cc -shared -fPIC -O2 "$test_dir/replay_task_uprobe_marker.c" -o "$fixture_dir/marker.so"
+cc -shared -fPIC -O2 "$PWD/crates/asb-cli/assets/benchmarks/asb_replay_kernel_marker.c" -o "$fixture_dir/marker.so"
 cc -std=c11 -O2 -Wall -Wextra -Werror "$test_dir/replay_task_uprobe_test.c" \
   -o "$fixture_dir/uprobe-test" $(pkg-config --cflags --libs libbpf) -ldl -lpthread
 cc -std=c11 -O2 -Wall -Wextra -Werror "$test_dir/replay_task_handler_test.c" \
@@ -89,7 +89,7 @@ run only where such temporary privileged instrumentation is acceptable.
 
 ## Handler marker prototype
 
-`replay_task_uprobe_marker.c`, `replay_task_uprobe.bpf.c` and
+`asb_replay_kernel_marker.c`, `replay_task_uprobe.bpf.c` and
 `replay_task_uprobe_test.c` are an isolated same-process experiment. The
 shared library exports a synchronous no-op function; a uprobe captures the
 actual caller's host PID/TID, kernel task and leader start generations, a
@@ -98,6 +98,19 @@ the observed TID is the calling worker thread and checks the ring drop map.
 It does not authenticate the numeric arguments, establish task custody, or
 join any collector events. PID-scoped attach and the library inode are test
 fixture properties, not a production lifecycle solution.
+
+The marker and handler fixture use the same five-argument interface as the
+snapshot apply observer: two 64-bit attempt halves, broker ordinal, snapshot
+sequence and phase. On the node26 arm64 Linux 7.3.8 test guest, both fixtures
+passed with this interface: kernel events matched both attempt halves and the
+distinct ordinal and sequence, the actual handler threads and generations, and
+the controlled late-child fork and exit. Ring loss was checked. This fixture
+still constructs its own observer and manually seeds a handler task; it does
+not exercise production controller custody or prove causal attribution.
+An intentional blocked-handler cancellation was also checked for removal of
+the fixture's exact socket inode, owned process group and BPF links. A stale
+socket from the first cancellation check was removed after confirming it had
+no listener; ambiguous or replaced paths are preserved instead of removed.
 
 On the local x86_64 Linux 7.0.0-44 host, the small fixture was compiled and
 run with passwordless sudo and a 15-second timeout. The kernel-observed event
