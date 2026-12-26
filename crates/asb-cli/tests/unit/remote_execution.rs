@@ -214,6 +214,8 @@ closed()
             completed_grade: None,
             settlement: None,
             artifacts: self.0.join("attempt"),
+            #[cfg(target_os = "linux")]
+            supervisor_collector: None,
         }
     }
     fn actual_task_server(&self, grades: &[Value]) -> Session {
@@ -616,6 +618,186 @@ fn completed() -> Value {
     json!({"event":"completed","result":{"exit_code":7,"stdout":"b2s=","stderr":"ZGlhZw==",
         "elapsed_seconds":0.125,"metadata":{"schema_version":1,"exit_code":7,"final_response":"fixture",
             "token_usage":{},"steps":2,"execution_failure":null,"tree_quiesced":true}}})
+}
+
+#[test]
+fn malformed_optional_supervisor_event_does_not_abort_execution() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(
+        &[
+            json!({"event":"snapshot_supervisor","token":5}),
+            completed(),
+        ],
+        "stopped-preserved",
+    );
+    fs::create_dir_all(&session.artifacts).unwrap();
+    let config = configuration();
+    let project = crate::project::ProjectConfig::default();
+    let connection = connection();
+    let mut context = ExecutionContext {
+        observation_key: None,
+        launch: None,
+        collector_ready: None,
+        config: &config,
+        connection: Some(&connection),
+        project_root: &fixture.0,
+        project_config: &project,
+        replay: false,
+        max_steps: None,
+        tape_cassette: None,
+        tool_replay: false,
+        ignore_tool_mismatch: false,
+        ignore_mcp_mismatch: false,
+        tool_tape_cassette: None,
+        mcp_mode: None,
+        mcp_tape_cassette: None,
+        measurements: None,
+        show_output: false,
+        progress: None,
+    };
+    assert!(
+        session
+            .run_prepared(
+                &mut context,
+                &mut Vec::new(),
+                &connection,
+                fixture.prepared()
+            )
+            .is_ok()
+    );
+    let diagnostic: Value = serde_json::from_slice(
+        &fs::read(
+            session
+                .artifacts
+                .join("supervisor-collector-settlement.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(diagnostic["status"], "unavailable-malformed-event");
+    assert_eq!(diagnostic["causal_attribution"], false);
+}
+
+#[test]
+fn optional_supervisor_diagnostic_write_failure_does_not_abort() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(
+        &[
+            json!({"event":"snapshot_supervisor","token":5}),
+            completed(),
+        ],
+        "stopped-preserved",
+    );
+    let config = configuration();
+    let project = crate::project::ProjectConfig::default();
+    let connection = connection();
+    let mut context = ExecutionContext {
+        observation_key: None,
+        launch: None,
+        collector_ready: None,
+        config: &config,
+        connection: Some(&connection),
+        project_root: &fixture.0,
+        project_config: &project,
+        replay: false,
+        max_steps: None,
+        tape_cassette: None,
+        tool_replay: false,
+        ignore_tool_mismatch: false,
+        ignore_mcp_mismatch: false,
+        tool_tape_cassette: None,
+        mcp_mode: None,
+        mcp_tape_cassette: None,
+        measurements: None,
+        show_output: false,
+        progress: None,
+    };
+    assert!(
+        session
+            .run_prepared(
+                &mut context,
+                &mut Vec::new(),
+                &connection,
+                fixture.prepared()
+            )
+            .is_ok()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn optional_supervisor_stops_before_blocking_cleanup_callbacks() {
+    use std::cell::Cell;
+    struct SlowBoundary<'a> {
+        artifacts: &'a Path,
+        observed: Cell<bool>,
+    }
+    impl crate::workloads::session::LaunchReadiness for SlowBoundary<'_> {
+        fn ready(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn abort(&self) {
+            let receipt: Value = serde_json::from_slice(
+                &fs::read(self.artifacts.join("supervisor-collector-settlement.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                receipt["status"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("unavailable-")
+                    || receipt["status"] == "settled-unqualified"
+            );
+            self.observed.set(true);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        fn remaining(&self) -> Result<Duration, String> {
+            Ok(Duration::from_secs(1))
+        }
+    }
+    let fixture = Fixture::new();
+    let mut session = fixture.session(&[json!({"event":"unknown"})], "stopped-preserved");
+    fs::create_dir_all(&session.artifacts).unwrap();
+    session.supervisor_collector = Some(super::tests::supervisor_fixture(
+        "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(.5)",
+    ));
+    let artifacts = session.artifacts.clone();
+    let boundary = SlowBoundary {
+        artifacts: &artifacts,
+        observed: Cell::new(false),
+    };
+    let config = configuration();
+    let project = crate::project::ProjectConfig::default();
+    let connection = connection();
+    let mut context = ExecutionContext {
+        observation_key: None,
+        launch: Some(&boundary),
+        collector_ready: None,
+        config: &config,
+        connection: Some(&connection),
+        project_root: &fixture.0,
+        project_config: &project,
+        replay: false,
+        max_steps: None,
+        tape_cassette: None,
+        tool_replay: false,
+        ignore_tool_mismatch: false,
+        ignore_mcp_mismatch: false,
+        tool_tape_cassette: None,
+        mcp_mode: None,
+        mcp_tape_cassette: None,
+        measurements: None,
+        show_output: false,
+        progress: None,
+    };
+    let result = session.run_prepared(
+        &mut context,
+        &mut Vec::new(),
+        &connection,
+        fixture.prepared(),
+    );
+    assert!(session.settle_execution(&mut context, result).is_err());
+    assert!(boundary.observed.get());
 }
 
 #[test]
@@ -1374,6 +1556,13 @@ fn protocol_errors_preserve_original_reason_and_cancel_instead_of_grading() {
     ] {
         let fixture = Fixture::new();
         let mut session = fixture.session(&[event], "stopped-preserved");
+        #[cfg(target_os = "linux")]
+        {
+            fs::create_dir_all(&session.artifacts).unwrap();
+            session.supervisor_collector = Some(super::tests::supervisor_fixture(
+                "import sys; sys.stdin.buffer.read()",
+            ));
+        }
         let config = configuration();
         let project = crate::project::ProjectConfig::default();
         let connection = connection();
@@ -1408,6 +1597,24 @@ fn protocol_errors_preserve_original_reason_and_cancel_instead_of_grading() {
             panic!("invalid protocol accepted");
         };
         assert!(error.contains(reason), "{error}");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(session.supervisor_collector.is_none());
+            let receipt: Value = serde_json::from_slice(
+                &fs::read(
+                    session
+                        .artifacts
+                        .join("supervisor-collector-settlement.json"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                receipt["status"].as_str(),
+                Some("settled-unqualified" | "unavailable-settlement-timeout")
+            ));
+            assert_eq!(receipt["causal_attribution"], false);
+        }
         assert_eq!(fixture.operations(), ["agent", "cancel"]);
         assert!(session.completed_grade.is_none());
         assert_eq!(

@@ -1,5 +1,4 @@
 """Test-only actual SnapshotReplay handlers with a synthetic apply operation."""
-import ctypes
 import json
 import os
 from pathlib import Path
@@ -10,12 +9,11 @@ import threading
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'assets/benchmarks'))
 from asb_snapshot_service import MarkerServer, SnapshotReplay
+from asb_replay_kernel_marker import ReplayKernelMarker
 
 library_fd=os.open(sys.argv[1],os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-library=ctypes.CDLL('/proc/self/fd/'+str(library_fd))
 identity=os.fstat(library_fd)
-marker=library.asb_replay_apply_marker
-marker.argtypes=(ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint64)
+marker=ReplayKernelMarker(library_fd,(42).to_bytes(8,'big')+(43).to_bytes(8,'big'))
 path=sys.argv[2]
 child=None
 cancelled=threading.Event()
@@ -41,7 +39,7 @@ def control_reader():
 
 class Witness:
     def observe(self,phase,alias,sequence,outcome=None):
-        marker(42,sequence,1 if phase=='begin' else 2)
+        marker.observe(phase,alias,sequence,outcome)
         print(json.dumps({'tid':threading.get_native_id(),'sequence':sequence,'phase':phase}),flush=True)
         global permits
         with control:
@@ -57,7 +55,7 @@ def apply(sequence):
         child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(2)'])
 
 
-service=SnapshotReplay([('pi-4',2),('pi-1',3)],apply,witness=Witness())
+service=SnapshotReplay([('pi-4',2),('pi-1',3)],apply,kernel_marker=Witness())
 original_wait=service.changed.wait
 def observed_wait(timeout=None):
     waiting.set()
@@ -101,4 +99,5 @@ finally:
         try:child.wait(timeout=2)
         except subprocess.TimeoutExpired:child.kill();child.wait(timeout=2)
     Path(path).unlink(missing_ok=True)
+    marker.close()
     os.close(library_fd)

@@ -1,5 +1,6 @@
 """Offline descriptor and optional marker-decision integration tests."""
 import array
+import fcntl
 import os
 from pathlib import Path
 import socket
@@ -9,6 +10,8 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'assets/benchmarks'))
@@ -21,6 +24,25 @@ ATTEMPT = bytes.fromhex('0123456789abcdef123456789abcdef0')
 
 @unittest.skipUnless(sys.platform == 'linux', 'requires Linux sealed memfds')
 class MarkerHandoffTest(unittest.TestCase):
+    def test_linux_seal_constants_work_when_python_omits_them(self):
+        names=('F_ADD_SEALS','F_GET_SEALS','F_SEAL_WRITE','F_SEAL_GROW','F_SEAL_SHRINK','F_SEAL_SEAL')
+        with ExitStack() as stack:
+            for name in names:
+                if hasattr(fcntl,name):stack.enter_context(patch.object(fcntl,name,create=True))
+            # Deleting patched attributes simulates an interpreter built without them.
+            for name in names:
+                if hasattr(fcntl,name):delattr(fcntl,name)
+            fd=marker.open_sealed_marker(b'payload')
+            try:
+                with self.assertRaises(OSError):os.write(fd,b'changed')
+                left,right=socket.socketpair()
+                try:
+                    marker.send_marker_descriptor(right,fd,time.monotonic()+1)
+                    received=marker.receive_marker_descriptor(left,time.monotonic()+1,fd)
+                    os.close(received)
+                finally:left.close();right.close()
+            finally:os.close(fd)
+
     def test_descriptor_validation_and_cleanup(self):
         expected = marker.open_sealed_marker(b'correct')
         unrelated = marker.open_sealed_marker(b'correct')
