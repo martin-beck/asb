@@ -21,6 +21,8 @@ struct Capture {
     scope: String,
     target: Target,
     collectors: BTreeMap<String, Collector>,
+    #[serde(default)]
+    settlement_status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -35,7 +37,11 @@ struct Target {
 struct Collector {
     status: String,
     #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
     quality: Option<String>,
+    #[serde(default)]
+    hook_quality: Option<String>,
     #[serde(default)]
     markers: Option<Vec<Marker>>,
     #[serde(default)]
@@ -89,13 +95,40 @@ fn unavailable(reason: &str) -> Value {
     json!({"status":"unavailable", "reason":reason})
 }
 
-/// Interpret an already size-bounded, optional capture and validated identity.
+/// Interpret an already size-bounded optional capture without assuming attempt binding.
 pub(crate) fn summarize(value: &Value, identity: Option<&NativeReplayIdentity>) -> Value {
+    if let Some(object) = value.as_object()
+        && object.len() == 2
+        && value["status"] == "unavailable"
+        && let Some(reason) = value["reason"].as_str().filter(|reason| {
+            matches!(
+                *reason,
+                "observation-size-limit"
+                    | "unavailable-service-failed"
+                    | "unavailable-cleanup-unconfirmed"
+                    | "unavailable-settlement-timeout"
+                    | "unavailable-malformed-event"
+                    | "unavailable-startup-or-disabled"
+                    | "unavailable-ack-backpressure"
+            )
+        })
+    {
+        return unavailable(reason);
+    }
     let Ok(capture) = serde_json::from_value::<Capture>(value.clone()) else {
         return unavailable("invalid observation schema");
     };
     if !matches!(capture.schema_version, 1 | 2)
         || capture.scope != "live-attach-unqualified"
+        || capture.settlement_status.as_deref().is_some_and(|status| {
+            !matches!(
+                status,
+                "settled-unqualified"
+                    | "unavailable-service-failed"
+                    | "unavailable-cleanup-unconfirmed"
+                    | "unavailable-settlement-timeout"
+            )
+        })
         || capture.target.pid == 0
         || capture.target.start_time_ticks == 0
         || capture.collectors.len() != 2
@@ -115,7 +148,7 @@ pub(crate) fn summarize(value: &Value, identity: Option<&NativeReplayIdentity>) 
         .unwrap_or_else(unavailable);
         summaries.insert(name, summary);
     }
-    json!({"status":"partial", "collectors":summaries})
+    json!({"status":"partial", "settlement_status":capture.settlement_status, "collectors":summaries})
 }
 
 fn summarize_collector(
@@ -125,7 +158,23 @@ fn summarize_collector(
     identity: Option<&NativeReplayIdentity>,
 ) -> Result<Value, &'static str> {
     if collector.status == "unavailable" {
-        return Err("collector observation unavailable");
+        return if collector.quality.is_none()
+            && collector.hook_quality.is_none()
+            && collector.markers.is_none()
+            && collector.events.is_none()
+            && collector
+                .reason
+                .as_deref()
+                .is_none_or(|reason| reason == "observation-size-limit")
+        {
+            Err(if collector.reason.is_some() {
+                "observation-size-limit"
+            } else {
+                "collector observation unavailable"
+            })
+        } else {
+            Err("invalid unavailable collector observation")
+        };
     }
     if collector.status != "observed"
         || !matches!(
@@ -135,6 +184,15 @@ fn summarize_collector(
     {
         return Err("invalid collector observation status");
     }
+    if collector.reason.is_some()
+        || (version == 2
+            && !matches!(
+                collector.hook_quality.as_deref(),
+                Some("unqualified-live-attach" | "unavailable-recorded-loss")
+            ))
+    {
+        return Err("invalid collector hook quality");
+    }
     let markers = collector.markers.ok_or("marker stream unavailable")?;
     if markers.len() > MAX_MARKERS {
         return Err("marker stream exceeds its bound");
@@ -143,16 +201,60 @@ fn summarize_collector(
     if version != 2 || events.len() > MAX_EVENTS {
         return Err("hook observations unavailable or exceed their bound");
     }
-    let identity = identity
-        .filter(|identity| identity.valid())
-        .ok_or("replay identity unavailable")?;
+    if collector.quality.as_deref() == Some("unavailable-recorded-loss") {
+        let mut sequences = BTreeSet::new();
+        let mut previous = 0;
+        for marker in &markers {
+            if task(
+                marker.pid,
+                marker.tid,
+                marker.leader_generation,
+                marker.generation,
+            )
+            .is_none()
+                || marker.pid != target_pid
+                || marker.sequence <= previous
+                || !sequences.insert(marker.sequence)
+                || (marker.attempt_hi == 0 && marker.attempt_lo == 0)
+                || marker.ordinal > MAX_SAFE_INTEGER
+                || marker.operation == 0
+                || marker.operation > MAX_SAFE_INTEGER
+                || !(1..=3).contains(&marker.phase)
+                || marker.monotonic_ns == 0
+            {
+                return Err("invalid marker observation under marker loss");
+            }
+            previous = marker.sequence;
+        }
+        let mut previous = 0;
+        for event in &events {
+            if task(
+                event.pid,
+                event.tid,
+                event.leader_generation,
+                event.generation,
+            )
+            .is_none()
+                || event.sequence <= previous
+                || !sequences.insert(event.sequence)
+                || event.entry_ns == 0
+                || event.entry_ns > event.exit_ns
+            {
+                return Err("invalid hook observation under marker loss");
+            }
+            previous = event.sequence;
+        }
+        return Ok(json!({"status":"partial", "quality":collector.quality,
+            "hook_quality":collector.hook_quality, "observed":events.len(), "assigned":[],
+            "unmatched":{"marker-loss":events.len()}}));
+    }
+    let identity = identity.filter(|identity| identity.valid());
     if collector.quality.as_deref() == Some("not-recorded") {
         return Err("marker capture unavailable");
     }
-    let assignments: BTreeMap<_, _> = identity
-        .join_assignments()
-        .map(|(ordinal, _, turn, sequence)| (ordinal, (turn, sequence)))
-        .collect();
+    // The guest replay identity does not contain an independently witnessed
+    // attempt binding. Ordinal and sequence matches cannot establish it.
+    let _ = identity;
     let mut marker_validator = super::replay_marker::Validator::default();
     let mut active = BTreeMap::<u64, Marker>::new();
     let mut ordinals = BTreeSet::new();
@@ -207,11 +309,7 @@ fn summarize_collector(
                 return Err("invalid marker interval");
             }
             // Failed or unmapped operations remain ambiguity-only windows.
-            let turn = assignments
-                .get(&begin.ordinal)
-                .and_then(|(turn, sequence)| {
-                    (marker.phase == 2 && *sequence == Some(begin.operation)).then_some(*turn)
-                });
+            let turn: Option<u64> = None;
             windows.entry(marker_task).or_default().push((
                 Interval {
                     start: begin.monotonic_ns,
@@ -249,19 +347,24 @@ fn summarize_collector(
             start: event.entry_ns,
             end: event.exit_ns,
         };
-        let result = windows
-            .get(&event_task)
-            .map(|index| index.classify(interval))
-            .unwrap_or(Association::Unattributed(Unattributed::NoWindow));
+        let result = if collector.quality.as_deref() == Some("unavailable-recorded-loss") {
+            Association::Unattributed(Unattributed::UnverifiedMarkerCompleteness)
+        } else {
+            windows
+                .get(&event_task)
+                .map(|index| index.classify(interval))
+                .unwrap_or(Association::Unattributed(Unattributed::NoWindow))
+        };
         let reason = match result {
             Association::Associated(Some(turn)) => {
                 *assigned.entry((turn, event.hook_id)).or_default() += 1;
                 continue;
             }
-            Association::Associated(None) => "unmapped-or-failed-apply",
+            Association::Associated(None) => "attempt-binding-unavailable",
             Association::Unattributed(Unattributed::NoWindow) => "outside-observed-window",
             Association::Unattributed(Unattributed::Boundary) => "boundary",
             Association::Unattributed(Unattributed::OverlappingWindows) => "overlapping-windows",
+            Association::Unattributed(Unattributed::UnverifiedMarkerCompleteness) => "marker-loss",
             Association::Unattributed(_) => "unavailable",
         };
         *unmatched.entry(reason).or_default() += 1;
@@ -271,7 +374,7 @@ fn summarize_collector(
         .map(|((turn, hook_id), count)| json!({"turn":turn,"hook_id":hook_id,"count":count}))
         .collect();
     Ok(
-        json!({"status":"partial", "quality":collector.quality, "observed":events.len(), "assigned":rows, "unmatched":unmatched}),
+        json!({"status":"partial", "quality":collector.quality, "hook_quality":collector.hook_quality, "observed":events.len(), "assigned":rows, "unmatched":unmatched}),
     )
 }
 
@@ -284,8 +387,8 @@ mod tests {
     }
 
     fn capture() -> Value {
-        json!({"schema_version":2,"scope":"live-attach-unqualified","target":{"pid":42,"start_time_ticks":100},"collectors":{
-            "apparmor":{"status":"observed","quality":"unqualified-live-attach","markers":[
+        json!({"schema_version":2,"scope":"live-attach-unqualified","settlement_status":"settled-unqualified","target":{"pid":42,"start_time_ticks":100},"collectors":{
+            "apparmor":{"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach","markers":[
                 {"sequence":1,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":1,"generation":10,"leader_generation":10,"monotonic_ns":100,"pid":42,"tid":42},
                 {"sequence":3,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":2,"generation":10,"leader_generation":10,"monotonic_ns":200,"pid":42,"tid":42}
             ],"events":[
@@ -300,10 +403,8 @@ mod tests {
         let report = summarize(&capture(), Some(&identity()));
         let apparmor = &report["collectors"]["apparmor"];
         assert_eq!(apparmor["observed"], 3);
-        assert_eq!(
-            apparmor["assigned"],
-            json!([{"turn":1,"hook_id":7,"count":1}])
-        );
+        assert_eq!(apparmor["assigned"], json!([]));
+        assert_eq!(apparmor["unmatched"]["attempt-binding-unavailable"], 1);
         assert_eq!(apparmor["unmatched"]["boundary"], 1);
         assert_eq!(apparmor["unmatched"]["outside-observed-window"], 1);
         assert_eq!(report["collectors"]["landlock"]["status"], "unavailable");
@@ -316,7 +417,7 @@ mod tests {
         let report = summarize(&data, Some(&identity()));
         assert_eq!(report["collectors"]["apparmor"]["assigned"], json!([]));
         assert_eq!(
-            report["collectors"]["apparmor"]["unmatched"]["unmapped-or-failed-apply"],
+            report["collectors"]["apparmor"]["unmatched"]["attempt-binding-unavailable"],
             1
         );
         data["collectors"]["apparmor"]["markers"][1]["phase"] = json!(2);
@@ -328,7 +429,7 @@ mod tests {
         }
         let report = summarize(&data, Some(&identity()));
         assert_eq!(
-            report["collectors"]["apparmor"]["unmatched"]["unmapped-or-failed-apply"],
+            report["collectors"]["apparmor"]["unmatched"]["attempt-binding-unavailable"],
             1
         );
     }
@@ -346,7 +447,46 @@ mod tests {
             report["collectors"]["apparmor"]["quality"],
             "unavailable-recorded-loss"
         );
-        assert_eq!(report["collectors"]["apparmor"]["assigned"][0]["turn"], 1);
+        assert_eq!(report["collectors"]["apparmor"]["assigned"], json!([]));
+        assert_eq!(
+            report["collectors"]["apparmor"]["unmatched"]["marker-loss"],
+            3
+        );
+    }
+
+    #[test]
+    fn cross_attempt_same_ordinal_and_sequence_never_assigns() {
+        let mut data = capture();
+        for marker in data["collectors"]["apparmor"]["markers"]
+            .as_array_mut()
+            .unwrap()
+        {
+            marker["attempt_hi"] = json!(999);
+            marker["attempt_lo"] = json!(888);
+        }
+        let result = summarize(&data, Some(&identity()));
+        assert_eq!(result["collectors"]["apparmor"]["assigned"], json!([]));
+        assert_eq!(
+            result["collectors"]["apparmor"]["unmatched"]["attempt-binding-unavailable"],
+            1
+        );
+    }
+
+    #[test]
+    fn recorded_marker_loss_never_assigns_even_with_surviving_pair() {
+        let mut data = capture();
+        data["collectors"]["apparmor"]["quality"] = json!("unavailable-recorded-loss");
+        let result = summarize(&data, Some(&identity()));
+        assert_eq!(result["collectors"]["apparmor"]["assigned"], json!([]));
+        assert_eq!(
+            result["collectors"]["apparmor"]["unmatched"]["marker-loss"],
+            3
+        );
+        data["collectors"]["apparmor"]["events"][0]["sequence"] = json!(1);
+        assert_eq!(
+            summarize(&data, Some(&identity()))["collectors"]["apparmor"]["status"],
+            "unavailable"
+        );
     }
 
     #[test]
@@ -420,8 +560,8 @@ mod tests {
             );
         }
         assert_eq!(
-            summarize(&capture(), None)["collectors"]["apparmor"]["status"],
-            "unavailable"
+            summarize(&capture(), None)["collectors"]["apparmor"]["assigned"],
+            json!([])
         );
     }
 

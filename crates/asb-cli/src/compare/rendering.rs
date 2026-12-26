@@ -2453,13 +2453,19 @@ fn landlock_unqualified_sigio(event: &Value) -> bool {
         || event["usage"]["dispatcher"] == "file_send_sigiotask"
 }
 
-fn render_supervisor_observations(document: Option<&Value>) -> String {
+pub(super) fn render_supervisor_observations(document: Option<&Value>) -> String {
     let Some(document) = document else {
         return String::new();
     };
     let mut html = String::from(
-        "<details><summary>Replay supervisor observations by turn</summary><p>Partial, same-task observations during snapshot application only. The broker correspondence is unverified; these associations are not causal attribution and do not cover the agent's tool execution or all descendant tasks. Unmatched observations remain counted below; absent evidence is not zero.</p>",
+        "<details><summary>Replay supervisor observations</summary><p>Partial, same-task observations during snapshot application only. Attempt correspondence is unverified; observations are not assigned to turns and are not causal attribution. They do not cover the agent's tool execution or all descendant tasks. Unmatched observations remain counted below; absent evidence is not zero.</p>",
     );
+    if let Some(status) = document["settlement_status"].as_str() {
+        html.push_str(&format!(
+            "<p>Supervisor settlement: {}.</p>",
+            escape(status)
+        ));
+    }
     if let Some(collectors) = document.get("collectors").and_then(Value::as_object) {
         for (name, collector) in collectors {
             html.push_str(&format!("<h4>{}</h4>", escape(name)));
@@ -2479,6 +2485,9 @@ fn render_supervisor_observations(document: Option<&Value>) -> String {
                 collector["observed"].as_u64().unwrap_or(0),
                 escape(collector["quality"].as_str().unwrap_or("unavailable"))
             ));
+            if let Some(quality) = collector["hook_quality"].as_str() {
+                html.push_str(&format!("<p>Hook quality: {}.</p>", escape(quality)));
+            }
             html.push_str("<table><thead><tr><th>Turn</th><th>Hook ID</th><th>Observed</th></tr></thead><tbody>");
             for row in collector["assigned"].as_array().into_iter().flatten() {
                 html.push_str(&format!(
@@ -4022,7 +4031,7 @@ mod tests {
         );
         write_landlock_report(&root, &prepared).unwrap();
         let html = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
-        assert!(html.contains("Replay supervisor observations by turn"));
+        assert!(html.contains("Replay supervisor observations"));
         assert!(html.contains("Unavailable: not recorded"));
         fs::remove_dir_all(root).unwrap();
     }

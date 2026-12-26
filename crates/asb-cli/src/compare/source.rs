@@ -1250,6 +1250,7 @@ fn load_attempt(
             "module.",
             "planning.",
             "effective_budgets.",
+            "supervisor_observation.",
         ]
         .iter()
         .any(|prefix| key.starts_with(prefix))
@@ -1295,6 +1296,7 @@ fn load_attempt(
     }
     let (series, host_metadata, components, mut collector_documents) =
         load_collectors(&measurement_dir, measured, &mut metrics)?;
+    attach_supervisor_run_observation(&run_value, &mut collector_documents);
     super::analysis::regenerate(&mut collector_documents, &mut metrics)?;
     let replay_selection = if grade_only_closed
         || outcome.is_some_and(|record| record.source == "imported-official-grade")
@@ -1935,6 +1937,25 @@ fn validate_historical_semantic_operations(
         }
     }
     Ok(())
+}
+
+fn attach_supervisor_run_observation(run: &Value, documents: &mut BTreeMap<String, Value>) {
+    let Some(observation) = run.get("supervisor_observation") else {
+        return;
+    };
+    let identity = documents
+        .get("operation-events")
+        .and_then(|document| document.get("native_replay_observation"))
+        .and_then(|value| {
+            serde_json::from_value::<crate::measurements::turns::NativeReplayIdentity>(
+                value.clone(),
+            )
+            .ok()
+        });
+    documents.insert(
+        "supervisor-observation-report".into(),
+        crate::measurements::supervisor_observation::summarize(observation, identity.as_ref()),
+    );
 }
 
 pub(super) fn load_collectors(
@@ -2683,6 +2704,46 @@ pub(super) fn load_collectors_with_hook(
 #[cfg(test)]
 mod landlock_qualification_tests {
     use super::*;
+
+    #[test]
+    fn embedded_supervisor_observation_is_rendered_without_unverified_attribution() {
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-run-")
+            .unwrap();
+        let path = root.join("run.json");
+        let capture = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified",
+        "settlement_status":"unavailable-settlement-timeout","target":{"pid":42,"start_time_ticks":100},
+        "collectors":{
+            "apparmor":{"status":"observed","quality":"unavailable-recorded-loss",
+                "hook_quality":"unqualified-live-attach","markers":[],
+                "events":[{"sequence":1,"pid":42,"tid":42,"generation":10,"leader_generation":10,"hook_id":7,"entry_ns":101,"exit_ns":102}]},
+            "landlock":{"status":"unavailable","reason":"observation-size-limit"}
+        }});
+        fs::write(
+            &path,
+            serde_json::json!({"supervisor_observation":capture}).to_string(),
+        )
+        .unwrap();
+        let run = read_json(&path).unwrap();
+        let mut documents = BTreeMap::new();
+        attach_supervisor_run_observation(&run, &mut documents);
+        let report = &documents["supervisor-observation-report"];
+        assert_eq!(
+            report["collectors"]["apparmor"]["assigned"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            report["collectors"]["apparmor"]["unmatched"]["marker-loss"],
+            1
+        );
+        let html = super::super::rendering::render_supervisor_observations(Some(report));
+        assert!(html.contains("unavailable-settlement-timeout"));
+        assert!(html.contains("unqualified-live-attach"));
+        assert!(html.contains("marker-loss"));
+        assert!(html.contains("observation-size-limit"));
+        assert!(html.contains("not assigned to turns"));
+        assert!(!html.contains("start_time_ticks"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn optional_supervisor_receipt_is_consumed_without_exposing_raw_metadata() {
