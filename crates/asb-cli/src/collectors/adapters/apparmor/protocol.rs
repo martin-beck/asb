@@ -932,12 +932,25 @@ mod tests {
         }
         marker[72..76].copy_from_slice(&42u32.to_le_bytes());
         marker[76..80].copy_from_slice(&42u32.to_le_bytes());
+        let begin_offset = bytes.len();
         bytes.extend(versioned_frame(version, 7, 84, &marker));
+        let mut event = [0u8; 96];
+        event[0..2].copy_from_slice(&1u16.to_le_bytes());
+        event[4..8].copy_from_slice(&42u32.to_le_bytes());
+        event[8..12].copy_from_slice(&42u32.to_le_bytes());
+        event[16..24].copy_from_slice(&123u64.to_le_bytes());
+        event[24..32].copy_from_slice(&21u64.to_le_bytes());
+        event[32..40].copy_from_slice(&30u64.to_le_bytes());
+        event[80..88].copy_from_slice(&1_230_000_000u64.to_le_bytes());
+        event[88..96].copy_from_slice(&1_230_000_000u64.to_le_bytes());
+        bytes.extend(versioned_frame(version, 2, 85, &event));
         marker[40..48].copy_from_slice(&2u64.to_le_bytes());
-        bytes.extend(versioned_frame(version, 7, 85, &marker));
+        marker[64..72].copy_from_slice(&40u64.to_le_bytes());
+        let end_offset = bytes.len();
+        bytes.extend(versioned_frame(version, 7, 86, &marker));
         let mut final_body = [0u8; 104];
         final_body[40] = 1;
-        bytes.extend(versioned_frame(version, 3, 86, &final_body));
+        bytes.extend(versioned_frame(version, 3, 87, &final_body));
         assert_eq!(decode(&bytes).unwrap().replay_markers.len(), 2);
         let target = crate::measurements::ProcessIdentity {
             pid: 42,
@@ -946,9 +959,14 @@ mod tests {
         assert!(super::super::supervisor_marker_observations(&bytes[..], target).is_err());
         let mut attached = bytes.clone();
         attached[HEADER + 4..HEADER + 8].copy_from_slice(&1u32.to_le_bytes());
-        let (markers, quality) =
+        let (markers, events, quality) =
             super::super::supervisor_marker_observations(&attached[..], target).unwrap();
         assert_eq!(markers.len(), 2);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sequence, 85);
+        assert_eq!(events[0].pid, 42);
+        assert_eq!(events[0].hook_id, 1);
+        assert_eq!(events[0].generation, 1_230_000_000);
         assert_eq!(quality, "unqualified-live-attach");
         assert!(
             super::super::supervisor_marker_observations(
@@ -960,9 +978,8 @@ mod tests {
             )
             .is_err()
         );
-        let offset = bytes.len() - 136 - 224;
         let mut invalid = bytes.clone();
-        invalid[offset + HEADER + 40] = 9;
+        invalid[begin_offset + HEADER + 40] = 9;
         assert!(decode(&invalid).is_err());
         let mut lossy = bytes.clone();
         let last = lossy.len() - 136;
@@ -970,9 +987,9 @@ mod tests {
         assert!(decode(&lossy).is_err());
         assert!(decode_reader_with_losses(&lossy[..], true, |_, _, _| Ok(())).is_ok());
         let mut missing = bytes.clone();
-        missing.drain(offset + 112..offset + 224);
+        missing.drain(end_offset..end_offset + HEADER + marker.len());
         let final_offset = missing.len() - 136;
-        missing[final_offset + 16..final_offset + 24].copy_from_slice(&85u64.to_le_bytes());
+        missing[final_offset + 16..final_offset + 24].copy_from_slice(&86u64.to_le_bytes());
         assert!(decode_reader_with_losses(&missing[..], true, |_, _, _| Ok(())).is_err());
         missing[final_offset + HEADER] = 1;
         let partial = decode_reader_with_losses(&missing[..], true, |_, _, _| Ok(())).unwrap();
