@@ -20,7 +20,82 @@ pub(crate) mod marker_descriptor;
 #[cfg(target_os = "linux")]
 pub(crate) const MAX_SUPERVISOR_OBSERVATION_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_SUPERVISOR_HOOK_EVENTS: usize = 65_536;
+pub(crate) const MAX_SUPERVISOR_HOOK_KIND: usize = 81;
 
+/// Bounded totals of validated wire events; they do not imply turn ownership.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SupervisorHookCounts {
+    counts: BTreeMap<u16, u64>,
+    total: u64,
+}
+
+impl SupervisorHookCounts {
+    pub(crate) fn observe(&mut self, event: &SupervisorHookObservation) -> Result<(), String> {
+        if !event.valid() || usize::from(event.hook_id) > MAX_SUPERVISOR_HOOK_KIND {
+            return Err("invalid supervisor hook identity or interval".into());
+        }
+        let count = self.counts.entry(event.hook_id).or_default();
+        *count = count
+            .checked_add(1)
+            .ok_or("supervisor hook count overflow")?;
+        self.total = self
+            .total
+            .checked_add(1)
+            .ok_or("supervisor hook count overflow")?;
+        Ok(())
+    }
+
+    pub(crate) fn json(&self) -> serde_json::Value {
+        let counts: Vec<_> = self
+            .counts
+            .iter()
+            .map(|(hook_id, count)| serde_json::json!({"hook_id":hook_id,"count":count}))
+            .collect();
+        serde_json::json!({"observed":self.total,"counts":counts})
+    }
+}
+
+/// Validate bounded totals before accepting their optional transport.
+pub(crate) fn valid_supervisor_hook_counts(value: &serde_json::Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let Some(observed) = value["observed"].as_u64() else {
+        return false;
+    };
+    let Some(rows) = value["counts"].as_array() else {
+        return false;
+    };
+    if object.len() != 2 || rows.len() > MAX_SUPERVISOR_HOOK_KIND + 1 {
+        return false;
+    }
+    let mut previous = None;
+    let mut sum = 0u64;
+    for row in rows {
+        let (Some(row_object), Some(id), Some(count)) = (
+            row.as_object(),
+            row["hook_id"].as_u64(),
+            row["count"].as_u64(),
+        ) else {
+            return false;
+        };
+        if row_object.len() != 2
+            || id > MAX_SUPERVISOR_HOOK_KIND as u64
+            || count == 0
+            || previous.is_some_and(|prior| id <= prior)
+        {
+            return false;
+        }
+        let Some(next) = sum.checked_add(count) else {
+            return false;
+        };
+        previous = Some(id);
+        sum = next;
+    }
+    sum == observed
+}
+
+#[cfg(test)]
 pub(crate) type SupervisorObservations = (
     Vec<replay_marker::Marker>,
     Vec<SupervisorHookObservation>,
@@ -1986,18 +2061,21 @@ impl Session {
                 }
                 let capture = &mut item.collector.captures[0];
                 capture.freeze()?;
-                let (markers, events, status, hook_quality) = match name {
-                    "apparmor" => collectors::adapters::apparmor::supervisor_marker_observations(capture.reader()?, target)?,
-                    "landlock" => collectors::adapters::landlock::implementation::supervisor_marker_observations(capture.reader()?, target)?,
+                let totals = match name {
+                    "apparmor" => collectors::adapters::apparmor::supervisor_hook_totals(
+                        capture.reader()?,
+                        target,
+                    )?,
+                    "landlock" => {
+                        collectors::adapters::landlock::implementation::supervisor_hook_totals(
+                            capture.reader()?,
+                            target,
+                        )?
+                    }
                     _ => unreachable!(),
                 };
-                if markers.len() > 8192 {
-                    return Err("supervisor marker observation limit exceeded".into());
-                }
                 capture.verify_stopped()?;
-                Ok(
-                    serde_json::json!({"status":"observed", "quality":status, "hook_quality":hook_quality, "markers":markers, "events":events}),
-                )
+                Ok(totals)
             })();
             results.insert(
                 name.into(),
@@ -2012,7 +2090,7 @@ impl Session {
                 }),
             );
         }
-        serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified","target":target,"collectors":results})
+        serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified","target":target,"collectors":results})
     }
 
     /// Settle collectors without creating benchmark or agent-turn records.
@@ -2929,6 +3007,44 @@ fn clock_ticks_per_second() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_supervisor_hook_totals_are_bounded_and_exact() {
+        let event = SupervisorHookObservation {
+            sequence: 1,
+            pid: 42,
+            tid: 42,
+            generation: 10,
+            leader_generation: 10,
+            hook_id: 7,
+            entry_ns: 1,
+            exit_ns: 2,
+        };
+        let mut totals = SupervisorHookCounts::default();
+        for _ in 0..100_001 {
+            totals.observe(&event).unwrap();
+        }
+        let output = totals.json();
+        assert!(valid_supervisor_hook_counts(&output));
+        assert_eq!(output["observed"], 100_001);
+        assert_eq!(
+            output["counts"],
+            serde_json::json!([{"hook_id":7,"count":100001}])
+        );
+        let mut invalid = output.clone();
+        invalid["counts"][0]["count"] = serde_json::json!(100_000);
+        assert!(!valid_supervisor_hook_counts(&invalid));
+        invalid = output.clone();
+        invalid["counts"][0]["path"] = serde_json::json!("secret");
+        assert!(!valid_supervisor_hook_counts(&invalid));
+        invalid = output.clone();
+        invalid["counts"] =
+            serde_json::json!([{"hook_id":7,"count":1},{"hook_id":7,"count":100000}]);
+        assert!(!valid_supervisor_hook_counts(&invalid));
+        let mut invalid_event = event;
+        invalid_event.hook_id = (MAX_SUPERVISOR_HOOK_KIND + 1) as u16;
+        assert!(totals.observe(&invalid_event).is_err());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

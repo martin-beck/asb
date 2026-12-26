@@ -2458,7 +2458,7 @@ pub(super) fn render_supervisor_observations(document: Option<&Value>) -> String
         return String::new();
     };
     let mut html = String::from(
-        "<details><summary>Replay supervisor observations</summary><p>Partial, same-task observations during snapshot application only. Attempt correspondence is unverified; observations are not assigned to turns and are not causal attribution. They do not cover the agent's tool execution or all descendant tasks. Unmatched observations remain counted below; absent evidence is not zero.</p>",
+        "<details><summary>Replay supervisor observations</summary><p>Partial observations from the live-attached replay supervisor and observed descendants. Streamed hook totals cover the captured observation interval, not just snapshot application; they are not classified into individual intervals. Attempt correspondence is unverified; observations are not assigned to turns and are not causal attribution. They do not cover the agent's tool execution or all descendant tasks. Unmatched observations remain counted below; absent evidence is not zero.</p>",
     );
     if let Some(status) = document["settlement_status"].as_str() {
         html.push_str(&format!(
@@ -2487,6 +2487,19 @@ pub(super) fn render_supervisor_observations(document: Option<&Value>) -> String
             ));
             if let Some(quality) = collector["hook_quality"].as_str() {
                 html.push_str(&format!("<p>Hook quality: {}.</p>", escape(quality)));
+            }
+            if let Some(rows) = collector["hook_totals"].as_array() {
+                html.push_str(
+                    "<table><thead><tr><th>Hook ID</th><th>Observed</th></tr></thead><tbody>",
+                );
+                for row in rows {
+                    html.push_str(&format!(
+                        "<tr><td>{}</td><td>{}</td></tr>",
+                        row["hook_id"].as_u64().unwrap_or(0),
+                        row["count"].as_u64().unwrap_or(0)
+                    ));
+                }
+                html.push_str("</tbody></table>");
             }
             html.push_str("<table><thead><tr><th>Turn</th><th>Hook ID</th><th>Observed</th></tr></thead><tbody>");
             for row in collector["assigned"].as_array().into_iter().flatten() {
