@@ -823,6 +823,15 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
     let mut artifacts = AgentArtifacts::default();
     if let Some(document) = context.frozen.document("opencode-turns.json") {
         artifacts.semantic_markers = semantic_markers(document);
+        artifacts.delegated_callbacks =
+            document
+                .get("delegated_semantic_callbacks")
+                .and_then(|value| {
+                    serde_json::from_value::<crate::measurements::turns::DelegatedCallbacks>(
+                        value.clone(),
+                    )
+                    .ok()
+                });
         artifacts.semantic_marker_timing =
             document.get("semantic_marker_timing").and_then(|value| {
                 serde_json::from_value::<crate::measurements::turns::SemanticMarkerTiming>(
