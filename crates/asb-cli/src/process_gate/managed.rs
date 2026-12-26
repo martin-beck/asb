@@ -563,6 +563,22 @@ impl ManagedGate {
         (!self.admitted).then(|| self.stop_starting_before(deadline, Child::try_wait, false))
     }
 
+    /// Cancel optional startup without waiting beyond the caller's budget.
+    /// An admitted stopped guardian must be continued to process cancellation.
+    pub(crate) fn cancel_optional_start_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Option<io::Result<ExitStatus>> {
+        if self.admitted {
+            match self.request_cancel() {
+                Ok(()) => None,
+                Err(error) => Some(Err(error)),
+            }
+        } else {
+            self.cancel_unadmitted_until(deadline)
+        }
+    }
+
     pub(crate) fn guardian_failed(&self) -> bool {
         self.receiver.guardian_failed
     }

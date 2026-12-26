@@ -131,6 +131,15 @@ def initial_idle_timeout_seconds():
 
 
 def serve(task, source, destination, idle_timeout=None):
+    marker_fd_text = os.environ.pop('ASB_CONTROLLER_MARKER_FD', None)
+    marker_transport = None
+    if marker_fd_text is not None:
+        import socket
+        try:
+            marker_transport = socket.socket(fileno=int(marker_fd_text))
+            marker_transport.set_inheritable(False)
+        except (OSError, ValueError):
+            marker_transport = None
     if idle_timeout is None:
         idle_timeout = initial_idle_timeout_seconds()
     requests = queue.Queue(maxsize=64)
@@ -218,12 +227,16 @@ def serve(task, source, destination, idle_timeout=None):
     def output(name, chunk):
         emit(Event.OUTPUT, stream=name, data=base64.b64encode(chunk).decode("ascii"))
 
-    def observe_supervisor(pid, ticks, deadline):
+    def observe_supervisor(pid, ticks, deadline, marker_fd):
         token, waiter = supervisor_acks.begin()
         try:
             remaining = max(0, deadline - time.monotonic())
             if remaining <= 0 or peer_closed.is_set():
                 return "unavailable"
+            from asb_replay_kernel_marker import send_marker_descriptor
+            if marker_transport is None:
+                return "unavailable"
+            send_marker_descriptor(marker_transport, marker_fd, deadline)
             emit(Event.SNAPSHOT_SUPERVISOR, token=token, pid=pid,
                  start_time_ticks=ticks, timeout_ms=int(remaining * 1000))
             while not peer_closed.is_set():
@@ -324,6 +337,8 @@ def serve(task, source, destination, idle_timeout=None):
             pass
     finally:
         stop_reader.set()
+        if marker_transport is not None:
+            marker_transport.close()
         try:
             workspace = getattr(task, "workspace", None)
             emit(Event.CLOSED, cleanup=getattr(task, "cleanup_status", getattr(workspace, "cleanup_status", "not_created")))
