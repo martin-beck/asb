@@ -1690,6 +1690,7 @@ impl<'a> CompletedAttempt<'a> {
         settled.retain_turns(adapter_artifacts.turns.clone());
         settled.retain_sessions(adapter_artifacts.sessions.clone());
         settled.retain_semantic_markers(adapter_artifacts.semantic_markers.clone());
+        settled.retain_semantic_marker_timing(adapter_artifacts.semantic_marker_timing.clone());
         let replay_observation = settled
             .evidence
             .guest
