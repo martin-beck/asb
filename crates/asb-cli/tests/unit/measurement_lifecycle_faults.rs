@@ -102,6 +102,7 @@ struct StartFixture {
 
 pub(super) fn successful_run_fixture() -> RunMeasurement<'static> {
     RunMeasurement {
+        supervisor_observation: None,
         approximate_replay: false,
         ignored_failures: &[],
         replay_selection: None,
