@@ -1986,30 +1986,57 @@ pub(super) mod tests {
     fn pipe_eof_is_unavailable_when_external_writer_survives_guardian() {
         use std::process::{Command, Stdio};
 
+        struct Holder(std::process::Child);
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+
         let fixture = Fixture::new();
-        let socket = fixture.path.join("holder.sock");
+        let socket = format!(
+            "asb-holder-{}",
+            crate::workloads::TaskIdentity::local("producer", None).attempt_id
+        );
+        let listening = fixture.path.join("holder-listening");
         let ready = fixture.path.join("holder-ready");
-        let script = "import array,os,socket,sys\ns=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);s.listen(1)\nc,_=s.accept();_,a,_,_=c.recvmsg(1,socket.CMSG_SPACE(array.array('i').itemsize))\nf=array.array('i');f.frombytes(a[0][2][:f.itemsize]);open(sys.argv[2],'w').close()\nsys.stdin.buffer.read(1);os.close(f[0])\n";
-        let mut holder = Command::new("python3")
-            .args(["-I", "-S", "-u", "-c", script])
-            .arg(&socket)
-            .arg(&ready)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        // The child exits on stdin EOF, including assertion unwinding.
-        let holder_stdin = holder.stdin.take().unwrap();
-        until(|| socket.exists());
+        let errors = fixture.path.join("holder-stderr");
+        let script = "import array,os,socket,sys\ns=socket.socket(socket.AF_UNIX);s.bind('\\0'+sys.argv[1]);s.listen(1);open(sys.argv[2],'w').close()\nc,_=s.accept();_,a,_,_=c.recvmsg(1,socket.CMSG_SPACE(array.array('i').itemsize))\nf=array.array('i');f.frombytes(a[0][2][:f.itemsize]);open(sys.argv[3],'w').close()\nsys.stdin.buffer.read(1);os.close(f[0])\n";
+        let mut holder = Holder(
+            Command::new("python3")
+                .args(["-I", "-S", "-u", "-c", script])
+                .arg(&socket)
+                .arg(&listening)
+                .arg(&ready)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(File::create(&errors).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let wait_for = |holder: &mut Holder, phase: &str, condition: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !condition() {
+                let status = holder.0.try_wait().unwrap();
+                assert!(
+                    status.is_none() && Instant::now() < deadline,
+                    "external writer fixture failed during {phase}: {status:?}; stderr: {}",
+                    std::fs::read_to_string(&errors).unwrap_or_default()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(&mut holder, "socket setup", &mut || listening.exists());
         let sender = format!(
-            "import array,socket\ns=socket.socket(socket.AF_UNIX);s.connect({:?})\ns.sendmsg([b'x'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[1]))])\nprint('sent',flush=True)\n",
-            socket.to_str().unwrap()
+            "import array,socket\ns=socket.socket(socket.AF_UNIX);s.connect('\\0'+{socket:?})\ns.sendmsg([b'x'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[1]))])\nprint('sent',flush=True)\n"
         );
         let mut producer = fixture.spawn(&sender, None, false);
-        until(|| ready.exists());
+        wait_for(&mut holder, "descriptor handoff", &mut || ready.exists());
         let mut observed = None;
-        until(|| {
+        wait_for(&mut holder, "producer settlement", &mut || {
             observed = producer.poll().unwrap();
             observed.is_some()
         });
@@ -2020,16 +2047,14 @@ pub(super) mod tests {
             completed.pipe_eof_observation(),
             PipeEofObservation::Unavailable
         );
-        drop(holder_stdin);
+        drop(holder.0.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(status) = holder.try_wait().unwrap() {
+            if let Some(status) = holder.0.try_wait().unwrap() {
                 assert!(status.success());
                 break;
             }
             if Instant::now() >= deadline {
-                let _ = holder.kill();
-                let _ = holder.wait();
                 panic!("external writer fixture did not exit");
             }
             std::thread::sleep(Duration::from_millis(5));
