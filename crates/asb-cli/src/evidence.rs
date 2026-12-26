@@ -15,7 +15,7 @@ const MAX_RECORD: usize = 16 * 1024 * 1024;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
-enum PublicationError {
+pub(crate) enum PublicationError {
     BeforeCommit(String),
     CommitOutcomeUnconfirmed(String),
     PublishedUnconfirmed(String),
@@ -126,10 +126,19 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
 }
 /// Publish bytes previously returned by `json_bytes` without encoding them again.
 pub(crate) fn write_prepared_json(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_prepared_json_with_outcome(path, bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+pub(crate) fn write_prepared_json_with_outcome(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), PublicationError> {
     if bytes.len() > MAX_RECORD {
-        return Err("encoded evidence JSON exceeds 16 MiB; published bytes are unchanged".into());
+        return Err(PublicationError::BeforeCommit(
+            "encoded evidence JSON exceeds 16 MiB; published bytes are unchanged".into(),
+        ));
     }
-    publish(path, |_, stage| write_stage(stage, bytes))
+    publish_with_outcome(path, |_, stage| write_stage(stage, bytes))
 }
 /// Keep domain-owned read/modify/write under the same lock and opened snapshot.
 pub(crate) fn update_json<T: Serialize>(
@@ -325,6 +334,12 @@ fn publish(
     path: &Path,
     prepare: impl FnOnce(&mut Destination, &mut File) -> io::Result<()>,
 ) -> Result<(), String> {
+    publish_with_outcome(path, prepare).map_err(|error| format!("{}: {error}", path.display()))
+}
+fn publish_with_outcome(
+    path: &Path,
+    prepare: impl FnOnce(&mut Destination, &mut File) -> io::Result<()>,
+) -> Result<(), PublicationError> {
     let operation = || -> Result<(), PublicationError> {
         let before = |error: io::Error| PublicationError::BeforeCommit(error.to_string());
         let mut destination = Destination::begin(path).map_err(PublicationError::BeforeCommit)?;
@@ -396,7 +411,7 @@ fn publish(
             ))),
         }
     };
-    operation().map_err(|error| format!("{}: {error}", path.display()))
+    operation()
 }
 
 enum CommitFailure {

@@ -1137,7 +1137,7 @@ pub(crate) struct SemanticOperation {
 }
 
 impl SemanticOperation {
-    fn validate(&self, boundaries: &Boundaries) -> Result<(), String> {
+    fn validate(&self, turns: &std::collections::BTreeSet<u64>) -> Result<(), String> {
         if !matches!(
             self.source.as_str(),
             PI_OPERATION_SOURCE | OPENCODE_OPERATION_SOURCE
@@ -1156,7 +1156,7 @@ impl SemanticOperation {
                 | "test.execute"
                 | "agent.delegate"
                 | "other"
-        ) || !boundaries.turns.iter().any(|turn| turn.index == self.turn)
+        ) || !turns.contains(&self.turn)
             || self.proxy_call_id_sha256.as_ref().is_some_and(|digest| {
                 matches!(self.kind.as_str(), "agent.turn" | "model.response")
                     || digest.len() != 64
@@ -1203,12 +1203,120 @@ struct NativeReplayAssignment {
     turn: u64,
 }
 
+const REPLAY_IDENTITY_PAGE_ENTRIES: usize = 64;
+const REPLAY_IDENTITY_PAGE_LIMIT: usize = 16 * 1024;
+const REPLAY_IDENTITY_BYTES_LIMIT: usize = 1024 * 1024;
+const REPLAY_IDENTITY_DIRECTORY: &str = "native-replay-identity-pages";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayIdentityPage {
+    schema_version: u8,
+    index: usize,
+    assigned: Vec<NativeReplayAssignment>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayIdentityPages {
+    schema_version: u8,
+    agent: String,
+    completed_exchanges: u64,
+    overflow: bool,
+    unassigned_count: u64,
+    assigned_count: usize,
+    pages: Vec<ReplayIdentityPage>,
+}
+
+impl NativeReplayIdentity {
+    pub(crate) fn encode_pages(&self) -> Result<Vec<u8>, String> {
+        if !self.valid() {
+            return Err("invalid replay identity".into());
+        }
+        let pages = self
+            .assigned
+            .chunks(REPLAY_IDENTITY_PAGE_ENTRIES)
+            .enumerate()
+            .map(|(index, assigned)| ReplayIdentityPage {
+                schema_version: 1,
+                index,
+                assigned: assigned.to_vec(),
+            })
+            .collect();
+        let encoded = serde_json::to_vec(&ReplayIdentityPages {
+            schema_version: 1,
+            agent: self.agent.clone(),
+            completed_exchanges: self.completed_exchanges,
+            overflow: self.overflow,
+            unassigned_count: self.unassigned_count,
+            assigned_count: self.assigned.len(),
+            pages,
+        })
+        .map_err(|error| error.to_string())?;
+        if encoded.len() > REPLAY_IDENTITY_BYTES_LIMIT {
+            return Err("replay identity pages exceed their bound".into());
+        }
+        Ok(encoded)
+    }
+
+    pub(crate) fn decode_pages(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > REPLAY_IDENTITY_BYTES_LIMIT {
+            return Err("replay identity pages exceed their bound".into());
+        }
+        let value: ReplayIdentityPages =
+            serde_json::from_slice(bytes).map_err(|_| "malformed replay identity pages")?;
+        if value.schema_version != 1
+            || value.pages.len()
+                > crate::agents::auxiliary::MAX_REPLAY_OBSERVATIONS
+                    .div_ceil(REPLAY_IDENTITY_PAGE_ENTRIES)
+        {
+            return Err("invalid replay identity page count".into());
+        }
+        let mut assigned = Vec::new();
+        let page_count = value.pages.len();
+        for (index, page) in value.pages.into_iter().enumerate() {
+            if page.schema_version != 1
+                || page.index != index
+                || page.assigned.is_empty()
+                || page.assigned.len() > REPLAY_IDENTITY_PAGE_ENTRIES
+                || assigned.len().saturating_add(page.assigned.len())
+                    > crate::agents::auxiliary::MAX_REPLAY_OBSERVATIONS
+                || (index + 1 < page_count && page.assigned.len() != REPLAY_IDENTITY_PAGE_ENTRIES)
+            {
+                return Err("invalid replay identity page order or size".into());
+            }
+            assigned.extend(page.assigned);
+        }
+        if assigned
+            .windows(2)
+            .any(|pair| pair[0].ordinal >= pair[1].ordinal)
+        {
+            return Err("replay identity assignments are out of order".into());
+        }
+        if assigned.len() != value.assigned_count {
+            return Err("replay identity page assignment count mismatch".into());
+        }
+        let result = Self {
+            schema_version: 1,
+            agent: value.agent,
+            completed_exchanges: value.completed_exchanges,
+            overflow: value.overflow,
+            assigned,
+            unassigned_count: value.unassigned_count,
+        };
+        result
+            .valid()
+            .then_some(result)
+            .ok_or_else(|| "invalid replay identity pages".into())
+    }
+}
+
 impl NativeReplayIdentity {
     pub(crate) fn valid(&self) -> bool {
         self.schema_version == 1
             && matches!(self.agent.as_str(), "pi" | "opencode")
             && self.completed_exchanges <= 65_536
-            && self.assigned.len() <= 64
+            && self.assigned.len() <= crate::agents::auxiliary::MAX_REPLAY_OBSERVATIONS
             && (!self.overflow || self.assigned.is_empty())
             && self.unassigned_count
                 == self
@@ -1256,29 +1364,153 @@ pub(crate) fn validate_native_replay_identity_document(
         .get("semantic_operations")
         .and_then(serde_json::Value::as_array)
         .ok_or("replay identity lacks semantic operations")?;
-    for item in &identity.assigned {
-        let expected_source = match identity.agent.as_str() {
-            "pi" => PI_OPERATION_SOURCE,
-            "opencode" => OPENCODE_OPERATION_SOURCE,
-            _ => return Err("unknown replay identity agent".into()),
+    if operations.len() > MAX_OPERATION_DOCUMENT_RECORDS {
+        return Err("semantic operations exceed their bound".into());
+    }
+    let expected_source = match identity.agent.as_str() {
+        "pi" => PI_OPERATION_SOURCE,
+        "opencode" => OPENCODE_OPERATION_SOURCE,
+        _ => return Err("unknown replay identity agent".into()),
+    };
+    let mut counts = std::collections::BTreeMap::<(&str, u64), usize>::new();
+    let turns_by_id = identity
+        .assigned
+        .iter()
+        .map(|item| (item.semantic_operation.as_str(), item.turn))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for operation in operations {
+        if operation["source"] != expected_source
+            || matches!(
+                operation["kind"].as_str(),
+                Some("agent.turn" | "model.response")
+            )
+        {
+            continue;
+        }
+        let Some(id) = operation["id"].as_str() else {
+            continue;
         };
-        let matched = operations
-            .iter()
-            .filter(|operation| {
-                operation["id"] == item.semantic_operation
-                    && operation["turn"] == item.turn
-                    && operation["source"] == expected_source
-                    && !matches!(
-                        operation["kind"].as_str(),
-                        Some("agent.turn" | "model.response")
-                    )
-            })
-            .count();
-        if matched != 1 {
+        if let Some(turn) = turns_by_id.get(id)
+            && operation["turn"] == *turn
+        {
+            *counts.entry((id, *turn)).or_default() += 1;
+        }
+    }
+    for item in &identity.assigned {
+        if counts.get(&(item.semantic_operation.as_str(), item.turn)) != Some(&1) {
             return Err("replay identity does not uniquely reference semantic operation".into());
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_native_replay_identity_pages(
+    directory: &std::path::Path,
+    document: &serde_json::Value,
+) -> Result<Option<serde_json::Value>, String> {
+    use sha2::{Digest, Sha256};
+    let Some(value) = document.get("native_replay_observation_pages") else {
+        return Ok(None);
+    };
+    if document.get("native_replay_observation").is_some() {
+        return Err("both inline and paged replay identities are present".into());
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Manifest {
+        schema_version: u8,
+        directory: String,
+        agent: String,
+        completed_exchanges: u64,
+        overflow: bool,
+        unassigned_count: u64,
+        assigned_count: usize,
+        detail_bytes: usize,
+        pages: Vec<Page>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Page {
+        file: String,
+        count: usize,
+        sha256: String,
+    }
+    let manifest: Manifest =
+        serde_json::from_value(value.clone()).map_err(|_| "malformed replay identity manifest")?;
+    if manifest.schema_version != 1
+        || !manifest
+            .directory
+            .strip_prefix(&format!("{REPLAY_IDENTITY_DIRECTORY}-"))
+            .is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix.len() <= 80
+                    && suffix
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+            })
+        || manifest.pages.is_empty()
+        || manifest.pages.len()
+            > crate::agents::auxiliary::MAX_REPLAY_OBSERVATIONS
+                .div_ceil(REPLAY_IDENTITY_PAGE_ENTRIES)
+    {
+        return Err("invalid replay identity manifest".into());
+    }
+    let mut pages = Vec::new();
+    let mut detail_bytes = 0usize;
+    for (index, item) in manifest.pages.iter().enumerate() {
+        if item.file != format!("page-{:05}.json", index + 1)
+            || item.count == 0
+            || item.count > REPLAY_IDENTITY_PAGE_ENTRIES
+        {
+            return Err("invalid replay identity page manifest".into());
+        }
+        let text = crate::compare::read_detail_page_bounded(
+            &directory.join(&manifest.directory),
+            &item.file,
+            REPLAY_IDENTITY_PAGE_LIMIT as u64,
+        )
+        .map_err(|_| "cannot read replay identity page")?;
+        detail_bytes = detail_bytes
+            .checked_add(text.len())
+            .ok_or("replay identity page size overflow")?;
+        if text.len() > REPLAY_IDENTITY_PAGE_LIMIT
+            || item.sha256 != format!("{:x}", Sha256::digest(text.as_bytes()))
+        {
+            return Err("replay identity page checksum or size mismatch".into());
+        }
+        let page: ReplayIdentityPage =
+            serde_json::from_str(&text).map_err(|_| "malformed replay identity page")?;
+        if page.assigned.len() != item.count {
+            return Err("replay identity page count mismatch".into());
+        }
+        pages.push(page);
+    }
+    if detail_bytes != manifest.detail_bytes || detail_bytes > REPLAY_IDENTITY_BYTES_LIMIT {
+        return Err("replay identity page total size mismatch".into());
+    }
+    let bytes = serde_json::to_vec(&ReplayIdentityPages {
+        schema_version: 1,
+        agent: manifest.agent,
+        completed_exchanges: manifest.completed_exchanges,
+        overflow: manifest.overflow,
+        unassigned_count: manifest.unassigned_count,
+        assigned_count: manifest.assigned_count,
+        pages,
+    })
+    .map_err(|_| "cannot encode replay identity pages")?;
+    let identity = NativeReplayIdentity::decode_pages(&bytes)?;
+    if identity.assigned.len() != manifest.assigned_count {
+        return Err("replay identity manifest assignment count mismatch".into());
+    }
+    let mut inline = document.clone();
+    inline
+        .as_object_mut()
+        .ok_or("invalid operation document")?
+        .remove("native_replay_observation_pages");
+    inline["native_replay_observation"] =
+        serde_json::to_value(identity).map_err(|_| "cannot encode replay identity")?;
+    validate_native_replay_identity_document(&inline)?;
+    Ok(inline.get("native_replay_observation").cloned())
 }
 
 /// Bounded adapter callback order. This does not synchronize kernel events.
@@ -1793,17 +2025,24 @@ pub(crate) fn publish(
                 assigned_proxy_observations.len(),
             )
         });
+    let semantic_ids = semantic_operations
+        .iter()
+        .map(|operation| (operation.id.as_str(), operation))
+        .collect::<std::collections::BTreeMap<_, _>>();
     let replay_identity = replay_observation.as_ref().filter(|observation| {
         observation.valid()
+            && semantic_ids.len() == semantic_operations.len()
             && observation.assigned.iter().all(|item| {
-                semantic_operations.iter().any(|operation| {
-                    operation.id == item.semantic_operation
-                        && operation.turn == item.turn
-                        && matches!(
-                            (observation.agent.as_str(), operation.source.as_str()),
-                            ("pi", PI_OPERATION_SOURCE) | ("opencode", OPENCODE_OPERATION_SOURCE)
-                        )
-                })
+                semantic_ids
+                    .get(item.semantic_operation.as_str())
+                    .is_some_and(|operation| {
+                        operation.turn == item.turn
+                            && matches!(
+                                (observation.agent.as_str(), operation.source.as_str()),
+                                ("pi", PI_OPERATION_SOURCE)
+                                    | ("opencode", OPENCODE_OPERATION_SOURCE)
+                            )
+                    })
             })
     });
     let mut public_semantic_operations = semantic_operations.clone();
@@ -1833,20 +2072,38 @@ pub(crate) fn publish(
         "proxy_join_diagnostics":proxy_join_diagnostics,
         "limitations":"Semantic operations are emitted only by an adapter. A provider-cassette observation is linked to a current-turn tool result only by a unique matching keyed call-ID digest on both sides; ambiguous or absent identities remain unassigned. This establishes identity correspondence, not that replay-time provider delivery caused the tool result: native replay may supply it independently. Observed operation records identify their collector event within this capture; the link does not establish causal ownership, capture completeness, or correctness of every source field. Source classification applies to the overall source subset. This document does not establish intent, completeness, isolation, or task correctness.",
     });
-    attach_optional_replay_identity(
+    publish_operation_document_with_replay_identity(
+        &session.dir,
+        within_record_limit,
         &mut document,
         replay_identity,
-        semantic_operations
-            .len()
-            .saturating_add(observed_operations.len())
-            .saturating_add(proxy_observations.len())
-            .saturating_add(assigned_proxy_observations.len()),
-    );
-    publish_operation_document(
-        &session.dir.join("operation-events.json"),
-        within_record_limit,
-        &document,
     )
+}
+
+fn publish_operation_document_with_replay_identity(
+    directory: &std::path::Path,
+    within_record_limit: bool,
+    document: &mut serde_json::Value,
+    identity: Option<&NativeReplayIdentity>,
+) -> Result<(), String> {
+    let pages_owned = if within_record_limit {
+        attach_paged_replay_identity(directory, document, identity)
+    } else {
+        None
+    };
+    let document_path = directory.join("operation-events.json");
+    let result = publish_operation_document(&document_path, within_record_limit, document);
+    if let Some(pages_path) = pages_owned
+        && matches!(
+            result,
+            Err(crate::evidence::PublicationError::BeforeCommit(_))
+        )
+    {
+        if let Err(error) = std::fs::remove_dir_all(pages_path) {
+            eprintln!("ASB: unpublished replay identity pages could not be removed: {error}");
+        }
+    }
+    result.map_err(|error| format!("{}: {error}", document_path.display()))
 }
 
 fn attach_optional_replay_identity(
@@ -1877,6 +2134,175 @@ fn attach_optional_replay_identity(
     }
 }
 
+fn attach_paged_replay_identity(
+    directory: &std::path::Path,
+    document: &mut serde_json::Value,
+    identity: Option<&NativeReplayIdentity>,
+) -> Option<std::path::PathBuf> {
+    attach_paged_replay_identity_with(
+        directory,
+        document,
+        identity,
+        crate::evidence::write_prepared_json,
+    )
+}
+
+fn attach_paged_replay_identity_with(
+    directory: &std::path::Path,
+    document: &mut serde_json::Value,
+    identity: Option<&NativeReplayIdentity>,
+    write_page: impl Fn(&std::path::Path, &[u8]) -> Result<(), String>,
+) -> Option<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    let Some(identity) = identity.filter(|identity| identity.valid()) else {
+        return None;
+    };
+    let pages = identity
+        .assigned
+        .chunks(REPLAY_IDENTITY_PAGE_ENTRIES)
+        .enumerate()
+        .map(|(index, assigned)| ReplayIdentityPage {
+            schema_version: 1,
+            index,
+            assigned: assigned.to_vec(),
+        })
+        .collect::<Vec<_>>();
+    if pages.is_empty() {
+        attach_optional_replay_identity(document, Some(identity), 0);
+        return None;
+    }
+    let name = format!(
+        "{REPLAY_IDENTITY_DIRECTORY}-{}",
+        crate::tools::runtime::unique_id()
+    );
+    let path = directory.join(&name);
+    let staging = directory.join(format!(".{name}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&staging)
+            .is_err()
+        {
+            eprintln!("ASB: optional replay identity page directory could not be created");
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    if std::fs::create_dir(&staging).is_err() {
+        return None;
+    }
+    let publish = || -> Result<(), String> {
+        let mut manifest = Vec::new();
+        let mut detail_bytes = 0usize;
+        for page in pages {
+            let Ok(bytes) = crate::evidence::json_bytes(&page) else {
+                eprintln!("ASB: optional replay identity pages could not be encoded");
+                return Err("page encoding failed".into());
+            };
+            if bytes.len() > REPLAY_IDENTITY_PAGE_LIMIT {
+                eprintln!("ASB: optional replay identity page exceeds its size bound");
+                return Err("page exceeds size bound".into());
+            }
+            detail_bytes = detail_bytes.saturating_add(bytes.len());
+            if detail_bytes > REPLAY_IDENTITY_BYTES_LIMIT {
+                eprintln!("ASB: optional replay identity pages exceed their aggregate bound");
+                return Err("pages exceed aggregate bound".into());
+            }
+            let file = format!("page-{:05}.json", page.index + 1);
+            if write_page(&staging.join(&file), &bytes).is_err() {
+                eprintln!("ASB: optional replay identity page could not be published");
+                return Err("page publication failed".into());
+            }
+            manifest.push(serde_json::json!({"file":file,"count":page.assigned.len(),"sha256":format!("{:x}",Sha256::digest(&bytes))}));
+        }
+        if let Some(object) = document.as_object_mut() {
+            object.insert(
+            "native_replay_observation_pages".into(),
+            serde_json::json!({
+                "schema_version":1,"directory":name,"agent":identity.agent,
+                "completed_exchanges":identity.completed_exchanges,"overflow":identity.overflow,
+                "unassigned_count":identity.unassigned_count,"assigned_count":identity.assigned.len(),"detail_bytes":detail_bytes,"pages":manifest
+            }),
+        );
+            if crate::evidence::json_bytes(document)
+                .map_or(true, |bytes| bytes.len() > MAX_OPERATION_DOCUMENT_BYTES)
+            {
+                eprintln!(
+                    "ASB: optional replay identity manifest exceeds the operation document bound"
+                );
+                document
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("native_replay_observation_pages");
+                return Err("manifest exceeds document bound".into());
+            }
+        } else {
+            return Err("operation document is not an object".into());
+        }
+        publish_replay_identity_directory(&staging, &path)?;
+        if let Err(error) =
+            std::fs::File::open(directory).and_then(|directory| directory.sync_all())
+        {
+            eprintln!(
+                "ASB: replay identity directory durability is unconfirmed: {error}; preserving {name}"
+            );
+            return Err("published page directory durability is unconfirmed".into());
+        }
+        Ok(())
+    };
+    if let Err(error) = publish() {
+        if let Some(object) = document.as_object_mut() {
+            object.remove("native_replay_observation_pages");
+        }
+        eprintln!(
+            "ASB: optional replay identity could not be published: {error}; preserve staging {} and destination {}",
+            staging.display(),
+            path.display()
+        );
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn publish_replay_identity_directory(
+    staging: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let staging = std::ffi::CString::new(staging.as_os_str().as_bytes())
+        .map_err(|error| error.to_string())?;
+    let path =
+        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
+    // Both names refer to private, attempt-local paths; never replace existing evidence.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            staging.as_ptr(),
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn publish_replay_identity_directory(
+    _: &std::path::Path,
+    _: &std::path::Path,
+) -> Result<(), String> {
+    Err("atomic no-replace directory publication is unavailable".into())
+}
+
 pub(crate) fn correlate_native_replay_operations(
     semantic: &[SemanticOperation],
     observation: &crate::agents::auxiliary::ReplayObservation,
@@ -1888,6 +2314,7 @@ pub(crate) fn correlate_native_replay_operations(
         _ => "",
     };
     let mut semantic_by_digest = std::collections::BTreeMap::<&str, Vec<&SemanticOperation>>::new();
+    let mut semantic_id_counts = std::collections::BTreeMap::<&str, usize>::new();
     let semantic_missing = semantic.iter().any(|operation| {
         operation.source == source
             && !matches!(operation.kind.as_str(), "agent.turn" | "model.response")
@@ -1897,6 +2324,7 @@ pub(crate) fn correlate_native_replay_operations(
         .iter()
         .filter(|operation| operation.source == source)
     {
+        *semantic_id_counts.entry(operation.id.as_str()).or_default() += 1;
         if let Some(digest) = operation.proxy_call_id_sha256.as_deref() {
             semantic_by_digest
                 .entry(digest)
@@ -1910,6 +2338,10 @@ pub(crate) fn correlate_native_replay_operations(
             *receipt_counts.entry(digest).or_default() += 1;
         }
     }
+    let receipt_missing = observation
+        .entries
+        .iter()
+        .any(|entry| entry.digest.is_none());
     let assigned = observation
         .entries
         .iter()
@@ -1918,20 +2350,18 @@ pub(crate) fn correlate_native_replay_operations(
             if !key_available
                 || observation.overflow
                 || semantic_missing
-                || observation
-                    .entries
-                    .iter()
-                    .any(|entry| entry.digest.is_none())
+                || receipt_missing
                 || receipt_counts.get(digest) != Some(&1)
             {
                 return None;
             }
             let operations = semantic_by_digest.get(digest)?;
-            (operations.len() == 1).then(|| NativeReplayAssignment {
-                ordinal: entry.ordinal,
-                semantic_operation: operations[0].id.clone(),
-                turn: operations[0].turn,
-            })
+            (operations.len() == 1 && semantic_id_counts.get(operations[0].id.as_str()) == Some(&1))
+                .then(|| NativeReplayAssignment {
+                    ordinal: entry.ordinal,
+                    semantic_operation: operations[0].id.clone(),
+                    turn: operations[0].turn,
+                })
         })
         .collect::<Vec<_>>();
     NativeReplayIdentity {
@@ -2086,28 +2516,26 @@ fn publish_operation_document(
     path: &std::path::Path,
     within_record_limit: bool,
     document: &serde_json::Value,
-) -> Result<(), String> {
+) -> Result<(), crate::evidence::PublicationError> {
     let reason = if within_record_limit {
         match crate::evidence::json_bytes(document) {
             Ok(bytes) if bytes.len() <= MAX_OPERATION_DOCUMENT_BYTES => {
-                return crate::evidence::write_prepared_json(path, &bytes);
+                return crate::evidence::write_prepared_json_with_outcome(path, &bytes);
             }
             Ok(_) => "operation evidence exceeds the document byte limit",
             Err(error) if error.starts_with("encoded evidence JSON exceeds ") => {
                 "operation evidence exceeds the document byte limit"
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(crate::evidence::PublicationError::BeforeCommit(error)),
         }
     } else {
         "operation evidence exceeds the document record limit"
     };
-    write_operation_document(
-        path,
-        &serde_json::json!({
+    let bytes = crate::evidence::json_bytes(&serde_json::json!({
             "schema_version":1, "status":"unavailable", "reason":reason,
             "limitations":"Operation provenance is unavailable; collector measurements remain available."
-        }),
-    )
+        })).map_err(crate::evidence::PublicationError::BeforeCommit)?;
+    crate::evidence::write_prepared_json_with_outcome(path, &bytes)
 }
 
 fn validate_operation_document_record_count(
@@ -2139,12 +2567,23 @@ pub(crate) fn validate_semantic_operations(
         return Err("semantic operation sources must match within an execution".into());
     }
     let mut ids = std::collections::BTreeMap::new();
+    let mut operations_by_turn = std::collections::BTreeMap::<u64, Vec<&SemanticOperation>>::new();
+    let turns = boundaries
+        .turns
+        .iter()
+        .map(|turn| turn.index)
+        .collect::<std::collections::BTreeSet<_>>();
     for operation in operations {
-        operation.validate(boundaries)?;
+        operation.validate(&turns)?;
         if ids.insert(operation.id.as_str(), operation).is_some() {
             return Err("semantic operation ids must be unique".into());
         }
+        operations_by_turn
+            .entry(operation.turn)
+            .or_default()
+            .push(operation);
     }
+    let mut checked = std::collections::BTreeSet::<&str>::new();
     for operation in operations {
         if let Some(parent) = &operation.parent {
             let Some(parent_operation) = ids.get(parent.as_str()) else {
@@ -2153,9 +2592,15 @@ pub(crate) fn validate_semantic_operations(
             if parent_operation.turn != operation.turn {
                 return Err("semantic operation parent crosses a turn boundary".into());
             }
-            let mut cursor = parent_operation.parent.as_deref();
-            let mut seen = std::collections::BTreeSet::from([operation.id.as_str()]);
+            if checked.contains(operation.id.as_str()) {
+                continue;
+            }
+            let mut cursor = Some(operation.id.as_str());
+            let mut seen = std::collections::BTreeSet::new();
             while let Some(id) = cursor {
+                if checked.contains(id) {
+                    break;
+                }
                 if !seen.insert(id) {
                     return Err("semantic operation parent graph contains a cycle".into());
                 }
@@ -2163,15 +2608,15 @@ pub(crate) fn validate_semantic_operations(
                     .get(id)
                     .and_then(|candidate| candidate.parent.as_deref());
             }
+            checked.extend(seen);
+        } else {
+            checked.insert(operation.id.as_str());
         }
     }
     for turn in &boundaries.turns {
         let root_id = format!("turn-{}", turn.index);
         let model_id = format!("{root_id}-model");
-        let turn_operations = operations
-            .iter()
-            .filter(|operation| operation.turn == turn.index)
-            .collect::<Vec<_>>();
+        let turn_operations = operations_by_turn.remove(&turn.index).unwrap_or_default();
         if turn_operations
             .iter()
             .filter(|operation| operation.kind == "agent.turn")
@@ -2373,6 +2818,481 @@ fn offset_ns(evidence: &MonotonicClockEvidence) -> Option<i128> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn replay_identity_scales_to_sidecar_limit_without_weakening_validation() {
+        use super::*;
+        use crate::agents::auxiliary::{
+            MAX_REPLAY_OBSERVATIONS, ReplayExchange, ReplayObservation,
+        };
+        for (agent, source) in [
+            ("pi", PI_OPERATION_SOURCE),
+            ("opencode", OPENCODE_OPERATION_SOURCE),
+        ] {
+            let semantic = (0..MAX_REPLAY_OBSERVATIONS)
+                .map(|ordinal| SemanticOperation {
+                    id: format!("turn-{}-tool-1", ordinal + 1),
+                    turn: ordinal as u64 + 1,
+                    parent: Some(format!("turn-{}", ordinal + 1)),
+                    kind: "tool.call".into(),
+                    source: source.into(),
+                    proxy_call_id_sha256: Some(format!("{ordinal:064x}")),
+                })
+                .collect::<Vec<_>>();
+            let entries = (0..MAX_REPLAY_OBSERVATIONS)
+                .map(|ordinal| ReplayExchange {
+                    ordinal: ordinal as u64,
+                    digest: Some(format!("{ordinal:064x}")),
+                })
+                .collect();
+            let mut receipt = ReplayObservation {
+                schema_version: 2,
+                agent: agent.into(),
+                completed_exchanges: MAX_REPLAY_OBSERVATIONS as u64,
+                overflow: false,
+                entries,
+            };
+            let identity = correlate_native_replay_operations(&semantic, &receipt, true);
+            assert!(identity.valid());
+            assert_eq!(identity.assigned.len(), MAX_REPLAY_OBSERVATIONS);
+            let mut public_semantic = semantic.clone();
+            for operation in &mut public_semantic {
+                operation.proxy_call_id_sha256 = None;
+            }
+            let mut document = serde_json::json!({"semantic_operations":public_semantic});
+            attach_optional_replay_identity(
+                &mut document,
+                Some(&identity),
+                MAX_REPLAY_OBSERVATIONS,
+            );
+            assert!(validate_native_replay_identity_document(&document).is_ok());
+            assert!(document.get("native_replay_observation").is_some());
+            assert!(
+                !serde_json::to_string(&document)
+                    .unwrap()
+                    .contains("proxy_call_id_sha256")
+            );
+            let first = document["semantic_operations"][0].clone();
+            document["semantic_operations"]
+                .as_array_mut()
+                .unwrap()
+                .push(first);
+            assert!(validate_native_replay_identity_document(&document).is_err());
+            receipt.entries[1].digest = receipt.entries[0].digest.clone();
+            let duplicate = correlate_native_replay_operations(&semantic, &receipt, true);
+            assert_eq!(duplicate.assigned.len(), MAX_REPLAY_OBSERVATIONS - 2);
+            let mut duplicate_id = semantic.clone();
+            duplicate_id[1].id = duplicate_id[0].id.clone();
+            receipt.entries[1].digest = Some(format!("{:064x}", 1));
+            assert_eq!(
+                correlate_native_replay_operations(&duplicate_id, &receipt, true)
+                    .assigned
+                    .len(),
+                MAX_REPLAY_OBSERVATIONS - 2
+            );
+            receipt.entries[1].digest = None;
+            assert!(
+                correlate_native_replay_operations(&semantic, &receipt, true)
+                    .assigned
+                    .is_empty()
+            );
+            receipt.overflow = true;
+            assert!(
+                correlate_native_replay_operations(&semantic, &receipt, true)
+                    .assigned
+                    .is_empty()
+            );
+            let mut oversized = identity.clone();
+            oversized.assigned.push(NativeReplayAssignment {
+                ordinal: MAX_REPLAY_OBSERVATIONS as u64,
+                semantic_operation: "turn-extra-tool-1".into(),
+                turn: MAX_REPLAY_OBSERVATIONS as u64 + 1,
+            });
+            oversized.completed_exchanges += 1;
+            assert!(!oversized.valid());
+        }
+    }
+
+    #[test]
+    fn replay_identity_pages_require_complete_ordered_private_and_report_data() {
+        use super::*;
+        for count in [0usize, 64, 65, 2048] {
+            let identity = NativeReplayIdentity {
+                schema_version: 1,
+                agent: "pi".into(),
+                completed_exchanges: count as u64,
+                overflow: false,
+                unassigned_count: 0,
+                assigned: (0..count)
+                    .map(|ordinal| NativeReplayAssignment {
+                        ordinal: ordinal as u64,
+                        semantic_operation: format!("turn-{}-tool-1", ordinal + 1),
+                        turn: ordinal as u64 + 1,
+                    })
+                    .collect(),
+            };
+            let bytes = identity.encode_pages().unwrap();
+            assert_eq!(
+                NativeReplayIdentity::decode_pages(&bytes)
+                    .unwrap()
+                    .assigned
+                    .len(),
+                count
+            );
+            assert!(NativeReplayIdentity::decode_pages(&bytes[..bytes.len() - 1]).is_err());
+            let mut private: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if count > 64 {
+                private["pages"].as_array_mut().unwrap().swap(0, 1);
+                assert!(
+                    NativeReplayIdentity::decode_pages(&serde_json::to_vec(&private).unwrap())
+                        .is_err()
+                );
+                let mut missing: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                missing["pages"].as_array_mut().unwrap().pop();
+                assert!(
+                    NativeReplayIdentity::decode_pages(&serde_json::to_vec(&missing).unwrap())
+                        .is_err()
+                );
+                let mut duplicate: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let first = duplicate["pages"][0].clone();
+                duplicate["pages"].as_array_mut().unwrap().push(first);
+                assert!(
+                    NativeReplayIdentity::decode_pages(&serde_json::to_vec(&duplicate).unwrap())
+                        .is_err()
+                );
+            }
+            let root =
+                crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-replay-pages-")
+                    .unwrap();
+            let operations=(0..count).map(|ordinal| serde_json::json!({"id":format!("turn-{}-tool-1",ordinal+1),"turn":ordinal+1,"source":PI_OPERATION_SOURCE,"kind":"tool.call"})).collect::<Vec<_>>();
+            let mut document = serde_json::json!({"semantic_operations":operations});
+            attach_paged_replay_identity(&root, &mut document, Some(&identity));
+            assert!(validate_native_replay_identity_document(&document).is_ok());
+            assert!(validate_native_replay_identity_pages(&root, &document).is_ok());
+            if count > 0 {
+                let page = root
+                    .join(
+                        document["native_replay_observation_pages"]["directory"]
+                            .as_str()
+                            .unwrap(),
+                    )
+                    .join("page-00001.json");
+                let mut missing = document.clone();
+                missing["native_replay_observation_pages"]["pages"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
+                assert!(validate_native_replay_identity_pages(&root, &missing).is_err());
+                let mut duplicate = document.clone();
+                let first = duplicate["native_replay_observation_pages"]["pages"][0].clone();
+                duplicate["native_replay_observation_pages"]["pages"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(first);
+                assert!(validate_native_replay_identity_pages(&root, &duplicate).is_err());
+                let mut mixed = document.clone();
+                mixed["native_replay_observation"] = serde_json::to_value(&identity).unwrap();
+                assert!(validate_native_replay_identity_pages(&root, &mixed).is_err());
+                if count > 64 {
+                    let mut reordered = document.clone();
+                    reordered["native_replay_observation_pages"]["pages"]
+                        .as_array_mut()
+                        .unwrap()
+                        .swap(0, 1);
+                    assert!(validate_native_replay_identity_pages(&root, &reordered).is_err());
+                }
+                let mut mismatch = document.clone();
+                mismatch["native_replay_observation_pages"]["assigned_count"] =
+                    serde_json::json!(count + 1);
+                assert!(validate_native_replay_identity_pages(&root, &mismatch).is_err());
+                std::fs::write(&page, b"{}").unwrap();
+                assert!(validate_native_replay_identity_pages(&root, &document).is_err());
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn replay_identity_private_pages_round_trip_within_budget() {
+        use super::*;
+        for count in [0usize, 64, 65, 2048] {
+            let identity = NativeReplayIdentity {
+                schema_version: 1,
+                agent: "opencode".into(),
+                completed_exchanges: count as u64,
+                overflow: false,
+                unassigned_count: 0,
+                assigned: (0..count)
+                    .map(|ordinal| NativeReplayAssignment {
+                        ordinal: ordinal as u64,
+                        semantic_operation: format!("turn-{}-tool-1", ordinal + 1),
+                        turn: ordinal as u64 + 1,
+                    })
+                    .collect(),
+            };
+            let encoded = identity.encode_pages().unwrap();
+            assert!(encoded.len() <= REPLAY_IDENTITY_BYTES_LIMIT);
+            let decoded = NativeReplayIdentity::decode_pages(&encoded).unwrap();
+            assert_eq!(decoded.assigned.len(), count);
+            let bad = NativeReplayIdentity {
+                unassigned_count: 1,
+                ..identity
+            };
+            assert!(bad.encode_pages().is_err());
+        }
+    }
+
+    #[test]
+    fn replay_identity_manifest_is_omitted_when_document_budget_is_exhausted() {
+        use super::*;
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-replay-budget-")
+            .unwrap();
+        let identity = NativeReplayIdentity {
+            schema_version: 1,
+            agent: "pi".into(),
+            completed_exchanges: 1,
+            overflow: false,
+            unassigned_count: 0,
+            assigned: vec![NativeReplayAssignment {
+                ordinal: 0,
+                semantic_operation: "turn-1-tool-1".into(),
+                turn: 1,
+            }],
+        };
+        let mut document = serde_json::json!({"payload":"x".repeat(MAX_OPERATION_DOCUMENT_BYTES)});
+        attach_paged_replay_identity(&root, &mut document, Some(&identity));
+        assert!(document.get("native_replay_observation_pages").is_none());
+        assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with('.')
+        }));
+        let mut retry = serde_json::json!({"semantic_operations":[{"id":"turn-1-tool-1",
+            "turn":1,"source":PI_OPERATION_SOURCE,"kind":"tool.call"}]});
+        attach_paged_replay_identity(&root, &mut retry, Some(&identity));
+        assert!(validate_native_replay_identity_pages(&root, &retry).is_ok());
+        let page = root
+            .join(
+                retry["native_replay_observation_pages"]["directory"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .join("page-00001.json");
+        let before = std::fs::read(&page).unwrap();
+        let mut second = serde_json::json!({"semantic_operations":[{"id":"turn-1-tool-1", "turn":1,"source":PI_OPERATION_SOURCE,"kind":"tool.call"}]});
+        attach_paged_replay_identity(&root, &mut second, Some(&identity));
+        assert!(validate_native_replay_identity_pages(&root, &second).is_ok());
+        assert_ne!(
+            retry["native_replay_observation_pages"]["directory"],
+            second["native_replay_observation_pages"]["directory"]
+        );
+        assert_eq!(std::fs::read(&page).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_identity_page_failures_preserve_uncertain_staging_and_allow_retry() {
+        use super::*;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-replay-page-uncertain-")
+                .unwrap();
+        let identity = NativeReplayIdentity {
+            schema_version: 1,
+            agent: "pi".into(),
+            completed_exchanges: 1,
+            overflow: false,
+            unassigned_count: 0,
+            assigned: vec![NativeReplayAssignment {
+                ordinal: 0,
+                semantic_operation: "turn-1-tool-1".into(),
+                turn: 1,
+            }],
+        };
+        let document = || {
+            serde_json::json!({"semantic_operations":[{"id":"turn-1-tool-1",
+            "turn":1,"source":PI_OPERATION_SOURCE,"kind":"tool.call"}]})
+        };
+        let mut failed = document();
+        assert!(
+            attach_paged_replay_identity_with(
+                &root,
+                &mut failed,
+                Some(&identity),
+                |path, bytes| {
+                    std::fs::write(path, bytes).unwrap();
+                    Err("injected unconfirmed publication".into())
+                }
+            )
+            .is_none()
+        );
+        assert!(failed.get("native_replay_observation_pages").is_none());
+        let preserved = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap().to_string_lossy().starts_with('.'))
+            .unwrap();
+        assert!(preserved.join("page-00001.json").exists());
+        let mut retry = document();
+        assert!(attach_paged_replay_identity(&root, &mut retry, Some(&identity)).is_some());
+        assert!(validate_native_replay_identity_pages(&root, &retry).is_ok());
+        assert!(preserved.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_identity_pages_follow_operation_publication_failure_and_retry() {
+        use super::*;
+        use crate::evidence::{FaultPoint, tests::Scope};
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-replay-publish-")
+            .unwrap();
+        let identity = NativeReplayIdentity {
+            schema_version: 1,
+            agent: "pi".into(),
+            completed_exchanges: 1,
+            overflow: false,
+            unassigned_count: 0,
+            assigned: vec![NativeReplayAssignment {
+                ordinal: 0,
+                semantic_operation: "turn-1-tool-1".into(),
+                turn: 1,
+            }],
+        };
+        let document = || {
+            serde_json::json!({"semantic_operations":[{"id":"turn-1-tool-1",
+            "turn":1,"source":PI_OPERATION_SOURCE,"kind":"tool.call"}]})
+        };
+        let path = root.join("operation-events.json");
+        {
+            let scope = Scope::new(path.clone(), Some(FaultPoint::FileSync), vec![]);
+            let error = publish_operation_document_with_replay_identity(
+                &root,
+                true,
+                &mut document(),
+                Some(&identity),
+            )
+            .unwrap_err();
+            assert!(error.contains(": evidence not published:"), "{error}");
+            assert_eq!(scope.hits(), 1);
+        }
+        assert!(!std::fs::read_dir(&root).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(REPLAY_IDENTITY_DIRECTORY)
+        }));
+        let mut retry = document();
+        publish_operation_document_with_replay_identity(&root, true, &mut retry, Some(&identity))
+            .unwrap();
+        assert!(validate_native_replay_identity_pages(&root, &retry).is_ok());
+        let page = root
+            .join(
+                retry["native_replay_observation_pages"]["directory"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .join("page-00001.json");
+        let before = std::fs::read(&page).unwrap();
+        {
+            let scope = Scope::new(path.clone(), Some(FaultPoint::FileSync), vec![]);
+            assert!(
+                publish_operation_document_with_replay_identity(
+                    &root,
+                    true,
+                    &mut document(),
+                    Some(&identity)
+                )
+                .is_err()
+            );
+            assert_eq!(scope.hits(), 1);
+        }
+        assert_eq!(std::fs::read(&page).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_identity_pages_are_preserved_on_unconfirmed_commit_and_skipped_over_budget() {
+        use super::*;
+        use crate::evidence::{FaultPoint, tests::Scope};
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-replay-ambiguous-")
+                .unwrap();
+        let identity = NativeReplayIdentity {
+            schema_version: 1,
+            agent: "pi".into(),
+            completed_exchanges: 1,
+            overflow: false,
+            unassigned_count: 0,
+            assigned: vec![NativeReplayAssignment {
+                ordinal: 0,
+                semantic_operation: "turn-1-tool-1".into(),
+                turn: 1,
+            }],
+        };
+        let document = || {
+            serde_json::json!({"semantic_operations":[{"id":"turn-1-tool-1",
+            "turn":1,"source":PI_OPERATION_SOURCE,"kind":"tool.call"}]})
+        };
+        let path = root.join("operation-events.json");
+        publish_operation_document_with_replay_identity(
+            &root,
+            false,
+            &mut document(),
+            Some(&identity),
+        )
+        .unwrap();
+        assert!(!std::fs::read_dir(&root).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(REPLAY_IDENTITY_DIRECTORY)
+        }));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap()["status"],
+            "unavailable"
+        );
+        {
+            let scope = Scope::new(path.clone(), Some(FaultPoint::RenameOutcome), vec![]);
+            let error = publish_operation_document_with_replay_identity(
+                &root,
+                true,
+                &mut document(),
+                Some(&identity),
+            )
+            .unwrap_err();
+            assert!(error.contains("may have completed"), "{error}");
+            assert_eq!(scope.hits(), 1);
+        }
+        let published: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            root.join(
+                published["native_replay_observation_pages"]["directory"]
+                    .as_str()
+                    .unwrap()
+            )
+            .exists()
+        );
+        assert!(validate_native_replay_identity_pages(&root, &published).is_ok());
+        let abandoned = root.join(
+            published["native_replay_observation_pages"]["directory"]
+                .as_str()
+                .unwrap(),
+        );
+        let mut retry = document();
+        publish_operation_document_with_replay_identity(&root, true, &mut retry, Some(&identity))
+            .unwrap();
+        assert!(validate_native_replay_identity_pages(&root, &retry).is_ok());
+        assert!(abandoned.exists());
+        assert_ne!(
+            published["native_replay_observation_pages"]["directory"],
+            retry["native_replay_observation_pages"]["directory"]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn optional_replay_identity_never_displaces_operation_document_limits() {
         use super::*;
         let identity = NativeReplayIdentity {
@@ -2437,6 +3357,12 @@ mod tests {
             .unwrap()
             .push(valid["semantic_operations"][0].clone());
         assert!(validate_native_replay_identity_document(&duplicate).is_err());
+        let mut numeric_turn = valid.clone();
+        numeric_turn["semantic_operations"][0]["turn"] = serde_json::json!(1.0);
+        assert_eq!(
+            validate_native_replay_identity_document(&numeric_turn).is_ok(),
+            numeric_turn["semantic_operations"][0]["turn"] == 1_u64
+        );
         let mut raw = valid.clone();
         raw["native_replay_observation"]["digest"] = serde_json::json!("secret");
         assert!(validate_native_replay_identity_document(&raw).is_err());
@@ -3227,16 +4153,9 @@ mod tests {
             publish(&mut session, Some(2), &[]).unwrap();
             let text = std::fs::read_to_string(dir.join("operation-events.json")).unwrap();
             let output: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(validate_native_replay_identity_pages(&dir, &output).is_ok());
             assert_eq!(
-                output["native_replay_observation"]["assigned"][0]["ordinal"],
-                0
-            );
-            assert_eq!(
-                output["native_replay_observation"]["assigned"][0]["semantic_operation"],
-                "turn-1-tool-1"
-            );
-            assert_eq!(
-                output["native_replay_observation"]["assigned"][0]["turn"],
+                output["native_replay_observation_pages"]["pages"][0]["count"],
                 1
             );
             assert!(!text.contains(call_id));
@@ -4334,7 +5253,7 @@ mod tests {
         );
         assert!(assigned.is_empty());
         assert_eq!(unassigned.len(), 1);
-        let boundaries = boundaries();
+        let boundaries = boundaries().turns.iter().map(|turn| turn.index).collect();
         let mut valid = operation(1, "a");
         assert!(valid.validate(&boundaries).is_ok());
         valid.proxy_call_id_sha256 = Some("not-a-digest".into());

@@ -1033,6 +1033,82 @@ class GuestBootstrapTests(unittest.TestCase):
             self.assertEqual(exported.read_bytes(),payload)
             self.assertEqual(exported.stat().st_mode & 0o777,0o600)
 
+    def test_optional_identity_export_failure_does_not_fail_required_export(self):
+        from asb_guest import export_agent_artifacts_optional_identity
+        required={"kind":"required","filename":"artifact-0","bytes":1,"sha256":"a"*64}
+        optional={"kind":"asb-replay-identity-pages","filename":"artifact-1","bytes":1,"sha256":"b"*64}
+        metadata={"exported_artifacts":[required,optional]}
+        with patch("asb_guest.export_agent_artifacts", side_effect=[None,RuntimeError("unavailable")]) as export:
+            export_agent_artifacts_optional_identity(object(),"/unused",metadata)
+        self.assertEqual(export.call_count,2)
+        self.assertEqual(metadata["exported_artifacts"],[required])
+        metadata={"exported_artifacts":[required,optional]}
+        with patch("asb_guest.export_agent_artifacts", side_effect=RuntimeError("required failure")):
+            with self.assertRaises(RuntimeError):
+                export_agent_artifacts_optional_identity(object(),"/unused",metadata)
+
+        for receipts, inline in [
+            ([required,optional], True),
+            ([required,optional,optional], True),
+            ([required,dict(optional,filename="artifact-0")], True),
+            ([required,dict(optional,bytes=1024*1024+1)], True),
+            ([dict(required,bytes=16*1024*1024),optional], True),
+            ([required]*8+[optional], True),
+        ]:
+            metadata={"exported_artifacts":receipts,"replay_observation":{"valid":inline}}
+            with patch("asb_guest.export_agent_artifacts") as export:
+                export_agent_artifacts_optional_identity(object(),"/unused",metadata)
+            self.assertEqual(export.call_count,1)
+            self.assertNotIn("replay_observation",metadata)
+            self.assertTrue(all(item.get("kind") != "asb-replay-identity-pages" for item in metadata["exported_artifacts"]))
+
+    def test_optional_identity_stream_close_failure_precedes_publication(self):
+        from asb_guest import export_agent_artifacts_optional_identity
+
+        payload = b"private identity"
+        class CloseFailureContainer:
+            def get_archive(self, source, chunk_size=65536, encode_stream=False):
+                chunks, metadata = ArchiveContainer("artifact-1", payload).get_archive(source)
+                class FailingClose:
+                    def __iter__(self):
+                        return iter(chunks)
+                    def close(self):
+                        raise OSError("injected archive close failure")
+                return FailingClose(), metadata
+
+        receipt = {"kind":"asb-replay-identity-pages", "filename":"artifact-1",
+                   "bytes":len(payload), "sha256":hashlib.sha256(payload).hexdigest()}
+        task = SimpleNamespace(workspace=SimpleNamespace(container=CloseFailureContainer()))
+        with tempfile.TemporaryDirectory() as directory:
+            working_task = SimpleNamespace(workspace=SimpleNamespace(
+                container=ArchiveContainer("artifact-1", payload)))
+            metadata = {"exported_artifacts":[receipt]}
+            export_agent_artifacts_optional_identity(working_task, directory, metadata)
+            self.assertEqual(metadata["exported_artifacts"], [receipt])
+            self.assertEqual((Path(directory) / "artifact-1").read_bytes(), payload)
+            (Path(directory) / "artifact-1").unlink()
+
+            metadata = {"exported_artifacts":[receipt]}
+            export_agent_artifacts_optional_identity(task, directory, metadata)
+            self.assertEqual(metadata["exported_artifacts"], [])
+            self.assertFalse((Path(directory) / "artifact-1").exists())
+            self.assertFalse((Path(directory) / ".artifact-1.part").exists())
+
+            existing = Path(directory) / "artifact-1"
+            existing.write_bytes(b"pre-existing evidence")
+            metadata = {"exported_artifacts":[receipt]}
+            export_agent_artifacts_optional_identity(task, directory, metadata)
+            self.assertEqual(metadata["exported_artifacts"], [])
+            self.assertEqual(existing.read_bytes(), b"pre-existing evidence")
+
+            existing.unlink()
+            temporary = Path(directory) / ".artifact-1.part"
+            temporary.write_bytes(b"pre-existing staging")
+            metadata = {"exported_artifacts":[receipt]}
+            export_agent_artifacts_optional_identity(task, directory, metadata)
+            self.assertEqual(metadata["exported_artifacts"], [])
+            self.assertEqual(temporary.read_bytes(), b"pre-existing staging")
+
     def test_guest_artifact_export_streams_fragmented_archive_without_spooling(self):
         payload = b'\x00\xffpayload' * 10000
         class FragmentedContainer:

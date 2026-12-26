@@ -1,6 +1,42 @@
 // Optional identity evidence. Never persist raw tool IDs or the attempt key.
 import { createHmac } from 'node:crypto';
 
+// Match the maximum number of exchanges representable by native-tool-sidecar.
+export const MAX_REPLAY_OBSERVATIONS = Math.floor((8192 - 4) / 3);
+export const MAX_REPLAY_OBSERVATION_BYTES = 256 * 1024;
+export const REPLAY_OBSERVATION_PAGE_ENTRIES = 64;
+
+export function replayObservationFrames(receipt) {
+  const frames = [];
+  for (let offset = 0; offset < receipt.entries.length; offset += REPLAY_OBSERVATION_PAGE_ENTRIES) {
+    frames.push({schema_version:3, kind:'page', index:frames.length,
+      entries:receipt.entries.slice(offset, offset + REPLAY_OBSERVATION_PAGE_ENTRIES)});
+  }
+  frames.push({schema_version:3, kind:'end', pages:frames.length, agent:receipt.agent,
+    completed_exchanges:receipt.completed_exchanges, overflow:receipt.overflow});
+  return frames.map(frame => Buffer.from(JSON.stringify(frame) + '\n'));
+}
+
+// This channel is optional and nonblocking. Bound its settlement delay and
+// never accept a partial frame as evidence.
+export async function writeReplayObservation(fd, frame, write, wait, timeoutMs = 1000) {
+  if (!Buffer.isBuffer(frame) || frame.length > MAX_REPLAY_OBSERVATION_BYTES) return false;
+  const deadline = performance.now() + timeoutMs;
+  let offset = 0;
+  while (offset < frame.length && performance.now() < deadline) {
+    try {
+      const count = write(fd, frame, offset, Math.min(16384, frame.length - offset));
+      if (!Number.isInteger(count) || count <= 0 || count > frame.length - offset) return false;
+      offset += count;
+    } catch (error) {
+      if (error?.code === 'EINTR') continue;
+      if (error?.code !== 'EAGAIN' && error?.code !== 'EWOULDBLOCK') return false;
+      await wait();
+    }
+  }
+  return offset === frame.length;
+}
+
 export function createReplayObserver(agent, keyText, format) {
   if (!['pi', 'opencode'].includes(agent) || !/^[0-9a-f]{64}$/.test(keyText || '') || !['exact', 'responses'].includes(format)) return undefined;
   const key = Buffer.from(keyText, 'hex');
@@ -18,7 +54,7 @@ export function createReplayObserver(agent, keyText, format) {
         if (id) digest = createHmac('sha256', key).update(id, 'utf8').digest('hex');
       }
       return ordinal => {
-        if (entries.length >= 64) { overflow = true; return; }
+        if (entries.length >= MAX_REPLAY_OBSERVATIONS) { overflow = true; return; }
         entries.push({ordinal, digest});
       };
     },

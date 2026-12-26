@@ -213,6 +213,89 @@ fn guest_sidecars_cross_the_control_boundary_as_receipts_not_json_bytes() {
 }
 
 #[test]
+fn optional_replay_identity_transfer_preserves_required_artifact_validation() {
+    use sha2::{Digest, Sha256};
+    let root = std::env::temp_dir().join(format!(
+        "asb-replay-identity-transfer-{}",
+        crate::workloads::TaskIdentity::local("receipt", None).attempt_id
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let identity = serde_json::to_vec(&json!({
+        "schema_version":1,"agent":"pi","completed_exchanges":1,"overflow":false,
+        "unassigned_count":0,"assigned_count":1,"pages":[{
+            "schema_version":1,"index":0,"assigned":[{
+                "ordinal":0,"semantic_operation":"turn-1-tool-1","turn":1
+            }]
+        }]
+    }))
+    .unwrap();
+    let required = b"required";
+    std::fs::write(root.join("artifact-0"), required).unwrap();
+    std::fs::write(root.join("artifact-1"), &identity).unwrap();
+    let required_receipt = json!({
+        "kind":"mcp-relay-filesystem","filename":"artifact-0","bytes":required.len(),
+        "sha256":format!("{:x}", Sha256::digest(required))
+    });
+    let optional_receipt = json!({
+        "kind":crate::agents::driver::REPLAY_IDENTITY_ARTIFACT,"filename":"artifact-1",
+        "bytes":identity.len(),"sha256":format!("{:x}", Sha256::digest(&identity))
+    });
+    let mut value = completion();
+    value["result"]["metadata"]["exported_artifacts"] =
+        json!([required_receipt.clone(), optional_receipt.clone()]);
+    let decode = |value: &Value| {
+        CompletedExecution::decode_with_artifacts(value, ProcessLifetime::Quiesce, Some(&root))
+            .unwrap()
+            .into_execution()
+            .unwrap()
+    };
+    let valid = decode(&value);
+    assert!(valid.metadata.replay_observation.is_some());
+    assert_eq!(valid.metadata.sealed_artifacts[0].bytes, required);
+    value["result"]["metadata"]["replay_observation"] = json!({"schema_version":1,"agent":"pi",
+        "completed_exchanges":1,"overflow":false,"unassigned_count":0,
+        "assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-1","turn":1}]});
+    assert!(decode(&value).metadata.replay_observation.is_none());
+    value["result"]["metadata"]["exported_artifacts"] = json!([
+        required_receipt.clone(),
+        optional_receipt.clone(),
+        optional_receipt.clone()
+    ]);
+    assert!(decode(&value).metadata.replay_observation.is_none());
+    value["result"]["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("replay_observation");
+    for bad in [
+        json!([
+            required_receipt.clone(),
+            optional_receipt.clone(),
+            optional_receipt.clone()
+        ]),
+        json!([required_receipt.clone(), {"kind":crate::agents::driver::REPLAY_IDENTITY_ARTIFACT,
+            "filename":"artifact-0","bytes":identity.len(),"sha256":format!("{:x}", Sha256::digest(&identity))}]),
+        json!([required_receipt.clone(), {"kind":crate::agents::driver::REPLAY_IDENTITY_ARTIFACT,
+            "filename":"artifact-1","bytes":16 * 1024 * 1024,"sha256":format!("{:x}", Sha256::digest(&identity))}]),
+        json!([required_receipt.clone(), {"kind":crate::agents::driver::REPLAY_IDENTITY_ARTIFACT,
+            "filename":"artifact-1","bytes":1024 * 1024 + 1,"sha256":format!("{:x}", Sha256::digest(&identity))}]),
+    ] {
+        value["result"]["metadata"]["exported_artifacts"] = bad;
+        let result = decode(&value);
+        assert!(result.metadata.replay_observation.is_none());
+        assert_eq!(result.metadata.sealed_artifacts[0].bytes, required);
+    }
+    value["result"]["metadata"]["exported_artifacts"] = json!([required_receipt, optional_receipt]);
+    std::fs::write(root.join("artifact-1"), b"corrupt").unwrap();
+    assert!(decode(&value).metadata.replay_observation.is_none());
+    std::fs::remove_file(root.join("artifact-0")).unwrap();
+    assert!(
+        CompletedExecution::decode_with_artifacts(&value, ProcessLifetime::Quiesce, Some(&root))
+            .is_err()
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn replay_sidecars_restore_from_receipts_without_entering_the_control_record() {
     use sha2::{Digest, Sha256};
     let root = std::env::temp_dir().join(format!(
@@ -316,6 +399,46 @@ fn guest_sidecar_receipts_fail_closed_for_missing_or_changed_files() {
         CompletedExecution::decode_with_artifacts(&value, ProcessLifetime::Quiesce, Some(&root),)
             .is_err()
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn guest_artifact_read_is_bounded_and_uses_the_opened_identity() {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let root = std::env::temp_dir().join(format!(
+        "asb-guest-read-{}",
+        crate::workloads::TaskIdentity::local("receipt", None).attempt_id
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("artifact-0");
+    std::fs::write(&path, b"old").unwrap();
+    let opened = std::fs::File::open(&path).unwrap();
+    std::fs::rename(&path, root.join("previous")).unwrap();
+    std::fs::write(&path, b"new").unwrap();
+    let old_digest = format!("{:x}", Sha256::digest(b"old"));
+    assert_eq!(
+        read_open_guest_artifact(opened, 3, &old_digest).unwrap(),
+        b"old"
+    );
+    assert!(read_guest_artifact(&path, 3, &old_digest).is_err());
+    let open_before_growth = std::fs::File::open(&path).unwrap();
+    let original = format!("{:x}", Sha256::digest(b"new"));
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"growth")
+        .unwrap();
+    assert!(read_open_guest_artifact(open_before_growth, 3, &original).is_err());
+    let mut growing = std::io::Cursor::new(vec![b'x'; 1024 * 1024]);
+    assert!(read_bounded_guest_artifact(&mut growing, 3, &old_digest).is_err());
+    assert_eq!(growing.position(), 4);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&path, root.join("link")).unwrap();
+        assert!(read_guest_artifact(&root.join("link"), 3, &old_digest).is_err());
+    }
     let _ = std::fs::remove_dir_all(root);
 }
 

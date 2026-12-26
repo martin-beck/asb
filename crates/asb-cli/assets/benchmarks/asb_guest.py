@@ -13,6 +13,7 @@ from pathlib import Path
 import posixpath
 import re
 import subprocess
+import sys
 import stat
 import tarfile
 import tempfile
@@ -295,9 +296,11 @@ def export_agent_artifacts(task, output, receipts):
         chunks, metadata = task.workspace.container.get_archive(source,chunk_size=65536,encode_stream=False)
         temporary = destination / ("." + receipt["filename"] + ".part")
         final = destination / receipt["filename"]
-        if temporary.exists() or final.exists():
-            raise ExecutionError("guest artifact export destination already exists")
+        temporary_owned = False
+        stream_closed = False
         try:
+            if temporary.exists() or final.exists():
+                raise ExecutionError("guest artifact export destination already exists")
             if metadata.get("name") != receipt["filename"] or metadata.get("linkTarget"):
                 raise ExecutionError("guest artifact archive identity is invalid")
             archive = _ArchiveChunks(chunks, MAX_EXPORTED_ARTIFACT_BYTES + 1024 * 1024)
@@ -313,6 +316,7 @@ def export_agent_artifacts(task, output, receipts):
                     raise ExecutionError("guest artifact archive payload is unavailable")
                 digest, copied = hashlib.sha256(), 0
                 fd = os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),0o600)
+                temporary_owned = True
                 with os.fdopen(fd,"wb") as target:
                     while True:
                         block = extracted.read(65536)
@@ -331,13 +335,45 @@ def export_agent_artifacts(task, output, receipts):
                     raise ExecutionError("guest artifact archive has invalid entries")
             while archive.read(65536):
                 pass
-            os.replace(temporary,final)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
             close = getattr(chunks,"close",None)
             if close is not None:
+                stream_closed = True
                 close()
+            os.replace(temporary,final)
+            temporary_owned = False
+        finally:
+            if temporary_owned:
+                temporary.unlink()
+            close = getattr(chunks,"close",None)
+            if close is not None and not stream_closed:
+                close()
+
+
+def export_agent_artifacts_optional_identity(task, output, metadata):
+    receipts = metadata.get("exported_artifacts")
+    if not isinstance(receipts, list):
+        export_agent_artifacts(task, output, receipts)
+        return
+    required = [receipt for receipt in receipts if not isinstance(receipt, dict) or receipt.get("kind") != "asb-replay-identity-pages"]
+    optional = [receipt for receipt in receipts if isinstance(receipt, dict) and receipt.get("kind") == "asb-replay-identity-pages"]
+    export_agent_artifacts(task, output, required)
+    fits = (len(optional) == 1 and "replay_observation" not in metadata
+            and len(receipts) <= MAX_EXPORTED_ARTIFACTS
+            and type(optional[0].get("bytes")) is int and 0 <= optional[0]["bytes"] <= 1024 * 1024
+            and all(isinstance(item,dict) and type(item.get("bytes")) is int and item["bytes"] >= 0 for item in required)
+            and sum(item["bytes"] for item in receipts) <= MAX_EXPORTED_ARTIFACT_BYTES
+            and all(item.get("filename") != optional[0].get("filename") for item in required))
+    if fits:
+        try:
+            export_agent_artifacts(task, output, optional)
+            required.extend(optional)
+        except Exception:
+            print("ASB: optional replay identity artifact could not be transferred", file=sys.stderr)
+    elif optional:
+        print("ASB: conflicting or oversized optional replay identity was omitted", file=sys.stderr)
+    if optional and len(required) != len(receipts):
+        metadata.pop("replay_observation", None)
+    metadata["exported_artifacts"] = required
 
 
 class PreparationBudget:
@@ -1245,8 +1281,7 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
     # The guest owns the principal execution clock; the outer transport now
     # allows separate settlement time, so carry the guest's timeout fact out.
     propagate_guest_timeout(result, observation)
-    export_agent_artifacts(task,request.get("artifact_output"),
-                           result["metadata"].get("exported_artifacts"))
+    export_agent_artifacts_optional_identity(task, request.get("artifact_output"), result["metadata"])
     if result.get("workload_processes_retained"):
         if (not lifetime_options or result["metadata"].get("workload_owner") != guest["workload_owner"]
                 or result["metadata"].get("tree_quiesced") is not False):

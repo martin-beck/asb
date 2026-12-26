@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { createReplayObserver } from '../assets/scripts/native-replay-observation.mjs';
+import { createReplayObserver, replayObservationFrames, MAX_REPLAY_OBSERVATIONS, MAX_REPLAY_OBSERVATION_BYTES,
+  writeReplayObservation } from '../assets/scripts/native-replay-observation.mjs';
 import { ReplaySession } from '../assets/scripts/native-tool-session.mjs';
 
 const key = '2a'.repeat(32);
@@ -22,10 +23,44 @@ for (const agent of ['pi', 'opencode']) {
   const missing = createReplayObserver(agent, key, 'exact');
   missing.capture(message(undefined))(0);
   assert.equal(missing.finish(1).entries[0].digest, null);
-  for (let i=1; i<65; i++) missing.capture(message('repeated'))(i);
-  assert.equal(missing.finish(65).overflow, true);
+  for (let i=1; i<MAX_REPLAY_OBSERVATIONS; i++) missing.capture(message(`call-${i}`))(i);
+  const maximum = missing.finish(MAX_REPLAY_OBSERVATIONS);
+  assert.equal(maximum.overflow, false);
+  assert.equal(maximum.entries.length, 2729);
+  assert(Buffer.byteLength(JSON.stringify(maximum) + '\n') <= MAX_REPLAY_OBSERVATION_BYTES);
+  missing.capture(message('overflow'))(MAX_REPLAY_OBSERVATIONS);
+  assert.equal(missing.finish(MAX_REPLAY_OBSERVATIONS + 1).overflow, true);
 }
 const pi = createReplayObserver('pi', key, 'responses');
 pi.capture({request:{call_id:'malformed|multiple|parts'}})(0);
 assert.equal(pi.finish(1).entries[0].digest, null);
+for (const count of [0,64,65,2048]) {
+  const observer = createReplayObserver('pi', key, 'exact');
+  for (let i=0;i<count;i++) observer.capture({request:{call_id:`item-${i}`}})(i);
+  const frames = replayObservationFrames(observer.finish(count));
+  assert.equal(frames.length, Math.ceil(count / 64) + 1);
+  assert(frames.every(frame => frame.length <= 8192));
+  const end = JSON.parse(frames.at(-1));
+  assert.equal(end.kind,'end');
+  assert.equal(end.pages,frames.length - 1);
+}
+const frame = Buffer.alloc(65536, 1);
+let output = [];
+let calls = 0;
+assert.equal(await writeReplayObservation(3, frame, (_fd, bytes, offset, length) => {
+  if (calls++ === 0) throw Object.assign(new Error('retry'), {code:'EAGAIN'});
+  const count = Math.min(length, 777);
+  output.push(bytes.subarray(offset, offset + count));
+  return count;
+}, async () => {}), true);
+assert.deepEqual(Buffer.concat(output), frame);
+assert.equal(await writeReplayObservation(3, frame, () => 0, async () => {}), false);
+assert.equal(await writeReplayObservation(3, frame, () => {
+  throw Object.assign(new Error('closed'), {code:'EPIPE'});
+}, async () => {}), false);
+assert.equal(await writeReplayObservation(3, Buffer.alloc(MAX_REPLAY_OBSERVATION_BYTES + 1),
+  () => { throw new Error('must not write'); }, async () => {}), false);
+assert.equal(await writeReplayObservation(3, frame, () => {
+  throw Object.assign(new Error('blocked'), {code:'EAGAIN'});
+}, async () => new Promise(resolve => setTimeout(resolve, 2)), 5), false);
 console.log('Native replay identity observations passed');

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::Path;
 
 const DEFAULT_AGENT_TIMEOUT_SECONDS: f64 = 900.0;
@@ -199,14 +200,57 @@ impl CompletedExecution {
             return Err("unexpected isolated execution event".into());
         }
         let result = &event["result"];
+        let inline_identity = result["metadata"].get("replay_observation").is_some();
         let mut metadata: crate::agents::driver::GuestResult =
             serde_json::from_value(result["metadata"].clone())
                 .map_err(|_| "guest returned invalid agent result metadata")?;
         if !metadata.exported_artifacts.is_empty() {
-            import_guest_artifacts(
-                &mut metadata,
-                artifact_output.ok_or("guest artifact export directory is unavailable")?,
-            )?;
+            let optional = metadata
+                .exported_artifacts
+                .iter()
+                .filter(|receipt| receipt.kind == crate::agents::driver::REPLAY_IDENTITY_ARTIFACT)
+                .cloned()
+                .collect::<Vec<_>>();
+            metadata
+                .exported_artifacts
+                .retain(|receipt| receipt.kind != crate::agents::driver::REPLAY_IDENTITY_ARTIFACT);
+            if !metadata.exported_artifacts.is_empty() {
+                import_guest_artifacts(
+                    &mut metadata,
+                    artifact_output.ok_or("guest artifact export directory is unavailable")?,
+                )?;
+            }
+            let optional_fits = optional.len() == 1
+                && !inline_identity
+                && metadata.exported_artifacts.len() < MAX_EXPORTED_ARTIFACTS
+                && !metadata
+                    .exported_artifacts
+                    .iter()
+                    .any(|receipt| receipt.filename == optional[0].filename)
+                && metadata
+                    .exported_artifacts
+                    .iter()
+                    .try_fold(optional[0].bytes, |total, receipt| {
+                        total.checked_add(receipt.bytes)
+                    })
+                    .is_some_and(|total| total <= MAX_EXPORTED_ARTIFACT_BYTES);
+            if optional_fits {
+                let required = std::mem::take(&mut metadata.exported_artifacts);
+                metadata.exported_artifacts = optional;
+                if artifact_output
+                    .and_then(|output| import_guest_artifacts(&mut metadata, output).ok())
+                    .is_none()
+                {
+                    metadata.replay_observation = None;
+                    eprintln!("ASB: optional replay identity artifact was unavailable or invalid");
+                }
+                metadata.exported_artifacts = required;
+            } else if !optional.is_empty() {
+                metadata.replay_observation = None;
+                eprintln!(
+                    "ASB: optional replay identity artifact had conflicting or oversized receipts"
+                );
+            }
         }
         if result.get("process_termination").is_some()
             || result.get("process_termination_diagnostic").is_some()
@@ -306,27 +350,19 @@ fn import_guest_artifacts(
             || !valid_filename
             || !valid_digest
             || receipt.bytes > MAX_EXPORTED_ARTIFACT_BYTES
+            || (receipt.kind == crate::agents::driver::REPLAY_IDENTITY_ARTIFACT
+                && receipt.bytes > 1024 * 1024)
             || total > MAX_EXPORTED_ARTIFACT_BYTES
             || !kinds.insert(&receipt.kind)
             || !names.insert(&receipt.filename)
         {
             return Err("guest artifact receipt is invalid".into());
         }
-        let path = output.join(&receipt.filename);
-        let attributes =
-            std::fs::symlink_metadata(&path).map_err(|_| "guest artifact export is missing")?;
-        if !attributes.file_type().is_file()
-            || attributes.file_type().is_symlink()
-            || attributes.len() != receipt.bytes
-        {
-            return Err("guest artifact export does not match its receipt".into());
-        }
-        let bytes = std::fs::read(&path).map_err(|_| "cannot read guest artifact export")?;
-        if bytes.len() as u64 != receipt.bytes
-            || format!("{:x}", Sha256::digest(&bytes)) != receipt.sha256
-        {
-            return Err("guest artifact export digest differs from its receipt".into());
-        }
+        let bytes = read_guest_artifact(
+            &output.join(&receipt.filename),
+            receipt.bytes,
+            &receipt.sha256,
+        )?;
         match receipt.kind.as_str() {
             crate::agents::driver::LOCAL_TOOL_TRANSCRIPT_ARTIFACT => {
                 if metadata.local_tool_transcript.is_some() {
@@ -360,6 +396,13 @@ fn import_guest_artifacts(
                 }
                 metadata.deferred_collection = Some(bytes);
             }
+            crate::agents::driver::REPLAY_IDENTITY_ARTIFACT => {
+                if metadata.replay_observation.is_some() {
+                    return Err("guest replay identity was duplicated".into());
+                }
+                metadata.replay_observation =
+                    Some(crate::measurements::turns::NativeReplayIdentity::decode_pages(&bytes)?);
+            }
             _ => metadata
                 .sealed_artifacts
                 .push(crate::agents::SealedArtifact {
@@ -369,6 +412,58 @@ fn import_guest_artifacts(
         }
     }
     Ok(())
+}
+
+fn read_guest_artifact(path: &Path, expected: u64, digest: &str) -> Result<Vec<u8>, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)
+        .map_err(|_| "guest artifact export is missing")?
+        .file_type()
+        .is_symlink()
+    {
+        return Err("guest artifact export must not be a symlink".into());
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| "cannot open guest artifact export")?;
+    read_open_guest_artifact(file, expected, digest)
+}
+
+fn read_open_guest_artifact(
+    file: std::fs::File,
+    expected: u64,
+    digest: &str,
+) -> Result<Vec<u8>, String> {
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect guest artifact export")?;
+    if !metadata.is_file() || metadata.len() != expected || expected > MAX_EXPORTED_ARTIFACT_BYTES {
+        return Err("guest artifact export does not match its receipt".into());
+    }
+    read_bounded_guest_artifact(file, expected, digest)
+}
+
+fn read_bounded_guest_artifact(
+    reader: impl Read,
+    expected: u64,
+    digest: &str,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(expected + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read guest artifact export")?;
+    if bytes.len() as u64 != expected || format!("{:x}", Sha256::digest(&bytes)) != digest {
+        return Err("guest artifact export digest differs from its receipt".into());
+    }
+    Ok(bytes)
 }
 
 /// One matching latest official binary grade permits one normal close. This

@@ -33,6 +33,7 @@ pub(crate) const NATIVE_WORKSPACE_CAPSULE_ARTIFACT: &str = "asb-native-workspace
 /// Generic, receipt-bound frozen adapter state.  It is restored only after
 /// the provider tape has settled, then interpreted by the owning adapter.
 pub(crate) const DEFERRED_COLLECTION_ARTIFACT: &str = "asb-deferred-adapter-collection";
+pub(crate) const REPLAY_IDENTITY_ARTIFACT: &str = "asb-replay-identity-pages";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1359,11 +1360,31 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
         namespace_collectors,
     };
     result.exported_artifacts = export_sealed_artifacts(&request.run_dir, &sealed)?;
-    // The optional receipt must not make an otherwise valid controller frame too large.
-    if result.replay_observation.is_some()
-        && serde_json::to_vec(&result).map_or(true, |bytes| bytes.len() > 1024 * 1024 - 16 * 1024)
-    {
-        result.replay_observation = None;
+    if let Some(identity) = result.replay_observation.take() {
+        let optional = identity.encode_pages().ok().filter(|bytes| {
+            result.exported_artifacts.len() < MAX_EXPORTED_ARTIFACTS
+                && sealed
+                    .iter()
+                    .map(|item| item.bytes.len())
+                    .sum::<usize>()
+                    .saturating_add(bytes.len())
+                    <= MAX_EXPORTED_ARTIFACT_BYTES
+        });
+        if let Some(bytes) = optional {
+            if result.exported_artifacts.is_empty()
+                && fs::create_dir(request.run_dir.join("exports")).is_err()
+            {
+                eprintln!("ASB: optional replay identity export directory could not be created");
+            } else if let Some(receipt) = export_optional_replay_identity(
+                &request.run_dir,
+                result.exported_artifacts.len(),
+                &bytes,
+            ) {
+                result.exported_artifacts.push(receipt);
+            }
+        } else {
+            eprintln!("ASB: optional replay identity exceeded the private export budget");
+        }
     }
     publish_artifacts(&mut result, artifact_owner, frozen.diagnostic(), |result| {
         publish_result(&request.run_dir, result)
@@ -1388,6 +1409,142 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
         .code()
         .and_then(|code| u8::try_from(code).ok())
         .unwrap_or(1))
+}
+
+fn export_optional_replay_identity(
+    run_dir: &Path,
+    index: usize,
+    bytes: &[u8],
+) -> Option<GuestArtifactReceipt> {
+    export_optional_replay_identity_with(
+        run_dir,
+        index,
+        bytes,
+        |file, bytes| {
+            file.write_all(bytes)?;
+            Ok(())
+        },
+        |file| file.sync_all(),
+    )
+}
+
+fn export_optional_replay_identity_with(
+    run_dir: &Path,
+    index: usize,
+    bytes: &[u8],
+    write: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+    sync: impl FnOnce(&fs::File) -> std::io::Result<()>,
+) -> Option<GuestArtifactReceipt> {
+    let directory = run_dir.join("exports");
+    let filename = format!("artifact-{index}");
+    let staging = directory.join(format!(
+        ".{filename}-{}.part",
+        crate::tools::runtime::unique_id()
+    ));
+    let destination = directory.join(&filename);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = match options.open(&staging) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("ASB: optional replay identity staging could not be created: {error}");
+            return None;
+        }
+    };
+    if let Err(error) = write(&mut file, bytes).and_then(|()| sync(&file)) {
+        drop(file);
+        if let Err(cleanup) = fs::remove_file(&staging) {
+            eprintln!(
+                "ASB: optional replay identity staging cleanup failed: {cleanup}; preserve {}",
+                staging.display()
+            );
+        }
+        eprintln!("ASB: optional replay identity artifact could not be written: {error}");
+        return None;
+    }
+    drop(file);
+    if let Err(error) = fs::hard_link(&staging, &destination) {
+        if let Err(cleanup) = fs::remove_file(&staging) {
+            eprintln!(
+                "ASB: optional replay identity staging cleanup failed: {cleanup}; preserve {}",
+                staging.display()
+            );
+        }
+        eprintln!("ASB: optional replay identity artifact could not be published: {error}");
+        return None;
+    }
+    if let Err(error) = fs::remove_file(&staging) {
+        eprintln!(
+            "ASB: optional replay identity staging cleanup failed: {error}; preserve {}",
+            staging.display()
+        );
+    }
+    Some(GuestArtifactReceipt {
+        kind: REPLAY_IDENTITY_ARTIFACT.into(),
+        filename,
+        bytes: bytes.len() as u64,
+        sha256: format!("{:x}", Sha256::digest(bytes)),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn optional_replay_identity_export_is_bounded_and_never_replaces_files() {
+    let root =
+        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-replay-export-").unwrap();
+    std::fs::create_dir(root.join("exports")).unwrap();
+    let receipt = export_optional_replay_identity(&root, 0, b"identity").unwrap();
+    assert_eq!(receipt.bytes, 8);
+    assert!(export_optional_replay_identity(&root, 0, b"replacement").is_none());
+    assert_eq!(
+        std::fs::read(root.join("exports/artifact-0")).unwrap(),
+        b"identity"
+    );
+    for (index, sync_failure) in [(1, false), (2, true)] {
+        let result = export_optional_replay_identity_with(
+            &root,
+            index,
+            b"identity",
+            |file, bytes| {
+                file.write_all(if sync_failure { bytes } else { &bytes[..2] })?;
+                if sync_failure {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("injected write failure"))
+                }
+            },
+            |file| {
+                if sync_failure {
+                    Err(std::io::Error::other("injected sync failure"))
+                } else {
+                    file.sync_all()
+                }
+            },
+        );
+        assert!(result.is_none());
+        assert!(!root.join(format!("exports/artifact-{index}")).exists());
+        assert_eq!(
+            std::fs::read(root.join("exports/artifact-0")).unwrap(),
+            b"identity"
+        );
+        assert!(
+            std::fs::read_dir(root.join("exports"))
+                .unwrap()
+                .all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(".part")
+                })
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 // The adapter selects native snapshot interception from these environment
