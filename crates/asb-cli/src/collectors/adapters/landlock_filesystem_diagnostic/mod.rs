@@ -337,15 +337,19 @@ impl CollectorAdapter for LandlockCoreCollector {
         use crate::collectors::{
             self, StandaloneFeature, StandaloneRemediation, StandaloneSetupAction,
         };
+        let lsm = collectors::standalone_lsm("landlock");
+        let lsm_observation =
+            collectors::lsm_config_observation_for_failure(&lsm, "CONFIG_SECURITY_LANDLOCK");
         vec![
             StandaloneFeature {
                 name: "Landlock LSM",
-                result: collectors::standalone_lsm("landlock"),
+                result: lsm,
                 description: "Active Landlock security module",
                 remediation: Some(StandaloneRemediation {
                     description: "Consult the host administrator: enabling Landlock may require a kernel with Landlock support and a boot configuration change followed by a reboot.",
                     action: None,
                     advice: collectors::lsm_inspection_advice(),
+                    observation: lsm_observation,
                     requires_privilege: true,
                     persistent: true,
                 }),
@@ -358,6 +362,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                     description: "Ensure sysfs is mounted and use a kernel exposing vmlinux BTF; changing the kernel may require a reboot.",
                     action: None,
                     advice: collectors::btf_inspection_advice(),
+                    observation: None,
                     requires_privilege: true,
                     persistent: true,
                 }),
@@ -375,6 +380,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                     description: "Install or update the project-local helper in the selected ASB project.",
                     action: Some(StandaloneSetupAction::InstallTool("landlock-core")),
                     advice: Vec::new(),
+                    observation: None,
                     requires_privilege: false,
                     persistent: true,
                 }),
@@ -395,6 +401,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                     },
                     action: None,
                     advice: Vec::new(),
+                    observation: None,
                     requires_privilege: true,
                     persistent: true,
                 }),
