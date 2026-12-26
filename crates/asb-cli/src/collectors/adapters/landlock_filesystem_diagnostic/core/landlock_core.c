@@ -16,6 +16,11 @@
 #include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
+#if __has_include("replay_marker_fd.h")
+#include "replay_marker_fd.h"
+#else
+#include "../../replay_marker_fd.h"
+#endif
 #ifndef ASB_BOUNDARY_TEST
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
@@ -28,7 +33,7 @@
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
 #define FALLBACK_COUNT 5U
-#define MAX_LINKS (6U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
+#define MAX_LINKS (7U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
 #define DRAIN_BUDGET_NS (120ULL * 1000000000ULL)
 #define RING_MIN_BYTES (1U << 20)
 #define RING_PREFERRED_BYTES (1U << 25)
@@ -77,6 +82,9 @@ struct hook_spec { uint16_t id; const char *name; };
 struct hook_state { struct hook_spec spec; uint8_t status; uint8_t fallback; };
 struct reader { uint64_t truncations, expected_marker; bool marker_seen; };
 struct boundary_marker { uint64_t kind, sequence; };
+struct replay_marker { uint64_t tag, attempt_hi, attempt_lo, ordinal, operation, phase, generation, leader_generation, monotonic_ns; uint32_t pid, tid; };
+_Static_assert(sizeof(struct replay_marker) == 80, "replay marker ABI");
+static bool replay_marker_mode;
 #ifndef ASB_BOUNDARY_TEST
 struct instance {
   struct bpf_object *object;
@@ -86,6 +94,7 @@ struct instance {
   uint64_t exit_detach_begin_ns, exit_detach_end_ns;
   int exit_destroy_result;
   bool exit_destroy_attempted;
+  uint64_t detach_errors;
   struct ring_buffer *ring;
   struct bpf_integrity receipt;
 };
@@ -124,12 +133,16 @@ static uint64_t monotonic_ns(void) {
 static int emit(uint16_t kind, const void *body, uint32_t size) {
   uint64_t timestamp = monotonic_ns();
   if (!timestamp) return -1;
-  struct header h = { MAGIC, VERSION, kind, sizeof(h) + size, 0, ++sequence, timestamp };
+  struct header h = { MAGIC, replay_marker_mode ? 7 : VERSION, kind, sizeof(h) + size, 0, ++sequence, timestamp };
   return fwrite(&h, sizeof(h), 1, stdout) == 1 &&
     (!size || fwrite(body, size, 1, stdout) == 1) && !ferror(stdout) ? 0 : -1;
 }
 static int receive(void *ctx, void *data, size_t size) {
   struct reader *reader = ctx;
+  if (replay_marker_mode && size == sizeof(struct replay_marker)) {
+    const struct replay_marker *marker = data;
+    if (marker->tag == 0x41534252ULL) return emit(6, data, size);
+  }
   if (size == sizeof(struct boundary_marker)) {
     struct boundary_marker marker;
     memcpy(&marker, data, sizeof(marker));
@@ -376,6 +389,7 @@ static int configure_autoload(struct bpf_object *object, const struct hook_state
   bpf_object__for_each_program(program, object) {
     const char *name = bpf_program__name(program);
     bool enabled = lifecycle_name(name) || (owner_tracking && auxiliary_name(name)) ||
+      (replay_marker_mode && !strcmp(name, "landlock_replay_marker")) ||
       (boundary && !strcmp(name, "landlock_boundary_marker"));
     for (size_t index = 0; !enabled && index < HOOK_COUNT; index++)
       enabled = states[index].status == HOOK_ATTACHED && hook_name(name, states[index].spec.name);
@@ -403,17 +417,24 @@ static int seed(struct bpf_object *object, const struct task_lifetime *root, con
     bpf_map_update_elem(bpf_map__fd(live), &index, &live_value, BPF_ANY) ||
     bpf_map_update_elem(bpf_map__fd(mmap), &index, minimum, BPF_ANY);
 }
+static void rollback_links(struct instance *instance, size_t before) {
+  while (instance->links_count > before)
+    if (bpf_link__destroy(instance->links[--instance->links_count])) instance->detach_errors++;
+}
 static void release_links(struct instance *instance) {
+  struct bpf_link *exit_link = instance->exit_link;
+  instance->exit_link = NULL;
   while (instance->links_count) {
     struct bpf_link *link = instance->links[--instance->links_count];
-    bool exit_link = link && link == instance->exit_link;
-    if (exit_link) { instance->exit_destroy_attempted = true; instance->exit_detach_begin_ns = monotonic_ns(); }
-    int result = bpf_link__destroy(link);
-    if (exit_link) {
-      instance->exit_detach_end_ns = monotonic_ns();
-      instance->exit_destroy_result = result;
-      instance->exit_link = NULL;
-    }
+    if (link == exit_link) continue;
+    if (bpf_link__destroy(link)) instance->detach_errors++;
+  }
+  if (exit_link) {
+    instance->exit_destroy_attempted = true;
+    instance->exit_detach_begin_ns = monotonic_ns();
+    instance->exit_destroy_result = bpf_link__destroy(exit_link);
+    instance->exit_detach_end_ns = monotonic_ns();
+    if (instance->exit_destroy_result) instance->detach_errors++;
   }
 }
 static void close_instance(struct instance *instance) {
@@ -595,7 +616,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_register")) ||
         attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_registered")) ||
         attach_program(instance, bpf_object__find_program_by_name(instance->object, "landlock_file_owner_release"))) {
-      while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
+      rollback_links(instance, before);
       /* Some kernels expose these symbols in BTF but cannot fentry-attach
        * them. SIGIO evidence requires both provenance hooks; omit that one
        * interface rather than rejecting otherwise complete core evidence. */
@@ -611,7 +632,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     size_t before = instance->links_count;
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, exit)) ||
         attach_program(instance, bpf_object__find_program_by_name(instance->object, enter))) {
-      while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
+      rollback_links(instance, before);
       states[index].status = HOOK_ATTACH_FAILED;
     }
   }
@@ -623,7 +644,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     size_t before = instance->links_count;
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, exit)) ||
         attach_program(instance, bpf_object__find_program_by_name(instance->object, enter))) {
-      while (instance->links_count > before) bpf_link__destroy(instance->links[--instance->links_count]);
+      rollback_links(instance, before);
       states[27 + index].fallback = FALLBACK_ATTACH_FAILED;
     }
   }
@@ -656,6 +677,7 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
   uint32_t index = ROOT_SLOT;
   total->drain_outcome = 2;
   release_links(instance);
+  reader->truncations += instance->detach_errors;
   if (!instance->ring) {
     reader->truncations++;
     return;
@@ -751,7 +773,7 @@ static int boundary_integrity_ok(struct instance *instance, struct reader *reade
   uint32_t zero = ROOT_SLOT;
   struct bpf_integrity integrity = {0};
   struct bpf_map *map = bpf_object__find_map_by_name(instance->object, "integrity");
-  return !reader->truncations && map && !bpf_map_lookup_elem(bpf_map__fd(map), &zero, &integrity) &&
+  return !reader->truncations && !instance->detach_errors && map && !bpf_map_lookup_elem(bpf_map__fd(map), &zero, &integrity) &&
     !integrity.ring_drops && !integrity.correlation_overflows && !integrity.unmatched_entries &&
     !integrity.lifecycle_gaps && !integrity.reader_truncations;
 }
@@ -823,7 +845,11 @@ static bool boundary_incomplete(const struct boundary_channel *channel, bool sto
 #ifndef ASB_BOUNDARY_TEST
 static void collect_events(struct instance *instance, struct reader *reader, struct boundary_channel *boundary) {
   while (!stop && instance->ring) {
-    if (boundary->fd >= 0 && !boundary->closed && boundary_read(boundary, instance, reader)) {
+    if (replay_marker_mode && replay_marker_channel_health(boundary->fd)) {
+      fprintf(stderr, "landlock-core: replay marker control disconnected\n");
+      reader->truncations++; break;
+    }
+    if (!replay_marker_mode && boundary->fd >= 0 && !boundary->closed && boundary_read(boundary, instance, reader)) {
       fprintf(stderr, "landlock-core: boundary channel failed; attribution unavailable\n");
       reader->truncations++; break;
     }
@@ -833,7 +859,7 @@ static void collect_events(struct instance *instance, struct reader *reader, str
       reader->truncations++; break;
     }
     if (fflush(stdout)) { reader->truncations++; break; }
-    if (boundary->fd >= 0 && (reader->truncations || (!boundary->closed && boundary_read(boundary, instance, reader)) ||
+    if (!replay_marker_mode && boundary->fd >= 0 && (reader->truncations || (!boundary->closed && boundary_read(boundary, instance, reader)) ||
         boundary_ack(boundary, instance, reader))) {
       fprintf(stderr, "landlock-core: boundary observation failed; attribution unavailable\n");
       reader->truncations++; break;
@@ -854,13 +880,27 @@ int main(int argc, char **argv) {
     if (!expected_ticks || !end || *end) return 2;
     boundary_at += 2;
   }
-  if (argc != boundary_at && argc != boundary_at + 2) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID [--attach-existing] [--boundary-fd FD]\n"); return 2; }
+  bool replay_marker = argc > boundary_at && !strcmp(argv[boundary_at], "--replay-marker-fd");
+  if (replay_marker) boundary_at++;
+  bool marker_stdin = replay_marker && argc == boundary_at + 1 && !strcmp(argv[boundary_at], "--boundary-stdin");
+  if (!marker_stdin && argc != boundary_at && argc != boundary_at + 2) { fprintf(stderr, "usage: landlock-core OBJECT ROOT_TGID [--attach-existing] [--boundary-fd FD]\n"); return 2; }
   struct boundary_channel boundary = { .fd = -1, .next = 1, .turn = 1 };
+  if (marker_stdin && (boundary.fd = replay_marker_stdin_channel()) < 0) {
+    fprintf(stderr, "landlock-core: replay marker stdin must be a connected private Unix stream; check sudo I/O logging and policy\n"); return 2;
+  }
   if (argc == boundary_at + 2 && (strcmp(argv[boundary_at], "--boundary-fd") || (boundary.fd = boundary_fd(argv[boundary_at + 1])) < 0)) {
     fprintf(stderr, "landlock-core: boundary channel must be a connected Unix stream descriptor\n"); return 2;
   }
   /* This catches prequeued input but cannot prove when later bytes were sent. */
-  if (boundary.fd >= 0 && boundary_peer_quiet(boundary.fd)) {
+  if (replay_marker && (boundary.fd < 0 || !live_attach_mode)) {
+    fprintf(stderr, "landlock-core: replay marker requires a live-attach channel\n"); return 2;
+  }
+  int marker_fd = replay_marker ? receive_replay_marker_fd(boundary.fd) : -1;
+  if (replay_marker && marker_fd < 0) {
+    fprintf(stderr, "landlock-core: replay marker descriptor unavailable\n"); return 2;
+  }
+  replay_marker_mode = replay_marker;
+  if (!replay_marker && boundary.fd >= 0 && boundary_peer_quiet(boundary.fd)) {
     fprintf(stderr, "landlock-core: premature boundary input\n"); return 2;
   }
   char *end = NULL; unsigned long parsed = strtoul(argv[2], &end, 10);
@@ -887,8 +927,19 @@ int main(int argc, char **argv) {
   struct hook_state states[HOOK_COUNT] = {0};
   struct instance instance = {0};
   if (load(argv[1], &root, &base, &minimum, &reader, states, &instance, boundary.fd >= 0)) reader.truncations++;
-  if (boundary.fd >= 0 && reader.truncations) {
+  if (replay_marker && !reader.truncations && !instance.detach_errors) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", marker_fd);
+    struct bpf_program *program = bpf_object__find_program_by_name(instance.object, "landlock_replay_marker");
+    LIBBPF_OPTS(bpf_uprobe_opts, opts, .func_name = "asb_replay_apply_marker");
+    struct bpf_link *link = program && instance.links_count < MAX_LINKS ? bpf_program__attach_uprobe_opts(program, root.tgid, path, 0, &opts) : NULL;
+    if (!link || libbpf_get_error(link)) {
+      reader.truncations++;
+    } else instance.links[instance.links_count++] = link;
+  }
+  if (boundary.fd >= 0 && (reader.truncations || instance.detach_errors)) {
     fprintf(stderr, "landlock-core: boundary-capable collector failed to load\n");
+    if (marker_fd >= 0) close(marker_fd);
     close_instance(&instance); close(boundary.fd); return 1;
   }
   struct target_receipt target = { root.tgid, live_attach_mode ? 1U : 0U, root.start_ticks, base.ticks_per_second };
@@ -902,16 +953,20 @@ int main(int argc, char **argv) {
   if (fflush(stdout)) goto fail;
   signal(SIGINT, halt); signal(SIGTERM, halt);
   collect_events(&instance, &reader, &boundary);
-  if (boundary.fd >= 0 && boundary_incomplete(&boundary, stop)) reader.truncations++;
+  if (!replay_marker_mode && boundary.fd >= 0 && boundary_incomplete(&boundary, stop)) reader.truncations++;
   struct final total = {.drain_outcome = 2};
   if (instance.object) drain_and_receipt(&instance, &total, &reader);
   total.reader_truncations += reader.truncations;
   if (emit(3, &total, sizeof(total)) || fflush(stdout)) goto fail;
   close_instance(&instance);
+  if (marker_fd >= 0) close(marker_fd);
   if (boundary.fd >= 0) close(boundary.fd);
-  return 0;
+  return replay_marker && (total.ring_drops || total.correlation_overflows || total.unmatched_entries ||
+    total.lifecycle_gaps || total.reader_truncations || total.drain_outcome != 1) ? 1 : 0;
 fail:
   close_instance(&instance);
+  if (marker_fd >= 0) close(marker_fd);
+  if (boundary.fd >= 0) close(boundary.fd);
   return 1;
 }
 #endif

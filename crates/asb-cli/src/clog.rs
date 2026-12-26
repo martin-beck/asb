@@ -23,6 +23,7 @@ struct Options {
 struct SupervisorControl {
     expected: crate::measurements::ProcessIdentity,
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    marker: Option<std::os::fd::OwnedFd>,
 }
 
 #[cfg(target_os = "linux")]
@@ -31,18 +32,18 @@ fn supervisor_ready(control: &SupervisorControl, writer: &mut impl Write) -> Res
     if control.stopped.load(Ordering::Acquire) {
         return Err("supervisor control closed before readiness".into());
     }
-    serde_json::to_writer(
-        &mut *writer,
-        &serde_json::json!({
-            "schema_version": 1,
-            "status": "ready",
-            "pid": control.expected.pid,
-            "start_time_ticks": control.expected.start_time_ticks,
-            "collectors": ["apparmor", "landlock"],
-            "scope": "live-attach-unqualified"
-        }),
-    )
-    .map_err(|error| error.to_string())?;
+    let mut readiness = serde_json::json!({
+        "schema_version": 1,
+        "status": "ready",
+        "pid": control.expected.pid,
+        "start_time_ticks": control.expected.start_time_ticks,
+        "collectors": ["apparmor", "landlock"],
+        "scope": "live-attach-unqualified"
+    });
+    if control.marker.is_some() {
+        readiness["marker_observer"] = serde_json::json!("attached-unqualified");
+    }
+    serde_json::to_writer(&mut *writer, &readiness).map_err(|error| error.to_string())?;
     writer
         .write_all(b"\n")
         .and_then(|()| writer.flush())
@@ -53,7 +54,7 @@ fn supervisor_ready(control: &SupervisorControl, writer: &mut impl Write) -> Res
 fn supervisor_options(
     args: &[OsString],
 ) -> Result<(Options, crate::measurements::ProcessIdentity), String> {
-    if args.len() != 4 {
+    if args.len() != 4 && (args.len() != 5 || args[4] != "--marker-channel") {
         return Err("expected project directory, new output directory, PID and start ticks".into());
     }
     let project = PathBuf::from(&args[0]);
@@ -98,6 +99,17 @@ pub(super) fn supervisor_entry(args: &[OsString]) -> ExitCode {
 
     let result = (|| -> Result<u8, String> {
         let (options, expected) = supervisor_options(args)?;
+        let marker = if args.len() == 5 {
+            use std::os::fd::AsFd;
+            let input = std::io::stdin();
+            Some(
+                crate::measurements::marker_descriptor::receive(input.as_fd()).map_err(
+                    |error| format!("cannot receive supervisor marker descriptor: {error}"),
+                )?,
+            )
+        } else {
+            None
+        };
         let stopped = Arc::new(AtomicBool::new(false));
         let watcher = Arc::clone(&stopped);
         std::thread::spawn(move || {
@@ -107,7 +119,11 @@ pub(super) fn supervisor_entry(args: &[OsString]) -> ExitCode {
         attach(
             options,
             vec![expected.pid],
-            Some(SupervisorControl { expected, stopped }),
+            Some(SupervisorControl {
+                expected,
+                stopped,
+                marker,
+            }),
         )
     })();
     match result {
@@ -223,7 +239,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
             _ => return Err(format!("unexpected option: {}", arg.to_string_lossy())),
         }
     }
-    collector_options.scoped_sudo = !collectors.is_empty() || probe_output.is_some();
+    collector_options.scoped_sudo = true;
     if check {
         collector_options.probe = probe_output.is_some();
         if apply != yes {
@@ -482,8 +498,10 @@ struct CheckReport {
 struct AppFeature {
     name: &'static str,
     supported: bool,
-    available: bool,
+    available: Option<bool>,
     description: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -502,12 +520,20 @@ struct CollectorCheck {
     readiness: &'static str,
     explanation: String,
     features: Vec<FeatureCheck>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    qualifications: Vec<QualificationCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     probe: Option<ProbeCheck>,
     #[serde(skip)]
     probe_prerequisites_ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     readiness_qualification: Option<&'static str>,
+}
+
+#[derive(serde::Serialize)]
+struct QualificationCheck {
+    name: &'static str,
+    observation: String,
 }
 
 impl CollectorCheck {
@@ -633,7 +659,7 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                 Err(reason) => (false, reason),
             };
             let features: Vec<FeatureCheck> = adapter
-                .standalone_features(tools.as_deref(), &options.collector_options)
+                .standalone_features(tools.as_deref(), &options.collector_options, project_check.root.as_deref())
                 .into_iter()
                 .map(|feature| {
                     if options.probe_output.is_some() && crate::interruption::requested() {
@@ -690,27 +716,40 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                 explanation,
                 readiness_qualification: (readiness == "unknown").then_some("readiness is unknown until the missing observations are verified"),
                 features,
+                qualifications: adapter.standalone_qualifications().into_iter().map(|qualification| QualificationCheck {
+                    name: qualification.name,
+                    observation: qualification.observation,
+                }).collect(),
                 probe: None,
                 probe_prerequisites_ready,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(CheckReport {
-        schema_version: 2,
+        schema_version: 3,
         kind: if setup { "setup_preview" } else { "check" },
         project: project_check,
         features: vec![
             AppFeature {
                 name: "Process capture",
                 supported: true,
-                available: cfg!(target_os = "linux"),
+                available: Some(cfg!(target_os = "linux")),
                 description: "Standalone command and descendant observation",
+                observation: None,
             },
             AppFeature {
                 name: "Reports",
                 supported: true,
-                available: true,
+                available: Some(true),
                 description: "Per-collector HTML and retained machine-readable captures",
+                observation: None,
+            },
+            AppFeature {
+                name: "Live attach pidfd",
+                supported: cfg!(target_os = "linux"),
+                available: (!cfg!(target_os = "linux")).then_some(false),
+                description: "Live attachment requires a process descriptor for each requested root",
+                observation: Some("Not probed by check; attach tests the actual target. If pidfd_open fails, inspect kernel support and seccomp or host security policy; a kernel change or reboot may be required.".into()),
             },
         ],
         collectors,
@@ -752,22 +791,38 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
     );
     for feature in &report.features {
         println!(
-            "{:<24} {:<12} {:<12} {}",
+            "{:<24} {:<12} {:<12} {}{}",
             feature.name,
             if feature.supported {
                 "supported"
             } else {
                 "unsupported"
             },
-            if feature.available {
-                "available"
-            } else {
-                "unavailable"
+            match feature.available {
+                Some(true) => "available",
+                Some(false) => "unavailable",
+                None => "unknown",
             },
-            feature.description
+            feature.description,
+            feature
+                .observation
+                .as_ref()
+                .map(|value| format!(": {value}"))
+                .unwrap_or_default()
         );
     }
     for collector in &report.collectors {
+        for qualification in &collector.qualifications {
+            println!(
+                "{}: {}",
+                qualification.name,
+                qualification
+                    .observation
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .collect::<String>()
+            );
+        }
         if let Some(probe) = &collector.probe {
             println!(
                 "{} attachment probe: {}: {}",
@@ -1705,6 +1760,10 @@ fn attach(
                     true,
                     options.collector_options,
                 )?;
+            if let Some(marker) = control.as_ref().and_then(|control| control.marker.as_ref()) {
+                session.replay_marker_descriptor =
+                    Some(marker.try_clone().map_err(|error| error.to_string())?);
+            }
             session.event(LifecycleEvent::RunStarted)?;
             session.event(LifecycleEvent::MeasurementsReady)?;
             session.event(LifecycleEvent::AgentSpawn)?;
@@ -2450,6 +2509,7 @@ mod tests {
         let control = SupervisorControl {
             expected,
             stopped: Arc::clone(&stopped),
+            marker: None,
         };
         let mut bytes = Vec::new();
         supervisor_ready(&control, &mut bytes).unwrap();
@@ -2490,6 +2550,7 @@ mod tests {
                 start_time_ticks: current.start_time_ticks + 1,
             },
             stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            marker: None,
         };
         assert!(
             attach(options, vec![current.pid], Some(control))
@@ -2635,8 +2696,16 @@ mod tests {
             parse(args(&["check", "--collector", "landlock", "--json"])),
             Ok(Request::Check(options)) if options.collectors == ["landlock"] && options.json && options.collector_options.scoped_sudo
         ));
+        assert!(matches!(
+            parse(args(&["check", "--json"])),
+            Ok(Request::Check(options)) if options.collectors.is_empty() && options.collector_options.scoped_sudo
+        ));
+        assert!(matches!(
+            parse(args(&["attach", "42"])),
+            Ok(Request::Attach(options, _)) if options.collectors.is_empty() && options.collector_options.scoped_sudo
+        ));
         assert!(
-            matches!(parse(args(&["run", "--", "true"])), Ok(Request::Run(options)) if !options.collector_options.scoped_sudo)
+            matches!(parse(args(&["run", "--", "true"])), Ok(Request::Run(options)) if options.collector_options.scoped_sudo)
         );
         assert!(
             matches!(parse(args(&["run", "--collector", "landlock", "--", "true"])), Ok(Request::Run(options)) if options.collector_options.scoped_sudo)
@@ -2749,6 +2818,7 @@ mod tests {
                 readiness: "unknown",
                 explanation: "not checked".into(),
                 features: Vec::new(),
+                qualifications: Vec::new(),
                 probe: None,
                 probe_prerequisites_ready: true,
                 readiness_qualification: Some("not checked"),
@@ -2781,7 +2851,7 @@ mod tests {
         };
         let report = check_report(&options, true).unwrap();
         let value = serde_json::to_value(&report).unwrap();
-        assert_eq!(value["schema_version"], 2);
+        assert_eq!(value["schema_version"], 3);
         assert_eq!(value["kind"], "setup_preview");
         assert_eq!(value["project"]["initialized"], false);
         assert_eq!(value["collectors"].as_array().unwrap().len(), 1);
@@ -2856,6 +2926,49 @@ mod tests {
         assert_eq!(shell_quote("/proc/cmdline"), "/proc/cmdline");
         assert_eq!(shell_quote("^#? ?CONFIG_(A|B)="), "'^#? ?CONFIG_(A|B)='");
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn setup_with_only_advice_completes_without_running_it() {
+        let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join(".asb")).unwrap();
+        std::fs::write(
+            root.join(".asb/project.toml"),
+            "tools_dir = 'tools'\nworkloads_dir = 'workloads'\nworkspace_dir = 'workspace'\n",
+        )
+        .unwrap();
+        let options = CheckOptions {
+            project: root.clone(),
+            project_explicit: true,
+            collectors: vec!["landlock".into()],
+            collector_options: crate::collectors::StandaloneOptions::default(),
+            json: false,
+            probe_output: None,
+            apply: true,
+        };
+        let mut report = check_report(&options, true).unwrap();
+        for collector in &mut report.collectors {
+            for feature in &mut collector.features {
+                if let Some(remediation) = &mut feature.remediation {
+                    remediation.action = None;
+                    remediation.advice.push(AdviceCheck {
+                        description: "must not run",
+                        command: vec![
+                            "sh".into(),
+                            "-c".into(),
+                            format!("touch {}", root.join("advice-ran").display()),
+                        ],
+                        requires_privilege: false,
+                        persistent: true,
+                    });
+                }
+            }
+        }
+        assert!(setup_actions(&report).is_empty());
+        apply_setup(&options, &report).unwrap();
+        assert!(!root.join("advice-ran").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -21,6 +21,7 @@ const PROCESS_GENERATION_VERSION: u16 = 3;
 const DRAIN_OUTCOME_VERSION: u16 = 4;
 const TARGET_RECEIPT_VERSION: u16 = 5;
 const LIFECYCLE_VERSION: u16 = 6;
+const REPLAY_MARKER_VERSION: u16 = 7;
 const LIFECYCLE_BYTES: usize = 80;
 const HEADER_BYTES: usize = 32;
 // Keep decoded event storage bounded independently of the 64 MiB wire limit.
@@ -69,6 +70,7 @@ pub(super) enum FrameKind {
     Final,
     HookReceipt,
     Lifecycle,
+    ReplayMarker,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -768,6 +770,7 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
                     | DRAIN_OUTCOME_VERSION
                     | TARGET_RECEIPT_VERSION
                     | LIFECYCLE_VERSION
+                    | REPLAY_MARKER_VERSION
             )
             || u16_at(header, 4)? != version
             || u32_at(header, 12)? != 0
@@ -814,7 +817,7 @@ pub(super) fn startup_target(bytes: &[u8]) -> Result<TargetReceipt, String> {
     if !startup_ready(bytes)?
         || !matches!(
             u16_at(bytes, 4)?,
-            TARGET_RECEIPT_VERSION | LIFECYCLE_VERSION
+            TARGET_RECEIPT_VERSION | LIFECYCLE_VERSION | REPLAY_MARKER_VERSION
         )
     {
         return Err("Landlock helper lacks a target identity receipt".into());
@@ -907,6 +910,7 @@ pub(super) struct Stream {
     pub hooks: Vec<HookReceipt>,
     pub integrity: Integrity,
     pub lifecycle: Option<Vec<LifecycleEvent>>,
+    pub replay_markers: Vec<crate::measurements::replay_marker::Marker>,
 }
 
 /// Summary of a fully validated stream without retaining its event payloads.
@@ -918,6 +922,8 @@ pub(super) struct StreamSummary {
     pub integrity: Integrity,
     pub lifecycle: Option<LifecycleCounts>,
     pub lifecycle_reconciliation: Option<&'static str>,
+    pub replay_marker_count: usize,
+    pub replay_marker_status: &'static str,
     pub sha256: [u8; 32],
 }
 
@@ -966,10 +972,23 @@ pub(super) fn visit_with_losses<R: Read>(
 
 /// Lifecycle callbacks, like hook callbacks, are provisional until the final receipt validates.
 pub(super) fn visit_lifecycle_with_losses<R: Read>(
+    reader: R,
+    allow_losses: bool,
+    event: impl FnMut(Event) -> Result<(), String>,
+    lifecycle: impl FnMut(LifecycleEvent) -> Result<(), String>,
+) -> Result<StreamSummary, String> {
+    visit_with_marker_observations(reader, allow_losses, event, lifecycle, |_| Ok(()))
+}
+
+/// All callbacks are provisional: stage them privately and never associate a
+/// marker until the returned final integrity and marker status are checked.
+/// Even a loss-free marker is a snapshot-apply observation, not causal proof.
+pub(super) fn visit_with_marker_observations<R: Read>(
     mut reader: R,
     allow_losses: bool,
     mut event: impl FnMut(Event) -> Result<(), String>,
     mut lifecycle: impl FnMut(LifecycleEvent) -> Result<(), String>,
+    mut marker_event: impl FnMut(crate::measurements::replay_marker::Marker) -> Result<(), String>,
 ) -> Result<StreamSummary, String> {
     let mut consumed = 0usize;
     let mut ready = false;
@@ -981,6 +1000,9 @@ pub(super) fn visit_lifecycle_with_losses<R: Read>(
     let mut lifecycle_state = LifecycleReconciler::default();
     let mut lifecycle_uncertainty = None;
     let mut lifecycle_limit_exceeded = false;
+    let mut marker_validator = crate::measurements::replay_marker::Validator::default();
+    let mut marker_uncertainty = None;
+    let mut marker_count = 0usize;
     let mut hooks = BTreeMap::new();
     let mut sequence = 0u64;
     let mut digest = Sha256::new();
@@ -1011,6 +1033,7 @@ pub(super) fn visit_lifecycle_with_losses<R: Read>(
                 | DRAIN_OUTCOME_VERSION
                 | TARGET_RECEIPT_VERSION
                 | LIFECYCLE_VERSION
+                | REPLAY_MARKER_VERSION
         ) || version.is_some_and(|value| value != frame_version)
         {
             return Err("unknown or mixed Landlock CO-RE version".into());
@@ -1027,8 +1050,10 @@ pub(super) fn visit_lifecycle_with_losses<R: Read>(
             FrameKind::Event => event_bytes(frame_version),
             FrameKind::Final => final_bytes(frame_version),
             FrameKind::HookReceipt => HOOK_RECEIPT_BYTES,
-            FrameKind::Lifecycle if frame_version == LIFECYCLE_VERSION => LIFECYCLE_BYTES,
+            FrameKind::Lifecycle if frame_version >= LIFECYCLE_VERSION => LIFECYCLE_BYTES,
             FrameKind::Lifecycle => return Err("lifecycle frame requires Landlock v6".into()),
+            FrameKind::ReplayMarker if frame_version == REPLAY_MARKER_VERSION => 80,
+            FrameKind::ReplayMarker => return Err("replay marker requires Landlock v7".into()),
         };
         if u32_at(&header, 0)? != MAGIC || length != HEADER_BYTES + expected {
             return Err("unknown or malformed Landlock CO-RE frame".into());
@@ -1152,6 +1177,37 @@ pub(super) fn visit_lifecycle_with_losses<R: Read>(
                     .ok_or("Landlock lifecycle count overflow")?;
                 lifecycle(record)?;
             }
+            FrameKind::ReplayMarker
+                if ready && final_receipt.is_none() && hooks.len() == EXPECTED_HOOK_RECEIPTS =>
+            {
+                let marker = crate::measurements::replay_marker::decode(
+                    body,
+                    current_sequence,
+                    monotonic_ns,
+                )?;
+                let expected = target.ok_or("replay marker lacks target receipt")?;
+                if !crate::measurements::replay_marker::matches_target(
+                    &marker,
+                    expected.pid,
+                    expected.start_ticks,
+                    expected.ticks_per_second,
+                ) {
+                    return Err("replay marker differs from target receipt".into());
+                }
+                if marker_uncertainty.is_none()
+                    && let Err(error) = marker_validator.observe(&marker)
+                {
+                    if !allow_losses {
+                        return Err(error);
+                    }
+                    marker_uncertainty = Some(error);
+                }
+                marker_count = marker_count
+                    .checked_add(1)
+                    .filter(|count| *count <= MAX_EVENTS)
+                    .ok_or("Landlock replay marker count limit exceeded")?;
+                marker_event(marker)?;
+            }
             FrameKind::Final
                 if ready && final_receipt.is_none() && hooks.len() == EXPECTED_HOOK_RECEIPTS =>
             {
@@ -1174,6 +1230,17 @@ pub(super) fn visit_lifecycle_with_losses<R: Read>(
     let integrity = final_receipt
         .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".to_string())?;
     integrity.validate(allow_losses)?;
+    if marker_uncertainty.is_none() {
+        marker_uncertainty = marker_validator.finish().err();
+    }
+    let marker_loss = integrity.ring_buffer_drops != 0
+        || integrity.lifecycle_gaps != 0
+        || integrity.reader_truncations != 0;
+    if let Some(error) = &marker_uncertainty
+        && (!allow_losses || !marker_loss)
+    {
+        return Err(error.clone());
+    }
     if let Some(error) = &lifecycle_uncertainty
         && integrity.ring_buffer_drops == 0
         && integrity.lifecycle_gaps == 0
@@ -1183,9 +1250,18 @@ pub(super) fn visit_lifecycle_with_losses<R: Read>(
     Ok(StreamSummary {
         target,
         event_count,
-        lifecycle: (version == Some(LIFECYCLE_VERSION)).then_some(lifecycle_counts),
-        lifecycle_reconciliation: (version == Some(LIFECYCLE_VERSION)).then_some(
-            if lifecycle_limit_exceeded {
+        replay_marker_count: marker_count,
+        replay_marker_status: if version != Some(REPLAY_MARKER_VERSION) {
+            "not-recorded"
+        } else if marker_loss {
+            "unavailable-recorded-loss"
+        } else {
+            "unqualified-live-attach"
+        },
+        lifecycle: (version.is_some_and(|version| version >= LIFECYCLE_VERSION))
+            .then_some(lifecycle_counts),
+        lifecycle_reconciliation: (version.is_some_and(|version| version >= LIFECYCLE_VERSION))
+            .then_some(if lifecycle_limit_exceeded {
                 "unavailable-identity-limit"
             } else if lifecycle_uncertainty.is_some()
                 || integrity.ring_buffer_drops != 0
@@ -1196,8 +1272,7 @@ pub(super) fn visit_lifecycle_with_losses<R: Read>(
                 "unqualified-live-attach"
             } else {
                 "no-contradiction-observed"
-            },
-        ),
+            }),
         sha256: digest.finalize().into(),
         hooks: hooks
             .into_iter()
@@ -1225,6 +1300,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
     let mut final_receipt = None;
     let mut events = Vec::new();
     let mut lifecycle = Vec::new();
+    let mut replay_markers = Vec::new();
+    let mut marker_validator = crate::measurements::replay_marker::Validator::default();
     let mut lifecycle_state = LifecycleReconciler::default();
     let mut hooks = BTreeMap::new();
     let mut sequence: u64 = 0;
@@ -1249,6 +1326,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     | DRAIN_OUTCOME_VERSION
                     | TARGET_RECEIPT_VERSION
                     | LIFECYCLE_VERSION
+                    | REPLAY_MARKER_VERSION
             )
             || stream_version.is_some_and(|value| value != version)
             || !(HEADER_BYTES..=MAX_BYTES).contains(&length)
@@ -1330,7 +1408,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                 });
             }
             FrameKind::Lifecycle
-                if version == LIFECYCLE_VERSION
+                if version >= LIFECYCLE_VERSION
                     && ready
                     && final_receipt.is_none()
                     && hooks.len() == EXPECTED_HOOK_RECEIPTS
@@ -1344,6 +1422,32 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                 let record = lifecycle_event(body, current_sequence, monotonic_ns)?;
                 lifecycle_state.observe(&record, target)?;
                 lifecycle.push(record);
+            }
+            FrameKind::ReplayMarker
+                if version == REPLAY_MARKER_VERSION
+                    && ready
+                    && final_receipt.is_none()
+                    && hooks.len() == EXPECTED_HOOK_RECEIPTS =>
+            {
+                if replay_markers.len() == MAX_EVENTS {
+                    return Err("Landlock replay marker limit exceeded".into());
+                }
+                let marker = crate::measurements::replay_marker::decode(
+                    body,
+                    current_sequence,
+                    monotonic_ns,
+                )?;
+                let expected = target.ok_or("replay marker lacks target receipt")?;
+                if !crate::measurements::replay_marker::matches_target(
+                    &marker,
+                    expected.pid,
+                    expected.start_ticks,
+                    expected.ticks_per_second,
+                ) {
+                    return Err("replay marker differs from target receipt".into());
+                }
+                marker_validator.observe(&marker)?;
+                replay_markers.push(marker);
             }
             FrameKind::Final
                 if ready
@@ -1391,10 +1495,13 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
             _ => return Err("Landlock event probe source differs from attachment receipt".into()),
         }
     }
+    marker_validator.finish()?;
     Ok(Stream {
         target,
         events,
-        lifecycle: (stream_version == Some(LIFECYCLE_VERSION)).then_some(lifecycle),
+        lifecycle: (stream_version.is_some_and(|version| version >= LIFECYCLE_VERSION))
+            .then_some(lifecycle),
+        replay_markers,
         hooks: hooks
             .into_iter()
             .map(|(hook_id, (status, generic_dispatcher))| HookReceipt {
@@ -1412,7 +1519,8 @@ fn event_bytes(version: u16) -> usize {
         PROCESS_GENERATION_VERSION
         | DRAIN_OUTCOME_VERSION
         | TARGET_RECEIPT_VERSION
-        | LIFECYCLE_VERSION => PROCESS_GENERATION_EVENT_BYTES,
+        | LIFECYCLE_VERSION
+        | REPLAY_MARKER_VERSION => PROCESS_GENERATION_EVENT_BYTES,
         GENERATION_VERSION => GENERATION_EVENT_BYTES,
         _ => EVENT_BYTES,
     }
@@ -1423,6 +1531,7 @@ fn process_generation(version: u16, body: &[u8]) -> Result<Option<u64>, String> 
         && version != DRAIN_OUTCOME_VERSION
         && version != TARGET_RECEIPT_VERSION
         && version != LIFECYCLE_VERSION
+        && version != REPLAY_MARKER_VERSION
     {
         return Ok(None);
     }
@@ -1437,14 +1546,17 @@ fn final_bytes(version: u16) -> usize {
     FINAL_BYTES
         + usize::from(matches!(
             version,
-            DRAIN_OUTCOME_VERSION | TARGET_RECEIPT_VERSION | LIFECYCLE_VERSION
+            DRAIN_OUTCOME_VERSION
+                | TARGET_RECEIPT_VERSION
+                | LIFECYCLE_VERSION
+                | REPLAY_MARKER_VERSION
         )) * 8
 }
 
 fn terminal_ring_poll(version: u16, body: &[u8]) -> Result<Option<bool>, String> {
     if !matches!(
         version,
-        DRAIN_OUTCOME_VERSION | TARGET_RECEIPT_VERSION | LIFECYCLE_VERSION
+        DRAIN_OUTCOME_VERSION | TARGET_RECEIPT_VERSION | LIFECYCLE_VERSION | REPLAY_MARKER_VERSION
     ) {
         return Ok(None);
     }
@@ -1486,6 +1598,7 @@ fn frame_kind(value: u16) -> Result<FrameKind, String> {
         3 => Ok(FrameKind::Final),
         4 => Ok(FrameKind::HookReceipt),
         5 => Ok(FrameKind::Lifecycle),
+        6 => Ok(FrameKind::ReplayMarker),
         _ => Err("unknown Landlock CO-RE frame kind".into()),
     }
 }
@@ -1525,6 +1638,103 @@ fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_marker_v7_requires_complete_ordered_loss_free_stream() {
+        let (mut bytes, _) = lifecycle_stream();
+        let mut offset = 0;
+        let mut final_offset = 0;
+        while offset < bytes.len() {
+            let length =
+                u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            bytes[offset + 4..offset + 6].copy_from_slice(&REPLAY_MARKER_VERSION.to_le_bytes());
+            if u16::from_le_bytes(bytes[offset + 6..offset + 8].try_into().unwrap()) == 3 {
+                final_offset = offset;
+                break;
+            }
+            offset += length;
+        }
+        let mut marker = [0u8; 80];
+        for (index, value) in [
+            0x4153_4252u64,
+            1,
+            2,
+            3,
+            4,
+            1,
+            1_230_000_000,
+            1_230_000_000,
+            20,
+        ]
+        .iter()
+        .enumerate()
+        {
+            marker[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        marker[72..76].copy_from_slice(&42u32.to_le_bytes());
+        marker[76..80].copy_from_slice(&42u32.to_le_bytes());
+        let sequence = u64::from_le_bytes(
+            bytes[final_offset + 16..final_offset + 24]
+                .try_into()
+                .unwrap(),
+        );
+        let mut record = frame(6, 0, sequence, 21, &marker);
+        record[4..6].copy_from_slice(&REPLAY_MARKER_VERSION.to_le_bytes());
+        marker[40..48].copy_from_slice(&2u64.to_le_bytes());
+        let mut end = frame(6, 0, sequence + 1, 21, &marker);
+        end[4..6].copy_from_slice(&REPLAY_MARKER_VERSION.to_le_bytes());
+        record.extend(end);
+        bytes[final_offset + 16..final_offset + 24].copy_from_slice(&(sequence + 2).to_le_bytes());
+        bytes.splice(final_offset..final_offset, record);
+        assert_eq!(decode(&bytes).unwrap().replay_markers.len(), 2);
+        assert!(visit(&bytes[..], |_| Ok(())).is_ok());
+        let mut captured = Vec::new();
+        let summary = visit_with_marker_observations(
+            &bytes[..],
+            false,
+            |_| Ok(()),
+            |_| Ok(()),
+            |marker| {
+                captured.push(marker);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(summary.replay_marker_count, 2);
+        let mut invalid = bytes.clone();
+        invalid[final_offset + HEADER_BYTES + 40] = 9;
+        assert!(decode(&invalid).is_err());
+        assert!(visit(&invalid[..], |_| Ok(())).is_err());
+        let mut lossy = bytes.clone();
+        let final_body = final_offset + 2 * (HEADER_BYTES + 80) + HEADER_BYTES;
+        lossy[final_body] = 1;
+        assert!(decode(&lossy).is_err());
+        assert!(visit(&lossy[..], |_| Ok(())).is_err());
+        let mut provisional = Vec::new();
+        assert!(
+            visit_with_marker_observations(
+                &lossy[..],
+                false,
+                |_| Ok(()),
+                |_| Ok(()),
+                |marker| {
+                    provisional.push(marker);
+                    Ok(())
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(provisional.len(), 2);
+        let mut missing = bytes.clone();
+        missing.drain(final_offset + 112..final_offset + 224);
+        let end = final_offset + 112;
+        missing[end + 16..end + 24].copy_from_slice(&(sequence + 1).to_le_bytes());
+        assert!(visit_with_losses(&missing[..], true, |_| Ok(())).is_err());
+        missing[end + HEADER_BYTES] = 1;
+        let summary = visit_with_losses(&missing[..], true, |_| Ok(())).unwrap();
+        assert_eq!(summary.replay_marker_status, "unavailable-recorded-loss");
+    }
     use crate::collectors::adapters::landlock::implementation::classification::UnixOperation;
 
     #[test]

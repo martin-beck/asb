@@ -130,9 +130,9 @@ const PROBE_LOSS_SCOPE_PARTIAL: &str = "Kernel kprobe and kretprobe misses are n
 const PROBE_LOSS_SCOPE_REVIEWED: &str = "Kernel probe misses and callback quiescence are not independently accounted; zero transport losses do not establish complete capture.";
 fn probe_mechanism(version: u16) -> Option<(&'static str, &'static str)> {
     match version {
-        15 | 21 => Some(("sched_prepare_exec", "ordinary-kprobe")),
+        15 | 21 | 25 => Some(("sched_prepare_exec", "ordinary-kprobe")),
         16 | 22 => Some(("begin_new_exec", "kprobe-multi")),
-        18 | 23 => Some(("begin_new_exec", "ordinary-kprobe")),
+        18 | 23 | 26 => Some(("begin_new_exec", "ordinary-kprobe")),
         _ => None,
     }
 }
@@ -186,6 +186,39 @@ pub(crate) fn reviewed_release(release: &str) -> bool {
     release.strip_prefix("7.3.8").is_some_and(|suffix| {
         suffix.is_empty() || suffix.starts_with('-') || suffix.starts_with('+')
     })
+}
+
+fn kernel_qualification(release: Option<&str>) -> String {
+    match release.filter(|release| {
+        !release.is_empty()
+            && release.len() <= 256
+            && release.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+    }) {
+        Some(release) if reviewed_release(release) => format!(
+            "Kernel release {release} matches the reviewed 7.3.8 hook inventory; release matching does not verify the kernel build, runtime attachment, probe losses or complete coverage."
+        ),
+        Some(release) => format!(
+            "Kernel release {release} is not qualified against the 7.3.8 hook inventory; collection attempts available symbols but reports partial observations without qualified hook returns or audit details. Probe misses are not independently counted."
+        ),
+        None => "Kernel release could not be read; inventory qualification is unknown. Attachment and complete coverage are not established.".into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)] // uname initializes utsname on success and the release is NUL-terminated.
+fn kernel_release() -> Option<String> {
+    let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
+    if unsafe { libc::uname(name.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let name = unsafe { name.assume_init() };
+    let release = unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) };
+    release.to_str().ok().map(str::to_owned)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kernel_release() -> Option<String> {
+    None
 }
 
 fn read_apparmor_label(path: &str) -> Result<String, String> {
@@ -513,6 +546,13 @@ fn hooks() -> Result<Vec<String>, String> {
 }
 
 impl CollectorAdapter for AppArmorCollector {
+    fn standalone_qualifications(&self) -> Vec<crate::collectors::StandaloneQualification> {
+        let release = kernel_release();
+        vec![crate::collectors::StandaloneQualification {
+            name: "AppArmor kernel inventory",
+            observation: kernel_qualification(release.as_deref()),
+        }]
+    }
     fn supports_standalone(&self) -> bool {
         true
     }
@@ -593,6 +633,7 @@ impl CollectorAdapter for AppArmorCollector {
         &self,
         tools: Option<&Path>,
         options: &crate::collectors::StandaloneOptions,
+        project: Option<&Path>,
     ) -> Vec<crate::collectors::StandaloneFeature> {
         use crate::collectors::{
             self, StandaloneFeature, StandaloneRemediation, StandaloneSetupAction,
@@ -660,13 +701,9 @@ impl CollectorAdapter for AppArmorCollector {
                 },
                 description: "Helper authorization is checked during collector startup",
                 remediation: Some(StandaloneRemediation {
-                    description: if options.scoped_sudo {
-                        "Ask the host administrator to authorize the exact helper invocation; tracing helpers have privileged access."
-                    } else {
-                        "Automatic selection requires sudo -n true; alternatively select --collector apparmor explicitly and ask the administrator to authorize its exact helper invocation. Tracing helpers have privileged access."
-                    },
+                    description: "Ask the host administrator to authorize the exact helper invocation; tracing helpers have privileged access.",
                     action: None,
-                    advice: Vec::new(),
+                    advice: collectors::scoped_privilege_advice("apparmor", project),
                     observation: None,
                     requires_privilege: true,
                     persistent: true,
@@ -943,7 +980,7 @@ impl CollectorAdapter for AppArmorCollector {
             .values()
             .filter(|status| **status == 1)
             .count();
-        let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23);
+        let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26);
         state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
         if !partial && detail.manifest["audit_events"].as_u64() != Some(state.audit_events) {
             return Err(
@@ -1289,9 +1326,11 @@ impl measurements::Session {
         }
         crate::interruption::check().map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
-        let channel = self.boundary_channels_requested;
+        let channel = self.boundary_channels_requested || self.replay_marker_descriptor.is_some();
         #[cfg(target_os = "linux")]
-        let (mut command, route) = if channel {
+        let (mut command, route) = if self.replay_marker_descriptor.is_some() {
+            self.replay_marker_collector_command("apparmor-core")?
+        } else if channel {
             self.boundary_collector_command("apparmor-core")?
         } else {
             self.collector_command("apparmor-core")?
@@ -1306,6 +1345,10 @@ impl measurements::Session {
             command
                 .arg("--attach-existing")
                 .arg(target.start_time_ticks.to_string());
+        }
+        #[cfg(target_os = "linux")]
+        if self.replay_marker_descriptor.is_some() {
+            command.args(["--replay-marker-fd", "--boundary-stdin"]);
         }
         let captures = [
             crate::evidence::Capture::create(&self.dir.join("apparmor.stdout"))?,
@@ -1337,6 +1380,13 @@ impl measurements::Session {
                 policy,
             )?
         };
+        #[cfg(target_os = "linux")]
+        if let Some(marker) = self.replay_marker_descriptor.as_ref() {
+            use std::os::fd::AsFd;
+            if let Err(error) = collector.producer.channel_send_marker(marker.as_fd()) {
+                return Err(collector.startup_failure(error, self._directory_owner.clone()));
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         let mut collector =
             measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(
@@ -1900,6 +1950,16 @@ mod tests {
         for release in ["7.3.7", "7.3.80", "7.3.8rc1", "", "x7.3.8"] {
             assert!(!reviewed_release(release), "{release}");
         }
+    }
+
+    #[test]
+    fn standalone_kernel_qualification_is_explicit_about_coverage() {
+        assert!(kernel_qualification(Some("7.3.8-custom")).contains("matches the reviewed"));
+        assert!(kernel_qualification(Some("6.8.0")).contains("not qualified"));
+        assert!(kernel_qualification(Some("6.8.0")).contains("Probe misses"));
+        assert!(kernel_qualification(None).contains("unknown"));
+        assert!(kernel_qualification(Some("7.3.8\x1b[31m")).contains("unknown"));
+        assert!(kernel_qualification(Some(&"a".repeat(257))).contains("unknown"));
     }
 
     fn file_audit() -> protocol::Event {

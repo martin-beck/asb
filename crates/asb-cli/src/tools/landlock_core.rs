@@ -31,6 +31,7 @@ const HELPER_SOURCE: &str =
     include_str!("../collectors/adapters/landlock_filesystem_diagnostic/core/landlock_core.c");
 const LIVE_ATTACH_SOURCE: &str = include_str!("../collectors/adapters/live_attach.h");
 const LIVE_THREAD_SOURCE: &str = include_str!("../collectors/adapters/live_thread.bpf.h");
+const REPLAY_MARKER_FD_SOURCE: &str = include_str!("../collectors/adapters/replay_marker_fd.h");
 const BTF_HEADER_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +49,7 @@ fn build_receipt(root: &Path) -> Result<BuildReceipt, String> {
         HELPER_SOURCE,
         LIVE_ATTACH_SOURCE,
         LIVE_THREAD_SOURCE,
+        REPLAY_MARKER_FD_SOURCE,
     ] {
         digest.update((source.len() as u64).to_le_bytes());
         digest.update(source.as_bytes());
@@ -69,6 +71,7 @@ pub(crate) fn require_current_sources(root: &Path) -> Result<(), String> {
         ("landlock_core.c", HELPER_SOURCE),
         ("live_attach.h", LIVE_ATTACH_SOURCE),
         ("live_thread.bpf.h", LIVE_THREAD_SOURCE),
+        ("replay_marker_fd.h", REPLAY_MARKER_FD_SOURCE),
     ] {
         let actual = crate::compare::read_apparmor_evidence(
             &root.join("source"),
@@ -109,6 +112,11 @@ fn install(
     fs::write(root.join("source/live_attach.h"), LIVE_ATTACH_SOURCE).map_err(crate::io_error)?;
     fs::write(root.join("source/live_thread.bpf.h"), LIVE_THREAD_SOURCE)
         .map_err(crate::io_error)?;
+    fs::write(
+        root.join("source/replay_marker_fd.h"),
+        REPLAY_MARKER_FD_SOURCE,
+    )
+    .map_err(crate::io_error)?;
     let owner = ProducerDirectory::open(root)?;
     let mut scope = owner.scope(context);
     let vmlinux = root.join("vmlinux.h");
@@ -186,6 +194,10 @@ fn install(
         ("source/landlock_core.c", "Landlock helper source"),
         ("source/live_attach.h", "shared live-attach source"),
         ("source/live_thread.bpf.h", "shared live-thread BPF source"),
+        (
+            "source/replay_marker_fd.h",
+            "replay marker descriptor source",
+        ),
         ("vmlinux.h", "Landlock kernel header"),
         ("landlock_core.bpf.o", "Landlock BPF object"),
     ] {
@@ -305,6 +317,11 @@ mod tests {
         fs::write(
             root.join("source/live_thread.bpf.h"),
             super::LIVE_THREAD_SOURCE,
+        )
+        .unwrap();
+        fs::write(
+            root.join("source/replay_marker_fd.h"),
+            super::REPLAY_MARKER_FD_SOURCE,
         )
         .unwrap();
         let receipt = super::build_receipt(&root).unwrap();

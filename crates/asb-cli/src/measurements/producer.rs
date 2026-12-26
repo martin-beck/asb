@@ -134,6 +134,8 @@ pub(crate) struct Producer {
     completion: Option<Completion>,
     #[cfg(target_os = "linux")]
     channel: Option<OwnedChannel>,
+    #[cfg(target_os = "linux")]
+    retain_marker_channel: bool,
 }
 enum Active {
     #[cfg(target_os = "linux")]
@@ -149,6 +151,8 @@ impl Producer {
             completion: None,
             #[cfg(target_os = "linux")]
             channel: None,
+            #[cfg(target_os = "linux")]
+            retain_marker_channel: false,
         }
     }
     pub fn spawn_with_dependency(
@@ -292,6 +296,7 @@ impl Producer {
                 })),
                 completion: None,
                 channel,
+                retain_marker_channel: false,
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -358,6 +363,42 @@ impl Producer {
     pub(crate) fn channel_poll_fd(&mut self) -> Result<std::os::fd::RawFd, String> {
         self.channel_available()?;
         Ok(self.channel.as_ref().expect("checked channel").raw_fd())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)] // Marker startup remains opt-in until integration is qualified.
+    pub(crate) fn channel_send_marker(
+        &mut self,
+        marker: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match self.channel_available() {
+                Ok(()) => break,
+                Err(error)
+                    if error == "collector principal admission is pending"
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let result = self
+            .channel
+            .as_mut()
+            .expect("checked channel")
+            .send_marker(marker);
+        if self.channel_available().is_err() {
+            self.channel.take();
+            return Err("collector marker handoff outcome is ambiguous; channel closed".into());
+        }
+        result.map_err(|error| {
+            self.channel.take();
+            format!("collector marker handoff failed; channel closed: {error}")
+        })?;
+        self.retain_marker_channel = true;
+        Ok(())
     }
 
     /// Nonblocking transport only; receipt does not prove event ordering or turn ownership.
@@ -430,7 +471,9 @@ impl Producer {
     }
     pub fn stop(&mut self) -> Completion {
         #[cfg(target_os = "linux")]
-        self.channel.take();
+        if !self.retain_marker_channel {
+            self.channel.take();
+        }
         self.stop_before(Instant::now() + self.stop_budget())
     }
     pub fn request_stop(&self) {
@@ -471,7 +514,9 @@ impl Producer {
         owner: Option<Arc<crate::output_lock::OutputLock>>,
     ) -> Completion {
         #[cfg(target_os = "linux")]
-        self.channel.take();
+        if !self.retain_marker_channel {
+            self.channel.take();
+        }
         if let Some(completion) = &self.completion {
             if let (Some(receipt), Some(owner)) = (&completion.custody_receipt, owner) {
                 super::retain_owner_until_custody(Arc::clone(receipt), Some(owner));
@@ -504,6 +549,8 @@ impl Producer {
                 "collector ownership already transferred; settlement unconfirmed",
             ),
         };
+        #[cfg(target_os = "linux")]
+        self.channel.take();
         self.completion = Some(completion.clone());
         completion
     }
@@ -518,6 +565,8 @@ impl Producer {
             completion: Some(completion),
             #[cfg(target_os = "linux")]
             channel: None,
+            #[cfg(target_os = "linux")]
+            retain_marker_channel: false,
         }
     }
     #[cfg(any(test, target_os = "linux"))]
@@ -1677,6 +1726,7 @@ pub(super) mod tests {
             active: Some(Active::Process(process)),
             completion: None,
             channel: None,
+            retain_marker_channel: false,
         };
         assert_eq!(producer.stop_budget(), Duration::from_secs(330));
     }

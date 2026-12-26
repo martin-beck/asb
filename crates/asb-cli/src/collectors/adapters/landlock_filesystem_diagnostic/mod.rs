@@ -338,6 +338,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         &self,
         tools: Option<&Path>,
         options: &crate::collectors::StandaloneOptions,
+        project: Option<&Path>,
     ) -> Vec<crate::collectors::StandaloneFeature> {
         use crate::collectors::{
             self, StandaloneFeature, StandaloneRemediation, StandaloneSetupAction,
@@ -405,13 +406,9 @@ impl CollectorAdapter for LandlockCoreCollector {
                 },
                 description: "Helper authorization is checked during collector startup",
                 remediation: Some(StandaloneRemediation {
-                    description: if options.scoped_sudo {
-                        "Ask the host administrator to authorize the exact helper invocation; tracing helpers have privileged access."
-                    } else {
-                        "Automatic selection requires sudo -n true; alternatively select --collector landlock explicitly and ask the administrator to authorize its exact helper invocation. Tracing helpers have privileged access."
-                    },
+                    description: "Ask the host administrator to authorize the exact helper invocation; tracing helpers have privileged access.",
                     action: None,
-                    advice: Vec::new(),
+                    advice: collectors::scoped_privilege_advice("landlock", project),
                     observation: None,
                     requires_privilege: true,
                     persistent: true,
@@ -1271,9 +1268,11 @@ impl measurements::Session {
         }
         crate::interruption::check().map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
-        let channel = self.boundary_channels_requested;
+        let channel = self.boundary_channels_requested || self.replay_marker_descriptor.is_some();
         #[cfg(target_os = "linux")]
-        let (mut command, route) = if channel {
+        let (mut command, route) = if self.replay_marker_descriptor.is_some() {
+            self.replay_marker_collector_command("landlock-core")?
+        } else if channel {
             self.boundary_collector_command("landlock-core")?
         } else {
             self.collector_command("landlock-core")?
@@ -1285,6 +1284,10 @@ impl measurements::Session {
             command
                 .arg("--attach-existing")
                 .arg(target.start_time_ticks.to_string());
+        }
+        #[cfg(target_os = "linux")]
+        if self.replay_marker_descriptor.is_some() {
+            command.args(["--replay-marker-fd", "--boundary-stdin"]);
         }
         let captures = [
             crate::evidence::Capture::create(&self.dir.join("landlock.stdout"))?,
@@ -1311,6 +1314,13 @@ impl measurements::Session {
                 std::time::Duration::from_secs(15),
             )?
         };
+        #[cfg(target_os = "linux")]
+        if let Some(marker) = self.replay_marker_descriptor.as_ref() {
+            use std::os::fd::AsFd;
+            if let Err(error) = collector.producer.channel_send_marker(marker.as_fd()) {
+                return Err(collector.startup_failure(error, self._directory_owner.clone()));
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         let mut collector = measurements::Collector::spawn_with_startup_timeout(
             CORE_ADAPTER.id(),

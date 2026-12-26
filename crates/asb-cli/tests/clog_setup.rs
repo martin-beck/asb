@@ -61,6 +61,243 @@ fn preview_and_missing_consent_do_not_install() {
 }
 
 #[test]
+fn scoped_privilege_advice_is_collector_specific_and_not_applied() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = project();
+    let other = project();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let bin = root.join("sentinels");
+    fs::create_dir(&bin).unwrap();
+    for executable in ["clog", "sh", "mktemp"] {
+        let sentinel = bin.join(executable);
+        fs::write(
+            &sentinel,
+            "#!/bin/sh\nprintf invoked >> \"$CLOG_SENTINEL\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for collector in ["apparmor", "landlock"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_clog"))
+            .current_dir(&other)
+            .env("PATH", &bin)
+            .args([
+                "setup",
+                "--project-dir",
+                root.to_str().unwrap(),
+                "--collector",
+                collector,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let feature = value["collectors"][0]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|feature| feature["name"].as_str().unwrap().ends_with("privilege"))
+            .unwrap();
+        let advice = &feature["remediation"]["advice"][0];
+        let args: Vec<&str> = advice["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert_eq!(args[0], "sh");
+        assert_eq!(args[4], root.to_str().unwrap());
+        assert_eq!(args[5], collector);
+        assert_eq!(advice["requires_privilege"], true);
+        assert_eq!(advice["persistent"], true);
+        assert!(
+            advice["description"]
+                .as_str()
+                .unwrap()
+                .contains("not authorization for run")
+        );
+        let result = Command::new(env!("CARGO_BIN_EXE_clog"))
+            .current_dir(&other)
+            .env("PATH", &bin)
+            .env("CLOG_SENTINEL", root.join("advice-executed"))
+            .args([
+                "setup",
+                "--project-dir",
+                root.to_str().unwrap(),
+                "--collector",
+                collector,
+                "--apply",
+                "--yes",
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(!root.join("advice-executed").exists());
+
+        let command = Command::new("/bin/sh")
+            .current_dir(&other)
+            .env("CLOG_PROBE_PARENT", &other)
+            .env(
+                "PATH",
+                format!(
+                    "{}:/usr/bin:/bin",
+                    env!("CARGO_BIN_EXE_clog").rsplit_once('/').unwrap().0
+                ),
+            )
+            .args(&args[1..])
+            .output()
+            .unwrap();
+        if !command.status.success()
+            && String::from_utf8_lossy(&command.stderr).contains("unsafe probe output ancestor /")
+        {
+            let text = String::from_utf8_lossy(&command.stdout);
+            let parent = text
+                .lines()
+                .find_map(|line| line.strip_prefix("Probe temporary directory: "))
+                .unwrap();
+            fs::remove_dir_all(parent).unwrap();
+            continue;
+        }
+        assert!(
+            command.status.success(),
+            "{}",
+            String::from_utf8_lossy(&command.stderr)
+        );
+        let text = String::from_utf8_lossy(&command.stdout);
+        assert!(text.contains(&format!(
+            "Probe temporary directory: {}/clog-probe.",
+            other.display()
+        )));
+        assert!(
+            text.contains(&format!("{collector} attachment probe: not_attempted")),
+            "{text}"
+        );
+        let capture = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Probe evidence retained in "))
+            .unwrap();
+        let capture = Path::new(capture);
+        assert_eq!(
+            fs::metadata(capture.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        fs::remove_dir_all(capture.parent().unwrap()).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(other).unwrap();
+}
+
+#[test]
+fn apparmor_check_includes_kernel_qualification_without_changing_readiness() {
+    let root = project();
+    let output = clog(&root, &["check", "--collector", "apparmor", "--json"]);
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let collector = &value["collectors"][0];
+    assert_eq!(collector["id"], "apparmor");
+    assert_eq!(collector["readiness"], "unavailable");
+    let qualification = &collector["qualifications"][0];
+    assert_eq!(qualification["name"], "AppArmor kernel inventory");
+    assert!(
+        qualification["observation"]
+            .as_str()
+            .unwrap()
+            .starts_with("Kernel release")
+    );
+    let setup = clog(&root, &["setup", "--collector", "apparmor", "--json"]);
+    let setup: serde_json::Value = serde_json::from_slice(&setup.stdout).unwrap();
+    assert_eq!(
+        setup["collectors"][0]["qualifications"],
+        collector["qualifications"]
+    );
+    assert_eq!(setup["collectors"][0]["readiness"], collector["readiness"]);
+    let text = clog(&root, &["check", "--collector", "apparmor"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("AppArmor kernel inventory"));
+    let landlock = clog(&root, &["check", "--collector", "landlock", "--json"]);
+    let landlock: serde_json::Value = serde_json::from_slice(&landlock.stdout).unwrap();
+    assert!(landlock["collectors"][0].get("qualifications").is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn check_reports_live_attach_prerequisite_as_unprobed() {
+    let root = project();
+    let output = clog(&root, &["check", "--json"]);
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["schema_version"], 3);
+    let feature = value["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|feature| feature["name"] == "Live attach pidfd")
+        .unwrap();
+    assert_eq!(feature["supported"], true);
+    assert!(feature["available"].is_null());
+    assert!(
+        feature["description"]
+            .as_str()
+            .unwrap()
+            .contains("process descriptor")
+    );
+    assert!(
+        feature["observation"]
+            .as_str()
+            .unwrap()
+            .contains("Not probed by check")
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn automatic_check_does_not_infer_helper_authorization_from_broad_sudo() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = project();
+    let bin = root.join("sentinels");
+    fs::create_dir(&bin).unwrap();
+    let sudo = bin.join("sudo");
+    fs::write(
+        &sudo,
+        "#!/bin/sh\nprintf invoked >> \"$CLOG_SENTINEL\"\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(sudo, fs::Permissions::from_mode(0o700)).unwrap();
+    let sentinel = root.join("sudo-invoked");
+    let output = Command::new(env!("CARGO_BIN_EXE_clog"))
+        .current_dir(&root)
+        .env("PATH", &bin)
+        .env("CLOG_SENTINEL", &sentinel)
+        .args(["check", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for collector in ["apparmor", "landlock"] {
+        let report = value["collectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|report| report["id"] == collector)
+            .unwrap();
+        let privilege = report["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|feature| feature["name"].as_str().unwrap().ends_with("privilege"))
+            .unwrap();
+        assert_eq!(privilege["status"], "unknown");
+        assert!(privilege["available"].is_null());
+    }
+    assert!(!sentinel.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn failed_selected_install_reports_partial_state_and_preserves_other_collector() {
     let root = project();
     let result = clog(

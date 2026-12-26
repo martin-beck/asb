@@ -34,6 +34,7 @@ const BPF_SOURCE: &str = include_str!("../collectors/adapters/apparmor/core/appa
 const HELPER_SOURCE: &str = include_str!("../collectors/adapters/apparmor/core/apparmor_core.c");
 const LIVE_ATTACH_SOURCE: &str = include_str!("../collectors/adapters/live_attach.h");
 const LIVE_THREAD_SOURCE: &str = include_str!("../collectors/adapters/live_thread.bpf.h");
+const REPLAY_MARKER_FD_SOURCE: &str = include_str!("../collectors/adapters/replay_marker_fd.h");
 const PROFILE: &str =
     include_str!("../collectors/adapters/apparmor/core/asb-observe-complain.profile");
 const BTF_HEADER_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
@@ -56,6 +57,7 @@ fn source_digest(header: &str) -> String {
         HELPER_SOURCE,
         LIVE_ATTACH_SOURCE,
         LIVE_THREAD_SOURCE,
+        REPLAY_MARKER_FD_SOURCE,
         INVENTORY,
         header,
     ] {
@@ -119,6 +121,7 @@ pub(crate) fn require_current_sources(root: &Path) -> Result<(), String> {
         ("source/apparmor_core.c", HELPER_SOURCE),
         ("source/live_attach.h", LIVE_ATTACH_SOURCE),
         ("source/live_thread.bpf.h", LIVE_THREAD_SOURCE),
+        ("source/replay_marker_fd.h", REPLAY_MARKER_FD_SOURCE),
         ("apparmor_hooks.h", expected_header.as_str()),
     ] {
         let path = Path::new(name);
@@ -246,6 +249,11 @@ fn install(
     fs::write(root.join("source/live_attach.h"), LIVE_ATTACH_SOURCE).map_err(crate::io_error)?;
     fs::write(root.join("source/live_thread.bpf.h"), LIVE_THREAD_SOURCE)
         .map_err(crate::io_error)?;
+    fs::write(
+        root.join("source/replay_marker_fd.h"),
+        REPLAY_MARKER_FD_SOURCE,
+    )
+    .map_err(crate::io_error)?;
     fs::write(root.join("apparmor_hooks.h"), header).map_err(crate::io_error)?;
     let owner = ProducerDirectory::open(root)?;
     let mut scope = owner.scope(context);
@@ -348,6 +356,10 @@ fn install(
         ("source/apparmor_core.c", "AppArmor helper source"),
         ("source/live_attach.h", "shared live-attach source"),
         ("source/live_thread.bpf.h", "shared live-thread BPF source"),
+        (
+            "source/replay_marker_fd.h",
+            "replay marker descriptor source",
+        ),
         ("apparmor_hooks.h", "AppArmor hook header"),
         ("asb-observe-complain.profile", "AppArmor profile"),
         ("vmlinux.h", "AppArmor kernel header"),
@@ -398,6 +410,11 @@ mod tests {
         fs::write(root.join("source/apparmor_core.c"), HELPER_SOURCE).unwrap();
         fs::write(root.join("source/live_attach.h"), LIVE_ATTACH_SOURCE).unwrap();
         fs::write(root.join("source/live_thread.bpf.h"), LIVE_THREAD_SOURCE).unwrap();
+        fs::write(
+            root.join("source/replay_marker_fd.h"),
+            REPLAY_MARKER_FD_SOURCE,
+        )
+        .unwrap();
         fs::write(
             root.join("apparmor_hooks.h"),
             hook_header(INVENTORY).unwrap(),

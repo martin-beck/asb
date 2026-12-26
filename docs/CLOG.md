@@ -25,7 +25,8 @@ skipped. A successful selection writes `collector-selection.json` in the output
 root, with the selected collectors and prerequisite observations for all
 standalone collectors. The receipt is written before collector startup and does
 not prove attachment, complete coverage, or absence of event loss; startup may
-still fail. Explicitly selected collectors remain required.
+still fail. Automatically selected and explicitly selected collectors are
+required at startup; authorization failures are not silently skipped.
 If writing the receipt fails, the new output directory and a partial receipt
 may remain and collection does not start.
 
@@ -96,14 +97,28 @@ unavailable prerequisites, unsupported probes and failures. Probe success is
 not proof of complete coverage or absence of event loss. Like ordinary checks,
 the command reports diagnostics successfully even when a collector is not ready;
 inspect the result fields. The probe tests the helper's configured sudo route
-directly. With explicit collector selection, privilege is unknown until collector
+directly. With automatic or explicit collector selection, privilege is unknown until collector
 startup; `run` and `attach` can fail even when basic prerequisites are present.
-JSON schema version 2 reports `readiness` as `ready`, `unavailable`, or
+JSON schema version 3 reports `readiness` as `ready`, `unavailable`, or
 `unknown`, and each feature has a corresponding `status`. The `ready` and
 `available` fields are null when unknown. Probe results apply only to the
 specific probe invocation and do not establish authorization for other modes.
+The application-level `Live attach pidfd` row is unknown on Linux because
+`check` does not test target process descriptors. `attach` checks the actual
+requested roots. A failure may require inspecting kernel support and seccomp
+or host security policy; changing a kernel may require a reboot. In the
+application feature list, `available` is null when this result is unknown;
+this nullable application feature is the schema change from version 2.
 After any probe failure, later probes are not attempted because cleanup may be
 unconfirmed; inspect or retry them individually.
+When helper authorization is unknown, collector-owned advice shows a
+selected-collector probe command for the
+resolved project. It creates a private temporary directory and retains the
+diagnostic captures there. If `/tmp` is unsuitable as a trusted probe
+ancestor, set `CLOG_PROBE_PARENT` to another suitable absolute directory before
+running the command. Inspect the reported probe status: the command
+tests only the probe invocation, not every possible run or attach argument or
+AppArmor complain mode.
 
 For administrator-managed, read-only helper installations, the installer lock
 files beside the collector directories must already exist and be readable by
@@ -143,6 +158,19 @@ leaders and Linux pidfds are required. Processes may keep running after an inter
 last requested root exits. Collector failure stops capture early and is reported
 as an error with the retained evidence path. Recorded integrity losses produce
 a nonzero exit status, even when incomplete reports can be retained.
+For an AppArmor lifecycle-gap failure, preserve the affected root's
+`measurements/apparmor.stdout`, `apparmor.stderr`, and
+any `apparmor-analysis.json`. When analysis and the final receipt were processed
+successfully, the fourth value of `coverage.transport_losses` counts lifecycle
+gaps. In stderr, `bpf_lifecycle_gaps` reports gaps observed by the BPF program;
+individual `residual_task` records identify task slots that could not be confirmed live at
+shutdown, though a failed map lookup may leave identity fields unavailable.
+These best-effort diagnostics can be incomplete, suppressed, or missing; an
+absent line does not establish a zero count. A task absent from `/proc` at
+shutdown does not distinguish a missed exit observation from a shutdown race,
+and a zero BPF count does not prove complete tracking.
+Inspect the retained capture and retry with a fresh output directory if useful;
+do not treat a later successful capture as repairing the earlier one.
 Clog requests all root sessions to stop before processing reports; individual
 collectors stop asynchronously, so this is not an exact shared capture cutoff.
 The common stop-request time is recorded in each `attach-session.json`;
@@ -162,6 +190,9 @@ the separately installed and loaded `asb-observe-complain` profile. That can
 weaken confinement; use an isolated disposable environment and follow
 `APPARMOR_ANALYSIS.md`.
 
+`clog check` and `clog setup` include an AppArmor kernel-inventory
+qualification without changing collector readiness. The reported release is a
+compatibility hint, not proof of kernel build identity or probe coverage.
 Linux 7.3.8 has a reviewed hook inventory and audit decoder. On other kernels,
 the helper attempts the available symbols from that inventory and reports the
 attachment status of each one. Such captures are partial: the inventory and
@@ -177,16 +208,42 @@ prove that it can load or attach. Kernels missing required BPF, BTF, attach-cook
 may not support the helper at all. Both collectors need kernel BTF and noninteractive
 privilege for their helpers. `clog check` reports the first missing prerequisite
 in its collector summary as well as independent host prerequisite rows and
-enablement advice supplied by each collector. When collectors are selected
-explicitly, standalone Clog invokes each helper through noninteractive sudo and
-checks the actual invocation at startup; helper-scoped sudo policies can work
-without authorizing `sudo -n true`. Automatic collector selection still uses
-the existing `sudo -n true` prerequisite, so select authorized collectors with
-`--collector` when using a scoped policy. Such
-helpers have significant tracing privileges and their arguments and executable
+enablement advice supplied by each collector. Standalone Clog invokes each
+selected helper through noninteractive sudo and checks the actual invocation at
+startup; helper-scoped sudo policies can work without authorizing `sudo -n true`.
+Automatic selection considers basic prerequisites, not authorization. If a
+selected helper cannot start, capture fails; for `run`, the workload remains
+gated. Select collectors explicitly when only some helpers are authorized. Such
+authorization for tracing does not imply authorization for AppArmor's separate
+`--check-profile` invocation, which is also required for `--apparmor-complain`.
+Helpers have significant tracing privileges and their arguments and executable
 ownership must be assessed by the host administrator. A sudo-free
 root/capability route is not yet supported. Check results do not prove that the
 helper's actual argument-bearing invocation is authorized.
+
+The optional replay-marker observer invokes each helper directly using the same
+helper-scoped sudo policy, and transfers its private control socket through
+standard input. Sudo policies that proxy standard input for I/O logging may
+prevent Unix descriptor transfer; in that case marker observation is unavailable
+and reports the startup error. The observer remains unqualified and does not
+establish complete or causal attribution.
+
+Landlock observations describe uses of interfaces that may be restricted by
+Landlock; they do not establish that the process is enrolled in a Landlock
+policy or that Landlock allowed or denied an operation. The collector attempts
+the available implementation hooks and records their individual attachment
+states in `landlock-analysis.json`. When certain direct hooks are unavailable,
+it can use generic security-dispatcher probes for capability, capability-set,
+mmap-address and memory-accounting observations. These fallbacks are identified
+in the coverage receipt and do not make an unavailable direct hook complete;
+their results can combine effects from multiple security modules. The memory
+fallback also includes kernel allocation accounting. A limited namespace-copy
+fallback can record requests when its direct hook is unavailable, but does not
+cover all namespace operations or establish a Landlock decision. A zero
+transport-loss count does not establish coverage of unavailable hooks. Current
+Landlock captures are `observed-incomplete` because callback quiescence at
+shutdown is unproven; they cannot support a claim that no other relevant events
+occurred.
 
 Clog waits for the principal and its descendants to finish. It writes one HTML
 report per collector, grouping events by PID and kernel process-leader start
@@ -210,7 +267,9 @@ is created with owner-only permissions.
 The reports describe captured observations, not complete policy decisions,
 syscall outcomes, or proof that no other events occurred. In particular,
 collector shutdown does not prove a callback-quiescence boundary. Each report
-includes its collector's coverage and qualification details. Collector streams
+includes its collector's coverage and qualification details. AppArmor and
+Landlock detach the fork observer before the exit observer, narrowing one
+shutdown race without proving that callbacks have settled. Collector streams
 are bounded; quota, integrity, or processing failures retain raw evidence and
 cause a nonzero exit. If natural completion fails or the workload is interrupted,
 the run also writes `execution-incomplete.json` and marks any generated HTML as
@@ -229,8 +288,10 @@ ASB_APPARMOR_CAPTURE_MIB=1 python3 scripts/test_clog_e2e.py \
 ```
 
 Use `--collector apparmor` or `--collector landlock` to require only those
-collectors. On an isolated guest with the complain profile installed, repeat
-with `--apparmor-complain` and a different output directory to compare modes.
+collectors. Use `--automatic` to test automatic selection while requiring both
+collectors in the resulting receipt. On an isolated guest with the complain
+profile installed, repeat with `--apparmor-complain` and a different output
+directory to compare modes.
 Hook calls are eBPF observations, but exact counts can differ across executions;
 profile-dependent decisions, audit records, and workload behavior can also
 differ. Matching counts do not establish equivalent policy or full coverage.
