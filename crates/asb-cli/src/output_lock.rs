@@ -77,20 +77,31 @@ impl OutputLock {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(failure(error)),
         }
-        let mut options = OpenOptions::new();
-        options
-            .create(create)
-            .read(true)
-            .write(true)
-            .truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let file = options.open(path).map_err(failure)?;
+        let open = |read_only: bool| {
+            let mut options = OpenOptions::new();
+            options.read(true);
+            if !read_only {
+                options.create(create).write(true).truncate(false);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            options.open(path)
+        };
+        let file = match open(false) {
+            Err(error)
+                if shared
+                    && (error.kind() == std::io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(libc::EROFS)) =>
+            {
+                open(true).map_err(failure)?
+            }
+            result => result.map_err(failure)?,
+        };
         if !file.metadata().map_err(failure)?.is_file() {
             return Err(format!(
                 "output lock {} is not a regular file",
@@ -132,5 +143,60 @@ impl OutputLock {
         self.file
             .try_clone()
             .expect("clone locked fixture descriptor")
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::OutputLock;
+    use std::fs;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::time::Duration;
+
+    #[test]
+    fn shared_readonly_lock_coordinates_with_installer_and_rejects_symlink() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-read-lock-").unwrap();
+        let path = root.join("lock");
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let reader = OpenOptions::new().read(true).open(&path).unwrap();
+        let writer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        reader.try_lock_shared().unwrap();
+        assert!(matches!(
+            writer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        reader.unlock().unwrap();
+        writer.try_lock().unwrap();
+        assert!(matches!(
+            reader.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(matches!(
+            OutputLock::acquire_shared_for(&path, "busy", Duration::ZERO),
+            Err(error) if error.contains("busy")
+        ));
+        writer.unlock().unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let first = OutputLock::acquire_shared_for(&path, "busy", Duration::ZERO).unwrap();
+        let second = OutputLock::acquire_shared_for(&path, "busy", Duration::ZERO).unwrap();
+        assert!(matches!(
+            writer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(first);
+        drop(second);
+        symlink(&path, root.join("link")).unwrap();
+        assert!(
+            OutputLock::acquire_shared_for(&root.join("link"), "busy", Duration::ZERO).is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }
