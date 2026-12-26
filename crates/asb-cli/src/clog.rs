@@ -1705,6 +1705,154 @@ fn actor(event: &serde_json::Value) -> Option<(u64, u64)> {
 // Every protocol frame occupies at least 32 bytes, and event IDs are frame
 // sequence numbers. Keep the index bounded even if an adapter is changed.
 const MAX_STANDALONE_SEQUENCE: u64 = crate::measurements::MAX_PRODUCER_STREAM_BYTES / 32;
+const INLINE_REPORT_EVENTS: u64 = 10_000;
+const REPORT_PAGE_EVENTS: u64 = 512;
+const REPORT_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct ReportLimits {
+    inline_events: u64,
+    page_events: u64,
+    page_bytes: usize,
+}
+
+impl Default for ReportLimits {
+    fn default() -> Self {
+        Self {
+            inline_events: INLINE_REPORT_EVENTS,
+            page_events: REPORT_PAGE_EVENTS,
+            page_bytes: REPORT_PAGE_BYTES,
+        }
+    }
+}
+
+struct ReportPages {
+    directory: fs::File,
+    name: String,
+    staging_name: String,
+}
+
+impl ReportPages {
+    #[cfg(target_os = "linux")]
+    fn new(output: &Path, collector: &str) -> Result<Self, String> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+        let name = format!("{collector}-report");
+        let staging_name = format!(".{collector}-report.pending");
+        let path = output.join(&staging_name);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|error| format!("cannot create report pages {}: {error}", path.display()))?;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|error| format!("cannot open report pages {}: {error}", path.display()))?;
+        let metadata = directory.metadata().map_err(|error| error.to_string())?;
+        if metadata.mode() & 0o077 != 0 {
+            return Err("report page directory is not private".into());
+        }
+        Ok(Self {
+            directory,
+            name,
+            staging_name,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn new(_: &Path, _: &str) -> Result<Self, String> {
+        Err("paged standalone reports require Linux".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn create(&self, name: &str) -> Result<fs::File, String> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let name = std::ffi::CString::new(name).map_err(|error| error.to_string())?;
+        let fd = unsafe {
+            libc::openat(
+                self.directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "cannot create report page: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn create(&self, _: &str) -> Result<fs::File, String> {
+        Err("paged standalone reports require Linux".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_path(&self, output: &Path) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let pinned = self
+            .directory
+            .metadata()
+            .map_err(|error| error.to_string())?;
+        let current = fs::symlink_metadata(output.join(&self.staging_name))
+            .map_err(|error| error.to_string())?;
+        if !current.is_dir() || (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return Err("report page directory was replaced; index not published".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn verify_path(&self, _: &Path) -> Result<(), String> {
+        Err("paged standalone reports require Linux".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn publish(&self, output: &Path) -> Result<(), String> {
+        use std::os::unix::ffi::OsStrExt;
+        let source = std::ffi::CString::new(output.join(&self.staging_name).as_os_str().as_bytes())
+            .map_err(|error| error.to_string())?;
+        let destination = std::ffi::CString::new(output.join(&self.name).as_os_str().as_bytes())
+            .map_err(|error| error.to_string())?;
+        self.verify_path(output)?;
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result != 0 {
+            return Err(format!(
+                "cannot publish report directory; incomplete pages remain in {}: {}",
+                output.join(&self.staging_name).display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn publish(&self, _: &Path) -> Result<(), String> {
+        Err("paged standalone reports require Linux".into())
+    }
+
+    fn write_index(&self, mut report: impl Read) -> Result<(), String> {
+        let mut index = self.create("index.html")?;
+        std::io::copy(&mut report, &mut index).map_err(|error| {
+            format!("cannot write report index; incomplete output retained: {error}")
+        })?;
+        index.flush().map_err(|error| error.to_string())
+    }
+}
 
 fn anonymous_report_scratch(path: PathBuf) -> Result<fs::File, String> {
     let file = OpenOptions::new()
@@ -1754,6 +1902,47 @@ fn render_report_inner(
     incomplete_reason: Option<&str>,
     after_sort: impl FnOnce(&Path, &mut fs::File) -> Result<(), String>,
 ) -> Result<(), String> {
+    render_report_with_limits(
+        measurements,
+        output,
+        collector,
+        incomplete_reason,
+        ReportLimits::default(),
+        after_sort,
+    )
+}
+
+fn render_report_with_limits(
+    measurements: &Path,
+    output: &Path,
+    collector: &str,
+    incomplete_reason: Option<&str>,
+    limits: ReportLimits,
+    after_sort: impl FnOnce(&Path, &mut fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    if limits.page_events == 0 || limits.page_bytes == 0 {
+        return Err("report page limits must be positive".into());
+    }
+    for existing in [
+        output.join(format!("{collector}.html")),
+        output.join(format!("{collector}-report")),
+    ] {
+        match fs::symlink_metadata(&existing) {
+            Ok(_) => {
+                return Err(format!(
+                    "report destination already exists: {}",
+                    existing.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect report destination {}: {error}",
+                    existing.display()
+                ));
+            }
+        }
+    }
     let adapter = crate::collectors::find(collector)
         .ok_or_else(|| format!("unsupported standalone collector: {collector}"))?;
     let text = crate::compare::read_collector_evidence(
@@ -1818,6 +2007,11 @@ fn render_report_inner(
         Ok(())
     })?;
     spool.flush().map_err(|error| error.to_string())?;
+    let pages = if verified_events > limits.inline_events {
+        Some(ReportPages::new(output, collector)?)
+    } else {
+        None
+    };
     let mut unsorted_file = spool.into_inner().map_err(|error| error.to_string())?;
     unsorted_file.rewind().map_err(|error| error.to_string())?;
     let sorted_file = anonymous_report_scratch(sorted.clone())?;
@@ -1835,7 +2029,7 @@ fn render_report_inner(
     }
     after_sort(&sorted, &mut sorted_reader)?;
     let path = output.join(format!("{collector}.html"));
-    let file = anonymous_report_scratch(output.join(format!(".{collector}-report.pending")))?;
+    let file = anonymous_report_scratch(output.join(format!(".{collector}-index.scratch")))?;
     let mut file = BufWriter::new(file);
     let coverage =
         serde_json::to_string_pretty(&analysis["coverage"]).map_err(|error| error.to_string())?;
@@ -1866,8 +2060,12 @@ fn render_report_inner(
         .map_err(|error| error.to_string())?;
     }
     write!(file, "<p>Captured events only. Shutdown completeness is unproven; observations do not establish policy decisions or syscall outcomes.</p><h2>Coverage: recorded, not independently verified</h2><p>Analysis status: {}</p><pre>{}</pre>", crate::compare::escape(status), crate::compare::escape(&coverage)).map_err(|error| error.to_string())?;
+    if pages.is_some() {
+        write!(file, "<p>Large capture: events are split into linked chronological pages for each process generation.</p>").map_err(|error| error.to_string())?;
+    }
     sorted_reader.rewind().map_err(|error| error.to_string())?;
     let mut lines = BufReader::new(sorted_reader).lines();
+    let mut page_sequence = 0u64;
     for (process, count) in counts {
         let (pid, start) = process;
         let label = format!("Process {pid}, start boottime {start} ns");
@@ -1886,7 +2084,16 @@ fn render_report_inner(
             write!(file, "<li>{}: {count}</li>", crate::compare::escape(&name))
                 .map_err(|error| error.to_string())?;
         }
-        write!(file, "</ul><div class=\"table-wrap\"><table><thead><tr><th>Entry time (kernel ns)</th><th>Event</th><th>Class</th><th>Details</th></tr></thead><tbody>").map_err(|error| error.to_string())?;
+        write!(file, "</ul>").map_err(|error| error.to_string())?;
+        if pages.is_none() {
+            write!(file, "<div class=\"table-wrap\"><table><thead><tr><th>Entry time (kernel ns)</th><th>Event</th><th>Class</th><th>Details</th></tr></thead><tbody>").map_err(|error| error.to_string())?;
+        }
+        let mut page: Option<BufWriter<fs::File>> = None;
+        let mut page_events = 0u64;
+        let mut page_bytes = 0usize;
+        let mut process_page = 0u64;
+        let mut page_first_time = 0u64;
+        let mut page_last_time = 0u64;
         for _ in 0..count.events {
             let line = lines
                 .next()
@@ -1931,20 +2138,88 @@ fn render_report_inner(
             if actor(&event) != Some(process) {
                 return Err("sorted event process identity mismatch".into());
             }
-            let detail = serde_json::to_string(&event).map_err(|error| error.to_string())?;
             let (kind, class) = adapter.standalone_labels(&event);
-            write!(
-                file,
+            let row = format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td><pre>{}</pre></td></tr>",
                 event["entry_kernel_ns"],
                 crate::compare::escape(kind),
                 crate::compare::escape(class),
-                crate::compare::escape(&detail)
-            )
-            .map_err(|error| error.to_string())?;
+                crate::compare::escape(encoded)
+            );
+            if let Some(pages) = &pages {
+                if row.len() > limits.page_bytes {
+                    return Err(
+                        "single report event exceeds the page byte bound; raw evidence retained"
+                            .into(),
+                    );
+                }
+                if page.is_some()
+                    && (page_events == limits.page_events
+                        || page_bytes + row.len() > limits.page_bytes)
+                {
+                    let mut finished = page.take().expect("page is open");
+                    write!(finished, "</tbody></table></div><p><a href=\"page-{:08}.html\">Next page</a></p></main></body></html>", page_sequence + 1).map_err(|error| error.to_string())?;
+                    finished.flush().map_err(|error| error.to_string())?;
+                    write!(file, "<a href=\"page-{page_sequence:08}.html\">Page {process_page}</a> ({page_first_time}-{page_last_time} ns) ").map_err(|error| error.to_string())?;
+                }
+                if page.is_none() {
+                    page_sequence = page_sequence
+                        .checked_add(1)
+                        .ok_or("report page count overflow")?;
+                    process_page += 1;
+                    let name = format!("page-{page_sequence:08}.html");
+                    let mut next = BufWriter::new(pages.create(&name)?);
+                    write!(next, "{}<main class=\"shell\"><h1>{}</h1><p><a href=\"index.html\">Collector index</a> | Page {process_page}", crate::compare::HTML_HEAD, crate::compare::escape(&label)).map_err(|error| error.to_string())?;
+                    if process_page > 1 {
+                        write!(
+                            next,
+                            " | <a href=\"page-{:08}.html\">Previous page</a>",
+                            page_sequence - 1
+                        )
+                        .map_err(|error| error.to_string())?;
+                    }
+                    write!(next, "</p><p>Captured events only; see the index for coverage and qualifications. Pages in a pending directory may be incomplete.</p>").map_err(|error| error.to_string())?;
+                    if let Some(reason) = incomplete_reason {
+                        write!(
+                            next,
+                            "<p><strong>INCOMPLETE EXECUTION:</strong> {}</p>",
+                            crate::compare::escape(reason)
+                        )
+                        .map_err(|error| error.to_string())?;
+                    }
+                    write!(next, "<div class=\"table-wrap\"><table><thead><tr><th>Entry time (kernel ns)</th><th>Event</th><th>Class</th><th>Details</th></tr></thead><tbody>").map_err(|error| error.to_string())?;
+                    page = Some(next);
+                    page_events = 0;
+                    page_bytes = 0;
+                    page_first_time = event["entry_kernel_ns"]
+                        .as_u64()
+                        .ok_or("event timestamp unavailable")?;
+                }
+                page.as_mut()
+                    .expect("page is open")
+                    .write_all(row.as_bytes())
+                    .map_err(|error| error.to_string())?;
+                page_events += 1;
+                page_bytes += row.len();
+                page_last_time = event["entry_kernel_ns"]
+                    .as_u64()
+                    .ok_or("event timestamp unavailable")?;
+            } else {
+                file.write_all(row.as_bytes())
+                    .map_err(|error| error.to_string())?;
+            }
             previous_sorted_line = Some(line);
         }
-        write!(file, "</tbody></table></div></section>").map_err(|error| error.to_string())?;
+        if let Some(mut page) = page {
+            write!(page, "</tbody></table></div></main></body></html>")
+                .map_err(|error| error.to_string())?;
+            page.flush().map_err(|error| error.to_string())?;
+            write!(file, "<a href=\"page-{page_sequence:08}.html\">Page {process_page}</a> ({page_first_time}-{page_last_time} ns) ").map_err(|error| error.to_string())?;
+        }
+        if pages.is_none() {
+            write!(file, "</tbody></table></div>").map_err(|error| error.to_string())?;
+        }
+        write!(file, "</section>").map_err(|error| error.to_string())?;
     }
     if lines.next().is_some() {
         return Err("unexpected trailing sorted events".into());
@@ -1956,7 +2231,12 @@ fn render_report_inner(
     file.flush().map_err(|error| error.to_string())?;
     let mut file = file.into_inner().map_err(|error| error.to_string())?;
     file.rewind().map_err(|error| error.to_string())?;
-    publish_report(file, &path)?;
+    if let Some(pages) = pages {
+        pages.write_index(file)?;
+        pages.publish(output)?;
+    } else {
+        publish_report(file, &path)?;
+    }
     Ok(())
 }
 
@@ -2431,6 +2711,54 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn paged_index_copy_failure_remains_pending() {
+        struct FailAfterFirstRead(bool);
+        impl Read for FailAfterFirstRead {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    return Err(std::io::Error::other("injected read failure"));
+                }
+                self.0 = true;
+                buffer[..4].copy_from_slice(b"part");
+                Ok(4)
+            }
+        }
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-paged-").unwrap();
+        let pages = ReportPages::new(&root, "apparmor").unwrap();
+        let error = pages.write_index(FailAfterFirstRead(false)).unwrap_err();
+        assert!(error.contains("incomplete output retained"), "{error}");
+        assert!(!root.join("apparmor-report").exists());
+        assert_eq!(
+            fs::read(root.join(".apparmor-report.pending/index.html")).unwrap(),
+            b"part"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn paged_publication_does_not_replace_a_late_destination() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-paged-").unwrap();
+        let pages = ReportPages::new(&root, "apparmor").unwrap();
+        pages.write_index(&b"new"[..]).unwrap();
+        fs::create_dir(root.join("apparmor-report")).unwrap();
+        fs::write(root.join("apparmor-report/index.html"), b"existing").unwrap();
+        assert!(pages.publish(&root).is_err());
+        assert_eq!(
+            fs::read(root.join("apparmor-report/index.html")).unwrap(),
+            b"existing"
+        );
+        assert_eq!(
+            fs::read(root.join(".apparmor-report.pending/index.html")).unwrap(),
+            b"new"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn report_rejects_pages_without_matching_raw_evidence() {
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-report-").unwrap();
@@ -2503,6 +2831,191 @@ mod tests {
         assert!(html.contains("unproven"));
         assert!(html.contains("INCOMPLETE EXECUTION"));
         assert!(html.contains("test &lt;incomplete&gt;"));
+
+        let limits = ReportLimits {
+            inline_events: 0,
+            page_events: 1,
+            page_bytes: REPORT_PAGE_BYTES,
+        };
+        let paged_output = root.join("paged-output");
+        fs::create_dir(&paged_output).unwrap();
+        render_report_with_limits(
+            &measurements,
+            &paged_output,
+            "apparmor",
+            Some("test <incomplete>"),
+            limits,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        let index = fs::read_to_string(paged_output.join("apparmor-report/index.html")).unwrap();
+        assert_eq!(index.matches("Process 7, start boottime").count(), 2);
+        assert!(index.contains("2 captured events"));
+        assert!(index.contains("1 captured events"));
+        assert!(index.contains("&lt;forged-shutdown&gt;"));
+        let mut pages = Vec::new();
+        for number in 1..=3 {
+            let name = format!("page-{number:08}.html");
+            assert!(index.contains(&format!("href=\"{name}\"")));
+            let html = fs::read_to_string(paged_output.join("apparmor-report").join(name)).unwrap();
+            assert_eq!(html.matches("<tr><td>").count(), 1);
+            assert!(html.contains("href=\"index.html\""));
+            assert!(html.contains("INCOMPLETE EXECUTION"));
+            assert!(html.contains("test &lt;incomplete&gt;"));
+            pages.push(html);
+        }
+        assert!(pages[0].contains("<td>20</td>"));
+        assert!(pages[1].contains("<td>30</td>"));
+        assert!(pages[2].contains("<td>10</td>"));
+        assert!(pages[0].contains("start boottime 100 ns"));
+        assert!(pages[2].contains("start boottime 200 ns"));
+        assert!(pages[0].contains("href=\"page-00000002.html\">Next page"));
+        assert!(pages[1].contains("href=\"page-00000001.html\">Previous page"));
+        assert!(!pages[1].contains("Next page"));
+        assert!(index.contains("(20-20 ns)"));
+        assert!(
+            render_report_with_limits(
+                &measurements,
+                &paged_output,
+                "apparmor",
+                None,
+                limits,
+                |_, _| Ok(())
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(paged_output.join("apparmor-report/index.html")).unwrap(),
+            index
+        );
+
+        let paged_mutation = root.join("paged-mutation");
+        fs::create_dir(&paged_mutation).unwrap();
+        let error = render_report_with_limits(
+            &measurements,
+            &paged_mutation,
+            "apparmor",
+            None,
+            limits,
+            |_, sorted| {
+                sorted.rewind().unwrap();
+                let mut text = String::new();
+                sorted.read_to_string(&mut text).unwrap();
+                let forged = text.replacen("\"entry_kernel_ns\":30", "\"entry_kernel_ns\":31", 1);
+                sorted.rewind().unwrap();
+                sorted.write_all(forged.as_bytes()).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("does not match verified capture"), "{error}");
+        assert!(!paged_mutation.join("apparmor-report").exists());
+        let partial =
+            fs::read_to_string(paged_mutation.join(".apparmor-report.pending/page-00000001.html"))
+                .unwrap();
+        assert!(partial.contains("Pages in a pending directory may be incomplete"));
+
+        let blocked_output = root.join("blocked-output");
+        fs::create_dir(&blocked_output).unwrap();
+        fs::create_dir(blocked_output.join("apparmor-report")).unwrap();
+        fs::write(
+            blocked_output.join("apparmor-report/index.html"),
+            b"existing",
+        )
+        .unwrap();
+        let error = render_report_with_limits(
+            &measurements,
+            &blocked_output,
+            "apparmor",
+            None,
+            limits,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("report destination already exists"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(blocked_output.join("apparmor-report/index.html")).unwrap(),
+            b"existing"
+        );
+        assert!(!blocked_output.join(".apparmor-report.pending").exists());
+
+        let old_index_output = root.join("old-index-output");
+        fs::create_dir(&old_index_output).unwrap();
+        fs::write(old_index_output.join("apparmor.html"), b"old inline report").unwrap();
+        let error = render_report_with_limits(
+            &measurements,
+            &old_index_output,
+            "apparmor",
+            None,
+            limits,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("report destination already exists"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(old_index_output.join("apparmor.html")).unwrap(),
+            b"old inline report"
+        );
+        assert!(!old_index_output.join("apparmor-report").exists());
+
+        let old_paged_output = root.join("old-paged-output");
+        fs::create_dir(&old_paged_output).unwrap();
+        fs::create_dir(old_paged_output.join("apparmor-report")).unwrap();
+        let error = render_report(&measurements, &old_paged_output, "apparmor", None).unwrap_err();
+        assert!(
+            error.contains("report destination already exists"),
+            "{error}"
+        );
+        assert!(!old_paged_output.join("apparmor.html").exists());
+
+        let byte_output = root.join("byte-output");
+        fs::create_dir(&byte_output).unwrap();
+        let first = &pages[0];
+        let row_start = first.find("<tr><td>").unwrap();
+        let row_end = first[row_start..].find("</tr>").unwrap() + row_start + "</tr>".len();
+        let row_limit = row_end - row_start + 10;
+        render_report_with_limits(
+            &measurements,
+            &byte_output,
+            "apparmor",
+            None,
+            ReportLimits {
+                page_events: 100,
+                page_bytes: row_limit,
+                ..limits
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        let first =
+            fs::read_to_string(byte_output.join("apparmor-report/page-00000001.html")).unwrap();
+        let second =
+            fs::read_to_string(byte_output.join("apparmor-report/page-00000002.html")).unwrap();
+        assert!(first.contains("<td>20</td>"));
+        assert!(second.contains("<td>30</td>"));
+
+        let oversized_output = root.join("oversized-output");
+        fs::create_dir(&oversized_output).unwrap();
+        let error = render_report_with_limits(
+            &measurements,
+            &oversized_output,
+            "apparmor",
+            None,
+            ReportLimits {
+                page_bytes: 1,
+                ..limits
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(error.contains("single report event exceeds"), "{error}");
+        assert!(!oversized_output.join("apparmor-report").exists());
 
         let failed_output = root.join("failed-output");
         fs::create_dir(&failed_output).unwrap();
