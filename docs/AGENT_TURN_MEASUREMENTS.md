@@ -153,6 +153,11 @@ are not retained in published operation evidence. Missing or duplicate IDs
 remain unassigned; identity correspondence does not prove that a replay-time
 provider response caused the tool execution or identify collector events.
 
+Native replay identity correspondence uses a separate keyed digest of the
+complete adapter call ID. Provider-specific normalization is not used for
+this join; absent exact IDs remain unassigned. Neither identity correspondence
+establishes supervisor task ownership or collector-event causality.
+
 The registered semantic hierarchy is deliberately small and extensible only
 by an explicit schema change: `agent.turn`, `model.response`, `tool.call`,
 filesystem read/write, process execution, network request, source-control,

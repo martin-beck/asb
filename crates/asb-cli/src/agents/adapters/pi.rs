@@ -478,6 +478,15 @@ handlers.agent_end({messages:[]});
             );
             assert_eq!(digest("turn-1-tool-3").is_some(), format == "exact");
             assert_eq!(digest("turn-1-tool-4").is_some(), format == "exact");
+            for (index, id) in ["call-one|fc-item", "plain-id", "broken|", "a|b|c"]
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    operations[index + 2]["native_call_id_sha256"],
+                    crate::measurements::turns::proxy_call_hmac(&key, id.as_bytes())
+                );
+            }
             assert!(!result.to_string().contains("call-one"));
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -1127,6 +1136,11 @@ function toolName(value) {
   return typeof candidate === 'string' && candidate.length > 0 && candidate.length <= 96
     && /^[A-Za-z0-9_.-]+$/.test(candidate) ? candidate.toLowerCase() : undefined;
 }
+function nativeCallDigest(value) {
+  const id = value?.toolCallId;
+  if (!proxyCallKey || typeof id !== 'string' || Buffer.byteLength(id, 'utf8') === 0 || Buffer.byteLength(id, 'utf8') > 256) return undefined;
+  return createHmac('sha256', proxyCallKey).update(id, 'utf8').digest('hex');
+}
 function proxyCallDigest(value) {
   let id = value?.toolCallId;
   if (!proxyCallKey || typeof id !== 'string' || Buffer.byteLength(id, 'utf8') === 0 || Buffer.byteLength(id, 'utf8') > 256) return undefined;
@@ -1159,7 +1173,8 @@ function appendOperations(turn, toolResults) {
   if (!Array.isArray(toolResults)) return true;
   for (let ordinal = 0; ordinal < toolResults.length; ordinal += 1) {
     const digest = proxyCallDigest(toolResults[ordinal]);
-    semanticOperations.push({id:`${root}-tool-${ordinal + 1}`,turn,parent:root,kind:toolKind(toolName(toolResults[ordinal])),source:'pi-extension-turn-end-v1',...(digest ? {proxy_call_id_sha256:digest} : {})});
+    const nativeDigest = nativeCallDigest(toolResults[ordinal]);
+    semanticOperations.push({id:`${root}-tool-${ordinal + 1}`,turn,parent:root,kind:toolKind(toolName(toolResults[ordinal])),source:'pi-extension-turn-end-v1',...(digest ? {proxy_call_id_sha256:digest} : {}),...(nativeDigest ? {native_call_id_sha256:nativeDigest} : {})});
   }
   return true;
 }

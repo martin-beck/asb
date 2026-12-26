@@ -1758,9 +1758,9 @@ pub(super) fn validate_recorded_semantic_operations(
         return Ok(());
     }
     if strict
-        && operations
-            .iter()
-            .any(|operation| operation.proxy_call_id_sha256.is_some())
+        && operations.iter().any(|operation| {
+            operation.proxy_call_id_sha256.is_some() || operation.native_call_id_sha256.is_some()
+        })
     {
         return Err(Error::Input(
             "recorded semantic operations must not contain private call identity digests".into(),
@@ -1771,6 +1771,7 @@ pub(super) fn validate_recorded_semantic_operations(
     if !strict {
         for operation in &mut operations {
             operation.proxy_call_id_sha256 = None;
+            operation.native_call_id_sha256 = None;
         }
         document["semantic_operations"] =
             serde_json::to_value(&operations).map_err(|error| Error::Input(error.to_string()))?;
@@ -2926,6 +2927,7 @@ mod semantic_operation_tests {
             .remove("semantic_validation_version");
         old["semantic_operations"][2]["id"] = json!("historic-tool");
         old["semantic_operations"][2]["proxy_call_id_sha256"] = json!("a".repeat(64));
+        old["semantic_operations"][2]["native_call_id_sha256"] = json!("b".repeat(64));
         let mut documents = BTreeMap::from([
             ("operation-events".to_owned(), old),
             ("agent-turns".to_owned(), boundaries()),
@@ -2934,6 +2936,11 @@ mod semantic_operation_tests {
         assert!(
             documents["operation-events"]["semantic_operations"][2]
                 .get("proxy_call_id_sha256")
+                .is_none()
+        );
+        assert!(
+            documents["operation-events"]["semantic_operations"][2]
+                .get("native_call_id_sha256")
                 .is_none()
         );
         documents.get_mut("operation-events").unwrap()["semantic_operations"][2]["turn"] = json!(2);
@@ -3016,6 +3023,17 @@ mod semantic_operation_tests {
             .unwrap()
             .push(link.clone());
         documents.insert("operation-events".into(), duplicate);
+        assert!(validate_recorded_semantic_operations(&mut documents).is_err());
+    }
+
+    #[test]
+    fn current_semantics_reject_private_native_digest() {
+        let mut document = operation_document();
+        document["semantic_operations"][2]["native_call_id_sha256"] = json!("b".repeat(64));
+        let mut documents = BTreeMap::from([
+            ("operation-events".to_owned(), document),
+            ("agent-turns".to_owned(), boundaries()),
+        ]);
         assert!(validate_recorded_semantic_operations(&mut documents).is_err());
     }
 
