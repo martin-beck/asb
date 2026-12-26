@@ -114,7 +114,7 @@ def isolated(args):
         raise ValueError('snapshot input roots are unavailable')
     workspace = SnapshotWorkspace(root/'workspace.img', root/'filesystem', args.size,
                                   [args.mkfs], [args.btrfs], snapshot_sync_command(args.rsync))
-    service = server = worker = None
+    service = server = worker = marker = marker_control = None
     overlay_mounted = False
     live = root/'live'
     upper = root/'upper'
@@ -146,10 +146,33 @@ def isolated(args):
         overlay_mounted=True
         if args.replay_archive:
             applier = SnapshotApplier(store, live, snapshot_sync_command(args.rsync))
+            if getattr(args,'kernel_marker',False):
+                try:
+                    from asb_replay_kernel_marker import supervisor_handshake
+                    import time
+                    marker_deadline=args.kernel_marker_deadline
+                    if marker_deadline is None or marker_deadline <= time.monotonic():
+                        raise TimeoutError('optional marker deadline expired')
+                    marker_control=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+                    marker_control.settimeout(max(.001,min(5,marker_deadline-time.monotonic())))
+                    marker_control.connect(args.kernel_marker_socket)
+                    # The controller closes this optional channel on its own
+                    # shorter attachment budget; leave time for that response.
+                    marker_decision_deadline=min(args.kernel_marker_deadline+5,time.monotonic()+5)
+                    marker_control.settimeout(max(.001,marker_decision_deadline-time.monotonic()))
+                    marker=supervisor_handshake(marker_control,marker_decision_deadline)
+                except (ImportError,OSError,ValueError,TimeoutError):
+                    marker=None
+                finally:
+                    if marker_control is not None:
+                        try:marker_control.close()
+                        except OSError:pass
+                        marker_control=None
             service = SnapshotReplay(boundaries, applier, finalize=applier.apply_final,
                                      boundary=lambda:BoundaryGuard(args.freeze_socket),
                                      after_apply=(lambda guard:guard.transfer_entry(restore=True)) if args.typed_entry else None,
-                                     witness=ReplayApplyWitness() if getattr(args,'replay_witness',None) else None)
+                                     witness=ReplayApplyWitness() if getattr(args,'replay_witness',None) else None,
+                                     kernel_marker=marker)
         else:
             def capture(destination):
                 subprocess.run(snapshot_sync_command(args.rsync)+['-aHAX','--inplace','--checksum','--delete',
@@ -186,6 +209,7 @@ def isolated(args):
             service.invalidate()
             try:service.finish()
             except RuntimeError:pass
+        if marker is not None:marker.close()
         try:
             if overlay_mounted:unmount_when_idle(live)
         finally:
@@ -281,6 +305,9 @@ def main():
     parser.add_argument('--source-root')
     parser.add_argument('--freeze-socket')
     parser.add_argument('--typed-entry', action='store_true')
+    parser.add_argument('--kernel-marker', action='store_true')
+    parser.add_argument('--kernel-marker-socket')
+    parser.add_argument('--kernel-marker-deadline',type=float)
     args = parser.parse_args()
     {'prepare':prepare,'custody':custody,'isolated':isolated}[args.role](args)
 

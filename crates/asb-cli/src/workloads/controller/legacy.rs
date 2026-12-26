@@ -139,6 +139,10 @@ impl Controller {
         }
     }
 
+    pub(crate) fn request_cancel(&mut self) {
+        self.input.take();
+    }
+
     pub(crate) fn request(
         &mut self,
         request: Value,

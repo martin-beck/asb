@@ -18,14 +18,14 @@
 #include <time.h>
 #include <unistd.h>
 
-struct marker { uint64_t attempt, operation, phase, generation, leader_generation, monotonic_ns; uint32_t pid, tid; };
+struct marker { uint64_t attempt_hi, attempt_lo, ordinal, operation, phase, generation, leader_generation, monotonic_ns; uint32_t pid, tid; };
 static uint32_t expected_tid;
 static unsigned seen;
 static uint64_t expected_ticks, expected_leader_ticks;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static int worker_ready, worker_release;
-static void (*invoke)(uint64_t, uint64_t, uint64_t);
+static void (*invoke)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 static uint64_t start_ticks(uint32_t tid)
 {
     char path[80], data[4096];
@@ -47,7 +47,8 @@ static int receive(void *context, void *data, size_t size)
     (void)context;
     if (size != sizeof(struct marker)) return -1;
     struct marker *event = data;
-    if (event->attempt != 42 || event->operation != 7 || event->phase != (seen ? 99U : 1U) ||
+    if (event->attempt_hi != 42 || event->attempt_lo != 43 || event->ordinal != 4 ||
+        event->operation != 7 || event->phase != (seen ? 99U : 1U) ||
         event->pid != (uint32_t)getpid() || event->tid != expected_tid ||
         !event->generation || !event->leader_generation || !event->monotonic_ns) return -1;
     long hz=sysconf(_SC_CLK_TCK);
@@ -60,7 +61,7 @@ static void *worker(void *unused)
 {
     (void)unused;
     expected_tid = (uint32_t)syscall(SYS_gettid);
-    invoke(42, 7, 1);
+    invoke(42, 43, 4, 7, 1);
     pthread_mutex_lock(&lock);worker_ready=1;pthread_cond_signal(&changed);
     while (!worker_release) pthread_cond_wait(&changed,&lock);
     pthread_mutex_unlock(&lock);
@@ -107,7 +108,7 @@ int main(int argc, char **argv)
     if (!expected_ticks || !expected_leader_ticks || observed < 0 || seen != 1) { result=9;goto cleanup_ring; }
     pid_t child = fork();
     if (child < 0) { result=11;goto cleanup_ring; }
-    if (!child) { invoke(42, 7, 1); _exit(0); }
+    if (!child) { invoke(42, 43, 4, 7, 1); _exit(0); }
     int status;
     pid_t waited=0;
     for (int i=0;i<100 && !waited;i++) { waited=waitpid(child,&status,WNOHANG); if (!waited) usleep(10000); }
@@ -121,11 +122,11 @@ int main(int argc, char **argv)
     if (ring_buffer__poll(ring, 100) < 0 || seen != 1) { result=13;goto cleanup_ring; }
     expected_tid = (uint32_t)syscall(SYS_gettid);
     expected_ticks=expected_leader_ticks=start_ticks(getpid());
-    invoke(42, 7, 99);
+    invoke(42, 43, 4, 7, 99);
     if (ring_buffer__poll(ring, 1000) < 0 || seen != 2) { result=14;goto cleanup_ring; }
     uint32_t zero = 0; uint64_t drops = 0;
     if (bpf_map_lookup_elem(bpf_object__find_map_fd_by_name(object, "drops"), &zero, &drops) || drops) { result=10;goto cleanup_ring; }
-    for (unsigned i=0;i<1000;i++) invoke(42,7,99);
+    for (unsigned i=0;i<1000;i++) invoke(42,43,4,7,99);
     if (bpf_map_lookup_elem(bpf_object__find_map_fd_by_name(object, "drops"), &zero, &drops) || !drops) { result=15;goto cleanup_ring; }
     puts("kernel-observed marker matched calling thread; child excluded; malformed phase captured as untrusted input; custody unverified");
 cleanup_ring: ring_buffer__free(ring);

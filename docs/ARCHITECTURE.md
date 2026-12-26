@@ -1,5 +1,18 @@
 # Architecture
 
+Experimental supervisor captures use unique project-local quarantine directories,
+not normal attempt evidence. Until writer quiescence and promotion are proven,
+these files are not consumed by reports or attribution. Unconfirmed cleanup
+retains the capture lock for the controller process lifetime, and the guardian
+inherits the lock so it survives controller death while guardian custody lasts.
+This advisory lock does not prevent external deletion, or prove that detached
+writers have drained after a guardian exits. Do not remove quarantined captures
+while a run may still own them.
+Optional observer startup and malformed observer messages do not qualify or
+invalidate the underlying replay. Their latest status is kept only in the
+controller session; no settlement receipt is published, and an absent receipt
+does not establish that collection or cleanup succeeded.
+
 An experimental, unwired marker-to-identity join retains the string semantic
 operation ID and returns independently qualified pairs separately. It checks
 the collector-specific transport, attempt, clock, supervisor generation,

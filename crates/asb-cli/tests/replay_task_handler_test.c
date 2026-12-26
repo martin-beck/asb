@@ -16,7 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
-struct marker { uint64_t attempt, operation, phase, generation, leader_generation, monotonic_ns; uint32_t pid, tid; };
+struct marker { uint64_t attempt_hi, attempt_lo, ordinal, operation, phase, generation, leader_generation, monotonic_ns; uint32_t pid, tid; };
 struct lifetime { uint64_t generation,operation; };
 struct lifecycle { uint64_t kind,parent_generation,generation,operation,monotonic_ns;uint32_t parent_tid,tid; };
 static struct marker event,first_begin,first_end;
@@ -54,11 +54,17 @@ static int line(int fd,char *out,size_t cap) {
         if(out[n++]=='\n'){out[n]=0;return 0;}
     }return -1;
 }
+static int socket_identity(const char *path,struct stat *value) {
+    if(lstat(path,value))return -1;
+    if(!S_ISSOCK(value->st_mode)){errno=EINVAL;return -1;}
+    return 0;
+}
 int main(int argc,char **argv) {
     if(argc!=5)return 2;
     signal(SIGPIPE,SIG_IGN);
     if(prctl(PR_SET_CHILD_SUBREAPER,1))return 3;
     int input[2],output[2],result=0,marker_fd=-1,outsider_pipe[2]={-1,-1};pid_t child=-1,outsider=-1;
+    struct stat socket_before;int socket_owned=0,group_gone=0;
     struct bpf_object *obj=NULL;struct bpf_link *link=NULL,*fork_link=NULL,*exit_link=NULL;struct ring_buffer *ring=NULL;
     if(pipe(input)||pipe(output))return 3;
     child=fork();if(child<0)return 4;
@@ -68,6 +74,8 @@ int main(int argc,char **argv) {
     if(setpgid(child,child) && errno!=EACCES){result=4;goto cleanup;}
     char text[512];unsigned long long dev,ino;
     if(line(output[0],text,sizeof(text)) || sscanf(text,"{\"ready\": true, \"device\": %llu, \"inode\": %llu}",&dev,&ino)!=2){result=5;goto cleanup;}
+    if(socket_identity(argv[4],&socket_before)){result=5;goto cleanup;}
+    socket_owned=1;
     marker_fd=open(argv[2],O_RDONLY|O_CLOEXEC|O_NOFOLLOW);struct stat st;
     if(marker_fd<0 || fstat(marker_fd,&st) || (unsigned long long)st.st_dev!=dev || (unsigned long long)st.st_ino!=ino){result=6;goto cleanup;}
     char fdpath[64];snprintf(fdpath,sizeof(fdpath),"/proc/self/fd/%d",marker_fd);
@@ -93,7 +101,8 @@ int main(int argc,char **argv) {
         if(line(output[0],text,sizeof(text)) || sscanf(text,"{\"tid\": %u, \"sequence\": %u, \"phase\": \"%15[^\"]\"}",&tid,&seq,phase)!=3){result=11;goto cleanup;}
         uint64_t task_ticks=ticks(tid),leader_ticks=ticks(child);long hz=sysconf(_SC_CLK_TCK);
         if(ring_buffer__poll(ring,1000)<0 || seen!=i+1 || event.pid!=(uint32_t)child || event.tid!=tid ||
-           event.attempt!=42 || event.operation!=(i<2?2U:3U) || event.phase!=(i%2?2U:1U) ||
+           event.attempt_hi!=42 || event.attempt_lo!=43 || event.ordinal!=(i<2?4U:1U) ||
+           event.operation!=(i<2?2U:3U) || event.phase!=(i%2?2U:1U) ||
            seq!=event.operation || strcmp(phase,i%2?"end":"begin") || hz<=0 || !task_ticks || !leader_ticks ||
            event.generation/(1000000000ULL/(uint64_t)hz)!=task_ticks ||
            event.leader_generation/(1000000000ULL/(uint64_t)hz)!=leader_ticks){result=12;goto cleanup;}
@@ -187,5 +196,14 @@ cleanup:
             for(int i=0;i<100;i++){while(waitpid(-child,&status,WNOHANG)>0){}if(kill(-child,0)<0 && errno==ESRCH)break;usleep(10000);}
             if(kill(-child,0)==0 || errno!=ESRCH){fprintf(stderr,"owned process group cleanup unconfirmed\n");if(!result)result=18;}
         }}
+    if(child>0 && kill(-child,0)<0 && errno==ESRCH)group_gone=1;
+    if(socket_owned && group_gone){
+        struct stat socket_after;
+        if(!socket_identity(argv[4],&socket_after)){
+            if(socket_before.st_dev!=socket_after.st_dev || socket_before.st_ino!=socket_after.st_ino || unlink(argv[4])){
+                fprintf(stderr,"fixture socket cleanup unconfirmed\n");if(!result)result=30;
+            }
+        }else if(errno!=ENOENT){fprintf(stderr,"fixture socket cleanup unconfirmed\n");if(!result)result=30;}
+    }
     return result;
 }

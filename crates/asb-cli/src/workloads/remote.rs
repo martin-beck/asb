@@ -39,6 +39,283 @@ const TARGET_VERIFICATION_RETRY: Duration = Duration::from_secs(30);
 const PROGRESS_POLL: Duration = Duration::from_millis(250);
 const PROGRESS_TRANSCRIPT_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_PRIVATE_REPLAY_INPUT: u64 = 64 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const SUPERVISOR_SETTLEMENT_BUDGET: Duration = Duration::from_secs(30);
+
+#[cfg(target_os = "linux")]
+struct SupervisorCollector {
+    gate: crate::process_gate::ManagedGate,
+    input: Option<std::process::ChildStdin>,
+    _pidfd: std::os::fd::OwnedFd,
+    owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
+}
+
+#[cfg(target_os = "linux")]
+fn supervisor_ready(value: &Value, expected: crate::measurements::ProcessIdentity) -> bool {
+    let plain = json!({"schema_version":1,"status":"ready","pid":expected.pid,"start_time_ticks":expected.start_time_ticks,"collectors":["apparmor","landlock"],"scope":"live-attach-unqualified"});
+    let mut marker = plain.clone();
+    marker["marker_observer"] = json!("attached-unqualified");
+    *value == plain || *value == marker
+}
+
+fn optional_supervisor_token(event: &Value) -> Option<&str> {
+    event["token"]
+        .as_str()
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn optional_supervisor_timeout(event: &Value, deadline: Instant) -> Option<Instant> {
+    let remaining = event["timeout_ms"].as_u64().filter(|v| *v <= 5_000)?;
+    Some(deadline.min(Instant::now() + Duration::from_millis(remaining.saturating_sub(100))))
+}
+
+#[cfg(target_os = "linux")]
+fn retain_supervisor_owner(
+    gate: &mut crate::process_gate::ManagedGate,
+    owner: std::sync::Arc<crate::output_lock::OutputLock>,
+) {
+    gate.retain_until_reaped();
+    // A wait-only reap does not prove that a detached capture writer drained.
+    // Keep ownership for the rest of this process; never publish this capture.
+    std::mem::forget(owner);
+}
+
+#[cfg(target_os = "linux")]
+impl SupervisorCollector {
+    fn retain_owner(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            retain_supervisor_owner(&mut self.gate, owner);
+        } else {
+            self.gate.retain_until_reaped();
+        }
+    }
+
+    fn settle(&mut self, deadline: Instant) -> &'static str {
+        drop(self.input.take());
+        loop {
+            match self.gate.try_wait() {
+                Ok(Some(status)) if status.success() => return "settled-unqualified",
+                Ok(Some(_)) => return "unavailable-service-failed",
+                Err(_) => {
+                    self.retain_owner();
+                    return "unavailable-cleanup-unconfirmed";
+                }
+                Ok(None) if Instant::now() >= deadline || crate::interruption::requested() => {
+                    let _ = self.gate.request_cancel();
+                    self.retain_owner();
+                    return "unavailable-settlement-timeout";
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    #[allow(unsafe_code)] // Owned pidfd and initialized poll descriptor remain live for each syscall.
+    fn start(
+        project: &Path,
+        capture: &Path,
+        owner: std::sync::Arc<crate::output_lock::OutputLock>,
+        event: &Value,
+        deadline: Instant,
+    ) -> Result<Self, String> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::process::Stdio;
+
+        let pid = event["pid"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v > 1)
+            .ok_or("invalid supervisor PID")?;
+        let ticks = event["start_time_ticks"]
+            .as_u64()
+            .filter(|v| *v > 0)
+            .ok_or("invalid supervisor generation")?;
+        let expected = crate::measurements::ProcessIdentity {
+            pid,
+            start_time_ticks: ticks,
+        };
+        if crate::measurements::ProcessIdentity::read(pid) != Some(expected) {
+            return Err("supervisor generation changed".into());
+        }
+        // The socket peer was pinned by the task controller; retain an
+        // independent kernel handle throughout the collector lifetime.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
+        if fd < 0 {
+            return Err("cannot pin supervisor process".into());
+        }
+        let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        if crate::measurements::ProcessIdentity::read(pid) != Some(expected) {
+            return Err("supervisor generation changed".into());
+        }
+        let log = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(capture.join("supervisor-collector.log"))
+            .map_err(|_| "cannot create supervisor collector log")?;
+        let mut launch = crate::launch::ProcessLaunch::new(runtime_binary()?);
+        launch
+            .arg("__asb-supervisor-collect")
+            .arg(project)
+            .arg(capture.join("supervisor-collectors"))
+            .arg(pid.to_string())
+            .arg(ticks.to_string());
+        let gate_executable =
+            crate::process_gate::executable().map_err(|_| "supervisor guardian unavailable")?;
+        let (mut command, route) = launch.native(Some(&gate_executable));
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(log));
+        crate::process_gate::retain_install_locks(&mut command, &[owner.raw_fd()])
+            .map_err(|_| "cannot retain supervisor capture ownership")?;
+        let validated = route
+            .validate_gate(&mut command)
+            .map_err(|_| "invalid supervisor guardian route")?;
+        let admission = crate::process_gate::Admission::with_workload_controller(validated)
+            .map_err(|_| "cannot establish supervisor guardian custody")?;
+        let mut gate = admission
+            .spawn()
+            .map_err(|_| "cannot start supervisor guardian")?;
+        let mut input = gate.take_stdin();
+        let Some(mut stdout) = gate.take_stdout() else {
+            drop(input.take());
+            if !matches!(gate.cancel_unadmitted_until(Instant::now()), Some(Ok(_))) {
+                retain_supervisor_owner(&mut gate, owner);
+            }
+            return Err("missing supervisor readiness stream".into());
+        };
+        if !matches!(
+            gate.resume_before(deadline, crate::interruption::requested),
+            Ok(true)
+        ) {
+            drop(input.take());
+            if !matches!(gate.cancel_unadmitted_until(Instant::now()), Some(Ok(_))) {
+                retain_supervisor_owner(&mut gate, owner);
+            }
+            return Err("supervisor guardian did not start before deadline".into());
+        }
+        let result = Self::await_readiness(&mut stdout, &pidfd, expected, deadline);
+        if let Err(error) = result {
+            drop(input.take());
+            let _ = gate.request_cancel();
+            retain_supervisor_owner(&mut gate, owner);
+            return Err(error);
+        }
+        Ok(Self {
+            gate,
+            input,
+            _pidfd: pidfd,
+            owner: Some(owner),
+        })
+    }
+
+    #[allow(unsafe_code)] // Polls owned descriptors for a bounded readiness frame.
+    fn await_readiness(
+        stdout: &mut std::process::ChildStdout,
+        pidfd: &std::os::fd::OwnedFd,
+        expected: crate::measurements::ProcessIdentity,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        let mut ready = Vec::new();
+        (|| -> Result<(), String> {
+            while ready.len() < 4096 {
+                if crate::interruption::requested() {
+                    return Err("supervisor collector startup interrupted".into());
+                }
+                let millis = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(100) as i32;
+                if millis == 0 {
+                    return Err("supervisor collector startup timed out".into());
+                }
+                let mut poll = [
+                    libc::pollfd {
+                        fd: stdout.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: pidfd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let result =
+                    unsafe { libc::poll(poll.as_mut_ptr(), poll.len() as libc::nfds_t, millis) };
+                if result == 0 {
+                    continue;
+                }
+                if result < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err("supervisor readiness poll failed".into());
+                }
+                if poll[1].revents != 0 {
+                    return Err("supervisor exited during collector startup".into());
+                }
+                let mut byte = [0];
+                if stdout
+                    .read(&mut byte)
+                    .map_err(|_| "supervisor readiness read failed")?
+                    != 1
+                {
+                    return Err("supervisor collector exited before readiness".into());
+                }
+                if byte[0] == b'\n' {
+                    break;
+                }
+                ready.push(byte[0]);
+            }
+            if ready.len() == 4096 {
+                return Err("supervisor readiness exceeds limit".into());
+            }
+            let value: Value =
+                serde_json::from_slice(&ready).map_err(|_| "invalid supervisor readiness")?;
+            if !supervisor_ready(&value, expected)
+                || crate::measurements::ProcessIdentity::read(expected.pid) != Some(expected)
+            {
+                return Err("supervisor collector readiness does not match".into());
+            }
+            Ok(())
+        })()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn supervisor_capture_quarantine(
+    project: &Path,
+) -> Result<(PathBuf, std::sync::Arc<crate::output_lock::OutputLock>), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = project.join(".asb").join("supervisor-captures");
+    std::fs::create_dir_all(&parent).map_err(|_| "cannot create supervisor capture quarantine")?;
+    let path = parent.join(TaskIdentity::local("supervisor-capture", None).attempt_id);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .map_err(|_| "cannot create unique supervisor capture quarantine")?;
+    let owner = crate::output_lock::OutputLock::acquire_retained(
+        &path.join(".owner.lock"),
+        "supervisor capture is still owned",
+    )?;
+    Ok((path, std::sync::Arc::new(owner)))
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SupervisorCollector {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        // EOF asks for natural settlement. The guardian watches the caller's
+        // death independently and retains descendant custody until quiescent.
+        if self.gate.try_wait().ok().flatten().is_none() {
+            self.retain_owner();
+        }
+    }
+}
 
 fn activated_response_deadline(now: Instant, agent_timeout: Duration) -> Instant {
     now + agent_timeout + AGENT_COMPLETION_ALLOWANCE
@@ -955,6 +1232,9 @@ struct Session {
     completed_grade: Option<CompletedGrade>,
     settlement: Option<ResourceSettlement>,
     artifacts: PathBuf,
+    supervisor_diagnostic: Option<&'static str>,
+    #[cfg(target_os = "linux")]
+    supervisor_collector: Option<SupervisorCollector>,
 }
 
 pub(crate) fn require_sdk(root: &std::path::Path, workload: &str) -> Result<(), crate::Error> {
@@ -1206,6 +1486,11 @@ fn launch_inner(
     {
         command.env("ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED", "1");
     }
+    if std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        command.env("ASB_EXPERIMENTAL_REPLAY_MARKER", "1");
+    }
     command.arg(tool.join(helper));
     if let Some(operation) = operation {
         command.arg(operation);
@@ -1290,6 +1575,9 @@ fn launch_inner(
         completed_grade: None,
         settlement: None,
         artifacts,
+        supervisor_diagnostic: None,
+        #[cfg(target_os = "linux")]
+        supervisor_collector: None,
     }))
 }
 
@@ -1363,7 +1651,25 @@ fn valid_material_digest(digest: &str) -> bool {
 }
 
 impl Session {
+    fn supervisor_diagnostic(&mut self, status: &'static str) {
+        // Optional observation must not publish stale evidence after session teardown.
+        if self.supervisor_diagnostic != Some(status) {
+            self.supervisor_diagnostic = Some(status);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn settle_supervisor_collector(&mut self, deadline: Instant) {
+        if let Some(mut collector) = self.supervisor_collector.take() {
+            let status = collector.settle(deadline);
+            self.supervisor_diagnostic(status);
+        }
+    }
+
     fn cancel(&mut self) -> Result<ResourceDisposition, String> {
+        self.controller.request_cancel();
+        #[cfg(target_os = "linux")]
+        self.settle_supervisor_collector(Instant::now());
         if let Some(settlement) = &self.settlement {
             return Ok(settlement.disposition);
         }
@@ -1551,6 +1857,12 @@ impl Session {
             tools_root: &tools_root,
             bootstrap: &bootstrap,
             measure_target: context.measurements.is_some(),
+            observe_snapshot_supervisor: std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER")
+                .as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+                && self.snapshot
+                && context.tool_replay
+                && context.tool_tape_cassette.is_some(),
             project_configuration: guest_project_configuration(context.project_config)?,
             environment,
             network: std::env::var("ASB_BENCHMARK_NETWORK").ok(),
@@ -1637,12 +1949,62 @@ impl Session {
             if execution_ended
                 && !matches!(
                     EventKind::of(&event),
-                    Some(EventKind::Output | EventKind::Completed)
+                    Some(EventKind::Output | EventKind::Completed | EventKind::SnapshotSupervisor)
                 )
             {
                 return Err("isolated execution returned an event after execution ended".into());
             }
             match EventKind::of(&event) {
+                Some(EventKind::SnapshotSupervisor) => {
+                    // This is optional diagnostic evidence. Ignore malformed
+                    // or unsolicited frames; the guest's own waiter expires.
+                    let Some(token) = optional_supervisor_token(&event) else {
+                        self.supervisor_diagnostic("unavailable-malformed-event");
+                        continue;
+                    };
+                    let startup = optional_supervisor_timeout(&event, deadline);
+                    let mut status = "unavailable";
+                    #[cfg(target_os = "linux")]
+                    if let Some(startup) = startup.filter(|_| {
+                        !launched
+                            && self.snapshot
+                            && context.tool_replay
+                            && std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER").as_deref()
+                                == Some(std::ffi::OsStr::new("1"))
+                            && self.supervisor_collector.is_none()
+                    }) && startup > Instant::now()
+                        && !crate::interruption::requested()
+                        && let Ok((capture, owner)) =
+                            supervisor_capture_quarantine(context.project_root)
+                        && let Ok(collector) = SupervisorCollector::start(
+                            context.project_root,
+                            &capture,
+                            owner,
+                            &event,
+                            startup,
+                        )
+                    {
+                        self.supervisor_collector = Some(collector);
+                        status = "ready";
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = startup;
+                    if status == "unavailable" {
+                        self.supervisor_diagnostic("unavailable-startup-or-disabled");
+                    }
+                    if crate::interruption::requested() {
+                        return Err("ASB interruption requested controlled workload cleanup".into());
+                    }
+                    #[cfg(unix)]
+                    if !self
+                        .controller
+                        .send_optional(&Request::SupervisorAck { token, status }.value()?)?
+                    {
+                        #[cfg(target_os = "linux")]
+                        self.settle_supervisor_collector(Instant::now());
+                        self.supervisor_diagnostic("unavailable-ack-backpressure");
+                    }
+                }
                 Some(EventKind::Paused) => {
                     if launched {
                         return Err("isolated execution returned a second launch target".into());
@@ -1725,6 +2087,8 @@ impl Session {
                     if context.launch.is_some() && !launched {
                         return Err("isolated execution omitted shared launch readiness".into());
                     }
+                    #[cfg(target_os = "linux")]
+                    self.settle_supervisor_collector(Instant::now() + SUPERVISOR_SETTLEMENT_BUDGET);
                     let mut result = self.completed_execution(context, &event)?;
                     result.collector_errors.extend(collector_errors);
                     result.output_error = output_error;
@@ -2031,6 +2395,13 @@ impl Session {
     ) -> Result<ExecutionResult, String> {
         if let Err(error) = &result {
             abort_launch_boundaries(context, error);
+            self.controller.request_cancel();
+            #[cfg(target_os = "linux")]
+            self.settle_supervisor_collector(Instant::now());
+        }
+        #[cfg(target_os = "linux")]
+        if result.is_ok() {
+            self.settle_supervisor_collector(Instant::now() + SUPERVISOR_SETTLEMENT_BUDGET);
         }
         if result.is_err() && self.preparation_active {
             self.preparation_active = false;
@@ -2354,6 +2725,450 @@ mod execution_tests;
 #[cfg(test)]
 mod tests {
     use crate::workloads::session::LaunchReadiness;
+
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)] // Pin only the current test process for the fixture.
+    pub(super) fn supervisor_fixture(script: &str) -> super::SupervisorCollector {
+        use std::os::fd::FromRawFd;
+        use std::process::Stdio;
+
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/python3");
+        launch.arg("-u").arg("-c").arg(script);
+        let (mut command, route) = launch.native(Some(&binary));
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut gate = crate::process_gate::Admission::with_workload_controller(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        let input = gate.take_stdin();
+        gate.resume().unwrap();
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0) as i32 };
+        assert!(fd >= 0);
+        super::SupervisorCollector {
+            gate,
+            input,
+            _pidfd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            owner: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_collector_settlement_waits_for_eof_and_bounds_stalls() {
+        let mut cooperative = supervisor_fixture("import sys; sys.stdin.buffer.read()");
+        assert_eq!(
+            cooperative.settle(std::time::Instant::now() + std::time::Duration::from_secs(8)),
+            "settled-unqualified"
+        );
+        let mut stalled =
+            supervisor_fixture("import sys,time; sys.stdin.buffer.read(); time.sleep(60)");
+        assert_eq!(
+            stalled.settle(std::time::Instant::now() + std::time::Duration::from_millis(100)),
+            "unavailable-settlement-timeout"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code)] // Signal only the pidfd-pinned process created by this fixture.
+    fn supervisor_noncooperative_timeout_retains_guardian_custody() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/remote-supervisor-stall")
+            .join(crate::workloads::TaskIdentity::local("stall", None).attempt_id);
+        std::fs::create_dir_all(&root).unwrap();
+        let ready = root.join("ready");
+        let script = format!(
+            "import os,signal,time; from pathlib import Path; signal.signal(signal.SIGTERM,signal.SIG_IGN); Path({:?}).write_text(str(os.getpid())); time.sleep(20)",
+            ready.to_str().unwrap()
+        );
+        let mut collector = supervisor_fixture(&script);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let pid: u32 = std::fs::read_to_string(&ready).unwrap().parse().unwrap();
+        let guardian = collector.gate.id();
+        let identity = crate::measurements::ProcessIdentity::read(pid).unwrap();
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
+        assert!(raw >= 0);
+        let principal = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+        assert_eq!(
+            crate::measurements::ProcessIdentity::read(pid),
+            Some(identity)
+        );
+        assert_eq!(
+            collector.settle(std::time::Instant::now() + std::time::Duration::from_millis(100)),
+            "unavailable-settlement-timeout"
+        );
+        assert!(std::path::Path::new(&format!("/proc/{guardian}")).exists());
+        assert_eq!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    principal.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            },
+            0
+        );
+        let mut poll = libc::pollfd {
+            fd: principal.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code)] // Pin the current test process while exercising readiness.
+    fn supervisor_readiness_parser_rejects_malformed_and_stalled_producers() {
+        use std::os::fd::FromRawFd;
+        use std::process::{Command, Stdio};
+        let expected = crate::measurements::ProcessIdentity::read(std::process::id()).unwrap();
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, expected.pid, 0) as i32 };
+        assert!(fd >= 0);
+        let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        for (script, reason) in [
+            (
+                "print('not-json',flush=True)",
+                "invalid supervisor readiness",
+            ),
+            (
+                "import sys,time; sys.stdout.write('{'); sys.stdout.flush(); time.sleep(2)",
+                "startup timed out",
+            ),
+        ] {
+            let mut child = Command::new("/usr/bin/python3")
+                .args(["-u", "-c", script])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut output = child.stdout.take().unwrap();
+            let start = std::time::Instant::now();
+            let error = super::SupervisorCollector::await_readiness(
+                &mut output,
+                &pidfd,
+                expected,
+                start + std::time::Duration::from_millis(250),
+            )
+            .unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            if child.try_wait().unwrap().is_none() {
+                child.kill().unwrap();
+            }
+            child.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn optional_supervisor_tokens_reject_malformed_without_failing_protocol() {
+        assert_eq!(
+            super::optional_supervisor_token(
+                &super::json!({"token":"0123456789abcdef0123456789abcdef"})
+            ),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        for value in [
+            super::json!({}),
+            super::json!({"token":5}),
+            super::json!({"token":"short"}),
+            super::json!({"token":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}),
+        ] {
+            assert!(super::optional_supervisor_token(&value).is_none());
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        for value in [
+            super::json!({}),
+            super::json!({"timeout_ms":"5"}),
+            super::json!({"timeout_ms":5001}),
+        ] {
+            assert!(super::optional_supervisor_timeout(&value, deadline).is_none());
+        }
+        assert!(
+            super::optional_supervisor_timeout(&super::json!({"timeout_ms":5000}), deadline)
+                .unwrap()
+                < deadline
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_capture_owner_is_retained_after_uncertain_cleanup() {
+        let project = std::env::temp_dir()
+            .join(crate::workloads::TaskIdentity::local("capture-fixture", None).attempt_id);
+        std::fs::create_dir(&project).unwrap();
+        let (capture, owner) = super::supervisor_capture_quarantine(&project).unwrap();
+        let lock = capture.join(".owner.lock");
+        let mut collector = supervisor_fixture(
+            "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(.8)",
+        );
+        collector.owner = Some(owner);
+        let _ = collector.settle(std::time::Instant::now());
+        assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
+        drop(collector);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_capture_death_fixture() {
+        use std::process::Stdio;
+        let Some(root) = std::env::var_os("ASB_SUPERVISOR_CAPTURE_DEATH") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let owner =
+            crate::output_lock::OutputLock::acquire_retained(&root.join("owner.lock"), "busy")
+                .unwrap();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/python3");
+        launch.arg("-c").arg("import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(60)").arg(root.join("ready"));
+        let (mut command, route) = launch.native(Some(&binary));
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::process_gate::retain_install_locks(&mut command, &[owner.raw_fd()]).unwrap();
+        let mut gate = crate::process_gate::Admission::with_workload_controller(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        gate.resume().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code)] // Signal only direct descendants of this test's fixture.
+    fn supervisor_capture_lock_survives_controller_death() {
+        use std::process::{Command, Stdio};
+        struct Cleanup {
+            parent: std::process::Child,
+            stopped: Vec<i32>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.parent.kill();
+                let _ = self.parent.wait();
+                for pid in &self.stopped {
+                    unsafe {
+                        libc::kill(*pid, libc::SIGCONT);
+                    }
+                }
+            }
+        }
+        let root = std::env::temp_dir()
+            .join(crate::workloads::TaskIdentity::local("supervisor-death", None).attempt_id);
+        std::fs::create_dir(&root).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workloads::remote::tests::supervisor_capture_death_fixture",
+                "--nocapture",
+            ])
+            .env("ASB_SUPERVISOR_CAPTURE_DEATH", &root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut cleanup = Cleanup {
+            parent: child,
+            stopped: Vec::new(),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !root.join("ready").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let tasks = std::path::PathBuf::from(format!("/proc/{}/task", cleanup.parent.id()));
+        let guardians: Vec<i32> = std::fs::read_dir(tasks)
+            .unwrap()
+            .flatten()
+            .flat_map(|task| {
+                std::fs::read_to_string(task.path().join("children"))
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .filter_map(|s| s.parse().ok())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(guardians.len(), 1);
+        let guardian = guardians[0];
+        assert_eq!(unsafe { libc::kill(guardian, libc::SIGSTOP) }, 0);
+        cleanup.stopped.push(guardian);
+        let children =
+            std::fs::read_to_string(format!("/proc/{guardian}/task/{guardian}/children")).unwrap();
+        for pid in children
+            .split_whitespace()
+            .filter_map(|s| s.parse::<i32>().ok())
+        {
+            if unsafe { libc::kill(pid, libc::SIGSTOP) } == 0 {
+                cleanup.stopped.push(pid);
+            }
+        }
+        cleanup.parent.kill().unwrap();
+        cleanup.parent.wait().unwrap();
+        assert!(crate::output_lock::OutputLock::acquire(&root.join("owner.lock"), "busy").is_err());
+        for pid in cleanup.stopped.drain(..).rev() {
+            unsafe {
+                libc::kill(pid, libc::SIGCONT);
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if crate::output_lock::OutputLock::acquire(&root.join("owner.lock"), "busy").is_ok() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code)] // Pin only this fixture's current process.
+    fn supervisor_readiness_interrupts_promptly() {
+        use std::os::fd::FromRawFd;
+        use std::process::{Command, Stdio};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let expected = crate::measurements::ProcessIdentity::read(std::process::id()).unwrap();
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, expected.pid, 0) as i32 };
+        assert!(fd >= 0);
+        let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let mut child = Command::new("/usr/bin/python3")
+            .args(["-u", "-c", "import time; time.sleep(5)"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        crate::interruption::request_from_for_test(Arc::clone(&flag));
+        let signal = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            flag.store(true, Ordering::Release);
+        });
+        let start = std::time::Instant::now();
+        let error = super::SupervisorCollector::await_readiness(
+            &mut output,
+            &pidfd,
+            expected,
+            start + std::time::Duration::from_secs(3),
+        )
+        .unwrap_err();
+        crate::interruption::clear_for_test();
+        signal.join().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(error.contains("interrupted"), "{error}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_unadmitted_deadline_hands_off_without_starting_principal() {
+        use std::process::Stdio;
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/remote-supervisor-startup")
+            .join(crate::workloads::TaskIdentity::local("startup", None).attempt_id);
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = root.join("must-not-start");
+        let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/python3");
+        launch
+            .arg("-c")
+            .arg("import pathlib,sys; pathlib.Path(sys.argv[1]).touch()")
+            .arg(&marker);
+        let (mut command, route) = launch.native(Some(&binary));
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut gate = crate::process_gate::Admission::with_workload_controller(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        drop(gate.take_stdin());
+        let start = std::time::Instant::now();
+        let _ = gate.cancel_unadmitted_until(start);
+        let receipt = gate.retain_until_reaped();
+        drop(gate);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        if let Some(receipt) = receipt {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !receipt.load(std::sync::atomic::Ordering::Acquire) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_readiness_rejects_wrong_generation_scope_and_collector_set() {
+        use super::{json, supervisor_ready};
+        let expected = crate::measurements::ProcessIdentity {
+            pid: 123,
+            start_time_ticks: 456,
+        };
+        let ready = json!({"schema_version":1,"status":"ready","pid":123,"start_time_ticks":456,"collectors":["apparmor","landlock"],"scope":"live-attach-unqualified"});
+        assert!(supervisor_ready(&ready, expected));
+        let mut marker = ready.clone();
+        marker["marker_observer"] = json!("attached-unqualified");
+        assert!(supervisor_ready(&marker, expected));
+        marker["marker_observer"] = json!("complete");
+        assert!(!supervisor_ready(&marker, expected));
+        for (field, value) in [
+            ("start_time_ticks", json!(457)),
+            ("scope", json!("complete")),
+            ("collectors", json!(["apparmor"])),
+        ] {
+            let mut changed = ready.clone();
+            changed[field] = value;
+            assert!(!supervisor_ready(&changed, expected));
+        }
+    }
 
     #[test]
     fn activated_response_deadline_allows_guest_cleanup_without_changing_agent_budget() {
@@ -3350,6 +4165,9 @@ sys.stdout.write(result['project_configuration'])
             completed_grade: None,
             settlement: None,
             artifacts: "retained-attempt".into(),
+            supervisor_diagnostic: None,
+            #[cfg(target_os = "linux")]
+            supervisor_collector: None,
         }
     }
 
