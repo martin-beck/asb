@@ -2277,6 +2277,16 @@ fn render_session_temporal_summaries(documents: &BTreeMap<String, Value>) -> Str
     for (name, collector, label) in [
         ("apparmor-session-temporal", "apparmor", "AppArmor"),
         ("landlock-session-temporal", "landlock", "Landlock"),
+        (
+            "apparmor-supervisor-session-temporal",
+            "apparmor",
+            "AppArmor supervisor",
+        ),
+        (
+            "landlock-supervisor-session-temporal",
+            "landlock",
+            "Landlock supervisor",
+        ),
     ] {
         let Some(document) = documents.get(name) else {
             continue;
@@ -2358,6 +2368,13 @@ fn session_temporal_quality(quality: Option<&Value>, collector: &str) -> String 
         bool_label("admission_precedes_execution"),
         bool_label("reader_drained")
     );
+    if let Some(loss) = quality.get("recorded_hook_loss").and_then(Value::as_bool) {
+        result.push_str(if loss {
+            " Recorded hook loss: yes."
+        } else {
+            " Recorded hook loss: none reported; capture may still be incomplete."
+        });
+    }
     if collector == "apparmor" {
         let losses = quality
             .get("transport_losses")

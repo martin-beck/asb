@@ -76,6 +76,50 @@ pub(crate) fn sealed_snapshot(bytes: &[u8], limit: usize) -> io::Result<std::fs:
     std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
+/// Build an immutable snapshot incrementally without buffering it in memory.
+pub(crate) fn sealed_stream(
+    limit: usize,
+    build: impl FnOnce(&mut dyn io::Write) -> Result<(), String>,
+) -> Result<std::fs::File, String> {
+    use std::io::Write;
+    struct Bounded<'a> {
+        file: &'a mut std::fs::File,
+        written: usize,
+        limit: usize,
+    }
+    impl Write for Bounded<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.written) {
+                return Err(io::Error::other("supervisor spool exceeds its bound"));
+            }
+            let count = self.file.write(bytes)?;
+            self.written += count;
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+    let name = std::ffi::CString::new("asb-supervisor-stream").unwrap();
+    let fd =
+        unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    build(&mut Bounded {
+        file: &mut file,
+        written: 0,
+        limit,
+    })?;
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|error| error.to_string())
+}
+
 pub(crate) fn send_snapshot_until(
     socket: BorrowedFd<'_>,
     descriptor: BorrowedFd<'_>,

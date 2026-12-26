@@ -51,6 +51,7 @@ struct SupervisorCollector {
     owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
     target: crate::measurements::ProcessIdentity,
     observation: Option<Value>,
+    stream: Option<std::fs::File>,
 }
 
 #[cfg(target_os = "linux")]
@@ -269,6 +270,7 @@ impl SupervisorCollector {
             let _ = channel.shutdown(std::net::Shutdown::Write);
         }
         let mut received = None;
+        let mut stream = None;
         loop {
             if received.is_none()
                 && let Some(channel) = self.marker_input.as_ref()
@@ -277,7 +279,6 @@ impl SupervisorCollector {
                 match receive_supervisor_snapshot(channel, self.target, poll_deadline) {
                     Ok(value) => {
                         received = value;
-                        self.marker_input.take();
                     }
                     Err(error)
                         if error.kind() == std::io::ErrorKind::TimedOut
@@ -287,20 +288,58 @@ impl SupervisorCollector {
                     }
                 }
             }
+            if received.is_some()
+                && stream.is_none()
+                && let Some(channel) = self.marker_input.as_ref()
+            {
+                use std::os::fd::AsFd;
+                let poll_deadline = deadline.min(Instant::now() + Duration::from_millis(1));
+                if let Ok(fd) = crate::measurements::marker_descriptor::receive_until(
+                    channel.as_fd(),
+                    poll_deadline,
+                ) && crate::measurements::marker_descriptor::validate_sealed(
+                    fd.as_fd(),
+                    crate::measurements::supervisor_stream::MAX_BYTES as i64,
+                )
+                .is_ok()
+                {
+                    stream = Some(std::fs::File::from(fd));
+                    self.marker_input.take();
+                }
+            }
             match self.gate.try_wait() {
                 Ok(Some(status)) if status.success() => {
                     if received.is_none()
-                        && let Some(channel) = self.marker_input.take()
+                        && let Some(channel) = self.marker_input.as_ref()
                     {
                         received = receive_supervisor_snapshot(
-                            &channel,
+                            channel,
                             self.target,
                             Instant::now() + Duration::from_millis(1),
                         )
                         .ok()
                         .flatten();
                     }
+                    if received.is_some()
+                        && stream.is_none()
+                        && let Some(channel) = self.marker_input.as_ref()
+                    {
+                        use std::os::fd::AsFd;
+                        if let Ok(fd) = crate::measurements::marker_descriptor::receive_until(
+                            channel.as_fd(),
+                            Instant::now() + Duration::from_millis(1),
+                        ) && crate::measurements::marker_descriptor::validate_sealed(
+                            fd.as_fd(),
+                            crate::measurements::supervisor_stream::MAX_BYTES as i64,
+                        )
+                        .is_ok()
+                        {
+                            stream = Some(std::fs::File::from(fd));
+                        }
+                    }
+                    self.marker_input.take();
                     self.observation = received;
+                    self.stream = stream;
                     return "settled-unqualified";
                 }
                 Ok(Some(_)) => {
@@ -462,6 +501,7 @@ impl SupervisorCollector {
             owner: Some(owner),
             target: expected,
             observation: None,
+            stream: None,
         })
     }
 
@@ -1493,6 +1533,10 @@ struct Session {
     #[cfg(target_os = "linux")]
     supervisor_observation: Option<Value>,
     #[cfg(target_os = "linux")]
+    supervisor_stream: Option<std::fs::File>,
+    #[cfg(target_os = "linux")]
+    supervisor_stream_target: Option<crate::measurements::ProcessIdentity>,
+    #[cfg(target_os = "linux")]
     supervisor_collector: Option<SupervisorCollector>,
     #[cfg(target_os = "linux")]
     marker_transport: Option<std::os::unix::net::UnixStream>,
@@ -1891,6 +1935,10 @@ fn launch_inner(
         #[cfg(target_os = "linux")]
         supervisor_observation: None,
         #[cfg(target_os = "linux")]
+        supervisor_stream: None,
+        #[cfg(target_os = "linux")]
+        supervisor_stream_target: None,
+        #[cfg(target_os = "linux")]
         supervisor_collector: None,
         #[cfg(target_os = "linux")]
         marker_transport,
@@ -1981,6 +2029,11 @@ impl Session {
             if let Some(mut observation) = collector.observation.take() {
                 observation["settlement_status"] = json!(status);
                 self.supervisor_observation = Some(observation);
+            }
+            if status == "settled-unqualified" {
+                self.supervisor_stream = collector.stream.take();
+                self.supervisor_stream_target =
+                    self.supervisor_stream.as_ref().map(|_| collector.target);
             }
             self.supervisor_diagnostic(status);
         }
@@ -2758,6 +2811,11 @@ impl Session {
         ) {
             session.supervisor_observation = Some(observation);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(session) = context.measurements.as_deref_mut() {
+            session.supervisor_stream = self.supervisor_stream.take();
+            session.supervisor_stream_target = self.supervisor_stream_target.take();
+        }
         if result.is_err() && self.preparation_active {
             self.preparation_active = false;
             if let Some(session) = context.measurements.as_deref_mut() {
@@ -3412,6 +3470,7 @@ mod tests {
             owner: None,
             target: crate::measurements::ProcessIdentity::read(std::process::id()).unwrap(),
             observation: None,
+            stream: None,
         }
     }
 
@@ -3557,6 +3616,11 @@ os.write(fd,{payload:?}.encode())
 fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
 ro=os.open('/proc/self/fd/'+str(fd),os.O_RDONLY)
 s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
+fd2=os.memfd_create('timed',os.MFD_ALLOW_SEALING)
+os.write(fd2,b'timed evidence')
+fcntl.fcntl(fd2,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
+ro2=os.open('/proc/self/fd/'+str(fd2),os.O_RDONLY)
+s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro2]))])
 "#,
             payload = observation.to_string()
         );
@@ -3585,6 +3649,7 @@ s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
             "settled-unqualified"
         );
         assert_eq!(collector.observation, Some(observation));
+        assert!(collector.stream.is_some());
     }
 
     #[cfg(target_os = "linux")]
@@ -5033,6 +5098,10 @@ sys.stdout.write(result['project_configuration'])
             supervisor_diagnostic: None,
             #[cfg(target_os = "linux")]
             supervisor_observation: None,
+            #[cfg(target_os = "linux")]
+            supervisor_stream: None,
+            #[cfg(target_os = "linux")]
+            supervisor_stream_target: None,
             #[cfg(target_os = "linux")]
             supervisor_collector: None,
             #[cfg(target_os = "linux")]

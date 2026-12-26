@@ -2044,7 +2044,10 @@ pub(super) fn load_collectors_with_hook(
         }
         if matches!(
             name,
-            "apparmor-session-temporal" | "landlock-session-temporal"
+            "apparmor-session-temporal"
+                | "landlock-session-temporal"
+                | "apparmor-supervisor-session-temporal"
+                | "landlock-supervisor-session-temporal"
         ) {
             let value = read_text_limit_with_policy(
                 &file,

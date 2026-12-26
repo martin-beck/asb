@@ -15,9 +15,17 @@ pub(crate) fn supervisor_hook_totals(
     reader: impl std::io::Read,
     target: measurements::ProcessIdentity,
 ) -> Result<serde_json::Value, String> {
+    supervisor_hook_stream(reader, target, |_| Ok(()))
+}
+
+pub(crate) fn supervisor_hook_stream(
+    reader: impl std::io::Read,
+    target: measurements::ProcessIdentity,
+    mut emit: impl FnMut(&measurements::SupervisorHookObservation) -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
     let mut counts = measurements::SupervisorHookCounts::default();
     let stream = protocol::decode_reader_events_with_losses(reader, true, |event| {
-        counts.observe(&measurements::SupervisorHookObservation {
+        let observation = measurements::SupervisorHookObservation {
             sequence: event.sequence,
             pid: event.pid,
             tid: event.tid,
@@ -28,7 +36,9 @@ pub(crate) fn supervisor_hook_totals(
             hook_id: event.id,
             entry_ns: event.entry_ns,
             exit_ns: event.exit_ns,
-        })
+        };
+        counts.observe(&observation)?;
+        emit(&observation)
     })?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid

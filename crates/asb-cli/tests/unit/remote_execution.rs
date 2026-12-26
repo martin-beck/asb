@@ -218,6 +218,10 @@ closed()
             #[cfg(target_os = "linux")]
             supervisor_observation: None,
             #[cfg(target_os = "linux")]
+            supervisor_stream: None,
+            #[cfg(target_os = "linux")]
+            supervisor_stream_target: None,
+            #[cfg(target_os = "linux")]
             supervisor_collector: None,
             #[cfg(target_os = "linux")]
             marker_transport: None,

@@ -133,6 +133,8 @@ mod producer;
 pub(crate) mod replay_marker;
 pub(crate) mod supervisor_observation;
 #[cfg(target_os = "linux")]
+pub(crate) mod supervisor_stream;
+#[cfg(target_os = "linux")]
 pub(crate) use collector_channel_launcher::entry as collector_channel_launch;
 #[allow(dead_code)] // Experimental join; controller-owned provenance is not yet available.
 pub(crate) mod replay_identity_join;
@@ -1011,6 +1013,10 @@ pub struct Session {
     #[cfg(target_os = "linux")]
     pub(crate) supervisor_observation: Option<serde_json::Value>,
     #[cfg(target_os = "linux")]
+    pub(crate) supervisor_stream: Option<std::fs::File>,
+    #[cfg(target_os = "linux")]
+    pub(crate) supervisor_stream_target: Option<ProcessIdentity>,
+    #[cfg(target_os = "linux")]
     boundary_handshake_incomplete: bool,
     #[cfg(target_os = "linux")]
     boundary_handshake_attempted: bool,
@@ -1385,6 +1391,10 @@ impl Session {
             replay_marker_descriptor: None,
             #[cfg(target_os = "linux")]
             supervisor_observation: None,
+            #[cfg(target_os = "linux")]
+            supervisor_stream: None,
+            #[cfg(target_os = "linux")]
+            supervisor_stream_target: None,
             #[cfg(target_os = "linux")]
             boundary_handshake_incomplete: false,
             #[cfg(target_os = "linux")]
@@ -2121,6 +2131,55 @@ impl Session {
             return full;
         }
         serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified","target":target,"collectors":results})
+    }
+
+    /// Stream path-free hook intervals only from stopped, guarded capture objects.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn supervisor_timed_stream(
+        &mut self,
+        target: ProcessIdentity,
+        output: &mut dyn std::io::Write,
+    ) -> Result<(), String> {
+        supervisor_stream::header(output, target)?;
+        for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
+            let mut matching = self
+                .stopped_collectors
+                .iter_mut()
+                .filter(|item| item.collector.name == *name);
+            let item = matching
+                .next()
+                .ok_or("supervisor collector did not settle")?;
+            if matching.next().is_some()
+                || !item.completion.capture_complete
+                || item.completion.guardian_cleanup_confirmed != Some(true)
+                || item.completion.error.is_some()
+            {
+                return Err("supervisor collector settlement unavailable".into());
+            }
+            let capture = &mut item.collector.captures[0];
+            capture.freeze()?;
+            let mut emit = |event: &SupervisorHookObservation| {
+                supervisor_stream::event(output, index as u8, event)
+            };
+            let totals = match *name {
+                "apparmor" => collectors::adapters::apparmor::supervisor_hook_stream(
+                    capture.reader()?,
+                    target,
+                    &mut emit,
+                )?,
+                "landlock" => {
+                    collectors::adapters::landlock::implementation::supervisor_hook_stream(
+                        capture.reader()?,
+                        target,
+                        &mut emit,
+                    )?
+                }
+                _ => unreachable!(),
+            };
+            capture.verify_stopped()?;
+            supervisor_stream::collector_end(output, index as u8, &totals)?;
+        }
+        supervisor_stream::end(output)
     }
 
     /// Settle collectors without creating benchmark or agent-turn records.

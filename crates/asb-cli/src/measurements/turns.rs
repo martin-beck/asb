@@ -1996,6 +1996,38 @@ pub(crate) fn publish(
     let proxy_call_key = state.proxy_call_key;
     let replay_observation = state.replay_observation.clone();
     drop(state);
+    #[cfg(target_os = "linux")]
+    if let Some(stream) = session.supervisor_stream.take() {
+        let execution = session.execution_window_document();
+        let target = session.supervisor_stream_target.take();
+        let result = target
+            .zip(raw_boundaries.as_ref().zip(sessions.as_ref()))
+            .ok_or_else(|| "session timeline unavailable".to_owned())
+            .and_then(|(target, (boundaries, sessions))| {
+                super::supervisor_stream::summarize(
+                    &stream, target, boundaries, sessions, &execution,
+                )
+            });
+        for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
+            let document = match &result {
+                Ok(documents) => documents[index].clone(),
+                Err(_) => {
+                    serde_json::json!({"schema_version":1,"collector":name,"status":"unavailable",
+                    "reason":"supervisor stream or common session clock unavailable"})
+                }
+            };
+            if super::write_json(
+                &session
+                    .dir
+                    .join(format!("{name}-supervisor-session-temporal.json")),
+                &document,
+            )
+            .is_err()
+            {
+                eprintln!("ASB: optional supervisor temporal summary unavailable");
+            }
+        }
+    }
     for (name, collector) in [
         ("apparmor-session-temporal.json", "apparmor"),
         ("landlock-session-temporal.json", "landlock"),
@@ -3105,6 +3137,38 @@ pub(crate) fn controller_execution_envelope_from_document(
         start_ns,
         end_ns,
     })
+}
+
+/// Qualify host-kernel timestamps against the final adapter clock and stable
+/// controller execution clock evidence. This establishes time conversion only.
+#[cfg(target_os = "linux")]
+pub(crate) fn supervisor_kernel_clock(
+    boundaries: &Boundaries,
+    execution: &serde_json::Value,
+) -> Option<KernelMonotonicClock> {
+    let controller = if execution["schema_version"] == 1
+        && execution["status"] == "observed"
+        && execution["scope"] == "controller-post-resume-observation-v1"
+        && execution["clock"] == "CLOCK_MONOTONIC"
+        && execution["root"].is_null()
+        && execution["live_observations"] == 0
+        && execution["start_bound_ns"]
+            .as_u64()
+            .zip(execution["end_bound_ns"].as_u64())
+            .is_some_and(|(start, end)| start < end)
+    {
+        let begin: MonotonicClockEvidence =
+            serde_json::from_value(execution["phase_clock_begin"].clone()).ok()?;
+        let finish: MonotonicClockEvidence =
+            serde_json::from_value(execution["phase_clock_end"].clone()).ok()?;
+        (begin == finish).then_some(begin)?
+    } else {
+        controller_execution_bounds(execution)?.2
+    };
+    if boundaries.kernel_monotonic_boot_domain.as_deref()? != controller.boot_domain {
+        return None;
+    }
+    boundaries.kernel_monotonic_clock()
 }
 
 fn controller_execution_bounds(

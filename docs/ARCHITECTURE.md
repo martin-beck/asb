@@ -110,6 +110,14 @@ Small supervisor captures retain individual marker and hook records in the
 receipt. Larger captures fall back to bounded per-hook totals, without
 individual interval detail. The raw collector capture remains subject to its
 own evidence bounds and retention.
+When both supervisor captures settle, an optional sealed bounded descriptor
+transports path-free hook intervals to the controller. After final session
+windows are available, ASB streams these intervals through the shared temporal
+classifier only when the controller and agent boot/clock evidence agrees.
+Incomplete frames, unavailable clocks, and failed settlement produce no
+temporal summary. The descriptor has a 256 MiB cap; exceeding it makes this
+optional summary unavailable. A temporal match is not causal ownership and
+the live attachment does not establish capture completeness.
 
 Snapshot replay offers an opt-in bounded application witness for an embedding
 caller. It records before and after the synchronous snapshot apply operation,

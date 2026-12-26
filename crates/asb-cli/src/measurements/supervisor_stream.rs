@@ -1,0 +1,290 @@
+//! Bounded, sealed and path-free supervisor event spool. Temporal matches are not causality.
+use super::{
+    ProcessIdentity, SupervisorHookObservation, marker_descriptor,
+    turn_attribution::SessionCounter,
+    turns::{Boundaries, SessionTimeline},
+};
+use std::io::{BufReader, Read, Write};
+use std::os::fd::AsFd;
+
+pub(crate) const MAX_BYTES: usize = 256 * 1024 * 1024;
+const MAGIC: &[u8; 8] = b"ASBSUP01";
+const EVENT_BYTES: usize = 51;
+
+fn write(output: &mut dyn Write, bytes: &[u8]) -> Result<(), String> {
+    output.write_all(bytes).map_err(|error| error.to_string())
+}
+
+pub(crate) fn header(output: &mut dyn Write, target: ProcessIdentity) -> Result<(), String> {
+    write(output, MAGIC)?;
+    write(output, &target.pid.to_le_bytes())?;
+    write(output, &target.start_time_ticks.to_le_bytes())
+}
+
+pub(crate) fn event(
+    output: &mut dyn Write,
+    collector: u8,
+    event: &SupervisorHookObservation,
+) -> Result<(), String> {
+    write(output, &[1, collector])?;
+    write(output, &event.sequence.to_le_bytes())?;
+    write(output, &event.pid.to_le_bytes())?;
+    write(output, &event.tid.to_le_bytes())?;
+    write(output, &event.generation.to_le_bytes())?;
+    write(output, &event.leader_generation.to_le_bytes())?;
+    write(output, &event.hook_id.to_le_bytes())?;
+    write(output, &event.entry_ns.to_le_bytes())?;
+    write(output, &event.exit_ns.to_le_bytes())
+}
+
+pub(crate) fn collector_end(
+    output: &mut dyn Write,
+    collector: u8,
+    totals: &serde_json::Value,
+) -> Result<(), String> {
+    let count = totals["hook_totals"]["observed"]
+        .as_u64()
+        .ok_or("missing supervisor count")?;
+    let loss = match totals["hook_quality"].as_str() {
+        Some("unqualified-live-attach") => 0,
+        Some("unavailable-recorded-loss") => 1,
+        _ => return Err("invalid supervisor hook quality".into()),
+    };
+    write(output, &[2, collector, loss])?;
+    write(output, &count.to_le_bytes())
+}
+
+pub(crate) fn end(output: &mut dyn Write) -> Result<(), String> {
+    write(output, &[3])
+}
+
+fn read_u64(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes.try_into().expect("fixed field"))
+}
+fn read_u32(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes.try_into().expect("fixed field"))
+}
+
+/// Consume only an immutable descriptor and require complete ordered collector frames.
+pub(crate) fn summarize(
+    file: &std::fs::File,
+    target: ProcessIdentity,
+    boundaries: &Boundaries,
+    sessions: &SessionTimeline,
+    execution: &serde_json::Value,
+) -> Result<[serde_json::Value; 2], String> {
+    marker_descriptor::validate_sealed(file.as_fd(), MAX_BYTES as i64)
+        .map_err(|error| error.to_string())?;
+    let clock = super::turns::supervisor_kernel_clock(boundaries, execution)
+        .ok_or("supervisor/agent clock correspondence unavailable")?;
+    let mut counters = [
+        SessionCounter::new(boundaries, sessions)?,
+        SessionCounter::new(boundaries, sessions)?,
+    ];
+    let reopened = std::fs::File::open(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(file)
+    ))
+    .map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(reopened);
+    let mut head = [0; 20];
+    reader
+        .read_exact(&mut head)
+        .map_err(|_| "truncated supervisor stream")?;
+    if &head[..8] != MAGIC
+        || read_u32(&head[8..12]) != target.pid
+        || read_u64(&head[12..20]) != target.start_time_ticks
+    {
+        return Err("supervisor stream target mismatch".into());
+    }
+    let mut current = 0usize;
+    let mut seen = [0u64; 2];
+    let mut previous = [0u64; 2];
+    let mut losses = [false; 2];
+    loop {
+        let mut tag = [0u8; 1];
+        reader
+            .read_exact(&mut tag)
+            .map_err(|_| "truncated supervisor stream")?;
+        match tag[0] {
+            1 if current < 2 => {
+                let mut body = [0u8; EVENT_BYTES];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor event")?;
+                if body[0] as usize != current {
+                    return Err("supervisor collector order mismatch".into());
+                }
+                let event = SupervisorHookObservation {
+                    sequence: read_u64(&body[1..9]),
+                    pid: read_u32(&body[9..13]),
+                    tid: read_u32(&body[13..17]),
+                    generation: read_u64(&body[17..25]),
+                    leader_generation: read_u64(&body[25..33]),
+                    hook_id: u16::from_le_bytes(body[33..35].try_into().unwrap()),
+                    entry_ns: read_u64(&body[35..43]),
+                    exit_ns: read_u64(&body[43..51]),
+                };
+                if !event.valid()
+                    || usize::from(event.hook_id) > super::MAX_SUPERVISOR_HOOK_KIND
+                    || event.sequence <= previous[current]
+                {
+                    return Err("invalid supervisor event".into());
+                }
+                previous[current] = event.sequence;
+                seen[current] = seen[current]
+                    .checked_add(1)
+                    .ok_or("supervisor event count overflow")?;
+                counters[current].observe(
+                    clock.normalize(event.entry_ns),
+                    clock.normalize(event.exit_ns),
+                );
+            }
+            2 if current < 2 => {
+                let mut body = [0u8; 10];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor collector end")?;
+                if body[0] as usize != current
+                    || body[1] > 1
+                    || read_u64(&body[2..10]) != seen[current]
+                {
+                    return Err("supervisor collector count or quality mismatch".into());
+                }
+                losses[current] = body[1] != 0;
+                current += 1;
+            }
+            3 if current == 2 => {
+                let mut trailing = [0u8; 1];
+                if reader
+                    .read(&mut trailing)
+                    .map_err(|error| error.to_string())?
+                    != 0
+                {
+                    return Err("trailing supervisor stream data".into());
+                }
+                break;
+            }
+            _ => return Err("invalid supervisor stream order".into()),
+        }
+    }
+    Ok(std::array::from_fn(|index| {
+        let name = ["apparmor", "landlock"][index];
+        let mut document = counters[index].document(name);
+        document["scope"] = serde_json::json!(
+            "live-attached supervisor hook intervals; temporal overlap is not causal ownership"
+        );
+        document["capture_quality"] = serde_json::json!({"live_attach":true,"admission_precedes_execution":false,"reader_drained":false,"recorded_hook_loss":losses[index]});
+        document
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::measurements::turns::{self, Turn};
+
+    fn fixture() -> (Boundaries, SessionTimeline, serde_json::Value) {
+        let evidence = turns::current_monotonic_clock_evidence().unwrap();
+        let boundaries = Boundaries {
+            schema_version: 1,
+            clock: "CLOCK_MONOTONIC".into(),
+            clock_domain: turns::clock_domain().unwrap(),
+            kernel_monotonic_offset_seconds: Some(evidence.offset_seconds),
+            kernel_monotonic_offset_nanos: Some(evidence.offset_nanos),
+            kernel_monotonic_boot_domain: Some(evidence.boot_domain.clone()),
+            edge_attribution_envelope: None,
+            completed: true,
+            turn_end_events: 2,
+            total_turns: 2,
+            turns: vec![
+                Turn {
+                    index: 1,
+                    start_ns: 10,
+                    end_ns: 20,
+                    tool_calls: None,
+                },
+                Turn {
+                    index: 2,
+                    start_ns: 20,
+                    end_ns: 30,
+                    tool_calls: None,
+                },
+            ],
+        };
+        let sessions = SessionTimeline::pi_root(&boundaries);
+        let execution = serde_json::json!({"schema_version":1,"status":"observed",
+            "scope":"controller-post-resume-observation-v1","clock":"CLOCK_MONOTONIC",
+            "root":null,"live_observations":0,"start_bound_ns":1,"end_bound_ns":40,
+            "phase_clock_begin":evidence,"phase_clock_end":evidence});
+        assert_eq!(evidence.offset_seconds, 0);
+        assert_eq!(evidence.offset_nanos, 0);
+        (boundaries, sessions, execution)
+    }
+
+    fn make_stream(extra: usize) -> std::fs::File {
+        marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+            header(output, ProcessIdentity { pid: 42, start_time_ticks: 100 })?;
+            for collector in 0..2u8 {
+                for index in 0..extra {
+                    event(output, collector, &SupervisorHookObservation {
+                        sequence: index as u64 + 1, pid: 42, tid: 42, generation: 1,
+                        leader_generation: 1, hook_id: 7, entry_ns: 11, exit_ns: 12,
+                    })?;
+                }
+                collector_end(output, collector, &serde_json::json!({"hook_totals":{"observed":extra},
+                    "hook_quality":if collector == 0 { "unqualified-live-attach" } else { "unavailable-recorded-loss" }}))?;
+            }
+            end(output)
+        }).unwrap()
+    }
+
+    #[test]
+    fn supervisor_stream_classifies_large_validated_capture_and_rejects_bad_clock() {
+        let (boundaries, sessions, mut execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let stream = make_stream(100_001);
+        let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+        assert_eq!(result[0]["observed"], 100_001);
+        assert_eq!(result[0]["by_session_turn"][0]["events"], 100_001);
+        assert_eq!(result[1]["capture_quality"]["recorded_hook_loss"], true);
+        assert!(
+            summarize(
+                &stream,
+                ProcessIdentity {
+                    pid: 43,
+                    start_time_ticks: 100
+                },
+                &boundaries,
+                &sessions,
+                &execution
+            )
+            .is_err()
+        );
+        execution["phase_clock_end"]["offset_nanos"] = serde_json::json!(999);
+        assert!(summarize(&stream, target, &boundaries, &sessions, &execution).is_err());
+    }
+
+    #[test]
+    fn supervisor_stream_rejects_truncation_and_unsealed_data() {
+        let (boundaries, sessions, execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let truncated =
+            marker_descriptor::sealed_stream(MAX_BYTES, |output| header(output, target)).unwrap();
+        assert!(summarize(&truncated, target, &boundaries, &sessions, &execution).is_err());
+        assert!(marker_descriptor::sealed_stream(4, |output| header(output, target)).is_err());
+        let bad_count = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+            header(output, target)?;
+            collector_end(output, 0, &serde_json::json!({"hook_totals":{"observed":1},"hook_quality":"unqualified-live-attach"}))?;
+            collector_end(output, 1, &serde_json::json!({"hook_totals":{"observed":0},"hook_quality":"unqualified-live-attach"}))?;
+            end(output)
+        }).unwrap();
+        assert!(summarize(&bad_count, target, &boundaries, &sessions, &execution).is_err());
+    }
+}
