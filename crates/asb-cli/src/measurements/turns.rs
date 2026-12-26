@@ -1363,12 +1363,26 @@ impl NativeReplayIdentity {
     }
 }
 
+fn legacy_identity_assignments_have_sequences(value: &serde_json::Value) -> bool {
+    value
+        .get("assigned")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|assigned| {
+            assigned
+                .iter()
+                .any(|item| item.get("broker_observed_snapshot_sequence").is_some())
+        })
+}
+
 pub(crate) fn validate_native_replay_identity_document(
     document: &serde_json::Value,
 ) -> Result<(), String> {
     let Some(value) = document.get("native_replay_observation") else {
         return Ok(());
     };
+    if legacy_identity_assignments_have_sequences(value) {
+        return Err("legacy inline replay identity contains snapshot sequences".into());
+    }
     let identity: NativeReplayIdentity =
         serde_json::from_value(value.clone()).map_err(|_| "malformed replay identity")?;
     if !identity.valid() {
@@ -1497,6 +1511,11 @@ pub(crate) fn validate_native_replay_identity_pages(
             || item.sha256 != format!("{:x}", Sha256::digest(text.as_bytes()))
         {
             return Err("replay identity page checksum or size mismatch".into());
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|_| "malformed replay identity page")?;
+        if legacy_identity_assignments_have_sequences(&value) {
+            return Err("legacy replay identity page contains snapshot sequences".into());
         }
         let page: ReplayIdentityPage =
             serde_json::from_str(&text).map_err(|_| "malformed replay identity page")?;
@@ -2975,9 +2994,13 @@ mod tests {
                 operation.native_call_id_sha256 = None;
             }
             let mut document = serde_json::json!({"semantic_operations":public_semantic});
+            let mut legacy_identity = identity.clone();
+            for assignment in &mut legacy_identity.assigned {
+                assignment.broker_observed_snapshot_sequence = None;
+            }
             attach_optional_replay_identity(
                 &mut document,
-                Some(&identity),
+                Some(&legacy_identity),
                 MAX_REPLAY_OBSERVATIONS,
             );
             assert!(validate_native_replay_identity_document(&document).is_ok());
@@ -3216,6 +3239,76 @@ mod tests {
                 mismatch["native_replay_observation_pages"]["assigned_count"] =
                     serde_json::json!(count + 1);
                 assert!(validate_native_replay_identity_pages(&root, &mismatch).is_err());
+                if count > 1 {
+                    use sha2::{Digest, Sha256};
+                    let original_bytes = std::fs::read(&page).unwrap();
+                    for sequence in [serde_json::json!(2), serde_json::Value::Null] {
+                        let mut modified_page: serde_json::Value =
+                            serde_json::from_slice(&original_bytes).unwrap();
+                        for item in modified_page["assigned"]
+                            .as_array_mut()
+                            .unwrap()
+                            .iter_mut()
+                            .take(2)
+                        {
+                            item["broker_observed_snapshot_sequence"] = sequence.clone();
+                        }
+                        let modified_bytes = serde_json::to_vec(&modified_page).unwrap();
+                        let mut modified_document = document.clone();
+                        modified_document
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("native_replay_snapshot_sequences_v1");
+                        modified_document["native_replay_observation_pages"]["pages"][0]["sha256"] =
+                            serde_json::json!(format!("{:x}", Sha256::digest(&modified_bytes)));
+                        let detail_bytes =
+                            document["native_replay_observation_pages"]["detail_bytes"]
+                                .as_u64()
+                                .unwrap() as usize;
+                        modified_document["native_replay_observation_pages"]["detail_bytes"] = serde_json::json!(
+                            detail_bytes - original_bytes.len() + modified_bytes.len()
+                        );
+                        std::fs::write(&page, &modified_bytes).unwrap();
+                        let error =
+                            validate_native_replay_identity_pages(&root, &modified_document)
+                                .unwrap_err();
+                        assert!(
+                            error.contains(
+                                "legacy replay identity page contains snapshot sequences"
+                            )
+                        );
+                    }
+                    let original_text = std::str::from_utf8(&original_bytes).unwrap();
+                    let duplicate_bytes = original_text
+                        .replacen(
+                            "\"schema_version\": 1",
+                            "\"schema_version\": 1,\"schema_version\": 1",
+                            1,
+                        )
+                        .into_bytes();
+                    assert_ne!(duplicate_bytes, original_bytes);
+                    let mut duplicate_document = document.clone();
+                    duplicate_document
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("native_replay_snapshot_sequences_v1");
+                    duplicate_document["native_replay_observation_pages"]["pages"][0]["sha256"] =
+                        serde_json::json!(format!("{:x}", Sha256::digest(&duplicate_bytes)));
+                    let detail_bytes = document["native_replay_observation_pages"]["detail_bytes"]
+                        .as_u64()
+                        .unwrap() as usize;
+                    duplicate_document["native_replay_observation_pages"]["detail_bytes"] = serde_json::json!(
+                        detail_bytes - original_bytes.len() + duplicate_bytes.len()
+                    );
+                    std::fs::write(&page, &duplicate_bytes).unwrap();
+                    assert!(
+                        validate_native_replay_identity_pages(&root, &duplicate_document)
+                            .unwrap_err()
+                            .contains("malformed replay identity page")
+                    );
+                    std::fs::write(&page, original_bytes).unwrap();
+                    assert!(validate_native_replay_identity_pages(&root, &document).is_ok());
+                }
                 std::fs::write(&page, b"{}").unwrap();
                 assert!(validate_native_replay_identity_pages(&root, &document).is_err());
             }
@@ -3603,6 +3696,27 @@ mod tests {
         bad_sequence["native_replay_observation"]["assigned"][0]["broker_observed_snapshot_sequence"] =
             serde_json::json!(1);
         assert!(validate_native_replay_identity_document(&bad_sequence).is_err());
+        for sequence in [serde_json::json!(2), serde_json::Value::Null] {
+            let mut inline = valid.clone();
+            inline["native_replay_observation"]["assigned"][0]["broker_observed_snapshot_sequence"] =
+                sequence.clone();
+            let mut second = inline["native_replay_observation"]["assigned"][0].clone();
+            second["ordinal"] = serde_json::json!(1);
+            second["semantic_operation"] = serde_json::json!("turn-1-tool-2");
+            inline["native_replay_observation"]["completed_exchanges"] = serde_json::json!(2);
+            inline["native_replay_observation"]["assigned"]
+                .as_array_mut()
+                .unwrap()
+                .push(second);
+            let mut operation = inline["semantic_operations"][0].clone();
+            operation["id"] = serde_json::json!("turn-1-tool-2");
+            inline["semantic_operations"]
+                .as_array_mut()
+                .unwrap()
+                .push(operation);
+            let error = validate_native_replay_identity_document(&inline).unwrap_err();
+            assert!(error.contains("legacy inline replay identity contains snapshot sequences"));
+        }
     }
     #[test]
     fn replay_identity_is_unique_attempt_local_and_private_for_both_adapters() {
