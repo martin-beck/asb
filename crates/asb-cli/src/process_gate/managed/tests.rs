@@ -132,6 +132,138 @@ fn supervisor_lifecycle_gate(script: String) -> ManagedGate {
         .unwrap()
 }
 
+#[test]
+fn workload_guardian_releases_private_marker_socket_after_principal_exit() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::process::CommandExt;
+
+    let scope = test_support::Scope::new();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let script = "import os,socket\ns=socket.socket(fileno=int(os.environ.pop('ASB_CONTROLLER_MARKER_FD')))\ns.sendall(b'x')\ns.close()\n";
+    let (mut command, route) = command(&binary, "/usr/bin/python3", &["-c".into(), script.into()]);
+    let (mut parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+    parent
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    let fd = child.as_raw_fd();
+    command.env(
+        crate::process_gate::CONTROLLER_MARKER_FD,
+        crate::process_gate::marker_channel_environment(child.as_fd()).unwrap(),
+    );
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut gate = Admission::with_workload_controller(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    drop(child);
+    gate.resume().unwrap();
+    let mut bytes = [0; 1];
+    parent.read_exact(&mut bytes).unwrap();
+    assert_eq!(bytes, *b"x");
+    assert_eq!(parent.read(&mut bytes).unwrap(), 0);
+    assert!(gate.wait().unwrap().success());
+    drop(gate);
+    scope.wait_finished();
+}
+
+#[test]
+#[allow(unsafe_code)] // Only this fixture's owned socket changes inheritance.
+fn workload_guardian_ignores_marker_socket_lost_before_exec() {
+    use std::os::fd::AsFd;
+    let scope = test_support::Scope::new();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let script = "import os; assert 'ASB_CONTROLLER_MARKER_FD' not in os.environ; print('ready')";
+    let (mut command, route) = command(&binary, "/usr/bin/python3", &["-c".into(), script.into()]);
+    let (_parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+    // Rust sockets are CLOEXEC, modelling a failed optional F_SETFD setup.
+    command.env(
+        crate::process_gate::CONTROLLER_MARKER_FD,
+        crate::process_gate::marker_channel_environment(child.as_fd()).unwrap(),
+    );
+    let mut gate = Admission::with_workload_controller(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    drop(child);
+    gate.resume().unwrap();
+    assert!(gate.wait().unwrap().success());
+    let mut output = String::new();
+    gate.take_stdout()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert_eq!(output, "ready\n");
+    drop(gate);
+    scope.wait_finished();
+}
+
+#[test]
+#[allow(unsafe_code)] // Replaces only the fixture's owned descriptor in the child.
+fn workload_guardian_rejects_reused_unix_marker_descriptor() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::process::CommandExt;
+    let scope = test_support::Scope::new();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let script = "import os; assert 'ASB_CONTROLLER_MARKER_FD' not in os.environ; print('ready')";
+    let (mut command, route) = command(&binary, "/usr/bin/python3", &["-c".into(), script.into()]);
+    let (_parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (_other_parent, other_child) = std::os::unix::net::UnixStream::pair().unwrap();
+    let fd = child.as_raw_fd();
+    let other_fd = other_child.as_raw_fd();
+    command.env(
+        crate::process_gate::CONTROLLER_MARKER_FD,
+        crate::process_gate::marker_channel_environment(child.as_fd()).unwrap(),
+    );
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(other_fd, fd) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut gate = Admission::with_workload_controller(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    gate.resume().unwrap();
+    assert!(gate.wait().unwrap().success());
+    let mut output = String::new();
+    gate.take_stdout()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert_eq!(output, "ready\n");
+    drop(gate);
+    scope.wait_finished();
+}
+
 fn fixture_pidfd(pid: u32) -> std::fs::File {
     use std::os::fd::FromRawFd;
 
@@ -552,6 +684,48 @@ fn optional_admission_respects_caller_deadline_and_interruption() {
         assert!(start.elapsed() < Duration::from_secs(1));
         assert!(!marker.exists());
     }
+}
+
+#[test]
+fn optional_admitted_stopped_guardian_is_cancelled_without_starting_principal() {
+    let scope = test_support::Scope::new();
+    let directory = root();
+    let started = directory.join("must-not-start");
+    let lock_path = directory.join("owner.lock");
+    let owner = crate::output_lock::OutputLock::acquire_retained(&lock_path, "busy").unwrap();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let script = format!(
+        "from pathlib import Path\nPath({:?}).touch()\n",
+        started.to_str().unwrap()
+    );
+    let (mut command, route) = command(&binary, "/usr/bin/python3", &["-c".into(), script]);
+    crate::process_gate::retain_install_locks(&mut command, &[owner.raw_fd()]).unwrap();
+    let mut gate = Admission::with_workload_controller(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let identity = fixture_pidfd(gate.id());
+    gate.wait_stopped().unwrap();
+    let result = gate.resume_before(Instant::now() + Duration::from_secs(8), || true);
+    assert!(result.is_err());
+    assert!(gate.admitted);
+    assert!(gate.cancel_optional_start_until(Instant::now()).is_none());
+    let receipt = gate.retain_until_reaped().unwrap();
+    drop(gate);
+    scope.wait_finished();
+    assert!(receipt.load(std::sync::atomic::Ordering::Acquire));
+    assert_fixture_exited(&identity);
+    assert!(!started.exists());
+    assert!(crate::output_lock::OutputLock::acquire_retained(&lock_path, "busy").is_err());
+    drop(owner);
+    assert!(crate::output_lock::OutputLock::acquire_retained(&lock_path, "busy").is_ok());
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

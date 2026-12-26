@@ -1362,8 +1362,8 @@ class IsolatedSnapshot:
                         frame=read_control_frame(peer,marker_deadline)
                     finally:os.close(peer_fd)
                     # The supervisor remains blocked while its candidate host
-                    # identity is checked. No observer exists yet, so the
-                    # subsequent response always disables marker calls.
+                    # identity and the optional observer are checked. Even an
+                    # attached observer does not establish causal ownership.
                     pinned=None
                     try:
                         self._check_generation()
@@ -1379,10 +1379,12 @@ class IsolatedSnapshot:
                     observer_status='unavailable'
                     if pinned is not None and supervisor_observer is not None:
                         try:
-                            observer_status=supervisor_observer(pid,pinned,marker_deadline)
+                            observer_status=supervisor_observer(pid,pinned,marker_deadline,self.marker_fd)
                         except Exception:
                             observer_status='unavailable'
-                    self.marker_readiness=controller_handshake(frame,self.marker_fd,peer,marker_deadline)
+                    attempt=bytes.fromhex(self.task.attempt.removeprefix('asb-'))
+                    self.marker_readiness=controller_handshake(frame,self.marker_fd,peer,marker_deadline,
+                        attempt=attempt,observer_ready=observer_status == 'ready' and pinned is not None)
                     self.marker_readiness['supervisor_collector']=observer_status if observer_status in ('ready','unavailable') else 'unavailable'
                     self.marker_readiness['supervisor']='peer-pidfd-pinned-unverified' if pinned is not None else 'unavailable'
                     if pinned is not None:self.marker_readiness['start_ticks']=pinned
