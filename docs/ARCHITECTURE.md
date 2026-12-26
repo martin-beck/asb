@@ -5,8 +5,9 @@ operation ID and returns independently qualified pairs separately. It checks
 the collector-specific transport, attempt, clock, supervisor generation,
 handler generation, broker snapshot sequence and identity correspondence.
 Only a controller-witnessed unrelated exchange is ignored; an unexplained or
-cross-scope marker invalidates the stream. Complete capture and lifecycle
-receipts are required independently of broker correspondence. Task-writable
+cross-scope marker invalidates the stream. Independently validated aggregate
+capture and lifecycle statuses accompany each pair, even when incomplete or
+unavailable; they cannot establish marker integrity or broker correspondence. Task-writable
 identity pages and their checksums cannot supply controller provenance; no
 production constructor for that evidence exists. A matching apply interval
 does not establish causality, asynchronous descendant coverage, or complete
@@ -16,7 +17,11 @@ by the native replay observation limit, and the total marker count by twice
 that limit; excess records make the stream unavailable, including excess
 duplicates. Semantic IDs use the existing bounded ASCII alphanumeric/hyphen
 format. Capture and lifecycle completeness are supplied by the future
-collector validator, not inferred from matching records. A future adapter must
+collector validator, not inferred from matching records. The classifier keeps
+marker and event quality separately on an exact-thread, strictly contained
+observed association. This is not a completeness or causality claim; missing,
+malformed, overlapping, out-of-scope or unproven evidence stays unavailable.
+A future adapter must
 independently bind agent source and session to the controller witness; the
 prototype does not yet establish those bindings or any real provenance.
 

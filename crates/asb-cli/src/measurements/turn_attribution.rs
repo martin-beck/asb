@@ -10,8 +10,9 @@
 //! set of events, or set of operations is complete. Input turn windows and
 //! the observed event itself must still be independently validated. Missing or
 //! unqualified turn boundaries, clock, attempt, task identity, or agent scope
-//! must never be represented as valid inputs. Supervisor apply observations
-//! remain unavailable unless both aggregate statuses are complete.
+//! must never be represented as valid inputs. A supervisor apply association
+//! preserves the separately validated marker and event quality; neither status
+//! establishes stream completeness or causal ownership.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -103,6 +104,9 @@ pub(crate) struct ApplyOperation {
     pub(crate) operation: u64,
     pub(crate) begin: Marker,
     pub(crate) end: Marker,
+    /// Aggregate quality of the independently validated marker stream.
+    pub(crate) capture: EvidenceStatus,
+    pub(crate) lifecycle: EvidenceStatus,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,10 +160,6 @@ pub(crate) enum Unattributed {
     MissingTask,
     InvalidTask,
     UnknownScope,
-    IncompleteCapture,
-    UnavailableCapture,
-    IncompleteLifecycle,
-    UnavailableLifecycle,
     NoWindow,
     Boundary,
     OverlappingWindows,
@@ -178,6 +178,11 @@ pub(crate) struct ApplyObservation {
     pub(crate) operation: u64,
     pub(crate) ordinal: u64,
     pub(crate) sequence: u64,
+    /// Marker-stream and event-stream quality must remain distinct.
+    pub(crate) marker_capture: EvidenceStatus,
+    pub(crate) marker_lifecycle: EvidenceStatus,
+    pub(crate) event_capture: EvidenceStatus,
+    pub(crate) event_lifecycle: EvidenceStatus,
 }
 
 /// A timestamp-only match for one retained observation. These status labels
@@ -279,8 +284,9 @@ impl<T: Copy> WindowIndex<T> {
 }
 
 impl Classifier {
-    /// Inputs must already be authenticated and complete by their producer's
-    /// contract. This function checks structural consistency only.
+    /// Each supplied turn and marker pair must already be independently
+    /// validated by its producer. Aggregate coverage can remain unknown; this
+    /// function checks structural consistency, not provenance or completeness.
     pub(crate) fn new(
         attempt: Attempt,
         clock: Clock,
@@ -383,14 +389,6 @@ impl Classifier {
             Some(Unattributed::InvalidTask)
         } else if event.scope == Scope::Unknown {
             Some(Unattributed::UnknownScope)
-        } else if event.scope == Scope::Supervisor {
-            match (event.capture, event.lifecycle) {
-                (EvidenceStatus::Incomplete, _) => Some(Unattributed::IncompleteCapture),
-                (EvidenceStatus::Unavailable, _) => Some(Unattributed::UnavailableCapture),
-                (_, EvidenceStatus::Incomplete) => Some(Unattributed::IncompleteLifecycle),
-                (_, EvidenceStatus::Unavailable) => Some(Unattributed::UnavailableLifecycle),
-                _ => None,
-            }
         } else {
             None
         };
@@ -426,6 +424,10 @@ impl Classifier {
                             operation: op.operation,
                             ordinal: op.begin.ordinal,
                             sequence: op.begin.sequence,
+                            marker_capture: op.capture,
+                            marker_lifecycle: op.lifecycle,
+                            event_capture: event.capture,
+                            event_lifecycle: event.lifecycle,
                         })
                     }
                     Association::Associated(_) => {
@@ -513,6 +515,8 @@ mod tests {
                 phase: MarkerPhase::Completed,
                 ..begin
             },
+            capture: EvidenceStatus::Complete,
+            lifecycle: EvidenceStatus::Complete,
         }
     }
 
@@ -562,6 +566,10 @@ mod tests {
                         operation: 1,
                         ordinal: 0,
                         sequence: 2,
+                        marker_capture: EvidenceStatus::Complete,
+                        marker_lifecycle: EvidenceStatus::Complete,
+                        event_capture: EvidenceStatus::Complete,
+                        event_lifecycle: EvidenceStatus::Complete,
                     }),
                 }
             );
@@ -709,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn temporal_matches_preserve_each_partial_quality_and_supervisor_stays_strict() {
+    fn temporal_and_supervisor_matches_preserve_each_partial_quality() {
         let c = classifier(vec![turn()], vec![operation()]);
         for capture in [
             EvidenceStatus::Complete,
@@ -738,17 +746,19 @@ mod tests {
                     scope: Scope::Supervisor,
                     ..agent
                 };
-                if capture == EvidenceStatus::Complete && lifecycle == EvidenceStatus::Complete {
-                    assert!(matches!(
-                        c.classify(supervisor).supervisor_apply,
-                        Association::Associated(_)
-                    ));
-                } else {
-                    assert!(matches!(
-                        c.classify(supervisor).supervisor_apply,
-                        Association::Unattributed(_)
-                    ));
-                }
+                assert_eq!(
+                    c.classify(supervisor).supervisor_apply,
+                    Association::Associated(ApplyObservation {
+                        turn: TURN,
+                        operation: 1,
+                        ordinal: 0,
+                        sequence: 2,
+                        marker_capture: EvidenceStatus::Complete,
+                        marker_lifecycle: EvidenceStatus::Complete,
+                        event_capture: capture,
+                        event_lifecycle: lifecycle,
+                    })
+                );
                 let boundary = Event {
                     interval: Interval { start: 10, end: 12 },
                     ..agent
@@ -773,6 +783,82 @@ mod tests {
                     c.classify(wrong_clock).temporal,
                     Association::Unattributed(Unattributed::ClockMismatch)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_marker_and_event_quality_are_independent_and_not_promoted() {
+        for marker_capture in [
+            EvidenceStatus::Complete,
+            EvidenceStatus::Incomplete,
+            EvidenceStatus::Unavailable,
+        ] {
+            for marker_lifecycle in [
+                EvidenceStatus::Complete,
+                EvidenceStatus::Incomplete,
+                EvidenceStatus::Unavailable,
+            ] {
+                for event_capture in [
+                    EvidenceStatus::Complete,
+                    EvidenceStatus::Incomplete,
+                    EvidenceStatus::Unavailable,
+                ] {
+                    for event_lifecycle in [
+                        EvidenceStatus::Complete,
+                        EvidenceStatus::Incomplete,
+                        EvidenceStatus::Unavailable,
+                    ] {
+                        let op = ApplyOperation {
+                            capture: marker_capture,
+                            lifecycle: marker_lifecycle,
+                            ..operation()
+                        };
+                        let c = classifier(vec![turn()], vec![op]);
+                        let e = Event {
+                            capture: event_capture,
+                            lifecycle: event_lifecycle,
+                            ..event(Scope::Supervisor, 32, 33)
+                        };
+                        assert_eq!(
+                            c.classify(e).supervisor_apply,
+                            Association::Associated(ApplyObservation {
+                                turn: TURN,
+                                operation: 1,
+                                ordinal: 0,
+                                sequence: 2,
+                                marker_capture,
+                                marker_lifecycle,
+                                event_capture,
+                                event_lifecycle,
+                            })
+                        );
+                        assert_eq!(
+                            c.classify(Event {
+                                interval: Interval { start: 30, end: 33 },
+                                ..e
+                            })
+                            .supervisor_apply,
+                            Association::Unattributed(Unattributed::Boundary)
+                        );
+                        assert_eq!(
+                            c.classify(Event {
+                                task: Some(Task { tid: 102, ..TASK }),
+                                ..e
+                            })
+                            .supervisor_apply,
+                            Association::Unattributed(Unattributed::NoWindow)
+                        );
+                        assert_eq!(
+                            c.classify(Event {
+                                clock: Clock([8; 16]),
+                                ..e
+                            })
+                            .supervisor_apply,
+                            Association::Unattributed(Unattributed::ClockMismatch)
+                        );
+                    }
+                }
             }
         }
     }

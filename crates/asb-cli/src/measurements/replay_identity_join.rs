@@ -43,6 +43,7 @@ pub(super) struct ControllerEvidence {
     /// Broker-observed exchanges without a unique semantic identity.
     unrelated_ordinals: BTreeSet<u64>,
     /// The separately validated collector capture and lifecycle receipts.
+    /// These describe aggregate coverage, not the integrity of a marker pair.
     capture: EvidenceStatus,
     lifecycle: EvidenceStatus,
 }
@@ -63,8 +64,6 @@ pub(super) enum JoinError {
     WrongCollector,
     InvalidTransportOrder,
     UnknownMarker,
-    IncompleteCapture,
-    IncompleteLifecycle,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,7 +104,9 @@ pub(super) fn read_identity(
 
 /// Returns one result per independently owned broker assignment. A good pair
 /// survives unrelated missing/failed pairs, but malformed global transport and
-/// unmatched marker records invalidate the stream. Results are not causal.
+/// unmatched marker records invalidate the stream. Aggregate capture and
+/// lifecycle uncertainty does not authorize malformed pairs or missing
+/// custody; it accompanies every retained result. Results are not causal.
 pub(super) fn join(
     identity: &NativeReplayIdentity,
     collector: Collector,
@@ -121,12 +122,6 @@ pub(super) fn join(
     }
     if collector != evidence.collector {
         return Err(JoinError::WrongCollector);
-    }
-    if evidence.capture != EvidenceStatus::Complete {
-        return Err(JoinError::IncompleteCapture);
-    }
-    if evidence.lifecycle != EvidenceStatus::Complete {
-        return Err(JoinError::IncompleteLifecycle);
     }
     if evidence.attempt.0 == [0; 16]
         || evidence.clock.0 == [0; 16]
@@ -235,6 +230,8 @@ pub(super) fn join(
                     operation: index as u64 + 1,
                     begin,
                     end,
+                    capture: evidence.capture,
+                    lifecycle: evidence.lifecycle,
                 },
             })
         })();
@@ -479,18 +476,71 @@ mod tests {
     }
 
     #[test]
-    fn collector_quality_must_be_independently_complete() {
+    fn independently_supplied_quality_is_preserved_for_each_pair() {
         let (identity, mut evidence, markers) = fixture(1);
+        for capture in [
+            EvidenceStatus::Complete,
+            EvidenceStatus::Incomplete,
+            EvidenceStatus::Unavailable,
+        ] {
+            for lifecycle in [
+                EvidenceStatus::Complete,
+                EvidenceStatus::Incomplete,
+                EvidenceStatus::Unavailable,
+            ] {
+                evidence.capture = capture;
+                evidence.lifecycle = lifecycle;
+                let result =
+                    join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap();
+                let operation = result[0].result.as_ref().unwrap().operation;
+                assert_eq!(
+                    (operation.capture, operation.lifecycle),
+                    (capture, lifecycle)
+                );
+                assert_eq!(
+                    join(&identity, Collector::AppArmor, &markers, None).unwrap_err(),
+                    JoinError::MissingControllerEvidence
+                );
+                let mut malformed = markers.clone();
+                malformed[1].transport_sequence = malformed[0].transport_sequence;
+                assert_eq!(
+                    join(&identity, Collector::AppArmor, &malformed, Some(&evidence)).unwrap_err(),
+                    JoinError::InvalidTransportOrder
+                );
+                malformed = markers.clone();
+                malformed[1].marker.sequence += 1;
+                assert_eq!(
+                    join(&identity, Collector::AppArmor, &malformed, Some(&evidence)).unwrap()[0]
+                        .result
+                        .as_ref()
+                        .unwrap_err(),
+                    &Unavailable::MarkerMismatch
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_quality_does_not_authorize_ambiguous_pairs_or_correspondence() {
+        let (identity, mut evidence, markers) = fixture(2);
         evidence.capture = EvidenceStatus::Incomplete;
-        assert_eq!(
-            join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap_err(),
-            JoinError::IncompleteCapture
-        );
-        evidence.capture = EvidenceStatus::Complete;
         evidence.lifecycle = EvidenceStatus::Unavailable;
+        let mut bad = markers.clone();
+        bad[1].marker.phase = MarkerPhase::Failed;
+        bad.pop();
+        let result = join(&identity, Collector::AppArmor, &bad, Some(&evidence)).unwrap();
+        assert_eq!(
+            result[0].result.as_ref().unwrap_err(),
+            &Unavailable::FailedApply
+        );
+        assert_eq!(
+            result[1].result.as_ref().unwrap_err(),
+            &Unavailable::MissingMarker
+        );
+        evidence.assignments[0].sequence = evidence.assignments[1].sequence;
         assert_eq!(
             join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap_err(),
-            JoinError::IncompleteLifecycle
+            JoinError::InvalidControllerEvidence
         );
     }
 }
