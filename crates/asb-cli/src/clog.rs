@@ -2727,6 +2727,24 @@ mod tests {
         assert_eq!(value["advice"][0]["requires_privilege"], false);
         assert_eq!(value["advice"][0]["persistent"], false);
         assert!(remediation.action.is_none());
+        let package_advice = AdviceCheck {
+            description: "install packages after review",
+            command: vec![
+                "sudo".into(),
+                "apt-get".into(),
+                "install".into(),
+                "clang".into(),
+            ],
+            requires_privilege: true,
+            persistent: true,
+        };
+        let value = serde_json::to_value(package_advice).unwrap();
+        assert_eq!(
+            value["command"],
+            json!(["sudo", "apt-get", "install", "clang"])
+        );
+        assert_eq!(value["requires_privilege"], true);
+        assert_eq!(value["persistent"], true);
         assert_eq!(shell_quote("/proc/cmdline"), "/proc/cmdline");
         assert_eq!(shell_quote("^#? ?CONFIG_(A|B)="), "'^#? ?CONFIG_(A|B)='");
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");

@@ -68,6 +68,67 @@ fn failed_selected_install_reports_partial_state_and_preserves_other_collector()
 }
 
 #[test]
+fn package_advice_is_never_executed_by_preview_or_apply() {
+    use std::os::unix::fs::PermissionsExt;
+    for collector in ["apparmor", "landlock"] {
+        let root = project();
+        let bin = root.join("sentinels");
+        fs::create_dir(&bin).unwrap();
+        for executable in ["apt-get", "dnf"] {
+            let path = bin.join(executable);
+            fs::write(
+                &path,
+                "#!/bin/sh\nprintf invoked >> \"$CLOG_SENTINEL\"\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sudo = bin.join("sudo");
+        fs::write(&sudo, "#!/bin/sh\nif [ \"$1\" = '-n' ] && [ \"$2\" = 'true' ]; then exit 1; fi\nprintf invoked >> \"$CLOG_SENTINEL\"\nexit 1\n").unwrap();
+        fs::set_permissions(sudo, fs::Permissions::from_mode(0o700)).unwrap();
+        let invoke = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_clog"))
+                .current_dir(&root)
+                .env("PATH", &bin)
+                .env("CLOG_SENTINEL", root.join("package-command-executed"))
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let preview = invoke(&["setup", "--collector", collector, "--json"]);
+        assert!(preview.status.success());
+        let value: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+        let helper = value["collectors"][0]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|feature| feature["name"].as_str().unwrap().ends_with("helper"))
+            .unwrap();
+        let advice = helper["remediation"]["advice"].as_array().unwrap();
+        assert_eq!(advice.len(), 3);
+        assert!(
+            advice
+                .iter()
+                .all(|item| item["requires_privilege"] == true && item["persistent"] == true)
+        );
+        assert!(
+            helper["remediation"]["observation"]
+                .as_str()
+                .unwrap()
+                .contains("bpftool")
+        );
+        let text = invoke(&["setup", "--collector", collector]);
+        let text = String::from_utf8_lossy(&text.stdout);
+        assert!(text.contains("sudo apt-get install") && text.contains("sudo dnf install"));
+        assert!(!root.join("package-command-executed").exists());
+        let apply = invoke(&["setup", "--collector", collector, "--apply", "--yes"]);
+        assert!(!apply.status.success());
+        assert!(!root.join("package-command-executed").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn probe_skips_unavailable_selected_collector_and_refuses_existing_output() {
     let root = project();
     let result = clog(
