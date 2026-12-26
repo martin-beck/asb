@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { NativeToolBroker } from './native-tool-broker.mjs';
 import { sealPendingBroker, replayBroker } from './native-tool-custody.mjs';
 import { replayEffects } from './native-snapshot-boundary.mjs';
-import { createReplayObserver } from './native-replay-observation.mjs';
+import { createReplayObserver, replayObservationFrames, writeReplayObservation } from './native-replay-observation.mjs';
 
 const [socket, program, target, archive, marker] = process.argv.slice(2);
 const agent = process.env.ASB_NATIVE_TOOL_AGENT || 'continue';
@@ -30,11 +30,18 @@ try {
   }
 } catch { /* Optional evidence never changes replay. */ }
 const replayObserver = observationFd === undefined ? undefined : createReplayObserver(agent, observationKey, observationFormat);
-function observeSettledReplay(count) {
+async function observeSettledReplay(count) {
   if (observationFd === undefined) return;
   try {
-    const frame = replayObserver && Buffer.from(JSON.stringify(replayObserver.finish(count)) + '\n');
-    if (frame && frame.length <= 8192) writeSync(observationFd, frame);
+    const frames = replayObserver && replayObservationFrames(replayObserver.finish(count));
+    if (frames) {
+      const deadline = performance.now() + 1000;
+      for (const frame of frames) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0 || !await writeReplayObservation(observationFd, frame, writeSync,
+          () => new Promise(resolve => setTimeout(resolve, 5)), remaining)) break;
+      }
+    }
   } catch { /* Full, closed or unavailable observation channels are ignored. */ }
   try { closeSync(observationFd); } catch { /* Already closed. */ }
   observationFd = undefined;
@@ -105,7 +112,7 @@ try {
     try { await file.writeFile(pending); await file.sync(); } finally { await file.close(); }
   } else {
     await broker.finish();
-    observeSettledReplay(broker.session.nextCompletion);
+    await observeSettledReplay(broker.session.nextCompletion);
   }
   if (webService) await webService.finish();
 } catch (error) {

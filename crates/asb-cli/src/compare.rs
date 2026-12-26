@@ -88,7 +88,8 @@ pub(crate) fn test_validate_collector_sources(path: &std::path::Path) -> Result<
 use source::read_json;
 pub(crate) use source::{
     open_apparmor_capture, open_landlock_capture, read_apparmor_detail_page,
-    read_apparmor_evidence, read_collector_evidence, read_evidence_snapshots,
+    read_apparmor_evidence, read_collector_evidence, read_detail_page_bounded,
+    read_evidence_snapshots,
 };
 const PLOT_TOP: f64 = 70.0;
 const PLOT_BOTTOM: f64 = 390.0;
@@ -483,6 +484,34 @@ fn benchmark_identity_text(
 
 fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut files = Vec::new();
+    let mut private_identity_paths = BTreeSet::new();
+    #[cfg(unix)]
+    let mut private_identity_inodes = BTreeSet::new();
+    if let Ok(entries) = fs::read_dir(measurement_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !(name.starts_with("native-replay-identity-pages-")
+                || name.starts_with(".native-replay-identity-pages-"))
+            {
+                continue;
+            }
+            if let Ok(paths) = fs::read_dir(entry.path()) {
+                for page in paths.flatten() {
+                    if let Ok(path) = page.path().canonicalize() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            if let Ok(metadata) = fs::metadata(&path) {
+                                private_identity_inodes.insert((metadata.dev(), metadata.ino()));
+                            }
+                        }
+                        private_identity_paths.insert(path);
+                    }
+                }
+            }
+        }
+    }
     // Older operation documents may retain private call identity digests.
     // Keep the original evidence in place but never link it from a report.
     let private_operation_document = measurement_dir.join("operation-events.json");
@@ -520,9 +549,20 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
         .into_iter()
         .filter(|path| path.file_name().and_then(|name| name.to_str()) != Some("run.json"))
         .filter(|path| path != &private_operation_document)
+        .filter(|path| {
+            !path.components().any(|component| {
+                component
+                    .as_os_str()
+                    .to_string_lossy()
+                    .trim_start_matches('.')
+                    .starts_with("native-replay-identity-pages-")
+            })
+        })
         .filter_map(|path| {
             let physical = path.canonicalize().ok()?;
-            if private_operation_identity.as_ref() == Some(&physical) {
+            if private_operation_identity.as_ref() == Some(&physical)
+                || private_identity_paths.contains(&physical)
+            {
                 return None;
             }
             #[cfg(unix)]
@@ -532,6 +572,11 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
                     fs::metadata(&physical)
                         .ok()
                         .is_some_and(|metadata| (metadata.dev(), metadata.ino()) == identity)
+                }) {
+                    return None;
+                }
+                if fs::metadata(&physical).ok().is_some_and(|metadata| {
+                    private_identity_inodes.contains(&(metadata.dev(), metadata.ino()))
                 }) {
                     return None;
                 }
@@ -580,6 +625,14 @@ fn collect_artifacts(path: &Path, depth: usize, output: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let child = entry.path();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .trim_start_matches('.')
+            .starts_with("native-replay-identity-pages-")
+        {
+            continue;
+        }
         if child.is_file() {
             output.push(child);
         } else if child.is_dir() {

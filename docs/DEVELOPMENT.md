@@ -202,6 +202,25 @@ Run `node crates/asb-cli/tests/native_replay_observation.mjs`,
 fixtures. They do not establish coverage for installed agent versions or real
 workloads.
 
+The private receipt accommodates up to 2,729 exchanges, the current native
+sidecar's maximum, in ordered 64-entry frames with a 256 KiB aggregate bound.
+Only a complete stream with its terminal frame is accepted. A bounded
+nonblocking write may omit it when the reader cannot keep up. Guest transfer
+uses the private artifact channel, treating identity export or import failure as
+optional; report relationships use checksummed ordered pages. The existing
+per-turn operation and total-document limits remain. Both supported custody
+modes use this transfer. The report consumes validated pages as per-turn
+correspondence counts, not as causal collector attribution; their original
+keyed identity match cannot be reauthenticated after the key is discarded.
+The private page files and their aliases are excluded from report artifacts.
+Each page generation has a unique private directory and is synced before its
+operation document is published. A confirmed pre-commit document failure
+removes only the generation created by that attempt; an ambiguous commit,
+crash, page-write failure, or failed directory sync preserves potentially
+orphaned generations and private staging directories.
+Retries create another generation and never replace or automatically delete
+those ambiguous directories; cross-file crash atomicity is not guaranteed.
+
 The Pi summary extension records an optional bounded semantic marker stream
 from Pi lifecycle callbacks. `agents::adapters::pi::tests::pi_semantic_markers`
 exercises concurrent calls, missing or duplicate events, overflow and privacy

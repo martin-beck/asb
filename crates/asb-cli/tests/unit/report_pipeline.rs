@@ -1984,6 +1984,94 @@ fn report_rejects_malformed_persisted_native_replay_identity() {
 }
 
 #[test]
+fn report_consumes_validated_paged_native_replay_identity_without_exposing_pages() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let manifest = fixture.seed("", 1);
+    let directory = "sweep-results/000-0/measurements";
+    fixture.write(
+        &format!("{directory}/agent-turns.json"),
+        json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200,"tool_calls":1}]
+        })
+        .to_string(),
+    );
+    fixture.write(
+        &format!("{directory}/turn-measurements.json"),
+        json!({
+            "schema_version":1,"status":"observed","turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":100,"end_ns":200}],
+            "collectors":{"apparmor":{"status":"unavailable","events":[]}}
+        })
+        .to_string(),
+    );
+    let page = serde_json::to_vec(&json!({"schema_version":1,"index":0,"assigned":[{
+        "ordinal":0,"semantic_operation":"turn-1-tool-1","turn":1
+    }]}))
+    .unwrap();
+    let page_directory = "native-replay-identity-pages-1234";
+    let page_path = fixture.write(
+        &format!("{directory}/{page_directory}/page-00001.json"),
+        &page,
+    );
+    #[cfg(unix)]
+    {
+        std::fs::hard_link(
+            &page_path,
+            fixture.0.join(format!("{directory}/hard-alias.json")),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            &page_path,
+            fixture.0.join(format!("{directory}/sym-alias.json")),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            page_path.parent().unwrap(),
+            fixture.0.join(format!("{directory}/dir-alias")),
+        )
+        .unwrap();
+    }
+    let operations = json!({"schema_version":1,"status":"partial","semantic_validation_version":1,
+        "semantic_operations":[
+            {"id":"turn-1","turn":1,"kind":"agent.turn","source":"pi-extension-turn-end-v1"},
+            {"id":"turn-1-model","turn":1,"parent":"turn-1","kind":"model.response","source":"pi-extension-turn-end-v1"},
+            {"id":"turn-1-tool-1","turn":1,"parent":"turn-1","kind":"filesystem.read","source":"pi-extension-turn-end-v1"}
+        ],
+        "native_replay_observation_pages":{"schema_version":1,"directory":page_directory,"agent":"pi",
+            "completed_exchanges":1,"overflow":false,"unassigned_count":0,"assigned_count":1,
+            "detail_bytes":page.len(),"pages":[{"file":"page-00001.json","count":1,
+                "sha256":format!("{:x}", Sha256::digest(&page))}]}});
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        operations.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let report = fixture.0.join("results/sweep-comparison");
+    let html = fs::read_to_string(report.join("landlock-analysis-report.html")).unwrap();
+    assert!(html.contains("Native replay call identity correspondences: 1 linked"));
+    assert!(html.contains("Correspondence is not causal attribution"));
+    assert!(html.contains("original keyed match cannot be reauthenticated"));
+    assert!(html.contains("<td>1</td><td><code>agent.turn</code>"));
+    assert!(html.contains("<td>Unavailable</td><td>1</td>"));
+    assert!(!html.contains("turn-1-tool-1"));
+    let main = fs::read_to_string(report.join("report.html")).unwrap();
+    assert!(!main.contains(page_directory));
+    assert!(!main.contains("hard-alias.json"));
+    assert!(!main.contains("sym-alias.json"));
+    assert!(!main.contains("dir-alias"));
+    let comparison = fs::read_to_string(report.join("comparison.json")).unwrap();
+    assert!(!comparison.contains(page_directory));
+    assert!(!comparison.contains("hard-alias.json"));
+    assert!(!comparison.contains("sym-alias.json"));
+    assert!(!comparison.contains("dir-alias"));
+    fs::write(&page_path, b"corrupt").unwrap();
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+}
+
+#[test]
 fn report_accepts_historical_large_tool_count_but_rejects_versioned_or_invalid() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);

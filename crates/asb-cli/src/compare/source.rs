@@ -172,6 +172,34 @@ pub(super) fn read_json(path: &Path) -> Result<Value, Error> {
 
 #[allow(unsafe_code)]
 pub(crate) fn read_apparmor_detail_page(directory: &Path, name: &str) -> Result<String, Error> {
+    read_detail_page_bounded(
+        directory,
+        name,
+        crate::collectors::adapters::apparmor::DETAIL_MAX_PAGE_BYTES as u64,
+    )
+}
+
+#[cfg(any(unix, test))]
+fn read_detail_page_bytes(reader: impl Read, limit: u64) -> Result<String, Error> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(crate::io_error)?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::Input(
+            "detail page exceeds the page size limit".into(),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| Error::Input("detail page is not UTF-8".into()))
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn read_detail_page_bounded(
+    directory: &Path,
+    name: &str,
+    limit: u64,
+) -> Result<String, Error> {
     #[cfg(unix)]
     {
         use std::{
@@ -237,18 +265,7 @@ pub(crate) fn read_apparmor_detail_page(directory: &Path, name: &str) -> Result<
                 "AppArmor detail page must be a regular file".into(),
             ));
         }
-        let mut bytes = Vec::new();
-        const PAGE_LIMIT: u64 = crate::collectors::adapters::apparmor::DETAIL_MAX_PAGE_BYTES as u64;
-        page.take(PAGE_LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map_err(crate::io_error)?;
-        if bytes.len() as u64 > PAGE_LIMIT {
-            return Err(Error::Input(
-                "AppArmor detail page exceeds the page size limit".into(),
-            ));
-        }
-        String::from_utf8(bytes)
-            .map_err(|_| Error::Input("AppArmor detail page is not UTF-8".into()))
+        read_detail_page_bytes(page, limit)
     }
     #[cfg(not(unix))]
     {
@@ -264,12 +281,7 @@ pub(crate) fn read_apparmor_detail_page(directory: &Path, name: &str) -> Result<
                 ));
             }
         }
-        read_text_limit_with_policy(
-            &path,
-            "AppArmor event detail page",
-            crate::collectors::adapters::apparmor::DETAIL_MAX_PAGE_BYTES as u64,
-            true,
-        )
+        read_text_limit_with_policy(&path, "AppArmor event detail page", limit, true)
     }
 }
 pub(super) fn read_svg(path: &Path, artifact: &str) -> Result<String, Error> {
@@ -416,9 +428,20 @@ mod tests {
         assert!(read_apparmor_detail_page(&root.join("linked"), "page.json").is_err());
         symlink("page.json", actual.join("linked.json")).unwrap();
         assert!(read_apparmor_detail_page(&actual, "linked.json").is_err());
+        fs::write(actual.join("identity.json"), vec![b' '; 16 * 1024 + 1]).unwrap();
+        assert!(read_detail_page_bounded(&actual, "identity.json", 16 * 1024).is_err());
+        assert!(read_apparmor_detail_page(&actual, "identity.json").is_ok());
         fs::write(actual.join("large.json"), vec![b' '; 2 * 1024 * 1024 + 1]).unwrap();
         assert!(read_apparmor_detail_page(&actual, "large.json").is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounded_detail_reader_stops_after_limit_plus_one() {
+        let mut oversized = std::io::Cursor::new(vec![b'x'; 1024 * 1024]);
+        assert!(read_detail_page_bytes(&mut oversized, 16 * 1024).is_err());
+        assert_eq!(oversized.position(), 16 * 1024 + 1);
+        assert_eq!(read_detail_page_bytes(&b"ok"[..], 2).unwrap(), "ok");
     }
 
     #[test]
@@ -2274,9 +2297,18 @@ pub(super) fn load_collectors_with_hook(
             "status":"unavailable", "reason":"independent execution clock witnesses are unavailable"
         }));
     }
+    let mut resolved_replay_identity = None;
     if let Some(operations) = documents.get("operation-events") {
         crate::measurements::turns::validate_native_replay_identity_document(operations)
             .map_err(|error| Error::Input(format!("replay identity validation failed: {error}")))?;
+        resolved_replay_identity =
+            crate::measurements::turns::validate_native_replay_identity_pages(
+                measurement_dir,
+                operations,
+            )
+            .map_err(|error| {
+                Error::Input(format!("replay identity page validation failed: {error}"))
+            })?;
         let provenance = crate::measurements::turns::observed_provenance_version(operations)
             .map_err(|error| {
                 Error::Input(format!("observed operation validation failed: {error}"))
@@ -2358,6 +2390,11 @@ pub(super) fn load_collectors_with_hook(
             )
             .map_err(Error::Input)?;
         }
+    }
+    if let Some(identity) = resolved_replay_identity {
+        documents
+            .get_mut("operation-events")
+            .expect("validated operation document")["native_replay_observation"] = identity;
     }
     if unverified_current_apparmor {
         return Err(Error::Input(

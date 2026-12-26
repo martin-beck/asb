@@ -2346,6 +2346,7 @@ struct LandlockTurnSummary {
     turn: u64,
     operations: Vec<String>,
     proxy_links: usize,
+    native_replay_links: usize,
     event_count: usize,
     elements: BTreeMap<String, usize>,
     apparmor_events: Option<usize>,
@@ -2407,8 +2408,13 @@ fn render_landlock_turn_section(
         if let (Some(assigned), Some(unassigned)) = (assigned, unassigned) {
             html.push_str(&format!("<p>Provider cassette call identity links: {assigned} linked to adapter tool-result turns, {unassigned} unassigned. Link references are structurally checked, but the original identity match cannot be reauthenticated from retained evidence. A matching identity does not establish replay-time provider delivery or causation; native replay may supply the tool result independently.</p>"));
         }
+        if let Some(identity) = document.get("native_replay_observation") {
+            let assigned = identity["assigned"].as_array().map_or(0, Vec::len);
+            let unassigned = identity["unassigned_count"].as_u64().unwrap_or(0);
+            html.push_str(&format!("<p>Native replay call identity correspondences: {assigned} linked to adapter operations, {unassigned} unassigned. References are structurally checked, but the original keyed match cannot be reauthenticated after the key and raw identity are discarded. Correspondence is not causal attribution; it does not prove a collector event belongs to a call or turn, nor establish replay completeness.</p>"));
+        }
     }
-    html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Provider cassette identity links</th><th>Landlock events</th><th>Landlock-restrictable elements</th><th>AppArmor audit attempts (time window)</th><th>AppArmor retained events</th><th>AppArmor rule candidates</th></tr></thead><tbody>");
+    html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Provider cassette identity links</th><th>Native replay identity correspondences</th><th>Landlock events</th><th>Landlock-restrictable elements</th><th>AppArmor audit attempts (time window)</th><th>AppArmor retained events</th><th>AppArmor rule candidates</th></tr></thead><tbody>");
     for summary in per_turn {
         let operations = if summary.operations.is_empty() {
             "Unavailable".into()
@@ -2443,8 +2449,10 @@ fn render_landlock_turn_section(
                 .join(", ")
         };
         html.push_str(&format!(
-            "<tr><td>{}</td><td>{operations}</td><td>{}</td><td>{}</td><td>{elements}</td><td>{}</td><td>{}</td><td>{rules}</td></tr>",
-            summary.turn, if operation_document.and_then(|doc| doc["assigned_proxy_observations"].as_array()).is_some() { summary.proxy_links.to_string() } else { "Unavailable".into() }, if has_events { summary.event_count.to_string() } else { "Unavailable".into() },
+            "<tr><td>{}</td><td>{operations}</td><td>{}</td><td>{}</td><td>{}</td><td>{elements}</td><td>{}</td><td>{}</td><td>{rules}</td></tr>",
+            summary.turn, if operation_document.and_then(|doc| doc["assigned_proxy_observations"].as_array()).is_some() { summary.proxy_links.to_string() } else { "Unavailable".into() },
+            if operation_document.and_then(|doc| doc["native_replay_observation"]["assigned"].as_array()).is_some() { summary.native_replay_links.to_string() } else { "Unavailable".into() },
+            if has_events { summary.event_count.to_string() } else { "Unavailable".into() },
             summary.apparmor_audit_attempts.map_or_else(|| "Unavailable".into(), |count| count.to_string()),
             summary.apparmor_events.map_or_else(|| "Unavailable".into(), |count| count.to_string())
         ));
@@ -2574,6 +2582,21 @@ fn landlock_turn_summaries(
                         ..Default::default()
                     })
                     .proxy_links += 1;
+            }
+        }
+        for assignment in operation_document
+            .and_then(|document| document["native_replay_observation"]["assigned"].as_array())
+            .into_iter()
+            .flatten()
+        {
+            if let Some(turn) = assignment["turn"].as_u64() {
+                summaries
+                    .entry(turn)
+                    .or_insert_with(|| LandlockTurnSummary {
+                        turn,
+                        ..Default::default()
+                    })
+                    .native_replay_links += 1;
             }
         }
     }

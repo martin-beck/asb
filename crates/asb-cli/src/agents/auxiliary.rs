@@ -5,7 +5,30 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const OBSERVATION_LIMIT: usize = 8192;
+// The sidecar admits at most floor((8192 - 4) / 3) exchanges.
+pub(crate) const MAX_REPLAY_OBSERVATIONS: usize = (8192 - 4) / 3;
+const OBSERVATION_LIMIT: usize = 256 * 1024;
+const OBSERVATION_PAGE_BYTES: usize = 8192;
+const OBSERVATION_PAGE_ENTRIES: usize = 64;
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+enum ObservationFrame {
+    #[serde(rename = "page")]
+    Page {
+        schema_version: u8,
+        index: usize,
+        entries: Vec<ReplayExchange>,
+    },
+    #[serde(rename = "end")]
+    End {
+        schema_version: u8,
+        pages: usize,
+        agent: String,
+        completed_exchanges: u64,
+        overflow: bool,
+    },
+}
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -29,7 +52,7 @@ impl ReplayObservation {
         self.schema_version == 2
             && matches!(self.agent.as_str(), "pi" | "opencode")
             && self.completed_exchanges <= 65_536
-            && self.entries.len() <= 64
+            && self.entries.len() <= MAX_REPLAY_OBSERVATIONS
             && (self.overflow || self.entries.len() as u64 == self.completed_exchanges)
             && self.entries.iter().enumerate().all(|(index, entry)| {
                 entry.ordinal == index as u64
@@ -44,16 +67,188 @@ impl ReplayObservation {
     }
 }
 
+#[cfg(test)]
+mod replay_observation_limits_test {
+    use super::*;
+
+    #[test]
+    fn bounded_receipts_accept_full_sidecar_and_reject_incomplete_frames() {
+        let observation = ReplayObservation {
+            schema_version: 2,
+            agent: "pi".into(),
+            completed_exchanges: MAX_REPLAY_OBSERVATIONS as u64,
+            overflow: false,
+            entries: (0..MAX_REPLAY_OBSERVATIONS)
+                .map(|ordinal| ReplayExchange {
+                    ordinal: ordinal as u64,
+                    digest: Some(format!("{ordinal:064x}")),
+                })
+                .collect(),
+        };
+        let mut bytes = Vec::new();
+        for (index, entries) in observation
+            .entries
+            .chunks(OBSERVATION_PAGE_ENTRIES)
+            .enumerate()
+        {
+            bytes.extend(serde_json::to_vec(&serde_json::json!({"schema_version":3,"kind":"page","index":index,"entries":entries})).unwrap());
+            bytes.push(b'\n');
+        }
+        let end = serde_json::json!({"schema_version":3,"kind":"end","pages":observation.entries.len().div_ceil(OBSERVATION_PAGE_ENTRIES),"agent":"pi","completed_exchanges":MAX_REPLAY_OBSERVATIONS,"overflow":false});
+        bytes.extend(serde_json::to_vec(&end).unwrap());
+        bytes.push(b'\n');
+        assert!(bytes.len() <= OBSERVATION_LIMIT);
+        assert_eq!(
+            ReplayObservation::decode(&bytes).unwrap().entries.len(),
+            MAX_REPLAY_OBSERVATIONS
+        );
+        assert!(ReplayObservation::decode(&bytes[..bytes.len() - 1]).is_none());
+        let mut duplicate = observation.clone();
+        duplicate.entries[1].ordinal = 0;
+        assert!(!duplicate.valid());
+        let mut oversized = observation;
+        oversized.completed_exchanges += 1;
+        oversized.entries.push(ReplayExchange {
+            ordinal: MAX_REPLAY_OBSERVATIONS as u64,
+            digest: None,
+        });
+        assert!(!oversized.valid());
+        assert!(ReplayObservation::decode(&vec![b'x'; OBSERVATION_LIMIT + 1]).is_none());
+    }
+
+    #[test]
+    fn paged_receipts_reject_missing_duplicate_or_reordered_frames() {
+        for count in [0, 64, 65, 2048] {
+            let entries = (0..count)
+                .map(|ordinal| ReplayExchange {
+                    ordinal,
+                    digest: None,
+                })
+                .collect::<Vec<_>>();
+            let mut frames = entries.chunks(64).enumerate().map(|(index, entries)| serde_json::json!({"schema_version":3,"kind":"page","index":index,"entries":entries})).collect::<Vec<_>>();
+            frames.push(serde_json::json!({"schema_version":3,"kind":"end","pages":frames.len(),"agent":"pi","completed_exchanges":count,"overflow":false}));
+            let encode = |values: &[serde_json::Value]| -> Vec<u8> {
+                values
+                    .iter()
+                    .flat_map(|value| {
+                        let mut bytes = serde_json::to_vec(value).unwrap();
+                        bytes.push(b'\n');
+                        bytes
+                    })
+                    .collect()
+            };
+            let bytes = encode(&frames);
+            assert_eq!(
+                ReplayObservation::decode(&bytes).unwrap().entries.len(),
+                count as usize
+            );
+            assert!(ReplayObservation::decode(&bytes[..bytes.len() - 1]).is_none());
+            if count > 64 {
+                let mut reordered = frames.clone();
+                reordered.swap(0, 1);
+                assert!(ReplayObservation::decode(&encode(&reordered)).is_none());
+                let mut duplicate = frames.clone();
+                duplicate.insert(1, duplicate[0].clone());
+                assert!(ReplayObservation::decode(&encode(&duplicate)).is_none());
+                let mut missing = frames.clone();
+                missing.remove(0);
+                assert!(ReplayObservation::decode(&encode(&missing)).is_none());
+            }
+            let mut bad_end = frames.clone();
+            bad_end.last_mut().unwrap()["pages"] = serde_json::json!(999);
+            assert!(ReplayObservation::decode(&encode(&bad_end)).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_service_transfers_large_complete_receipt() {
+        use std::process::{Command, Stdio};
+        if Command::new("node").arg("--version").output().is_err() {
+            return;
+        }
+        let script = format!(
+            "import {{writeSync}} from 'node:fs'; import {{writeReplayObservation}} from '{}'; \
+             process.stdout.write('READY\\n'); \
+             process.stdin.once('data',async()=>{{ \
+             const entries=Array.from({{length:{MAX_REPLAY_OBSERVATIONS}}},(_,ordinal)=>({{ordinal,digest:'a'.repeat(64)}})); \
+             const frames=[]; for(let i=0;i<entries.length;i+=64) frames.push({{schema_version:3,kind:'page',index:frames.length,entries:entries.slice(i,i+64)}}); \
+             frames.push({{schema_version:3,kind:'end',pages:frames.length,agent:'pi',completed_exchanges:entries.length,overflow:false}}); \
+             for(const item of frames) await writeReplayObservation(Number(process.env.ASB_NATIVE_REPLAY_OBSERVATION_FD),Buffer.from(JSON.stringify(item)+'\\n'),writeSync,()=>new Promise(r=>setTimeout(r,5))); }});",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets/scripts/native-replay-observation.mjs")
+                .display()
+        );
+        let mut command = Command::new("node");
+        command.args(["--input-type=module", "-e", &script]);
+        command.stdout(Stdio::piped());
+        let mut service = super::AuxiliaryPlan::new(command)
+            .observe_replay(&"2a".repeat(32), "exact")
+            .start_with_diagnostic(std::path::Path::new("/dev/null"))
+            .unwrap();
+        service.settle().unwrap();
+        assert_eq!(
+            service.take_replay_observation().unwrap().entries.len(),
+            MAX_REPLAY_OBSERVATIONS
+        );
+    }
+}
+
 impl ReplayObservation {
     fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() > OBSERVATION_LIMIT
-            || !bytes.ends_with(b"\n")
-            || bytes.iter().filter(|byte| **byte == b'\n').count() != 1
-        {
+        if bytes.len() > OBSERVATION_LIMIT || !bytes.ends_with(b"\n") {
             return None;
         }
-        let value: Self = serde_json::from_slice(bytes).ok()?;
-        value.valid().then_some(value)
+        // Accept an older single-frame broker during rolling guest upgrades.
+        if bytes.iter().filter(|byte| **byte == b'\n').count() == 1
+            && let Ok(value) = serde_json::from_slice::<Self>(&bytes[..bytes.len() - 1])
+        {
+            return (value.entries.len() <= 64 && value.valid()).then_some(value);
+        }
+        let mut entries = Vec::new();
+        let mut pages = 0usize;
+        let mut result = None;
+        for line in bytes[..bytes.len() - 1].split(|byte| *byte == b'\n') {
+            if line.is_empty() || line.len() > OBSERVATION_PAGE_BYTES || result.is_some() {
+                return None;
+            }
+            match serde_json::from_slice::<ObservationFrame>(line).ok()? {
+                ObservationFrame::Page {
+                    schema_version: 3,
+                    index,
+                    entries: page,
+                } if index == pages
+                    && (pages == 0 || entries.len() == pages * OBSERVATION_PAGE_ENTRIES)
+                    && !page.is_empty()
+                    && page.len() <= OBSERVATION_PAGE_ENTRIES
+                    && entries.len().checked_add(page.len())? <= MAX_REPLAY_OBSERVATIONS =>
+                {
+                    pages += 1;
+                    entries.extend(page);
+                }
+                ObservationFrame::End {
+                    schema_version: 3,
+                    pages: end_pages,
+                    agent,
+                    completed_exchanges,
+                    overflow,
+                } if end_pages == pages => {
+                    let value = Self {
+                        schema_version: 2,
+                        agent,
+                        completed_exchanges,
+                        overflow,
+                        entries: std::mem::take(&mut entries),
+                    };
+                    if !value.valid() {
+                        return None;
+                    }
+                    result = Some(value);
+                }
+                _ => return None,
+            }
+        }
+        result
     }
 }
 
@@ -112,9 +307,13 @@ impl ObservationChannel {
 
     fn finish(mut self) -> Option<ReplayObservation> {
         self.drain();
-        (!self.invalid && self.eof)
+        let result = (!self.invalid && self.eof)
             .then(|| ReplayObservation::decode(&self.bytes))
-            .flatten()
+            .flatten();
+        if result.is_none() {
+            eprintln!("ASB: optional replay identity stream was incomplete or invalid");
+        }
+        result
     }
 }
 
@@ -493,7 +692,7 @@ mod tests {
                 .success()
         );
         let mut service = Command::new("/bin/sh");
-        service.args(["-c", "printf 'READY\\n'; read ignored; python3 -c 'import os,json; os.write(int(os.environ[\"ASB_NATIVE_REPLAY_OBSERVATION_FD\"]), (json.dumps({\"schema_version\":2,\"agent\":\"pi\",\"completed_exchanges\":3,\"overflow\":False,\"entries\":[{\"ordinal\":i,\"digest\":None} for i in range(3)]})+\"\\n\").encode())'"]);
+        service.args(["-c", "printf 'READY\\n'; read ignored; python3 -c 'import os,json; f=int(os.environ[\"ASB_NATIVE_REPLAY_OBSERVATION_FD\"]); p={\"schema_version\":3,\"kind\":\"page\",\"index\":0,\"entries\":[{\"ordinal\":i,\"digest\":None} for i in range(3)]}; e={\"schema_version\":3,\"kind\":\"end\",\"pages\":1,\"agent\":\"pi\",\"completed_exchanges\":3,\"overflow\":False}; os.write(f,(json.dumps(p)+\"\\n\"+json.dumps(e)+\"\\n\").encode())'"]);
         service.stdout(Stdio::piped());
         let mut service = super::AuxiliaryPlan::new(service)
             .observe_replay(&"2a".repeat(32), "exact")
@@ -523,7 +722,19 @@ mod tests {
             b"{\"schema_version\":1,\"completed_exchanges\":1,\"raw_id\":\"secret\"}\n".to_vec(),
         ] {
             let (mut owner, mut writer) = super::ObservationChannel::pair().unwrap();
-            writer.write_all(&bytes).unwrap();
+            let mut offset = 0;
+            while offset < bytes.len() {
+                match writer.write(&bytes[offset..]) {
+                    Ok(0) => panic!("socket write made no progress"),
+                    Ok(count) => offset += count,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => owner.drain(),
+                    Err(error) => panic!("socket write failed: {error}"),
+                }
+                owner.drain();
+                if owner.invalid {
+                    break;
+                }
+            }
             drop(writer);
             owner.drain();
             assert!(owner.finish().is_none());
