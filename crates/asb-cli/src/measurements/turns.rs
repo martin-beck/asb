@@ -2327,12 +2327,16 @@ pub(crate) fn publish(
         );
     };
     boundary_validation.expect("present boundaries were validated")?;
-    if let Some(sessions) = sessions.as_ref()
-        && (sessions.validate(&raw_boundaries).is_err()
-            || super::write_json(&session.dir.join("agent-sessions.json"), &sessions).is_err())
-    {
-        eprintln!("ASB: optional session timeline is invalid or could not be published");
-    }
+    let published_sessions = sessions.as_ref().filter(|sessions| {
+        if sessions.validate(&raw_boundaries).is_err()
+            || super::write_json(&session.dir.join("agent-sessions.json"), sessions).is_err()
+        {
+            eprintln!("ASB: optional session timeline is invalid or could not be published");
+            false
+        } else {
+            true
+        }
+    });
     validate_semantic_operations(&semantic_operations, &raw_boundaries)?;
     let execution = session.execution_window_document();
     let controller_execution_envelope =
@@ -2358,7 +2362,7 @@ pub(crate) fn publish(
         if let Err(error) = adapter.publish_session_temporal_observations(
             session,
             &raw_boundaries,
-            sessions.as_ref(),
+            published_sessions,
             &temporal_publication,
         ) {
             eprintln!(
@@ -5673,6 +5677,70 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.join("turn-measurements.json")).unwrap())
                 .unwrap();
         assert!(document["session_temporal_publication"].as_str().is_some());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_summary_requires_successful_current_timeline_publication() {
+        use crate::collectors::CollectorAdapter;
+        use crate::evidence::{FaultPoint, tests::Scope};
+        struct SummaryAdapter;
+        impl CollectorAdapter for SummaryAdapter {
+            fn id(&self) -> &'static str {
+                "session-timeline-fixture"
+            }
+            fn publish_session_temporal_observations(
+                &self,
+                session: &mut super::super::Session,
+                _: &Boundaries,
+                sessions: Option<&SessionTimeline>,
+                publication: &str,
+            ) -> Result<(), String> {
+                let sessions = sessions.ok_or("timeline unavailable")?;
+                super::super::write_json(
+                    &session.dir.join("session-summary-fixture.json"),
+                    &serde_json::json!({"publication":publication,"timeline":sessions}),
+                )
+            }
+        }
+        static ADAPTER: SummaryAdapter = SummaryAdapter;
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-session-fault-")
+            .unwrap();
+        let timeline_path = dir.join("agent-sessions.json");
+        let summary_path = dir.join("session-summary-fixture.json");
+        std::fs::write(&timeline_path, "old timeline").unwrap();
+        std::fs::write(&summary_path, "old summary").unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.set_test_adapters(vec![&ADAPTER]);
+        {
+            let cell = session.state::<State>();
+            let mut state = cell.borrow_mut();
+            let boundaries = boundaries();
+            state.sessions = Some(SessionTimeline::pi_root(&boundaries));
+            state.boundaries = Some(boundaries);
+        }
+        let fault = Scope::new(timeline_path.clone(), Some(FaultPoint::FileSync), vec![]);
+        publish(&mut session, Some(2), &[]).unwrap();
+        assert_eq!(fault.hits(), 1);
+        drop(fault);
+        assert_eq!(
+            std::fs::read_to_string(&timeline_path).unwrap(),
+            "old timeline"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&summary_path).unwrap(),
+            "old summary"
+        );
+        assert!(dir.join("turn-measurements.json").is_file());
+
+        publish(&mut session, Some(2), &[]).unwrap();
+        let timeline: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&timeline_path).unwrap()).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        assert_eq!(summary["timeline"], timeline);
+        assert_eq!(summary["publication"], session.session_temporal_publication);
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }
