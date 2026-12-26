@@ -404,6 +404,18 @@ impl SettledAttempt {
         }
     }
 
+    pub fn retain_semantic_marker_timing(
+        &mut self,
+        timing: Option<measurements::turns::SemanticMarkerTiming>,
+    ) {
+        if let Some(session) = self.prepared.measurements.as_mut() {
+            session
+                .state::<measurements::turns::State>()
+                .borrow_mut()
+                .semantic_marker_timing = timing;
+        }
+    }
+
     pub fn retain_replay_observation(
         &mut self,
         observation: Option<crate::measurements::turns::NativeReplayIdentity>,
