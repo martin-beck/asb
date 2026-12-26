@@ -47,10 +47,11 @@ print('WAITING', flush=True)
 sys.stdin.readline()
 pid=os.fork()
 if pid == 0:
-    for _ in range(50): os.stat('/etc/passwd')
+    for _ in range(50):
+        fd=os.open('/etc/passwd',os.O_RDONLY); os.close(fd)
     os._exit(0)
 os.waitpid(pid,0)
-print('DONE',flush=True)
+print('DONE '+str(pid),flush=True)
 sys.stdin.readline()
 """], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     collector = None
@@ -68,8 +69,16 @@ sys.stdin.readline()
                      "scope": "live-attach-unqualified"}:
             raise RuntimeError(f"unexpected collector readiness: {ready}")
         target.stdin.write(b"go\n"); target.stdin.flush()
-        if line_until(target.stdout, 30) != b"DONE\n":
+        done = line_until(target.stdout, 30).decode("ascii").strip().split()
+        if len(done) != 2 or done[0] != "DONE" or not done[1].isdigit():
             raise RuntimeError("post-readiness workload failed")
+        child_pid = int(done[1])
+        outsider = subprocess.Popen([sys.executable, "-c",
+            "import os; f=os.open('/etc/passwd',os.O_RDONLY); os.close(f)"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        outsider_pid = outsider.pid
+        if outsider.wait(timeout=10) != 0:
+            raise RuntimeError("unrelated process failed")
         collector.stdin.close()
         if collector.wait(timeout=360) != 0:
             raise RuntimeError("collector did not settle successfully")
@@ -77,12 +86,25 @@ sys.stdin.readline()
         receipt = json.loads((root / "attach-session.json").read_text())
         if receipt["stop_reason"] != "controller-stop" or receipt["settlement_status"] != "completed":
             raise RuntimeError(f"collector settlement failed: {receipt}")
+        generations = []
         for name in ("apparmor", "landlock"):
             if (root / "measurements" / f"{name}.stdout").stat().st_size == 0:
                 raise RuntimeError(f"{name} raw capture is empty")
             analysis = json.loads((root / "measurements" / f"{name}-analysis.json").read_text())
             if analysis["captured_hook_events"] <= 0:
                 raise RuntimeError(f"{name} observed no hook events")
+            page_dir = root / "measurements" / ("apparmor-event-details" if name == "apparmor" else "landlock-hook-details")
+            events = [event for page in sorted(page_dir.glob("page-*.json"))
+                      for event in json.loads(page.read_text())["events"]]
+            if any(event["actor"]["pid"] == outsider_pid for event in events):
+                raise RuntimeError(f"{name} observed the unrelated process")
+            observed = {event["actor"]["process_start_boottime_ns"] for event in events
+                        if event["actor"]["pid"] == child_pid}
+            if len(observed) != 1 or None in observed or 0 in observed:
+                raise RuntimeError(f"{name} missing unique child generation: {observed}")
+            generations.append(observed.pop())
+        if generations[0] != generations[1]:
+            raise RuntimeError("collectors observed different child generations")
         landlock = json.loads((root / "measurements" / "landlock-analysis.json").read_text())
         if landlock["coverage"]["lifecycle_records"]["forks"] < 1:
             raise RuntimeError("Landlock did not observe the post-readiness child")
