@@ -1,5 +1,17 @@
 # Architecture
 
+An experimental, unwired marker-to-identity join retains the string semantic
+operation ID and returns independently qualified pairs separately. It checks
+the collector-specific transport, attempt, clock, supervisor generation,
+handler generation, broker snapshot sequence and identity correspondence.
+Only a controller-witnessed unrelated exchange is ignored; an unexplained or
+cross-scope marker invalidates the stream. Complete capture and lifecycle
+receipts are required independently of broker correspondence. Task-writable
+identity pages and their checksums cannot supply controller provenance; no
+production constructor for that evidence exists. A matching apply interval
+does not establish causality, asynchronous descendant coverage, or complete
+tool execution. No current collector or report uses this prototype.
+
 Snapshot replay offers an opt-in bounded application witness for an embedding
 caller. It records before and after the synchronous snapshot apply operation,
 including a snapshot sequence and, where its alias has the native marker shape,

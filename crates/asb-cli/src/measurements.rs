@@ -19,6 +19,8 @@ pub(crate) mod phase_alignment;
 mod producer;
 #[cfg(target_os = "linux")]
 pub(crate) use collector_channel_launcher::entry as collector_channel_launch;
+#[allow(dead_code)] // Experimental join; controller-owned provenance is not yet available.
+pub(crate) mod replay_identity_join;
 mod snapshot;
 #[allow(dead_code)] // Standalone infrastructure; real evidence is not yet wired or qualified.
 pub(crate) mod turn_attribution;
