@@ -1228,6 +1228,12 @@ fn landlock_report_file(prepared: &PreparedReport) -> Option<String> {
                 || row.collector_documents.contains_key("apparmor")
                 || row
                     .collector_documents
+                    .contains_key("apparmor-session-temporal")
+                || row
+                    .collector_documents
+                    .contains_key("landlock-session-temporal")
+                || row
+                    .collector_documents
                     .contains_key("supervisor-observation-report")
                 || row
                     .collector_documents
@@ -1771,6 +1777,12 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
         if landlock.is_none()
             && diagnostic.is_none()
             && apparmor.is_none()
+            && !row
+                .collector_documents
+                .contains_key("apparmor-session-temporal")
+            && !row
+                .collector_documents
+                .contains_key("landlock-session-temporal")
             && !row
                 .collector_documents
                 .contains_key("supervisor-observation-report")

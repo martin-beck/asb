@@ -517,6 +517,8 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
     let private_documents = [
         "operation-events.json",
         "supervisor-marker-observation.json",
+        "apparmor-session-temporal.json",
+        "landlock-session-temporal.json",
     ]
     .map(|name| measurement_dir.join(name));
     let private_document_identities: BTreeSet<_> = private_documents
@@ -2517,6 +2519,76 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    #[test]
+    fn temporal_summary_artifacts_and_aliases_are_never_linked() {
+        use std::os::unix::fs::symlink;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-private-temporal-")
+                .unwrap();
+        let measurements = root.join("sweep-results/000-one/measurements");
+        std::fs::create_dir_all(&measurements).unwrap();
+        std::fs::write(
+            root.join("one.toml"),
+            "agent='codex'\nworkload='bug-fix'\nprovider='local'\nmodel='m'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("sweep.toml"), "configs=['one.toml']\n").unwrap();
+        let run = json!({"status":"completed","success":true,"success_rate":1.0,"elapsed_ms":12,"session_temporal_publication":"new"});
+        std::fs::write(measurements.join("run.json"), run.to_string()).unwrap();
+        std::fs::write(
+            measurements.join("turn-measurements.json"),
+            r#"{"session_temporal_publication":"new"}"#,
+        )
+        .unwrap();
+        let summary = measurements.join("apparmor-session-temporal.json");
+        std::fs::write(&summary, r#"{"schema_version":1,"status":"temporal-observation","publication":"old","private":"stale-summary-secret"}"#).unwrap();
+        std::fs::hard_link(&summary, measurements.join("hard-alias.txt")).unwrap();
+        symlink(
+            "apparmor-session-temporal.json",
+            measurements.join("link-alias.txt"),
+        )
+        .unwrap();
+        std::fs::write(measurements.join("public.txt"), "public evidence").unwrap();
+        super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        for name in ["report.html", "comparison.json"] {
+            let output =
+                std::fs::read_to_string(root.join("results/sweep-comparison").join(name)).unwrap();
+            for private in [
+                "apparmor-session-temporal.json",
+                "hard-alias",
+                "link-alias",
+                "stale-summary-secret",
+            ] {
+                assert!(
+                    !output.contains(private),
+                    "stale artifact exposed: {private}"
+                );
+            }
+            assert!(output.contains("public.txt"));
+        }
+        let report = std::fs::read_to_string(
+            root.join("results/sweep-comparison/landlock-analysis-report.html"),
+        )
+        .unwrap();
+        assert!(report.contains("observed session timing unavailable"));
+        std::fs::write(&summary, "malformed").unwrap();
+        super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        let report = std::fs::read_to_string(
+            root.join("results/sweep-comparison/landlock-analysis-report.html"),
+        )
+        .unwrap();
+        assert!(report.contains("observed session timing unavailable"));
+        std::fs::write(&summary, json!({"schema_version":1,"collector":"apparmor","status":"temporal-observation","publication":"new","observed":1,"outside_observed_windows":1,"boundary":0,"overlapping_windows":0,"invalid_clock_or_interval":0,"by_session_turn":[]}).to_string()).unwrap();
+        super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        let report = std::fs::read_to_string(
+            root.join("results/sweep-comparison/landlock-analysis-report.html"),
+        )
+        .unwrap();
+        assert!(report.contains("AppArmor observed session timing (recorded, unverified)"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

@@ -9,6 +9,12 @@ not process or tool ownership; capture, lifecycle, and session completeness are
 not established by the summary. Pi contributes its observed root session;
 OpenCode contributes validated session windows when available. Incomplete
 session timelines are not used. Existing turn measurements remain unchanged.
+Only summaries matching the committed run and turn publication are rendered;
+raw summary files are not linked from reports. Measurement directories are not
+an atomic multi-file transaction: if a directory is reused and a new attempt
+crashes while replacing evidence, the old run record can coexist with partially
+replaced collector files. Use a fresh measurements directory for each attempt;
+the publication token alone does not establish a consistent historical snapshot.
 
 Pi and OpenCode can publish `agent-semantic-marker-timing.json` beside the
 existing `agent-semantic-markers.json`. Its version-one timestamps correspond
