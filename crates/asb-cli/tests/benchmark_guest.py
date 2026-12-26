@@ -1483,6 +1483,72 @@ class GuestBootstrapTests(unittest.TestCase):
             task.evaluate()
             self.assertEqual(calls, ["client", "confirmed-reset", "grade"])
 
+    def test_snapshot_reset_interrupts_custody_and_preserves_agent_outcome(self):
+        from asb_snapshot_control import settle_on_exit
+        for exit_code, timed_out, cancelled, cleanup_fails in ((1, False, False, False),
+                                                                (0, False, False, False),
+                                                                (1, True, False, False),
+                                                                (1, False, True, False),
+                                                                (1, False, False, True)):
+            with self.subTest(exit_code=exit_code, timeout=timed_out, cancelled=cancelled, cleanup_fails=cleanup_fails), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                calls = []
+                def interrupt():
+                    calls.append('interrupt')
+                    if cleanup_fails:
+                        raise RuntimeError('custodian cleanup failed')
+                supervisor = SimpleNamespace(check=lambda:None, interrupt=interrupt,
+                    close=lambda:calls.append('normal-close'))
+                def prepare(task, _request, _cancelled, resources, *_args):
+                    task._asb_snapshot_supervisor = supervisor
+                    resources.push(lambda kind, error, trace: settle_on_exit(supervisor, kind, error, trace))
+                    return {}, {}
+                def execute(_argv, **options):
+                    options['on_output']('stderr', b'provider rejected the request')
+                    return {'stdout':b'', 'stderr':b'', 'exit_code':exit_code,
+                            'timed_out':timed_out, 'cancelled':cancelled}
+                def unavailable(*_args, **_kwargs):
+                    raise ExecutionError('guest result unavailable')
+                task = SimpleNamespace(snapshot=True, tool_mode='record', artifacts=root, agent_timeout=15,
+                    checked=unavailable, workspace=SimpleNamespace(container=Container(), execute=execute,
+                        quiesce_unconfirmed_agent=lambda:calls.append('reset')))
+                with patch('asb_guest.prepare_agent', side_effect=prepare):
+                    with self.assertRaises(ExecutionError) as caught:
+                        execute_agent(task, {}, None, None, None)
+                message = str(caught.exception)
+                self.assertIn('attempt remains incomplete', message)
+                self.assertIn('timed out' if timed_out else 'was cancelled' if cancelled else f'reported exit code {exit_code}; agent completion was not confirmed', message)
+                self.assertIn('guest-error-stderr.log', message)
+                self.assertEqual('cleanup also failed' in message, cleanup_fails)
+                self.assertEqual(calls, ['reset', 'interrupt'])
+                self.assertEqual((root/'guest-error-stderr.log').read_bytes(), b'provider rejected the request')
+                observation = json.loads((root/'execution.json').read_text())
+                self.assertEqual(observation['agent_tree_cleanup'], 'owned-container-reset')
+                self.assertEqual(observation['timed_out'], timed_out)
+                self.assertEqual(observation['cancelled'], cancelled)
+                self.assertFalse((root/'snapshot-streams.tar').exists())
+
+    def test_snapshot_confirmed_tree_still_closes_normally(self):
+        from asb_snapshot_control import settle_on_exit
+        with tempfile.TemporaryDirectory() as directory:
+            calls = []
+            supervisor = SimpleNamespace(check=lambda:None, interrupt=lambda:calls.append('interrupt'),
+                                         close=lambda:calls.append('close'))
+            def prepare(task, _request, _cancelled, resources, *_args):
+                task._asb_snapshot_supervisor = supervisor
+                resources.push(lambda kind, error, trace: settle_on_exit(supervisor, kind, error, trace))
+                return {}, {}
+            task = SimpleNamespace(snapshot=True, tool_mode='record', artifacts=Path(directory), agent_timeout=15,
+                checked=lambda *_args, **_kwargs: b'{"exit_code":0,"tree_quiesced":true}',
+                workspace=SimpleNamespace(container=Container(),
+                    execute=lambda *_args, **_kwargs:{'stdout':b'', 'stderr':b'', 'exit_code':0},
+                    quiesce_unconfirmed_agent=lambda:calls.append('reset')))
+            with patch('asb_guest.prepare_agent', side_effect=prepare):
+                result = execute_agent(task, {}, None, None, None)
+            self.assertEqual(result['exit_code'], 0)
+            self.assertEqual(calls, ['close'])
+
     def test_missing_guest_result_preserves_bounded_stderr_tail(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory); forwarded=[]

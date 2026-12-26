@@ -4,7 +4,7 @@
 //! and producer settlement. EOF and channel possession prove none of those.
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
 
@@ -38,6 +38,17 @@ impl OwnedChannel {
             ));
         }
         self.socket.write(data)
+    }
+
+    #[allow(dead_code)] // Marker startup remains opt-in until integration is qualified.
+    pub(super) fn send_marker(&mut self, descriptor: BorrowedFd<'_>) -> io::Result<()> {
+        if self.write_closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "collector channel write side is closed",
+            ));
+        }
+        crate::measurements::marker_descriptor::send(self.socket.as_fd(), descriptor)
     }
 
     pub(super) fn close_writes(&mut self) -> io::Result<()> {

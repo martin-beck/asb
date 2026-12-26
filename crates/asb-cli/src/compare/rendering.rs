@@ -624,6 +624,50 @@ fn render_context_comparison(apparmor: Option<&Value>, landlock: Option<&Value>)
     html
 }
 
+/// Keep full captured-stream counts distinct from the bounded audit sample.
+fn apparmor_accounting_denominators(
+    accounting: Option<&Value>,
+    analysis: Option<&Value>,
+    full_details: Option<&Value>,
+) -> String {
+    let unavailable = "<p>AppArmor full captured-stream accounting unavailable; the inline audit sample is not a substitute.</p>";
+    let Some((accounting, analysis, full_details)) = accounting
+        .zip(analysis)
+        .zip(full_details)
+        .map(|((accounting, analysis), full_details)| (accounting, analysis, full_details))
+    else {
+        return unavailable.into();
+    };
+    let Some((events, _, _, _)) = context_accounting_totals(accounting) else {
+        return unavailable.into();
+    };
+    if accounting["source_qualified"] != true
+        || accounting["context_available"] != true
+        || full_details["clock_verified"] != true
+        || full_details["manifest"]["status"] != "complete-captured-events"
+        || full_details["manifest"]["events"].as_u64() != Some(events)
+        || analysis["captured_hook_events"].as_u64() != Some(events)
+        || matches!(analysis["status"].as_str(), Some("failed" | "unavailable"))
+    {
+        return unavailable.into();
+    }
+    let audit_sample = match (
+        analysis["retained_audit_events"].as_u64(),
+        analysis["audit_events"].as_u64(),
+        accounting["captured_audit_events"].as_u64(),
+    ) {
+        (Some(retained), Some(audit), Some(verified_audit))
+            if retained <= audit && audit == verified_audit && audit <= events =>
+        {
+            format!("{retained} of {audit} captured audit records")
+        }
+        _ => "unavailable or not independently reconciled".into(),
+    };
+    format!(
+        "<p>AppArmor temporal accounting denominator: {events} captured hook and audit records, reconciled against the retained raw stream. Inline audit detail sample: {audit_sample}; it is a separate subset, not the full-stream denominator. Captured-stream completeness and causal ownership remain unproven.</p>"
+    )
+}
+
 /// A separate presentation-only view; raw turn assignments never change.
 struct AppArmorPhaseWindows {
     raw: crate::measurements::turns::Boundaries,
@@ -891,9 +935,12 @@ pub(super) fn write_apparmor_detail_pages(
                 .map(|windows| windows.phase.edge_attribution_envelope.is_some()),
             ..ContextAccounting::default()
         };
+        let mut accounting =
+            serde_json::to_value(&contexts).map_err(|error| Error::Input(error.to_string()))?;
+        accounting["captured_audit_events"] = json!(0);
         fs::write(
             stage.join(format!("apparmor-details-{row_index}-attribution.json")),
-            serde_json::to_vec(&contexts).map_err(|error| Error::Input(error.to_string()))?,
+            serde_json::to_vec(&accounting).map_err(|error| Error::Input(error.to_string()))?,
         )
         .map_err(crate::io_error)?;
         return Ok(());
@@ -911,6 +958,7 @@ pub(super) fn write_apparmor_detail_pages(
         ..ContextAccounting::default()
     };
     let mut phase_audit_counts = [0u64; 4];
+    let mut captured_audit_events = 0u64;
     let index_path = stage.join(format!("apparmor-details-{row_index}-index.html"));
     let index_file = fs::File::create(&index_path).map_err(crate::io_error)?;
     let mut index_html = std::io::BufWriter::new(index_file);
@@ -979,6 +1027,9 @@ pub(super) fn write_apparmor_detail_pages(
         let mut event_contexts = Vec::with_capacity(events.len());
         for event in events {
             let audit = event["hook_id"] == 0;
+            if audit {
+                captured_audit_events += 1;
+            }
             let context = phase_windows.as_ref().map(|windows| windows.context(event));
             contexts.observe(context.as_ref());
             let (phase_turn, phase_reason) = context.as_ref().map_or(
@@ -1141,9 +1192,12 @@ pub(super) fn write_apparmor_detail_pages(
     }
     write!(index_html, "</ol><p>Execution-phase view (all captured / audit): raw-turn windows {} / {}; unassigned execution edges {} / {}; outside or crossing {} / {}; phase view unavailable {} / {}. When available, a validated execution envelope identifies startup and teardown context; it does not prove process-tree lifetime or causal ownership.</p>", phase_counts[0],phase_audit_counts[0],phase_counts[1],phase_audit_counts[1],phase_counts[2],phase_audit_counts[2],phase_counts[3],phase_audit_counts[3]).map_err(crate::io_error)?;
     write!(index_html, "<h2>Shared temporal accounting</h2><p>Allocated overhead is a reporting policy, not causal ownership. <a href=\"apparmor-details-{row_index}-attribution.json\">Machine-readable accounting</a></p><pre>{}</pre>", escape(&serde_json::to_string_pretty(&contexts).map_err(|error| Error::Input(error.to_string()))?)).map_err(crate::io_error)?;
+    let mut accounting =
+        serde_json::to_value(&contexts).map_err(|error| Error::Input(error.to_string()))?;
+    accounting["captured_audit_events"] = json!(captured_audit_events);
     fs::write(
         stage.join(format!("apparmor-details-{row_index}-attribution.json")),
-        serde_json::to_vec(&contexts).map_err(|error| Error::Input(error.to_string()))?,
+        serde_json::to_vec(&accounting).map_err(|error| Error::Input(error.to_string()))?,
     )
     .map_err(crate::io_error)?;
     index_html
@@ -1179,6 +1233,29 @@ fn landlock_report_file(prepared: &PreparedReport) -> Option<String> {
                     .is_some()
         })
         .then_some("landlock-analysis-report.html".into())
+}
+
+fn has_security_collector_evidence(documents: &BTreeMap<String, Value>) -> bool {
+    [
+        "apparmor",
+        "apparmor-analysis",
+        "apparmor-complete-event-details",
+        "landlock",
+        "landlock-analysis",
+        "landlock-filesystem-diagnostic",
+        "landlock-filesystem-diagnostic-analysis",
+    ]
+    .iter()
+    .any(|name| documents.contains_key(*name))
+        || documents
+            .get("turn-measurements")
+            .and_then(|document| document.get("collectors"))
+            .and_then(Value::as_object)
+            .is_some_and(|collectors| {
+                ["apparmor", "landlock", "landlock-filesystem-diagnostic"]
+                    .iter()
+                    .any(|name| collectors.contains_key(*name))
+            })
 }
 
 fn turn_graph_files(prepared: &PreparedReport) -> Vec<String> {
@@ -1517,8 +1594,8 @@ pub(super) fn render(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         .map_err(|error| Error::Run(format!("cannot write {}: {error}", summary_path.display())))?;
     writeln!(file).map_err(|error| Error::Run(error.to_string()))?;
     write_html_report(stage, prepared)?;
-    write_turn_report(stage, prepared)?;
     write_landlock_report(stage, prepared)?;
+    write_turn_report(stage, prepared)?;
     render_agent_reports(stage, prepared)?;
     concurrency::render(stage, prepared)
 }
@@ -2161,6 +2238,11 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
         html.push_str(&render_context_comparison(
             apparmor_context.as_ref(),
             landlock_context.as_ref(),
+        ));
+        html.push_str(&apparmor_accounting_denominators(
+            apparmor_context.as_ref(),
+            apparmor,
+            complete_apparmor_details,
         ));
         if apparmor_context.is_some() || landlock_context.is_some() {
             html.push_str(&context_capture_losses(
@@ -2875,6 +2957,14 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
             "<section><a href=\"landlock-analysis-report.html\">Interface analysis</a></section>",
         );
     }
+    if prepared
+        .data
+        .rows
+        .iter()
+        .any(|row| has_security_collector_evidence(&row.collector_documents))
+    {
+        html.push_str(&render_turn_collector_summary(stage, &prepared.data.rows));
+    }
     if let [row] = prepared.data.rows.as_slice() {
         html.push_str(&format!(
             "<section><p>{} · {} · replica {}</p></section>",
@@ -3275,6 +3365,111 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
     fs::write(stage.join("agent-turn-report.html"), html).map_err(crate::io_error)
 }
 
+fn turn_accounting_from_stage(stage: &Path, name: &str) -> Option<Value> {
+    use std::io::Read;
+    let file = fs::File::open(stage.join(name)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn render_turn_collector_summary(stage: &Path, rows: &[BenchmarkData]) -> String {
+    let mut groups = BTreeMap::<&str, Vec<(usize, &BenchmarkData)>>::new();
+    for (index, row) in rows.iter().enumerate() {
+        groups.entry(&row.agent).or_default().push((index, row));
+    }
+    let mut html = String::from(
+        "<section><h2>Security collector observations by agent</h2><p>Each row is a separate attempt; counts are retained records associated by time with completed turn windows, not causal ownership. Both collectors observe admitted task contexts; full process-tree scope and ancestry are unproven. AppArmor hook/audit records and Landlock candidate records are different observation surfaces. Capture and shutdown completeness remain unproven, even when recorded loss counters are zero. Missing or unverified evidence is unavailable, not zero.</p>",
+    );
+    for (agent, attempts) in groups {
+        html.push_str(&format!("<h3>{}</h3>", escape(agent)));
+        for (index, row) in attempts {
+            let apparmor = turn_accounting_from_stage(
+                stage,
+                &format!("apparmor-details-{index}-attribution.json"),
+            );
+            let landlock = turn_accounting_from_stage(
+                stage,
+                &format!("landlock-candidate-{index}-attribution.json"),
+            );
+            html.push_str(&format!(
+                "<details><summary>{} / replica {}</summary>",
+                escape(trial_label(row)),
+                row.replica_index.unwrap_or(1)
+            ));
+            html.push_str(&render_turn_collector_evidence(
+                apparmor.as_ref(),
+                landlock.as_ref(),
+                row.collector_documents
+                    .get("apparmor-analysis")
+                    .and_then(|document| document["coverage"].get("transport_losses")),
+                row.collector_documents
+                    .get("landlock-raw-verification")
+                    .and_then(|document| document.get("integrity_losses")),
+                row.collector_documents.get("apparmor-analysis"),
+                row.collector_documents.get("landlock-raw-verification"),
+            ));
+            let apparmor_analysis = usable_collector_document(
+                &row.collector_documents,
+                "apparmor",
+                "apparmor-analysis",
+            );
+            html.push_str(&apparmor_accounting_denominators(
+                apparmor.as_ref(),
+                apparmor_analysis,
+                row.collector_documents
+                    .get("apparmor-complete-event-details"),
+            ));
+            html.push_str("</details>");
+        }
+    }
+    html.push_str("</section>");
+    html
+}
+
+fn render_turn_collector_evidence(
+    apparmor: Option<&Value>,
+    landlock: Option<&Value>,
+    apparmor_losses: Option<&Value>,
+    landlock_losses: Option<&Value>,
+    apparmor_analysis: Option<&Value>,
+    landlock_verification: Option<&Value>,
+) -> String {
+    let mut html = if apparmor.is_some() || landlock.is_some() {
+        render_context_comparison(apparmor, landlock)
+    } else {
+        "<p>AppArmor and Landlock temporal accounting unavailable.</p>".into()
+    };
+    html.push_str(&context_capture_losses("AppArmor", apparmor_losses));
+    html.push_str(&context_capture_losses("Landlock", landlock_losses));
+    fn lifecycle(value: Option<&Value>) -> &str {
+        value
+            .and_then(Value::as_str)
+            .filter(|value| {
+                matches!(
+                    *value,
+                    "unavailable-identity-limit"
+                        | "unavailable-recorded-loss"
+                        | "unqualified-live-attach"
+                        | "no-contradiction-observed"
+                )
+            })
+            .unwrap_or("unavailable or unverified")
+    }
+    html.push_str(&format!(
+        "<p>AppArmor recorded collection status: {}. Landlock lifecycle reconciliation: {}. Neither establishes complete ancestry.</p>",
+        escape(apparmor_analysis.and_then(|value| value["status"].as_str()).unwrap_or("unavailable")),
+        lifecycle(landlock_verification.and_then(|value| value.get("lifecycle_reconciliation")))
+    ));
+    if let Some(verification) = landlock.and_then(|value| value.get("verification")) {
+        html.push_str(&landlock_artifact_qualification_html(Some(verification)));
+    }
+    html
+}
+
 fn render_agent_reports(stage: &Path, prepared: &PreparedReport) -> Result<(), Error> {
     let values = agent_metric_values(&prepared.data.rows);
     for plan in agent_report_plans(prepared) {
@@ -3592,6 +3787,139 @@ mod tests {
             render_final_lifecycle("apparmor", Some(&malformed))
                 .contains("legacy, missing or unsupported")
         );
+    }
+
+    #[test]
+    fn turn_collector_evidence_exposes_loss_without_claiming_completeness() {
+        let accounting = json!({"schema_version":1,"events":3,"excluded_events":0,
+            "source_qualified":true,"context_available":true,
+            "execution_envelope_available":false,"phases":{"turn":2,"inter-turn":1},
+            "raw_turns":{"1":2},"allocated_turns":{"1":3}});
+        let mut landlock = accounting.clone();
+        landlock["verification"] = json!({"status":"verified-retained-with-losses",
+            "raw_capture_bound":true,"turn_clock_reconciled":true,
+            "integrity_losses":{"ring_buffer_drops":2}});
+        let html = render_turn_collector_evidence(
+            Some(&accounting),
+            Some(&landlock),
+            Some(&json!([1, 0, 0, 0, 0])),
+            Some(&json!({"ring_buffer_drops":2})),
+            Some(&json!({"status":"incomplete-live-attach-observations"})),
+            Some(&json!({"lifecycle_reconciliation":"unavailable-recorded-loss"})),
+        );
+        assert!(html.contains("<td>1</td><td>2</td><td>3</td><td>2</td><td>3</td>"));
+        assert!(html.contains("incomplete-live-attach-observations"));
+        assert!(html.contains("unavailable-recorded-loss"));
+        assert!(html.contains("recorded capture loss counters: [1,0,0,0,0]"));
+        assert!(html.contains("raw capture recorded integrity losses"));
+        assert!(html.contains("Neither establishes causal ownership"));
+        assert!(html.contains("shutdown completeness is unproven"));
+    }
+
+    #[test]
+    fn turn_collector_evidence_keeps_missing_legacy_and_invalid_data_unavailable() {
+        let missing = render_turn_collector_evidence(None, None, None, None, None, None);
+        assert!(missing.contains("temporal accounting unavailable"));
+        assert!(missing.contains("unavailable or unverified"));
+        assert!(missing.contains("capture loss counters: unavailable"));
+        let malformed = json!({"events":1,"context_available":true,
+            "execution_envelope_available":false,"phases":{"turn":1},
+            "raw_turns":{"1":2},"allocated_turns":{"1":2}});
+        let unverified = json!({"events":1,"source_qualified":false,"context_available":true,
+            "execution_envelope_available":false,"phases":{"turn":1},
+            "raw_turns":{"1":1},"allocated_turns":{"1":1}});
+        let html = render_turn_collector_evidence(
+            Some(&malformed),
+            Some(&unverified),
+            None,
+            None,
+            Some(&json!({"status":"<script>"})),
+            Some(&json!({"lifecycle_reconciliation":"<script>"})),
+        );
+        assert!(html.contains("accounting incomplete or inconsistent"));
+        assert!(html.contains("source unverified"));
+        assert!(!html.contains("<td>1</td><td>2"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn security_turn_summary_visibility_is_independent_of_interface_page() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "security-turn-presence-")
+                .unwrap();
+        let manifest = root.join("sweep.toml");
+        fs::write(&manifest, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='pi'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        fs::create_dir_all(&measurements).unwrap();
+        fs::write(
+            measurements.join("run.json"),
+            r#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        let loaded = source::load_at(manifest.to_str().unwrap(), None, None).unwrap();
+        let mut prepared =
+            PreparedReport::prepare(ValidatedReport::validate(loaded).unwrap()).unwrap();
+        let cases = [
+            (
+                "apparmor",
+                json!({"apparmor":{"status":"unavailable"}}),
+                true,
+                true,
+            ),
+            (
+                "landlock",
+                json!({"landlock":{"status":"unavailable"}}),
+                true,
+                true,
+            ),
+            ("both", json!({"apparmor":{},"landlock":{}}), true, true),
+            ("absent", json!({"runtime":{}}), false, false),
+            (
+                "legacy-turn-only",
+                json!({"turn-measurements":{"collectors":{"landlock":{"status":"partial"}}}}),
+                true,
+                false,
+            ),
+            (
+                "malformed-turns",
+                json!({"turn-measurements":{"collectors":"apparmor"}}),
+                false,
+                false,
+            ),
+            (
+                "malformed-apparmor",
+                json!({"apparmor":"invalid"}),
+                true,
+                true,
+            ),
+        ];
+        for (name, value, summary, link) in cases {
+            prepared.data.rows[0].collector_documents = serde_json::from_value(value).unwrap();
+            let stage = root.join(name);
+            fs::create_dir(&stage).unwrap();
+            write_turn_report(&stage, &prepared).unwrap();
+            let html = fs::read_to_string(stage.join("agent-turn-report.html")).unwrap();
+            assert_eq!(
+                html.contains("Security collector observations by agent"),
+                summary,
+                "{name}"
+            );
+            assert_eq!(
+                html.contains("href=\"landlock-analysis-report.html\""),
+                link,
+                "{name}"
+            );
+            if summary {
+                assert!(html.contains("temporal accounting unavailable"), "{name}");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3935,7 +4263,12 @@ mod tests {
                 let stage = root.join(format!("stage-{paged}-{bound}-{clock}"));
                 fs::create_dir(&stage).unwrap();
                 write_landlock_report(&stage, &prepared).unwrap();
+                write_turn_report(&stage, &prepared).unwrap();
                 let html = fs::read_to_string(stage.join("landlock-analysis-report.html")).unwrap();
+                let turns = fs::read_to_string(stage.join("agent-turn-report.html")).unwrap();
+                assert!(turns.contains("Security collector observations by agent"));
+                assert!(turns.contains("<h3>fixture</h3>"));
+                assert_eq!(turns.contains("raw-turn 1 (100.0%"), bound && clock);
                 let accounting: Value = serde_json::from_slice(
                     &fs::read(stage.join("landlock-candidate-0-attribution.json")).unwrap(),
                 )
@@ -4499,6 +4832,70 @@ mod tests {
             pages.push(serde_json::json!({"file":name,"count":1,"sha256":format!("{:x}", Sha256::digest(text.as_bytes()))}));
         }
         write_apparmor_detail_pages(&root, 0, &serde_json::json!({"measurement_directory":root,"phase_windows":{"agent_turns":raw,"execution_window":execution},"manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
+        // Exercise the report consumer using the actual checksum-checked page
+        // accounting, including the independent clock qualification.
+        let sweep = root.join("sweep.toml");
+        fs::write(&sweep, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='opencode'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        fs::create_dir_all(&measurements).unwrap();
+        fs::write(
+            measurements.join("run.json"),
+            r#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        let loaded = source::load_at(sweep.to_str().unwrap(), None, None).unwrap();
+        let mut prepared =
+            PreparedReport::prepare(ValidatedReport::validate(loaded).unwrap()).unwrap();
+        prepared.data.rows[0].collector_documents.insert("apparmor-analysis".into(), json!({"status":"incomplete-live-attach-observations","coverage":{"transport_losses":[1,0,0,0,0]}}));
+        prepared.data.rows[0].collector_documents.insert("apparmor-complete-event-details".into(),
+            json!({"clock_verified":true,"manifest":{"status":"complete-captured-events","events":4,"audit_events":3}}));
+        prepared.data.rows[0]
+            .collector_documents
+            .get_mut("apparmor-analysis")
+            .unwrap()["captured_hook_events"] = json!(4);
+        prepared.data.rows[0]
+            .collector_documents
+            .get_mut("apparmor-analysis")
+            .unwrap()["audit_events"] = json!(3);
+        prepared.data.rows[0]
+            .collector_documents
+            .get_mut("apparmor-analysis")
+            .unwrap()["retained_audit_events"] = json!(2);
+        write_turn_report(&root, &prepared).unwrap();
+        let turn_report = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+        assert!(turn_report.contains("<h3>opencode</h3>"));
+        assert!(
+            turn_report
+                .contains("<td>1</td><td>1</td><td>2</td><td>Unavailable</td><td>Unavailable</td>")
+        );
+        assert!(
+            turn_report
+                .contains("<td>2</td><td>0</td><td>1</td><td>Unavailable</td><td>Unavailable</td>")
+        );
+        assert!(turn_report.contains("incomplete-live-attach-observations"));
+        assert!(turn_report.contains("capture loss counters: [1,0,0,0,0]"));
+        assert!(turn_report.contains("denominator: 4 captured hook and audit records"));
+        assert!(turn_report.contains("Inline audit detail sample: 2 of 3 captured audit records"));
+        for invalid_clock in [false, true] {
+            let mut phase_execution = execution.clone();
+            if invalid_clock {
+                phase_execution["phase_clock_end"]["boot_domain"] = json!("c".repeat(64));
+            }
+            let unqualified = root.join(format!("unqualified-{invalid_clock}"));
+            fs::create_dir(&unqualified).unwrap();
+            write_apparmor_detail_pages(&unqualified, 0, &json!({"measurement_directory":root,
+                "clock_verified":invalid_clock,"phase_windows":{"agent_turns":raw,"execution_window":phase_execution},
+                "manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).unwrap();
+            write_turn_report(&unqualified, &prepared).unwrap();
+            let html = fs::read_to_string(unqualified.join("agent-turn-report.html")).unwrap();
+            assert!(html.contains("turn attribution unavailable"));
+            assert!(!html.contains("<td>1</td><td>1</td><td>2"));
+        }
         let index = fs::read_to_string(root.join("apparmor-details-0-index.html")).unwrap();
         assert!(index.contains("data-turns=\"\" data-audit-turns=\"\" data-unassigned-turns=\"\""));
         let edge_index = index
@@ -4557,6 +4954,12 @@ mod tests {
         assert!(legacy["allocated_turns"].get("2").is_none());
         let legacy_edge = fs::read_to_string(root.join("apparmor-details-1-0.html")).unwrap();
         assert!(legacy_edge.contains("data-allocated-unassigned=\"true\""));
+        fs::write(details.join("page-00001.json"), "{}").unwrap();
+        let changed = root.join("changed-page");
+        fs::create_dir(&changed).unwrap();
+        assert!(write_apparmor_detail_pages(&changed, 0, &json!({"measurement_directory":root,
+            "phase_windows":{"agent_turns":raw,"execution_window":execution},
+            "manifest":{"directory":"details","pages":pages,"events":4,"attribution":{"clock_unavailable":0}}})).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4605,10 +5008,9 @@ mod tests {
             counts.iter().sum::<u64>(),
             manifest["events"].as_u64().unwrap()
         );
-        assert_eq!(
-            audit.iter().sum::<u64>(),
-            manifest["audit_events"].as_u64().unwrap()
-        );
+        if let Some(recorded_audits) = manifest["audit_events"].as_u64() {
+            assert_eq!(audit.iter().sum::<u64>(), recorded_audits);
+        }
         eprintln!("AppArmor phase partition all={counts:?}, audit={audit:?}");
     }
 
@@ -5246,6 +5648,49 @@ mod tests {
             render_landlock_turn_section(None, Some(&details), Some(&observations), None, None);
         assert!(html.contains("AppArmor audit attempts (time window)"));
         assert!(html.contains("<td>52</td><td>1</td>"));
+    }
+
+    #[test]
+    fn apparmor_full_stream_denominator_requires_reconciled_evidence() {
+        let accounting = json!({"events":5,"captured_audit_events":3,"source_qualified":true,"context_available":true,
+            "execution_envelope_available":false,"phases":{"turn":2,"inter-turn":1,"before-first-turn":2},
+            "raw_turns":{"1":2},"allocated_turns":{"1":3}});
+        let analysis = json!({"status":"attached","captured_hook_events":5,
+            "audit_events":3,"retained_audit_events":1});
+        let details = json!({"clock_verified":true,"manifest":{"status":"complete-captured-events",
+            "events":5,"audit_events":3}});
+        let describe = |accounting: &Value, analysis: &Value, details: &Value| {
+            apparmor_accounting_denominators(Some(accounting), Some(analysis), Some(details))
+        };
+        let html = describe(&accounting, &analysis, &details);
+        assert!(html.contains("denominator: 5 captured hook and audit records"));
+        assert!(html.contains("Inline audit detail sample: 1 of 3 captured audit records"));
+        assert!(html.contains("causal ownership remain unproven"));
+
+        for invalid in [
+            json!({"clock_verified":false,"manifest":details["manifest"]}),
+            json!({"clock_verified":true,"manifest":{"status":"complete-captured-events","events":4}}),
+            json!({"clock_verified":true,"manifest":{"status":"partial","events":5}}),
+        ] {
+            assert!(describe(&accounting, &analysis, &invalid).contains("accounting unavailable"));
+        }
+        let mut bad_accounting = accounting.clone();
+        bad_accounting["source_qualified"] = json!(false);
+        assert!(describe(&bad_accounting, &analysis, &details).contains("accounting unavailable"));
+        bad_accounting["source_qualified"] = json!(true);
+        bad_accounting["phases"]["turn"] = json!(4);
+        assert!(describe(&bad_accounting, &analysis, &details).contains("accounting unavailable"));
+        let mut bad_analysis = analysis.clone();
+        bad_analysis["retained_audit_events"] = json!(4);
+        assert!(
+            describe(&accounting, &bad_analysis, &details).contains("not independently reconciled")
+        );
+        bad_analysis["status"] = json!("failed");
+        assert!(describe(&accounting, &bad_analysis, &details).contains("accounting unavailable"));
+        assert!(
+            apparmor_accounting_denominators(None, Some(&analysis), Some(&details))
+                .contains("accounting unavailable")
+        );
     }
 
     #[test]

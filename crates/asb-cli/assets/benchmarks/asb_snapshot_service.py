@@ -409,7 +409,7 @@ class SnapshotReplay:
     the actual application mechanism. This protocol is an offline prototype.
     """
     def __init__(self, boundaries, apply, order_wait_seconds=REPLAY_ORDER_WAIT_SECONDS, finalize=None, boundary=None,
-                 after_apply=None, witness=None):
+                 after_apply=None, witness=None, kernel_marker=None):
         self.boundaries = list(boundaries)
         if any(not isinstance(item, tuple) or len(item) != 2 or
                not isinstance(item[0], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', item[0]) or
@@ -426,6 +426,8 @@ class SnapshotReplay:
         self.witness = witness
         self.witness_receipt = witness
         self.witness_failures = 0
+        self.kernel_marker = kernel_marker
+        self.kernel_marker_failures = 0
         self.order_wait_seconds = order_wait_seconds
         self.position = 0
         self.waiting = {}
@@ -444,6 +446,17 @@ class SnapshotReplay:
             # disabled for the remainder of this attempt and reported as loss.
             self.witness_failures += 1
             self.witness = None
+
+    def _kernel_marker(self, phase, alias, sequence, outcome=None):
+        if self.kernel_marker is None:
+            return
+        try:
+            self.kernel_marker.observe(phase, alias, sequence, outcome)
+        except Exception:
+            self.kernel_marker_failures += 1
+            try:self.kernel_marker.close()
+            except Exception:pass
+            self.kernel_marker = None
 
     def marker(self, action, alias, process=None, thread=None):
         with self.changed:
@@ -476,11 +489,14 @@ class SnapshotReplay:
                         frozen = time.monotonic_ns()
                         _replay_progress(self.position,'apply-start',frozen-started)
                         self._witness('begin', alias, sequence)
+                        self._kernel_marker('begin', alias, sequence)
                         try:
                             self.apply(sequence)
                         except BaseException:
+                            self._kernel_marker('end', alias, sequence, 'failed')
                             self._witness('end', alias, sequence, 'failed')
                             raise
+                        self._kernel_marker('end', alias, sequence, 'completed')
                         self._witness('end', alias, sequence, 'completed')
                         if self.after_apply is not None:self.after_apply(guard)
                         if guard is not None:guard.check()

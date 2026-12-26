@@ -404,6 +404,30 @@ impl SettledAttempt {
         }
     }
 
+    pub fn retain_semantic_marker_timing(
+        &mut self,
+        timing: Option<measurements::turns::SemanticMarkerTiming>,
+    ) {
+        if let Some(session) = self.prepared.measurements.as_mut() {
+            session
+                .state::<measurements::turns::State>()
+                .borrow_mut()
+                .semantic_marker_timing = timing;
+        }
+    }
+
+    pub fn retain_delegated_callbacks(
+        &mut self,
+        callbacks: Option<measurements::turns::DelegatedCallbacks>,
+    ) {
+        if let Some(session) = self.prepared.measurements.as_mut() {
+            session
+                .state::<measurements::turns::State>()
+                .borrow_mut()
+                .delegated_callbacks = callbacks;
+        }
+    }
+
     pub fn retain_replay_observation(
         &mut self,
         observation: Option<crate::measurements::turns::NativeReplayIdentity>,
@@ -753,6 +777,7 @@ pub(super) fn finish_measurements(
         }
     }
     let measured = measurements::RunMeasurement {
+        supervisor_observation: None,
         approximate_replay: result.approximate_replay,
         ignored_failures: &result.disposition.ignored_failures,
         replay_selection: result.replay_selection,

@@ -185,8 +185,31 @@ pub(crate) struct Completion {
     pub error: Option<String>,
     pub(crate) stop_preceded_terminal_observation: Option<bool>,
     custody_receipt: Option<Arc<AtomicBool>>,
+    both_pipe_eofs_observed: bool,
+    pump_joined: bool,
 }
+
+/// Each producer pipe returned EOF during the pump, which subsequently flushed
+/// and joined after guardian settlement. These observations need not be
+/// simultaneous and do not prove durable absence of writers: a pipe may be
+/// reopened through procfs. They do not authorize capture publication or prove
+/// collection, parsing, lifecycle, or capture-path completeness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PipeEofObservation {
+    BothObservedDuringPump,
+    Unavailable,
+}
+
 impl Completion {
+    #[allow(dead_code)] // Prerequisite for the separately reviewed supervisor path.
+    pub(crate) fn pipe_eof_observation(&self) -> PipeEofObservation {
+        if self.pump_joined && self.both_pipe_eofs_observed {
+            PipeEofObservation::BothObservedDuringPump
+        } else {
+            PipeEofObservation::Unavailable
+        }
+    }
+
     fn failed(exit: Option<ExitStatus>, reason: impl Into<String>) -> Self {
         Self {
             exit,
@@ -199,6 +222,8 @@ impl Completion {
             error: Some(reason.into()),
             stop_preceded_terminal_observation: None,
             custody_receipt: None,
+            both_pipe_eofs_observed: false,
+            pump_joined: false,
         }
     }
     #[cfg(test)]
@@ -218,6 +243,8 @@ impl Completion {
             error: None,
             stop_preceded_terminal_observation: None,
             custody_receipt: None,
+            both_pipe_eofs_observed: false,
+            pump_joined: false,
         }
     }
     #[cfg(test)]
@@ -280,6 +307,8 @@ pub(crate) struct Producer {
     completion: Option<Completion>,
     #[cfg(target_os = "linux")]
     channel: Option<OwnedChannel>,
+    #[cfg(target_os = "linux")]
+    retain_marker_channel: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -375,6 +404,8 @@ impl Producer {
             completion: None,
             #[cfg(target_os = "linux")]
             channel: None,
+            #[cfg(target_os = "linux")]
+            retain_marker_channel: false,
         }
     }
     pub fn spawn_with_dependency(
@@ -687,6 +718,7 @@ impl Producer {
                 })),
                 completion: None,
                 channel,
+                retain_marker_channel: false,
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -855,6 +887,42 @@ impl Producer {
         Ok(self.channel.as_ref().expect("checked channel").raw_fd())
     }
 
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)] // Marker startup remains opt-in until integration is qualified.
+    pub(crate) fn channel_send_marker(
+        &mut self,
+        marker: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match self.channel_available() {
+                Ok(()) => break,
+                Err(error)
+                    if error == "collector principal admission is pending"
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let result = self
+            .channel
+            .as_mut()
+            .expect("checked channel")
+            .send_marker(marker);
+        if self.channel_available().is_err() {
+            self.channel.take();
+            return Err("collector marker handoff outcome is ambiguous; channel closed".into());
+        }
+        result.map_err(|error| {
+            self.channel.take();
+            format!("collector marker handoff failed; channel closed: {error}")
+        })?;
+        self.retain_marker_channel = true;
+        Ok(())
+    }
+
     /// Nonblocking transport only; receipt does not prove event ordering or turn ownership.
     #[cfg(target_os = "linux")]
     #[allow(dead_code)]
@@ -925,7 +993,9 @@ impl Producer {
     }
     pub fn stop(&mut self) -> Completion {
         #[cfg(target_os = "linux")]
-        self.channel.take();
+        if !self.retain_marker_channel {
+            self.channel.take();
+        }
         self.stop_before(Instant::now() + self.stop_budget())
     }
     pub fn request_stop(&self) {
@@ -979,7 +1049,9 @@ impl Producer {
         owner: Option<Arc<crate::output_lock::OutputLock>>,
     ) -> Completion {
         #[cfg(target_os = "linux")]
-        self.channel.take();
+        if !self.retain_marker_channel {
+            self.channel.take();
+        }
         if let Some(completion) = &self.completion {
             if let (Some(receipt), Some(owner)) = (&completion.custody_receipt, owner) {
                 super::retain_owner_until_custody(Arc::clone(receipt), Some(owner));
@@ -1003,6 +1075,8 @@ impl Producer {
                         error: None,
                         stop_preceded_terminal_observation: None,
                         custody_receipt: None,
+                        both_pipe_eofs_observed: false,
+                        pump_joined: false,
                     },
                     Err(error) => Completion::failed(None, error),
                 }
@@ -1012,6 +1086,8 @@ impl Producer {
                 "collector ownership already transferred; settlement unconfirmed",
             ),
         };
+        #[cfg(target_os = "linux")]
+        self.channel.take();
         self.completion = Some(completion.clone());
         completion
     }
@@ -1026,6 +1102,8 @@ impl Producer {
             completion: Some(completion),
             #[cfg(target_os = "linux")]
             channel: None,
+            #[cfg(target_os = "linux")]
+            retain_marker_channel: false,
         }
     }
     #[cfg(any(test, target_os = "linux"))]
@@ -1091,12 +1169,13 @@ impl Process {
             completion.guardian_cleanup_confirmed = Some(false);
             return completion;
         }
-        let completion = handle.join().unwrap_or_else(|_| {
+        let mut completion = handle.join().unwrap_or_else(|_| {
             Completion::failed(
                 None,
                 "collector capture worker panicked; capture completeness unconfirmed",
             )
         });
+        completion.pump_joined = true;
         if let Some(receipt) = &completion.custody_receipt {
             super::retain_owner_until_custody(Arc::clone(receipt), owner);
         }
@@ -1152,6 +1231,7 @@ fn capture(
     let mut cleanup_confirmed = false;
     let mut out = gate.take_stdout();
     let mut err = gate.take_stderr();
+    let mut pipe_eof = [false; 2];
     let mut pipes_nonblocking = false;
     let mut interruption_requested = false;
     let mut interruption_requested_evidence = Some(false);
@@ -1188,7 +1268,6 @@ fn capture(
             return Err("collector cancelled before principal admission".into());
         }
         let mut lengths = [0, 0];
-        let mut eof = [false; 2];
         let mut grace = None;
         let mut stopped = false;
         let mut drain = None;
@@ -1314,7 +1393,7 @@ fn capture(
                     pipe,
                     &mut files[index],
                     &mut lengths[index],
-                    &mut eof[index],
+                    &mut pipe_eof[index],
                     policy.stream_bytes,
                     grace,
                 )?;
@@ -1378,6 +1457,8 @@ fn capture(
             error: None,
             stop_preceded_terminal_observation,
             custody_receipt: None,
+            both_pipe_eofs_observed: cleanup_confirmed && pipe_eof.into_iter().all(|eof| eof),
+            pump_joined: false,
         },
         Err(error) => {
             *early_failure
@@ -2308,6 +2389,7 @@ pub(super) mod tests {
             active: Some(Active::Process(process)),
             completion: None,
             channel: None,
+            retain_marker_channel: false,
         };
         assert_eq!(producer.stop_budget(), Duration::from_secs(330));
     }
@@ -2462,6 +2544,204 @@ pub(super) mod tests {
             196608
         );
         assert!(producer.stop().capture_complete);
+    }
+
+    #[test]
+    fn pipe_eof_requires_guardian_and_both_pipe_eofs() {
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn("print('done', flush=True)", None, false);
+        let mut observed = None;
+        until(|| {
+            observed = producer.poll().unwrap();
+            observed.is_some()
+        });
+        let completed = observed.unwrap();
+        assert_eq!(completed.guardian_cleanup_confirmed, Some(true));
+        assert_eq!(
+            completed.pipe_eof_observation(),
+            PipeEofObservation::BothObservedDuringPump
+        );
+        assert_eq!(
+            producer.stop().pipe_eof_observation(),
+            PipeEofObservation::BothObservedDuringPump
+        );
+    }
+
+    #[test]
+    fn pipe_eof_does_not_confuse_temporary_drain_with_eof() {
+        use std::os::unix::net::UnixStream;
+
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut output = Vec::new();
+        let mut length = 0;
+        let mut eof = false;
+        assert!(pump(&mut reader, &mut output, &mut length, &mut eof, 1024, None).unwrap());
+        assert!(!eof, "a live writer must not be reported as EOF");
+        drop(writer);
+        assert!(pump(&mut reader, &mut output, &mut length, &mut eof, 1024, None).unwrap());
+        assert!(eof);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn pipe_eof_does_not_prevent_procfs_writer_reopening() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let mut descriptors = [-1; 2];
+        // SAFETY: pipe2 initializes both descriptors on success; each is owned
+        // by exactly one File below.
+        assert_eq!(
+            unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        let mut reader = unsafe { File::from_raw_fd(descriptors[0]) };
+        let writer = unsafe { File::from_raw_fd(descriptors[1]) };
+        drop(writer);
+        let mut output = Vec::new();
+        let mut length = 0;
+        let mut eof = false;
+        assert!(pump(&mut reader, &mut output, &mut length, &mut eof, 1024, None).unwrap());
+        assert!(eof);
+        let mut reopened = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/self/fd/{}", reader.as_raw_fd()))
+            .unwrap();
+        reopened.write_all(b"later").unwrap();
+        let mut bytes = [0; 5];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"later");
+    }
+
+    #[test]
+    fn pipe_eof_is_unavailable_when_external_writer_survives_guardian() {
+        use std::process::{Command, Stdio};
+
+        struct Holder(std::process::Child);
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+
+        let fixture = Fixture::new();
+        let socket = format!(
+            "asb-holder-{}",
+            crate::workloads::TaskIdentity::local("producer", None).attempt_id
+        );
+        let listening = fixture.path.join("holder-listening");
+        let ready = fixture.path.join("holder-ready");
+        let errors = fixture.path.join("holder-stderr");
+        let script = "import array,os,socket,sys\ns=socket.socket(socket.AF_UNIX);s.bind('\\0'+sys.argv[1]);s.listen(1);open(sys.argv[2],'w').close()\nc,_=s.accept();_,a,_,_=c.recvmsg(1,socket.CMSG_SPACE(array.array('i').itemsize))\nf=array.array('i');f.frombytes(a[0][2][:f.itemsize]);open(sys.argv[3],'w').close()\nsys.stdin.buffer.read(1);os.close(f[0])\n";
+        let mut holder = Holder(
+            Command::new("python3")
+                .args(["-I", "-S", "-u", "-c", script])
+                .arg(&socket)
+                .arg(&listening)
+                .arg(&ready)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(File::create(&errors).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let wait_for = |holder: &mut Holder, phase: &str, condition: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !condition() {
+                let status = holder.0.try_wait().unwrap();
+                assert!(
+                    status.is_none() && Instant::now() < deadline,
+                    "external writer fixture failed during {phase}: {status:?}; stderr: {}",
+                    std::fs::read_to_string(&errors).unwrap_or_default()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(&mut holder, "socket setup", &mut || listening.exists());
+        let sender = format!(
+            "import array,socket\ns=socket.socket(socket.AF_UNIX);s.connect('\\0'+{socket:?})\ns.sendmsg([b'x'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[1]))])\nprint('sent',flush=True)\n"
+        );
+        let mut producer = fixture.spawn(&sender, None, false);
+        wait_for(&mut holder, "descriptor handoff", &mut || ready.exists());
+        let mut observed = None;
+        wait_for(&mut holder, "producer settlement", &mut || {
+            observed = producer.poll().unwrap();
+            observed.is_some()
+        });
+        let completed = observed.unwrap();
+        assert!(completed.capture_complete, "{:?}", completed.error);
+        assert_eq!(completed.guardian_cleanup_confirmed, Some(true));
+        assert_eq!(
+            completed.pipe_eof_observation(),
+            PipeEofObservation::Unavailable
+        );
+        drop(holder.0.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = holder.0.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("external writer fixture did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn pipe_eof_is_unavailable_for_pump_failure_and_timeout() {
+        let fixture = Fixture::new();
+        let mut failed = fixture.spawn("print('write', flush=True)", None, true);
+        let mut observed = None;
+        until(|| {
+            observed = failed.poll().unwrap();
+            observed.is_some()
+        });
+        assert_eq!(
+            observed.unwrap().pipe_eof_observation(),
+            PipeEofObservation::Unavailable
+        );
+
+        let fixture = Fixture::new();
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::clone(&fixture.release);
+        FAULT.with(|slot| {
+            *slot.borrow_mut() = Some(Fault {
+                kind: "read",
+                reached: Arc::clone(&reached),
+                release,
+            })
+        });
+        let mut delayed = fixture.spawn("print('ready', flush=True)", None, false);
+        until(|| reached.load(Ordering::Acquire));
+        let owner = Arc::new(
+            crate::output_lock::OutputLock::acquire_retained(
+                &fixture.path.join("owner.lock"),
+                "fixture owns capture",
+            )
+            .unwrap(),
+        );
+        let completion = delayed.stop_before_with_owner(Instant::now(), Some(owner));
+        assert_eq!(
+            completion.pipe_eof_observation(),
+            PipeEofObservation::Unavailable
+        );
+        fixture.release.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn pipe_eof_remains_unavailable_when_cancelled_before_admission() {
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn("import time; time.sleep(30)", None, false);
+        let completion = producer.stop_before(Instant::now());
+        assert_eq!(
+            completion.pipe_eof_observation(),
+            PipeEofObservation::Unavailable
+        );
     }
 
     #[test]

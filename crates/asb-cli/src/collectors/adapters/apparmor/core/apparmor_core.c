@@ -57,7 +57,12 @@
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include "apparmor_hooks.h"
-#define MAX_LINKS (APPARMOR_HOOK_COUNT * 2 + 5)
+#if __has_include("replay_marker_fd.h")
+#include "replay_marker_fd.h"
+#else
+#include "../../replay_marker_fd.h"
+#endif
+#define MAX_LINKS (APPARMOR_HOOK_COUNT * 2 + 6)
 #define DRAIN_BUDGET_NS (120ULL * 1000000000ULL)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; char audit_op[32], audit_name[256]; uint32_t profile_status, profile_mode; char profile_name[128], profile_namespace[128]; uint64_t start_boottime_ns, process_start_boottime_ns; };
@@ -67,6 +72,9 @@ struct exit_event { uint32_t tgid, tid; uint64_t start_ticks, start_boottime_ns,
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; };
 struct final_v11 { struct final integrity; uint64_t residual_inflight, residual_depths; uint64_t correlation_causes[5]; };
 struct boundary_marker { uint64_t kind, sequence; };
+struct replay_marker { uint64_t tag, attempt_hi, attempt_lo, ordinal, operation, phase, generation, leader_generation, monotonic_ns; uint32_t pid, tid; };
+_Static_assert(sizeof(struct replay_marker) == 80, "replay marker ABI");
+static bool replay_marker_mode;
 struct reader { uint64_t expected_marker; bool marker_seen; };
 struct receipt { uint16_t id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
 struct lifetime { uint32_t tgid, pad; uint64_t start_ticks; };
@@ -170,6 +178,13 @@ static int emit(uint16_t kind, const void *body, uint32_t size)
 static int receive(void *context, void *data, size_t size)
 {
     struct reader *reader = context;
+    if (replay_marker_mode && size == sizeof(struct replay_marker)) {
+        const struct replay_marker *marker = data;
+        if (marker->tag == 0x41534252ULL) {
+            if (emit(7, data, size)) { reader_errors++; return -1; }
+            return 0;
+        }
+    }
     if (size == sizeof(struct boundary_marker)) {
         struct boundary_marker marker;
         memcpy(&marker, data, sizeof(marker));
@@ -467,6 +482,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
     /* Versions 16/18 are unqualified observations with the pre-exec fallback. */
     if (!reviewed && prepare_fallback) wire_version = 22;
     if (ordinary_hook_probes) wire_version = prepare_fallback ? 23 : 21;
+    if (replay_marker_mode) wire_version = reviewed ? 24 : prepare_fallback ? 26 : 25;
     if (prepare_fallback && reviewed) {
         fprintf(stderr, "apparmor-core: reviewed-kernel pre-exec tracepoint is unavailable\n");
         return -1;
@@ -483,6 +499,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         in->obj = NULL; mark(status, 1, 4); return -1;
     }
     struct bpf_program *boundary = bpf_object__find_program_by_name(in->obj, "apparmor_boundary_marker");
+    struct bpf_program *replay = bpf_object__find_program_by_name(in->obj, "apparmor_replay_marker");
     struct bpf_program *prepare = bpf_object__find_program_by_name(in->obj, "apparmor_prepare_exec");
     struct bpf_program *fallback = bpf_object__find_program_by_name(in->obj, "apparmor_prepare_exec_fallback");
     const char *hook_programs[] = { "apparmor_enter", "apparmor_exit", "apparmor_enter_single", "apparmor_exit_single" };
@@ -506,7 +523,8 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
             mark(status, 1, 4); return -1;
         }
     }
-    if ((boundary_enabled && !boundary) ||
+    if ((replay_marker_mode && !replay) || (replay && bpf_program__set_autoload(replay, replay_marker_mode)) ||
+        (boundary_enabled && !boundary) ||
         (boundary && bpf_program__set_autoload(boundary, boundary_enabled))) {
         mark(status, 1, 4); return -1;
     }
@@ -881,12 +899,26 @@ int main(int argc, char **argv)
         if (!expected_ticks || !end || *end) return 2;
         boundary_at += 2;
     }
-    if (argc != boundary_at && argc != boundary_at + 2) { fprintf(stderr, "usage: apparmor-core OBJECT ROOT_TGID [--unchanged-profile] [--attach-existing] [--boundary-fd FD]\n"); return 2; }
+    bool replay_marker = argc > boundary_at && !strcmp(argv[boundary_at], "--replay-marker-fd");
+    if (replay_marker) boundary_at++;
+    bool marker_stdin = replay_marker && argc == boundary_at + 1 && !strcmp(argv[boundary_at], "--boundary-stdin");
+    if (!marker_stdin && argc != boundary_at && argc != boundary_at + 2) { fprintf(stderr, "usage: apparmor-core OBJECT ROOT_TGID [--unchanged-profile] [--attach-existing] [--boundary-fd FD]\n"); return 2; }
     struct boundary_channel boundary = { .fd = -1, .next = 1, .turn = 1 };
+    if (marker_stdin && (boundary.fd = replay_marker_stdin_channel()) < 0) {
+        fprintf(stderr, "apparmor-core: replay marker stdin must be a connected private Unix stream; check sudo I/O logging and policy\n"); return 2;
+    }
     if (argc == boundary_at + 2 && (strcmp(argv[boundary_at], "--boundary-fd") || (boundary.fd = boundary_fd(argv[boundary_at + 1])) < 0)) {
         fprintf(stderr, "apparmor-core: boundary channel must be a connected Unix stream descriptor\n"); return 2;
     }
-    if (boundary.fd >= 0 && boundary_peer_quiet(boundary.fd)) {
+    if (replay_marker && (boundary.fd < 0 || !live_attach_mode)) {
+        fprintf(stderr, "apparmor-core: replay marker requires a live-attach channel\n"); return 2;
+    }
+    int marker_fd = replay_marker ? receive_replay_marker_fd(boundary.fd) : -1;
+    if (replay_marker && marker_fd < 0) {
+        fprintf(stderr, "apparmor-core: replay marker descriptor unavailable\n"); return 2;
+    }
+    replay_marker_mode = replay_marker;
+    if (!replay_marker && boundary.fd >= 0 && boundary_peer_quiet(boundary.fd)) {
         fprintf(stderr, "apparmor-core: premature boundary input\n"); return 2;
     }
     if (!unchanged_profile && !complain_profile_loaded()) { fprintf(stderr, "apparmor-core: required complain profile missing\n"); return 1; }
@@ -907,8 +939,19 @@ int main(int argc, char **argv)
     struct instance in = {};
     struct reader reader = {};
     int failed = load(argv[1], argv[2], &root, hz, status, &in, &reader, boundary.fd >= 0);
+    if (replay_marker && !failed && !reader_errors) {
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", marker_fd);
+        struct bpf_program *program = bpf_object__find_program_by_name(in.obj, "apparmor_replay_marker");
+        LIBBPF_OPTS(bpf_uprobe_opts, opts, .func_name = "asb_replay_apply_marker");
+        struct bpf_link *link = program && in.count < MAX_LINKS ? bpf_program__attach_uprobe_opts(program, root.tgid, path, 0, &opts) : NULL;
+        if (!link || libbpf_get_error(link)) {
+            failed = 1;
+        } else in.links[in.count++] = link;
+    }
     if (boundary.fd >= 0 && (failed || reader_errors)) {
         fprintf(stderr, "apparmor-core: boundary-capable collector failed to load\n");
+        if (marker_fd >= 0) close(marker_fd);
         close_instance(&in); close(boundary.fd); return 1;
     }
     signal(SIGINT, halt); signal(SIGTERM, halt);
@@ -921,32 +964,38 @@ int main(int argc, char **argv)
     /* The controller must see all receipts before allowing the agent to run. */
     if (fflush(stdout)) goto io_failure;
     while (!failed && !stopping) {
-        if (boundary.fd >= 0 && !boundary.closed && boundary_read(&boundary, &in, &reader)) {
+        if (replay_marker && replay_marker_channel_health(boundary.fd)) {
+            fprintf(stderr, "apparmor-core: replay marker control disconnected\n");
+            reader_errors++; break;
+        }
+        if (!replay_marker && boundary.fd >= 0 && !boundary.closed && boundary_read(&boundary, &in, &reader)) {
             fprintf(stderr, "apparmor-core: boundary channel failed; attribution unavailable\n");
             reader_errors++; break;
         }
         int polled = ring_buffer__poll(in.ring, 100);
         if (polled < 0 && polled != -EINTR) { reader_errors++; break; }
         if (fflush(stdout)) { reader_errors++; break; }
-        if (boundary.fd >= 0 && (reader_errors ||
+        if (!replay_marker && boundary.fd >= 0 && (reader_errors ||
             (!boundary.closed && boundary_read(&boundary, &in, &reader)) ||
             boundary_ack(&boundary, &in, &reader))) {
             fprintf(stderr, "apparmor-core: boundary observation failed; attribution unavailable\n");
             reader_errors++; break;
         }
     }
-    if (boundary.fd >= 0 && boundary_incomplete(&boundary, stopping)) reader_errors++;
+    if (!replay_marker && boundary.fd >= 0 && boundary_incomplete(&boundary, stopping)) reader_errors++;
     struct final_v11 settled = settle(&in);
     struct final total = settled.integrity;
     if (failed) total.reader_truncations++;
     settled.integrity = total;
     if (emit(3, &settled, sizeof(settled)) || fflush(stdout)) goto io_failure;
     close_instance(&in);
+    if (marker_fd >= 0) close(marker_fd);
     if (boundary.fd >= 0) close(boundary.fd);
     return failed || (boundary.fd >= 0 && (total.ring_drops || total.correlation_overflows ||
         total.unmatched_entries || total.lifecycle_gaps || total.reader_truncations)) ? 1 : 0;
 io_failure:
     close_instance(&in);
+    if (marker_fd >= 0) close(marker_fd);
     if (boundary.fd >= 0) close(boundary.fd);
     return 1;
 }

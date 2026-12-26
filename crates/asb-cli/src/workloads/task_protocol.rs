@@ -28,6 +28,7 @@ pub(super) enum EventKind {
     #[serde(rename = "activation_accepted")]
     ActivationAccepted,
     PreparationFailed,
+    SnapshotSupervisor,
     Output,
     ExecutionEnded,
     Completed,
@@ -64,6 +65,10 @@ pub(super) enum Request<'a> {
         timeout: u64,
     },
     Close,
+    SupervisorAck {
+        token: &'a str,
+        status: &'a str,
+    },
     #[serde(rename = "initial-material")]
     InitialMaterial {
         binary: &'a Path,
@@ -82,6 +87,8 @@ pub(super) struct AgentRequest<'a> {
     pub tools_root: &'a Path,
     pub bootstrap: &'a crate::install::GuestBootstrap,
     pub measure_target: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub observe_snapshot_supervisor: bool,
     pub project_configuration: String,
     pub environment: serde_json::Map<String, Value>,
     pub network: Option<String>,

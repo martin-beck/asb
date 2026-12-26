@@ -61,12 +61,36 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
   let markerSessionAmbiguous = false;
   // Marker evidence is optional and cannot change the turn stream.
   const markers = [], markerTools = new Map(), markerCompleted = new Map();
+  const markerTimes = [];
+  const markerBindings = [];
+  const childEvents = [], childBindings = [], childTools = new Map();
+  let childSequence = 0, childToolNumber = 0, childIncomplete = false, childOverflow = false;
+  function childEvent(session, turn, kind, operation) {
+    childSequence++;
+    if (childEvents.length >= 4096) { childOverflow = true; return; }
+    let time;
+    try { time = timestamp(); } catch { childIncomplete = true; }
+    childEvents.push({sequence:childSequence, session, turn, kind,
+      ...(operation ? {operation} : {}), timestamp_ns:time ?? null});
+  }
+  function childDocument() {
+    return {schema_version:1, source:'opencode-plugin-child-callback-v1', clock:'CLOCK_MONOTONIC', ...evidence,
+      timestamp_origin:'adapter-callback-observed', causal_ownership:'unproven',
+      quality:childIncomplete || childOverflow || childTools.size || !sessionValid || [...sessions.values()].some(s => s.id !== 1 && !s.completed) ? 'incomplete' : 'observed',
+      observed_sequences:childSequence, overflow:childOverflow, events:childEvents, bindings:childBindings};
+  }
+  let markerTimeValid = true;
   let markerSequence = 0, markerTurn, markerAnomalies = 0, markerOverflow = false, markerNextTool = 0;
   function marker(kind, turn, operation, reason) {
     markerSequence++;
     if (markers.length >= 4096) { markerOverflow = true; return; }
     markers.push({sequence:markerSequence, kind, ...(turn === undefined ? {} : {turn}),
       ...(operation === undefined ? {} : {operation}), ...(reason === undefined ? {} : {reason})});
+    try {
+      const time = timestamp();
+      if (markerTimes.length && time < markerTimes.at(-1)) markerTimeValid = false;
+      markerTimes.push(time);
+    } catch { markerTimeValid = false; markerTimes.push(null); }
   }
   function markerAnomaly(reason) { markerAnomalies++; marker('anomaly', markerTurn, undefined, reason); }
   const validPrivateId = id => typeof id === 'string' && Buffer.byteLength(id, 'utf8') > 0 && Buffer.byteLength(id, 'utf8') <= 256;
@@ -75,6 +99,12 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       completed:ended && valid && sessionValid && !markerSessionAmbiguous && !markerTurn && !markerTools.size && !markerAnomalies && !markerOverflow && markers.at(-1)?.kind === 'turn-end',
       observed_sequences:markerSequence, overflow:markerOverflow, anomaly_count:markerAnomalies,
       active_tools:markerTools.size, markers};
+  }
+  function markerTimingDocument() {
+    return {schema_version:1, source:'opencode-plugin-lifecycle-v1', clock:'CLOCK_MONOTONIC', ...evidence,
+      session_scope:'primary-session-only', timestamp_origin:'adapter-callback-observed', causal_ownership:'unproven',
+      quality:markerTimeValid && markerDocument().completed ? 'complete-callback-stream' : 'incomplete',
+      timestamps:markerTimes, bindings:markerBindings, binding_quality:'partial'};
   }
   function markerTool(part) {
     const id = part?.id, status = part?.state?.status;
@@ -131,11 +161,11 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       turns:turns.map(({finish_reason:_, ...turn}) => turn)};
     mkdirSync(dirname(destination), {recursive:true, mode:0o700});
     const temporary = `${destination}.${process.pid}.tmp`;
-    const timeline = sessionValid && sessions.size ? {schema_version:1, source, clock:'CLOCK_MONOTONIC', clock_domain:evidence.clock_domain,
-      sessions:[...sessions.values()].map(s => ({id:s.id, parent:s.parent, completed:s.completed && !s.active,
+    const timeline = sessions.size ? {schema_version:1, source, clock:'CLOCK_MONOTONIC', clock_domain:evidence.clock_domain,
+      sessions:[...sessions.values()].map(s => ({id:s.id, parent:s.parent, completed:s.id === 1 ? boundaries.completed : sessionValid && s.completed && !s.active,
         turns:s.id === 1 ? boundaries.turns : s.turns}))} : undefined;
-    writeFileSync(temporary, JSON.stringify({turn_boundaries:boundaries, semantic_operations:operations, semantic_markers:markerDocument(),
-      ...(timeline ? {session_timeline:timeline} : {})}), {mode:0o600});
+    writeFileSync(temporary, JSON.stringify({turn_boundaries:boundaries, semantic_operations:operations, semantic_markers:markerDocument(), semantic_marker_timing:markerTimingDocument(),
+      ...(timeline ? {session_timeline:timeline, delegated_semantic_callbacks:childDocument()} : {})}), {mode:0o600});
     const fd = openSync(temporary, 'r');
     try { fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(temporary, destination);
@@ -149,7 +179,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
         if (!info || typeof info.id !== 'string' || !info.id || sessions.has(info.id) || sessions.size >= 1024) throw new Error('invalid session');
         const parent = info.parentID == null ? null : sessions.get(info.parentID)?.id;
         if ((sessions.size === 0 && parent !== null) || (sessions.size > 0 && !parent)) throw new Error('unknown parent');
-        sessions.set(info.id, {id:sessions.size + 1, parent, completed:false, failed:false, terminal:false, turns:[], active:undefined, pending:new Set(), tools:new Set()});
+        sessions.set(info.id, {id:sessions.size + 1, parent, completed:false, failed:false, terminal:false, turns:[], active:undefined, pending:new Set(), tools:new Set(), semanticTools:0});
       } else if (event.type === 'session.status') {
         const s = sessions.get(p.sessionID);
         if (s && s.id !== 1) s.completed = p?.status?.type === 'idle' && !s.failed && s.terminal && !s.active && !s.pending.size;
@@ -167,11 +197,33 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
         if (part.type === 'step-start') {
           if (s.active || typeof part.messageID !== 'string' || !part.messageID || turns.length + (active ? 1 : 0) + ++sessionTurns > maxTurns) throw new Error('invalid child step');
           s.active = {message:part.messageID, start:timestamp()};
+          s.semanticTools = 0;
+          childEvent(s.id, s.turns.length + 1, 'turn-start');
           s.completed = false;
           s.terminal = false;
         } else if (part.type === 'tool') {
           if (typeof part.id !== 'string' || !part.id || !s.active || part.messageID !== s.active.message) throw new Error('invalid child tool');
           if (s.tools.has(part.id)) return;
+          const toolKey = `${s.id}\0${part.id}`;
+          const status = part.state?.status;
+          if (status === 'running' && !childTools.has(toolKey)) {
+            if (childTools.size >= 4096) childIncomplete = true;
+            else {
+              const operation = `child-tool-${++childToolNumber}`;
+              childTools.set(toolKey, {operation, turn:s.turns.length + 1, message:part.messageID});
+              childEvent(s.id, s.turns.length + 1, 'tool-start', operation);
+            }
+          } else if (['completed', 'error'].includes(status)) {
+            const tool = childTools.get(toolKey);
+            if (!tool || tool.turn !== s.turns.length + 1 || tool.message !== part.messageID) childIncomplete = true;
+            else {
+              childEvent(s.id, tool.turn, 'tool-end', tool.operation);
+              if (childBindings.length < 2048) childBindings.push({session:s.id, turn:tool.turn, operation:tool.operation,
+                semantic_operation:`session-${s.id}-turn-${tool.turn}-tool-${++s.semanticTools}`});
+              else childOverflow = true;
+              childTools.delete(toolKey);
+            }
+          }
           if (['pending', 'running'].includes(part.state?.status)) s.pending.add(part.id);
           else if (['completed', 'error'].includes(part.state?.status)) { s.pending.delete(part.id); s.tools.add(part.id); }
           else throw new Error('unknown child tool state');
@@ -181,6 +233,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
           const end = timestamp();
           if (end <= s.active.start) throw new Error('invalid child interval');
           s.turns.push({index:s.turns.length + 1, start_ns:s.active.start, end_ns:end});
+          childEvent(s.id, s.turns.length, 'turn-end');
           s.active = undefined;
           s.terminal = ['stop', 'length'].includes(part.reason);
           if (!s.terminal && part.reason !== 'tool-calls') s.failed = true;
@@ -249,7 +302,12 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       operations.push({id, turn:index, parent:null, kind:'agent.turn', source});
       operations.push({id:`${id}-model`, turn:index, parent:id, kind:'model.response', source});
       let ordinal = 0;
-      for (const {kind, digest} of active.tools.values()) operations.push({id:`${id}-tool-${++ordinal}`, turn:index, parent:id, kind, source, ...(digest ? {proxy_call_id_sha256:digest, native_call_id_sha256:digest} : {})});
+      for (const [partId, {kind, digest}] of active.tools) {
+        const semantic = `${id}-tool-${++ordinal}`;
+        operations.push({id:semantic, turn:index, parent:id, kind, source, ...(digest ? {proxy_call_id_sha256:digest, native_call_id_sha256:digest} : {})});
+        const markerOperation = markerCompleted.get(partId)?.operation;
+        if (markerOperation && markerBindings.length < 2048) markerBindings.push({marker_operation:markerOperation, semantic_operation:semantic, turn:index});
+      }
       active = undefined;
       write();
     }

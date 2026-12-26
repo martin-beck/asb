@@ -1,12 +1,71 @@
 # Architecture
 
+Pi and OpenCode can publish `agent-semantic-marker-timing.json` beside the
+existing `agent-semantic-markers.json`. Its version-one timestamps correspond
+positionally to marker sequence numbers and preserve the monotonic time
+observed by the adapter callback, together with the agent clock namespace
+evidence. The stream covers only the primary session; overlapping tool
+callbacks remain overlapping. Incomplete lifecycle, missing timestamps, or
+clock errors are labeled incomplete. It is not a kernel synchronization,
+cross-process identity, actual tool-execution boundary, or causal ownership
+proof. OpenCode delegated sessions are not included. Missing or invalid timing
+is optional and never invalidates the run or its existing turn evidence.
+OpenCode child-session callbacks are separately recorded in
+`agent-delegated-callbacks.json`, using the numeric session timeline identities.
+Overlapping sessions and tool callbacks remain separate; child semantic IDs
+are adapter-local labels, not entries in the primary operation tree. Missing
+starts, unfinished children, overflow, or invalid lifecycle mark the document
+incomplete. These observations do not authenticate task identity or prove
+collector-event ownership.
+An active child may retain its next turn's callback prefix as incomplete without
+creating a completed turn interval. An observed-complete callback stream must
+cover each completed child turn exactly once and remain consistent with its
+recorded interval.
+An incomplete timestamp sequence may be missing or out of order and must not
+be treated as ordered intervals without independent per-event validation.
+An optional partial mapping connects marker-local tool IDs to semantic IDs
+only through matching adapter-private in-memory call/part identities. Raw IDs
+are not published. Missing or ambiguous identities remain unmapped; the mapping
+is an adapter observation, not an authenticated or causal join.
+
+Experimental supervisor captures use unique project-local quarantine directories,
+not normal attempt evidence. Until writer quiescence and promotion are proven,
+these files are not consumed by reports or attribution. Unconfirmed cleanup
+retains the capture lock for the controller process lifetime, and the guardian
+inherits the lock so it survives controller death while guardian custody lasts.
+This advisory lock does not prevent external deletion, or prove that detached
+writers have drained after a guardian exits. Do not remove quarantined captures
+while a run may still own them.
+Optional observer startup and malformed observer messages do not qualify or
+invalidate the underlying replay. Their latest status is kept only in the
+controller session; no settlement receipt is published, and an absent receipt
+does not establish that collection or cleanup succeeded.
+
+When a marker-enabled supervisor collector settles, ASB separately attempts
+to transfer bounded AppArmor and Landlock marker observations from the exact
+stopped capture handles. Each collector is independently unavailable if its
+producer or decoder did not settle. The transfer is optional and its scope is
+always `live-attach-unqualified`; observations do not prove complete coverage,
+turn membership, or causality. No raw collector records are transferred.
+
+An internal per-producer observation is available only after the capture pump
+has flushed and joined, the process guardian has confirmed quiescence, and
+each producer output pipe returned EOF during the pump. The EOF observations
+need not be simultaneous and are not durable: a pipe may be reopened through
+procfs after EOF. Otherwise the observation is unavailable. It is not consumed
+by the supervisor path and does not prove that writers have stopped,
+authenticate capture paths, establish collector completeness, authorize
+quarantine promotion, or attribute events to turns.
+
 An experimental, unwired marker-to-identity join retains the string semantic
 operation ID and returns independently qualified pairs separately. It checks
 the collector-specific transport, attempt, clock, supervisor generation,
 handler generation, broker snapshot sequence and identity correspondence.
-Only a controller-witnessed unrelated exchange is ignored; an unexplained or
-cross-scope marker invalidates the stream. Complete capture and lifecycle
-receipts are required independently of broker correspondence. Task-writable
+Valid unrelated, failed and semantically unmatched pairs become ambiguity-only
+intervals; missing, malformed, unexplained or cross-scope markers invalidate the
+collector stream. Independently validated aggregate
+capture and lifecycle statuses accompany each pair, even when incomplete or
+unavailable; they cannot establish marker integrity or broker correspondence. Task-writable
 identity pages and their checksums cannot supply controller provenance; no
 production constructor for that evidence exists. A matching apply interval
 does not establish causality, asynchronous descendant coverage, or complete
@@ -16,9 +75,28 @@ by the native replay observation limit, and the total marker count by twice
 that limit; excess records make the stream unavailable, including excess
 duplicates. Semantic IDs use the existing bounded ASCII alphanumeric/hyphen
 format. Capture and lifecycle completeness are supplied by the future
-collector validator, not inferred from matching records. A future adapter must
+collector validator, not inferred from matching records. The classifier keeps
+marker and event quality separately on an exact-thread, strictly contained
+observed association. This is not a completeness or causality claim; missing,
+malformed, overlapping, out-of-scope or unproven evidence stays unavailable.
+An independent witness must establish marker completeness around each operation,
+including the absence of entirely dropped overlapping pairs, regardless of
+aggregate capture status. A valid retained pair or aggregate loss count cannot
+establish that fact. No such production witness exists yet.
+A future adapter must
 independently bind agent source and session to the controller witness; the
 prototype does not yet establish those bindings or any real provenance.
+
+An opt-in supervisor collector can receive a pinned marker descriptor and
+observe snapshot-apply markers in the same AppArmor and Landlock streams as
+their security events. These streams are live attachments: their marker status
+remains `unqualified-live-attach`, even when transport loss counters are zero
+and the final ring poll is empty. Neither initial tree completeness nor
+callback quiescence at shutdown is proven. This status must not be converted to
+the experimental join's `Complete` input; apply association remains unavailable
+until a separate, independently verified capture qualification exists. Marker
+pairs identify synchronous supervisor apply calls, not the original agent tool
+execution or its causal effects.
 
 Snapshot replay offers an opt-in bounded application witness for an embedding
 caller. It records before and after the synchronous snapshot apply operation,

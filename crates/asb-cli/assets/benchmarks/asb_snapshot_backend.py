@@ -32,6 +32,7 @@ class SnapshotRequest:
     independent_custody: bool = False
     isolated_custody: bool = False
     typed_entry: bool = False
+    supervisor_observer: object = None
 
 
 class SnapshotBackend(Protocol):
@@ -64,6 +65,8 @@ class DockerSnapshotTransport:
             supervisor = GuestSnapshot
         options = dict(target=request.target, replay=request.replay, extra_roots=list(request.extra_roots))
         if request.typed_entry:options['typed_entry'] = True
+        if request.isolated_custody and request.supervisor_observer is not None:
+            options['supervisor_observer'] = request.supervisor_observer
         return supervisor(request.task, request.tools, request.owner,
                           self.command, request.deadline, **options)
 
