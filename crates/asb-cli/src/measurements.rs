@@ -1131,15 +1131,10 @@ impl Session {
             "another measurement session owns this directory; choose a separate measurements directory",
         )?;
         check_measurement_directory(dir)?;
-        // Invalidate prior optional summaries before any new turn publication.
-        // Refuse to start if this cannot be committed: retaining an older
-        // identity would otherwise make stale summaries appear current.
+        // Bind optional observations to this session's normal run record.
+        // No additional publication is required to start a benchmark.
         let publication =
             crate::workloads::TaskIdentity::local("session-temporal", None).attempt_id;
-        write_json(
-            &dir.join("session-temporal-current.json"),
-            &serde_json::json!({"schema_version":1,"publication":publication}),
-        )?;
         let unavailable = if ignore_collector {
             collectors::unavailable_preflight(&adapters, &selected, tool_dir)
         } else {
@@ -1805,7 +1800,6 @@ impl Session {
                 calls: measurement.tool_calls,
             },
         ));
-        observe(write_json(&self.dir.join("run.json"), &measurement));
         if self.run_started {
             observe(write_json(
                 &self.dir.join("lifecycle.json"),
@@ -1832,11 +1826,17 @@ impl Session {
         for adapter in self.adapters.clone() {
             observe(adapter.after_analysis(&mut self, analysis.as_ref().ok()));
         }
-        observe(
-            serde_json::to_value(&measurement)
-                .map_err(|error| error.to_string())
-                .and_then(|record| crate::workloads::summary::update_summary(&self.dir, record)),
-        );
+        // Publish the required run record last: until this commits, new
+        // optional summaries cannot match the previously committed run.
+        match self.write_run_measurement(&measurement) {
+            Ok(()) => observe(
+                self.run_measurement_record(&measurement)
+                    .and_then(|record| {
+                        crate::workloads::summary::update_summary(&self.dir, record)
+                    }),
+            ),
+            Err(error) => observe(Err(error)),
+        }
         // Every explicit publication has been attempted. Drop must not silently
         // retry a failed/unconfirmed lifecycle commit or rewrite its evidence.
         self.run_finishing = true;
@@ -1949,7 +1949,7 @@ impl Session {
             measurement.failure_reason = Some(reason);
             measurement.success_rate = None;
             let custody_error = format!("{reason}; {}", errors.join("; "));
-            let record = serde_json::to_value(&measurement).map_err(|error| error.to_string())?;
+            let record = self.run_measurement_record(&measurement)?;
             write_json(&self.dir.join("run.json"), &record)?;
             crate::workloads::summary::update_summary(&self.dir, record)?;
             return Err(custody_error);
@@ -1962,7 +1962,7 @@ impl Session {
                 Some(crate::runner::disposition::FailureKind::CollectorError);
             measurement.failure_reason = Some("collector boundary evidence finalization failed");
             measurement.success_rate = None;
-            let record = serde_json::to_value(&measurement).map_err(|error| error.to_string())?;
+            let record = self.run_measurement_record(&measurement)?;
             write_json(&self.dir.join("run.json"), &record)?;
             crate::workloads::summary::update_summary(&self.dir, record)?;
             let failure = self.boundary_publication_failure.as_deref().unwrap_or("");
@@ -1987,7 +1987,7 @@ impl Session {
         if self.run_started {
             write_json(&self.dir.join("lifecycle.json"), &self.lifecycle)?;
         }
-        let mut record = serde_json::to_value(&measurement).map_err(|error| error.to_string())?;
+        let mut record = self.run_measurement_record(&measurement)?;
         if !errors.is_empty() {
             let events = record
                 .as_object_mut()
@@ -2003,6 +2003,28 @@ impl Session {
         write_json(&self.dir.join("run.json"), &record)?;
         crate::workloads::summary::update_summary(&self.dir, record)?;
         Ok(errors)
+    }
+
+    fn run_measurement_record(
+        &self,
+        measurement: &RunMeasurement<'_>,
+    ) -> Result<serde_json::Value, String> {
+        let mut record = serde_json::to_value(measurement).map_err(|error| error.to_string())?;
+        record
+            .as_object_mut()
+            .ok_or("measurement is not an object")?
+            .insert(
+                "session_temporal_publication".into(),
+                serde_json::Value::String(self.session_temporal_publication.clone()),
+            );
+        Ok(record)
+    }
+
+    fn write_run_measurement(&self, measurement: &RunMeasurement<'_>) -> Result<(), String> {
+        write_json(
+            &self.dir.join("run.json"),
+            &self.run_measurement_record(measurement)?,
+        )
     }
 
     fn stop_collector_processes(&mut self, execution_only: bool) -> Result<(), String> {
@@ -2722,6 +2744,51 @@ fn clock_ticks_per_second() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn run_commit_follows_real_security_adapter_and_failure_does_not_update_summary() {
+        use crate::evidence::{FaultPoint, tests::Scope};
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-run-commit-order-")
+                .unwrap();
+        let run_path = root.join("run.json");
+        let summary_path = root.join("summary.json");
+        let old_run = br#"{"session_temporal_publication":"old"}"#;
+        let old_summary = br#"{"runs":[],"sentinel":"old"}"#;
+        fs::write(&run_path, old_run).unwrap();
+        fs::write(&summary_path, old_summary).unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        session.add_test_adapter(collectors::find("landlock").unwrap());
+        let token = session.session_temporal_publication.clone();
+        let fault = Scope::new(run_path.clone(), Some(FaultPoint::FileSync), vec![]);
+        assert!(
+            session
+                .finish(publication_tests::fixture_measurement())
+                .is_err()
+        );
+        assert_eq!(fault.hits(), 1);
+        drop(fault);
+        assert_eq!(fs::read(&run_path).unwrap(), old_run);
+        assert_eq!(fs::read(&summary_path).unwrap(), old_summary);
+
+        let mut retry = Session::start_with_collectors(&root, &[], None).unwrap();
+        retry.add_test_adapter(collectors::find("landlock").unwrap());
+        let retry_token = retry.session_temporal_publication.clone();
+        assert_ne!(token, retry_token);
+        retry
+            .finish(publication_tests::fixture_measurement())
+            .unwrap();
+        let run: serde_json::Value = serde_json::from_slice(&fs::read(&run_path).unwrap()).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_slice(&fs::read(&summary_path).unwrap()).unwrap();
+        assert_eq!(run["session_temporal_publication"], retry_token);
+        assert_eq!(
+            summary["runs"][0]["session_temporal_publication"],
+            retry_token
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
