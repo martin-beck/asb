@@ -68,6 +68,19 @@ try {
   assert.equal(orphanChild.read().delegated_semantic_callbacks.quality, 'incomplete');
   assert.deepEqual(orphanChild.read().delegated_semantic_callbacks.bindings, []);
 
+  const activeChild = create('active-child.json');
+  activeChild.emit('session.created', {info:{id:'child', parentID:'root'}});
+  activeChild.part({type:'step-start'});
+  activeChild.emit('message.part.updated', {part:{sessionID:'child', messageID:'m', type:'step-start'}});
+  activeChild.emit('message.part.updated', {part:{sessionID:'child', messageID:'m', type:'tool', id:'private-active', tool:'read', state:{status:'running'}}});
+  activeChild.part({type:'step-finish', reason:'stop'});
+  activeChild.emit('session.status', {sessionID:'root', status:{type:'idle'}});
+  const activeResult = activeChild.read();
+  assert.equal(activeResult.session_timeline.sessions[1].turns.length, 0);
+  assert.equal(activeResult.delegated_semantic_callbacks.quality, 'incomplete');
+  assert.deepEqual(activeResult.delegated_semantic_callbacks.events.map(event => event.kind), ['turn-start', 'tool-start']);
+  assert(!JSON.stringify(activeResult.delegated_semantic_callbacks).includes('private-active'));
+
   const lifecycle = create('lifecycle.json');
   lifecycle.part({type:'step-start'});
   const update = (id, status, extra = {}) => lifecycle.part({type:'tool', id, callID:`call-${id}`, tool:'bash', state:{status, input:'private-input', output:'private-output'}, ...extra});

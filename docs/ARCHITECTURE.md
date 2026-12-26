@@ -17,6 +17,10 @@ are adapter-local labels, not entries in the primary operation tree. Missing
 starts, unfinished children, overflow, or invalid lifecycle mark the document
 incomplete. These observations do not authenticate task identity or prove
 collector-event ownership.
+An active child may retain its next turn's callback prefix as incomplete without
+creating a completed turn interval. An observed-complete callback stream must
+cover each completed child turn exactly once and remain consistent with its
+recorded interval.
 An incomplete timestamp sequence may be missing or out of order and must not
 be treated as ordered intervals without independent per-event validation.
 An optional partial mapping connects marker-local tool IDs to semantic IDs
