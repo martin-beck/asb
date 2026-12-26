@@ -6,6 +6,8 @@ use std::io::Read;
 pub(super) const MAX_BYTES: usize = crate::measurements::MAX_PRODUCER_STREAM_BYTES as usize;
 pub(super) const MAX_EVENT_DETAILS: usize = 4_096;
 const MAX_FORKS: usize = 65_536;
+const MAX_EXITS: usize = 65_536;
+const MAX_LIFECYCLE_IDENTITIES: usize = 65_536;
 const HEADER: usize = 32;
 const HOOKS: u16 = 81;
 
@@ -61,12 +63,26 @@ pub(super) struct Fork {
     pub fork_ns: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Exit {
+    pub sequence: u64,
+    pub tgid: u32,
+    pub tid: u32,
+    pub start_ticks: u64,
+    pub start_boottime_ns: u64,
+    pub process_start_boottime_ns: u64,
+    pub exit_ns: u64,
+}
+
 #[derive(Debug)]
 pub(super) struct Stream {
     pub version: u16,
     pub target: Option<TargetReceipt>,
     pub events: Vec<Event>,
     pub forks: Vec<Fork>,
+    pub exits: Vec<Exit>,
+    pub total_exits: u64,
+    pub lifecycle: LifecycleConsistency,
     pub receipts: BTreeMap<u16, u8>,
     pub losses: [u64; 5],
     pub shutdown_residuals: Option<[u64; 2]>,
@@ -74,6 +90,198 @@ pub(super) struct Stream {
     pub terminal_ring_poll_zero: Option<bool>,
     pub total_events: u64,
     pub hook_counts: BTreeMap<u16, u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LifecycleConsistency {
+    Legacy,
+    LiveAttach,
+    ObservedConsistent,
+    Contradictory,
+    AmbiguousOrder,
+    Overflow,
+}
+
+impl LifecycleConsistency {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Legacy => "unavailable-legacy",
+            Self::LiveAttach => "unavailable-live-attach",
+            Self::ObservedConsistent => "no-contradiction-observed",
+            Self::Contradictory => "contradictory-observations",
+            Self::AmbiguousOrder => "unavailable-order-ambiguity",
+            Self::Overflow => "unavailable-identity-bound",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LifecycleTask {
+    tgid: u32,
+    ticks: u64,
+    birth: u64,
+    exit_ns: Option<u64>,
+}
+
+#[derive(Default)]
+struct LifecycleCheck {
+    tasks: BTreeMap<u32, LifecycleTask>,
+    forks: std::collections::BTreeSet<(u32, u64)>,
+    overflow: bool,
+    contradictory: bool,
+    ambiguous_order: bool,
+    attach: bool,
+    root: u32,
+    root_ticks: u64,
+    hz: u64,
+}
+
+impl LifecycleCheck {
+    fn task(&mut self, tid: u32, tgid: u32, ticks: u64, birth: u64, time: u64, exiting: bool) {
+        if self.overflow {
+            return;
+        }
+        if tid == self.root && (tgid != self.root || ticks != self.root_ticks) {
+            self.contradictory = true;
+        }
+        if self.hz != 0
+            && u128::from(birth) * u128::from(self.hz) / 1_000_000_000u128 != u128::from(ticks)
+        {
+            self.contradictory = true;
+        }
+        if let Some(old) = self.tasks.get(&tid) {
+            if old.birth == birth {
+                if old.tgid != tgid
+                    || old.ticks != ticks
+                    || old.exit_ns.is_some_and(|end| time >= end || exiting)
+                {
+                    self.contradictory = true;
+                }
+            } else {
+                if self.forks.contains(&(tid, birth)) {
+                    self.ambiguous_order = true;
+                    return;
+                }
+                if old.exit_ns.is_none_or(|end| time < end) {
+                    self.ambiguous_order = true;
+                }
+            }
+        } else if self.tasks.len() == MAX_LIFECYCLE_IDENTITIES {
+            self.overflow = true;
+            return;
+        }
+        let task = self.tasks.entry(tid).or_insert(LifecycleTask {
+            tgid,
+            ticks,
+            birth,
+            exit_ns: None,
+        });
+        if task.birth != birth {
+            *task = LifecycleTask {
+                tgid,
+                ticks,
+                birth,
+                exit_ns: None,
+            };
+        }
+        if exiting {
+            task.exit_ns = Some(time);
+        }
+    }
+
+    fn fork(&mut self, fork: &Fork) {
+        if self.overflow {
+            return;
+        }
+        if self.forks.len() == MAX_LIFECYCLE_IDENTITIES {
+            self.overflow = true;
+            return;
+        }
+        self.parent_fork(fork);
+        if self
+            .forks
+            .contains(&(fork.child_tid, fork.child_start_boottime_ns.unwrap()))
+        {
+            self.contradictory = true;
+        }
+        let parent = self.tasks.get(&fork.parent_tid).copied();
+        let child = self.tasks.get(&fork.child_tid).copied();
+        if !self.attach && parent.is_none() && fork.parent_tid != self.root {
+            self.ambiguous_order = true;
+        }
+        if let Some(old) = child {
+            if old.birth == fork.child_start_boottime_ns.unwrap() && old.exit_ns.is_some() {
+                self.contradictory = true;
+            } else if old.birth != fork.child_start_boottime_ns.unwrap()
+                && old.exit_ns.is_none_or(|end| fork.fork_ns < end)
+            {
+                self.ambiguous_order = true;
+            }
+        }
+        self.task(
+            fork.parent_tid,
+            fork.parent_tgid,
+            fork.parent_start_ticks,
+            fork.parent_start_boottime_ns.unwrap(),
+            fork.fork_ns,
+            false,
+        );
+        self.task(
+            fork.child_tid,
+            fork.child_tgid,
+            fork.child_start_ticks,
+            fork.child_start_boottime_ns.unwrap(),
+            fork.fork_ns,
+            false,
+        );
+        self.forks
+            .insert((fork.child_tid, fork.child_start_boottime_ns.unwrap()));
+    }
+
+    fn result(&self, version: u16, attach: bool) -> LifecycleConsistency {
+        if version < 19 {
+            LifecycleConsistency::Legacy
+        } else if self.contradictory {
+            LifecycleConsistency::Contradictory
+        } else if self.overflow {
+            LifecycleConsistency::Overflow
+        } else if self.ambiguous_order {
+            LifecycleConsistency::AmbiguousOrder
+        } else if attach {
+            LifecycleConsistency::LiveAttach
+        } else {
+            LifecycleConsistency::ObservedConsistent
+        }
+    }
+
+    fn parent_fork(&mut self, fork: &Fork) {
+        if let Some(task) = self.tasks.get(&fork.parent_tid)
+            && task.birth == fork.parent_start_boottime_ns.unwrap()
+            && task.exit_ns.is_some_and(|end| fork.fork_ns >= end)
+        {
+            self.contradictory = true;
+        }
+    }
+
+    fn event(&mut self, event: &Event) {
+        if event.pid == event.tid && event.process_start_boottime_ns != event.start_boottime_ns {
+            self.contradictory = true;
+        }
+        if let Some(task) = self.tasks.get(&event.tid)
+            && task.birth == event.start_boottime_ns.unwrap()
+            && task.exit_ns.is_some_and(|end| event.exit_ns >= end)
+        {
+            self.contradictory = true;
+        }
+        self.task(
+            event.tid,
+            event.pid,
+            event.start_ticks,
+            event.start_boottime_ns.unwrap(),
+            event.exit_ns,
+            false,
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,7 +348,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     }
     let version = number(prefix, 4, 2);
     if number(prefix, 0, 4) != 0x4153_4c4c
-        || !matches!(version, 4..=16 | 18)
+        || !matches!(version, 4..=16 | 18..=23)
         || number(prefix, 6, 2) != 1
         || number(prefix, 8, 4) != (HEADER + if version >= 9 { 24 } else { 0 }) as u64
         || number(prefix, 12, 4) != 0
@@ -168,12 +376,12 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
             || number(frame, 16, 8) != (i + 2) as u64
             || number(frame, 24, 8) == 0
             || number(frame, HEADER, 2) != i as u64
-            || if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18) {
+            || if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23) {
                 !matches!(frame[HEADER + 2], 1..=3)
             } else {
                 frame[HEADER + 2] != 1
             }
-            || (matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18)
+            || (matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23)
                 && i == 0
                 && frame[HEADER + 2] != 2)
             || frame[HEADER + 3..HEADER + 8] != [0; 5]
@@ -181,7 +389,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
             return Err(format!("AppArmor hook/audit receipt {i} is not attached"));
         }
     }
-    if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18)
+    if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23)
         && !(1..82).any(|i| prefix[ready_bytes + i * (HEADER + 8) + HEADER + 2] == 1)
     {
         return Err("no compatible AppArmor hooks were attached".into());
@@ -247,6 +455,9 @@ pub(super) fn decode_reader_events_with_losses(
     let mut receipts = BTreeMap::new();
     let mut events = Vec::new();
     let mut forks = Vec::new();
+    let mut exits = Vec::new();
+    let mut total_exits = 0u64;
+    let mut lifecycle = LifecycleCheck::default();
     let mut losses = None;
     let mut shutdown_residuals = None;
     let mut correlation_causes = None;
@@ -293,6 +504,10 @@ pub(super) fn decode_reader_events_with_losses(
                 (kind, length),
                 (1, 56) | (2, 128) | (2, 680) | (3, 136) | (4, 40) | (5, 88)
             ),
+            19..=23 => matches!(
+                (kind, length),
+                (1, 56) | (2, 128) | (2, 680) | (3, 136) | (4, 40) | (5, 88) | (6, 72)
+            ),
             _ => false,
         };
         if version.is_none() {
@@ -322,18 +537,22 @@ pub(super) fn decode_reader_events_with_losses(
             1 if sequence == 1 => {
                 if frame_version >= 9 {
                     target = Some(target_receipt(body)?);
+                    lifecycle.attach = target.unwrap().attach;
+                    lifecycle.root = target.unwrap().pid;
+                    lifecycle.root_ticks = target.unwrap().start_ticks;
+                    lifecycle.hz = target.unwrap().ticks_per_second;
                 }
             }
             4 if sequence <= 83 && losses.is_none() => {
                 let id = number(body, 0, 2) as u16;
                 if id > HOOKS
                     || id as u64 != sequence - 2
-                    || if matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18) {
+                    || if matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23) {
                         !matches!(body[2], 1..=3)
                     } else {
                         body[2] != 1
                     }
-                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18)
+                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23)
                         && id == 0
                         && body[2] != 2)
                     || body[3..8] != [0; 5]
@@ -354,14 +573,14 @@ pub(super) fn decode_reader_events_with_losses(
                     || (id == 0
                         && length
                             != match frame_version {
-                                6..=16 | 18 => 680,
+                                6..=16 | 18..=23 => 680,
                                 5 => 672,
                                 _ => 664,
                             })
                     || (id != 0 && frame_version == 5 && length != 120)
                     || (id != 0 && frame_version >= 6 && length != 128)
                     || receipts.get(&id) != Some(&1)
-                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18)
+                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23)
                         && (id == 0 || flags & 4 == 0))
                     || operation != u16::from(id == 0)
                     || flags & !63 != 0
@@ -443,7 +662,10 @@ pub(super) fn decode_reader_events_with_losses(
                     exit_ns,
                     operation,
                     flags,
-                    unqualified_return: matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18),
+                    unqualified_return: matches!(
+                        frame_version,
+                        8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23
+                    ),
                     values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
                     audit_op,
                     audit_name,
@@ -453,6 +675,9 @@ pub(super) fn decode_reader_events_with_losses(
                     profile_namespace,
                     profile_mode,
                 };
+                if frame_version >= 19 {
+                    lifecycle.event(&event);
+                }
                 observe(&event)?;
                 if id == 0 && events.len() < MAX_EVENT_DETAILS {
                     events.push(event);
@@ -486,13 +711,58 @@ pub(super) fn decode_reader_events_with_losses(
                 {
                     return Err(format!("invalid AppArmor fork at frame {sequence}"));
                 }
+                if frame_version >= 19 {
+                    lifecycle.fork(&fork);
+                }
                 forks.push(fork);
+            }
+            6 if sequence > 83 && losses.is_none() => {
+                let exit = Exit {
+                    sequence,
+                    tgid: number(body, 0, 4) as u32,
+                    tid: number(body, 4, 4) as u32,
+                    start_ticks: number(body, 8, 8),
+                    start_boottime_ns: number(body, 16, 8),
+                    process_start_boottime_ns: number(body, 24, 8),
+                    exit_ns: number(body, 32, 8),
+                };
+                if exit.tgid == 0
+                    || exit.tid == 0
+                    || exit.start_ticks == 0
+                    || exit.start_boottime_ns == 0
+                    || exit.process_start_boottime_ns == 0
+                    || exit.exit_ns == 0
+                {
+                    return Err(format!(
+                        "invalid or duplicate AppArmor task exit at frame {sequence}"
+                    ));
+                }
+                total_exits = total_exits
+                    .checked_add(1)
+                    .ok_or("AppArmor task-exit count overflow")?;
+                if exit.tgid == exit.tid && exit.start_boottime_ns != exit.process_start_boottime_ns
+                {
+                    lifecycle.contradictory = true;
+                }
+                lifecycle.task(
+                    exit.tid,
+                    exit.tgid,
+                    exit.start_ticks,
+                    exit.start_boottime_ns,
+                    exit.exit_ns,
+                    true,
+                );
+                if exits.len() < MAX_EXITS {
+                    exits.push(exit);
+                } else {
+                    lifecycle.overflow = true;
+                }
             }
             3 if sequence > 83 && losses.is_none() => {
                 terminal_ring_poll_zero = match (frame_version, number(body, 40, 8)) {
                     (4..=6, 0) => None,
-                    (7..=16 | 18, 1) => Some(true),
-                    (7..=16 | 18, 2) => Some(false),
+                    (7..=16 | 18..=23, 1) => Some(true),
+                    (7..=16 | 18..=23, 2) => Some(false),
                     _ => return Err("invalid AppArmor terminal ring poll receipt".into()),
                 };
                 let counters: [u64; 5] = std::array::from_fn(|i| number(body, i * 8, 8));
@@ -539,16 +809,23 @@ pub(super) fn decode_reader_events_with_losses(
     }
     if receipts.len() != 82
         || losses.is_none()
-        || (matches!(version, Some(8 | 10 | 12 | 14 | 15 | 16 | 18))
+        || (matches!(version, Some(8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23))
             && !receipts.iter().any(|(id, status)| *id != 0 && *status == 1))
     {
         return Err("AppArmor stream lacks complete receipts/final integrity".into());
     }
+    let lifecycle = lifecycle.result(
+        version.unwrap() as u16,
+        target.is_some_and(|value| value.attach),
+    );
     Ok(Stream {
         version: version.unwrap() as u16,
         target,
         events,
         forks,
+        exits,
+        total_exits,
+        lifecycle,
         receipts,
         losses: losses.unwrap(),
         shutdown_residuals,
@@ -593,7 +870,7 @@ mod tests {
 
     #[test]
     fn target_receipt_is_required_and_round_trips() {
-        for version in [9, 10, 11, 12, 13, 14, 15, 16, 18] {
+        for version in [9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23] {
             let mut identity = [0u8; 24];
             identity[0..4].copy_from_slice(&42u32.to_le_bytes());
             identity[4..8].copy_from_slice(&1u32.to_le_bytes());
@@ -603,7 +880,8 @@ mod tests {
             for id in 0..82u16 {
                 let mut receipt = [0u8; 8];
                 receipt[0..2].copy_from_slice(&id.to_le_bytes());
-                receipt[2] = if matches!(version, 10 | 12 | 14 | 15 | 16 | 18) && id == 0 {
+                receipt[2] = if matches!(version, 10 | 12 | 14 | 15 | 16 | 18 | 20..=23) && id == 0
+                {
                     2
                 } else {
                     1
@@ -678,6 +956,216 @@ mod tests {
             assert!(ready(&bytes).is_err());
             assert!(decode(&bytes).is_err());
         }
+    }
+
+    #[test]
+    fn versioned_exit_records_are_bounded_and_generation_qualified() {
+        for version in 19..=23 {
+            let mut identity = [0u8; 24];
+            identity[0..4].copy_from_slice(&42u32.to_le_bytes());
+            identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+            identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+            let mut prefix = versioned_frame(version, 1, 1, &identity);
+            for id in 0..82u16 {
+                let mut receipt = [0u8; 8];
+                receipt[0..2].copy_from_slice(&id.to_le_bytes());
+                receipt[2] = if version >= 20 && id == 0 { 2 } else { 1 };
+                prefix.extend(versioned_frame(version, 4, u64::from(id) + 2, &receipt));
+            }
+            let mut exit = [0u8; 40];
+            exit[0..4].copy_from_slice(&42u32.to_le_bytes());
+            exit[4..8].copy_from_slice(&43u32.to_le_bytes());
+            for (offset, value) in [(8, 123u64), (16, 1234), (24, 1200), (32, 5000)] {
+                exit[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            let mut final_body = [0u8; 104];
+            final_body[40] = 1;
+            let mut bytes = prefix.clone();
+            bytes.extend(versioned_frame(version, 6, 84, &exit));
+            bytes.extend(versioned_frame(version, 3, 85, &final_body));
+            let stream = decode(&bytes).unwrap();
+            assert_eq!(
+                stream.exits,
+                vec![Exit {
+                    sequence: 84,
+                    tgid: 42,
+                    tid: 43,
+                    start_ticks: 123,
+                    start_boottime_ns: 1234,
+                    process_start_boottime_ns: 1200,
+                    exit_ns: 5000
+                }]
+            );
+            for offset in [0, 4, 8, 16, 24, 32] {
+                let mut invalid = exit;
+                invalid[offset..offset + if offset < 8 { 4 } else { 8 }].fill(0);
+                let mut candidate = prefix.clone();
+                candidate.extend(versioned_frame(version, 6, 84, &invalid));
+                candidate.extend(versioned_frame(version, 3, 85, &final_body));
+                assert!(decode(&candidate).is_err());
+            }
+            let mut duplicate = prefix.clone();
+            duplicate.extend(versioned_frame(version, 6, 84, &exit));
+            duplicate.extend(versioned_frame(version, 6, 85, &exit));
+            duplicate.extend(versioned_frame(version, 3, 86, &final_body));
+            assert_eq!(
+                decode(&duplicate).unwrap().lifecycle,
+                LifecycleConsistency::Contradictory
+            );
+            final_body[0] = 1;
+            let mut lossy = prefix;
+            lossy.extend(versioned_frame(version, 6, 84, &exit));
+            lossy.extend(versioned_frame(version, 3, 85, &final_body));
+            assert!(decode(&lossy).is_err());
+            assert_eq!(
+                decode_reader_events_with_losses(&lossy[..], true, |_| Ok(()))
+                    .unwrap()
+                    .losses[0],
+                1
+            );
+        }
+        let mut legacy = complete_version(4);
+        legacy.truncate(legacy.len() - 80);
+        legacy.extend(versioned_frame(4, 6, 84, &[0; 40]));
+        legacy.extend(versioned_frame(4, 3, 85, &[0; 48]));
+        assert!(decode(&legacy).is_err());
+    }
+
+    #[test]
+    fn exit_frame_count_limit_preserves_totals_and_marks_identity_overflow() {
+        let version = 19;
+        let mut target = [0u8; 24];
+        target[0..4].copy_from_slice(&100_000u32.to_le_bytes());
+        target[8..16].copy_from_slice(&1u64.to_le_bytes());
+        target[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut bytes = versioned_frame(version, 1, 1, &target);
+        for id in 0..82u16 {
+            let mut receipt = [0u8; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(version, 4, u64::from(id) + 2, &receipt));
+        }
+        for index in 0..=MAX_EXITS {
+            let mut exit = [0u8; 40];
+            exit[0..4].copy_from_slice(&42u32.to_le_bytes());
+            exit[4..8].copy_from_slice(&(index as u32 + 1).to_le_bytes());
+            for (offset, value) in [
+                (8, 1u64),
+                (16, 10_000_000),
+                (24, 10_000_000),
+                (32, 20_000_000),
+            ] {
+                exit[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend(versioned_frame(version, 6, index as u64 + 84, &exit));
+        }
+        let mut terminal = [0u8; 104];
+        terminal[40] = 1;
+        bytes.extend(versioned_frame(
+            version,
+            3,
+            MAX_EXITS as u64 + 85,
+            &terminal,
+        ));
+        let stream = decode(&bytes).unwrap();
+        assert_eq!(stream.total_exits, MAX_EXITS as u64 + 1);
+        assert_eq!(stream.exits.len(), MAX_EXITS);
+        assert_eq!(stream.lifecycle, LifecycleConsistency::Overflow);
+    }
+
+    #[test]
+    fn lifecycle_consistency_preserves_unknown_and_detects_conflicts() {
+        let mut check = LifecycleCheck {
+            root: 1,
+            root_ticks: 1,
+            ..Default::default()
+        };
+        let fork = Fork {
+            parent_tgid: 1,
+            parent_tid: 1,
+            child_tgid: 2,
+            child_tid: 2,
+            parent_start_ticks: 1,
+            child_start_ticks: 2,
+            parent_start_boottime_ns: Some(11),
+            child_start_boottime_ns: Some(22),
+            fork_ns: 30,
+        };
+        check.fork(&fork);
+        check.task(2, 2, 2, 22, 40, true);
+        assert_eq!(
+            check.result(19, false),
+            LifecycleConsistency::ObservedConsistent
+        );
+        assert_eq!(check.result(19, true), LifecycleConsistency::LiveAttach);
+        check.task(2, 2, 2, 22, 41, false);
+        assert_eq!(check.result(19, false), LifecycleConsistency::Contradictory);
+        let mut wrong = LifecycleCheck {
+            root: 1,
+            root_ticks: 1,
+            ..Default::default()
+        };
+        wrong.task(2, 2, 2, 22, 25, true);
+        wrong.fork(&fork);
+        assert_eq!(wrong.result(19, false), LifecycleConsistency::Contradictory);
+        let mut mismatch = LifecycleCheck {
+            root: 1,
+            root_ticks: 1,
+            ..Default::default()
+        };
+        mismatch.fork(&fork);
+        mismatch.task(2, 3, 2, 22, 40, false);
+        assert_eq!(
+            mismatch.result(19, false),
+            LifecycleConsistency::Contradictory
+        );
+        let mut reused = LifecycleCheck {
+            root: 1,
+            root_ticks: 1,
+            ..Default::default()
+        };
+        reused.fork(&fork);
+        reused.task(2, 2, 2, 22, 40, true);
+        reused.task(2, 2, 3, 33, 50, false);
+        assert_eq!(
+            reused.result(19, false),
+            LifecycleConsistency::ObservedConsistent
+        );
+        let mut duplicate = LifecycleCheck {
+            root: 1,
+            root_ticks: 1,
+            ..Default::default()
+        };
+        duplicate.fork(&fork);
+        duplicate.fork(&fork);
+        assert_eq!(
+            duplicate.result(19, false),
+            LifecycleConsistency::Contradictory
+        );
+        let mut delayed = LifecycleCheck {
+            root: 1,
+            root_ticks: 1,
+            ..Default::default()
+        };
+        delayed.fork(&fork);
+        delayed.task(2, 2, 2, 22, 40, true);
+        delayed.task(2, 2, 3, 33, 50, false);
+        delayed.task(2, 2, 2, 22, 35, false);
+        assert_eq!(
+            delayed.result(19, false),
+            LifecycleConsistency::AmbiguousOrder
+        );
+    }
+
+    #[test]
+    fn opt_in_real_exit_capture_decodes_with_consistency() {
+        let Some(path) = std::env::var_os("ASB_TEST_APPARMOR_EXIT_CAPTURE") else {
+            return;
+        };
+        let stream = decode_reader(std::fs::File::open(path).unwrap()).unwrap();
+        assert_eq!(stream.version, 19);
+        assert!(stream.total_exits >= 2 && !stream.forks.is_empty());
+        assert_eq!(stream.lifecycle, LifecycleConsistency::ObservedConsistent);
     }
 
     #[test]

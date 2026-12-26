@@ -36,6 +36,10 @@ struct fork_event {
     __u64 parent_start_ticks, child_start_ticks, fork_ns;
     __u64 parent_start_boottime_ns, child_start_boottime_ns;
 };
+struct exit_event {
+    __u32 tgid, tid;
+    __u64 start_ticks, start_boottime_ns, process_start_boottime_ns, exit_ns;
+};
 struct integrity { __u64 ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved; };
 struct correlation_causes { __u64 depth_update, depth_limit, pending_insert, pending_lookup, depth_decrement; };
 struct boundary_control { __u64 sequence; };
@@ -393,6 +397,24 @@ SEC("tp_btf/sched_process_exit") int BPF_PROG(apparmor_task_exit, struct task_st
         if (root && tid == root->tgid && known->tgid == root->tgid && known->start_ticks == root->start_ticks) {
             __u64 *seen = bpf_map_lookup_elem(&root_seen, &zero);
             if (seen) __sync_fetch_and_add(seen, 1); else LOSS(lifecycle_gaps);
+        }
+        __u64 task_start = BPF_CORE_READ(task, start_boottime);
+        __u64 process_start = BPF_CORE_READ(task, group_leader, start_boottime);
+        __u64 exit_ns = bpf_ktime_get_ns();
+        if (!task_start || !process_start || !exit_ns) {
+            LOSS(lifecycle_gaps);
+        } else {
+            struct exit_event *event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
+            if (!event) LOSS(ring_drops);
+            else {
+                event->tgid = known->tgid;
+                event->tid = tid;
+                event->start_ticks = known->start_ticks;
+                event->start_boottime_ns = task_start;
+                event->process_start_boottime_ns = process_start;
+                event->exit_ns = exit_ns;
+                bpf_ringbuf_submit(event, 0);
+            }
         }
         /* Task exit settles any correlations whose returns were not observed. */
         settle_task_hooks(tid, known->start_ticks);

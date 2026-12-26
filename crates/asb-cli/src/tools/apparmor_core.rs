@@ -442,7 +442,7 @@ mod tests {
         assert!(require_current_sources(&root).is_ok());
         fs::write(
             root.join("source/apparmor_core.c"),
-            HELPER_SOURCE.replace("version u16=7", "version u16=6"),
+            format!("{HELPER_SOURCE}\n/* outdated helper */\n"),
         )
         .unwrap();
         assert!(
