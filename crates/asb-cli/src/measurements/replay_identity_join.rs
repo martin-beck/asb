@@ -29,6 +29,17 @@ struct BrokerAssignment {
     sequence: u64,
     semantic_id: String,
     turn: TurnId,
+    /// Produced independently of the lossy marker stream, or unknown.
+    marker_completeness: MarkerCompleteness,
+}
+
+/// A producer must independently establish that no conflicting marker
+/// interval was missed around this pair, including a wholly dropped pair.
+/// There is deliberately no production constructor for that evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MarkerCompleteness {
+    Unavailable,
+    IndependentlyVerified,
 }
 
 /// This type deliberately has no production constructor or deserializer.
@@ -74,6 +85,7 @@ pub(super) enum Unavailable {
     DuplicateMarker,
     MarkerMismatch,
     FailedApply,
+    UnverifiedMarkerCompleteness,
 }
 
 #[derive(Debug)]
@@ -223,6 +235,11 @@ pub(super) fn join(
             if end.phase == MarkerPhase::Failed {
                 return Err(Unavailable::FailedApply);
             }
+            if evidence.capture != EvidenceStatus::Complete
+                && assignment.marker_completeness != MarkerCompleteness::IndependentlyVerified
+            {
+                return Err(Unavailable::UnverifiedMarkerCompleteness);
+            }
             Ok(QualifiedApply {
                 semantic_id: assignment.semantic_id.clone(),
                 operation: ApplyOperation {
@@ -232,6 +249,14 @@ pub(super) fn join(
                     end,
                     capture: evidence.capture,
                     lifecycle: evidence.lifecycle,
+                    marker_completeness: if evidence.capture == EvidenceStatus::Complete
+                        || assignment.marker_completeness
+                            == MarkerCompleteness::IndependentlyVerified
+                    {
+                        super::turn_attribution::MarkerCompleteness::Verified
+                    } else {
+                        super::turn_attribution::MarkerCompleteness::Unavailable
+                    },
                 },
             })
         })();
@@ -281,6 +306,7 @@ mod tests {
                     session: 1,
                     turn: 1,
                 },
+                marker_completeness: MarkerCompleteness::Unavailable,
             });
             published.push(serde_json::json!({"ordinal":ordinal,"semantic_operation":semantic_id,"turn":1,"broker_observed_snapshot_sequence":sequence}));
             for (phase, offset) in [(MarkerPhase::Begin, 1), (MarkerPhase::Completed, 2)] {
@@ -490,6 +516,8 @@ mod tests {
             ] {
                 evidence.capture = capture;
                 evidence.lifecycle = lifecycle;
+                evidence.assignments[0].marker_completeness =
+                    MarkerCompleteness::IndependentlyVerified;
                 let result =
                     join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap();
                 let operation = result[0].result.as_ref().unwrap().operation;
@@ -542,5 +570,44 @@ mod tests {
             join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap_err(),
             JoinError::InvalidControllerEvidence
         );
+    }
+
+    #[test]
+    fn marker_loss_cannot_hide_a_conflicting_pair_without_independent_integrity() {
+        let (identity, mut evidence, markers) = fixture(1);
+        assert!(
+            join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap()[0]
+                .result
+                .is_ok()
+        );
+        for quality in [EvidenceStatus::Incomplete, EvidenceStatus::Unavailable] {
+            evidence.capture = quality;
+            evidence.assignments[0].marker_completeness = MarkerCompleteness::Unavailable;
+            assert_eq!(
+                join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap()[0]
+                    .result
+                    .as_ref()
+                    .unwrap_err(),
+                &Unavailable::UnverifiedMarkerCompleteness
+            );
+            evidence.assignments[0].marker_completeness = MarkerCompleteness::IndependentlyVerified;
+            assert!(
+                join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap()[0]
+                    .result
+                    .is_ok()
+            );
+            let mut duplicate = markers.clone();
+            duplicate.push(ObservedMarker {
+                transport_sequence: 3,
+                marker: markers[0].marker,
+            });
+            assert_eq!(
+                join(&identity, Collector::AppArmor, &duplicate, Some(&evidence)).unwrap()[0]
+                    .result
+                    .as_ref()
+                    .unwrap_err(),
+                &Unavailable::DuplicateMarker
+            );
+        }
     }
 }

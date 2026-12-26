@@ -107,6 +107,16 @@ pub(crate) struct ApplyOperation {
     /// Aggregate quality of the independently validated marker stream.
     pub(crate) capture: EvidenceStatus,
     pub(crate) lifecycle: EvidenceStatus,
+    /// Proof that no unobserved conflicting marker interval affects this pair.
+    pub(crate) marker_completeness: MarkerCompleteness,
+}
+
+/// A producer must independently validate this evidence; marker-pair syntax
+/// or the absence of observed duplicates cannot establish completeness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MarkerCompleteness {
+    Verified,
+    Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,6 +174,7 @@ pub(crate) enum Unattributed {
     Boundary,
     OverlappingWindows,
     FailedApply,
+    UnverifiedMarkerCompleteness,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -418,6 +429,11 @@ impl Classifier {
                         index.classify(event.interval)
                     });
                 let supervisor_apply = match result {
+                    Association::Associated(op)
+                        if op.marker_completeness != MarkerCompleteness::Verified =>
+                    {
+                        Association::Unattributed(Unattributed::UnverifiedMarkerCompleteness)
+                    }
                     Association::Associated(op) if op.end.phase == MarkerPhase::Completed => {
                         Association::Associated(ApplyObservation {
                             turn: op.turn,
@@ -517,6 +533,7 @@ mod tests {
             },
             capture: EvidenceStatus::Complete,
             lifecycle: EvidenceStatus::Complete,
+            marker_completeness: MarkerCompleteness::Verified,
         }
     }
 
@@ -861,6 +878,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn classifier_rejects_pair_without_independent_marker_completeness() {
+        let op = ApplyOperation {
+            capture: EvidenceStatus::Incomplete,
+            marker_completeness: MarkerCompleteness::Unavailable,
+            ..operation()
+        };
+        let c = classifier(vec![turn()], vec![op]);
+        assert_eq!(
+            c.classify(event(Scope::Supervisor, 32, 33))
+                .supervisor_apply,
+            Association::Unattributed(Unattributed::UnverifiedMarkerCompleteness)
+        );
     }
 
     #[test]

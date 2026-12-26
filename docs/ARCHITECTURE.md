@@ -21,6 +21,10 @@ collector validator, not inferred from matching records. The classifier keeps
 marker and event quality separately on an exact-thread, strictly contained
 observed association. This is not a completeness or causality claim; missing,
 malformed, overlapping, out-of-scope or unproven evidence stays unavailable.
+If marker capture is incomplete or unavailable, an independent witness must
+establish marker completeness around that operation, including the absence of
+entirely dropped overlapping pairs. A valid retained pair and aggregate loss
+count cannot establish that fact. No such production witness exists yet.
 A future adapter must
 independently bind agent source and session to the controller witness; the
 prototype does not yet establish those bindings or any real provenance.
