@@ -92,7 +92,7 @@ def project_toml(document):
 class HostRelay:
     """One owned exec process, bounded channels and buffers; no HTTP interpretation."""
     def __init__(self, targets, command, cancelled=lambda: False, diagnostic_path=None,
-                 process_start=None):
+                 process_start=None, ready_timeout=None):
         if not 1 <= len(targets) <= 64 or any(
                 loopback_target("http://" + ("[" + host + "]" if ":" in host else host)
                                 + ":" + str(port)) != (host, port) for host, port in targets):
@@ -122,7 +122,7 @@ class HostRelay:
         self.stderr_reader.start()
         self.reader = threading.Thread(target=self.run, daemon=True)
         self.reader.start()
-        if (not self.ready.wait(RELAY_READY_TIMEOUT_SECONDS)
+        if (not self.ready.wait(RELAY_READY_TIMEOUT_SECONDS if ready_timeout is None else ready_timeout)
                 or self.error or self.ports is None):
             self.close()
             raise ExecutionError("private endpoint relay did not become ready")

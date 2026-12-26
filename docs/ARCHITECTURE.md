@@ -1,5 +1,17 @@
 # Architecture
 
+With `ASB_EXPERIMENTAL_BROKER_DIAGNOSTIC=1`, native snapshot replay can send a bounded broker observation to a
+loopback listener owned by the host workload controller through a separate
+Docker-exec relay. The private attempt-local `broker-observation.json` contains
+only exchange ordinals and snapshot sequence candidates. Its source is an
+unverified guest assertion: it does not authenticate the broker, establish a
+semantic turn binding, prove completeness, or enter the attribution join.
+Missing, invalid, duplicate, disconnected and overflowed observations remain
+unavailable; failures do not change replay results. This opt-in starts a
+separate Docker-exec relay and can add bounded preparation and cleanup time.
+No tool arguments, IDs,
+paths, or outputs are retained by this diagnostic.
+
 Experimental supervisor captures use unique project-local quarantine directories,
 not normal attempt evidence. Until writer quiescence and promotion are proven,
 these files are not consumed by reports or attribution. Unconfirmed cleanup

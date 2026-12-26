@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { createReplayObserver, replayObservationFrames, MAX_REPLAY_OBSERVATIONS, MAX_REPLAY_OBSERVATION_BYTES,
+import { brokerDiagnosticFrame, createReplayObserver, replayObservationFrames, MAX_REPLAY_OBSERVATIONS, MAX_REPLAY_OBSERVATION_BYTES,
   writeReplayObservation } from '../assets/scripts/native-replay-observation.mjs';
 import { ReplaySession } from '../assets/scripts/native-tool-session.mjs';
 
@@ -38,6 +38,16 @@ for (const agent of ['pi', 'opencode']) {
   assert.deepEqual(sequenced.finish(2).entries.map(({ordinal, snapshot_sequence}) => ({ordinal,snapshot_sequence})), [
     {ordinal:0,snapshot_sequence:3}, {ordinal:1,snapshot_sequence:2},
   ]);
+  const attempt = `asb-${'a'.repeat(32)}`;
+  const diagnostic = brokerDiagnosticFrame(sequenced.finish(2), attempt);
+  assert.deepEqual(JSON.parse(diagnostic), {schema_version:1, attempt, agent, exchanges:[
+    {ordinal:0,snapshot_sequence:3}, {ordinal:1,snapshot_sequence:2},
+  ]});
+  assert(!diagnostic.toString().includes(hmac('zero')));
+  assert(!diagnostic.toString().includes('zero'));
+  assert.equal(brokerDiagnosticFrame({...sequenced.finish(2), overflow:true}, attempt), undefined);
+  assert.equal(brokerDiagnosticFrame({...sequenced.finish(2), overflow:undefined}, attempt), undefined);
+  assert.equal(brokerDiagnosticFrame(sequenced.finish(2), 'wrong'), undefined);
   const invalid = createReplayObserver(agent, key, 'exact');
   const invalidAssignment = invalid.capture(message('invalid'));
   invalidAssignment(0);

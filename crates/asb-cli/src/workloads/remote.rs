@@ -1571,6 +1571,13 @@ fn launch_inner(
     {
         command.env("ASB_EXPERIMENTAL_REPLAY_MARKER", "1");
     }
+    if std::env::var_os("ASB_EXPERIMENTAL_BROKER_DIAGNOSTIC").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        command.env("ASB_EXPERIMENTAL_BROKER_DIAGNOSTIC", "1");
+    } else {
+        command.env_remove("ASB_EXPERIMENTAL_BROKER_DIAGNOSTIC");
+    }
     command.arg(tool.join(helper));
     if let Some(operation) = operation {
         command.arg(operation);

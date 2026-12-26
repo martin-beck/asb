@@ -218,6 +218,11 @@ fn guest_bootstrap_reuses_adapters_without_exposing_host_state() {
 }
 
 #[test]
+fn broker_diagnostic_is_bounded_and_unverified() {
+    python_protocol("benchmark_broker_diagnostic.py");
+}
+
+#[test]
 fn runtime_bundle_executes_the_same_asb_without_a_guest_compiler() {
     python_protocol("benchmark_runtime.py");
 }

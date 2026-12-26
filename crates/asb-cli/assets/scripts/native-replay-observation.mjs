@@ -17,6 +17,23 @@ export function replayObservationFrames(receipt) {
   return frames.map(frame => Buffer.from(JSON.stringify(frame) + '\n'));
 }
 
+// Diagnostic transport contains no call identifiers, arguments, or outputs.
+// It remains an unauthenticated guest assertion even when the host owns the
+// receiving socket and the attempt identifier matches.
+export function brokerDiagnosticFrame(receipt, attempt) {
+  if (!/^asb-[a-f0-9]{32}$/.test(attempt || '') ||
+      !['pi', 'opencode'].includes(receipt?.agent) || receipt.overflow !== false ||
+      !Number.isSafeInteger(receipt.completed_exchanges) ||
+      !Array.isArray(receipt.entries) || receipt.completed_exchanges !== receipt.entries.length ||
+      receipt.entries.length > MAX_REPLAY_OBSERVATIONS) return undefined;
+  if (receipt.entries.some(item => !item || typeof item !== 'object')) return undefined;
+  const exchanges = receipt.entries.map(({ordinal, snapshot_sequence}) => ({ordinal, snapshot_sequence}));
+  if (exchanges.some((item, index) => item.ordinal !== index ||
+      !Number.isSafeInteger(item.snapshot_sequence) || item.snapshot_sequence < 2) ||
+      new Set(exchanges.map(item => item.snapshot_sequence)).size !== exchanges.length) return undefined;
+  return Buffer.from(JSON.stringify({schema_version:1, attempt, agent:receipt.agent, exchanges}) + '\n');
+}
+
 // This channel is optional and nonblocking. Bound its settlement delay and
 // never accept a partial frame as evidence.
 export async function writeReplayObservation(fd, frame, write, wait, timeoutMs = 1000) {

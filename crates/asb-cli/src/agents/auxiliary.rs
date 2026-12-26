@@ -335,17 +335,22 @@ pub(crate) struct AuxiliaryService {
 }
 
 /// Validated adapter service command, held until collectors are attached.
-pub(crate) struct AuxiliaryPlan(Command, bool);
+pub(crate) struct AuxiliaryPlan(Command, bool, Option<(String, String)>);
 
 impl AuxiliaryPlan {
     pub(crate) fn new(command: Command) -> Self {
-        Self(command, false)
+        Self(command, false, None)
     }
 
     pub(crate) fn observe_replay(mut self, key: &str, format: &str) -> Self {
         self.0.env("ASB_NATIVE_REPLAY_OBSERVATION_KEY", key);
         self.0.env("ASB_NATIVE_REPLAY_OBSERVATION_FORMAT", format);
         self.1 = true;
+        self
+    }
+
+    pub(crate) fn broker_diagnostic(mut self, value: Option<(String, String)>) -> Self {
+        self.2 = value;
         self
     }
 
@@ -358,7 +363,12 @@ impl AuxiliaryPlan {
         mut self,
         diagnostic_path: &Path,
     ) -> Result<AuxiliaryService, Error> {
-        AuxiliaryService::start_inner(&mut self.0, Some(diagnostic_path.to_path_buf()), self.1)
+        AuxiliaryService::start_inner(
+            &mut self.0,
+            Some(diagnostic_path.to_path_buf()),
+            self.1,
+            self.2,
+        )
     }
 }
 
@@ -373,18 +383,27 @@ impl AuxiliaryService {
         command: &mut Command,
         diagnostic_path: Option<PathBuf>,
     ) -> Result<Self, Error> {
-        Self::start_inner(command, diagnostic_path, false)
+        Self::start_inner(command, diagnostic_path, false, None)
     }
 
     fn start_inner(
         command: &mut Command,
         diagnostic_path: Option<PathBuf>,
         observe_replay: bool,
+        broker_diagnostic: Option<(String, String)>,
     ) -> Result<Self, Error> {
         command.env_remove("ASB_NATIVE_REPLAY_OBSERVATION_FD");
         command.env_remove("ASB_NATIVE_REPLAY_OBSERVATION_DEV");
         command.env_remove("ASB_NATIVE_REPLAY_OBSERVATION_INO");
         command.env_remove("ASB_GUEST_AGENT_REQUEST");
+        // Only the sibling broker service receives this optional diagnostic
+        // endpoint; it does not authenticate the guest sender.
+        command.env_remove("ASB_BROKER_DIAGNOSTIC_PORT");
+        command.env_remove("ASB_BROKER_DIAGNOSTIC_ATTEMPT");
+        if observe_replay && let Some((port, attempt)) = broker_diagnostic {
+            command.env("ASB_BROKER_DIAGNOSTIC_PORT", port);
+            command.env("ASB_BROKER_DIAGNOSTIC_ATTEMPT", attempt);
+        }
         if !observe_replay {
             command.env_remove("ASB_NATIVE_REPLAY_OBSERVATION_KEY");
             command.env_remove("ASB_NATIVE_REPLAY_OBSERVATION_FORMAT");
@@ -684,6 +703,45 @@ impl Drop for AuxiliaryService {
 #[cfg(all(test, unix))]
 mod tests {
     use super::AuxiliaryService;
+
+    #[cfg(unix)]
+    #[test]
+    fn optional_broker_settings_only_reach_observing_service() {
+        use std::process::Command;
+        let settings = Some(("1234".to_owned(), format!("asb-{}", "a".repeat(32))));
+        let mut service = Command::new("/bin/sh");
+        service.args(["-c", "test \"$ASB_BROKER_DIAGNOSTIC_PORT\" = 1234 || exit 1; printf 'READY\\n'; read ignored"]);
+        let mut service = super::AuxiliaryPlan::new(service)
+            .observe_replay(&"2a".repeat(32), "exact")
+            .broker_diagnostic(settings.clone())
+            .start_with_diagnostic(std::path::Path::new("/dev/null"))
+            .unwrap();
+        service.settle().unwrap();
+        let mut other = Command::new("/bin/sh");
+        other.env("ASB_BROKER_DIAGNOSTIC_PORT", "inherited");
+        other.args([
+            "-c",
+            "test -z \"$ASB_BROKER_DIAGNOSTIC_PORT\" || exit 1; printf 'READY\\n'; read ignored",
+        ]);
+        let mut other = super::AuxiliaryPlan::new(other)
+            .broker_diagnostic(settings)
+            .start_with_diagnostic(std::path::Path::new("/dev/null"))
+            .unwrap();
+        other.settle().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_replay_observation_javascript_fixture() {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/native_replay_observation.mjs");
+        let status = std::process::Command::new("node").arg(script).status();
+        match status {
+            Ok(status) => assert!(status.success()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("cannot run native replay fixture: {error}"),
+        }
+    }
 
     #[test]
     fn optional_replay_channel_survives_only_service_exec() {

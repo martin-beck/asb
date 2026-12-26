@@ -117,6 +117,7 @@ impl Fixture {
         )
         .unwrap();
         GuestRequest {
+            broker_diagnostic: None,
             observation_key: None,
             ignore_tool_mismatch: false,
             ignore_mcp_mismatch: false,

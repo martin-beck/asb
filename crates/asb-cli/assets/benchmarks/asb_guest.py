@@ -1094,6 +1094,69 @@ def isolate_snapshot_replay_network(task):
         raise ExecutionError('snapshot replay container still has a routed address')
 
 
+def _prepare_broker_diagnostic(task, guest, cancelled, resources, preparation_budget):
+    # This separate relay is diagnostic only: its loss must not enter the
+    # workload's mandatory endpoint-relay cancellation path.
+    optional_relay = diagnostic = None
+    if (os.environ.get('ASB_EXPERIMENTAL_BROKER_DIAGNOSTIC') == '1'
+            and (preparation_budget is None or preparation_budget.deadline - time.monotonic() > 5)
+            and getattr(task, 'snapshot', False) and getattr(task, 'tool_mode', None) == 'replay'
+            and guest.get('config', {}).get('agent') in ('pi', 'opencode')):
+        try:
+            from asb_broker_diagnostic import BrokerDiagnostic
+            from asb_docker import docker_command
+            import queue
+            import threading
+            diagnostic = BrokerDiagnostic(task.artifacts / 'broker-observation.json', task.attempt,
+                                          guest['config']['agent'])
+            result = queue.Queue(maxsize=1)
+            startup_lock, abandoned = threading.Lock(), threading.Event()
+            def start_optional():
+                try:
+                    relay = HostRelay([('127.0.0.1', diagnostic.port)],
+                        [*docker_command(), 'exec', '-i', task.workspace.container.id,
+                         '/opt/asb-runtime/asb', '__asb-relay'], cancelled, ready_timeout=.5)
+                except Exception:
+                    relay = None
+                with startup_lock:
+                    if not abandoned.is_set():
+                        result.put_nowait(relay)
+                        return
+                if relay is not None:
+                    diagnostic.abandon_relay(relay)
+                else:
+                    diagnostic.abandon()
+            threading.Thread(target=start_optional, daemon=True).start()
+            try:
+                optional_relay = result.get(timeout=.75)
+            except queue.Empty:
+                with startup_lock:
+                    abandoned.set()
+                    diagnostic.cancel()
+                    try:
+                        optional_relay = result.get_nowait()
+                    except queue.Empty:
+                        pass
+                if optional_relay is not None:
+                    diagnostic.abandon_relay(optional_relay)
+                optional_relay = None
+            if optional_relay is None:
+                raise RuntimeError('optional broker transport unavailable')
+            resources.push(lambda exc_type, exc, traceback:
+                           diagnostic.finish_relay(optional_relay, exc_type, exc, traceback))
+            guest = dict(guest, broker_diagnostic=(str(optional_relay.ports[0]), task.attempt))
+            diagnostic.admit()
+        except Exception:
+            # Observation is never required to prepare or run the benchmark.
+            if diagnostic is not None:
+                diagnostic.cancel()
+                if optional_relay is not None:
+                    diagnostic.abandon_relay(optional_relay)
+                else:
+                    diagnostic.abandon()
+    return guest
+
+
 def _execute_agent(task, request, before_resume, on_output, cancelled, resources, relays, on_ended, preparation_budget, on_release_accepted, on_activation_accepted,
                    preparation_stage, supervisor_observer=None):
     if request.get("network") and getattr(task, 'tool_mode', None) == 'replay':
@@ -1102,6 +1165,7 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
     task._asb_snapshot_supervisor = None
     options = {} if supervisor_observer is None else {'supervisor_observer': supervisor_observer}
     guest,environment = prepare_agent(task,request,cancelled,resources,relays,preparation_budget,preparation_stage,**options)
+    guest = _prepare_broker_diagnostic(task, guest, cancelled, resources, preparation_budget)
     prepare_environment = getattr(task, 'agent_environment', None)
     if not getattr(task, 'snapshot', False) and prepare_environment is not None:
         preparation_stage[0] = 'agent-environment'

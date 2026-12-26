@@ -407,6 +407,13 @@ class ForwardingTests(unittest.TestCase):
         # HostRelay closes and reaps its owned child after readiness failure.
         self.assertLess(time.monotonic() - started, 5)
 
+    def test_optional_readiness_timeout_does_not_change_default(self):
+        script = "import time; time.sleep(60)"
+        started = time.monotonic()
+        with self.assertRaisesRegex(ExecutionError, "did not become ready"):
+            HostRelay([("127.0.0.1", 12345)], [sys.executable, "-c", script], ready_timeout=.01)
+        self.assertLess(time.monotonic() - started, 5)
+
     def test_disconnect_keeps_bounded_child_diagnostics_in_an_attempt_artifact(self):
         # Use a private temporary directory; the diagnostic must be useful
         # after a controller failure without exposing an unbounded stderr pipe.

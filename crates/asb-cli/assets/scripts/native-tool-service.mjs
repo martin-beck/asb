@@ -3,10 +3,11 @@
 import { createReadStream, fstatSync, writeSync, closeSync } from 'node:fs';
 import { chmod, open, readFile, readdir, unlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { connect } from 'node:net';
 import { NativeToolBroker } from './native-tool-broker.mjs';
 import { sealPendingBroker, replayBroker } from './native-tool-custody.mjs';
 import { replayEffects } from './native-snapshot-boundary.mjs';
-import { createReplayObserver, replayObservationFrames, writeReplayObservation } from './native-replay-observation.mjs';
+import { brokerDiagnosticFrame, createReplayObserver, replayObservationFrames, writeReplayObservation } from './native-replay-observation.mjs';
 
 const [socket, program, target, archive, marker] = process.argv.slice(2);
 const agent = process.env.ASB_NATIVE_TOOL_AGENT || 'continue';
@@ -15,11 +16,15 @@ const observationDev = process.env.ASB_NATIVE_REPLAY_OBSERVATION_DEV;
 const observationIno = process.env.ASB_NATIVE_REPLAY_OBSERVATION_INO;
 const observationKey = process.env.ASB_NATIVE_REPLAY_OBSERVATION_KEY;
 const observationFormat = process.env.ASB_NATIVE_REPLAY_OBSERVATION_FORMAT;
+const diagnosticPort = process.env.ASB_BROKER_DIAGNOSTIC_PORT;
+const diagnosticAttempt = process.env.ASB_BROKER_DIAGNOSTIC_ATTEMPT;
 delete process.env.ASB_NATIVE_REPLAY_OBSERVATION_FD;
 delete process.env.ASB_NATIVE_REPLAY_OBSERVATION_DEV;
 delete process.env.ASB_NATIVE_REPLAY_OBSERVATION_INO;
 delete process.env.ASB_NATIVE_REPLAY_OBSERVATION_KEY;
 delete process.env.ASB_NATIVE_REPLAY_OBSERVATION_FORMAT;
+delete process.env.ASB_BROKER_DIAGNOSTIC_PORT;
+delete process.env.ASB_BROKER_DIAGNOSTIC_ATTEMPT;
 let observationFd;
 try {
   if (/^[0-9]{1,6}$/.test(observationText || '') && Number(observationText) >= 3 &&
@@ -33,7 +38,18 @@ const replayObserver = observationFd === undefined ? undefined : createReplayObs
 async function observeSettledReplay(count) {
   if (observationFd === undefined) return;
   try {
-    const frames = replayObserver && replayObservationFrames(replayObserver.finish(count));
+    const receipt = replayObserver?.finish(count);
+    const frame = receipt && brokerDiagnosticFrame(receipt, diagnosticAttempt);
+    if (frame && /^[0-9]{1,5}$/.test(diagnosticPort || '') && Number(diagnosticPort) > 0 && Number(diagnosticPort) <= 65535) {
+      // Do not wait for, or retry, this unverified optional diagnostic.
+      try {
+        const channel = connect({host:'127.0.0.1', port:Number(diagnosticPort)});
+        channel.setTimeout(500, () => channel.destroy());
+        channel.on('error', () => channel.destroy());
+        channel.once('connect', () => channel.end(frame));
+      } catch { /* The existing observation channel remains independent. */ }
+    }
+    const frames = receipt && replayObservationFrames(receipt);
     if (frames) {
       const deadline = performance.now() + 1000;
       for (const frame of frames) {

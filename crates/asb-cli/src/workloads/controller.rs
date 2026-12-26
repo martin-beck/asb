@@ -206,6 +206,10 @@ pub(crate) fn publish_support(root: &std::path::Path) -> Result<(), crate::Error
             include_str!("../../assets/benchmarks/asb_guest.py"),
         ),
         (
+            "asb_broker_diagnostic.py",
+            include_str!("../../assets/benchmarks/asb_broker_diagnostic.py"),
+        ),
+        (
             "asb_replay_network_evidence.py",
             include_str!("../../assets/benchmarks/asb_replay_network_evidence.py"),
         ),

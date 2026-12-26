@@ -127,6 +127,8 @@ fn valid_gate_release_path(path: &Path) -> bool {
 #[serde(deny_unknown_fields)]
 pub(crate) struct GuestRequest {
     #[serde(default)]
+    pub broker_diagnostic: Option<(String, String)>,
+    #[serde(default)]
     pub observation_key: Option<String>,
     #[serde(default)]
     pub owned_instrumentation: Option<crate::workloads::staging::Ownership>,
@@ -968,6 +970,7 @@ fn replay_identity_observation_enabled(request: &GuestRequest) -> bool {
 }
 
 fn run(request: GuestRequest) -> Result<u8, Error> {
+    let broker_diagnostic = request.broker_diagnostic.clone();
     let archive_gate_released = consume_gate_release()?;
     let shared_launch_window = shared_launch_window(request.shared_launch_seconds)?;
     request.capsule.validate()?;
@@ -1100,6 +1103,7 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
                         "exact"
                     },
                 )
+                .broker_diagnostic(broker_diagnostic.clone())
             } else {
                 plan
             }

@@ -1,5 +1,9 @@
 # Development
 
+`python3 crates/asb-cli/tests/benchmark_broker_diagnostic.py` exercises the
+bounded host-side broker diagnostic independently of live providers and BPF.
+It does not qualify guest endpoint identity or per-turn attribution.
+
 The private `__asb-supervisor-collect` service is a controller-owned building
 block, not a user-facing command. An opt-in snapshot replay may request it
 before the replay supervisor starts its handlers. It
