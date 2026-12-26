@@ -39,6 +39,28 @@ static int boundary_integrity_ok(struct instance *);
 
 static bool marker_fails, integrity_fails;
 static uint64_t requested_marker;
+static void check_exit_frame(void)
+{
+    FILE *capture = tmpfile();
+    assert(capture);
+    int saved = dup(STDOUT_FILENO);
+    assert(saved >= 0 && fflush(stdout) == 0 && dup2(fileno(capture), STDOUT_FILENO) >= 0);
+    wire_version = 19; sequence = 0; reader_errors = 0;
+    struct exit_event event = { .tgid = 41, .tid = 42, .start_ticks = 7,
+        .start_boottime_ns = 101, .process_start_boottime_ns = 100, .exit_ns = 200 };
+    assert(receive(NULL, &event, sizeof(event)) == 0 && fflush(stdout) == 0);
+    assert(dup2(saved, STDOUT_FILENO) >= 0); close(saved);
+    rewind(capture);
+    struct header header = {};
+    struct exit_event decoded = {};
+    assert(fread(&header, sizeof(header), 1, capture) == 1);
+    assert(fread(&decoded, sizeof(decoded), 1, capture) == 1);
+    assert(header.kind == 6 && header.version == 19 && header.sequence == 1 &&
+           header.length == sizeof(header) + sizeof(decoded));
+    assert(!memcmp(&event, &decoded, sizeof(event)));
+    fclose(capture);
+    sequence = 0; wire_version = 7;
+}
 static int boundary_request_marker(struct instance *instance, uint64_t seq)
 {
     (void)instance;
@@ -486,6 +508,21 @@ static void check_immediate_write_failure(void)
     assert(stream && setvbuf(stream, NULL, _IONBF, 0) == 0);
     assert(emit_to(stream, 1, NULL, 0) != 0);
     fclose(stream);
+
+    FILE *full = fopen("/dev/full", "w");
+    assert(full && fflush(stdout) == 0);
+    int saved = dup(STDOUT_FILENO);
+    assert(saved >= 0 && dup2(fileno(full), STDOUT_FILENO) >= 0);
+    assert(setvbuf(stdout, NULL, _IONBF, 0) == 0);
+    struct exit_event event = { .tgid = 41, .tid = 42, .start_ticks = 7,
+        .start_boottime_ns = 101, .process_start_boottime_ns = 100, .exit_ns = 200 };
+    reader_errors = 0;
+    assert(receive(NULL, &event, sizeof(event)) < 0 && reader_errors == 1);
+    clearerr(stdout);
+    assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+    assert(setvbuf(stdout, (char *)output_buffer, _IOFBF, sizeof(output_buffer)) == 0);
+    assert(fclose(full) == 0);
+    reader_errors = 0;
 }
 static void check_boundary_flush(void)
 {
@@ -530,6 +567,7 @@ static void check_boundary_flush(void)
 }
 int main(void)
 {
+    check_exit_frame();
     check_boundary();
     check_buffered_burst();
     check_flush_failure();
