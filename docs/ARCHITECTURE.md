@@ -24,7 +24,8 @@ quarantine promotion, or attribute events to turns.
 
 An unwired controller sink prototype accepts one pipe writer and keeps its
 reader and disk file in the controller. A quota-bounded pump records only the
-observed prefix and returns its file handle only after joining. Stop, timeout,
+observed prefix and returns its file handle only after joining. Settlement
+waits for EOF until a deadline; timeout cancels without returning the sink.
 EOF, an externally mutable pathname, and retained locks do not prove full
 stream delivery or immutable storage; the prototype grants no publication or
 attribution authority. The service descriptor handoff is not yet integrated.

@@ -88,15 +88,15 @@ impl ControllerSink {
         ))
     }
 
-    /// Stop the pump and join it within the supplied budget. A timeout does
-    /// not expose the still-owned sink; the worker continues to own it.
+    /// Wait for producer EOF until the deadline. On timeout, request bounded
+    /// cancellation without exposing the still-owned sink or claiming drain.
     pub(super) fn settle(mut self, deadline: Instant) -> io::Result<SettledSink> {
-        self.stop.store(true, Ordering::Release);
         let worker = self.worker.take().expect("sink worker is owned");
         while !worker.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
         if !worker.is_finished() {
+            self.stop.store(true, Ordering::Release);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "sink pump did not settle",
@@ -179,23 +179,37 @@ mod tests {
     }
 
     #[test]
-    fn controller_sink_joins_with_only_observed_prefix() {
+    fn controller_sink_drains_buffered_data_before_join() {
         use std::os::unix::fs::FileExt;
         let path = path();
         let (sink, mut writer) = ControllerSink::start(&path, 1024).unwrap();
         writer.write_all(b"observed").unwrap();
-        until(|| std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() == 8));
+        drop(writer);
         let result = sink
             .settle(Instant::now() + Duration::from_secs(2))
             .unwrap();
         assert_eq!(result.len(), 8);
-        assert!(!result.eof_observed());
+        assert!(result.eof_observed());
         let mut bytes = [0; 8];
         assert_eq!(result.file.read_at(&mut bytes, 0).unwrap(), 8);
         assert_eq!(&bytes, b"observed");
-        assert!(writer.write_all(b"later").is_err());
         drop(result);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn controller_sink_timeout_does_not_return_unsettled_capture() {
+        let path = path();
+        let (sink, writer) = ControllerSink::start(&path, 1024).unwrap();
+        assert_eq!(
+            sink.settle(Instant::now() + Duration::from_millis(20))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(writer);
+        // The worker still owns the file after timeout; preserve it.
     }
 
     #[test]
