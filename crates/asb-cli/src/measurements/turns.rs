@@ -1318,14 +1318,13 @@ impl DelegatedCallbacks {
             {
                 return false;
             }
-            if let Some(operation) = &event.operation {
-                if !operation
+            if let Some(operation) = &event.operation
+                && !operation
                     .strip_prefix("child-tool-")
                     .and_then(|n| n.parse::<u64>().ok())
                     .is_some_and(|n| n > 0 && operation == &format!("child-tool-{n}"))
-                {
-                    return false;
-                }
+            {
+                return false;
             }
             match event.timestamp_ns {
                 Some(time) if time > 0 && time <= 9_007_199_254_740_991 && time >= previous => {
