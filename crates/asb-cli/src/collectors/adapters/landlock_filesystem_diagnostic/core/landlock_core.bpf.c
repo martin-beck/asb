@@ -48,6 +48,14 @@ struct task_lifetime {
     __u32 tgid;
     __u64 start_ticks;
 };
+/* Versioned separately from hook records; identities use full kernel generations. */
+struct lifecycle_event {
+    __u32 kind, parent_tgid, parent_tid, child_tgid, child_tid, reserved;
+    __u64 parent_start_ticks, child_start_ticks;
+    __u64 parent_start_boottime_ns, child_start_boottime_ns;
+    __u64 parent_process_start_boottime_ns, child_process_start_boottime_ns;
+    __u64 timestamp_ns;
+};
 struct file_owner {
     struct bpf_spin_lock lock;
     __u32 active;
@@ -515,6 +523,8 @@ static __always_inline void release_task(struct task_struct *task)
     struct task_lifetime *identity = bpf_map_lookup_elem(&admitted_tasks, &tid);
     struct integrity *stats;
     __u64 start_ticks;
+    __u64 generation, process_generation;
+    struct lifecycle_event *record = 0;
     __u16 hook;
 
     if (!identity)
@@ -528,6 +538,26 @@ static __always_inline void release_task(struct task_struct *task)
             __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_IDENTITY_MISMATCH);
         }
         return;
+    }
+    generation = BPF_CORE_READ(task, start_boottime);
+    process_generation = BPF_CORE_READ(task, group_leader, start_boottime);
+    if (!generation || !process_generation) {
+        lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH);
+    } else {
+        record = bpf_ringbuf_reserve(&events, sizeof(*record), 0);
+        if (!record) {
+            stats = receipt();
+            if (stats) __sync_fetch_and_add(&stats->ring_drops, 1);
+        } else {
+            *record = (struct lifecycle_event){
+                .kind = 2, .child_tgid = tgid, .child_tid = tid,
+                .child_start_ticks = start_ticks,
+                .child_start_boottime_ns = generation,
+                .child_process_start_boottime_ns = process_generation,
+                .timestamp_ns = bpf_ktime_get_ns(),
+            };
+            bpf_ringbuf_submit(record, 0);
+        }
     }
     /* Bounded cleanup makes task exit a settlement boundary, not a map leak. */
 #pragma unroll
@@ -570,23 +600,55 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
             .tgid = BPF_CORE_READ(child, tgid),
             .start_ticks = task_start_ticks(child),
         };
+        __u64 parent_generation = BPF_CORE_READ(parent, start_boottime);
+        __u64 child_generation = BPF_CORE_READ(child, start_boottime);
+        __u64 parent_process_generation = BPF_CORE_READ(parent, group_leader, start_boottime);
+        __u64 child_process_generation = BPF_CORE_READ(child, group_leader, start_boottime);
         if (!child_identity.start_ticks) {
             struct integrity *stats = receipt();
             if (stats) {
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
                 __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MISSING_START);
             }
-        } else if (bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_NOEXIST)) {
-            __u32 zero = 0;
-            __u64 *live = bpf_map_lookup_elem(&live_attach, &zero);
-            struct task_lifetime *existing = bpf_map_lookup_elem(&admitted_tasks, &child_tid);
-            if (live && *live && existing && existing->tgid == child_identity.tgid &&
-                existing->start_ticks == child_identity.start_ticks) return 0;
-            struct integrity *stats = receipt();
-            if (stats) {
-                __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
-                __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MAP_UPDATE);
+        } else {
+            struct lifecycle_event *record = 0;
+            if (!parent_generation || !child_generation || !parent_process_generation ||
+                !child_process_generation) {
+                lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH);
+            } else {
+                record = bpf_ringbuf_reserve(&events, sizeof(*record), 0);
+                if (!record) {
+                    struct integrity *stats = receipt();
+                    if (stats) __sync_fetch_and_add(&stats->ring_drops, 1);
+                }
             }
+            if (record) *record = (struct lifecycle_event){
+                .kind = 1, .parent_tgid = BPF_CORE_READ(parent, tgid), .parent_tid = parent_tid,
+                .child_tgid = child_identity.tgid, .child_tid = child_tid,
+                .parent_start_ticks = task_start_ticks(parent), .child_start_ticks = child_identity.start_ticks,
+                .parent_start_boottime_ns = parent_generation, .child_start_boottime_ns = child_generation,
+                .parent_process_start_boottime_ns = parent_process_generation,
+                .child_process_start_boottime_ns = child_process_generation,
+                .timestamp_ns = bpf_ktime_get_ns(),
+            };
+            if (bpf_map_update_elem(&admitted_tasks, &child_tid, &child_identity, BPF_NOEXIST)) {
+                __u32 zero = 0;
+                __u64 *live = bpf_map_lookup_elem(&live_attach, &zero);
+                struct task_lifetime *existing = bpf_map_lookup_elem(&admitted_tasks, &child_tid);
+                if (live && *live && existing && existing->tgid == child_identity.tgid &&
+                    existing->start_ticks == child_identity.start_ticks) {
+                    if (record) bpf_ringbuf_submit(record, 0);
+                    return 0;
+                }
+                struct integrity *stats = receipt();
+                if (stats) {
+                    __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
+                    __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MAP_UPDATE);
+                }
+                if (record) bpf_ringbuf_discard(record, 0);
+                return 0;
+            }
+            if (record) bpf_ringbuf_submit(record, 0);
         }
     }
     return 0;
