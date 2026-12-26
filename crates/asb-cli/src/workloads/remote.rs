@@ -1280,7 +1280,7 @@ struct Session {
     completed_grade: Option<CompletedGrade>,
     settlement: Option<ResourceSettlement>,
     artifacts: PathBuf,
-    supervisor_diagnostic_writer: Option<std::thread::JoinHandle<()>>,
+    supervisor_diagnostic: Option<&'static str>,
     #[cfg(target_os = "linux")]
     supervisor_collector: Option<SupervisorCollector>,
     #[cfg(target_os = "linux")]
@@ -1653,7 +1653,7 @@ fn launch_inner(
         completed_grade: None,
         settlement: None,
         artifacts,
-        supervisor_diagnostic_writer: None,
+        supervisor_diagnostic: None,
         #[cfg(target_os = "linux")]
         supervisor_collector: None,
         #[cfg(target_os = "linux")]
@@ -1732,23 +1732,10 @@ fn valid_material_digest(digest: &str) -> bool {
 
 impl Session {
     fn supervisor_diagnostic(&mut self, status: &'static str) {
-        if self
-            .supervisor_diagnostic_writer
-            .as_ref()
-            .is_some_and(|writer| !writer.is_finished())
-        {
-            return;
+        // Optional observation must not publish stale evidence after session teardown.
+        if self.supervisor_diagnostic != Some(status) {
+            self.supervisor_diagnostic = Some(status);
         }
-        self.supervisor_diagnostic_writer.take();
-        let path = self.artifacts.join("supervisor-collector-settlement.json");
-        self.supervisor_diagnostic_writer = std::thread::Builder::new()
-            .name("asb-supervisor-diagnostic".into())
-            .spawn(move || {
-                let _ = crate::measurements::write_json(
-                    &path,
-                    &json!({"schema_version":1,"status":status,"scope":"live-attach-unqualified","causal_attribution":false}),
-                );
-            }).ok();
     }
 
     #[cfg(target_os = "linux")]
@@ -4528,7 +4515,7 @@ sys.stdout.write(result['project_configuration'])
             completed_grade: None,
             settlement: None,
             artifacts: "retained-attempt".into(),
-            supervisor_diagnostic_writer: None,
+            supervisor_diagnostic: None,
             #[cfg(target_os = "linux")]
             supervisor_collector: None,
             #[cfg(target_os = "linux")]
