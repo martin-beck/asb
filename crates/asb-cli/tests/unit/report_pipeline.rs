@@ -163,14 +163,22 @@ fn native_replay_broker_guest_controller_report_paging_integration() {
         ("pi", "pi-extension-turn-end-v1"),
         ("opencode", "opencode-step-finish-v1"),
     ] {
-        for case in ["valid", "mismatch", "partial"] {
+        for case in ["valid", "mismatch", "partial", "duplicate_sequence"] {
             let fixture = Fixture::new();
             let manifest = fixture.seed("", 1);
             let mut command = Command::new("node");
             command
                 .arg(project.join("tests/native_replay_receipt_service.mjs"))
                 .env("ASB_NATIVE_TOOL_AGENT", agent)
-                .env("ASB_RECEIPT_FIXTURE_COUNT", "70");
+                .env("ASB_RECEIPT_FIXTURE_COUNT", "70")
+                .env(
+                    "ASB_RECEIPT_DUPLICATE_SEQUENCE",
+                    if case == "duplicate_sequence" {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                );
             let mut service = AuxiliaryPlan::new(command)
                 .observe_replay(&"2a".repeat(32), "exact")
                 .start_with_diagnostic(Path::new("/dev/null"))
@@ -274,6 +282,27 @@ fn native_replay_broker_guest_controller_report_paging_integration() {
                 state.replay_observation = imported;
             }
             turns::publish(&mut session, Some(70), &[]).unwrap();
+            let published: Value = serde_json::from_slice(
+                &fs::read(measurements.join("operation-events.json")).unwrap(),
+            )
+            .unwrap();
+            if case == "duplicate_sequence" {
+                assert!(
+                    published
+                        .get("native_replay_snapshot_sequences_v1")
+                        .is_none()
+                );
+                assert!(published.get("native_replay_observation_pages").is_some());
+            } else if case != "partial" {
+                let observations = published["native_replay_snapshot_sequences_v1"]["observations"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(observations.len(), if case == "mismatch" { 69 } else { 70 });
+                assert_eq!(
+                    observations[0]["sequence"],
+                    if case == "mismatch" { 3 } else { 2 }
+                );
+            }
             run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
             let report = fixture.0.join("results/sweep-comparison");
             let html = fs::read_to_string(report.join("landlock-analysis-report.html")).unwrap();
@@ -294,6 +323,8 @@ fn native_replay_broker_guest_controller_report_paging_integration() {
                 let content = fs::read_to_string(report.join(file)).unwrap();
                 assert!(!content.contains("private-call-"));
                 assert!(!content.contains(&"2a".repeat(32)));
+                assert!(!content.contains("broker_observed_snapshot_sequence"));
+                assert!(!content.contains("native_replay_snapshot_sequences_v1"));
             }
         }
     }

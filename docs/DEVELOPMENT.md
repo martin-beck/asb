@@ -203,7 +203,7 @@ fixtures. They do not establish coverage for installed agent versions or real
 workloads.
 
 The private receipt accommodates up to 2,729 exchanges, the current native
-sidecar's maximum, in ordered 64-entry frames with a 256 KiB aggregate bound.
+sidecar's maximum, in ordered 64-entry frames with a 512 KiB aggregate bound.
 Only a complete stream with its terminal frame is accepted. A bounded
 nonblocking write may omit it when the reader cannot keep up. Guest transfer
 uses the private artifact channel, treating identity export or import failure as
@@ -213,6 +213,11 @@ modes use this transfer. The report consumes validated pages as per-turn
 correspondence counts, not as causal collector attribution; their original
 keyed identity match cannot be reauthenticated after the key is discarded.
 The private page files and their aliases are excluded from report artifacts.
+Published version-1 identity pages remain readable by older strict readers;
+optional broker-observed snapshot sequences use a separate versioned section.
+Readers that do not recognize that section ignore it, while newer readers
+validate its order, bounds, and correspondence with the identity pages. These
+sequences are not authenticated supervisor observations or causal proof.
 Each page generation has a unique private directory and is synced before its
 operation document is published. A confirmed pre-commit document failure
 removes only the generation created by that attempt; an ambiguous commit,

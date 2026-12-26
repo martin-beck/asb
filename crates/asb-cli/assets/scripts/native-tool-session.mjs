@@ -177,7 +177,8 @@ export class ReplaySession {
         const effect = this.byEffect[this.nextEffect];
         const target = effect && this.assigned.get(effect.ordinal);
         if (!target || !target.released) break;
-        await this.applyEffects(clone(effect));
+        const sequence = await this.applyEffects(clone(effect));
+        try { target.observeAssignment?.applied?.(effect.ordinal, sequence); } catch { /* Optional evidence cannot interrupt replay. */ }
         target.applied = true;
         this.nextEffect++;
       }
