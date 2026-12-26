@@ -20,6 +20,17 @@ clock errors are labeled incomplete. It is not a kernel synchronization,
 cross-process identity, actual tool-execution boundary, or causal ownership
 proof. OpenCode delegated sessions are not included. Missing or invalid timing
 is optional and never invalidates the run or its existing turn evidence.
+OpenCode child-session callbacks are separately recorded in
+`agent-delegated-callbacks.json`, using the numeric session timeline identities.
+Overlapping sessions and tool callbacks remain separate; child semantic IDs
+are adapter-local labels, not entries in the primary operation tree. Missing
+starts, unfinished children, overflow, or invalid lifecycle mark the document
+incomplete. These observations do not authenticate task identity or prove
+collector-event ownership.
+An active child may retain its next turn's callback prefix as incomplete without
+creating a completed turn interval. An observed-complete callback stream must
+cover each completed child turn exactly once and remain consistent with its
+recorded interval.
 An incomplete timestamp sequence may be missing or out of order and must not
 be treated as ordered intervals without independent per-event validation.
 An optional partial mapping connects marker-local tool IDs to semantic IDs
@@ -39,6 +50,13 @@ Optional observer startup and malformed observer messages do not qualify or
 invalidate the underlying replay. Their latest status is kept only in the
 controller session; no settlement receipt is published, and an absent receipt
 does not establish that collection or cleanup succeeded.
+
+When a marker-enabled supervisor collector settles, ASB separately attempts
+to transfer bounded AppArmor and Landlock marker observations from the exact
+stopped capture handles. Each collector is independently unavailable if its
+producer or decoder did not settle. The transfer is optional and its scope is
+always `live-attach-unqualified`; observations do not prove complete coverage,
+turn membership, or causality. No raw collector records are transferred.
 
 An internal per-producer observation is available only after the capture pump
 has flushed and joined, the process guardian has confirmed quiescence, and

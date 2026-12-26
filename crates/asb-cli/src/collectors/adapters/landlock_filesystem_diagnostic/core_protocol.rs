@@ -1702,6 +1702,43 @@ mod tests {
         .unwrap();
         assert_eq!(captured.len(), 2);
         assert_eq!(summary.replay_marker_count, 2);
+        let target = crate::measurements::ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 123,
+        };
+        let mut attached = bytes.clone();
+        attached[HEADER_BYTES + 4..HEADER_BYTES + 8].copy_from_slice(&1u32.to_le_bytes());
+        let (markers, _events, quality, hook_quality) =
+            super::super::supervisor_marker_observations(&attached[..], target).unwrap();
+        assert_eq!(markers.len(), 2);
+        assert_eq!(quality, "unqualified-live-attach");
+        assert_eq!(hook_quality, "unqualified-live-attach");
+        for index in 0..5 {
+            let mut lost = attached.clone();
+            let body = final_offset + 2 * (HEADER_BYTES + 80) + HEADER_BYTES;
+            lost[body + index * 8] = 1;
+            let (_, _, marker_quality, hook_quality) =
+                super::super::supervisor_marker_observations(&lost[..], target).unwrap();
+            assert_eq!(hook_quality, "unavailable-recorded-loss");
+            assert_eq!(
+                marker_quality,
+                if index == 1 || index == 2 {
+                    "unqualified-live-attach"
+                } else {
+                    "unavailable-recorded-loss"
+                }
+            );
+        }
+        assert!(
+            super::super::supervisor_marker_observations(
+                &attached[..],
+                crate::measurements::ProcessIdentity {
+                    pid: 42,
+                    start_time_ticks: 124
+                }
+            )
+            .is_err()
+        );
         let mut invalid = bytes.clone();
         invalid[final_offset + HEADER_BYTES + 40] = 9;
         assert!(decode(&invalid).is_err());
