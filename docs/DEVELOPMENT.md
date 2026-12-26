@@ -15,6 +15,17 @@ it does not exercise a replay or an agent. Live-attach incompleteness,
 loss, a tick-based root match, and unknown causal ownership remain explicit;
 readiness does not prove complete ancestry or permit per-turn attribution.
 
+For a separate Linux guardian owner-death fixture, run
+`python3 crates/asb-cli/tests/fixtures/supervisor_owner_death.py --asb "$PWD/target/debug/asb" --scratch "$PWD/target"`.
+It uses pidfds to observe a cooperative test principal and child after their
+controller is killed. It does not launch a snapshot controller, marker
+observer, or collector, and cannot establish their cleanup or attribution.
+The workload-controller gate can retain custody for up to 660 seconds before
+escalating a noncooperative descendant. Add `--mode timeout` to verify that
+the fixture's shorter deadline remains unconfirmed and that its own pidfd-pinned
+test processes can then be killed and reaped; this does not qualify the full
+production grace-period escalation.
+
 New AppArmor wire versions retain task-exit observations with thread and
 process-leader generations. Exit counts and a bounded observed-identity
 consistency diagnostic are checked against the raw stream; legacy streams
