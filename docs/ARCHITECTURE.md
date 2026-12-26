@@ -11,6 +11,14 @@ identity pages and their checksums cannot supply controller provenance; no
 production constructor for that evidence exists. A matching apply interval
 does not establish causality, asynchronous descendant coverage, or complete
 tool execution. No current collector or report uses this prototype.
+The assigned plus independently witnessed unrelated exchange count is bounded
+by the native replay observation limit, and the total marker count by twice
+that limit; excess records make the stream unavailable, including excess
+duplicates. Semantic IDs use the existing bounded ASCII alphanumeric/hyphen
+format. Capture and lifecycle completeness are supplied by the future
+collector validator, not inferred from matching records. A future adapter must
+independently bind agent source and session to the controller witness; the
+prototype does not yet establish those bindings or any real provenance.
 
 Snapshot replay offers an opt-in bounded application witness for an embedding
 caller. It records before and after the synchronous snapshot apply operation,
