@@ -643,7 +643,7 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                 Err(reason) => (false, reason),
             };
             let features: Vec<FeatureCheck> = adapter
-                .standalone_features(tools.as_deref(), &options.collector_options)
+                .standalone_features(tools.as_deref(), &options.collector_options, project_check.root.as_deref())
                 .into_iter()
                 .map(|feature| {
                     if options.probe_output.is_some() && crate::interruption::requested() {
@@ -2896,6 +2896,49 @@ mod tests {
         assert_eq!(shell_quote("/proc/cmdline"), "/proc/cmdline");
         assert_eq!(shell_quote("^#? ?CONFIG_(A|B)="), "'^#? ?CONFIG_(A|B)='");
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn setup_with_only_advice_completes_without_running_it() {
+        let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join(".asb")).unwrap();
+        std::fs::write(
+            root.join(".asb/project.toml"),
+            "tools_dir = 'tools'\nworkloads_dir = 'workloads'\nworkspace_dir = 'workspace'\n",
+        )
+        .unwrap();
+        let options = CheckOptions {
+            project: root.clone(),
+            project_explicit: true,
+            collectors: vec!["landlock".into()],
+            collector_options: crate::collectors::StandaloneOptions::default(),
+            json: false,
+            probe_output: None,
+            apply: true,
+        };
+        let mut report = check_report(&options, true).unwrap();
+        for collector in &mut report.collectors {
+            for feature in &mut collector.features {
+                if let Some(remediation) = &mut feature.remediation {
+                    remediation.action = None;
+                    remediation.advice.push(AdviceCheck {
+                        description: "must not run",
+                        command: vec![
+                            "sh".into(),
+                            "-c".into(),
+                            format!("touch {}", root.join("advice-ran").display()),
+                        ],
+                        requires_privilege: false,
+                        persistent: true,
+                    });
+                }
+            }
+        }
+        assert!(setup_actions(&report).is_empty());
+        apply_setup(&options, &report).unwrap();
+        assert!(!root.join("advice-ran").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
