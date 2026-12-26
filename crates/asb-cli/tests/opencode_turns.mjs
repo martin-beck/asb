@@ -45,6 +45,7 @@ try {
   assert(!JSON.stringify(result.session_timeline).includes('root'));
   assert(!JSON.stringify(result).includes('root'));
   assert.equal(result.semantic_markers.completed, false); // delegated session is not flattened
+  assert.equal(result.semantic_marker_timing.quality, 'incomplete');
 
   const lifecycle = create('lifecycle.json');
   lifecycle.part({type:'step-start'});
@@ -63,6 +64,12 @@ try {
   assert.deepEqual(observed.markers.map(m => m.kind), ['turn-start','tool-start','tool-start','tool-end','tool-end','turn-end']);
   assert.deepEqual(observed.markers.filter(m => m.operation).map(m => m.operation), ['tool-1','tool-2','tool-2','tool-1']);
   assert(!JSON.stringify(observed).includes('private'));
+  const timing = lifecycle.read().semantic_marker_timing;
+  assert.equal(timing.quality, 'complete-callback-stream');
+  assert.equal(timing.timestamps.length, observed.markers.length);
+  assert(timing.timestamps.every((value, index, list) => value > 0 && (!index || value >= list[index - 1])));
+  assert.equal(timing.causal_ownership, 'unproven');
+  assert(!JSON.stringify(timing).includes('private'));
 
   const duplicate = create('late-duplicate.json');
   const terminal = {type:'tool', id:'private-id', callID:'private-call', tool:'bash', state:{status:'completed'}};

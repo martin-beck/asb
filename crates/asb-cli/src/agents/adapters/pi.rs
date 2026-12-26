@@ -185,6 +185,13 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
                 .ok()
                 .filter(|markers| markers.valid())
         });
+        artifacts.semantic_marker_timing =
+            summary.get("semantic_marker_timing").and_then(|value| {
+                serde_json::from_value::<crate::measurements::turns::SemanticMarkerTiming>(
+                    value.clone(),
+                )
+                .ok()
+            });
         match summary_artifacts(summary) {
             Ok(summary) => {
                 artifacts.token_usage = summary.token_usage;
@@ -528,6 +535,10 @@ handlers.agent_end({messages:[]});
                 .arg(root.join("test.mjs"))
                 .arg(mode)
                 .env("ASB_PI_SUMMARY_PATH", &summary)
+                .env(
+                    "ASB_AGENT_TURNS_PATH",
+                    root.join(format!("{mode}-turns.json")),
+                )
                 .output()
                 .unwrap();
             assert!(
@@ -548,6 +559,20 @@ handlers.agent_end({messages:[]});
                 assert_eq!(marker["sequence"], index + 1);
             }
             assert_eq!(document["completed"], mode == "overlap");
+            let timing = &summary["semantic_marker_timing"];
+            assert_eq!(
+                timing["quality"],
+                if mode == "overlap" {
+                    "complete-callback-stream"
+                } else {
+                    "incomplete"
+                }
+            );
+            assert_eq!(
+                timing["timestamps"].as_array().unwrap().len(),
+                markers.len()
+            );
+            assert_eq!(timing["causal_ownership"], "unproven");
             if mode == "overlap" {
                 assert_eq!(
                     markers
@@ -1068,6 +1093,8 @@ let turnStreamValid = true;
 // Optional semantic evidence: it never gates Pi's execution or turn summary.
 const MAX_MARKERS = 4096;
 const markers = [];
+const markerTimes = [];
+let markerTimeValid = true;
 const activeTools = new Map();
 let markerSequence = 0;
 let markerTurn;
@@ -1080,6 +1107,11 @@ function marker(kind, turn, operation, reason) {
   if (markers.length >= MAX_MARKERS) { markerOverflow = true; return; }
   markers.push({sequence:markerSequence, kind, ...(turn === undefined ? {} : {turn}),
     ...(operation === undefined ? {} : {operation}), ...(reason === undefined ? {} : {reason})});
+  try {
+    const time = timestamp(process.hrtime.bigint());
+    if (time === undefined || (markerTimes.length && time < markerTimes.at(-1))) markerTimeValid = false;
+    markerTimes.push(time ?? null);
+  } catch { markerTimeValid = false; markerTimes.push(null); }
 }
 function anomaly(reason) { markerAnomalies += 1; marker('anomaly', markerTurn, undefined, reason); }
 function markerToolId(event) {
@@ -1089,6 +1121,14 @@ function markerToolId(event) {
 function markerDocument() {
   return {schema_version:1, source:'pi-extension-lifecycle-v1', completed:markerSawTurn && markerTurn === undefined && activeTools.size === 0 && markerAnomalies === 0 && !markerOverflow,
     observed_sequences:markerSequence, overflow:markerOverflow, anomaly_count:markerAnomalies, active_tools:activeTools.size, markers};
+}
+function markerTimingDocument() {
+  return {schema_version:1, source:'pi-extension-lifecycle-v1', clock:'CLOCK_MONOTONIC', clock_domain:clockDomain,
+    kernel_monotonic_offset_seconds:clockOffsetSeconds, kernel_monotonic_offset_nanos:clockOffsetNanos,
+    kernel_monotonic_boot_domain:clockBootDomain, session_scope:'primary-session-only',
+    timestamp_origin:'adapter-callback-observed', causal_ownership:'unproven',
+    quality:markerTimeValid && markerDocument().completed ? 'complete-callback-stream' : 'incomplete',
+    timestamps:markerTimes};
 }
 let clockDomain = '';
 let clockOffsetSeconds;
@@ -1184,6 +1224,7 @@ function publish(event) {
   const summary = { schema_version: 1, completed: true, steps, usage_complete: complete };
   summary.semantic_operations = semanticOperations;
   summary.semantic_markers = markerDocument();
+  if (turnDestination && clockDomain) summary.semantic_marker_timing = markerTimingDocument();
   if (turnDestination && clockDomain) summary.turn_boundaries = turnDocument(true);
   const message = event?.messages?.at(-1);
   if (message?.role === 'assistant' && ['stop', 'length'].includes(message.stopReason) && Array.isArray(message.content) && !message.content.some(part => part?.type === 'toolCall')) {

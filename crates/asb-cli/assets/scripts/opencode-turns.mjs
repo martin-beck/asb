@@ -61,12 +61,19 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
   let markerSessionAmbiguous = false;
   // Marker evidence is optional and cannot change the turn stream.
   const markers = [], markerTools = new Map(), markerCompleted = new Map();
+  const markerTimes = [];
+  let markerTimeValid = true;
   let markerSequence = 0, markerTurn, markerAnomalies = 0, markerOverflow = false, markerNextTool = 0;
   function marker(kind, turn, operation, reason) {
     markerSequence++;
     if (markers.length >= 4096) { markerOverflow = true; return; }
     markers.push({sequence:markerSequence, kind, ...(turn === undefined ? {} : {turn}),
       ...(operation === undefined ? {} : {operation}), ...(reason === undefined ? {} : {reason})});
+    try {
+      const time = timestamp();
+      if (markerTimes.length && time < markerTimes.at(-1)) markerTimeValid = false;
+      markerTimes.push(time);
+    } catch { markerTimeValid = false; markerTimes.push(null); }
   }
   function markerAnomaly(reason) { markerAnomalies++; marker('anomaly', markerTurn, undefined, reason); }
   const validPrivateId = id => typeof id === 'string' && Buffer.byteLength(id, 'utf8') > 0 && Buffer.byteLength(id, 'utf8') <= 256;
@@ -75,6 +82,12 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       completed:ended && valid && sessionValid && !markerSessionAmbiguous && !markerTurn && !markerTools.size && !markerAnomalies && !markerOverflow && markers.at(-1)?.kind === 'turn-end',
       observed_sequences:markerSequence, overflow:markerOverflow, anomaly_count:markerAnomalies,
       active_tools:markerTools.size, markers};
+  }
+  function markerTimingDocument() {
+    return {schema_version:1, source:'opencode-plugin-lifecycle-v1', clock:'CLOCK_MONOTONIC', ...evidence,
+      session_scope:'primary-session-only', timestamp_origin:'adapter-callback-observed', causal_ownership:'unproven',
+      quality:markerTimeValid && markerDocument().completed ? 'complete-callback-stream' : 'incomplete',
+      timestamps:markerTimes};
   }
   function markerTool(part) {
     const id = part?.id, status = part?.state?.status;
@@ -134,7 +147,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
     const timeline = sessionValid && sessions.size ? {schema_version:1, source, clock:'CLOCK_MONOTONIC', clock_domain:evidence.clock_domain,
       sessions:[...sessions.values()].map(s => ({id:s.id, parent:s.parent, completed:s.completed && !s.active,
         turns:s.id === 1 ? boundaries.turns : s.turns}))} : undefined;
-    writeFileSync(temporary, JSON.stringify({turn_boundaries:boundaries, semantic_operations:operations, semantic_markers:markerDocument(),
+    writeFileSync(temporary, JSON.stringify({turn_boundaries:boundaries, semantic_operations:operations, semantic_markers:markerDocument(), semantic_marker_timing:markerTimingDocument(),
       ...(timeline ? {session_timeline:timeline} : {})}), {mode:0o600});
     const fd = openSync(temporary, 'r');
     try { fsyncSync(fd); } finally { closeSync(fd); }

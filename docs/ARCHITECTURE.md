@@ -1,5 +1,16 @@
 # Architecture
 
+Pi and OpenCode can publish `agent-semantic-marker-timing.json` beside the
+existing `agent-semantic-markers.json`. Its version-one timestamps correspond
+positionally to marker sequence numbers and preserve the monotonic time
+observed by the adapter callback, together with the agent clock namespace
+evidence. The stream covers only the primary session; overlapping tool
+callbacks remain overlapping. Incomplete lifecycle, missing timestamps, or
+clock errors are labeled incomplete. It is not a kernel synchronization,
+cross-process identity, actual tool-execution boundary, or causal ownership
+proof. OpenCode delegated sessions are not included. Missing or invalid timing
+is optional and never invalidates the run or its existing turn evidence.
+
 Experimental supervisor captures use unique project-local quarantine directories,
 not normal attempt evidence. Until writer quiescence and promotion are proven,
 these files are not consumed by reports or attribution. Unconfirmed cleanup
