@@ -792,6 +792,7 @@ fn landlock_artifact_qualification(verification: Option<&Value>) -> Value {
         },
         "turn_clock_reconciled": verification.and_then(|value| value["turn_clock_reconciled"].as_bool()),
         "classification_complete": verification.and_then(|value| value["classification_complete"].as_bool()),
+        "lifecycle_reconciliation": verification.and_then(|value| value.get("lifecycle_reconciliation")).cloned().unwrap_or(Value::Null),
         "integrity_losses": verification.and_then(|value| value.get("integrity_losses")).cloned().unwrap_or(Value::Null),
         "observation_completeness": "unproven"
     })
@@ -1796,6 +1797,22 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                         "<p><strong>Raw capture integrity losses:</strong> {}. Retained observations are incomplete.</p>",
                         escape(&serde_json::to_string(&qualification["integrity_losses"]).unwrap_or_default())
                     ));
+                }
+                if row
+                    .collector_documents
+                    .get("landlock-raw-verification")
+                    .is_some_and(|verification| {
+                        matches!(
+                            verification["lifecycle_reconciliation"].as_str(),
+                            Some(
+                                "unavailable-identity-limit"
+                                    | "unavailable-recorded-loss"
+                                    | "unqualified-live-attach"
+                            )
+                        )
+                    })
+                {
+                    html.push_str("<p><strong>Landlock lifecycle reconciliation unavailable:</strong> retained events do not establish complete ancestry or task identity continuity.</p>");
                 }
                 match turn_document.and_then(|turns| landlock_turn_scope(turns, "landlock")) {
                     Some(LandlockTurnScope::Legacy) => html.push_str("<p><strong>Legacy phase-enriched evidence:</strong> recorded turn assignments can include startup or teardown outside raw logical turns. Shared temporal context does not establish causal ownership.</p>"),
