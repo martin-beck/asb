@@ -1813,6 +1813,9 @@ class GuestSnapshot:
         self.process = None
         self.log.close()
 
+    def interrupt(self):
+        self.abort()
+
     def close(self):
         if self.process is None:return
         process=self.process;self.process=None

@@ -140,7 +140,7 @@ def main(argv=None):
     sync_command = snapshot_sync_command(args.rsync)
     workspace=SnapshotWorkspace(root/'workspace.img',root/'filesystem',args.size,
                                 [args.mkfs],[args.btrfs],sync_command)
-    bound=[];server=None;worker=None;service=None
+    bound=[];server=None;worker=None;service=None;settled=False
     try:
         if args.replay_archive:
             mounted=workspace.prepare(args.target,args.extra_root,seed=False)
@@ -183,6 +183,7 @@ def main(argv=None):
         if not args.replay_archive:
             export_snapshot_streams(store,args.output,[args.btrfs],direct_send=args.direct_send)
         print('SAVED',flush=True)
+        settled=True
     finally:
         if server is not None:
             if service is not None:
@@ -196,7 +197,7 @@ def main(argv=None):
         try:
             for source,target in reversed(bound):
                 unmount_when_idle(target)
-                if args.apply_final:
+                if args.apply_final and settled:
                     subprocess.run(sync_command+['-aHAX','--inplace','--checksum','--delete',
                                     str(source)+'/',target+'/'],check=True,timeout=300)
         finally:
