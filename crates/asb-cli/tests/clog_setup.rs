@@ -30,6 +30,17 @@ fn clog(root: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[allow(unsafe_code)] // The returned pidfd is immediately owned and closed by this helper.
+fn probe_pidfd(pid: u32) -> std::io::Result<()> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+    Ok(())
+}
+
 #[test]
 fn preview_and_missing_consent_do_not_install() {
     let root = project();
@@ -170,17 +181,24 @@ fn unavailable_automatic_and_explicit_selection_never_start_workload_or_attach()
 
     let mut target = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
     let pid = target.id().to_string();
-    let attach = clog(&root, &["attach", "--output", "attached", &pid]);
-    assert!(!attach.status.success());
-    let error = String::from_utf8_lossy(&attach.stderr);
-    if error.contains("cannot open a process descriptor for PID") {
+    // Probe independently so a Clog regression cannot masquerade as an unsupported kernel.
+    if let Err(error) = probe_pidfd(target.id()) {
+        assert!(
+            matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::EINVAL)
+            ),
+            "pidfd probe failed unexpectedly: {error}"
+        );
         assert!(target.try_wait().unwrap().is_none());
-        assert!(!root.join("attached").exists());
         target.kill().unwrap();
         target.wait().unwrap();
         fs::remove_dir_all(root).unwrap();
         return;
     }
+    let attach = clog(&root, &["attach", "--output", "attached", &pid]);
+    assert!(!attach.status.success());
+    let error = String::from_utf8_lossy(&attach.stderr);
     assert!(
         error.contains("apparmor unavailable:") && error.contains("landlock unavailable:"),
         "{error}"
