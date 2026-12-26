@@ -42,6 +42,58 @@ const INSTALL_LOCK_FDS: &str = "ASB_GATE_INSTALL_LOCK_FDS";
 #[cfg(target_os = "linux")]
 pub(crate) const CONTROLLER_MARKER_FD: &str = "ASB_CONTROLLER_MARKER_FD";
 
+#[cfg(target_os = "linux")]
+pub(crate) fn marker_channel_environment(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<String> {
+    use std::os::fd::AsRawFd;
+    let fd = fd.as_raw_fd();
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(format!("{fd}:{}:{}", stat.st_dev, stat.st_ino))
+}
+
+#[cfg(target_os = "linux")]
+fn validated_marker_channel(value: &std::ffi::OsStr) -> Option<i32> {
+    let mut parts = value.to_str()?.split(':');
+    let fd = parts.next()?.parse::<i32>().ok()?;
+    let device = parts.next()?.parse::<u64>().ok()?;
+    let inode = parts.next()?.parse::<u64>().ok()?;
+    if fd < 3 || parts.next().is_some() {
+        return None;
+    }
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let mut socket_type = 0;
+    let mut socket_type_len = std::mem::size_of::<i32>() as libc::socklen_t;
+    let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut peer_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    if unsafe { libc::fstat(fd, &mut stat) } != 0
+        || stat.st_dev != device
+        || stat.st_ino != inode
+        || unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut socket_type as *mut i32).cast(),
+                &mut socket_type_len,
+            )
+        } != 0
+        || socket_type != libc::SOCK_STREAM
+        || unsafe {
+            libc::getpeername(
+                fd,
+                (&mut peer as *mut libc::sockaddr_storage).cast(),
+                &mut peer_len,
+            )
+        } != 0
+        || peer.ss_family != libc::AF_UNIX as libc::sa_family_t
+    {
+        return None;
+    }
+    Some(fd)
+}
+
 /// Transfer installation ownership to the guardian until descendant cleanup.
 #[cfg(target_os = "linux")]
 pub(crate) fn retain_install_locks(command: &mut Command, fds: &[i32]) -> io::Result<()> {
@@ -495,34 +547,11 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         }
         let mut marker_channel = None;
         if workload_cleanup && let Some(value) = std::env::var_os(CONTROLLER_MARKER_FD) {
-            let fd = value.to_string_lossy().parse::<i32>().unwrap_or(-1);
-            let mut socket_type = 0;
-            let mut socket_type_len = std::mem::size_of::<i32>() as libc::socklen_t;
-            let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-            let mut peer_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            if fd < 3
-                || unsafe {
-                    libc::getsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_TYPE,
-                        (&mut socket_type as *mut i32).cast(),
-                        &mut socket_type_len,
-                    )
-                } != 0
-                || socket_type != libc::SOCK_STREAM
-                || unsafe {
-                    libc::getpeername(
-                        fd,
-                        (&mut peer as *mut libc::sockaddr_storage).cast(),
-                        &mut peer_len,
-                    )
-                } != 0
-                || peer.ss_family != libc::AF_UNIX as libc::sa_family_t
-            {
-                command.env_remove(CONTROLLER_MARKER_FD);
-            } else {
+            if let Some(fd) = validated_marker_channel(&value) {
+                command.env(CONTROLLER_MARKER_FD, fd.to_string());
                 marker_channel = Some(fd);
+            } else {
+                command.env_remove(CONTROLLER_MARKER_FD);
             }
         }
         let trace_ready = trace

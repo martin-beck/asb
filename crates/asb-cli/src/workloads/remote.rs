@@ -82,6 +82,21 @@ fn retain_supervisor_owner(
 }
 
 #[cfg(target_os = "linux")]
+fn cancel_supervisor_start(
+    gate: &mut crate::process_gate::ManagedGate,
+    owner: std::sync::Arc<crate::output_lock::OutputLock>,
+) {
+    match gate.cancel_optional_start_until(Instant::now()) {
+        Some(Ok(_)) => (),
+        Some(Err(error)) => {
+            eprintln!("asb: optional supervisor cancellation unconfirmed: {error}");
+            retain_supervisor_owner(gate, owner);
+        }
+        None => retain_supervisor_owner(gate, owner),
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl SupervisorCollector {
     fn retain_owner(&mut self) {
         if let Some(owner) = self.owner.take() {
@@ -196,9 +211,7 @@ impl SupervisorCollector {
         let mut input = gate.take_stdin();
         let Some(mut stdout) = gate.take_stdout() else {
             drop(input.take());
-            if !matches!(gate.cancel_unadmitted_until(Instant::now()), Some(Ok(_))) {
-                retain_supervisor_owner(&mut gate, owner);
-            }
+            cancel_supervisor_start(&mut gate, owner);
             return Err("missing supervisor readiness stream".into());
         };
         if !matches!(
@@ -206,9 +219,7 @@ impl SupervisorCollector {
             Ok(true)
         ) {
             drop(input.take());
-            if !matches!(gate.cancel_unadmitted_until(Instant::now()), Some(Ok(_))) {
-                retain_supervisor_owner(&mut gate, owner);
-            }
+            cancel_supervisor_start(&mut gate, owner);
             return Err("supervisor guardian did not start before deadline".into());
         }
         if let (Some(channel), Some(marker)) = (marker_input.as_ref(), marker)
@@ -1580,7 +1591,7 @@ fn launch_inner(
     crate::project::apply_network_proxy(&mut command, project_root)
         .map_err(|error| error.to_string())?;
     #[cfg(target_os = "linux")]
-    let (marker_transport, marker_child) = optional_marker_transport(
+    let (mut marker_transport, mut marker_child) = optional_marker_transport(
         snapshot
             && context.native_snapshot_replay
             && std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER").as_deref()
@@ -1589,20 +1600,24 @@ fn launch_inner(
     );
     #[cfg(target_os = "linux")]
     if let Some(child) = marker_child.as_ref() {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::{AsFd, AsRawFd};
         use std::os::unix::process::CommandExt;
         let fd = child.as_raw_fd();
-        command.env(crate::process_gate::CONTROLLER_MARKER_FD, fd.to_string());
-        unsafe {
-            command.pre_exec(move || {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags >= 0 {
-                    // This is optional diagnostics. If inheritance fails, the
-                    // child sees a closed descriptor and continues without it.
-                    let _ = libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
-                }
-                Ok(())
-            });
+        if let Ok(identity) = crate::process_gate::marker_channel_environment(child.as_fd()) {
+            command.env(crate::process_gate::CONTROLLER_MARKER_FD, identity);
+            unsafe {
+                command.pre_exec(move || {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        // Failed optional inheritance is detected by the guardian.
+                        let _ = libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                    }
+                    Ok(())
+                });
+            }
+        } else {
+            marker_transport = None;
+            marker_child = None;
         }
     }
     let mut controller = Controller::spawn(&mut command)?;
@@ -2908,7 +2923,10 @@ mod tests {
         command.arg("-u").arg(&target).arg(&marker);
         let (parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
         let fd = child.as_raw_fd();
-        command.env(crate::process_gate::CONTROLLER_MARKER_FD, fd.to_string());
+        command.env(
+            crate::process_gate::CONTROLLER_MARKER_FD,
+            crate::process_gate::marker_channel_environment(child.as_fd()).unwrap(),
+        );
         unsafe {
             command.pre_exec(move || {
                 let flags = libc::fcntl(fd, libc::F_GETFD);

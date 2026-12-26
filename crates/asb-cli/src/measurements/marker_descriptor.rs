@@ -107,6 +107,12 @@ fn send_with_deadline(
 
 fn wait(socket: BorrowedFd<'_>, events: i16, deadline: std::time::Instant) -> io::Result<()> {
     loop {
+        if crate::interruption::requested() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "marker descriptor handoff interrupted",
+            ));
+        }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             return Err(io::Error::new(
@@ -119,10 +125,7 @@ fn wait(socket: BorrowedFd<'_>, events: i16, deadline: std::time::Instant) -> io
             events,
             revents: 0,
         };
-        let millis = remaining
-            .as_millis()
-            .saturating_add(1)
-            .min(i32::MAX as u128) as i32;
+        let millis = remaining.as_millis().saturating_add(1).min(50) as i32;
         let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
         if result > 0 {
             return Ok(());
@@ -149,34 +152,7 @@ pub(crate) fn receive_until(
     socket: BorrowedFd<'_>,
     deadline: std::time::Instant,
 ) -> io::Result<OwnedFd> {
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "marker descriptor handoff timed out",
-            ));
-        }
-        let mut pollfd = libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let millis = remaining
-            .as_millis()
-            .saturating_add(1)
-            .min(i32::MAX as u128) as i32;
-        let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
-        if result > 0 {
-            break;
-        }
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
+    wait(socket, libc::POLLIN, deadline)?;
     let mut byte = 0u8;
     let mut iov = libc::iovec {
         iov_base: (&mut byte as *mut u8).cast(),
@@ -363,6 +339,41 @@ mod tests {
             .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn blocked_marker_io_observes_interruption() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+        for sending in [false, true] {
+            let (sender, receiver) = UnixStream::pair().unwrap();
+            if sending {
+                sender.set_nonblocking(true).unwrap();
+                let mut stream = &sender;
+                while stream.write(&[0; 4096]).is_ok() {}
+            }
+            let flag = Arc::new(AtomicBool::new(false));
+            crate::interruption::request_from_for_test(Arc::clone(&flag));
+            let trigger = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                flag.store(true, Ordering::Release);
+            });
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(5);
+            let error = if sending {
+                let file = std::fs::File::open("/dev/null").unwrap();
+                send_with_deadline(sender.as_fd(), file.as_fd(), deadline).unwrap_err()
+            } else {
+                receive_until(receiver.as_fd(), deadline).unwrap_err()
+            };
+            crate::interruption::clear_for_test();
+            trigger.join().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
     }
 
     #[test]

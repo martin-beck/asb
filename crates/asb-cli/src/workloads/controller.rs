@@ -439,7 +439,10 @@ print(json.dumps(dict(event='closed',cleanup='removed')),flush=True)
         command.args(["-u", "-c", script]);
         let (parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
         let fd = child.as_raw_fd();
-        command.env(crate::process_gate::CONTROLLER_MARKER_FD, fd.to_string());
+        command.env(
+            crate::process_gate::CONTROLLER_MARKER_FD,
+            crate::process_gate::marker_channel_environment(child.as_fd()).unwrap(),
+        );
         unsafe {
             command.pre_exec(move || {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
