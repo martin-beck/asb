@@ -20,6 +20,31 @@ for (const agent of ['pi', 'opencode']) {
   assert.deepEqual(result.entries, [{ordinal:0,digest:hmac(agent === 'pi' ? 'first|item' : 'first')},{ordinal:1,digest:hmac('second')}]);
   assert(!JSON.stringify(result).includes(key));
   assert(!JSON.stringify(result).includes('first'));
+  const sequenced = createReplayObserver(agent, key, 'exact');
+  const sequencedEvents = [
+    {ordinal:0, request:{tool:'zero'}, outcome:{ok:true,value:0}, snapshot_sequence:3},
+    {ordinal:1, request:{tool:'one'}, outcome:{ok:true,value:1}, snapshot_sequence:2},
+  ];
+  const calls = [];
+  const sequencedSession = new ReplaySession(sequencedEvents, async event => {
+    calls.push(event.ordinal);
+    return event.snapshot_sequence;
+  });
+  const zero = sequencedSession.reserve(sequencedEvents[0].request, sequenced.capture(message('zero')));
+  const one = sequencedSession.reserve(sequencedEvents[1].request, sequenced.capture(message('one')));
+  assert.deepEqual(await Promise.all([zero.release(), one.release()]), [0,1]);
+  sequencedSession.finish();
+  assert.deepEqual(calls, [1,0]);
+  assert.deepEqual(sequenced.finish(2).entries.map(({ordinal, snapshot_sequence}) => ({ordinal,snapshot_sequence})), [
+    {ordinal:0,snapshot_sequence:3}, {ordinal:1,snapshot_sequence:2},
+  ]);
+  const invalid = createReplayObserver(agent, key, 'exact');
+  const invalidAssignment = invalid.capture(message('invalid'));
+  invalidAssignment(0);
+  invalidAssignment.applied(1, 2);
+  invalidAssignment.applied(0, 1);
+  invalidAssignment.applied(0, Number.MAX_SAFE_INTEGER + 1);
+  assert.equal(invalid.finish(1).entries[0].snapshot_sequence, undefined);
   const missing = createReplayObserver(agent, key, 'exact');
   missing.capture(message(undefined))(0);
   assert.equal(missing.finish(1).entries[0].digest, null);
@@ -38,12 +63,17 @@ const distinct = createReplayObserver('pi', key, 'responses');
 distinct.capture({request:{call_id:'same|first'}})(0);
 distinct.capture({request:{call_id:'same|second'}})(1);
 assert.notEqual(distinct.finish(2).entries[0].digest, distinct.finish(2).entries[1].digest);
-for (const count of [0,64,65,2048]) {
+for (const count of [0,64,65,2048,MAX_REPLAY_OBSERVATIONS]) {
   const observer = createReplayObserver('pi', key, 'exact');
-  for (let i=0;i<count;i++) observer.capture({request:{call_id:`item-${i}`}})(i);
+  for (let i=0;i<count;i++) {
+    const assignment = observer.capture({request:{call_id:`item-${i}`}});
+    assignment(i);
+    assignment.applied(i, Number.MAX_SAFE_INTEGER);
+  }
   const frames = replayObservationFrames(observer.finish(count));
   assert.equal(frames.length, Math.ceil(count / 64) + 1);
-  assert(frames.every(frame => frame.length <= 8192));
+  assert(frames.every(frame => frame.length <= 16 * 1024));
+  assert(frames.reduce((sum, frame) => sum + frame.length, 0) <= MAX_REPLAY_OBSERVATION_BYTES);
   const end = JSON.parse(frames.at(-1));
   assert.equal(end.kind,'end');
   assert.equal(end.pages,frames.length - 1);

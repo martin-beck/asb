@@ -383,6 +383,15 @@ collectors, or establish that a normal agent turn owns all observed activity.
 The synthetic probe does not cover entry/exit hook pairs or asynchronous
 descendants. Its result is not production attribution evidence.
 
+For native replay, Pi and OpenCode can also retain an optional
+`broker_observed_snapshot_sequence` beside a uniquely matched semantic
+operation. This value is the snapshot socket response observed by the broker;
+it is not authenticated supervisor evidence and does not establish process
+ownership, event ordering, or turn causality. Missing, invalid, or ambiguous
+observations provide no association. A future join must independently verify
+the supervisor witness, task generation, capture completeness, and operation
+boundaries before attributing any collector event.
+
 The separate opt-in `epoch_pair_probe.bpf.c` and `epoch_pair_test.c` fixture
 attaches one real Landlock `hook_file_open` entry/exit pair in a disposable
 guest. It observes same-generation and unknown-generation real calls, uses a
