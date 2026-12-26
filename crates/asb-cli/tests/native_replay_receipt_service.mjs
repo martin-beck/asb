@@ -23,7 +23,8 @@ try {
   const callId=i=>count === 1 ? 'private-call' : `private-call-${i}`;
   writeFileSync(sidecar,encodeSidecar(Array.from({length:count},(_,i)=>({ordinal:i,request:request(i),outcome:{ok:true,value:'value'}})),digest('bundle'),digest('archive'),agent));
   let sequence=2;
-  const server=createServer(client=>client.once('data',()=>client.end(`${sequence++}\n`)));
+  const duplicateSequence=process.env.ASB_RECEIPT_DUPLICATE_SEQUENCE === '1';
+  const server=createServer(client=>client.once('data',()=>client.end(`${duplicateSequence ? 2 : sequence++}\n`)));
   await new Promise(resolve=>server.listen(marker,resolve));
   const fd=Number(process.env.ASB_NATIVE_REPLAY_OBSERVATION_FD);
   const child=spawn(process.execPath,[service,socket,program,sidecar,archive,marker],{stdio:['pipe','pipe','inherit',fd],env:{...process.env,ASB_NATIVE_REPLAY_OBSERVATION_FD:'3'}});

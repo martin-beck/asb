@@ -163,14 +163,22 @@ fn native_replay_broker_guest_controller_report_paging_integration() {
         ("pi", "pi-extension-turn-end-v1"),
         ("opencode", "opencode-step-finish-v1"),
     ] {
-        for case in ["valid", "mismatch", "partial"] {
+        for case in ["valid", "mismatch", "partial", "duplicate_sequence"] {
             let fixture = Fixture::new();
             let manifest = fixture.seed("", 1);
             let mut command = Command::new("node");
             command
                 .arg(project.join("tests/native_replay_receipt_service.mjs"))
                 .env("ASB_NATIVE_TOOL_AGENT", agent)
-                .env("ASB_RECEIPT_FIXTURE_COUNT", "70");
+                .env("ASB_RECEIPT_FIXTURE_COUNT", "70")
+                .env(
+                    "ASB_RECEIPT_DUPLICATE_SEQUENCE",
+                    if case == "duplicate_sequence" {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                );
             let mut service = AuxiliaryPlan::new(command)
                 .observe_replay(&"2a".repeat(32), "exact")
                 .start_with_diagnostic(Path::new("/dev/null"))
@@ -278,7 +286,14 @@ fn native_replay_broker_guest_controller_report_paging_integration() {
                 &fs::read(measurements.join("operation-events.json")).unwrap(),
             )
             .unwrap();
-            if case != "partial" {
+            if case == "duplicate_sequence" {
+                assert!(
+                    published
+                        .get("native_replay_snapshot_sequences_v1")
+                        .is_none()
+                );
+                assert!(published.get("native_replay_observation_pages").is_some());
+            } else if case != "partial" {
                 let observations = published["native_replay_snapshot_sequences_v1"]["observations"]
                     .as_array()
                     .unwrap();

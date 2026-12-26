@@ -2247,6 +2247,11 @@ fn attach_paged_replay_identity_with(
                 .map(|sequence| serde_json::json!({"ordinal": item.ordinal, "sequence": sequence}))
         })
         .collect::<Vec<_>>();
+    let mut seen_sequences = std::collections::BTreeSet::new();
+    let sequences_unique = identity.assigned.iter().all(|item| {
+        item.broker_observed_snapshot_sequence
+            .is_none_or(|sequence| seen_sequences.insert(sequence))
+    });
     let mut legacy_identity = identity.clone();
     for assignment in &mut legacy_identity.assigned {
         assignment.broker_observed_snapshot_sequence = None;
@@ -2358,7 +2363,7 @@ fn attach_paged_replay_identity_with(
         );
         return None;
     }
-    if !sequences.is_empty() {
+    if sequences_unique && !sequences.is_empty() {
         document.as_object_mut()?.insert(
             "native_replay_snapshot_sequences_v1".into(),
             serde_json::json!({"schema_version": 1, "observations": sequences}),
