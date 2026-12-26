@@ -127,8 +127,88 @@ pub(crate) struct StandaloneRemediation {
     pub action: Option<StandaloneSetupAction>,
     /// Advisory commands are displayed only; setup never executes them.
     pub advice: Vec<StandaloneAdvice>,
+    /// Optional host-specific observation; it is not proof of running-kernel state.
+    pub observation: Option<String>,
     pub requires_privilege: bool,
     pub persistent: bool,
+}
+
+pub(crate) fn lsm_config_observation_for_failure(
+    result: &Result<(), String>,
+    symbol: &str,
+) -> Option<String> {
+    if result.is_ok() {
+        return None;
+    }
+    lsm_config_observation(running_kernel_config().as_deref().map(Path::new), symbol)
+}
+
+fn lsm_config_observation(path: Option<&Path>, symbol: &str) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let path = path?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut config = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut config).ok()?;
+    if config.len() as u64 > LIMIT {
+        return None;
+    }
+    let config = std::str::from_utf8(&config).ok()?;
+    let path = path.to_string_lossy();
+    let state = kernel_config_state(config, symbol);
+    Some(match state {
+        KernelConfigState::BuiltIn => format!(
+            "{path} reports {symbol}=y; the running kernel's configuration is not independently verified. If the LSM is inactive, inspect boot selection and policy before any change; a reboot may be required."
+        ),
+        KernelConfigState::Disabled => format!(
+            "{path} explicitly reports {symbol} disabled; the running kernel's configuration is not independently verified. If confirmed, use a kernel built with this option; installing or booting another kernel may require administrator approval and a reboot."
+        ),
+        KernelConfigState::Unknown => format!(
+            "{path} does not give one unambiguous built-in or disabled value for {symbol}; kernel support remains unknown."
+        ),
+    })
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum KernelConfigState {
+    BuiltIn,
+    Disabled,
+    Unknown,
+}
+
+fn kernel_config_state(config: &str, symbol: &str) -> KernelConfigState {
+    let enabled = format!("{symbol}=y");
+    let disabled = format!("# {symbol} is not set");
+    let assignment = format!("{symbol}=");
+    let mut state = None;
+    for line in config.lines() {
+        let next = if line == enabled {
+            Some(KernelConfigState::BuiltIn)
+        } else if line == disabled {
+            Some(KernelConfigState::Disabled)
+        } else if line.starts_with(&assignment) {
+            Some(KernelConfigState::Unknown)
+        } else {
+            None
+        };
+        if let Some(next) = next {
+            if state.is_some() {
+                return KernelConfigState::Unknown;
+            }
+            state = Some(next);
+        }
+    }
+    state.unwrap_or(KernelConfigState::Unknown)
 }
 
 pub(crate) struct StandaloneAdvice {
@@ -1187,6 +1267,74 @@ mod tests {
             assert!(error.contains(&format!("kernel built with {name} support")));
             assert!(error.contains(&format!("enable the {name} LSM")));
         }
+    }
+
+    #[test]
+    fn kernel_config_observation_requires_an_unambiguous_exact_option() {
+        let symbol = "CONFIG_SECURITY_LANDLOCK";
+        for (contents, expected) in [
+            ("CONFIG_SECURITY_LANDLOCK=y\n", KernelConfigState::BuiltIn),
+            (
+                "# CONFIG_SECURITY_LANDLOCK is not set\n",
+                KernelConfigState::Disabled,
+            ),
+            ("CONFIG_SECURITY_LANDLOCK=m\n", KernelConfigState::Unknown),
+            (
+                "CONFIG_SECURITY_LANDLOCK_EXTRA=y\n",
+                KernelConfigState::Unknown,
+            ),
+            (
+                "CONFIG_SECURITY_LANDLOCK=y\n# CONFIG_SECURITY_LANDLOCK is not set\n",
+                KernelConfigState::Unknown,
+            ),
+            (
+                "CONFIG_SECURITY_LANDLOCK=y\nCONFIG_SECURITY_LANDLOCK=y\n",
+                KernelConfigState::Unknown,
+            ),
+            ("", KernelConfigState::Unknown),
+        ] {
+            assert_eq!(
+                kernel_config_state(contents, symbol),
+                expected,
+                "{contents}"
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_config_observation_is_bounded_and_qualified() {
+        let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("config");
+        assert!(lsm_config_observation(Some(&path), "CONFIG_SECURITY_APPARMOR").is_none());
+        for symbol in ["CONFIG_SECURITY_APPARMOR", "CONFIG_SECURITY_LANDLOCK"] {
+            std::fs::write(&path, format!("# {symbol} is not set\n")).unwrap();
+            let observation = lsm_config_observation(Some(&path), symbol).unwrap();
+            assert!(observation.contains("explicitly reports"));
+            assert!(observation.contains("not independently verified"));
+            std::fs::write(&path, format!("{symbol}=y\n")).unwrap();
+            assert!(
+                lsm_config_observation(Some(&path), symbol)
+                    .unwrap()
+                    .contains(&format!("{symbol}=y"))
+            );
+        }
+        std::fs::write(&path, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+        assert!(lsm_config_observation(Some(&path), "CONFIG_SECURITY_LANDLOCK").is_none());
+        assert!(lsm_config_observation_for_failure(&Ok(()), "CONFIG_SECURITY_LANDLOCK").is_none());
+        #[cfg(unix)]
+        {
+            let fifo = root.join("fifo");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(lsm_config_observation(Some(&fifo), "CONFIG_SECURITY_LANDLOCK").is_none());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

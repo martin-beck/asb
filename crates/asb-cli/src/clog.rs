@@ -358,6 +358,8 @@ struct FeatureCheck {
 #[derive(serde::Serialize)]
 struct RemediationCheck {
     description: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation: Option<String>,
     command: Option<Vec<&'static str>>,
     working_directory: Option<PathBuf>,
     requires_privilege: bool,
@@ -374,6 +376,14 @@ struct AdviceCheck {
     command: Vec<String>,
     requires_privilege: bool,
     persistent: bool,
+}
+
+impl RemediationCheck {
+    fn observation_text(&self) -> Option<String> {
+        self.observation
+            .as_ref()
+            .map(|value| value.replace('\n', " "))
+    }
 }
 
 fn readiness_state(
@@ -457,6 +467,7 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                     let remediation = if reason.is_some() {
                         feature.remediation.map(|action| RemediationCheck {
                             description: action.description,
+                            observation: action.observation,
                             working_directory: action.action.and(project_check.root.clone()),
                             command: action.action.map(|action| action.command()),
                             requires_privilege: action.requires_privilege,
@@ -600,6 +611,9 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
             );
             if let Some(action) = &feature.remediation {
                 println!("  {}", action.description);
+                if let Some(observation) = action.observation_text() {
+                    println!("  {observation}");
+                }
                 if setup && let Some(command) = &action.command {
                     if let Some(root) = &action.working_directory {
                         println!("  In project {}: {}", root.display(), command.join(" "));
@@ -2201,6 +2215,7 @@ mod tests {
         };
         let remediation = RemediationCheck {
             description: "administrator review required",
+            observation: Some("kernel config observation".into()),
             command: None,
             working_directory: None,
             requires_privilege: true,
@@ -2209,6 +2224,11 @@ mod tests {
             action: None,
         };
         let value = serde_json::to_value(&remediation).unwrap();
+        assert_eq!(value["observation"], "kernel config observation");
+        assert_eq!(
+            remediation.observation_text().as_deref(),
+            Some("kernel config observation")
+        );
         assert_eq!(
             value["advice"][0]["command"],
             json!(["cat", "/proc/cmdline"])

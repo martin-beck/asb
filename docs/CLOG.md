@@ -51,6 +51,12 @@ read-only inspection commands, including the running kernel's configuration
 file when it is present. These commands are advisory and are never run by
 `setup --apply`; boot settings and security-module activation require an
 administrator to assess the existing policy and reboot when necessary.
+For an inactive LSM, a readable `/boot/config-<running-release>` is also
+inspected for its exact kernel option. The file is not independently verified
+against the running kernel; missing, unsupported or conflicting values remain
+unknown. A disabled option points to a different kernel, while a built-in
+option may need boot selection changes. Neither observation proves a working
+collector or justifies automatically changing the host's security policy.
 In JSON, remediation-level privilege and persistence flags describe the host
 change; each advisory command has its own effect flags.
 An explicit `--project-dir` must name the project root; without it, Clog finds
