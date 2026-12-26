@@ -55,6 +55,7 @@ print('DONE '+str(pid),flush=True)
 sys.stdin.readline()
 """], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     collector = None
+    outsider = None
     try:
         if line_until(target.stdout, 10) != b"WAITING\n":
             raise RuntimeError("target did not reach pre-handler barrier")
@@ -68,17 +69,22 @@ sys.stdin.readline()
                      "start_time_ticks": ticks, "collectors": ["apparmor", "landlock"],
                      "scope": "live-attach-unqualified"}:
             raise RuntimeError(f"unexpected collector readiness: {ready}")
+        outsider = subprocess.Popen([sys.executable, "-u", "-c", """
+import os,sys
+f=os.open('/etc/passwd',os.O_RDONLY); os.close(f)
+print('WAITING',flush=True)
+sys.stdin.readline()
+"""], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        outsider_pid = outsider.pid
+        if line_until(outsider.stdout, 10) != b"WAITING\n":
+            raise RuntimeError("unrelated process failed to reach its barrier")
         target.stdin.write(b"go\n"); target.stdin.flush()
         done = line_until(target.stdout, 30).decode("ascii").strip().split()
         if len(done) != 2 or done[0] != "DONE" or not done[1].isdigit():
             raise RuntimeError("post-readiness workload failed")
         child_pid = int(done[1])
-        outsider = subprocess.Popen([sys.executable, "-c",
-            "import os; f=os.open('/etc/passwd',os.O_RDONLY); os.close(f)"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        outsider_pid = outsider.pid
-        if outsider.wait(timeout=10) != 0:
-            raise RuntimeError("unrelated process failed")
+        if child_pid == outsider_pid or outsider.poll() is not None:
+            raise RuntimeError("unrelated process identity was not held live")
         collector.stdin.close()
         if collector.wait(timeout=360) != 0:
             raise RuntimeError("collector did not settle successfully")
@@ -116,6 +122,11 @@ sys.stdin.readline()
             try: collector.wait(timeout=360)
             except subprocess.TimeoutExpired:
                 collector.kill(); collector.wait()
+        if outsider is not None and outsider.poll() is None:
+            outsider.stdin.close()
+            try: outsider.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                outsider.kill(); outsider.wait()
         if target.poll() is None:
             target.stdin.close()
             try: target.wait(timeout=10)
