@@ -1190,8 +1190,257 @@ pub(crate) struct State {
     pub operations: Vec<SemanticOperation>,
     pub semantic_markers: Option<SemanticMarkers>,
     pub semantic_marker_timing: Option<SemanticMarkerTiming>,
+    pub delegated_callbacks: Option<DelegatedCallbacks>,
     pub proxy_call_key: Option<[u8; 32]>,
     pub replay_observation: Option<NativeReplayIdentity>,
+}
+
+/// Adapter-observed child session callbacks, without kernel causal ownership.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DelegatedCallbacks {
+    schema_version: u8,
+    source: String,
+    clock: String,
+    clock_domain: String,
+    kernel_monotonic_offset_seconds: i64,
+    kernel_monotonic_offset_nanos: u32,
+    kernel_monotonic_boot_domain: String,
+    timestamp_origin: String,
+    causal_ownership: String,
+    quality: String,
+    observed_sequences: u64,
+    overflow: bool,
+    events: Vec<DelegatedEvent>,
+    bindings: Vec<DelegatedBinding>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DelegatedEvent {
+    sequence: u64,
+    session: u64,
+    turn: u64,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
+    timestamp_ns: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DelegatedBinding {
+    session: u64,
+    turn: u64,
+    operation: String,
+    semantic_operation: String,
+}
+
+impl DelegatedCallbacks {
+    fn valid(&self, boundaries: &Boundaries, sessions: &SessionTimeline) -> bool {
+        if self.schema_version != 1
+            || self.source != "opencode-plugin-child-callback-v1"
+            || self.clock != boundaries.clock
+            || self.clock_domain != boundaries.clock_domain
+            || Some(self.kernel_monotonic_offset_seconds)
+                != boundaries.kernel_monotonic_offset_seconds
+            || Some(self.kernel_monotonic_offset_nanos) != boundaries.kernel_monotonic_offset_nanos
+            || Some(&self.kernel_monotonic_boot_domain)
+                != boundaries.kernel_monotonic_boot_domain.as_ref()
+            || self.timestamp_origin != "adapter-callback-observed"
+            || self.causal_ownership != "unproven"
+            || !matches!(self.quality.as_str(), "observed" | "incomplete")
+            || self.events.len() > 4096
+            || self.bindings.len() > 2048
+            || self.observed_sequences < self.events.len() as u64
+            || (self.observed_sequences > self.events.len() as u64 && !self.overflow)
+            || (self.quality == "observed" && self.overflow)
+            || (self.quality == "observed"
+                && sessions.sessions.iter().skip(1).any(|s| !s.completed))
+            || sessions.validate(boundaries).is_err()
+        {
+            return false;
+        }
+        // Even incomplete evidence must be a consistent prefix. A truncated
+        // stream may leave turns or tools open, but cannot reverse or reuse IDs.
+        let mut active_turns = std::collections::BTreeMap::new();
+        let mut next_turns = std::collections::BTreeMap::new();
+        let mut observed_turns = std::collections::BTreeSet::new();
+        let mut active_tools = std::collections::BTreeMap::new();
+        let mut started_tools = std::collections::BTreeSet::new();
+        let mut completed_tools = std::collections::BTreeSet::new();
+        for event in &self.events {
+            match event.kind.as_str() {
+                "turn-start"
+                    if event.turn == *next_turns.get(&event.session).unwrap_or(&1)
+                        && observed_turns.insert((event.session, event.turn))
+                        && active_turns.insert(event.session, event.turn).is_none() => {}
+                "turn-end"
+                    if active_turns.remove(&event.session) == Some(event.turn)
+                        && !active_tools
+                            .values()
+                            .any(|(session, _)| *session == event.session) =>
+                {
+                    let Some(next) = event.turn.checked_add(1) else {
+                        return false;
+                    };
+                    next_turns.insert(event.session, next);
+                }
+                "tool-start"
+                    if active_turns.get(&event.session) == Some(&event.turn)
+                        && event.operation.as_ref().is_some_and(|id| {
+                            started_tools.insert(id.clone())
+                                && active_tools
+                                    .insert(id.clone(), (event.session, event.turn))
+                                    .is_none()
+                        }) => {}
+                "tool-end"
+                    if active_turns.get(&event.session) == Some(&event.turn)
+                        && event.operation.as_ref().is_some_and(|id| {
+                            active_tools.remove(id) == Some((event.session, event.turn))
+                                && completed_tools.insert(id.clone())
+                        }) => {}
+                _ => return false,
+            }
+        }
+        if self.quality == "observed"
+            && (!active_turns.is_empty()
+                || !active_tools.is_empty()
+                || completed_tools.len() != self.bindings.len()
+                || sessions.sessions.iter().skip(1).any(|session| {
+                    session
+                        .turns
+                        .iter()
+                        .any(|turn| !observed_turns.contains(&(session.id, turn.index)))
+                }))
+        {
+            return false;
+        }
+        // A missing active turn is permitted only as an incomplete callback
+        // prefix with a unique, ordered turn start and no completed turn end.
+        let mut active_prefixes = std::collections::BTreeSet::new();
+        for event in &self.events {
+            let Some(session) = sessions
+                .sessions
+                .iter()
+                .find(|session| session.id == event.session)
+            else {
+                return false;
+            };
+            if event.turn > session.turns.len() as u64 {
+                if event.kind == "turn-start" {
+                    if !active_prefixes.insert((event.session, event.turn)) {
+                        return false;
+                    }
+                } else if !active_prefixes.contains(&(event.session, event.turn)) {
+                    return false;
+                }
+                if event
+                    .timestamp_ns
+                    .is_some_and(|time| session.turns.last().is_some_and(|turn| time < turn.end_ns))
+                {
+                    return false;
+                }
+            }
+        }
+        // A claimed observed stream cannot be reconstructed if timestamps or
+        // callback pairs are absent. Partial streams stay explicitly partial.
+        let mut previous = 0;
+        for (index, event) in self.events.iter().enumerate() {
+            if event.sequence != index as u64 + 1
+                || event.session < 2
+                || !sessions.sessions.iter().any(|session| {
+                    if session.id != event.session || event.turn == 0 {
+                        return false;
+                    }
+                    let Some(turn) = usize::try_from(event.turn - 1)
+                        .ok()
+                        .and_then(|index| session.turns.get(index))
+                    else {
+                        return self.quality == "incomplete"
+                            && !session.completed
+                            && event.turn == session.turns.len() as u64 + 1
+                            && event.kind != "turn-end";
+                    };
+                    event
+                        .timestamp_ns
+                        .is_none_or(|time| match event.kind.as_str() {
+                            // The observer takes its callback timestamp after sampling the
+                            // corresponding turn boundary.
+                            "turn-start" => time >= turn.start_ns && time <= turn.end_ns,
+                            "turn-end" => time >= turn.end_ns,
+                            _ => time >= turn.start_ns && time <= turn.end_ns,
+                        })
+                })
+                || (event.kind == "turn-end"
+                    && sessions.sessions.iter().any(|session| {
+                        session.id == event.session
+                            && usize::try_from(event.turn)
+                                .ok()
+                                .and_then(|index| session.turns.get(index))
+                                .is_some_and(|next| {
+                                    event.timestamp_ns.is_some_and(|time| time > next.start_ns)
+                                })
+                    }))
+                || !matches!(
+                    event.kind.as_str(),
+                    "turn-start" | "turn-end" | "tool-start" | "tool-end"
+                )
+                || matches!(event.kind.as_str(), "tool-start" | "tool-end")
+                    != event.operation.is_some()
+            {
+                return false;
+            }
+            if let Some(operation) = &event.operation
+                && !operation
+                    .strip_prefix("child-tool-")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n > 0 && operation == &format!("child-tool-{n}"))
+            {
+                return false;
+            }
+            match event.timestamp_ns {
+                Some(time) if time > 0 && time <= 9_007_199_254_740_991 && time >= previous => {
+                    previous = time
+                }
+                None if self.quality == "incomplete" => {}
+                _ => return false,
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut seen_semantic = std::collections::BTreeSet::new();
+        for binding in &self.bindings {
+            let mut matching = self
+                .events
+                .iter()
+                .filter(|event| event.operation.as_ref() == Some(&binding.operation));
+            let start = matching.next();
+            let end = matching.next();
+            if !seen.insert(&binding.operation)
+                || !seen_semantic.insert(&binding.semantic_operation)
+                || !matches!((start, end), (Some(start), Some(end)) if start.kind == "tool-start" && end.kind == "tool-end" && start.session == binding.session && end.session == binding.session && start.turn == binding.turn && end.turn == binding.turn)
+                || matching.next().is_some()
+                || !binding
+                    .semantic_operation
+                    .strip_prefix(&format!(
+                        "session-{}-turn-{}-tool-",
+                        binding.session, binding.turn
+                    ))
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| {
+                        n > 0
+                            && binding.semantic_operation
+                                == format!(
+                                    "session-{}-turn-{}-tool-{n}",
+                                    binding.session, binding.turn
+                                )
+                    })
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1944,6 +2193,7 @@ pub(crate) fn publish(
     let semantic_operations = state.operations.clone();
     let semantic_markers = state.semantic_markers.clone();
     let semantic_marker_timing = state.semantic_marker_timing.clone();
+    let delegated_callbacks = state.delegated_callbacks.clone();
     let proxy_call_key = state.proxy_call_key;
     let replay_observation = state.replay_observation.clone();
     drop(state);
@@ -1992,6 +2242,25 @@ pub(crate) fn publish(
     };
     if timing_result.is_err() {
         eprintln!("ASB: optional semantic marker timing could not be published");
+    }
+    let delegated = delegated_callbacks.as_ref().filter(|callbacks| {
+        raw_boundaries
+            .as_ref()
+            .zip(sessions.as_ref())
+            .is_some_and(|(boundaries, sessions)| callbacks.valid(boundaries, sessions))
+    });
+    let delegated_path = session.dir.join("agent-delegated-callbacks.json");
+    let delegated_result = if let Some(delegated) = delegated {
+        super::write_json(&delegated_path, delegated)
+    } else {
+        super::write_json(
+            &delegated_path,
+            &serde_json::json!({"schema_version":1,"status":"unavailable",
+            "reason":"delegated callback evidence is absent or inconsistent with the session timeline"}),
+        )
+    };
+    if delegated_result.is_err() {
+        eprintln!("ASB: optional delegated callback evidence could not be published");
     }
     let Some(raw_boundaries) = raw_boundaries else {
         super::write_json(
@@ -4131,6 +4400,294 @@ mod tests {
         assert_eq!(actual["timestamps"], serde_json::json!([9, 19, 21, 29]));
         assert_eq!(actual["causal_ownership"], "unproven");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delegated_callbacks_require_matching_session_clock_and_valid_bindings() {
+        use super::*;
+        let mut root = boundaries();
+        root.kernel_monotonic_offset_seconds = Some(0);
+        root.kernel_monotonic_offset_nanos = Some(0);
+        root.kernel_monotonic_boot_domain = Some("b".repeat(64));
+        let sessions: SessionTimeline = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"source":"opencode-step-finish-v1","clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "sessions":[{"id":1,"parent":null,"completed":true,"turns":root.turns},
+                {"id":2,"parent":1,"completed":true,"turns":[{"index":1,"start_ns":12,"end_ns":18}]}]
+        })).unwrap();
+        let value = serde_json::json!({"schema_version":1,"source":"opencode-plugin-child-callback-v1",
+            "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"kernel_monotonic_offset_seconds":0,
+            "kernel_monotonic_offset_nanos":0,"kernel_monotonic_boot_domain":"b".repeat(64),
+            "timestamp_origin":"adapter-callback-observed","causal_ownership":"unproven","quality":"observed",
+            "observed_sequences":4,"overflow":false,"events":[
+                {"sequence":1,"session":2,"turn":1,"kind":"turn-start","timestamp_ns":12},
+                {"sequence":2,"session":2,"turn":1,"kind":"tool-start","operation":"child-tool-1","timestamp_ns":13},
+                {"sequence":3,"session":2,"turn":1,"kind":"tool-end","operation":"child-tool-1","timestamp_ns":16},
+                {"sequence":4,"session":2,"turn":1,"kind":"turn-end","timestamp_ns":18}],
+            "bindings":[{"session":2,"turn":1,"operation":"child-tool-1","semantic_operation":"session-2-turn-1-tool-1"}]});
+        let callbacks: DelegatedCallbacks = serde_json::from_value(value.clone()).unwrap();
+        assert!(callbacks.valid(&root, &sessions));
+        let mut timestamp_missing = value.clone();
+        timestamp_missing["events"][1]["timestamp_ns"] = serde_json::Value::Null;
+        assert!(
+            !serde_json::from_value::<DelegatedCallbacks>(timestamp_missing.clone())
+                .unwrap()
+                .valid(&root, &sessions)
+        );
+        timestamp_missing["quality"] = "incomplete".into();
+        assert!(
+            serde_json::from_value::<DelegatedCallbacks>(timestamp_missing)
+                .unwrap()
+                .valid(&root, &sessions)
+        );
+        let mut overflow = value.clone();
+        overflow["quality"] = "incomplete".into();
+        overflow["overflow"] = true.into();
+        assert!(
+            serde_json::from_value::<DelegatedCallbacks>(overflow)
+                .unwrap()
+                .valid(&root, &sessions)
+        );
+        for duplicate_kind in ["reversed", "duplicate-start", "duplicate-end"] {
+            let mut invalid = value.clone();
+            invalid["quality"] = "incomplete".into();
+            match duplicate_kind {
+                "reversed" => {
+                    invalid["events"][1]["kind"] = "tool-end".into();
+                    invalid["events"][2]["kind"] = "tool-start".into();
+                }
+                "duplicate-start" => invalid["events"][2]["kind"] = "tool-start".into(),
+                _ => invalid["events"][1]["kind"] = "tool-end".into(),
+            }
+            assert!(
+                !serde_json::from_value::<DelegatedCallbacks>(invalid)
+                    .unwrap()
+                    .valid(&root, &sessions),
+                "{duplicate_kind}"
+            );
+        }
+        for case in [
+            "unbound-reversed",
+            "unbound-duplicate",
+            "end-before-start",
+            "reused-id",
+        ] {
+            let mut invalid = value.clone();
+            invalid["quality"] = "incomplete".into();
+            invalid["bindings"] = serde_json::json!([]);
+            match case {
+                "unbound-reversed" => {
+                    invalid["events"][1]["kind"] = "tool-end".into();
+                    invalid["events"][2]["kind"] = "tool-start".into();
+                }
+                "unbound-duplicate" => invalid["events"][2]["kind"] = "tool-start".into(),
+                "end-before-start" => {
+                    invalid["events"][0]["kind"] = "turn-end".into();
+                    invalid["events"][3]["kind"] = "turn-start".into();
+                }
+                _ => {
+                    let mut events = invalid["events"].as_array().unwrap().clone();
+                    events.insert(
+                        3,
+                        serde_json::json!({"sequence":4,"session":2,"turn":1,
+                        "kind":"tool-start","operation":"child-tool-1","timestamp_ns":17}),
+                    );
+                    events[4]["sequence"] = 5.into();
+                    invalid["events"] = events.into();
+                    invalid["observed_sequences"] = 5.into();
+                }
+            }
+            assert!(
+                !serde_json::from_value::<DelegatedCallbacks>(invalid)
+                    .unwrap()
+                    .valid(&root, &sessions),
+                "{case}"
+            );
+        }
+        let mut oversized_turn = value.clone();
+        oversized_turn["quality"] = "incomplete".into();
+        oversized_turn["events"][0]["turn"] = (u64::from(u32::MAX) + 2).into();
+        assert!(
+            !serde_json::from_value::<DelegatedCallbacks>(oversized_turn)
+                .unwrap()
+                .valid(&root, &sessions)
+        );
+        let mut missing = value.clone();
+        missing["events"] = serde_json::json!([]);
+        missing["bindings"] = serde_json::json!([]);
+        missing["observed_sequences"] = 0.into();
+        assert!(
+            !serde_json::from_value::<DelegatedCallbacks>(missing)
+                .unwrap()
+                .valid(&root, &sessions)
+        );
+        let mut duplicate = value.clone();
+        let mut duplicated = duplicate["events"].as_array().unwrap().clone();
+        for mut event in duplicated.clone() {
+            event["sequence"] = (duplicated.len() as u64 + 1).into();
+            event["timestamp_ns"] = 18.into();
+            duplicated.push(event);
+        }
+        duplicate["events"] = duplicated.into();
+        duplicate["observed_sequences"] = 8.into();
+        assert!(
+            !serde_json::from_value::<DelegatedCallbacks>(duplicate)
+                .unwrap()
+                .valid(&root, &sessions)
+        );
+        let mut outside = value.clone();
+        outside["events"][1]["timestamp_ns"] = 19.into();
+        outside["events"][2]["timestamp_ns"] = 20.into();
+        outside["events"][3]["timestamp_ns"] = 21.into();
+        assert!(
+            !serde_json::from_value::<DelegatedCallbacks>(outside)
+                .unwrap()
+                .valid(&root, &sessions)
+        );
+        for field in ["session", "clock", "binding", "unknown"] {
+            let mut bad = value.clone();
+            match field {
+                "session" => bad["events"][1]["session"] = 3.into(),
+                "clock" => bad["clock_domain"] = "c".repeat(64).into(),
+                "binding" => {
+                    bad["bindings"][0]["semantic_operation"] = "session-1-turn-1-tool-1".into()
+                }
+                _ => bad["unexpected"] = true.into(),
+            }
+            assert!(
+                serde_json::from_value::<DelegatedCallbacks>(bad)
+                    .map_or(true, |v| !v.valid(&root, &sessions)),
+                "{field}"
+            );
+        }
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-child-callbacks-")
+            .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        {
+            let cell = session.state::<State>();
+            let mut state = cell.borrow_mut();
+            state.boundaries = Some(root);
+            state.sessions = Some(sessions);
+            state.delegated_callbacks = Some(callbacks);
+        }
+        publish(&mut session, Some(2), &[]).unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("agent-delegated-callbacks.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(actual["bindings"][0]["operation"], "child-tool-1");
+        assert_eq!(actual["causal_ownership"], "unproven");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn incomplete_delegated_active_turn_is_published_without_a_completed_turn() {
+        use super::*;
+        let mut root = boundaries();
+        root.kernel_monotonic_offset_seconds = Some(0);
+        root.kernel_monotonic_offset_nanos = Some(0);
+        root.kernel_monotonic_boot_domain = Some("b".repeat(64));
+        let sessions: SessionTimeline = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"source":"opencode-step-finish-v1","clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "sessions":[{"id":1,"parent":null,"completed":true,"turns":root.turns},
+                {"id":2,"parent":1,"completed":false,"turns":[]}]
+        })).unwrap();
+        let value = serde_json::json!({"schema_version":1,"source":"opencode-plugin-child-callback-v1",
+            "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"kernel_monotonic_offset_seconds":0,
+            "kernel_monotonic_offset_nanos":0,"kernel_monotonic_boot_domain":"b".repeat(64),
+            "timestamp_origin":"adapter-callback-observed","causal_ownership":"unproven","quality":"incomplete",
+            "observed_sequences":2,"overflow":false,"events":[
+                {"sequence":1,"session":2,"turn":1,"kind":"turn-start","timestamp_ns":12},
+                {"sequence":2,"session":2,"turn":1,"kind":"tool-start","operation":"child-tool-1","timestamp_ns":13}],
+            "bindings":[]});
+        let callbacks: DelegatedCallbacks = serde_json::from_value(value.clone()).unwrap();
+        assert!(callbacks.valid(&root, &sessions));
+        let mut invalid_tool_end = value.clone();
+        invalid_tool_end["events"][1]["kind"] = "tool-end".into();
+        assert!(
+            !serde_json::from_value::<DelegatedCallbacks>(invalid_tool_end)
+                .unwrap()
+                .valid(&root, &sessions)
+        );
+        let mut duplicate_tool_start = value.clone();
+        let mut duplicate_event = duplicate_tool_start["events"][1].clone();
+        duplicate_event["sequence"] = 3.into();
+        duplicate_tool_start["events"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate_event);
+        duplicate_tool_start["observed_sequences"] = 3.into();
+        assert!(
+            !serde_json::from_value::<DelegatedCallbacks>(duplicate_tool_start)
+                .unwrap()
+                .valid(&root, &sessions)
+        );
+        let mut invalid = value;
+        invalid["events"][1]["turn"] = 2.into();
+        assert!(
+            !serde_json::from_value::<DelegatedCallbacks>(invalid)
+                .unwrap()
+                .valid(&root, &sessions)
+        );
+        let dir =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-child-active-").unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        {
+            let cell = session.state::<State>();
+            let mut state = cell.borrow_mut();
+            state.boundaries = Some(root);
+            state.sessions = Some(sessions);
+            state.delegated_callbacks = Some(callbacks);
+        }
+        publish(&mut session, Some(2), &[]).unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("agent-delegated-callbacks.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(actual["quality"], "incomplete");
+        assert_eq!(actual["events"].as_array().unwrap().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn incomplete_delegated_turns_follow_each_session_sequence_without_timestamps() {
+        use super::*;
+        let mut root = boundaries();
+        root.kernel_monotonic_offset_seconds = Some(0);
+        root.kernel_monotonic_offset_nanos = Some(0);
+        root.kernel_monotonic_boot_domain = Some("b".repeat(64));
+        let sessions: SessionTimeline = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"source":"opencode-step-finish-v1","clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "sessions":[{"id":1,"parent":null,"completed":true,"turns":root.turns},
+                {"id":2,"parent":1,"completed":false,"turns":[{"index":1,"start_ns":12,"end_ns":15},{"index":2,"start_ns":16,"end_ns":19}]},
+                {"id":3,"parent":1,"completed":false,"turns":[{"index":1,"start_ns":13,"end_ns":17}]}]
+        })).unwrap();
+        let mut value = serde_json::json!({"schema_version":1,"source":"opencode-plugin-child-callback-v1",
+            "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"kernel_monotonic_offset_seconds":0,
+            "kernel_monotonic_offset_nanos":0,"kernel_monotonic_boot_domain":"b".repeat(64),
+            "timestamp_origin":"adapter-callback-observed","causal_ownership":"unproven","quality":"incomplete",
+            "observed_sequences":6,"overflow":false,"events":[
+                {"sequence":1,"session":2,"turn":1,"kind":"turn-start","timestamp_ns":null},
+                {"sequence":2,"session":3,"turn":1,"kind":"turn-start","timestamp_ns":null},
+                {"sequence":3,"session":2,"turn":1,"kind":"turn-end","timestamp_ns":null},
+                {"sequence":4,"session":2,"turn":2,"kind":"turn-start","timestamp_ns":null},
+                {"sequence":5,"session":3,"turn":1,"kind":"turn-end","timestamp_ns":null},
+                {"sequence":6,"session":2,"turn":2,"kind":"turn-end","timestamp_ns":null}],"bindings":[]});
+        let valid = |value: &serde_json::Value| {
+            serde_json::from_value::<DelegatedCallbacks>(value.clone())
+                .unwrap()
+                .valid(&root, &sessions)
+        };
+        assert!(valid(&value));
+        value["events"][0]["turn"] = 2.into();
+        value["events"][2]["turn"] = 2.into();
+        value["events"][3]["turn"] = 1.into();
+        value["events"][5]["turn"] = 1.into();
+        assert!(!valid(&value));
+        value["events"] = serde_json::json!([
+            {"sequence":1,"session":2,"turn":2,"kind":"turn-start","timestamp_ns":null},
+            {"sequence":2,"session":2,"turn":2,"kind":"turn-end","timestamp_ns":null}]);
+        value["observed_sequences"] = 2.into();
+        assert!(!valid(&value));
     }
 
     #[test]
