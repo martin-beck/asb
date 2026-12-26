@@ -50,11 +50,11 @@ class Report(html.parser.HTMLParser):
             self.tag = None
 
 
-def run(clog, project, root, name, command, expected_processes, collectors, mode):
+def run(clog, project, root, name, command, expected_processes, collectors, mode, automatic):
     output = root / name
     result = subprocess.run(
         [clog, "run", "--project-dir", str(project), "--output", str(output), *mode,
-         *sum((["--collector", collector] for collector in collectors), []), "--", *command],
+         *([] if automatic else sum((["--collector", collector] for collector in collectors), [])), "--", *command],
         check=False,
         timeout=120,
     )
@@ -63,7 +63,7 @@ def run(clog, project, root, name, command, expected_processes, collectors, mode
     if output.stat().st_mode & 0o077:
         raise RuntimeError(f"{output} is not private")
     selection = json.loads((output / "collector-selection.json").read_text())
-    if selection["mode"] != "run" or selection["automatic"] or set(selection["selected"]) != set(collectors):
+    if selection["mode"] != "run" or selection["automatic"] != automatic or set(selection["selected"]) != set(collectors):
         raise RuntimeError(f"{name}: incorrect collector selection receipt")
     for collector in collectors:
         measurement = output / "measurements"
@@ -114,9 +114,13 @@ def main():
     parser.add_argument("--output", required=True, type=Path, help="new output directory")
     parser.add_argument("--collector", action="append", choices=("apparmor", "landlock"),
                         help="collector expected to be available (repeatable; default: both)")
+    parser.add_argument("--automatic", action="store_true",
+                        help="use automatic selection and require both collectors")
     parser.add_argument("--apparmor-complain", action="store_true",
                         help="explicitly transition the workload to the installed complain profile")
     args = parser.parse_args()
+    if args.automatic and args.collector:
+        parser.error("--automatic cannot be combined with --collector")
     collectors = args.collector or ["apparmor", "landlock"]
     mode = ["--apparmor-complain"] if args.apparmor_complain else []
     args.output.mkdir(mode=0o700)
@@ -130,13 +134,13 @@ def main():
         ("threads", [sys.executable, "-c", "import threading; t=threading.Thread(target=lambda: open('/etc/hostname').read()); t.start(); t.join(); open('/etc/passwd').read()"], 1),
     ]
     for name, command, expected in tests:
-        run(args.clog, args.project_dir, args.output, name, command, expected, collectors, mode)
+        run(args.clog, args.project_dir, args.output, name, command, expected, collectors, mode, args.automatic)
     if (args.output / "child-completed").read_text() != "completed":
         raise RuntimeError("background descendant did not complete naturally")
     nonzero = args.output / "nonzero"
     result = subprocess.run([args.clog, "run", "--project-dir", str(args.project_dir),
                              "--output", str(nonzero), *mode,
-                             *sum((["--collector", collector] for collector in collectors), []),
+                             *([] if args.automatic else sum((["--collector", collector] for collector in collectors), [])),
                              "--", "/bin/sh", "-c", "exit 7"], timeout=120, check=False)
     if result.returncode != 7 or (nonzero / "execution-incomplete.json").exists():
         raise RuntimeError("naturally completed nonzero workload was misclassified")
@@ -147,7 +151,7 @@ def main():
     ready = args.output / "interrupted-workload-ready"
     process = subprocess.Popen([args.clog, "run", "--project-dir", str(args.project_dir),
                                 "--output", str(interrupted), *mode,
-                                *sum((["--collector", collector] for collector in collectors), []),
+                                *([] if args.automatic else sum((["--collector", collector] for collector in collectors), [])),
                                 "--", sys.executable, "-c",
                                 "import pathlib,sys,time; pathlib.Path(sys.argv[1]).touch(); time.sleep(120)",
                                 str(ready)])
