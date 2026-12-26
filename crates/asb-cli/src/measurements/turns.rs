@@ -2158,7 +2158,8 @@ pub(crate) fn publish(
             .as_ref()
             .zip(raw_boundaries.as_ref())
             .is_some_and(|(markers, boundaries)| {
-                timing.valid(markers, boundaries, &semantic_operations)
+                validate_semantic_operations(&semantic_operations, boundaries).is_ok()
+                    && timing.valid(markers, boundaries, &semantic_operations)
             })
     });
     let timing_path = session.dir.join("agent-semantic-marker-timing.json");
@@ -4295,6 +4296,23 @@ mod tests {
                 .unwrap()
                 .valid(&markers, &turns, &[])
         );
+        let mut reordered = serde_json::json!({"schema_version":1,"source":"pi-extension-lifecycle-v1",
+            "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "kernel_monotonic_boot_domain":"b".repeat(64),"session_scope":"primary-session-only",
+            "timestamp_origin":"adapter-callback-observed","causal_ownership":"unproven",
+            "quality":"incomplete","timestamps":[9,21,19,29],"bindings":[],"binding_quality":"partial"});
+        assert!(
+            serde_json::from_value::<SemanticMarkerTiming>(reordered.clone())
+                .unwrap()
+                .valid(&markers, &turns, &[])
+        );
+        reordered["quality"] = "complete-callback-stream".into();
+        assert!(
+            !serde_json::from_value::<SemanticMarkerTiming>(reordered)
+                .unwrap()
+                .valid(&markers, &turns, &[])
+        );
 
         let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-marker-timing-")
             .unwrap();
@@ -4373,6 +4391,52 @@ mod tests {
         .unwrap();
         assert_eq!(actual["bindings"][0]["operation"], "child-tool-1");
         assert_eq!(actual["causal_ownership"], "unproven");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_pi_operation_id_never_reaches_timing_publication() {
+        use super::*;
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-private-marker-")
+            .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        let mut turns = boundaries();
+        turns.kernel_monotonic_offset_seconds = Some(0);
+        turns.kernel_monotonic_offset_nanos = Some(0);
+        turns.kernel_monotonic_boot_domain = Some("b".repeat(64));
+        turns.turns[0].tool_calls = Some(1);
+        let markers: SemanticMarkers = serde_json::from_value(serde_json::json!({"schema_version":1,
+            "source":"pi-extension-lifecycle-v1","completed":true,"observed_sequences":6,"overflow":false,"anomaly_count":0,"active_tools":0,
+            "markers":[{"sequence":1,"kind":"turn-start","turn":1},{"sequence":2,"kind":"tool-start","turn":1,"operation":"tool-1"},
+              {"sequence":3,"kind":"tool-end","turn":1,"operation":"tool-1"},{"sequence":4,"kind":"turn-end","turn":1},
+              {"sequence":5,"kind":"turn-start","turn":2},{"sequence":6,"kind":"turn-end","turn":2}]})).unwrap();
+        let timing: SemanticMarkerTiming = serde_json::from_value(serde_json::json!({"schema_version":1,
+            "source":"pi-extension-lifecycle-v1","clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,"kernel_monotonic_boot_domain":"b".repeat(64),
+            "session_scope":"primary-session-only","timestamp_origin":"adapter-callback-observed","causal_ownership":"unproven",
+            "quality":"complete-callback-stream","timestamps":[9,11,15,19,21,29],"binding_quality":"partial",
+            "bindings":[{"marker_operation":"tool-1","semantic_operation":"private-secret-value","turn":1}]})).unwrap();
+        let operation: SemanticOperation =
+            serde_json::from_value(serde_json::json!({"id":"private-secret-value","turn":1,
+            "parent":"turn-1","kind":"tool.call","source":"pi-extension-turn-end-v1"}))
+            .unwrap();
+        assert!(timing.valid(&markers, &turns, std::slice::from_ref(&operation)));
+        {
+            let state = session.state::<State>();
+            let mut state = state.borrow_mut();
+            state.boundaries = Some(turns);
+            state.semantic_markers = Some(markers);
+            state.semantic_marker_timing = Some(timing);
+            state.operations = vec![operation];
+        }
+        assert!(publish(&mut session, Some(2), &[]).is_err());
+        let output =
+            std::fs::read_to_string(dir.join("agent-semantic-marker-timing.json")).unwrap();
+        assert!(!output.contains("private-secret-value"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output).unwrap()["status"],
+            "unavailable"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -17,6 +17,8 @@ are adapter-local labels, not entries in the primary operation tree. Missing
 starts, unfinished children, overflow, or invalid lifecycle mark the document
 incomplete. These observations do not authenticate task identity or prove
 collector-event ownership.
+An incomplete timestamp sequence may be missing or out of order and must not
+be treated as ordered intervals without independent per-event validation.
 An optional partial mapping connects marker-local tool IDs to semantic IDs
 only through matching adapter-private in-memory call/part identities. Raw IDs
 are not published. Missing or ambiguous identities remain unmapped; the mapping
