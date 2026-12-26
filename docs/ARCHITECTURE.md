@@ -13,6 +13,15 @@ invalidate the underlying replay. Their latest status is kept only in the
 controller session; no settlement receipt is published, and an absent receipt
 does not establish that collection or cleanup succeeded.
 
+An internal per-producer observation is available only after the capture pump
+has flushed and joined, the process guardian has confirmed quiescence, and
+each producer output pipe returned EOF during the pump. The EOF observations
+need not be simultaneous and are not durable: a pipe may be reopened through
+procfs after EOF. Otherwise the observation is unavailable. It is not consumed
+by the supervisor path and does not prove that writers have stopped,
+authenticate capture paths, establish collector completeness, authorize
+quarantine promotion, or attribute events to turns.
+
 An experimental, unwired marker-to-identity join retains the string semantic
 operation ID and returns independently qualified pairs separately. It checks
 the collector-specific transport, attempt, clock, supervisor generation,
