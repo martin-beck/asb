@@ -188,6 +188,39 @@ pub(crate) fn reviewed_release(release: &str) -> bool {
     })
 }
 
+fn kernel_qualification(release: Option<&str>) -> String {
+    match release.filter(|release| {
+        !release.is_empty()
+            && release.len() <= 256
+            && release.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+    }) {
+        Some(release) if reviewed_release(release) => format!(
+            "Kernel release {release} matches the reviewed 7.3.8 hook inventory; release matching does not verify the kernel build, runtime attachment, probe losses or complete coverage."
+        ),
+        Some(release) => format!(
+            "Kernel release {release} is not qualified against the 7.3.8 hook inventory; collection attempts available symbols but reports partial observations without qualified hook returns or audit details. Probe misses are not independently counted."
+        ),
+        None => "Kernel release could not be read; inventory qualification is unknown. Attachment and complete coverage are not established.".into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)] // uname initializes utsname on success and the release is NUL-terminated.
+fn kernel_release() -> Option<String> {
+    let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
+    if unsafe { libc::uname(name.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let name = unsafe { name.assume_init() };
+    let release = unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) };
+    release.to_str().ok().map(str::to_owned)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kernel_release() -> Option<String> {
+    None
+}
+
 fn read_apparmor_label(path: &str) -> Result<String, String> {
     let label = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot inspect AppArmor label {path}: {error}"))?;
@@ -513,6 +546,13 @@ fn hooks() -> Result<Vec<String>, String> {
 }
 
 impl CollectorAdapter for AppArmorCollector {
+    fn standalone_qualifications(&self) -> Vec<crate::collectors::StandaloneQualification> {
+        let release = kernel_release();
+        vec![crate::collectors::StandaloneQualification {
+            name: "AppArmor kernel inventory",
+            observation: kernel_qualification(release.as_deref()),
+        }]
+    }
     fn supports_standalone(&self) -> bool {
         true
     }
@@ -1901,6 +1941,16 @@ mod tests {
         for release in ["7.3.7", "7.3.80", "7.3.8rc1", "", "x7.3.8"] {
             assert!(!reviewed_release(release), "{release}");
         }
+    }
+
+    #[test]
+    fn standalone_kernel_qualification_is_explicit_about_coverage() {
+        assert!(kernel_qualification(Some("7.3.8-custom")).contains("matches the reviewed"));
+        assert!(kernel_qualification(Some("6.8.0")).contains("not qualified"));
+        assert!(kernel_qualification(Some("6.8.0")).contains("Probe misses"));
+        assert!(kernel_qualification(None).contains("unknown"));
+        assert!(kernel_qualification(Some("7.3.8\x1b[31m")).contains("unknown"));
+        assert!(kernel_qualification(Some(&"a".repeat(257))).contains("unknown"));
     }
 
     fn file_audit() -> protocol::Event {

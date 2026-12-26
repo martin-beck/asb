@@ -176,6 +176,9 @@ the separately installed and loaded `asb-observe-complain` profile. That can
 weaken confinement; use an isolated disposable environment and follow
 `APPARMOR_ANALYSIS.md`.
 
+`clog check` and `clog setup` include an AppArmor kernel-inventory
+qualification without changing collector readiness. The reported release is a
+compatibility hint, not proof of kernel build identity or probe coverage.
 Linux 7.3.8 has a reviewed hook inventory and audit decoder. On other kernels,
 the helper attempts the available symbols from that inventory and reports the
 attachment status of each one. Such captures are partial: the inventory and
