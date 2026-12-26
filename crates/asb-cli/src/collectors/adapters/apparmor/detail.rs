@@ -168,6 +168,12 @@ fn verify_analysis_receipts(
         )?;
         check(
             coverage,
+            "task_exit_records_retained",
+            json!(stream.exits.len()),
+            true,
+        )?;
+        check(
+            coverage,
             "task_lifecycle_consistency",
             json!(stream.lifecycle.label()),
             true,
@@ -1532,6 +1538,7 @@ mod tests {
                 "inventory_hooks":inventory.len(),
                 "transport_losses":[0,0,0,0,0],
                 "task_exit_records":if version >= 19 { Some(0) } else { None },
+                "task_exit_records_retained":if version >= 19 { Some(0) } else { None },
                 "task_lifecycle_consistency":if version >= 19 { Some("no-contradiction-observed") } else { None },
                 "task_exit_scope":"Observed task exits only; no completeness or causal ownership is established",
                 "shutdown_residuals":if version >= 11 { json!({"inflight":0,"depths":0}) } else { Value::Null },
@@ -1973,6 +1980,15 @@ mod tests {
                 assert!(verify(&missing, &published.manifest).is_err());
                 let mut forged = analysis.clone();
                 forged["coverage"]["task_exit_records"] = json!(1);
+                assert!(verify(&forged, &published.manifest).is_err());
+                let mut missing = analysis.clone();
+                missing["coverage"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("task_exit_records_retained");
+                assert!(verify(&missing, &published.manifest).is_err());
+                let mut forged = analysis.clone();
+                forged["coverage"]["task_exit_records_retained"] = json!(1);
                 assert!(verify(&forged, &published.manifest).is_err());
             }
             if matches!(version, 15 | 16 | 18 | 21 | 22 | 23) {

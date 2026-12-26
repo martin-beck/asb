@@ -964,6 +964,7 @@ impl CollectorAdapter for AppArmorCollector {
                     "lineage_receipt_version":1,
                     "lineage_root_identity_v1":state.root_identity,
                     "task_exit_records":if stream.version >= 19 { Some(stream.total_exits) } else { None },
+                    "task_exit_records_retained":if stream.version >= 19 { Some(stream.exits.len()) } else { None },
                     "task_lifecycle_consistency":if stream.version >= 19 { Some(stream.lifecycle.label()) } else { None },
                     "task_exit_scope":"Observed task exits only; no completeness or causal ownership is established",
                     "attached_hook_and_audit_receipts":attached,"hook_receipts":hook_receipts,"transport_losses":stream.losses,
