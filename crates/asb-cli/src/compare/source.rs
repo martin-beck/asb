@@ -2009,16 +2009,7 @@ pub(super) fn load_collectors_with_hook(
             .and_then(|value| value.to_str())
             .unwrap_or("collector");
         if name == "supervisor-marker-observation" {
-            let observation = read_text_limit_with_policy(
-                &file,
-                "optional supervisor observation",
-                16 * 1024 * 1024,
-                true,
-            )
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .unwrap_or(Value::Null);
-            documents.insert(name.to_owned(), observation);
+            // Legacy standalone receipts cannot be bound to the current run.
             continue;
         }
         let collector = if matches!(
@@ -2425,17 +2416,6 @@ pub(super) fn load_collectors_with_hook(
             .map_err(Error::Input)?;
         }
     }
-    if let Some(observation) = documents.remove("supervisor-marker-observation") {
-        let identity = resolved_replay_identity.as_ref().and_then(|value| {
-            serde_json::from_value::<crate::measurements::turns::NativeReplayIdentity>(
-                value.clone(),
-            )
-            .ok()
-        });
-        let report =
-            crate::measurements::supervisor_observation::summarize(&observation, identity.as_ref());
-        documents.insert("supervisor-observation-report".into(), report);
-    }
     if let Some(identity) = resolved_replay_identity {
         documents
             .get_mut("operation-events")
@@ -2746,7 +2726,7 @@ mod landlock_qualification_tests {
     }
 
     #[test]
-    fn optional_supervisor_receipt_is_consumed_without_exposing_raw_metadata() {
+    fn stale_standalone_supervisor_receipt_is_ignored() {
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-report-")
                 .unwrap();
@@ -2754,16 +2734,10 @@ mod landlock_qualification_tests {
         fs::write(&path, serde_json::json!({"schema_version":1,"scope":"live-attach-unqualified","target":{"pid":42,"start_time_ticks":100},"collectors":{"apparmor":{"status":"observed","quality":"not-recorded","markers":[]},"landlock":{"status":"unavailable"}}}).to_string()).unwrap();
         let (_, _, _, documents) = load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
         assert!(!documents.contains_key("supervisor-marker-observation"));
-        assert_eq!(
-            documents["supervisor-observation-report"]["collectors"]["apparmor"]["reason"],
-            "hook observations not recorded"
-        );
+        assert!(!documents.contains_key("supervisor-observation-report"));
         fs::write(&path, "malformed").unwrap();
         let (_, _, _, documents) = load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
-        assert_eq!(
-            documents["supervisor-observation-report"]["status"],
-            "unavailable"
-        );
+        assert!(!documents.contains_key("supervisor-observation-report"));
         fs::remove_dir_all(root).unwrap();
     }
 
