@@ -1,4 +1,4 @@
-//! Unqualified, same-task observations during replay snapshot application.
+//! Unqualified replay supervisor observations and bounded hook totals.
 //!
 //! The marker stream and guest broker are not authenticated, and live attach
 //! cannot prove completeness. These counts describe observed intervals only;
@@ -46,6 +46,8 @@ struct Collector {
     markers: Option<Vec<Marker>>,
     #[serde(default)]
     events: Option<Vec<Event>>,
+    #[serde(default)]
+    hook_totals: Option<Value>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -118,7 +120,7 @@ pub(crate) fn summarize(value: &Value, identity: Option<&NativeReplayIdentity>) 
     let Ok(capture) = serde_json::from_value::<Capture>(value.clone()) else {
         return unavailable("invalid observation schema");
     };
-    if !matches!(capture.schema_version, 1 | 2)
+    if !matches!(capture.schema_version, 1..=3)
         || capture.scope != "live-attach-unqualified"
         || capture.settlement_status.as_deref().is_some_and(|status| {
             !matches!(
@@ -162,6 +164,7 @@ fn summarize_collector(
             && collector.hook_quality.is_none()
             && collector.markers.is_none()
             && collector.events.is_none()
+            && collector.hook_totals.is_none()
             && collector
                 .reason
                 .as_deref()
@@ -185,13 +188,37 @@ fn summarize_collector(
         return Err("invalid collector observation status");
     }
     if collector.reason.is_some()
-        || (version == 2
+        || (version >= 2
             && !matches!(
                 collector.hook_quality.as_deref(),
                 Some("unqualified-live-attach" | "unavailable-recorded-loss")
             ))
     {
         return Err("invalid collector hook quality");
+    }
+    if version == 3 {
+        if collector.markers.is_some() || collector.events.is_some() {
+            return Err("invalid streamed hook totals schema");
+        }
+        let totals = collector.hook_totals.ok_or("hook totals unavailable")?;
+        if !super::valid_supervisor_hook_counts(&totals) {
+            return Err("invalid streamed hook totals");
+        }
+        let observed = totals["observed"].as_u64().ok_or("invalid hook total")?;
+        let reason = if collector.quality.as_deref() == Some("unavailable-recorded-loss") {
+            "marker-loss"
+        } else if collector.quality.as_deref() == Some("not-recorded") {
+            "marker-unavailable"
+        } else {
+            "attempt-binding-unavailable"
+        };
+        let unmatched = BTreeMap::from([(reason, observed)]);
+        return Ok(json!({"status":"partial", "quality":collector.quality,
+            "hook_quality":collector.hook_quality,"observed":observed,"assigned":[],
+            "hook_totals":totals["counts"],"unmatched":unmatched}));
+    }
+    if collector.hook_totals.is_some() {
+        return Err("unexpected streamed hook totals");
     }
     let markers = collector.markers.ok_or("marker stream unavailable")?;
     if markers.len() > MAX_MARKERS {
@@ -381,6 +408,31 @@ fn summarize_collector(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_totals_remain_unassigned_and_preserve_loss() {
+        let mut data = capture();
+        data["schema_version"] = json!(3);
+        data["collectors"]["apparmor"] = json!({"status":"observed",
+            "quality":"unavailable-recorded-loss","hook_quality":"unavailable-recorded-loss",
+            "hook_totals":{"observed":100001,"counts":[{"hook_id":7,"count":100001}]}});
+        let report = summarize(&data, Some(&identity()));
+        assert_eq!(report["collectors"]["apparmor"]["observed"], 100001);
+        assert_eq!(
+            report["collectors"]["apparmor"]["unmatched"]["marker-loss"],
+            100001
+        );
+        assert_eq!(report["collectors"]["apparmor"]["assigned"], json!([]));
+        assert_eq!(
+            report["collectors"]["apparmor"]["hook_quality"],
+            "unavailable-recorded-loss"
+        );
+        data["collectors"]["apparmor"]["hook_totals"]["counts"][0]["count"] = json!(3);
+        assert_eq!(
+            summarize(&data, Some(&identity()))["collectors"]["apparmor"]["status"],
+            "unavailable"
+        );
+    }
 
     fn identity() -> NativeReplayIdentity {
         serde_json::from_value(json!({"schema_version":1,"agent":"pi","completed_exchanges":1,"overflow":false,"unassigned_count":0,"assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-0","turn":1,"broker_observed_snapshot_sequence":2}]})).unwrap()

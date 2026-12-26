@@ -96,6 +96,10 @@ counted as unassigned. Marker and hook quality and collector settlement are
 reported separately. This does not establish causality, cover agent tool
 execution or account for events that were not captured. Marker-only receipts
 cannot provide hook counts and are shown as unavailable, not as zero.
+Small supervisor captures retain individual marker and hook records in the
+receipt. Larger captures fall back to bounded per-hook totals, without
+individual interval detail. The raw collector capture remains subject to its
+own evidence bounds and retention.
 
 Snapshot replay offers an opt-in bounded application witness for an embedding
 caller. It records before and after the synchronous snapshot apply operation,
