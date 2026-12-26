@@ -517,6 +517,8 @@ pub(crate) struct AgentArtifacts {
     pub operations: Vec<crate::measurements::turns::SemanticOperation>,
     /// Validated optional adapter callback order; this is not kernel causality.
     pub semantic_markers: Option<crate::measurements::turns::SemanticMarkers>,
+    /// Optional callback timestamps; no causal ownership is inferred.
+    pub semantic_marker_timing: Option<crate::measurements::turns::SemanticMarkerTiming>,
     pub final_response: Option<String>,
     pub token_usage: Option<crate::measurements::TokenUsage>,
     /// Agent-reported completed model/tool calls, when the adapter exposes a

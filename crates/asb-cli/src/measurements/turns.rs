@@ -1189,6 +1189,7 @@ pub(crate) struct State {
     pub sessions: Option<SessionTimeline>,
     pub operations: Vec<SemanticOperation>,
     pub semantic_markers: Option<SemanticMarkers>,
+    pub semantic_marker_timing: Option<SemanticMarkerTiming>,
     pub proxy_call_key: Option<[u8; 32]>,
     pub replay_observation: Option<NativeReplayIdentity>,
 }
@@ -1626,6 +1627,111 @@ pub(crate) struct SemanticMarkers {
     markers: Vec<SemanticMarker>,
 }
 
+/// Optional callback-observation times paired by sequence with semantic markers.
+/// These timestamps do not authenticate the agent or prove collector causality.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SemanticMarkerTiming {
+    schema_version: u8,
+    source: String,
+    clock: String,
+    clock_domain: String,
+    kernel_monotonic_offset_seconds: i64,
+    kernel_monotonic_offset_nanos: u32,
+    kernel_monotonic_boot_domain: String,
+    session_scope: String,
+    timestamp_origin: String,
+    causal_ownership: String,
+    quality: String,
+    timestamps: Vec<Option<u64>>,
+    bindings: Vec<SemanticMarkerBinding>,
+    binding_quality: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SemanticMarkerBinding {
+    marker_operation: String,
+    semantic_operation: String,
+    turn: u64,
+}
+
+impl SemanticMarkerTiming {
+    pub(crate) fn valid(
+        &self,
+        markers: &SemanticMarkers,
+        boundaries: &Boundaries,
+        operations: &[SemanticOperation],
+    ) -> bool {
+        if self.schema_version != 1
+            || self.source != markers.source
+            || self.clock != "CLOCK_MONOTONIC"
+            || self.clock != boundaries.clock
+            || self.clock_domain != boundaries.clock_domain
+            || Some(self.kernel_monotonic_offset_seconds)
+                != boundaries.kernel_monotonic_offset_seconds
+            || Some(self.kernel_monotonic_offset_nanos) != boundaries.kernel_monotonic_offset_nanos
+            || Some(&self.kernel_monotonic_boot_domain)
+                != boundaries.kernel_monotonic_boot_domain.as_ref()
+            || self.kernel_monotonic_offset_nanos >= 1_000_000_000
+            || self.session_scope != "primary-session-only"
+            || self.timestamp_origin != "adapter-callback-observed"
+            || self.causal_ownership != "unproven"
+            || !matches!(
+                self.quality.as_str(),
+                "complete-callback-stream" | "incomplete"
+            )
+            || self.timestamps.len() != markers.markers.len()
+            || self.timestamps.len() > 4096
+            || self.bindings.len() > 2048
+            || !matches!(self.binding_quality.as_str(), "partial" | "ambiguous")
+        {
+            return false;
+        }
+        if self.binding_quality == "ambiguous" && !self.bindings.is_empty() {
+            return false;
+        }
+        let mut marker_ids = std::collections::BTreeSet::new();
+        let mut semantic_ids = std::collections::BTreeSet::new();
+        for binding in &self.bindings {
+            if !marker_ids.insert(&binding.marker_operation)
+                || !semantic_ids.insert(&binding.semantic_operation)
+                || !markers.markers.iter().any(|marker| {
+                    marker.kind == "tool-start"
+                        && marker.turn == Some(binding.turn)
+                        && marker.operation.as_ref() == Some(&binding.marker_operation)
+                })
+                || !markers.markers.iter().any(|marker| {
+                    marker.kind == "tool-end"
+                        && marker.turn == Some(binding.turn)
+                        && marker.operation.as_ref() == Some(&binding.marker_operation)
+                })
+                || !operations.iter().any(|operation| {
+                    operation.id == binding.semantic_operation
+                        && operation.turn == binding.turn
+                        && operation.kind != "agent.turn"
+                        && operation.kind != "model.response"
+                })
+            {
+                return false;
+            }
+        }
+        let mut previous = 0;
+        let mut all_valid = true;
+        for timestamp in &self.timestamps {
+            match timestamp {
+                Some(value) if *value > 0 && *value <= 9_007_199_254_740_991 => {
+                    all_valid &= *value >= previous;
+                    previous = *value;
+                }
+                None => all_valid = false,
+                _ => return false,
+            }
+        }
+        self.quality != "complete-callback-stream" || (markers.completed && all_valid)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SemanticMarker {
@@ -1837,19 +1943,21 @@ pub(crate) fn publish(
     let sessions = state.sessions.clone();
     let semantic_operations = state.operations.clone();
     let semantic_markers = state.semantic_markers.clone();
+    let semantic_marker_timing = state.semantic_marker_timing.clone();
     let proxy_call_key = state.proxy_call_key;
     let replay_observation = state.replay_observation.clone();
     drop(state);
     let boundary_validation = raw_boundaries
         .as_ref()
         .map(|boundaries| boundaries.validate(reported));
-    let marker_publication = if let Some(markers) = &semantic_markers.filter(|markers| {
+    let accepted_markers = semantic_markers.filter(|markers| {
         markers.valid()
             && boundary_validation.as_ref().is_some_and(Result::is_ok)
             && raw_boundaries
                 .as_ref()
                 .is_some_and(|boundaries| markers.reconciles(boundaries))
-    }) {
+    });
+    let marker_publication = if let Some(markers) = &accepted_markers {
         super::write_json(&session.dir.join("agent-semantic-markers.json"), markers)
     } else {
         super::write_json(
@@ -1862,6 +1970,28 @@ pub(crate) fn publish(
         eprintln!(
             "ASB: optional semantic marker evidence could not be published; turn measurements continue without it"
         );
+    }
+    let timing = semantic_marker_timing.as_ref().filter(|timing| {
+        accepted_markers
+            .as_ref()
+            .zip(raw_boundaries.as_ref())
+            .is_some_and(|(markers, boundaries)| {
+                validate_semantic_operations(&semantic_operations, boundaries).is_ok()
+                    && timing.valid(markers, boundaries, &semantic_operations)
+            })
+    });
+    let timing_path = session.dir.join("agent-semantic-marker-timing.json");
+    let timing_result = if let Some(timing) = timing {
+        super::write_json(&timing_path, timing)
+    } else {
+        super::write_json(
+            &timing_path,
+            &serde_json::json!({"schema_version":1,"status":"unavailable",
+            "reason":"adapter callback timing is absent, invalid, or inconsistent with marker and clock evidence"}),
+        )
+    };
+    if timing_result.is_err() {
+        eprintln!("ASB: optional semantic marker timing could not be published");
     }
     let Some(raw_boundaries) = raw_boundaries else {
         super::write_json(
@@ -3915,6 +4045,138 @@ mod tests {
             assert!(dir.join("agent-turns.json").exists());
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn semantic_marker_timing_publishes_only_with_matching_clock_and_markers() {
+        use super::*;
+        let markers: SemanticMarkers = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"source":"pi-extension-lifecycle-v1","completed":true,
+            "observed_sequences":4,"overflow":false,"anomaly_count":0,"active_tools":0,
+            "markers":[{"sequence":1,"kind":"turn-start","turn":1},
+                {"sequence":2,"kind":"turn-end","turn":1},
+                {"sequence":3,"kind":"turn-start","turn":2},
+                {"sequence":4,"kind":"turn-end","turn":2}]
+        }))
+        .unwrap();
+        let mut turns = boundaries();
+        turns.kernel_monotonic_offset_seconds = Some(0);
+        turns.kernel_monotonic_offset_nanos = Some(0);
+        turns.kernel_monotonic_boot_domain = Some("b".repeat(64));
+        let document = serde_json::json!({"schema_version":1,"source":"pi-extension-lifecycle-v1",
+            "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "kernel_monotonic_boot_domain":"b".repeat(64),"session_scope":"primary-session-only",
+            "timestamp_origin":"adapter-callback-observed","causal_ownership":"unproven",
+            "quality":"complete-callback-stream","timestamps":[9,19,21,29],"bindings":[],"binding_quality":"partial"});
+        let timing: SemanticMarkerTiming = serde_json::from_value(document.clone()).unwrap();
+        assert!(timing.valid(&markers, &turns, &[]));
+        for change in ["schema", "clock", "scope", "length", "order", "unknown"] {
+            let mut bad = document.clone();
+            match change {
+                "schema" => bad["schema_version"] = 2.into(),
+                "clock" => bad["clock_domain"] = "c".repeat(64).into(),
+                "scope" => bad["session_scope"] = "all-sessions".into(),
+                "length" => bad["timestamps"] = serde_json::json!([9, 19]),
+                "order" => bad["timestamps"] = serde_json::json!([9, 19, 18, 29]),
+                _ => bad["unexpected"] = true.into(),
+            }
+            assert!(
+                serde_json::from_value::<SemanticMarkerTiming>(bad)
+                    .map_or(true, |timing| !timing.valid(&markers, &turns, &[])),
+                "{change}"
+            );
+        }
+        let mut partial = document;
+        partial["quality"] = "incomplete".into();
+        partial["timestamps"][1] = serde_json::Value::Null;
+        assert!(
+            serde_json::from_value::<SemanticMarkerTiming>(partial)
+                .unwrap()
+                .valid(&markers, &turns, &[])
+        );
+        let mut reordered = serde_json::json!({"schema_version":1,"source":"pi-extension-lifecycle-v1",
+            "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "kernel_monotonic_boot_domain":"b".repeat(64),"session_scope":"primary-session-only",
+            "timestamp_origin":"adapter-callback-observed","causal_ownership":"unproven",
+            "quality":"incomplete","timestamps":[9,21,19,29],"bindings":[],"binding_quality":"partial"});
+        assert!(
+            serde_json::from_value::<SemanticMarkerTiming>(reordered.clone())
+                .unwrap()
+                .valid(&markers, &turns, &[])
+        );
+        reordered["quality"] = "complete-callback-stream".into();
+        assert!(
+            !serde_json::from_value::<SemanticMarkerTiming>(reordered)
+                .unwrap()
+                .valid(&markers, &turns, &[])
+        );
+
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-marker-timing-")
+            .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        {
+            let cell = session.state::<State>();
+            let mut state = cell.borrow_mut();
+            state.boundaries = Some(turns);
+            state.semantic_markers = Some(markers);
+            state.semantic_marker_timing = Some(timing);
+        }
+        publish(&mut session, Some(2), &[]).unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("agent-semantic-marker-timing.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(actual["timestamps"], serde_json::json!([9, 19, 21, 29]));
+        assert_eq!(actual["causal_ownership"], "unproven");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_pi_operation_id_never_reaches_timing_publication() {
+        use super::*;
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-private-marker-")
+            .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        let mut turns = boundaries();
+        turns.kernel_monotonic_offset_seconds = Some(0);
+        turns.kernel_monotonic_offset_nanos = Some(0);
+        turns.kernel_monotonic_boot_domain = Some("b".repeat(64));
+        turns.turns[0].tool_calls = Some(1);
+        let markers: SemanticMarkers = serde_json::from_value(serde_json::json!({"schema_version":1,
+            "source":"pi-extension-lifecycle-v1","completed":true,"observed_sequences":6,"overflow":false,"anomaly_count":0,"active_tools":0,
+            "markers":[{"sequence":1,"kind":"turn-start","turn":1},{"sequence":2,"kind":"tool-start","turn":1,"operation":"tool-1"},
+              {"sequence":3,"kind":"tool-end","turn":1,"operation":"tool-1"},{"sequence":4,"kind":"turn-end","turn":1},
+              {"sequence":5,"kind":"turn-start","turn":2},{"sequence":6,"kind":"turn-end","turn":2}]})).unwrap();
+        let timing: SemanticMarkerTiming = serde_json::from_value(serde_json::json!({"schema_version":1,
+            "source":"pi-extension-lifecycle-v1","clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,"kernel_monotonic_boot_domain":"b".repeat(64),
+            "session_scope":"primary-session-only","timestamp_origin":"adapter-callback-observed","causal_ownership":"unproven",
+            "quality":"complete-callback-stream","timestamps":[9,11,15,19,21,29],"binding_quality":"partial",
+            "bindings":[{"marker_operation":"tool-1","semantic_operation":"private-secret-value","turn":1}]})).unwrap();
+        let operation: SemanticOperation =
+            serde_json::from_value(serde_json::json!({"id":"private-secret-value","turn":1,
+            "parent":"turn-1","kind":"tool.call","source":"pi-extension-turn-end-v1"}))
+            .unwrap();
+        assert!(timing.valid(&markers, &turns, std::slice::from_ref(&operation)));
+        {
+            let state = session.state::<State>();
+            let mut state = state.borrow_mut();
+            state.boundaries = Some(turns);
+            state.semantic_markers = Some(markers);
+            state.semantic_marker_timing = Some(timing);
+            state.operations = vec![operation];
+        }
+        assert!(publish(&mut session, Some(2), &[]).is_err());
+        let output =
+            std::fs::read_to_string(dir.join("agent-semantic-marker-timing.json")).unwrap();
+        assert!(!output.contains("private-secret-value"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output).unwrap()["status"],
+            "unavailable"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

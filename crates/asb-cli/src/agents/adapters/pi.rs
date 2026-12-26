@@ -185,6 +185,13 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
                 .ok()
                 .filter(|markers| markers.valid())
         });
+        artifacts.semantic_marker_timing =
+            summary.get("semantic_marker_timing").and_then(|value| {
+                serde_json::from_value::<crate::measurements::turns::SemanticMarkerTiming>(
+                    value.clone(),
+                )
+                .ok()
+            });
         match summary_artifacts(summary) {
             Ok(summary) => {
                 artifacts.token_usage = summary.token_usage;
@@ -505,17 +512,19 @@ const start = id => handlers.tool_execution_start({toolCallId:id,toolName:'bash'
 const end = id => handlers.tool_execution_end({toolCallId:id,toolName:'bash',result:'private-result'});
 handlers.turn_start({turnIndex:0});
 if (mode === 'overlap') { start('secret-a'); start('secret-b'); end('secret-b'); end('secret-a'); }
+if (mode === 'reused') { start('secret-a'); end('secret-a'); start('secret-a'); end('secret-a'); }
 if (mode === 'duplicate') { start('secret-a'); start('secret-a'); end('secret-a'); }
 if (mode === 'missing-end') start('secret-a');
 if (mode === 'unknown-end') end('secret-a');
 if (mode === 'missing-id') { start(undefined); end(undefined); }
 if (mode === 'overflow') for (let i=0; i<2050; i++) { start(`secret-${i}`); end(`secret-${i}`); }
-handlers.turn_end({turnIndex:0,message:{role:'assistant',usage:{input:1,output:1}},toolResults:[]});
+handlers.turn_end({turnIndex:0,message:{role:'assistant',usage:{input:1,output:1}},toolResults:mode === 'overlap' ? [{toolCallId:'secret-b'},{toolCallId:'secret-a'}] : mode === 'reused' ? [{toolCallId:'secret-a'},{toolCallId:'secret-a'}] : []});
 if (mode === 'late-end') { start('secret-a'); end('secret-a'); }
 handlers.agent_end({messages:[]});
 "#).unwrap();
         for mode in [
             "overlap",
+            "reused",
             "duplicate",
             "missing-end",
             "unknown-end",
@@ -528,6 +537,10 @@ handlers.agent_end({messages:[]});
                 .arg(root.join("test.mjs"))
                 .arg(mode)
                 .env("ASB_PI_SUMMARY_PATH", &summary)
+                .env(
+                    "ASB_AGENT_TURNS_PATH",
+                    root.join(format!("{mode}-turns.json")),
+                )
                 .output()
                 .unwrap();
             assert!(
@@ -547,8 +560,32 @@ handlers.agent_end({messages:[]});
             for (index, marker) in markers.iter().enumerate() {
                 assert_eq!(marker["sequence"], index + 1);
             }
-            assert_eq!(document["completed"], mode == "overlap");
-            if mode == "overlap" {
+            assert_eq!(document["completed"], mode == "overlap" || mode == "reused");
+            let timing = &summary["semantic_marker_timing"];
+            assert_eq!(
+                timing["quality"],
+                if mode == "overlap" || mode == "reused" {
+                    "complete-callback-stream"
+                } else {
+                    "incomplete"
+                }
+            );
+            assert_eq!(
+                timing["timestamps"].as_array().unwrap().len(),
+                markers.len()
+            );
+            assert_eq!(timing["causal_ownership"], "unproven");
+            if mode == "reused" {
+                assert_eq!(timing["binding_quality"], "ambiguous");
+                assert_eq!(timing["bindings"], serde_json::json!([]));
+            } else if mode == "overlap" {
+                assert_eq!(
+                    timing["bindings"],
+                    serde_json::json!([
+                        {"marker_operation":"tool-2","semantic_operation":"turn-1-tool-1","turn":1},
+                        {"marker_operation":"tool-1","semantic_operation":"turn-1-tool-2","turn":1}
+                    ])
+                );
                 assert_eq!(
                     markers
                         .iter()
@@ -1067,8 +1104,14 @@ let turnEndEvents = 0;
 let turnStreamValid = true;
 // Optional semantic evidence: it never gates Pi's execution or turn summary.
 const MAX_MARKERS = 4096;
+const MAX_MARKER_BINDINGS = 2048;
 const markers = [];
+const markerTimes = [];
+let markerTimeValid = true;
 const activeTools = new Map();
+const completedMarkerTools = new Map();
+const markerBindings = [];
+let markerBindingValid = true;
 let markerSequence = 0;
 let markerTurn;
 let markerSawTurn = false;
@@ -1080,6 +1123,11 @@ function marker(kind, turn, operation, reason) {
   if (markers.length >= MAX_MARKERS) { markerOverflow = true; return; }
   markers.push({sequence:markerSequence, kind, ...(turn === undefined ? {} : {turn}),
     ...(operation === undefined ? {} : {operation}), ...(reason === undefined ? {} : {reason})});
+  try {
+    const time = timestamp(process.hrtime.bigint());
+    if (time === undefined || (markerTimes.length && time < markerTimes.at(-1))) markerTimeValid = false;
+    markerTimes.push(time ?? null);
+  } catch { markerTimeValid = false; markerTimes.push(null); }
 }
 function anomaly(reason) { markerAnomalies += 1; marker('anomaly', markerTurn, undefined, reason); }
 function markerToolId(event) {
@@ -1089,6 +1137,14 @@ function markerToolId(event) {
 function markerDocument() {
   return {schema_version:1, source:'pi-extension-lifecycle-v1', completed:markerSawTurn && markerTurn === undefined && activeTools.size === 0 && markerAnomalies === 0 && !markerOverflow,
     observed_sequences:markerSequence, overflow:markerOverflow, anomaly_count:markerAnomalies, active_tools:activeTools.size, markers};
+}
+function markerTimingDocument() {
+  return {schema_version:1, source:'pi-extension-lifecycle-v1', clock:'CLOCK_MONOTONIC', clock_domain:clockDomain,
+    kernel_monotonic_offset_seconds:clockOffsetSeconds, kernel_monotonic_offset_nanos:clockOffsetNanos,
+    kernel_monotonic_boot_domain:clockBootDomain, session_scope:'primary-session-only',
+    timestamp_origin:'adapter-callback-observed', causal_ownership:'unproven',
+    quality:markerTimeValid && markerDocument().completed ? 'complete-callback-stream' : 'incomplete',
+    timestamps:markerTimes, bindings:markerBindings, binding_quality:markerBindingValid ? 'partial' : 'ambiguous'};
 }
 let clockDomain = '';
 let clockOffsetSeconds;
@@ -1167,11 +1223,23 @@ function toolKind(name) {
 function appendOperations(turn, toolResults) {
   const root = `turn-${turn}`;
   const toolCount = Array.isArray(toolResults) ? toolResults.length : 0;
+  const resultIds = new Set();
+  if (Array.isArray(toolResults)) for (const result of toolResults) {
+    const id = markerToolId(result);
+    if (id !== undefined && resultIds.has(id)) markerBindingValid = false;
+    if (id !== undefined) resultIds.add(id);
+  }
   if (semanticOperations.length + 2 + toolCount > MAX_SEMANTIC_OPERATIONS) return false;
   semanticOperations.push({id:root,turn,parent:null,kind:'agent.turn',source:'pi-extension-turn-end-v1'});
   semanticOperations.push({id:`${root}-model`,turn,parent:root,kind:'model.response',source:'pi-extension-turn-end-v1'});
   if (!Array.isArray(toolResults)) return true;
   for (let ordinal = 0; ordinal < toolResults.length; ordinal += 1) {
+    const privateId = markerToolId(toolResults[ordinal]);
+    const candidates = privateId === undefined ? undefined : completedMarkerTools.get(privateId);
+    if (markerBindingValid && candidates?.length === 1 && candidates[0].turn === turn && !candidates[0].bound) {
+      candidates[0].bound = true;
+      if (markerBindings.length < MAX_MARKER_BINDINGS) markerBindings.push({marker_operation:candidates[0].operation, semantic_operation:`${root}-tool-${ordinal + 1}`, turn});
+    } else if (candidates) markerBindingValid = false;
     const digest = proxyCallDigest(toolResults[ordinal]);
     const nativeDigest = nativeCallDigest(toolResults[ordinal]);
     semanticOperations.push({id:`${root}-tool-${ordinal + 1}`,turn,parent:root,kind:toolKind(toolName(toolResults[ordinal])),source:'pi-extension-turn-end-v1',...(digest ? {proxy_call_id_sha256:digest} : {}),...(nativeDigest ? {native_call_id_sha256:nativeDigest} : {})});
@@ -1184,6 +1252,8 @@ function publish(event) {
   const summary = { schema_version: 1, completed: true, steps, usage_complete: complete };
   summary.semantic_operations = semanticOperations;
   summary.semantic_markers = markerDocument();
+  if (!markerBindingValid) markerBindings.length = 0;
+  if (turnDestination && clockDomain) summary.semantic_marker_timing = markerTimingDocument();
   if (turnDestination && clockDomain) summary.turn_boundaries = turnDocument(true);
   const message = event?.messages?.at(-1);
   if (message?.role === 'assistant' && ['stop', 'length'].includes(message.stopReason) && Array.isArray(message.content) && !message.content.some(part => part?.type === 'toolCall')) {
@@ -1261,6 +1331,9 @@ export default function(pi) {
     if (!active) { anomaly(id === undefined ? 'tool-end-missing-id' : 'tool-end-without-start'); return; }
     activeTools.delete(id);
     if (markerTurn !== active.turn) anomaly('tool-end-outside-origin-turn');
+    const prior = completedMarkerTools.get(id);
+    if (prior) markerBindingValid = false;
+    else if (completedMarkerTools.size < MAX_MARKER_BINDINGS) completedMarkerTools.set(id, [active]);
     marker('tool-end', active.turn, active.operation);
   });
   pi.on("agent_end", (event) => {
