@@ -46,6 +46,13 @@ Re-run `clog check` afterwards: successful installation does not mean all
 prerequisites are satisfied. JSON is supported for preview, not apply.
 Kernel configuration, LSM boot selection, sysfs and sudo advice must be checked
 against the host; changing a kernel or boot configuration may require a reboot.
+For unavailable LSM and BTF prerequisites, `check` and `setup` also show
+read-only inspection commands, including the running kernel's configuration
+file when it is present. These commands are advisory and are never run by
+`setup --apply`; boot settings and security-module activation require an
+administrator to assess the existing policy and reboot when necessary.
+In JSON, remediation-level privilege and persistence flags describe the host
+change; each advisory command has its own effect flags.
 An explicit `--project-dir` must name the project root; without it, Clog finds
 an initialized parent project. The same selection applies to checks and
 capture. JSON output requires a UTF-8 project path and otherwise fails with a

@@ -353,8 +353,18 @@ struct RemediationCheck {
     working_directory: Option<PathBuf>,
     requires_privilege: bool,
     persistent: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    advice: Vec<AdviceCheck>,
     #[serde(skip)]
     action: Option<crate::collectors::StandaloneSetupAction>,
+}
+
+#[derive(serde::Serialize)]
+struct AdviceCheck {
+    description: &'static str,
+    command: Vec<String>,
+    requires_privilege: bool,
+    persistent: bool,
 }
 
 fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, String> {
@@ -435,6 +445,12 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                             command: action.action.map(|action| action.command()),
                             requires_privilege: action.requires_privilege,
                             persistent: action.persistent,
+                            advice: action.advice.into_iter().map(|advice| AdviceCheck {
+                                description: advice.description,
+                                command: advice.command,
+                                requires_privilege: advice.requires_privilege,
+                                persistent: advice.persistent,
+                            }).collect(),
                             action: action.action,
                         })
                     } else {
@@ -560,9 +576,9 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
                     .map(|reason| format!(": {}", reason.replace('\n', " ")))
                     .unwrap_or_default()
             );
-            if setup && let Some(action) = &feature.remediation {
+            if let Some(action) = &feature.remediation {
                 println!("  {}", action.description);
-                if let Some(command) = &action.command {
+                if setup && let Some(command) = &action.command {
                     if let Some(root) = &action.working_directory {
                         println!("  In project {}: {}", root.display(), command.join(" "));
                     } else {
@@ -571,6 +587,18 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
                             command.join(" ")
                         );
                     }
+                }
+                for advice in &action.advice {
+                    println!("  {}", advice.description);
+                    println!(
+                        "  {}",
+                        advice
+                            .command
+                            .iter()
+                            .map(|arg| shell_quote(arg))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
                 }
             }
         }
@@ -599,6 +627,18 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
         apply_setup(options, &report)?;
     }
     Ok(())
+}
+
+fn shell_quote(argument: &str) -> String {
+    if !argument.is_empty()
+        && argument
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_./+-".contains(&byte))
+    {
+        argument.to_owned()
+    } else {
+        format!("'{}'", argument.replace('\'', "'\\''"))
+    }
 }
 
 fn setup_actions(report: &CheckReport) -> BTreeSet<crate::collectors::StandaloneSetupAction> {
@@ -2045,6 +2085,37 @@ mod tests {
         );
         assert!(helper["remediation"]["working_directory"].is_null());
         assert!(!project.exists());
+    }
+
+    #[test]
+    fn advisory_commands_are_serialized_but_never_become_setup_actions() {
+        let advice = AdviceCheck {
+            description: "inspect",
+            command: vec!["cat".into(), "/proc/cmdline".into()],
+            requires_privilege: false,
+            persistent: false,
+        };
+        let remediation = RemediationCheck {
+            description: "administrator review required",
+            command: None,
+            working_directory: None,
+            requires_privilege: true,
+            persistent: true,
+            advice: vec![advice],
+            action: None,
+        };
+        let value = serde_json::to_value(&remediation).unwrap();
+        assert_eq!(
+            value["advice"][0]["command"],
+            json!(["cat", "/proc/cmdline"])
+        );
+        assert!(value["command"].is_null());
+        assert_eq!(value["advice"][0]["requires_privilege"], false);
+        assert_eq!(value["advice"][0]["persistent"], false);
+        assert!(remediation.action.is_none());
+        assert_eq!(shell_quote("/proc/cmdline"), "/proc/cmdline");
+        assert_eq!(shell_quote("^#? ?CONFIG_(A|B)="), "'^#? ?CONFIG_(A|B)='");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
     }
 
     #[test]
