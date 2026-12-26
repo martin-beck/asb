@@ -51,7 +51,8 @@ impl ControllerCommand {
             let gate = crate::process_gate::executable().map_err(|error| error.to_string())?;
             #[cfg(test)]
             let gate = crate::material_guardian::actual_asb()?;
-            let (command, route) = launch.native(Some(&gate));
+            let (mut command, route) = launch.native(Some(&gate));
+            command.env_remove(crate::process_gate::CONTROLLER_MARKER_FD);
             Ok(Self {
                 command,
                 route: Some(route),

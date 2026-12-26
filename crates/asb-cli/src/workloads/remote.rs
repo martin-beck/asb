@@ -46,6 +46,7 @@ const SUPERVISOR_SETTLEMENT_BUDGET: Duration = Duration::from_secs(30);
 struct SupervisorCollector {
     gate: crate::process_gate::ManagedGate,
     input: Option<std::process::ChildStdin>,
+    marker_input: Option<std::os::unix::net::UnixStream>,
     _pidfd: std::os::fd::OwnedFd,
     owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
 }
@@ -92,6 +93,7 @@ impl SupervisorCollector {
 
     fn settle(&mut self, deadline: Instant) -> &'static str {
         drop(self.input.take());
+        drop(self.marker_input.take());
         loop {
             match self.gate.try_wait() {
                 Ok(Some(status)) if status.success() => return "settled-unqualified",
@@ -117,8 +119,9 @@ impl SupervisorCollector {
         owner: std::sync::Arc<crate::output_lock::OutputLock>,
         event: &Value,
         deadline: Instant,
+        marker: Option<std::os::fd::BorrowedFd<'_>>,
     ) -> Result<Self, String> {
-        use std::os::fd::FromRawFd;
+        use std::os::fd::{AsFd, FromRawFd, OwnedFd};
         use std::os::unix::fs::OpenOptionsExt;
         use std::process::Stdio;
 
@@ -161,13 +164,25 @@ impl SupervisorCollector {
             .arg(capture.join("supervisor-collectors"))
             .arg(pid.to_string())
             .arg(ticks.to_string());
+        if marker.is_some() {
+            launch.arg("--marker-channel");
+        }
         let gate_executable =
             crate::process_gate::executable().map_err(|_| "supervisor guardian unavailable")?;
         let (mut command, route) = launch.native(Some(&gate_executable));
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(log));
+        let (mut marker_input, child_socket) = if marker.is_some() {
+            let (parent, child) = std::os::unix::net::UnixStream::pair()
+                .map_err(|_| "cannot create marker service channel")?;
+            (Some(parent), Some(child))
+        } else {
+            (None, None)
+        };
+        if let Some(child) = child_socket {
+            command.stdin(Stdio::from(OwnedFd::from(child)));
+        } else {
+            command.stdin(Stdio::piped());
+        }
+        command.stdout(Stdio::piped()).stderr(Stdio::from(log));
         crate::process_gate::retain_install_locks(&mut command, &[owner.raw_fd()])
             .map_err(|_| "cannot retain supervisor capture ownership")?;
         let validated = route
@@ -196,9 +211,25 @@ impl SupervisorCollector {
             }
             return Err("supervisor guardian did not start before deadline".into());
         }
-        let result = Self::await_readiness(&mut stdout, &pidfd, expected, deadline);
+        if let (Some(channel), Some(marker)) = (marker_input.as_ref(), marker) {
+            if crate::measurements::marker_descriptor::send_sealed_until(
+                channel.as_fd(),
+                marker,
+                deadline,
+            )
+            .is_err()
+            {
+                drop(marker_input.take());
+                let _ = gate.request_cancel();
+                retain_supervisor_owner(&mut gate, owner);
+                return Err("supervisor marker descriptor handoff failed".into());
+            }
+        }
+        let result =
+            Self::await_readiness(&mut stdout, &pidfd, expected, deadline, marker.is_some());
         if let Err(error) = result {
             drop(input.take());
+            drop(marker_input.take());
             let _ = gate.request_cancel();
             retain_supervisor_owner(&mut gate, owner);
             return Err(error);
@@ -206,6 +237,7 @@ impl SupervisorCollector {
         Ok(Self {
             gate,
             input,
+            marker_input,
             _pidfd: pidfd,
             owner: Some(owner),
         })
@@ -217,6 +249,7 @@ impl SupervisorCollector {
         pidfd: &std::os::fd::OwnedFd,
         expected: crate::measurements::ProcessIdentity,
         deadline: Instant,
+        require_marker: bool,
     ) -> Result<(), String> {
         use std::os::fd::AsRawFd;
         let mut ready = Vec::new();
@@ -277,6 +310,7 @@ impl SupervisorCollector {
             let value: Value =
                 serde_json::from_slice(&ready).map_err(|_| "invalid supervisor readiness")?;
             if !supervisor_ready(&value, expected)
+                || require_marker && value["marker_observer"] != "attached-unqualified"
                 || crate::measurements::ProcessIdentity::read(expected.pid) != Some(expected)
             {
                 return Err("supervisor collector readiness does not match".into());
@@ -309,6 +343,7 @@ fn supervisor_capture_quarantine(
 impl Drop for SupervisorCollector {
     fn drop(&mut self) {
         drop(self.input.take());
+        drop(self.marker_input.take());
         // EOF asks for natural settlement. The guardian watches the caller's
         // death independently and retains descendant custody until quiescent.
         if self.gate.try_wait().ok().flatten().is_none() {
@@ -1234,6 +1269,8 @@ struct Session {
     artifacts: PathBuf,
     #[cfg(target_os = "linux")]
     supervisor_collector: Option<SupervisorCollector>,
+    #[cfg(target_os = "linux")]
+    marker_transport: Option<std::os::unix::net::UnixStream>,
 }
 
 pub(crate) fn require_sdk(root: &std::path::Path, workload: &str) -> Result<(), crate::Error> {
@@ -1350,6 +1387,7 @@ pub(crate) fn launch_with_cpu_allocation(
     launch_inner(tool_id, helper, operation, workload, dataset, context, true)
 }
 
+#[allow(unsafe_code)] // Only the private socket's close-on-exec flag changes in the child.
 fn launch_inner(
     tool_id: &str,
     helper: &str,
@@ -1509,7 +1547,34 @@ fn launch_inner(
         .env("PYTHONDONTWRITEBYTECODE", "1");
     crate::project::apply_network_proxy(&mut command, project_root)
         .map_err(|error| error.to_string())?;
+    #[cfg(target_os = "linux")]
+    let (marker_transport, marker_child) = if snapshot
+        && context.native_snapshot_replay
+        && std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let (parent, child) =
+            std::os::unix::net::UnixStream::pair().map_err(|error| error.to_string())?;
+        let fd = child.as_raw_fd();
+        command.env(crate::process_gate::CONTROLLER_MARKER_FD, fd.to_string());
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        (Some(parent), Some(child))
+    } else {
+        (None, None)
+    };
     let mut controller = Controller::spawn(&mut command)?;
+    #[cfg(target_os = "linux")]
+    drop(marker_child);
     let prepared = (|| -> Result<_, String> {
         let ready =
             controller.receive(Instant::now() + Duration::from_secs(preparation_seconds))?;
@@ -1576,6 +1641,8 @@ fn launch_inner(
         artifacts,
         #[cfg(target_os = "linux")]
         supervisor_collector: None,
+        #[cfg(target_os = "linux")]
+        marker_transport,
     }))
 }
 
@@ -1965,6 +2032,26 @@ impl Session {
                     let startup = optional_supervisor_timeout(&event, deadline);
                     let mut status = "unavailable";
                     #[cfg(target_os = "linux")]
+                    let marker = startup
+                        .filter(|_| {
+                            !launched
+                                && self.snapshot
+                                && context.tool_replay
+                                && self.supervisor_collector.is_none()
+                                && std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER").as_deref()
+                                    == Some(std::ffi::OsStr::new("1"))
+                        })
+                        .and_then(|deadline| {
+                            use std::os::fd::AsFd;
+                            self.marker_transport.take().and_then(|socket| {
+                                crate::measurements::marker_descriptor::receive_until(
+                                    socket.as_fd(),
+                                    deadline,
+                                )
+                                .ok()
+                            })
+                        });
+                    #[cfg(target_os = "linux")]
                     if let Some(startup) = startup.filter(|_| {
                         !launched
                             && self.snapshot
@@ -1972,7 +2059,8 @@ impl Session {
                             && std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER").as_deref()
                                 == Some(std::ffi::OsStr::new("1"))
                             && self.supervisor_collector.is_none()
-                    }) && startup > Instant::now()
+                    }) && marker.is_some()
+                        && startup > Instant::now()
                         && !crate::interruption::requested()
                         && let Ok((capture, owner)) =
                             supervisor_capture_quarantine(context.project_root)
@@ -1982,6 +2070,7 @@ impl Session {
                             owner,
                             &event,
                             startup,
+                            marker.as_ref().map(std::os::fd::AsFd::as_fd),
                         )
                     {
                         self.supervisor_collector = Some(collector);
@@ -2761,6 +2850,7 @@ mod tests {
         super::SupervisorCollector {
             gate,
             input,
+            marker_input: None,
             _pidfd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
             owner: None,
         }
@@ -2870,6 +2960,7 @@ mod tests {
                 &pidfd,
                 expected,
                 start + std::time::Duration::from_millis(250),
+                false,
             )
             .unwrap_err();
             assert!(error.contains(reason), "{error}");
@@ -3087,6 +3178,7 @@ mod tests {
             &pidfd,
             expected,
             start + std::time::Duration::from_secs(3),
+            false,
         )
         .unwrap_err();
         crate::interruption::clear_for_test();
@@ -4169,6 +4261,8 @@ sys.stdout.write(result['project_configuration'])
             artifacts: "retained-attempt".into(),
             #[cfg(target_os = "linux")]
             supervisor_collector: None,
+            #[cfg(target_os = "linux")]
+            marker_transport: None,
         }
     }
 

@@ -136,14 +136,16 @@ fn wait(socket: BorrowedFd<'_>, events: i16, deadline: std::time::Instant) -> io
 /// Receive one bounded frame and close all received descriptors on failure.
 #[allow(dead_code)] // Used by the opt-in supervisor marker handoff.
 pub(crate) fn receive(socket: BorrowedFd<'_>) -> io::Result<OwnedFd> {
-    receive_with_timeout(socket, std::time::Duration::from_secs(5))
+    receive_until(
+        socket,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
 }
 
-fn receive_with_timeout(
+pub(crate) fn receive_until(
     socket: BorrowedFd<'_>,
-    timeout: std::time::Duration,
+    deadline: std::time::Instant,
 ) -> io::Result<OwnedFd> {
-    let deadline = std::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -329,16 +331,22 @@ mod tests {
     fn marker_descriptor_wait_is_bounded_and_disconnect_is_reported() {
         let (sender, receiver) = UnixStream::pair().unwrap();
         assert_eq!(
-            receive_with_timeout(receiver.as_fd(), std::time::Duration::from_millis(10))
-                .unwrap_err()
-                .kind(),
+            receive_until(
+                receiver.as_fd(),
+                std::time::Instant::now() + std::time::Duration::from_millis(10)
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::TimedOut
         );
         drop(sender);
         assert_eq!(
-            receive_with_timeout(receiver.as_fd(), std::time::Duration::from_secs(1))
-                .unwrap_err()
-                .kind(),
+            receive_until(
+                receiver.as_fd(),
+                std::time::Instant::now() + std::time::Duration::from_secs(1)
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData
         );
     }

@@ -132,6 +132,51 @@ fn supervisor_lifecycle_gate(script: String) -> ManagedGate {
         .unwrap()
 }
 
+#[test]
+fn workload_guardian_releases_private_marker_socket_after_principal_exit() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let scope = test_support::Scope::new();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let script = "import os,socket\ns=socket.socket(fileno=int(os.environ.pop('ASB_CONTROLLER_MARKER_FD')))\ns.sendall(b'x')\ns.close()\n";
+    let (mut command, route) = command(&binary, "/usr/bin/python3", &["-c".into(), script.into()]);
+    let (mut parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+    parent
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    let fd = child.as_raw_fd();
+    command.env(crate::process_gate::CONTROLLER_MARKER_FD, fd.to_string());
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut gate = Admission::with_workload_controller(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    drop(child);
+    gate.resume().unwrap();
+    let mut bytes = [0; 1];
+    parent.read_exact(&mut bytes).unwrap();
+    assert_eq!(bytes, *b"x");
+    assert_eq!(parent.read(&mut bytes).unwrap(), 0);
+    assert!(gate.wait().unwrap().success());
+    drop(gate);
+    scope.wait_finished();
+}
+
 fn fixture_pidfd(pid: u32) -> std::fs::File {
     use std::os::fd::FromRawFd;
 

@@ -39,6 +39,8 @@ const WORKLOAD_CLEANUP: &str = "ASB_GATE_WORKLOAD_CLEANUP";
 
 #[cfg(target_os = "linux")]
 const INSTALL_LOCK_FDS: &str = "ASB_GATE_INSTALL_LOCK_FDS";
+#[cfg(target_os = "linux")]
+pub(crate) const CONTROLLER_MARKER_FD: &str = "ASB_CONTROLLER_MARKER_FD";
 
 /// Transfer installation ownership to the guardian until descendant cleanup.
 #[cfg(target_os = "linux")]
@@ -496,6 +498,13 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
             .then(|| prepare_trace_readiness(&mut command))
             .transpose()?;
         let mut child = command.spawn()?;
+        if workload_cleanup && let Some(value) = std::env::var_os(CONTROLLER_MARKER_FD) {
+            let fd = value.to_string_lossy().parse::<i32>().unwrap_or(-1);
+            if fd >= 3 {
+                unsafe { libc::close(fd) };
+            }
+            unsafe { std::env::remove_var(CONTROLLER_MARKER_FD) };
+        }
         if collector_channel_stdin {
             // The guardian must not keep the cooperative peer alive after the
             // principal closes it; its stdin is not needed for supervision.

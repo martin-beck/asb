@@ -216,6 +216,8 @@ closed()
             artifacts: self.0.join("attempt"),
             #[cfg(target_os = "linux")]
             supervisor_collector: None,
+            #[cfg(target_os = "linux")]
+            marker_transport: None,
         }
     }
     fn actual_task_server(&self, grades: &[Value]) -> Session {
