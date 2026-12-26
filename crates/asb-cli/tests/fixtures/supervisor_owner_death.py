@@ -123,11 +123,12 @@ def main():
         process = subprocess.Popen([sys.executable, __file__, "--owner", str(args.asb), name, args.mode],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         descriptors = []
-        owner_descriptor = os.pidfd_open(process.pid)
-        owner_identity = identity(process.pid)
+        owner_descriptor = None
         settled = False
         admitted = False
         try:
+            owner_descriptor = os.pidfd_open(process.pid)
+            owner_identity = identity(process.pid)
             readable, _, _ = select.select([process.stdout], [], [], 15)
             if not readable or process.stdout.readline() != b"READY\n":
                 raise RuntimeError("fixture controller did not publish readiness")
@@ -213,9 +214,12 @@ def main():
                         wait_exit(descriptors, 25)
                     except RuntimeError:
                         print("guardian cleanup remains unconfirmed", file=sys.stderr, flush=True)
+                elif admitted:
+                    print("guardian cleanup remains unconfirmed: no pinned fixture identity", file=sys.stderr, flush=True)
             for descriptor in descriptors:
                 os.close(descriptor)
-            os.close(owner_descriptor)
+            if owner_descriptor is not None:
+                os.close(owner_descriptor)
 
 
 if __name__ == "__main__":
