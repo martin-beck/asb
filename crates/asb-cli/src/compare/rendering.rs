@@ -2458,7 +2458,7 @@ pub(super) fn render_supervisor_observations(document: Option<&Value>) -> String
         return String::new();
     };
     let mut html = String::from(
-        "<details><summary>Replay supervisor observations</summary><p>Partial, same-task observations during snapshot application only. Attempt correspondence is unverified; observations are not assigned to turns and are not causal attribution. They do not cover the agent's tool execution or all descendant tasks. Unmatched observations remain counted below; absent evidence is not zero.</p>",
+        "<details><summary>Replay supervisor observations</summary><p>Partial, same-task observations during snapshot application only. Attempt correspondence is unverified; any turn matches use observed replay correspondence and are not causal attribution. They do not cover the agent's tool execution or all descendant tasks. Unmatched observations remain counted below; absent evidence is not zero.</p>",
     );
     if let Some(status) = document["settlement_status"].as_str() {
         html.push_str(&format!(
