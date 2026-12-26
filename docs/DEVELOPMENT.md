@@ -208,8 +208,8 @@ Only a complete stream with its terminal frame is accepted. A bounded
 nonblocking write may omit it when the reader cannot keep up. Guest transfer
 uses the private artifact channel, treating identity export or import failure as
 optional; report relationships use checksummed ordered pages. The existing
-per-turn operation and total-document limits remain; this does not add
-controller-custody support. The report consumes validated pages as per-turn
+per-turn operation and total-document limits remain. Both supported custody
+modes use this transfer. The report consumes validated pages as per-turn
 correspondence counts, not as causal collector attribution; their original
 keyed identity match cannot be reauthenticated after the key is discarded.
 The private page files and their aliases are excluded from report artifacts.

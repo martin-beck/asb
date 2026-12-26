@@ -2059,14 +2059,21 @@ pub(crate) fn publish(
         operation.proxy_call_id_sha256 = None;
         operation.native_call_id_sha256 = None;
     }
+    let proxy_records = proxy_observations
+        .len()
+        .saturating_add(assigned_proxy_observations.len());
+    let existing_records = semantic_operations
+        .len()
+        .saturating_add(observed_operations.len())
+        .saturating_add(proxy_records);
     let within_record_limit = validate_operation_document_record_count(
         semantic_operations.len(),
         observed_operations.len(),
-        proxy_observations
-            .len()
-            .saturating_add(assigned_proxy_observations.len()),
+        proxy_records,
     )
     .is_ok();
+    let replay_identity = replay_identity
+        .filter(|identity| replay_identity_fits_record_budget(existing_records, identity));
     let mut document = serde_json::json!({
         "schema_version":1,
         "status":"partial",
@@ -2123,7 +2130,7 @@ fn attach_optional_replay_identity(
     let Some(identity) = identity else {
         return;
     };
-    if existing_records.saturating_add(identity.assigned.len()) > MAX_OPERATION_DOCUMENT_RECORDS {
+    if !replay_identity_fits_record_budget(existing_records, identity) {
         return;
     }
     let Ok(value) = serde_json::to_value(identity) else {
@@ -2141,6 +2148,13 @@ fn attach_optional_replay_identity(
             .expect("operation document")
             .remove("native_replay_observation");
     }
+}
+
+fn replay_identity_fits_record_budget(
+    existing_records: usize,
+    identity: &NativeReplayIdentity,
+) -> bool {
+    existing_records.saturating_add(identity.assigned.len()) <= MAX_OPERATION_DOCUMENT_RECORDS
 }
 
 fn attach_paged_replay_identity(
@@ -3323,6 +3337,14 @@ mod tests {
         };
         let mut record_limit = serde_json::json!({"status":"partial"});
         let expected = record_limit.clone();
+        assert!(replay_identity_fits_record_budget(
+            MAX_OPERATION_DOCUMENT_RECORDS - 1,
+            &identity
+        ));
+        assert!(!replay_identity_fits_record_budget(
+            MAX_OPERATION_DOCUMENT_RECORDS,
+            &identity
+        ));
         attach_optional_replay_identity(
             &mut record_limit,
             Some(&identity),
