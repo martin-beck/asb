@@ -1518,7 +1518,7 @@ class GuestBootstrapTests(unittest.TestCase):
                         execute_agent(task, {}, None, None, None)
                 message = str(caught.exception)
                 self.assertIn('attempt remains incomplete', message)
-                self.assertIn('timed out' if timed_out else 'was cancelled' if cancelled else f'exited with code {exit_code}', message)
+                self.assertIn('timed out' if timed_out else 'was cancelled' if cancelled else f'reported exit code {exit_code}; agent completion was not confirmed', message)
                 self.assertIn('guest-error-stderr.log', message)
                 self.assertEqual('cleanup also failed' in message, cleanup_fails)
                 self.assertEqual(calls, ['reset', 'interrupt'])

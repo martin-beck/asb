@@ -1351,6 +1351,25 @@ class SnapshotServiceTest(unittest.TestCase):
                 process.kill();process.wait()
             process.stdout.close()
 
+    def test_guest_interruption_aborts_without_normal_snapshot_finalization(self):
+        process=subprocess.Popen([sys.executable,'-c','import sys; sys.stdin.buffer.read()'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        supervisor=object.__new__(GuestSnapshot)
+        supervisor.process=process;supervisor.log=io.BytesIO()
+        try:
+            with patch.object(supervisor, 'close', side_effect=AssertionError('normal finalization')):
+                with self.assertRaisesRegex(ExecutionError,'agent completion was not confirmed'):
+                    with ExitStack() as stack:
+                        stack.push(lambda exc_type,exc,tb:settle_on_exit(supervisor,exc_type,exc,tb))
+                        raise ExecutionError('agent completion was not confirmed')
+            self.assertIsNone(supervisor.process)
+            self.assertIsNotNone(process.poll())
+            self.assertTrue(supervisor.log.closed)
+        finally:
+            if process.poll() is None:
+                process.kill();process.wait()
+            process.stdout.close()
+
     def test_guest_supervisor_uses_automatic_capacity_by_default(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory);container=SimpleNamespace(id='fixture-container', reload=lambda:None,

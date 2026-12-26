@@ -1323,7 +1323,7 @@ def _execute_agent(task, request, before_resume, on_output, cancelled, resources
     if observation.get("agent_tree_cleanup") == "owned-container-reset" and supervisor is not None:
         reason = ("timed out" if observation.get("timed_out") else
                   "was cancelled" if observation.get("cancelled") else
-                  f"exited with code {observation.get('exit_code')}")
+                  f"reported exit code {observation.get('exit_code')}; agent completion was not confirmed")
         logs = [observation[key] for key in ("guest_error_log", "guest_error_stdout_log", "guest_error_stderr_log")
                 if key in observation]
         details = f"; inspect {', '.join(dict.fromkeys(logs))}" if logs else ""
