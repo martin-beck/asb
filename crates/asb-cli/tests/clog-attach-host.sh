@@ -83,8 +83,9 @@ collector=
 kill -0 "$child"
 for session in "$output"/pid-*; do
     test -s "$session/attach-session.json"
-    test -s "$session/apparmor.html"
-    test -s "$session/landlock.html"
+    for name in apparmor landlock; do
+        test -s "$session/$name.html" || test -s "$session/$name-report/index.html"
+    done
     test -s "$session/measurements/apparmor.stdout"
     test -s "$session/measurements/landlock.stdout"
     grep -q 'last-requested-root-exited' "$session/attach-session.json"
@@ -96,6 +97,9 @@ from pathlib import Path
 import sys
 
 receipts = [json.loads(path.read_text()) for path in Path(sys.argv[1]).glob("pid-*/attach-session.json")]
+selection = json.loads((Path(sys.argv[1]) / "collector-selection.json").read_text())
+assert selection["mode"] == "attach" and selection["automatic"] is True
+assert set(selection["selected"]) == {"apparmor", "landlock"}
 assert len(receipts) == 2
 assert isinstance(receipts[0]["stop_request_unix_ms"], int)
 assert receipts[0]["stop_request_unix_ms"] == receipts[1]["stop_request_unix_ms"]
@@ -103,7 +107,9 @@ assert "not a capture cutoff" in receipts[0]["stop_request_semantics"]
 PY
 for pidfile in child dynamic-child dynamic-grandchild; do
     pid=$(<"$scratch/$pidfile")
-    for report in "$output/pid-$second_root/apparmor.html" "$output/pid-$second_root/landlock.html"; do
+    for name in apparmor landlock; do
+        report="$output/pid-$second_root/$name.html"
+        if [[ ! -f "$report" ]]; then report="$output/pid-$second_root/$name-report/index.html"; fi
         grep -q "Process $pid," "$report" || {
             printf 'missing %s PID %s in %s\n' "$pidfile" "$pid" "$report" >&2
             exit 1

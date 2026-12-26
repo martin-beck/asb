@@ -338,10 +338,88 @@ pub(super) fn entry(args: Vec<OsString>) -> ExitCode {
     }
 }
 
+#[derive(serde::Serialize)]
 struct Capability {
     name: &'static str,
     ready: bool,
     explanation: String,
+}
+
+fn select_collectors(
+    requested: &[String],
+    available: &[Capability],
+) -> Result<Vec<String>, String> {
+    if requested.is_empty() {
+        let selected = available
+            .iter()
+            .filter_map(|capability| {
+                if capability.ready {
+                    Some(capability.name.to_owned())
+                } else {
+                    eprintln!(
+                        "clog: {} unavailable: {}",
+                        capability.name, capability.explanation
+                    );
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Err("no collector prerequisites are available; run `clog check`".into());
+        }
+        Ok(selected)
+    } else {
+        for name in requested {
+            let capability = available
+                .iter()
+                .find(|item| item.name == name)
+                .expect("validated collector");
+            if !capability.ready {
+                return Err(format!("{name} unavailable: {}", capability.explanation));
+            }
+        }
+        Ok(requested.to_vec())
+    }
+}
+
+fn selection_error(error: String, requested: &[String]) -> String {
+    if requested.is_empty() {
+        error
+    } else {
+        let flags = requested
+            .iter()
+            .map(|name| format!(" --collector {name}"))
+            .collect::<String>();
+        format!("{error}; run `clog check{flags}` with the same project and collector options")
+    }
+}
+
+fn write_selection_receipt(
+    output: &Path,
+    mode: &str,
+    automatic: bool,
+    selected: &[String],
+    available: &[Capability],
+) -> Result<(), String> {
+    let receipt = serde_json::json!({
+        "schema_version": 1,
+        "mode": mode,
+        "automatic": automatic,
+        "selected": selected,
+        "prerequisites": available,
+        "qualification": "Selection records prerequisite observations, not successful attachment, complete coverage, or absence of event loss. Explicitly selected collectors remain required at startup."
+    });
+    let data = serde_json::to_vec_pretty(&receipt).map_err(|error| error.to_string())?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(output.join("collector-selection.json"))
+        .and_then(|mut file| file.write_all(&data))
+        .map_err(|error| format!("cannot write collector selection receipt in {}; a partial receipt may remain: {error}", output.display()))
 }
 
 fn resolve_project(
@@ -1180,34 +1258,9 @@ fn run(mut options: Options) -> Result<u8, String> {
             ));
         }
     }
-    if options.collectors.is_empty() {
-        for capability in &available {
-            if capability.ready {
-                options.collectors.push(capability.name.into());
-            } else {
-                eprintln!(
-                    "clog: {} unavailable: {}",
-                    capability.name, capability.explanation
-                );
-            }
-        }
-        if options.collectors.is_empty() {
-            return Err("no collector prerequisites are available; run `clog check`".into());
-        }
-    } else {
-        for name in &options.collectors {
-            let capability = available
-                .iter()
-                .find(|capability| capability.name == name)
-                .expect("validated collector");
-            if !capability.ready {
-                return Err(format!(
-                    "{name} unavailable: {}; run `clog check`",
-                    capability.explanation
-                ));
-            }
-        }
-    }
+    let automatic = options.collectors.is_empty();
+    options.collectors = select_collectors(&options.collectors, &available)
+        .map_err(|error| selection_error(error, &options.collectors))?;
     let (project, config) = resolve_project(&options.project, options.project_explicit)
         .map_err(|error| error.to_string())?;
     let tools = crate::project::resolve(&project, &config.tools_dir);
@@ -1222,6 +1275,7 @@ fn run(mut options: Options) -> Result<u8, String> {
             )
         })?;
     let output = fs::canonicalize(&options.output).map_err(|error| error.to_string())?;
+    write_selection_receipt(&output, "run", automatic, &options.collectors, &available)?;
     let measurements = output.join("measurements");
     let mut session = crate::measurements::Session::start_with_resolved_collectors_and_parent(
         &project,
@@ -1598,25 +1652,9 @@ fn attach(
         options.project_explicit,
         &options.collector_options,
     );
-    if options.collectors.is_empty() {
-        options.collectors = available
-            .iter()
-            .filter(|item| item.ready)
-            .map(|item| item.name.to_owned())
-            .collect();
-    }
-    if options.collectors.is_empty() {
-        return Err("no collector prerequisites are available; run `clog check`".into());
-    }
-    for name in &options.collectors {
-        let capability = available
-            .iter()
-            .find(|item| item.name == name)
-            .expect("validated collector");
-        if !capability.ready {
-            return Err(format!("{name} unavailable: {}", capability.explanation));
-        }
-    }
+    let automatic = options.collectors.is_empty();
+    options.collectors = select_collectors(&options.collectors, &available)
+        .map_err(|error| selection_error(error, &options.collectors))?;
     let (project, config) = resolve_project(&options.project, options.project_explicit)
         .map_err(|error| error.to_string())?;
     let tools = crate::project::resolve(&project, &config.tools_dir);
@@ -1630,6 +1668,13 @@ fn attach(
             )
         })?;
     let output = fs::canonicalize(&options.output).map_err(|error| error.to_string())?;
+    write_selection_receipt(
+        &output,
+        "attach",
+        automatic,
+        &options.collectors,
+        &available,
+    )?;
     let mut sessions = Vec::new();
     let startup = (|| -> Result<(), String> {
         for (root, pinned) in identities.iter().zip(&roots) {
@@ -2518,6 +2563,69 @@ mod tests {
             .is_err()
         );
         assert!(parse(args(&["run", "--collector", "landlock", "--", "true"])).is_ok());
+    }
+
+    #[test]
+    fn selection_receipt_preserves_observations_and_existing_files() {
+        let available = vec![
+            Capability {
+                name: "apparmor",
+                ready: true,
+                explanation: "prerequisites found".into(),
+            },
+            Capability {
+                name: "landlock",
+                ready: false,
+                explanation: "LSM inactive".into(),
+            },
+        ];
+        let selected = select_collectors(&[], &available).unwrap();
+        assert_eq!(selected, ["apparmor"]);
+        assert!(
+            select_collectors(&["landlock".into()], &available)
+                .unwrap_err()
+                .contains("LSM inactive")
+        );
+        assert!(
+            selection_error("unavailable".into(), &["landlock".into()])
+                .contains("clog check --collector landlock")
+        );
+        assert!(select_collectors(&[], &available[1..]).is_err());
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-selection-")
+            .unwrap();
+        write_selection_receipt(&root, "attach", true, &selected, &available).unwrap();
+        let path = root.join("collector-selection.json");
+        let bytes = fs::read(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["mode"], "attach");
+        assert_eq!(value["automatic"], true);
+        assert_eq!(value["selected"], json!(["apparmor"]));
+        assert_eq!(value["prerequisites"][1]["ready"], false);
+        assert_eq!(value["prerequisites"][1]["explanation"], "LSM inactive");
+        assert!(
+            value["qualification"]
+                .as_str()
+                .unwrap()
+                .contains("not successful attachment")
+        );
+        assert!(write_selection_receipt(&root, "run", false, &selected, &available).is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn receipt_write_failure_does_not_replace_an_existing_entry() {
+        use std::os::unix::fs::symlink;
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-selection-")
+            .unwrap();
+        let target = root.join("target");
+        fs::write(&target, b"unchanged").unwrap();
+        symlink(&target, root.join("collector-selection.json")).unwrap();
+        let error = write_selection_receipt(&root, "run", true, &[], &[]).unwrap_err();
+        assert!(error.contains("partial receipt may remain"));
+        assert_eq!(fs::read(target).unwrap(), b"unchanged");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
