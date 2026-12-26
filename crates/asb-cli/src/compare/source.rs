@@ -1943,6 +1943,8 @@ pub(super) fn attach_supervisor_run_observation(
     run: &Value,
     documents: &mut BTreeMap<String, Value>,
 ) {
+    // This derived report belongs to this run, even when the map is reused.
+    documents.remove("supervisor-observation-report");
     let Some(observation) = run.get("supervisor_observation") else {
         return;
     };
@@ -2818,6 +2820,53 @@ mod landlock_qualification_tests {
         fs::write(&path, "malformed").unwrap();
         let (_, _, _, documents) = load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
         assert!(!documents.contains_key("supervisor-observation-report"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_current_supervisor_observation_never_reuses_previous_evidence() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-retry-")
+                .unwrap();
+        let old_path = root.join("supervisor-marker-observation.json");
+        let old_capture = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified",
+            "controller_attempt":"asb-00000000000000010000000000000002",
+            "settlement_status":"settled-unqualified","target":{"pid":42,"start_time_ticks":100},
+            "collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach",
+              "hook_quality":"unqualified-live-attach","markers":[],"events":[
+                {"sequence":2,"pid":42,"tid":42,"generation":10,"leader_generation":10,
+                 "hook_id":7,"entry_ns":120,"exit_ns":130}]},"landlock":{"status":"unavailable"}}});
+        let old_bytes = old_capture.to_string();
+        fs::write(&old_path, &old_bytes).unwrap();
+
+        for observation in [
+            None,
+            Some(serde_json::json!({"status":"unavailable","reason":"observation-size-limit"})),
+        ] {
+            let mut run = serde_json::json!({"native_replay_consumed":true,
+                "replay_selection":{"tools":"native-snapshot"},
+                "task":{"attempt_id":"asb-00000000000000010000000000000003"}});
+            if let Some(value) = observation {
+                run["supervisor_observation"] = value;
+            }
+            fs::write(root.join("run.json"), run.to_string()).unwrap();
+            let current_run = read_json(&root.join("run.json")).unwrap();
+            let (_, _, _, mut documents) =
+                load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
+            assert!(!documents.contains_key("supervisor-marker-observation"));
+            documents.insert("supervisor-observation-report".into(), old_capture.clone());
+            attach_supervisor_run_observation(&current_run, &mut documents);
+            let report = documents.get("supervisor-observation-report");
+            let html = super::super::rendering::render_supervisor_observations(report);
+            if current_run.get("supervisor_observation").is_some() {
+                assert!(html.contains("observation-size-limit"));
+                assert!(!html.contains("settled-unqualified"));
+            } else {
+                assert!(report.is_none());
+                assert!(html.is_empty());
+            }
+        }
+        assert_eq!(fs::read_to_string(&old_path).unwrap(), old_bytes);
         fs::remove_dir_all(root).unwrap();
     }
 
