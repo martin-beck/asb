@@ -185,6 +185,25 @@ pub(super) struct CompletedExecution {
     elapsed_ms: Option<u128>,
 }
 
+#[cfg(test)]
+pub(crate) fn integration_import_replay_identity(
+    metadata: Value,
+    artifact_output: &Path,
+) -> Option<crate::measurements::turns::NativeReplayIdentity> {
+    let event = serde_json::json!({"event":"completed","result":{
+        "exit_code":0,"stdout":"","stderr":"","elapsed_seconds":0,
+        "metadata":metadata
+    }});
+    CompletedExecution::decode_with_artifacts(
+        &event,
+        ProcessLifetime::Quiesce,
+        Some(artifact_output),
+    )
+    .unwrap()
+    .metadata
+    .replay_observation
+}
+
 impl CompletedExecution {
     #[cfg(test)]
     pub fn decode(event: &Value, lifetime: ProcessLifetime) -> Result<Self, String> {

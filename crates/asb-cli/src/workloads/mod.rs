@@ -132,6 +132,8 @@ pub(crate) mod session;
 pub(crate) mod staging;
 pub(crate) mod summary;
 mod task_protocol;
+#[cfg(test)]
+pub(crate) use task_protocol::integration_import_replay_identity;
 pub(crate) fn runtime_inputs(
     name: &str,
     context: &crate::runtime_inputs::Context<'_>,
