@@ -368,66 +368,158 @@ impl RunMeasurement<'_> {
     fn accept_supervisor_observation(&mut self, observation: Option<serde_json::Value>) {
         // Sweep checkpoint recovery has a 1 MiB run-record limit. Optional
         // evidence must never make an otherwise valid run exceed that limit.
-        self.supervisor_observation = observation;
-        for name in ["apparmor", "landlock"] {
-            if self.supervisor_observation.is_none()
-                || crate::evidence::json_bytes(self).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
-            {
-                return;
-            }
-            if let Some(item) = self
-                .supervisor_observation
-                .as_mut()
-                .and_then(|value| value.get_mut("collectors"))
-                .and_then(|value| value.get_mut(name))
-            {
-                *item =
-                    serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"});
+        self.supervisor_observation = None;
+        let Some(observation) = observation else {
+            return;
+        };
+        self.supervisor_observation = bound_supervisor_observation(observation, |candidate| {
+            let mut record = self.clone();
+            record.supervisor_observation = Some(candidate.clone());
+            crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
+        });
+    }
+}
+
+/// Retain the largest useful subset, preferring the smaller collector when
+/// only one can fit. Each candidate is measured in its actual enclosing record.
+fn bound_supervisor_observation(
+    value: serde_json::Value,
+    mut fits: impl FnMut(&serde_json::Value) -> bool,
+) -> Option<serde_json::Value> {
+    if fits(&value) {
+        return Some(value);
+    }
+    let unavailable =
+        serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"});
+    let mut candidates = Vec::new();
+    for (discard, retain) in [("apparmor", "landlock"), ("landlock", "apparmor")] {
+        let Some((observed, size)) = value
+            .get("collectors")
+            .and_then(|items| items.get(retain))
+            .and_then(|item| {
+                serde_json::to_vec(item).ok().map(|bytes| {
+                    (
+                        item.get("status").and_then(serde_json::Value::as_str)
+                            != Some("unavailable"),
+                        bytes.len(),
+                    )
+                })
+            })
+        else {
+            continue;
+        };
+        let mut candidate = value.clone();
+        if let Some(item) = candidate
+            .get_mut("collectors")
+            .and_then(|items| items.get_mut(discard))
+        {
+            *item = unavailable.clone();
+            if fits(&candidate) {
+                candidates.push(((observed, size), candidate));
             }
         }
-        if crate::evidence::json_bytes(self).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
-            self.supervisor_observation = Some(
-                serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"}),
-            );
-            if crate::evidence::json_bytes(self).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
-                self.supervisor_observation = None;
-            }
+    }
+    if let Some((_, candidate)) = candidates.into_iter().max_by_key(|(size, _)| *size) {
+        return Some(candidate);
+    }
+    let mut candidate = value;
+    for name in ["apparmor", "landlock"] {
+        if let Some(item) = candidate
+            .get_mut("collectors")
+            .and_then(|items| items.get_mut(name))
+        {
+            *item = unavailable.clone();
         }
+    }
+    if fits(&candidate) {
+        Some(candidate)
+    } else if fits(&unavailable) {
+        Some(unavailable)
+    } else {
+        None
     }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn bound_supervisor_transport(mut value: serde_json::Value) -> serde_json::Value {
-    for name in ["apparmor", "landlock"] {
-        if serde_json::to_vec(&value)
+pub(crate) fn bound_supervisor_transport(value: serde_json::Value) -> serde_json::Value {
+    bound_supervisor_observation(value, |candidate| {
+        serde_json::to_vec(candidate)
             .is_ok_and(|bytes| bytes.len() <= MAX_SUPERVISOR_OBSERVATION_BYTES)
-        {
-            return value;
-        }
-        if let Some(item) = value
-            .get_mut("collectors")
-            .and_then(|items| items.get_mut(name))
-        {
-            *item = serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"});
-        }
-    }
-    value
+    })
+    .unwrap_or_else(
+        || serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"}),
+    )
 }
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn supervisor_transport_overflow_preserves_other_collector_and_reason() {
-    let value = serde_json::json!({"schema_version":2,"collectors":{
-        "apparmor":{"events":"x".repeat(MAX_SUPERVISOR_OBSERVATION_BYTES)},
-        "landlock":{"status":"observed"}
-    }});
-    let bounded = bound_supervisor_transport(value);
+    for (large, small) in [("apparmor", "landlock"), ("landlock", "apparmor")] {
+        let mut value = serde_json::json!({"schema_version":2,"collectors":{
+            "apparmor":{"status":"observed"},"landlock":{"status":"observed"}}});
+        value["collectors"][large]["events"] =
+            serde_json::json!("x".repeat(MAX_SUPERVISOR_OBSERVATION_BYTES));
+        let bounded = bound_supervisor_transport(value);
+        assert_eq!(
+            bounded["collectors"][large]["reason"],
+            "observation-size-limit"
+        );
+        assert_eq!(bounded["collectors"][small]["status"], "observed");
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= MAX_SUPERVISOR_OBSERVATION_BYTES);
+    }
+}
+
+#[test]
+fn supervisor_overflow_selects_collector_against_actual_record_budget() {
+    let limit = 1024;
+    let observation = |apparmor: usize, landlock: usize| {
+        serde_json::json!({"schema_version":2,"collectors":{
+        "apparmor":{"status":"observed","events":"x".repeat(apparmor)},
+        "landlock":{"status":"observed","events":"x".repeat(landlock)}}})
+    };
+    let bound = |value, metadata: usize| {
+        bound_supervisor_observation(value, |candidate| {
+            crate::evidence::json_bytes(&serde_json::json!({"metadata":"m".repeat(metadata),"supervisor_observation":candidate}))
+            .is_ok_and(|bytes| bytes.len() <= limit)
+        })
+    };
+    for (large, small) in [("apparmor", "landlock"), ("landlock", "apparmor")] {
+        let mut value = observation(10, 10);
+        value["collectors"][large]["events"] = serde_json::json!("x".repeat(limit));
+        let selected = bound(value, 20).unwrap();
+        assert_eq!(
+            selected["collectors"][large]["reason"],
+            "observation-size-limit"
+        );
+        assert_eq!(selected["collectors"][small]["status"], "observed");
+    }
+    let both = bound(observation(limit, limit), 20).unwrap();
     assert_eq!(
-        bounded["collectors"]["apparmor"]["reason"],
+        both["collectors"]["apparmor"]["reason"],
         "observation-size-limit"
     );
-    assert_eq!(bounded["collectors"]["landlock"]["status"], "observed");
-    assert!(serde_json::to_vec(&bounded).unwrap().len() <= MAX_SUPERVISOR_OBSERVATION_BYTES);
+    assert_eq!(
+        both["collectors"]["landlock"]["reason"],
+        "observation-size-limit"
+    );
+    let either = bound(observation(350, 250), 180).unwrap();
+    assert_eq!(either["collectors"]["apparmor"]["status"], "observed");
+    assert_eq!(
+        either["collectors"]["landlock"]["reason"],
+        "observation-size-limit"
+    );
+    for (available, missing) in [("apparmor", "landlock"), ("landlock", "apparmor")] {
+        let mut value = observation(0, 0);
+        value["collectors"][missing] =
+            serde_json::json!({"status":"unavailable", "reason":"a".repeat(800)});
+        let selected = bound(value, 350).unwrap();
+        assert_eq!(selected["collectors"][available]["status"], "observed");
+        assert_eq!(
+            selected["collectors"][missing]["reason"],
+            "observation-size-limit"
+        );
+    }
+    assert!(bound(observation(10, 10), limit).is_none());
 }
 
 #[derive(Serialize)]
@@ -2175,33 +2267,16 @@ impl Session {
         }
         #[cfg(target_os = "linux")]
         if let Some(observation) = self.supervisor_observation.take() {
-            record["supervisor_observation"] = observation;
-            for name in ["apparmor", "landlock"] {
-                if crate::evidence::json_bytes(&record)
-                    .is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
-                {
-                    break;
-                }
-                if let Some(item) = record
-                    .get_mut("supervisor_observation")
-                    .and_then(|value| value.get_mut("collectors"))
-                    .and_then(|value| value.get_mut(name))
-                {
-                    *item = serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"});
-                }
-            }
-            if crate::evidence::json_bytes(&record).map_or(true, |bytes| bytes.len() > 1024 * 1024)
-            {
-                record["supervisor_observation"] =
-                    serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"});
-                if crate::evidence::json_bytes(&record)
-                    .map_or(true, |bytes| bytes.len() > 1024 * 1024)
-                {
-                    record
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("supervisor_observation");
-                }
+            if let Some(bounded) = bound_supervisor_observation(observation, |candidate| {
+                record["supervisor_observation"] = candidate.clone();
+                crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
+            }) {
+                record["supervisor_observation"] = bounded;
+            } else {
+                record
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("supervisor_observation");
             }
         }
         write_json(&self.dir.join("run.json"), &record)?;
@@ -4193,6 +4268,14 @@ mod tests {
         );
         assert_eq!(bounded["collectors"]["landlock"]["status"], "observed");
         assert!(crate::evidence::json_bytes(&bounded_run).is_ok());
+        let mut bounded_run = run.clone();
+        bounded_run.accept_supervisor_observation(Some(serde_json::json!({"schema_version":2,"collectors":{"apparmor":{"status":"observed"},"landlock":{"events":"x".repeat(1024 * 1024)}}})));
+        let bounded = bounded_run.supervisor_observation.as_ref().unwrap();
+        assert_eq!(
+            bounded["collectors"]["landlock"]["reason"],
+            "observation-size-limit"
+        );
+        assert_eq!(bounded["collectors"]["apparmor"]["status"], "observed");
         session
             .event(collectors::LifecycleEvent::RunFinishing)
             .unwrap();
