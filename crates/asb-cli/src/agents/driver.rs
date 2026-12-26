@@ -957,6 +957,15 @@ fn prepare(request: &GuestRequest) -> Result<PreparedGuest, Error> {
     })
 }
 
+fn replay_identity_observation_enabled(request: &GuestRequest) -> bool {
+    request.tool_replay
+        && request.native_tool_launch.is_some()
+        && request.snapshot_private_mount
+        && super::find(&request.config.agent)
+            .is_some_and(|adapter| adapter.supports_replay_identity())
+        && request.observation_key.is_some()
+}
+
 fn run(request: GuestRequest) -> Result<u8, Error> {
     let archive_gate_released = consume_gate_release()?;
     let shared_launch_window = shared_launch_window(request.shared_launch_seconds)?;
@@ -1078,13 +1087,7 @@ fn run(request: GuestRequest) -> Result<u8, Error> {
             ));
         }
     }
-    let observe_replay = request.tool_replay
-        && request.native_tool_launch.is_some()
-        && request.snapshot_private_mount
-        && !request.snapshot_controller_custody
-        && super::find(&request.config.agent)
-            .is_some_and(|adapter| adapter.supports_replay_identity())
-        && request.observation_key.is_some();
+    let observe_replay = replay_identity_observation_enabled(&request);
     let mut auxiliary = auxiliary_plan
         .map(|plan| {
             if observe_replay {

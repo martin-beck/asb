@@ -192,8 +192,11 @@ to a process, tool call, or turn. Persisted relationships are checked against
 the retained semantic operations but cannot reauthenticate the discarded keyed
 comparison. The broker receives the key in its startup environment and deletes
 it on startup; same-user process inspection or inherited startup hooks may see
-it before deletion. The receipt is best effort and is omitted for
-controller-custody snapshots. Run `node crates/asb-cli/tests/native_replay_observation.mjs`,
+it before deletion. The receipt is best effort in both in-guest and
+controller-custody snapshots; isolated custody keeps snapshot storage in a
+separate sidecar, while the broker observation still belongs to the guest
+service. It does not link that sidecar's tasks to the measured process tree.
+Run `node crates/asb-cli/tests/native_replay_observation.mjs`,
 `node crates/asb-cli/tests/opencode_native_plugin.mjs`, and
 `cargo test -p asb-cli --lib optional_real_native_replay_service` for offline
 fixtures. They do not establish coverage for installed agent versions or real
