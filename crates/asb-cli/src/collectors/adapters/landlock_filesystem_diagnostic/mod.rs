@@ -35,6 +35,11 @@ pub(crate) fn boundary_fixture_ready(capture: &[u8]) -> Result<bool, String> {
 }
 
 #[cfg(test)]
+pub(crate) fn validate_complete_fixture_capture(capture: &[u8]) -> Result<(), String> {
+    core_protocol::visit(capture, |_| Ok(())).map(|_| ())
+}
+
+#[cfg(test)]
 pub(crate) fn validate_boundary_fixture(
     capture: &[u8],
     children: &[(u32, u64)],
