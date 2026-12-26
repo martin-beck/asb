@@ -1126,15 +1126,16 @@ pub(super) fn visit_lifecycle_with_losses<R: Read>(
                     &record,
                     target.ok_or("lifecycle record lacks a target receipt")?,
                 )?;
-                if !lifecycle_limit_exceeded && lifecycle_uncertainty.is_none() {
-                    if let Err(error) = lifecycle_state.observe(&record, target) {
-                        if error == "Landlock lifecycle identity limit exceeded" {
-                            lifecycle_limit_exceeded = true;
-                        } else if !allow_losses {
-                            return Err(error);
-                        } else {
-                            lifecycle_uncertainty = Some(error);
-                        }
+                if !lifecycle_limit_exceeded
+                    && lifecycle_uncertainty.is_none()
+                    && let Err(error) = lifecycle_state.observe(&record, target)
+                {
+                    if error == "Landlock lifecycle identity limit exceeded" {
+                        lifecycle_limit_exceeded = true;
+                    } else if !allow_losses {
+                        return Err(error);
+                    } else {
+                        lifecycle_uncertainty = Some(error);
                     }
                 }
                 let count = match record.kind {
@@ -1168,10 +1169,11 @@ pub(super) fn visit_lifecycle_with_losses<R: Read>(
     let integrity = final_receipt
         .ok_or_else(|| "Landlock CO-RE stream has no final integrity receipt".to_string())?;
     integrity.validate(allow_losses)?;
-    if let Some(error) = &lifecycle_uncertainty {
-        if integrity.ring_buffer_drops == 0 && integrity.lifecycle_gaps == 0 {
-            return Err(error.clone());
-        }
+    if let Some(error) = &lifecycle_uncertainty
+        && integrity.ring_buffer_drops == 0
+        && integrity.lifecycle_gaps == 0
+    {
+        return Err(error.clone());
     }
     Ok(StreamSummary {
         target,
