@@ -87,15 +87,15 @@ until a separate, independently verified capture qualification exists. Marker
 pairs identify synchronous supervisor apply calls, not the original agent tool
 execution or its causal effects.
 
-The comparison report can additionally show an explicitly partial
-observational summary when a bounded supervisor capture contains hook records
-and paired markers. It matches only strictly contained records on the same
-generation-qualified task to an existing broker-observed replay sequence and
-semantic turn. Failed, unmatched, boundary-crossing and overlapping records
-remain unassigned. This is separate from the qualified join, does not verify
-the broker's identity or establish causality, and does not include events that
-were not captured. Marker-only receipts cannot provide hook counts and are
-shown as unavailable, not as zero.
+The comparison report can additionally show an explicitly partial summary of
+bounded supervisor hook observations and marker intervals. Because the
+available replay identity does not establish correspondence to the marker
+attempt, no hook observation is assigned to a semantic turn. Loss, unavailable
+binding, boundary-crossing and overlapping observations remain separately
+counted as unassigned. Marker and hook quality and collector settlement are
+reported separately. This does not establish causality, cover agent tool
+execution or account for events that were not captured. Marker-only receipts
+cannot provide hook counts and are shown as unavailable, not as zero.
 
 Snapshot replay offers an opt-in bounded application witness for an embedding
 caller. It records before and after the synchronous snapshot apply operation,
