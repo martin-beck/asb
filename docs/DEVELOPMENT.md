@@ -1,7 +1,8 @@
 # Development
 
 The private `__asb-supervisor-collect` service is a controller-owned building
-block, not a user-facing command and not yet connected to snapshot replay. It
+block, not a user-facing command. An opt-in snapshot replay may request it
+before the replay supervisor starts its handlers. It
 attaches separate AppArmor and Landlock instances to one PID and start-tick
 identity using the `clog attach` path, writes private bounded capture files to
 a new directory, and sends a readiness frame only after both helper receipts
@@ -14,6 +15,60 @@ parent, and an unrelated-process exclusion while that process remains alive;
 it does not exercise a replay or an agent. Live-attach incompleteness,
 loss, a tick-based root match, and unknown causal ownership remain explicit;
 readiness does not prove complete ancestry or permit per-turn attribution.
+The host controller validates the receipt and retains a pidfd and guardian
+until snapshot session cleanup; if startup fails, input EOF requests settlement
+while the workload-cleanup guardian retains descendant custody. A report is
+not considered complete without independently verified terminal settlement.
+Controller-owned supervisor captures are kept in a unique project-local
+quarantine, separate from normal attempt artifacts. Failed or unconfirmed
+cleanup retains its lock until process exit, and never authorizes capture
+consumption. The guardian inherits the retained lock across controller death.
+This does not protect against external deletion or prove that detached writers
+have drained after guardian exit;
+cleanup and recovery need independent verification before these captures can
+be promoted.
+This optional path has a short preparation budget, and no marker is enabled
+until a separate kernel observer has actually attached.
+
+Snapshot replay accepts an optional controller-supplied synchronous kernel
+marker observer at the actual apply boundary. The marker carries a nonzero
+128-bit attempt token (two big-endian 64-bit halves), broker ordinal, snapshot
+sequence, and begin/completed/failed phase as separate numeric values. Its
+library is opened through a retained descriptor; callers own the descriptor's
+provenance, immutability, and observer attachment. Loading it can execute code.
+An opt-in `ASB_EXPERIMENTAL_REPLAY_MARKER=1` isolated replay asks the
+controller to compile a bounded marker library into shared snapshot storage.
+Missing compiler or build errors leave it unavailable without failing replay;
+the private supervisor log records build status and `kernel_observer=unavailable`.
+The supervisor opens the shared inode and pauses before starting handlers; a
+dedicated optional Unix socket carries the candidate and decision separately
+from replay lifecycle commands. A failed or timed-out optional connection
+continues without a marker. The controller checks its own open descriptor
+against the reported device/inode, then always disables the marker because
+there is no attached kernel observer. It loads no library before the decision.
+The handshake has been tested across a real node26 Docker bind mount, including
+the matching host/supervisor inode and disabled-observer fallback. The kernel's
+socket peer PID can be checked against the container cgroup and pinned without
+privileged namespace scanning. The pidfd is retained through cleanup and the
+optional handshake shares the existing preparation deadline. This candidate
+is diagnostic and does not prove complete custody. No real workload supervisor or
+production probe has been exercised.
+The handshake is not authenticated root admission or proof of immutability.
+Cross-architecture loading may fail, and collector attachment and attribution
+join are not established. No marker is enabled by normal execution. Failure to
+observe disables the marker without changing replay. The marker encloses only
+the apply call, not the guard, thaw, settlement, or late descendants; neither
+the marker nor an operation identifier proves causal ownership.
+
+The proposed kernel record ABI has five unsigned 64-bit arguments: attempt
+nonce high and low halves (network byte order when reconstructing the nonce),
+broker ordinal, snapshot sequence, and phase (1 begin, 2 completed, 3 failed).
+The observer must add host PID/TID, task and process-leader start-boottime
+generations, monotonic timestamp, and explicit drop/admission/settlement
+status. Sequence must match a separately authenticated attempt-bound broker
+receipt before any semantic turn mapping; neither an alias nor timestamp alone
+is a valid operation identity. Retain ambiguous, late, lost or unjoined events
+as unattributed, and keep supervisor events distinct from agent-tree counts.
 
 New AppArmor wire versions retain task-exit observations with thread and
 process-leader generations. Exit counts and a bounded observed-identity

@@ -1,5 +1,16 @@
 # Architecture
 
+Experimental supervisor captures use unique project-local quarantine directories,
+not normal attempt evidence. Until writer quiescence and promotion are proven,
+these files are not consumed by reports or attribution. Unconfirmed cleanup
+retains the capture lock for the controller process lifetime, and the guardian
+inherits the lock so it survives controller death while guardian custody lasts.
+This advisory lock does not prevent external deletion, or prove that detached
+writers have drained after a guardian exits. Do not remove quarantined captures
+while a run may still own them.
+Optional observer startup and malformed observer messages do not qualify or
+invalidate the underlying replay.
+
 Snapshot replay offers an opt-in bounded application witness for an embedding
 caller. It records before and after the synchronous snapshot apply operation,
 including a snapshot sequence and, where its alias has the native marker shape,

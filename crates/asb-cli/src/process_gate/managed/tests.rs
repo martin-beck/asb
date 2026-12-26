@@ -316,6 +316,26 @@ fn delayed_readiness_checks_operation_deadline_before_continue() {
 }
 
 #[test]
+fn optional_admission_respects_caller_deadline_and_interruption() {
+    let binary = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("asb");
+    for interrupted in [false, true] {
+        let root = root();
+        let marker = root.join("must-not-execute");
+        let (mut command, route) = command(&binary, "/bin/sh", &["-c".into(), "printf forbidden > must-not-execute".into()]);
+        command.current_dir(&root);
+        let mut gate = Admission::new(route.validate_gate(&mut command).unwrap()).unwrap().spawn().unwrap();
+        let start = Instant::now();
+        let deadline = if interrupted { start + Duration::from_secs(2) } else { start };
+        assert!(gate.resume_before(deadline, || interrupted).is_err());
+        let _ = gate.cancel_unadmitted_until(Instant::now());
+        gate.retain_until_reaped();
+        drop(gate);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(!marker.exists());
+    }
+}
+
+#[test]
 fn actual_observation_distinguishes_codes_from_signals_without_interruption() {
     use crate::process_termination::ProcessTermination;
     let binary = std::env::current_exe()

@@ -267,6 +267,22 @@ impl ManagedGate {
         Ok(true)
     }
 
+    /// Admit an optional operation only while its caller's budget remains.
+    pub(crate) fn resume_before(
+        &mut self,
+        deadline: Instant,
+        interrupted: impl Fn() -> bool,
+    ) -> io::Result<bool> {
+        self.wait_stopped_before(deadline, &interrupted)?;
+        if Instant::now() >= deadline || interrupted() {
+            return Ok(false);
+        }
+        if unsafe { libc::kill(self.id() as i32, libc::SIGCONT) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(true)
+    }
+
     /// Resume the guardian, then wait for its exact direct principal to stop
     /// before exec. The caller may attach collectors and externally resume it.
     pub(crate) fn start_measured_principal(&mut self) -> io::Result<u32> {
@@ -400,12 +416,26 @@ impl ManagedGate {
     /// Establish current-ABI custody without admitting the application. This
     /// is also revalidated before CONT after any shared launch rendezvous.
     pub(crate) fn wait_stopped(&mut self) -> io::Result<()> {
+        self.wait_stopped_before(self.startup_deadline, || false)
+    }
+
+    fn wait_stopped_before(
+        &mut self,
+        requested_deadline: Instant,
+        interrupted: impl Fn() -> bool,
+    ) -> io::Result<()> {
         #[cfg(test)]
         if let Some(delay) = self.readiness_delay.take() {
             std::thread::sleep(delay);
         }
-        let deadline = self.startup_deadline;
+        let deadline = self.startup_deadline.min(requested_deadline);
         loop {
+            if interrupted() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "gate admission interrupted"));
+            }
+            if Instant::now() >= deadline {
+                return Err(incompatible("no valid Hello and stopped readiness before deadline"));
+            }
             self.receiver.poll(self.id()).map_err(incompatible)?;
             let id = self.id();
             if let Some(control) = self.control.as_mut() {
@@ -425,11 +455,6 @@ impl ManagedGate {
                     self.admitted = true;
                     return Ok(());
                 }
-            }
-            if Instant::now() >= deadline {
-                return Err(incompatible(
-                    "no valid Hello and stopped readiness before deadline",
-                ));
             }
             std::thread::sleep(Duration::from_millis(2));
         }

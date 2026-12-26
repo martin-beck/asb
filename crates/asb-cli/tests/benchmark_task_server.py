@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).parents[1] / "assets/benchmarks"))
-from asb_task_server import Event, Operation, serve
+from asb_task_server import Event, Operation, SupervisorAcks, serve
 import asb_task_server as subject
 
 
@@ -40,6 +40,18 @@ class Task:
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_supervisor_ack_routes_only_the_live_correlation(self):
+        acknowledgements = SupervisorAcks()
+        token, waiter = acknowledgements.begin()
+        acknowledgements.deliver({"op":"supervisor_ack", "token":"other", "status":"ready"})
+        self.assertTrue(waiter.empty())
+        acknowledgements.deliver({"op":"supervisor_ack", "token":token, "status":"unavailable"})
+        acknowledgements.deliver({"op":"supervisor_ack", "token":token, "status":"ready"})
+        self.assertEqual(waiter.get_nowait()["status"], "unavailable")
+        acknowledgements.end(token)
+        acknowledgements.deliver({"op":"supervisor_ack", "token":token, "status":"ready"})
+        self.assertTrue(waiter.empty())
+
     def test_optional_observation_is_dropped_before_controller_frame_overflow(self):
         small = {"event":"completed", "result":{"metadata":{"replay_observation":{"schema_version":1,"completed_exchanges":4}}, "stdout":""}}
         self.assertIn("replay_observation", subject.optional_completed_frame(small))
@@ -223,10 +235,10 @@ class ProtocolTests(unittest.TestCase):
 
     def test_typed_identifiers_preserve_wire_and_reject_unknown_operation_types(self):
         self.assertEqual([item.value for item in Operation],
-                         ["execute", "agent", "resume", "activate", "capture", "evaluate", "close", "cancel", "initial-material"])
+                         ["execute", "agent", "resume", "activate", "capture", "evaluate", "close", "cancel", "initial-material", "supervisor_ack"])
         self.assertEqual(json.loads(json.dumps(list(Event))),
                          ["ready", "paused", "release_accepted", "activation_accepted", "output", "execution_ended", "completed",
-                          "submission", "evaluated", "error", "closed", "initial-material", "preparation_failed"])
+                          "submission", "evaluated", "error", "closed", "initial-material", "preparation_failed", "snapshot_supervisor"])
         for unknown in [None, 1, [], {}, "private-unknown-operation"]:
             with self.subTest(operation=unknown):
                 status, events, task = self.run_protocol([{"op": unknown}, {"op": "close"}])

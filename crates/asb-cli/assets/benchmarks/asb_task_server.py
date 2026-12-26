@@ -9,6 +9,7 @@ import base64
 import json
 import os
 import queue
+import secrets
 import sys
 import threading
 import time
@@ -56,6 +57,7 @@ class Operation(str, Enum):
     CLOSE = "close"
     CANCEL = "cancel"
     INITIAL_MATERIAL = "initial-material"
+    SUPERVISOR_ACK = "supervisor_ack"
 
 
 class Event(str, Enum):
@@ -72,6 +74,35 @@ class Event(str, Enum):
     CLOSED = "closed"
     INITIAL_MATERIAL = "initial-material"
     PREPARATION_FAILED = "preparation_failed"
+    SNAPSHOT_SUPERVISOR = "snapshot_supervisor"
+
+
+class SupervisorAcks:
+    """Route bounded optional replies separately from normal task requests."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.waiters = {}
+
+    def begin(self):
+        token = secrets.token_hex(16)
+        waiter = queue.Queue(maxsize=1)
+        with self.lock:
+            self.waiters[token] = waiter
+        return token, waiter
+
+    def deliver(self, request):
+        token = request.get("token")
+        with self.lock:
+            waiter = self.waiters.get(token) if isinstance(token, str) else None
+            if waiter is not None:
+                try:
+                    waiter.put_nowait(request)
+                except queue.Full:
+                    pass
+
+    def end(self, token):
+        with self.lock:
+            self.waiters.pop(token, None)
 
 
 def idle_timeout_seconds(request, fallback):
@@ -103,6 +134,7 @@ def serve(task, source, destination, idle_timeout=None):
     if idle_timeout is None:
         idle_timeout = initial_idle_timeout_seconds()
     requests = queue.Queue(maxsize=64)
+    supervisor_acks = SupervisorAcks()
     peer_closed, stop_reader = threading.Event(), threading.Event()
     task.cancelled = peer_closed
     # Only an explicit close reaching the task loop authorizes destructive
@@ -134,6 +166,9 @@ def serve(task, source, destination, idle_timeout=None):
                 if request.get("op") == Operation.CANCEL:
                     peer_closed.set()
                     return
+                if request.get("op") == Operation.SUPERVISOR_ACK:
+                    supervisor_acks.deliver(request)
+                    continue
                 requests.put(request, timeout=REQUEST_QUEUE_TIMEOUT)
         except (OSError, ValueError, queue.Full):
             peer_closed.set()
@@ -183,6 +218,27 @@ def serve(task, source, destination, idle_timeout=None):
     def output(name, chunk):
         emit(Event.OUTPUT, stream=name, data=base64.b64encode(chunk).decode("ascii"))
 
+    def observe_supervisor(pid, ticks, deadline):
+        token, waiter = supervisor_acks.begin()
+        try:
+            remaining = max(0, deadline - time.monotonic())
+            if remaining <= 0 or peer_closed.is_set():
+                return "unavailable"
+            emit(Event.SNAPSHOT_SUPERVISOR, token=token, pid=pid,
+                 start_time_ticks=ticks, timeout_ms=int(remaining * 1000))
+            while not peer_closed.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    answer = waiter.get(timeout=min(REQUEST_POLL_INTERVAL, remaining))
+                    return answer.get("status") if answer.get("status") in ("ready", "unavailable") else "unavailable"
+                except queue.Empty:
+                    pass
+            return "unavailable"
+        finally:
+            supervisor_acks.end(token)
+
     reader_thread = threading.Thread(target=reader, daemon=True)
     reader_thread.start()
     status = 0
@@ -215,7 +271,8 @@ def serve(task, source, destination, idle_timeout=None):
                                 on_ended=lambda result: emit(Event.EXECUTION_ENDED, elapsed_seconds=result["elapsed_seconds"], exit_code=result["exit_code"]),
                                 preparation_budget=budget, on_preparation_failure=lambda: emit(Event.PREPARATION_FAILED),
                                 on_release_accepted=lambda target: release_accepted(target,budget),
-                                on_activation_accepted=activation_accepted)
+                                on_activation_accepted=activation_accepted,
+                                supervisor_observer=observe_supervisor if request.get("observe_snapshot_supervisor") is True else None)
                         else:
                             result = task.workspace.execute(
                                 request.get("argv"), request.get("environment"),
