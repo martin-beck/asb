@@ -61,6 +61,36 @@ fn preview_and_missing_consent_do_not_install() {
 }
 
 #[test]
+fn check_reports_live_attach_prerequisite_as_unprobed() {
+    let root = project();
+    let output = clog(&root, &["check", "--json"]);
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["schema_version"], 3);
+    let feature = value["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|feature| feature["name"] == "Live attach pidfd")
+        .unwrap();
+    assert_eq!(feature["supported"], true);
+    assert!(feature["available"].is_null());
+    assert!(
+        feature["description"]
+            .as_str()
+            .unwrap()
+            .contains("process descriptor")
+    );
+    assert!(
+        feature["observation"]
+            .as_str()
+            .unwrap()
+            .contains("Not probed by check")
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn failed_selected_install_reports_partial_state_and_preserves_other_collector() {
     let root = project();
     let result = clog(

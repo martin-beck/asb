@@ -98,10 +98,16 @@ the command reports diagnostics successfully even when a collector is not ready;
 inspect the result fields. The probe tests the helper's configured sudo route
 directly. With explicit collector selection, privilege is unknown until collector
 startup; `run` and `attach` can fail even when basic prerequisites are present.
-JSON schema version 2 reports `readiness` as `ready`, `unavailable`, or
+JSON schema version 3 reports `readiness` as `ready`, `unavailable`, or
 `unknown`, and each feature has a corresponding `status`. The `ready` and
 `available` fields are null when unknown. Probe results apply only to the
 specific probe invocation and do not establish authorization for other modes.
+The application-level `Live attach pidfd` row is unknown on Linux because
+`check` does not test target process descriptors. `attach` checks the actual
+requested roots. A failure may require inspecting kernel support and seccomp
+or host security policy; changing a kernel may require a reboot. In the
+application feature list, `available` is null when this result is unknown;
+this nullable application feature is the schema change from version 2.
 After any probe failure, later probes are not attempted because cleanup may be
 unconfirmed; inspect or retry them individually.
 
