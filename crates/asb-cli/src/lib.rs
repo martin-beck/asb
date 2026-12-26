@@ -99,6 +99,15 @@ use std::process::ExitCode;
 #[must_use]
 pub fn entry(args: Vec<OsString>) -> ExitCode {
     let _interruption = interruption::foreground(&args).then(interruption::Guard::install);
+    if args
+        .first()
+        .is_some_and(|arg| arg == "__asb-supervisor-collect")
+    {
+        #[cfg(target_os = "linux")]
+        return clog::supervisor_entry(&args[1..]);
+        #[cfg(not(target_os = "linux"))]
+        return ExitCode::from(2);
+    }
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|arg| arg == "__asb-proc-exe") {
         return collectors::adapters::agent_processes::proc_exe_entry(&args[1..]);
