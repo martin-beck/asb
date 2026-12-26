@@ -537,14 +537,28 @@ pub(in crate::measurements) mod tests {
             arguments[arguments.len() - 1],
             tool_dir.join("apparmor-core/bin/apparmor-core")
         );
-        let (command, _) = session.replay_marker_collector_command("apparmor-core").unwrap();
+        let (command, _) = session
+            .replay_marker_collector_command("apparmor-core")
+            .unwrap();
         let arguments = command.get_args().collect::<Vec<_>>();
         assert_eq!(&arguments[3..6], &["sudo", "-n", "--"]);
-        assert_eq!(arguments[6], tool_dir.join("apparmor-core/bin/apparmor-core"));
-        assert!(!arguments.iter().any(|arg| *arg == "__asb-collector-channel"));
-        let (command, _) = session.replay_marker_collector_command("landlock-core").unwrap();
+        assert_eq!(
+            arguments[6],
+            tool_dir.join("apparmor-core/bin/apparmor-core")
+        );
+        assert!(
+            !arguments
+                .iter()
+                .any(|arg| *arg == "__asb-collector-channel")
+        );
+        let (command, _) = session
+            .replay_marker_collector_command("landlock-core")
+            .unwrap();
         let arguments = command.get_args().collect::<Vec<_>>();
-        assert_eq!(arguments[3], tool_dir.join("landlock-core/bin/landlock-core"));
+        assert_eq!(
+            arguments[3],
+            tool_dir.join("landlock-core/bin/landlock-core")
+        );
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
 
