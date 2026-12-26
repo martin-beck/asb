@@ -1228,6 +1228,9 @@ fn landlock_report_file(prepared: &PreparedReport) -> Option<String> {
                 || row.collector_documents.contains_key("apparmor")
                 || row
                     .collector_documents
+                    .contains_key("supervisor-observation-report")
+                || row
+                    .collector_documents
                     .get("turn-measurements")
                     .and_then(|document| document["collectors"].get("apparmor"))
                     .is_some()
@@ -1768,6 +1771,9 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
         if landlock.is_none()
             && diagnostic.is_none()
             && apparmor.is_none()
+            && !row
+                .collector_documents
+                .contains_key("supervisor-observation-report")
             && turn_document
                 .and_then(|document| document["collectors"].get("apparmor"))
                 .is_none()
@@ -2154,6 +2160,9 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 None,
             ));
         }
+        html.push_str(&render_supervisor_observations(
+            row.collector_documents.get("supervisor-observation-report"),
+        ));
         html.push_str(&render_apparmor_section(
             apparmor,
             typed_apparmor,
@@ -2442,6 +2451,67 @@ fn landlock_unqualified_sigio(event: &Value) -> bool {
     event["dispatcher"] == "file_send_sigiotask"
         || event["name"] == "file_send_sigiotask"
         || event["usage"]["dispatcher"] == "file_send_sigiotask"
+}
+
+fn render_supervisor_observations(document: Option<&Value>) -> String {
+    let Some(document) = document else {
+        return String::new();
+    };
+    let mut html = String::from(
+        "<details><summary>Replay supervisor observations by turn</summary><p>Partial, same-task observations during snapshot application only. The broker correspondence is unverified; these associations are not causal attribution and do not cover the agent's tool execution or all descendant tasks. Unmatched observations remain counted below; absent evidence is not zero.</p>",
+    );
+    if let Some(collectors) = document.get("collectors").and_then(Value::as_object) {
+        for (name, collector) in collectors {
+            html.push_str(&format!("<h4>{}</h4>", escape(name)));
+            if collector["status"] != "partial" {
+                html.push_str(&format!(
+                    "<p>Unavailable: {}.</p>",
+                    escape(
+                        collector["reason"]
+                            .as_str()
+                            .unwrap_or("observation unavailable")
+                    )
+                ));
+                continue;
+            }
+            html.push_str(&format!(
+                "<p>Observed: {}. Capture quality: {}.</p>",
+                collector["observed"].as_u64().unwrap_or(0),
+                escape(collector["quality"].as_str().unwrap_or("unavailable"))
+            ));
+            html.push_str("<table><thead><tr><th>Turn</th><th>Hook ID</th><th>Observed</th></tr></thead><tbody>");
+            for row in collector["assigned"].as_array().into_iter().flatten() {
+                html.push_str(&format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    row["turn"].as_u64().unwrap_or(0),
+                    row["hook_id"].as_u64().unwrap_or(0),
+                    row["count"].as_u64().unwrap_or(0)
+                ));
+            }
+            html.push_str("</tbody></table><p>Unmatched observations:</p><ul>");
+            if let Some(reasons) = collector["unmatched"].as_object() {
+                for (reason, count) in reasons {
+                    html.push_str(&format!(
+                        "<li>{}: {}</li>",
+                        escape(reason),
+                        count.as_u64().unwrap_or(0)
+                    ));
+                }
+            }
+            html.push_str("</ul>");
+        }
+    } else {
+        html.push_str(&format!(
+            "<p>Unavailable: {}.</p>",
+            escape(
+                document["reason"]
+                    .as_str()
+                    .unwrap_or("observation unavailable")
+            )
+        ));
+    }
+    html.push_str("</details>");
+    html
 }
 
 fn render_landlock_turn_section(
@@ -3923,6 +3993,41 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_only_evidence_produces_an_interface_report() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "supervisor-interface-report-",
+        )
+        .unwrap();
+        let manifest = root.join("sweep.toml");
+        fs::write(&manifest, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='pi'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        fs::create_dir_all(&measurements).unwrap();
+        fs::write(
+            measurements.join("run.json"),
+            r#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        let loaded = source::load_at(manifest.to_str().unwrap(), None, None).unwrap();
+        let mut prepared =
+            PreparedReport::prepare(ValidatedReport::validate(loaded).unwrap()).unwrap();
+        prepared.data.rows[0].collector_documents.insert(
+            "supervisor-observation-report".into(),
+            json!({"status":"unavailable","reason":"not recorded"}),
+        );
+        write_landlock_report(&root, &prepared).unwrap();
+        let html = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
+        assert!(html.contains("Replay supervisor observations by turn"));
+        assert!(html.contains("Unavailable: not recorded"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn shared_context_comparison_labels_allocation_and_missing_evidence() {
         let apparmor = json!({"events":15,"context_available":true,"execution_envelope_available":false,"phases":{"turn":7,"inter-turn":8},"raw_turns":{"1":4,"2":3},"allocated_turns":{"1":10,"2":5}});
         let landlock = json!({"events":7,"context_available":true,"execution_envelope_available":true,"phases":{"turn":2,"inter-turn":5},"raw_turns":{"1":2},"allocated_turns":{"1":7}});
@@ -5070,6 +5175,20 @@ mod tests {
         let nonempty = serde_json::json!({"measurement_directory":root,"manifest":{"directory":"details","pages":[{}]}});
         assert!(write_apparmor_detail_pages(&root, 1, &nonempty).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn supervisor_observations_show_quality_and_unmatched_counts() {
+        let report = serde_json::json!({"status":"partial","collectors":{
+            "apparmor":{"status":"partial","quality":"unqualified-live-attach","observed":3,"assigned":[{"turn":2,"hook_id":7,"count":1}],"unmatched":{"outside-observed-window":2}},
+            "landlock":{"status":"unavailable","reason":"not recorded"}
+        }});
+        let html = render_supervisor_observations(Some(&report));
+        assert!(html.contains("not causal attribution"));
+        assert!(html.contains("outside-observed-window: 2"));
+        assert!(html.contains("Unavailable: not recorded"));
+        assert!(html.contains("<td>2</td><td>7</td><td>1</td>"));
+        assert!(render_supervisor_observations(None).is_empty());
     }
 
     #[test]

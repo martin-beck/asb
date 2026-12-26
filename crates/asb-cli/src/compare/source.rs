@@ -1987,6 +1987,19 @@ pub(super) fn load_collectors_with_hook(
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or("collector");
+        if name == "supervisor-marker-observation" {
+            let observation = read_text_limit_with_policy(
+                &file,
+                "optional supervisor observation",
+                16 * 1024 * 1024,
+                true,
+            )
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or(Value::Null);
+            documents.insert(name.to_owned(), observation);
+            continue;
+        }
         let collector = if matches!(
             name,
             "agent-turns"
@@ -2391,6 +2404,17 @@ pub(super) fn load_collectors_with_hook(
             .map_err(Error::Input)?;
         }
     }
+    if let Some(observation) = documents.remove("supervisor-marker-observation") {
+        let identity = resolved_replay_identity.as_ref().and_then(|value| {
+            serde_json::from_value::<crate::measurements::turns::NativeReplayIdentity>(
+                value.clone(),
+            )
+            .ok()
+        });
+        let report =
+            crate::measurements::supervisor_observation::summarize(&observation, identity.as_ref());
+        documents.insert("supervisor-observation-report".into(), report);
+    }
     if let Some(identity) = resolved_replay_identity {
         documents
             .get_mut("operation-events")
@@ -2659,6 +2683,28 @@ pub(super) fn load_collectors_with_hook(
 #[cfg(test)]
 mod landlock_qualification_tests {
     use super::*;
+
+    #[test]
+    fn optional_supervisor_receipt_is_consumed_without_exposing_raw_metadata() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-report-")
+                .unwrap();
+        let path = root.join("supervisor-marker-observation.json");
+        fs::write(&path, serde_json::json!({"schema_version":1,"scope":"live-attach-unqualified","target":{"pid":42,"start_time_ticks":100},"collectors":{"apparmor":{"status":"observed","quality":"not-recorded","markers":[]},"landlock":{"status":"unavailable"}}}).to_string()).unwrap();
+        let (_, _, _, documents) = load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
+        assert!(!documents.contains_key("supervisor-marker-observation"));
+        assert_eq!(
+            documents["supervisor-observation-report"]["collectors"]["apparmor"]["reason"],
+            "hook observations not recorded"
+        );
+        fs::write(&path, "malformed").unwrap();
+        let (_, _, _, documents) = load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
+        assert_eq!(
+            documents["supervisor-observation-report"]["status"],
+            "unavailable"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn missing_or_failed_landlock_never_exports_scalars_or_series() {

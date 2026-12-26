@@ -20,6 +20,7 @@ pub(crate) mod marker_descriptor;
 pub(crate) mod phase_alignment;
 mod producer;
 pub(crate) mod replay_marker;
+pub(crate) mod supervisor_observation;
 #[cfg(target_os = "linux")]
 pub(crate) use collector_channel_launcher::entry as collector_channel_launch;
 #[allow(dead_code)] // Experimental join; controller-owned provenance is not yet available.

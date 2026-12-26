@@ -1,0 +1,443 @@
+//! Unqualified, same-task observations during replay snapshot application.
+//!
+//! The marker stream and guest broker are not authenticated, and live attach
+//! cannot prove completeness. These counts describe observed intervals only;
+//! they do not prove that a turn caused an event or cover agent tool execution.
+
+use super::turn_attribution::{Association, Interval, Task, Unattributed, WindowIndex};
+use super::turns::NativeReplayIdentity;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_MARKERS: usize = 8_192;
+const MAX_EVENTS: usize = 65_536;
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Capture {
+    schema_version: u8,
+    scope: String,
+    target: Target,
+    collectors: BTreeMap<String, Collector>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    pid: u32,
+    start_time_ticks: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Collector {
+    status: String,
+    #[serde(default)]
+    quality: Option<String>,
+    #[serde(default)]
+    markers: Option<Vec<Marker>>,
+    #[serde(default)]
+    events: Option<Vec<Event>>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Marker {
+    sequence: u64,
+    attempt_hi: u64,
+    attempt_lo: u64,
+    ordinal: u64,
+    operation: u64,
+    phase: u64,
+    generation: u64,
+    leader_generation: u64,
+    monotonic_ns: u64,
+    pid: u32,
+    tid: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Event {
+    sequence: u64,
+    pid: u32,
+    tid: u32,
+    generation: u64,
+    leader_generation: u64,
+    hook_id: u16,
+    entry_ns: u64,
+    exit_ns: u64,
+}
+
+fn task(pid: u32, tid: u32, leader_generation: u64, generation: u64) -> Option<Task> {
+    (pid != 0
+        && tid != 0
+        && leader_generation != 0
+        && generation != 0
+        && (pid != tid || generation == leader_generation))
+        .then_some(Task {
+            tgid: pid,
+            tid,
+            leader_start_boottime_ns: leader_generation,
+            task_start_boottime_ns: generation,
+        })
+}
+
+fn unavailable(reason: &str) -> Value {
+    json!({"status":"unavailable", "reason":reason})
+}
+
+/// Interpret an already size-bounded, optional capture and validated identity.
+pub(crate) fn summarize(value: &Value, identity: Option<&NativeReplayIdentity>) -> Value {
+    let Ok(capture) = serde_json::from_value::<Capture>(value.clone()) else {
+        return unavailable("invalid observation schema");
+    };
+    if !matches!(capture.schema_version, 1 | 2)
+        || capture.scope != "live-attach-unqualified"
+        || capture.target.pid == 0
+        || capture.target.start_time_ticks == 0
+        || capture.collectors.len() != 2
+        || !capture.collectors.contains_key("apparmor")
+        || !capture.collectors.contains_key("landlock")
+    {
+        return unavailable("invalid capture scope or target");
+    }
+    let mut summaries = serde_json::Map::new();
+    for (name, collector) in capture.collectors {
+        let summary = summarize_collector(
+            capture.schema_version,
+            capture.target.pid,
+            collector,
+            identity,
+        )
+        .unwrap_or_else(unavailable);
+        summaries.insert(name, summary);
+    }
+    json!({"status":"partial", "collectors":summaries})
+}
+
+fn summarize_collector(
+    version: u8,
+    target_pid: u32,
+    collector: Collector,
+    identity: Option<&NativeReplayIdentity>,
+) -> Result<Value, &'static str> {
+    if collector.status == "unavailable" {
+        return Err("collector observation unavailable");
+    }
+    if collector.status != "observed"
+        || !matches!(
+            collector.quality.as_deref(),
+            Some("unqualified-live-attach" | "unavailable-recorded-loss" | "not-recorded")
+        )
+    {
+        return Err("invalid collector observation status");
+    }
+    let markers = collector.markers.ok_or("marker stream unavailable")?;
+    if markers.len() > MAX_MARKERS {
+        return Err("marker stream exceeds its bound");
+    }
+    let events = collector.events.ok_or("hook observations not recorded")?;
+    if version != 2 || events.len() > MAX_EVENTS {
+        return Err("hook observations unavailable or exceed their bound");
+    }
+    let identity = identity
+        .filter(|identity| identity.valid())
+        .ok_or("replay identity unavailable")?;
+    if collector.quality.as_deref() == Some("not-recorded") {
+        return Err("marker capture unavailable");
+    }
+    let assignments: BTreeMap<_, _> = identity
+        .join_assignments()
+        .map(|(ordinal, _, turn, sequence)| (ordinal, (turn, sequence)))
+        .collect();
+    let mut marker_validator = super::replay_marker::Validator::default();
+    let mut active = BTreeMap::<u64, Marker>::new();
+    let mut ordinals = BTreeSet::new();
+    let mut windows = BTreeMap::<Task, Vec<(Interval, Option<u64>)>>::new();
+    let mut sequences = BTreeSet::new();
+    for marker in markers {
+        let marker_task = task(
+            marker.pid,
+            marker.tid,
+            marker.leader_generation,
+            marker.generation,
+        )
+        .ok_or("invalid marker task identity")?;
+        if marker.pid != target_pid
+            || marker.sequence == 0
+            || !sequences.insert(marker.sequence)
+            || (marker.attempt_hi == 0 && marker.attempt_lo == 0)
+            || marker.ordinal > MAX_SAFE_INTEGER
+            || marker.operation == 0
+            || marker.operation > MAX_SAFE_INTEGER
+            || !(1..=3).contains(&marker.phase)
+            || marker.monotonic_ns == 0
+        {
+            return Err("invalid marker identity or sequence");
+        }
+        let raw = super::replay_marker::Marker {
+            sequence: marker.sequence,
+            attempt_hi: marker.attempt_hi,
+            attempt_lo: marker.attempt_lo,
+            ordinal: marker.ordinal,
+            operation: marker.operation,
+            phase: marker.phase,
+            generation: marker.generation,
+            leader_generation: marker.leader_generation,
+            monotonic_ns: marker.monotonic_ns,
+            pid: marker.pid,
+            tid: marker.tid,
+        };
+        marker_validator
+            .observe(&raw)
+            .map_err(|_| "invalid marker pairing")?;
+        if marker.phase == 1 {
+            if !ordinals.insert(marker.ordinal) {
+                return Err("duplicate marker ordinal");
+            }
+            active.insert(marker.operation, marker);
+        } else {
+            let begin = active
+                .remove(&marker.operation)
+                .ok_or("missing marker begin")?;
+            if begin.monotonic_ns >= marker.monotonic_ns {
+                return Err("invalid marker interval");
+            }
+            // Failed or unmapped operations remain ambiguity-only windows.
+            let turn = assignments
+                .get(&begin.ordinal)
+                .and_then(|(turn, sequence)| {
+                    (marker.phase == 2 && *sequence == Some(begin.operation)).then_some(*turn)
+                });
+            windows.entry(marker_task).or_default().push((
+                Interval {
+                    start: begin.monotonic_ns,
+                    end: marker.monotonic_ns,
+                },
+                turn,
+            ));
+        }
+    }
+    marker_validator
+        .finish()
+        .map_err(|_| "incomplete marker stream")?;
+    let windows: BTreeMap<_, _> = windows
+        .into_iter()
+        .map(|(task, windows)| (task, WindowIndex::new(windows)))
+        .collect();
+    let mut assigned = BTreeMap::<(u64, u16), u64>::new();
+    let mut unmatched = BTreeMap::<&str, u64>::new();
+    for event in &events {
+        let event_task = task(
+            event.pid,
+            event.tid,
+            event.leader_generation,
+            event.generation,
+        )
+        .ok_or("invalid hook task identity")?;
+        if event.sequence == 0
+            || !sequences.insert(event.sequence)
+            || event.entry_ns == 0
+            || event.entry_ns > event.exit_ns
+        {
+            return Err("invalid or duplicate hook observation");
+        }
+        let interval = Interval {
+            start: event.entry_ns,
+            end: event.exit_ns,
+        };
+        let result = windows
+            .get(&event_task)
+            .map(|index| index.classify(interval))
+            .unwrap_or(Association::Unattributed(Unattributed::NoWindow));
+        let reason = match result {
+            Association::Associated(Some(turn)) => {
+                *assigned.entry((turn, event.hook_id)).or_default() += 1;
+                continue;
+            }
+            Association::Associated(None) => "unmapped-or-failed-apply",
+            Association::Unattributed(Unattributed::NoWindow) => "outside-observed-window",
+            Association::Unattributed(Unattributed::Boundary) => "boundary",
+            Association::Unattributed(Unattributed::OverlappingWindows) => "overlapping-windows",
+            Association::Unattributed(_) => "unavailable",
+        };
+        *unmatched.entry(reason).or_default() += 1;
+    }
+    let rows: Vec<_> = assigned
+        .into_iter()
+        .map(|((turn, hook_id), count)| json!({"turn":turn,"hook_id":hook_id,"count":count}))
+        .collect();
+    Ok(
+        json!({"status":"partial", "quality":collector.quality, "observed":events.len(), "assigned":rows, "unmatched":unmatched}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> NativeReplayIdentity {
+        serde_json::from_value(json!({"schema_version":1,"agent":"pi","completed_exchanges":1,"overflow":false,"unassigned_count":0,"assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-0","turn":1,"broker_observed_snapshot_sequence":2}]})).unwrap()
+    }
+
+    fn capture() -> Value {
+        json!({"schema_version":2,"scope":"live-attach-unqualified","target":{"pid":42,"start_time_ticks":100},"collectors":{
+            "apparmor":{"status":"observed","quality":"unqualified-live-attach","markers":[
+                {"sequence":1,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":1,"generation":10,"leader_generation":10,"monotonic_ns":100,"pid":42,"tid":42},
+                {"sequence":3,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":2,"generation":10,"leader_generation":10,"monotonic_ns":200,"pid":42,"tid":42}
+            ],"events":[
+                {"sequence":2,"pid":42,"tid":42,"generation":10,"leader_generation":10,"hook_id":7,"entry_ns":120,"exit_ns":130},
+                {"sequence":4,"pid":42,"tid":42,"generation":10,"leader_generation":10,"hook_id":7,"entry_ns":200,"exit_ns":210},
+                {"sequence":5,"pid":43,"tid":43,"generation":11,"leader_generation":11,"hook_id":8,"entry_ns":120,"exit_ns":130}
+            ]},"landlock":{"status":"unavailable"}}})
+    }
+
+    #[test]
+    fn summarizes_strict_same_task_intervals_and_keeps_unmatched() {
+        let report = summarize(&capture(), Some(&identity()));
+        let apparmor = &report["collectors"]["apparmor"];
+        assert_eq!(apparmor["observed"], 3);
+        assert_eq!(
+            apparmor["assigned"],
+            json!([{"turn":1,"hook_id":7,"count":1}])
+        );
+        assert_eq!(apparmor["unmatched"]["boundary"], 1);
+        assert_eq!(apparmor["unmatched"]["outside-observed-window"], 1);
+        assert_eq!(report["collectors"]["landlock"]["status"], "unavailable");
+    }
+
+    #[test]
+    fn failed_and_unmapped_pairs_are_not_assigned() {
+        let mut data = capture();
+        data["collectors"]["apparmor"]["markers"][1]["phase"] = json!(3);
+        let report = summarize(&data, Some(&identity()));
+        assert_eq!(report["collectors"]["apparmor"]["assigned"], json!([]));
+        assert_eq!(
+            report["collectors"]["apparmor"]["unmatched"]["unmapped-or-failed-apply"],
+            1
+        );
+        data["collectors"]["apparmor"]["markers"][1]["phase"] = json!(2);
+        for marker in data["collectors"]["apparmor"]["markers"]
+            .as_array_mut()
+            .unwrap()
+        {
+            marker["operation"] = json!(3);
+        }
+        let report = summarize(&data, Some(&identity()));
+        assert_eq!(
+            report["collectors"]["apparmor"]["unmatched"]["unmapped-or-failed-apply"],
+            1
+        );
+    }
+
+    #[test]
+    fn opencode_identity_and_recorded_loss_remain_partial() {
+        let mut data = capture();
+        data["collectors"]["apparmor"]["quality"] = json!("unavailable-recorded-loss");
+        let mut identity = serde_json::to_value(identity()).unwrap();
+        identity["agent"] = json!("opencode");
+        let identity: NativeReplayIdentity = serde_json::from_value(identity).unwrap();
+        let report = summarize(&data, Some(&identity));
+        assert_eq!(report["collectors"]["apparmor"]["status"], "partial");
+        assert_eq!(
+            report["collectors"]["apparmor"]["quality"],
+            "unavailable-recorded-loss"
+        );
+        assert_eq!(report["collectors"]["apparmor"]["assigned"][0]["turn"], 1);
+    }
+
+    #[test]
+    fn marker_and_hook_bounds_fail_closed() {
+        let mut data = capture();
+        let marker = data["collectors"]["apparmor"]["markers"][0].clone();
+        data["collectors"]["apparmor"]["markers"] = json!(vec![marker; MAX_MARKERS + 1]);
+        assert_eq!(
+            summarize(&data, Some(&identity()))["collectors"]["apparmor"]["reason"],
+            "marker stream exceeds its bound"
+        );
+        let mut data = capture();
+        let event = data["collectors"]["apparmor"]["events"][0].clone();
+        data["collectors"]["apparmor"]["events"] = json!(vec![event; MAX_EVENTS + 1]);
+        assert_eq!(
+            summarize(&data, Some(&identity()))["collectors"]["apparmor"]["reason"],
+            "hook observations unavailable or exceed their bound"
+        );
+    }
+
+    #[test]
+    fn overlapping_pairs_do_not_assign_even_when_one_is_mapped() {
+        let mut data = capture();
+        let markers = data["collectors"]["apparmor"]["markers"]
+            .as_array_mut()
+            .unwrap();
+        let mut begin = markers[0].clone();
+        let mut end = markers[1].clone();
+        begin["sequence"] = json!(2);
+        begin["ordinal"] = json!(1);
+        begin["operation"] = json!(3);
+        begin["monotonic_ns"] = json!(110);
+        end["sequence"] = json!(4);
+        end["ordinal"] = json!(1);
+        end["operation"] = json!(3);
+        end["monotonic_ns"] = json!(190);
+        markers.insert(1, begin);
+        markers.push(end);
+        let events = data["collectors"]["apparmor"]["events"]
+            .as_array_mut()
+            .unwrap();
+        for (index, event) in events.iter_mut().enumerate() {
+            event["sequence"] = json!(index + 5);
+        }
+        let report = summarize(&data, Some(&identity()));
+        assert_eq!(
+            report["collectors"]["apparmor"]["unmatched"]["overlapping-windows"],
+            1
+        );
+        assert_eq!(report["collectors"]["apparmor"]["assigned"], json!([]));
+    }
+
+    #[test]
+    fn rejects_bad_pairs_duplicate_frames_and_missing_identity() {
+        for index in 0..4 {
+            let mut data = capture();
+            match index {
+                0 => data["collectors"]["apparmor"]["markers"][1]["attempt_hi"] = json!(99),
+                1 => data["collectors"]["apparmor"]["events"][0]["sequence"] = json!(1),
+                2 => data["collectors"]["apparmor"]["markers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop()
+                    .map(|_| ())
+                    .unwrap(),
+                _ => data["collectors"]["apparmor"]["events"][0]["private_path"] = json!("secret"),
+            }
+            assert_ne!(
+                summarize(&data, Some(&identity()))["collectors"]["apparmor"]["status"],
+                "partial"
+            );
+        }
+        assert_eq!(
+            summarize(&capture(), None)["collectors"]["apparmor"]["status"],
+            "unavailable"
+        );
+    }
+
+    #[test]
+    fn old_marker_only_capture_is_unavailable_not_zero() {
+        let mut data = capture();
+        data["schema_version"] = json!(1);
+        data["collectors"]["apparmor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("events");
+        let report = summarize(&data, Some(&identity()));
+        assert_eq!(report["collectors"]["apparmor"]["status"], "unavailable");
+        assert_eq!(
+            report["collectors"]["apparmor"]["reason"],
+            "hook observations not recorded"
+        );
+    }
+}
