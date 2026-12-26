@@ -93,8 +93,9 @@ fn valid_supervisor_observation(
     let Some(object) = value.as_object() else {
         return false;
     };
+    let version = value["schema_version"].as_u64();
     if object.len() != 4
-        || value["schema_version"] != 1
+        || !matches!(version, Some(1 | 2))
         || value["scope"] != "live-attach-unqualified"
         || value["target"]
             != json!({"pid":expected.pid,"start_time_ticks":expected.start_time_ticks})
@@ -113,8 +114,28 @@ fn valid_supervisor_observation(
                 return true;
             }
             let quality = item.get("quality").and_then(Value::as_str);
-            item.len() == 3
+            item.len() == if version == Some(2) { 4 } else { 3 }
                 && item.get("status") == Some(&json!("observed"))
+                && (version == Some(1)
+                    || item
+                        .get("events")
+                        .and_then(Value::as_array)
+                        .is_some_and(|events| {
+                            if events.len() > crate::measurements::MAX_SUPERVISOR_HOOK_EVENTS {
+                                return false;
+                            }
+                            let mut previous = 0;
+                            events.iter().all(|value| {
+                                serde_json::from_value::<
+                                    crate::measurements::SupervisorHookObservation,
+                                >(value.clone())
+                                .is_ok_and(|event| {
+                                    let ordered = event.sequence > previous;
+                                    previous = event.sequence;
+                                    ordered && event.valid()
+                                })
+                            })
+                        }))
                 && item
                     .get("markers")
                     .and_then(Value::as_array)
@@ -250,12 +271,17 @@ impl SupervisorCollector {
                     self.observation = received;
                     return "settled-unqualified";
                 }
-                Ok(Some(_)) => return "unavailable-service-failed",
+                Ok(Some(_)) => {
+                    self.observation = received;
+                    return "unavailable-service-failed";
+                }
                 Err(_) => {
+                    self.observation = received;
                     self.retain_owner();
                     return "unavailable-cleanup-unconfirmed";
                 }
                 Ok(None) if Instant::now() >= deadline || crate::interruption::requested() => {
+                    self.observation = received;
                     let _ = self.gate.request_cancel();
                     self.retain_owner();
                     return "unavailable-settlement-timeout";
@@ -1920,7 +1946,8 @@ impl Session {
     fn settle_supervisor_collector(&mut self, deadline: Instant) {
         if let Some(mut collector) = self.supervisor_collector.take() {
             let status = collector.settle(deadline);
-            if let Some(observation) = collector.observation.take() {
+            if let Some(mut observation) = collector.observation.take() {
+                observation["settlement_status"] = json!(status);
                 self.supervisor_observation = Some(observation);
             }
             self.supervisor_diagnostic(status);
@@ -3201,6 +3228,7 @@ mod tests {
             .observation
             .as_ref()
             .expect("settled supervisor must hand off its bounded observation");
+        assert_eq!(observations["schema_version"], 2);
         for name in ["apparmor", "landlock"] {
             assert_eq!(
                 observations["collectors"][name]["status"], "observed",
@@ -3218,6 +3246,14 @@ mod tests {
             assert_eq!(markers[1]["phase"], 2);
             assert_eq!(markers[0]["ordinal"], 0);
             assert_eq!(markers[1]["ordinal"], 0);
+            let events = observations["collectors"][name]["events"]
+                .as_array()
+                .unwrap();
+            assert!(
+                !events.is_empty(),
+                "{name} must hand off observed hook intervals"
+            );
+            assert!(events.iter().all(|event| event.get("path").is_none()));
         }
         controller.finish(Duration::from_secs(15)).unwrap();
 
@@ -3422,6 +3458,27 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn supervisor_hook_observation_v2_rejects_bad_identity_order_and_private_fields() {
+        let target = crate::measurements::ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let event = serde_json::json!({"sequence":5,"pid":42,"tid":42,"generation":10,"leader_generation":10,"hook_id":1,"entry_ns":20,"exit_ns":21});
+        let good = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified","target":target,"collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach","markers":[],"events":[event.clone()]},"landlock":{"status":"unavailable"}}});
+        assert!(super::valid_supervisor_observation(&good, target));
+        let mut bad = good.clone();
+        bad["collectors"]["apparmor"]["events"][0]["path"] = serde_json::json!("private");
+        assert!(!super::valid_supervisor_observation(&bad, target));
+        bad = good.clone();
+        bad["collectors"]["apparmor"]["events"][0]["generation"] = serde_json::json!(11);
+        assert!(!super::valid_supervisor_observation(&bad, target));
+        bad = good.clone();
+        bad["collectors"]["apparmor"]["events"] = serde_json::json!([event.clone(), event]);
+        assert!(!super::valid_supervisor_observation(&bad, target));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn supervisor_settlement_receives_sealed_observation_from_real_child() {
         use std::os::fd::OwnedFd;
         use std::process::Stdio;
@@ -3471,6 +3528,62 @@ s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
         assert_eq!(
             collector.settle(Instant::now() + Duration::from_secs(8)),
             "settled-unqualified"
+        );
+        assert_eq!(collector.observation, Some(observation));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_settlement_retains_receipt_when_service_stalls() {
+        use std::os::fd::OwnedFd;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let (parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let target = crate::measurements::ProcessIdentity::read(std::process::id()).unwrap();
+        let observation = serde_json::json!({"schema_version":1,"scope":"live-attach-unqualified","target":target,"collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach","markers":[]},"landlock":{"status":"unavailable"}}});
+        let script = format!(
+            r#"import array,fcntl,os,socket,time
+s=socket.socket(fileno=0)
+assert s.recv(1)==b''
+fd=os.memfd_create('observation',os.MFD_ALLOW_SEALING)
+os.write(fd,{payload:?}.encode())
+fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
+ro=os.open('/proc/self/fd/'+str(fd),os.O_RDONLY)
+s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
+time.sleep(60)
+"#,
+            payload = observation.to_string()
+        );
+        let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/python3");
+        launch.arg("-u").arg("-c").arg(script);
+        let (mut command, route) = launch.native(Some(&binary));
+        command
+            .stdin(Stdio::from(OwnedFd::from(child)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut gate = crate::process_gate::Admission::with_workload_controller(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        gate.resume().unwrap();
+        let mut collector = supervisor_fixture("import sys; sys.stdin.buffer.read()");
+        let _ = collector.settle(Instant::now() + Duration::from_secs(8));
+        collector.gate = gate;
+        collector.input = None;
+        collector.marker_input = Some(parent);
+        collector.observation = None;
+        assert_eq!(
+            collector.settle(Instant::now() + Duration::from_secs(2)),
+            "unavailable-settlement-timeout"
         );
         assert_eq!(collector.observation, Some(observation));
     }

@@ -32,12 +32,41 @@ mod report;
 pub(crate) fn supervisor_marker_observations(
     reader: impl std::io::Read,
     target: measurements::ProcessIdentity,
-) -> Result<(Vec<measurements::replay_marker::Marker>, &'static str), String> {
+) -> Result<
+    (
+        Vec<measurements::replay_marker::Marker>,
+        Vec<measurements::SupervisorHookObservation>,
+        &'static str,
+    ),
+    String,
+> {
     let mut markers = Vec::new();
+    let mut events = Vec::new();
     let stream = core_protocol::visit_with_marker_observations(
         reader,
         true,
-        |_| Ok(()),
+        |event| {
+            if events.len() >= measurements::MAX_SUPERVISOR_HOOK_EVENTS {
+                return Err("supervisor hook observation limit exceeded".into());
+            }
+            let event = measurements::SupervisorHookObservation {
+                sequence: event.sequence,
+                pid: event.pid,
+                tid: event.tid,
+                generation: event.start_boottime_ns.ok_or("missing task generation")?,
+                leader_generation: event
+                    .process_start_boottime_ns
+                    .ok_or("missing leader generation")?,
+                hook_id: event.hook_id,
+                entry_ns: event.entry_ns,
+                exit_ns: event.exit_ns,
+            };
+            if !event.valid() {
+                return Err("invalid supervisor hook identity or interval".into());
+            }
+            events.push(event);
+            Ok(())
+        },
         |_| Ok(()),
         |marker| {
             if markers.len() >= 8192 {
@@ -54,7 +83,7 @@ pub(crate) fn supervisor_marker_observations(
     }) {
         return Err("supervisor Landlock capture target mismatch".into());
     }
-    Ok((markers, stream.replay_marker_status))
+    Ok((markers, events, stream.replay_marker_status))
 }
 
 #[cfg(test)]

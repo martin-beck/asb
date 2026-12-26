@@ -946,7 +946,7 @@ mod tests {
         assert!(super::super::supervisor_marker_observations(&bytes[..], target).is_err());
         let mut attached = bytes.clone();
         attached[HEADER + 4..HEADER + 8].copy_from_slice(&1u32.to_le_bytes());
-        let (markers, quality) =
+        let (markers, _events, quality) =
             super::super::supervisor_marker_observations(&attached[..], target).unwrap();
         assert_eq!(markers.len(), 2);
         assert_eq!(quality, "unqualified-live-attach");
