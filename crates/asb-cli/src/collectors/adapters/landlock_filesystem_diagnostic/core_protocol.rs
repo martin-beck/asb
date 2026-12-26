@@ -173,13 +173,16 @@ impl LifecycleReconciler {
                 {
                     return Err("Landlock fork process generation conflicts".into());
                 }
-                if let Some((known, alive, _)) = self.tasks.get(&event.child_tid) {
+                if let Some((known, alive, last_transition)) = self.tasks.get(&event.child_tid) {
                     // A live-attach snapshot can admit a child before its fork
                     // record reaches this reader. Keep its already-observed state.
                     if target.attach && *known == child {
                         return Ok(());
                     }
-                    if *alive || known.generation == child.generation {
+                    if *alive
+                        || known.generation == child.generation
+                        || event.timestamp_ns < *last_transition
+                    {
                         return Err("Landlock duplicate or overlapping fork identity".into());
                     }
                 }
@@ -205,6 +208,7 @@ impl LifecycleReconciler {
                         return Err("Landlock exit lifecycle identity or ordering conflicts".into());
                     }
                     *alive = false;
+                    *started = event.timestamp_ns;
                 } else {
                     if event.child_tid == target.pid {
                         if child.tgid != target.pid || child.ticks != target.start_ticks {
@@ -218,7 +222,8 @@ impl LifecycleReconciler {
                     if self.tasks.len() >= MAX_LIFECYCLE_IDENTITIES {
                         return Err("Landlock lifecycle identity limit exceeded".into());
                     }
-                    self.tasks.insert(event.child_tid, (child, false, 0));
+                    self.tasks
+                        .insert(event.child_tid, (child, false, event.timestamp_ns));
                 }
             }
         }
@@ -1862,6 +1867,55 @@ mod tests {
         reused[final_body + 24] = 0;
         reused[final_body + 8] = 1;
         assert!(visit_with_losses(&reused[..], true, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn lifecycle_reused_tid_must_not_precede_previous_exit() {
+        let (bytes, fork_offset) = lifecycle_stream();
+        let frame_bytes = HEADER_BYTES + LIFECYCLE_BYTES;
+        let exit_offset = fork_offset + frame_bytes;
+        let final_offset = exit_offset + frame_bytes;
+        let mut reused = bytes.clone();
+        let mut fork = bytes[fork_offset..exit_offset].to_vec();
+        let exit_sequence = u64::from_le_bytes(
+            bytes[exit_offset + 16..exit_offset + 24]
+                .try_into()
+                .unwrap(),
+        );
+        fork[16..24].copy_from_slice(&(exit_sequence + 1).to_le_bytes());
+        fork[24..32].copy_from_slice(&24u64.to_le_bytes());
+        for offset in [48, 64] {
+            fork[HEADER_BYTES + offset..HEADER_BYTES + offset + 8]
+                .copy_from_slice(&1_240_000_001u64.to_le_bytes());
+        }
+        fork[HEADER_BYTES + 72..HEADER_BYTES + 80].copy_from_slice(&21u64.to_le_bytes());
+        reused.splice(final_offset..final_offset, fork);
+        let final_offset = final_offset + frame_bytes;
+        reused[final_offset + 16..final_offset + 24]
+            .copy_from_slice(&(exit_sequence + 2).to_le_bytes());
+        reused[final_offset + 24..final_offset + 32].copy_from_slice(&25u64.to_le_bytes());
+        assert!(visit(&reused[..], |_| Ok(())).is_err());
+        assert!(decode(&reused).is_err());
+
+        let final_body = final_offset + HEADER_BYTES;
+        reused[final_body] = 1;
+        assert_eq!(
+            visit_with_losses(&reused[..], true, |_| Ok(()))
+                .unwrap()
+                .lifecycle_reconciliation,
+            Some("unavailable-recorded-loss")
+        );
+        reused[final_body] = 0;
+        reused[final_offset - frame_bytes + HEADER_BYTES + 72
+            ..final_offset - frame_bytes + HEADER_BYTES + 80]
+            .copy_from_slice(&23u64.to_le_bytes());
+        assert_eq!(
+            visit(&reused[..], |_| Ok(()))
+                .unwrap()
+                .lifecycle_reconciliation,
+            Some("no-contradiction-observed")
+        );
+        assert!(decode(&reused).is_ok());
     }
 
     #[test]
