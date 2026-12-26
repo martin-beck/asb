@@ -24,7 +24,7 @@
 #endif
 
 #define MAGIC 0x41534c4cU
-#define VERSION 5U
+#define VERSION 6U
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
 #define FALLBACK_COUNT 5U
@@ -55,6 +55,12 @@ static unsigned fallback_next(unsigned available, unsigned mask, unsigned *size)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t hook_id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; uint64_t start_boottime_ns, process_start_boottime_ns; } __attribute__((packed));
 _Static_assert(sizeof(struct event) == 96, "Landlock v3 event ABI");
+struct lifecycle_event {
+  uint32_t kind, parent_tgid, parent_tid, child_tgid, child_tid, reserved;
+  uint64_t parent_start_ticks, child_start_ticks, parent_start_boottime_ns, child_start_boottime_ns;
+  uint64_t parent_process_start_boottime_ns, child_process_start_boottime_ns, timestamp_ns;
+} __attribute__((packed));
+_Static_assert(sizeof(struct lifecycle_event) == 80, "Landlock v6 lifecycle ABI");
 /* Version 4 appends the nonblocking final poll outcome; it is not a proof of
  * callback quiescence. 1 means poll consumed no records, 2 means unavailable/error. */
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved, drain_outcome; } __attribute__((packed));
@@ -132,6 +138,7 @@ static int receive(void *ctx, void *data, size_t size) {
     reader->marker_seen = true;
     return 0;
   }
+  if (size == sizeof(struct lifecycle_event)) return emit(5, data, size);
   if (size != sizeof(struct event)) { reader->truncations++; return -1; }
   return emit(2, data, size);
 }
