@@ -331,7 +331,7 @@ mod tests {
         .unwrap();
         fs::write(
             root.join("source/landlock_core.c"),
-            super::HELPER_SOURCE.replace("#define VERSION 5U", "#define VERSION 4U"),
+            super::HELPER_SOURCE.replace("#define VERSION 6U", "#define VERSION 5U"),
         )
         .unwrap();
         assert!(

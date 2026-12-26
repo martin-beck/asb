@@ -35,6 +35,11 @@ pub(crate) fn boundary_fixture_ready(capture: &[u8]) -> Result<bool, String> {
 }
 
 #[cfg(test)]
+pub(crate) fn validate_complete_fixture_capture(capture: &[u8]) -> Result<(), String> {
+    core_protocol::visit(capture, |_| Ok(())).map(|_| ())
+}
+
+#[cfg(test)]
 pub(crate) fn validate_boundary_fixture(
     capture: &[u8],
     children: &[(u32, u64)],
@@ -593,6 +598,15 @@ impl CollectorAdapter for LandlockCoreCollector {
         );
         document["coverage"]["terminal_ring_poll_zero"] =
             serde_json::json!(stream.integrity.terminal_ring_poll_zero);
+        if let Some(counts) = stream.lifecycle {
+            document["coverage"]["lifecycle_records"] = serde_json::json!({
+                "forks": counts.forks, "exits": counts.exits,
+                "complete_ancestry": false
+            });
+        }
+        if let Some(status) = stream.lifecycle_reconciliation {
+            document["coverage"]["lifecycle_reconciliation"] = serde_json::json!(status);
+        }
         document["raw_target"] = serde_json::json!(stream.target.map(|target| serde_json::json!({"pid":target.pid,"start_time_ticks":target.start_ticks,"attach":target.attach,"ticks_per_second":target.ticks_per_second})));
         if live_attach {
             document["live_attach_root"] = serde_json::json!(session.measurement_target());
