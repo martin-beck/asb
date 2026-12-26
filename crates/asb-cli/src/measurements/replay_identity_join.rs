@@ -735,4 +735,100 @@ mod tests {
             super::super::turn_attribution::Association::Unattributed(_)
         ));
     }
+
+    #[test]
+    fn unrelated_and_failed_pairs_on_another_task_do_not_block_target() {
+        use super::super::turn_attribution::{
+            Association, Classifier, Event, Interval, Scope, TurnWindow, Unattributed,
+        };
+        for unrelated in [false, true] {
+            let (identity, mut evidence, mut markers) = fixture(2);
+            for marker in &mut markers[0..2] {
+                marker.marker.timestamp += 9;
+            }
+            for marker in &mut markers[2..4] {
+                marker.marker.task.tid = 11;
+                marker.marker.task.task_start_boottime_ns = 22;
+            }
+            markers[1].marker.timestamp = 40;
+            markers[2].marker.timestamp = 20;
+            markers[3].marker.timestamp = 30;
+            if unrelated {
+                evidence.assignments.pop();
+                evidence.unrelated_ordinals.insert(1);
+            } else {
+                markers[3].marker.phase = MarkerPhase::Failed;
+            }
+            let joined = join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap();
+            assert_eq!(joined.ambiguities.len(), 1);
+            let operations = joined
+                .assignments
+                .into_iter()
+                .filter_map(|item| item.result.ok().map(|value| value.operation))
+                .collect();
+            let classifier = Classifier::with_ambiguities(
+                evidence.attempt,
+                evidence.clock,
+                vec![TurnWindow {
+                    id: TurnId {
+                        session: 1,
+                        turn: 1,
+                    },
+                    interval: Interval { start: 0, end: 100 },
+                }],
+                operations,
+                joined.ambiguities,
+            )
+            .unwrap();
+            let event = Event {
+                attempt: evidence.attempt,
+                clock: evidence.clock,
+                task: Some(markers[0].marker.task),
+                scope: Scope::Supervisor,
+                capture: EvidenceStatus::Complete,
+                lifecycle: EvidenceStatus::Incomplete,
+                interval: Interval { start: 22, end: 23 },
+            };
+            assert!(matches!(
+                classifier.classify(event).supervisor_apply,
+                Association::Associated(_)
+            ));
+            assert_eq!(
+                classifier
+                    .classify(Event {
+                        task: Some(markers[2].marker.task),
+                        ..event
+                    })
+                    .supervisor_apply,
+                Association::Unattributed(Unattributed::AmbiguousApply)
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_missing_or_foreign_marker_pairs_withhold_stream() {
+        for case in 0..4 {
+            let (identity, mut evidence, mut markers) = fixture(2);
+            evidence.assignments.pop();
+            evidence.unrelated_ordinals.insert(1);
+            match case {
+                0 => {
+                    markers.truncate(2);
+                }
+                1 => {
+                    markers.pop();
+                }
+                2 => {
+                    markers[2].marker.attempt = Attempt([3; 16]);
+                }
+                _ => {
+                    markers[3].marker.clock = Clock([3; 16]);
+                }
+            }
+            assert_eq!(
+                join(&identity, Collector::AppArmor, &markers, Some(&evidence)).unwrap_err(),
+                JoinError::UnresolvedMarkerScope
+            );
+        }
+    }
 }
