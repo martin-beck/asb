@@ -98,6 +98,7 @@ fn unavailable(reason: &str) -> Value {
 }
 
 /// Interpret an already size-bounded optional capture without assuming attempt binding.
+#[cfg(test)]
 pub(crate) fn summarize(value: &Value, identity: Option<&NativeReplayIdentity>) -> Value {
     summarize_with_attempt(value, identity, None)
 }
