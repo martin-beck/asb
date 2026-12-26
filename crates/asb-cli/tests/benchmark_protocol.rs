@@ -21,6 +21,11 @@ fn snapshot_boundary_service_preserves_marker_and_lifecycle_order() {
 }
 
 #[test]
+fn replay_marker_handoff_rejects_unqualified_enable() {
+    python_protocol("benchmark_replay_marker_handoff.py");
+}
+
+#[test]
 fn independent_snapshot_custody_preserves_ownership_and_failure_boundaries() {
     python_protocol("benchmark_snapshot_independent.py");
 }

@@ -15,6 +15,16 @@ it does not exercise a replay or an agent. Live-attach incompleteness,
 loss, a tick-based root match, and unknown causal ownership remain explicit;
 readiness does not prove complete ancestry or permit per-turn attribution.
 
+The staged `asb_replay_kernel_marker.py` and its marker library are transport
+building blocks, not replay integration. They exchange a sealed marker inode
+over a Unix descriptor channel and can send an ENABLE decision only when the
+caller has independently authenticated the supervisor, checked the returned
+inode and retained a ready observer. Their `observer_ready` input is not proof
+of any of those prerequisites. No production caller enables them yet. A marker
+or `attached-unqualified` receipt does not establish collector completeness,
+operation ownership, or per-turn attribution. The offline protocol fixture is
+`crates/asb-cli/tests/benchmark_replay_marker_handoff.py`.
+
 New AppArmor wire versions retain task-exit observations with thread and
 process-leader generations. Exit counts and a bounded observed-identity
 consistency diagnostic are checked against the raw stream; legacy streams
