@@ -345,6 +345,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                 remediation: Some(StandaloneRemediation {
                     description: "Consult the host administrator: enabling Landlock may require a kernel with Landlock support and a boot configuration change followed by a reboot.",
                     action: None,
+                    advice: collectors::lsm_inspection_advice(),
                     requires_privilege: true,
                     persistent: true,
                 }),
@@ -356,6 +357,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                 remediation: Some(StandaloneRemediation {
                     description: "Ensure sysfs is mounted and use a kernel exposing vmlinux BTF; changing the kernel may require a reboot.",
                     action: None,
+                    advice: collectors::btf_inspection_advice(),
                     requires_privilege: true,
                     persistent: true,
                 }),
@@ -372,6 +374,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                 remediation: Some(StandaloneRemediation {
                     description: "Install or update the project-local helper in the selected ASB project.",
                     action: Some(StandaloneSetupAction::InstallTool("landlock-core")),
+                    advice: Vec::new(),
                     requires_privilege: false,
                     persistent: true,
                 }),
@@ -387,6 +390,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                 remediation: Some(StandaloneRemediation {
                     description: "Ask the host administrator about the current ASB non-interactive sudo requirement; tracing helpers have privileged access. Helper-only sudo policies are not yet supported.",
                     action: None,
+                    advice: Vec::new(),
                     requires_privilege: true,
                     persistent: true,
                 }),
