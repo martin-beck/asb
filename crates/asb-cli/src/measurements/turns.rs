@@ -1264,6 +1264,7 @@ impl DelegatedCallbacks {
         // Even incomplete evidence must be a consistent prefix. A truncated
         // stream may leave turns or tools open, but cannot reverse or reuse IDs.
         let mut active_turns = std::collections::BTreeMap::new();
+        let mut next_turns = std::collections::BTreeMap::new();
         let mut observed_turns = std::collections::BTreeSet::new();
         let mut active_tools = std::collections::BTreeMap::new();
         let mut started_tools = std::collections::BTreeSet::new();
@@ -1271,13 +1272,20 @@ impl DelegatedCallbacks {
         for event in &self.events {
             match event.kind.as_str() {
                 "turn-start"
-                    if observed_turns.insert((event.session, event.turn))
+                    if event.turn == *next_turns.get(&event.session).unwrap_or(&1)
+                        && observed_turns.insert((event.session, event.turn))
                         && active_turns.insert(event.session, event.turn).is_none() => {}
                 "turn-end"
                     if active_turns.remove(&event.session) == Some(event.turn)
                         && !active_tools
                             .values()
-                            .any(|(session, _)| *session == event.session) => {}
+                            .any(|(session, _)| *session == event.session) =>
+                {
+                    let Some(next) = event.turn.checked_add(1) else {
+                        return false;
+                    };
+                    next_turns.insert(event.session, next);
+                }
                 "tool-start"
                     if active_turns.get(&event.session) == Some(&event.turn)
                         && event.operation.as_ref().is_some_and(|id| {
@@ -4638,6 +4646,48 @@ mod tests {
         assert_eq!(actual["quality"], "incomplete");
         assert_eq!(actual["events"].as_array().unwrap().len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn incomplete_delegated_turns_follow_each_session_sequence_without_timestamps() {
+        use super::*;
+        let mut root = boundaries();
+        root.kernel_monotonic_offset_seconds = Some(0);
+        root.kernel_monotonic_offset_nanos = Some(0);
+        root.kernel_monotonic_boot_domain = Some("b".repeat(64));
+        let sessions: SessionTimeline = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"source":"opencode-step-finish-v1","clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "sessions":[{"id":1,"parent":null,"completed":true,"turns":root.turns},
+                {"id":2,"parent":1,"completed":false,"turns":[{"index":1,"start_ns":12,"end_ns":15},{"index":2,"start_ns":16,"end_ns":19}]},
+                {"id":3,"parent":1,"completed":false,"turns":[{"index":1,"start_ns":13,"end_ns":17}]}]
+        })).unwrap();
+        let mut value = serde_json::json!({"schema_version":1,"source":"opencode-plugin-child-callback-v1",
+            "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"kernel_monotonic_offset_seconds":0,
+            "kernel_monotonic_offset_nanos":0,"kernel_monotonic_boot_domain":"b".repeat(64),
+            "timestamp_origin":"adapter-callback-observed","causal_ownership":"unproven","quality":"incomplete",
+            "observed_sequences":6,"overflow":false,"events":[
+                {"sequence":1,"session":2,"turn":1,"kind":"turn-start","timestamp_ns":null},
+                {"sequence":2,"session":3,"turn":1,"kind":"turn-start","timestamp_ns":null},
+                {"sequence":3,"session":2,"turn":1,"kind":"turn-end","timestamp_ns":null},
+                {"sequence":4,"session":2,"turn":2,"kind":"turn-start","timestamp_ns":null},
+                {"sequence":5,"session":3,"turn":1,"kind":"turn-end","timestamp_ns":null},
+                {"sequence":6,"session":2,"turn":2,"kind":"turn-end","timestamp_ns":null}],"bindings":[]});
+        let valid = |value: &serde_json::Value| {
+            serde_json::from_value::<DelegatedCallbacks>(value.clone())
+                .unwrap()
+                .valid(&root, &sessions)
+        };
+        assert!(valid(&value));
+        value["events"][0]["turn"] = 2.into();
+        value["events"][2]["turn"] = 2.into();
+        value["events"][3]["turn"] = 1.into();
+        value["events"][5]["turn"] = 1.into();
+        assert!(!valid(&value));
+        value["events"] = serde_json::json!([
+            {"sequence":1,"session":2,"turn":2,"kind":"turn-start","timestamp_ns":null},
+            {"sequence":2,"session":2,"turn":2,"kind":"turn-end","timestamp_ns":null}]);
+        value["observed_sequences"] = 2.into();
+        assert!(!valid(&value));
     }
 
     #[test]
