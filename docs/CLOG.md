@@ -97,6 +97,19 @@ specific probe invocation and do not establish authorization for other modes.
 After any probe failure, later probes are not attempted because cleanup may be
 unconfirmed; inspect or retry them individually.
 
+For administrator-managed, read-only helper installations, the installer lock
+files beside the collector directories must already exist and be readable by
+the Clog user. An administrator can create them by installing the helpers and
+granting read access to `.asb-install-apparmor-core.lock` and
+`.asb-install-landlock-core.lock` in the tools directory. Keep the lock files,
+their parent directories, the helpers, and BPF objects protected from user
+modification. If a collector directory resolves through a symlink, the lock
+beside its resolved destination must also exist, be readable and be protected
+against replacement. Clog holds shared locks while starting collectors, and the ASB
+installer takes exclusive locks. A readable lock does not authorize a helper:
+sudo policy and helper arguments need separate security review. Broad sudoers
+wildcards may grant more privilege than intended.
+
 `clog attach` observes already-running process roots and their descendants until
 the last explicitly listed root exits, even if other descendants remain alive.
 It leaves target processes and their AppArmor profiles unchanged. Each root has
