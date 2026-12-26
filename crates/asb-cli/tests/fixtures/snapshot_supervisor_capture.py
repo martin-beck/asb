@@ -94,6 +94,7 @@ sys.stdin.readline()
         if receipt["stop_reason"] != "controller-stop" or receipt["settlement_status"] != "completed":
             raise RuntimeError(f"collector settlement failed: {receipt}")
         generations = []
+        root_generations = []
         for name in ("apparmor", "landlock"):
             if (root / "measurements" / f"{name}.stdout").stat().st_size == 0:
                 raise RuntimeError(f"{name} raw capture is empty")
@@ -111,8 +112,15 @@ sys.stdin.readline()
             if len(observed) != 1 or None in observed or 0 in observed:
                 raise RuntimeError(f"{name} missing unique child generation: {observed}")
             generations.append(observed.pop())
+            parent = {event["actor"]["process_start_boottime_ns"] for event in events
+                      if event["actor"]["pid"] == target.pid}
+            if len(parent) != 1 or None in parent or 0 in parent:
+                raise RuntimeError(f"{name} missing unique parent generation: {parent}")
+            root_generations.append(parent.pop())
         if generations[0] != generations[1]:
             raise RuntimeError("collectors observed different child generations")
+        if root_generations[0] != root_generations[1]:
+            raise RuntimeError("collectors observed different parent generations")
         landlock = json.loads((root / "measurements" / "landlock-analysis.json").read_text())
         if landlock["coverage"]["lifecycle_records"]["forks"] < 1:
             raise RuntimeError("Landlock did not observe the post-readiness child")
@@ -133,7 +141,10 @@ sys.stdin.readline()
             offset += length
         if not any(frame[1] == target.pid and frame[2] == target.pid and
                    frame[3] == child_pid and frame[4] == child_pid and
-                   frame[11] == generations[0] for frame in forks):
+                   frame[6] == ticks and frame[8] == root_generations[0] and
+                   frame[10] == root_generations[0] and
+                   frame[9] == generations[0] and frame[11] == generations[0]
+                   for frame in forks):
             raise RuntimeError("Landlock did not observe the exact parent-child generation")
         print(json.dumps({"status": "passed", "output": str(args.output),
                           "qualification": "live attach; no causal or completeness claim"}))
