@@ -122,6 +122,12 @@ pub(crate) struct StandaloneFeature {
     pub remediation: Option<StandaloneRemediation>,
 }
 
+/// Collector-owned qualification that does not change prerequisite readiness.
+pub(crate) struct StandaloneQualification {
+    pub name: &'static str,
+    pub observation: String,
+}
+
 pub(crate) struct StandaloneRemediation {
     pub description: &'static str,
     pub action: Option<StandaloneSetupAction>,
@@ -702,6 +708,9 @@ pub(crate) trait CollectorAdapter: Sync {
         _: Option<&Path>,
         _: &StandaloneOptions,
     ) -> Vec<StandaloneFeature> {
+        Vec::new()
+    }
+    fn standalone_qualifications(&self) -> Vec<StandaloneQualification> {
         Vec::new()
     }
     /// Opt in only when the normal standalone startup verifies an attachment
