@@ -123,6 +123,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
             _ => return Err(format!("unexpected option: {}", arg.to_string_lossy())),
         }
     }
+    collector_options.scoped_sudo = !collectors.is_empty() || probe_output.is_some();
     if check {
         collector_options.probe = probe_output.is_some();
         if apply != yes {
@@ -319,7 +320,8 @@ struct ProjectCheck {
 struct CollectorCheck {
     id: &'static str,
     description: &'static str,
-    ready: bool,
+    ready: Option<bool>,
+    readiness: &'static str,
     explanation: String,
     features: Vec<FeatureCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -328,6 +330,12 @@ struct CollectorCheck {
     probe_prerequisites_ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     readiness_qualification: Option<&'static str>,
+}
+
+impl CollectorCheck {
+    fn record_probe(&mut self, probe: ProbeCheck) {
+        self.probe = Some(probe);
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -341,7 +349,8 @@ struct ProbeCheck {
 struct FeatureCheck {
     name: &'static str,
     description: &'static str,
-    available: bool,
+    available: Option<bool>,
+    status: &'static str,
     reason: Option<String>,
     remediation: Option<RemediationCheck>,
 }
@@ -365,6 +374,20 @@ struct AdviceCheck {
     command: Vec<String>,
     requires_privilege: bool,
     persistent: bool,
+}
+
+fn readiness_state(
+    prerequisite_error: Option<&str>,
+    has_unavailable: bool,
+    has_unknown: bool,
+) -> (Option<bool>, &'static str) {
+    if has_unavailable || prerequisite_error.is_some_and(|error| !error.starts_with("unknown: ")) {
+        (Some(false), "unavailable")
+    } else if has_unknown || prerequisite_error.is_some() {
+        (None, "unknown")
+    } else {
+        (Some(true), "ready")
+    }
 }
 
 fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, String> {
@@ -418,14 +441,7 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                 });
             let probe_prerequisites_ready = result.is_ok();
             let (ready, explanation) = match result {
-                Ok(()) => (
-                    !options.collector_options.probe,
-                    if options.collector_options.probe {
-                        "basic prerequisites found; the separate sudo -n true check is not performed during an attachment probe"
-                    } else {
-                        "basic prerequisites found; helper authorization and hook attachment are verified at run time"
-                    }.to_owned(),
-                ),
+                Ok(()) => (true, "basic prerequisites found; helper authorization and hook attachment are verified at startup".to_owned()),
                 Err(reason) => (false, reason),
             };
             let features: Vec<FeatureCheck> = adapter
@@ -436,9 +452,9 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                         return Err("attachment probe interrupted during diagnostics".to_owned());
                     }
                     let reason = feature.result.err();
-                    let deferred_privilege = options.collector_options.probe
-                        && reason.as_deref() == Some(crate::collectors::PROBE_PRIVILEGE_DEFERRED);
-                    let remediation = if reason.is_some() && !deferred_privilege {
+                    let deferred_privilege = reason.as_deref() == Some(crate::collectors::PROBE_PRIVILEGE_DEFERRED);
+                    let unknown = deferred_privilege || reason.as_deref().is_some_and(|reason| reason.starts_with("unknown: "));
+                    let remediation = if reason.is_some() {
                         feature.remediation.map(|action| RemediationCheck {
                             description: action.description,
                             working_directory: action.action.and(project_check.root.clone()),
@@ -459,7 +475,8 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
                     Ok(FeatureCheck {
                         name: feature.name,
                         description: feature.description,
-                        available: reason.is_none(),
+                        available: (!unknown).then_some(reason.is_none()),
+                        status: if unknown { "unknown" } else if reason.is_none() { "available" } else { "unavailable" },
                         reason,
                         remediation,
                     })
@@ -468,20 +485,29 @@ fn check_report(options: &CheckOptions, setup: bool) -> Result<CheckReport, Stri
             if options.probe_output.is_some() && crate::interruption::requested() {
                 return Err("attachment probe interrupted during diagnostics".to_owned());
             }
+            let has_unknown = features.iter().any(|feature| feature.status == "unknown");
+            let has_unavailable = features.iter().any(|feature| feature.status == "unavailable");
+            let (ready_value, readiness) = readiness_state((!ready).then_some(explanation.as_str()), has_unavailable, has_unknown);
+            let explanation = if readiness == "unavailable" && explanation.starts_with("unknown: ") {
+                features.iter().find(|feature| feature.status == "unavailable").and_then(|feature| feature.reason.clone()).unwrap_or(explanation)
+            } else {
+                explanation
+            };
             Ok(CollectorCheck {
                 id: adapter.id(),
                 description: adapter.description(),
-                ready,
+                ready: ready_value,
+                readiness,
                 explanation,
+                readiness_qualification: (readiness == "unknown").then_some("readiness is unknown until the missing observations are verified"),
                 features,
                 probe: None,
                 probe_prerequisites_ready,
-                readiness_qualification: options.collector_options.probe.then_some("normal run readiness is unknown because sudo -n true was not checked"),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(CheckReport {
-        schema_version: 1,
+        schema_version: 2,
         kind: if setup { "setup_preview" } else { "check" },
         project: project_check,
         features: vec![
@@ -564,11 +590,7 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
                 "{:<24} {:<12} {:<12} {}{}",
                 feature.name,
                 "supported",
-                if feature.available {
-                    "available"
-                } else {
-                    "unavailable"
-                },
+                feature.status,
                 feature.description,
                 feature
                     .reason
@@ -606,9 +628,9 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
             "{:<24} {:<12} {:<12} {}",
             collector.id,
             "supported",
-            if collector.readiness_qualification.is_some() && collector.probe_prerequisites_ready {
+            if collector.readiness == "unknown" {
                 "unknown"
-            } else if collector.ready {
+            } else if collector.ready == Some(true) {
                 "available"
             } else {
                 "unavailable"
@@ -825,7 +847,7 @@ fn probe_collectors(
                 },
             }
         };
-        collector.probe = Some(probe);
+        collector.record_probe(probe);
     }
     Ok(())
 }
@@ -1999,8 +2021,14 @@ mod tests {
         let args = |items: &[&str]| items.iter().map(OsString::from).collect();
         assert!(matches!(
             parse(args(&["check", "--collector", "landlock", "--json"])),
-            Ok(Request::Check(options)) if options.collectors == ["landlock"] && options.json
+            Ok(Request::Check(options)) if options.collectors == ["landlock"] && options.json && options.collector_options.scoped_sudo
         ));
+        assert!(
+            matches!(parse(args(&["run", "--", "true"])), Ok(Request::Run(options)) if !options.collector_options.scoped_sudo)
+        );
+        assert!(
+            matches!(parse(args(&["run", "--collector", "landlock", "--", "true"])), Ok(Request::Run(options)) if options.collector_options.scoped_sudo)
+        );
         assert!(matches!(
             parse(args(&["setup", "--collector", "apparmor", "--apparmor-complain"])),
             Ok(Request::Setup(options)) if options.collector_options.apparmor_complain
@@ -2050,6 +2078,82 @@ mod tests {
     }
 
     #[test]
+    fn scoped_readiness_distinguishes_unknown_from_missing_prerequisites() {
+        assert_eq!(readiness_state(None, false, true), (None, "unknown"));
+        assert_eq!(
+            readiness_state(Some("missing helper"), false, true),
+            (Some(false), "unavailable")
+        );
+        assert_eq!(
+            readiness_state(Some("unknown: cannot inspect profile"), false, true),
+            (None, "unknown")
+        );
+        assert_eq!(
+            readiness_state(Some("unknown: cannot inspect profile"), true, true),
+            (Some(false), "unavailable")
+        );
+        assert_eq!(readiness_state(None, false, false), (Some(true), "ready"));
+        let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        let options = CheckOptions {
+            project: root,
+            project_explicit: true,
+            collectors: vec!["landlock".into()],
+            collector_options: crate::collectors::StandaloneOptions {
+                scoped_sudo: true,
+                ..Default::default()
+            },
+            json: true,
+            apply: false,
+            probe_output: None,
+        };
+        let value = serde_json::to_value(check_report(&options, false).unwrap()).unwrap();
+        let collector = &value["collectors"][0];
+        assert_eq!(collector["readiness"], "unavailable");
+        assert_eq!(collector["ready"], false);
+        assert!(collector.get("readiness_qualification").is_none());
+        let privilege = collector["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|feature| feature["name"] == "Landlock privilege")
+            .unwrap();
+        assert!(privilege["available"].is_null());
+        assert_eq!(privilege["status"], "unknown");
+        assert!(
+            privilege["remediation"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("administrator")
+        );
+    }
+
+    #[test]
+    fn probe_outcomes_do_not_change_general_readiness() {
+        for status in ["attached", "failed"] {
+            let mut collector = CollectorCheck {
+                id: "landlock",
+                description: "test",
+                ready: None,
+                readiness: "unknown",
+                explanation: "not checked".into(),
+                features: Vec::new(),
+                probe: None,
+                probe_prerequisites_ready: true,
+                readiness_qualification: Some("not checked"),
+            };
+            collector.record_probe(ProbeCheck {
+                status,
+                detail: "specific invocation".into(),
+                evidence_directory: None,
+            });
+            let value = serde_json::to_value(collector).unwrap();
+            assert!(value["ready"].is_null());
+            assert_eq!(value["readiness"], "unknown");
+            assert_eq!(value["probe"]["status"], status);
+        }
+    }
+
+    #[test]
     fn setup_preview_is_selected_structured_and_does_not_create_project() {
         let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
         let project = root.join("missing");
@@ -2065,7 +2169,7 @@ mod tests {
         };
         let report = check_report(&options, true).unwrap();
         let value = serde_json::to_value(&report).unwrap();
-        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["schema_version"], 2);
         assert_eq!(value["kind"], "setup_preview");
         assert_eq!(value["project"]["initialized"], false);
         assert_eq!(value["collectors"].as_array().unwrap().len(), 1);

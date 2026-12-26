@@ -267,7 +267,7 @@ fn core_prerequisites(
 
 fn standalone_landlock_check(
     tools: Option<&Path>,
-    diagnostic: bool,
+    _diagnostic: bool,
     probe: bool,
 ) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
@@ -275,7 +275,7 @@ fn standalone_landlock_check(
     }
     crate::collectors::standalone_lsm("landlock")?;
     crate::collectors::standalone_btf()?;
-    core_prerequisites(tools, diagnostic, probe)?;
+    core_prerequisites(tools, true, probe)?;
     Ok(())
 }
 
@@ -325,14 +325,14 @@ impl CollectorAdapter for LandlockCoreCollector {
         tools: Option<&Path>,
         options: &crate::collectors::StandaloneOptions,
     ) -> Option<Result<(), String>> {
-        Some(standalone_landlock_check(tools, false, options.probe))
+        Some(standalone_landlock_check(tools, false, options.scoped_sudo))
     }
     fn standalone_diagnostic_check(
         &self,
         tools: Option<&Path>,
         options: &crate::collectors::StandaloneOptions,
     ) -> Option<Result<(), String>> {
-        Some(standalone_landlock_check(tools, true, options.probe))
+        Some(standalone_landlock_check(tools, true, options.scoped_sudo))
     }
     fn standalone_features(
         &self,
@@ -386,14 +386,18 @@ impl CollectorAdapter for LandlockCoreCollector {
             },
             StandaloneFeature {
                 name: "Landlock privilege",
-                result: if options.probe {
+                result: if options.scoped_sudo {
                     collectors::standalone_probe_privilege()
                 } else {
                     collectors::standalone_privilege("landlock-core")
                 },
-                description: "Non-interactive helper privilege prerequisite",
+                description: "Helper authorization is checked during collector startup",
                 remediation: Some(StandaloneRemediation {
-                    description: "Ask the host administrator about the current ASB non-interactive sudo requirement; tracing helpers have privileged access. Helper-only sudo policies are not yet supported.",
+                    description: if options.scoped_sudo {
+                        "Ask the host administrator to authorize the exact helper invocation; tracing helpers have privileged access."
+                    } else {
+                        "Automatic selection requires sudo -n true; alternatively select --collector landlock explicitly and ask the administrator to authorize its exact helper invocation. Tracing helpers have privileged access."
+                    },
                     action: None,
                     advice: Vec::new(),
                     requires_privilege: true,
@@ -471,7 +475,11 @@ impl CollectorAdapter for LandlockCoreCollector {
             *context.states.state::<CoreState>().borrow_mut() = state;
             return Ok(());
         }
-        let object = core_prerequisites(context.tool_dir, false, context.standalone_options.probe)?;
+        let object = core_prerequisites(
+            context.tool_dir,
+            context.standalone,
+            context.standalone && context.standalone_options.scoped_sudo,
+        )?;
         context.sudo_collectors.insert("landlock-core".into());
         state.object = Some(object);
         *context.states.state::<CoreState>().borrow_mut() = state;
