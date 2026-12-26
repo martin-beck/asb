@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,10 +11,14 @@ import { brokerRequest } from '../assets/scripts/native-tool-broker.mjs';
 import { encodeSidecar } from '../assets/scripts/native-tool-sidecar.mjs';
 
 const root=mkdtempSync(join(tmpdir(),'asb-receipt-service-'));
+// Node silently truncates long Unix socket addresses. Pin the private test
+// directory and use a short alias that also resolves in the service child.
+const rootFd=process.platform === 'linux' ? openSync(root, 'r') : undefined;
+const socketRoot=rootFd === undefined ? root : `/proc/${process.pid}/fd/${rootFd}`;
 try {
   const service=fileURLToPath(new URL('../assets/scripts/native-tool-service.mjs',import.meta.url));
   const program=join(root,'bundle'), archive=join(root,'archive'), sidecar=join(root,'sidecar');
-  const marker=join(root,'marker.sock'), socket=join(root,'broker.sock');
+  const marker=join(socketRoot,'marker.sock'), socket=join(socketRoot,'broker.sock');
   const digest=value=>createHash('sha256').update(value).digest('hex');
   writeFileSync(program,'bundle'); writeFileSync(archive,'archive');
   const agent=process.env.ASB_NATIVE_TOOL_AGENT || 'opencode';
@@ -35,4 +39,7 @@ try {
   await new Promise(resolve=>server.close(resolve));
   process.stdout.write('READY\n');
   for await (const ignored of process.stdin) { break; }
-} finally { rmSync(root,{recursive:true,force:true}); }
+} finally {
+  if (rootFd !== undefined) closeSync(rootFd);
+  rmSync(root,{recursive:true,force:true});
+}

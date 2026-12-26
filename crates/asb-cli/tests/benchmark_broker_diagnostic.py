@@ -262,7 +262,11 @@ socket.once('connect',()=>socket.end(brokerDiagnosticFrame(observer.finish(1),at
                 relay = HostRelay([('127.0.0.1', receiver.port)], [binary, '__asb-relay'])
                 reader, writer = socket.socketpair()
                 identity = os.fstat(writer.fileno())
+                # Exercise socket paths longer than Linux's sockaddr_un limit.
+                long_tmp = pathlib.Path(directory) / ('ci-fixture-path-' * 8)
+                long_tmp.mkdir()
                 env = dict(os.environ, ASB_NATIVE_TOOL_AGENT=agent,
+                           TMPDIR=str(long_tmp),
                            ASB_NATIVE_REPLAY_OBSERVATION_FD=str(writer.fileno()),
                            ASB_NATIVE_REPLAY_OBSERVATION_DEV=str(identity.st_dev),
                            ASB_NATIVE_REPLAY_OBSERVATION_INO=str(identity.st_ino),
