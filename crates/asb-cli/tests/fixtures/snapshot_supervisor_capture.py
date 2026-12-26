@@ -37,14 +37,17 @@ def line_until(stream, timeout):
     raise RuntimeError("collector readiness exceeded limit")
 
 
-def drain_tail(stream, tail, limit=8192):
-    while True:
-        data = stream.read(4096)
-        if not data:
-            return
-        tail.extend(data)
-        if len(tail) > limit:
-            del tail[:-limit]
+def drain_tail(stream, tail, errors, limit=8192):
+    try:
+        while True:
+            data = stream.read(4096)
+            if not data:
+                return
+            tail.extend(data)
+            if len(tail) > limit:
+                del tail[:-limit]
+    except Exception as error:
+        errors.append(error)
 
 
 def main():
@@ -80,6 +83,7 @@ sys.stdin.readline()
     control = None
     outsider = None
     collector_errors = bytearray()
+    drain_errors = []
     error_reader = None
     try:
         if line_until(target.stdout, 10) != b"WAITING\n":
@@ -105,7 +109,7 @@ sys.stdin.readline()
         else:
             collector = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.PIPE)
-        error_reader = threading.Thread(target=drain_tail, args=(collector.stderr, collector_errors), daemon=True)
+        error_reader = threading.Thread(target=drain_tail, args=(collector.stderr, collector_errors, drain_errors), daemon=True)
         error_reader.start()
         ready = json.loads(line_until(collector.stdout, 180))
         expected = {"schema_version": 1, "status": "ready", "pid": target.pid,
@@ -140,6 +144,9 @@ sys.stdin.readline()
             detail = (bytes(collector_errors).decode(errors='replace') if not error_reader.is_alive()
                       else 'diagnostic stream did not close')
             raise RuntimeError(f"collector did not settle successfully: {detail}")
+        error_reader.join(timeout=5)
+        if error_reader.is_alive() or drain_errors:
+            raise RuntimeError("collector diagnostic drain did not complete successfully")
         root = args.output / f"pid-{target.pid}"
         receipt = json.loads((root / "attach-session.json").read_text())
         if receipt["stop_reason"] != "controller-stop" or receipt["settlement_status"] != "completed":
