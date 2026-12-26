@@ -1948,7 +1948,12 @@ mod tests {
             state.capture_summary = Some(summary);
         }
         super::super::CORE_ADAPTER
-            .publish_session_temporal_observations(&mut session, &boundaries, Some(&sessions))
+            .publish_session_temporal_observations(
+                &mut session,
+                &boundaries,
+                Some(&sessions),
+                "first",
+            )
             .unwrap();
         let output: Value = serde_json::from_slice(
             &std::fs::read(root.join("landlock-session-temporal.json")).unwrap(),
@@ -1967,14 +1972,19 @@ mod tests {
             .capture_summary = None;
         assert!(
             super::super::CORE_ADAPTER
-                .publish_session_temporal_observations(&mut session, &boundaries, Some(&sessions),)
+                .publish_session_temporal_observations(
+                    &mut session,
+                    &boundaries,
+                    Some(&sessions),
+                    "second"
+                )
                 .is_err()
         );
-        let unavailable: Value = serde_json::from_slice(
+        let retained: Value = serde_json::from_slice(
             &std::fs::read(root.join("landlock-session-temporal.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(unavailable["status"], "unavailable");
+        assert_eq!(retained["publication"], "first");
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
     }

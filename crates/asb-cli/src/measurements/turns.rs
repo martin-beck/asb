@@ -1996,19 +1996,8 @@ pub(crate) fn publish(
     let proxy_call_key = state.proxy_call_key;
     let replay_observation = state.replay_observation.clone();
     drop(state);
-    for (name, collector) in [
-        ("apparmor-session-temporal.json", "apparmor"),
-        ("landlock-session-temporal.json", "landlock"),
-    ] {
-        let path = session.dir.join(name);
-        if path.exists() {
-            super::write_json(
-                &path,
-                &serde_json::json!({"schema_version":1,"collector":collector,"status":"unavailable",
-                    "reason":"session temporal observations have not been established for this measurement publication"}),
-            )?;
-        }
-    }
+    let temporal_publication =
+        crate::workloads::TaskIdentity::local("session-temporal", None).attempt_id;
     let boundary_validation = raw_boundaries
         .as_ref()
         .map(|boundaries| boundaries.validate(reported));
@@ -2101,6 +2090,7 @@ pub(crate) fn publish(
             session,
             &raw_boundaries,
             sessions.as_ref(),
+            &temporal_publication,
         ) {
             eprintln!(
                 "ASB: optional {} session temporal observations unavailable: {error}",
@@ -2302,6 +2292,7 @@ pub(crate) fn publish(
         &session.dir.join("turn-measurements.json"),
         &serde_json::json!({
             "schema_version":1,"status":"observed","turns":raw_boundaries.turns,
+            "session_temporal_publication":temporal_publication,
             "landlock_turn_attribution":"raw-logical-v1",
             "phase_enriched_turns":phase_boundaries.attribution_turns(),
             "adapter_edge_attribution_envelope":raw_boundaries.edge_attribution_envelope,
@@ -5071,6 +5062,39 @@ mod tests {
         assert_eq!(output["overlapping_windows"], 1);
         graph.clock_domain = "b".repeat(64);
         assert!(super::super::turn_attribution::SessionCounter::new(&root, &graph).is_err());
+    }
+
+    #[test]
+    fn optional_session_summary_write_failure_does_not_fail_turn_publication() {
+        use crate::collectors::CollectorAdapter;
+        struct FailingOptional;
+        impl CollectorAdapter for FailingOptional {
+            fn id(&self) -> &'static str {
+                "failing-optional-session"
+            }
+            fn publish_session_temporal_observations(
+                &self,
+                _: &mut super::super::Session,
+                _: &Boundaries,
+                _: Option<&SessionTimeline>,
+                _: &str,
+            ) -> Result<(), String> {
+                Err("simulated optional write failure".into())
+            }
+        }
+        static ADAPTER: FailingOptional = FailingOptional;
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-optional-turn-")
+            .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.set_test_adapters(vec![&ADAPTER]);
+        session.state::<State>().borrow_mut().boundaries = Some(boundaries());
+        publish(&mut session, Some(2), &[]).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("turn-measurements.json")).unwrap())
+                .unwrap();
+        assert!(document["session_temporal_publication"].as_str().is_some());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

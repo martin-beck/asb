@@ -1123,15 +1123,11 @@ impl CollectorAdapter for AppArmorCollector {
         session: &mut measurements::Session,
         boundaries: &turns::Boundaries,
         sessions: Option<&turns::SessionTimeline>,
+        publication: &str,
     ) -> Result<(), String> {
         if !session.state::<State>().borrow().enabled {
             return Ok(());
         }
-        measurements::write_json(
-            &session.dir.join("apparmor-session-temporal.json"),
-            &serde_json::json!({"schema_version":1,"collector":"apparmor","status":"unavailable",
-                "reason":"session temporal observations were not established for this measurement publication"}),
-        )?;
         let state = session.state::<State>();
         let state = state.borrow();
         let sessions = sessions.ok_or("session timeline unavailable")?;
@@ -1160,6 +1156,7 @@ impl CollectorAdapter for AppArmorCollector {
             Ok(())
         })?;
         let mut document = counter.document("apparmor");
+        document["publication"] = serde_json::json!(publication);
         document["capture_quality"] = serde_json::json!({
             "admission_precedes_execution":state.attached && !state.attach,
             "live_attach":state.attach,

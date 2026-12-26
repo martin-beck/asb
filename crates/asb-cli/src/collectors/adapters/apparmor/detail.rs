@@ -1711,7 +1711,12 @@ mod tests {
             let sessions = turns::SessionTimeline::pi_root(&boundaries);
             use crate::collectors::CollectorAdapter;
             super::super::AppArmorCollector
-                .publish_session_temporal_observations(&mut session, &boundaries, Some(&sessions))
+                .publish_session_temporal_observations(
+                    &mut session,
+                    &boundaries,
+                    Some(&sessions),
+                    "first",
+                )
                 .unwrap();
             let summary: Value = serde_json::from_slice(
                 &std::fs::read(root.join("apparmor-session-temporal.json")).unwrap(),
@@ -1733,15 +1738,16 @@ mod tests {
                     .publish_session_temporal_observations(
                         &mut session,
                         &boundaries,
-                        Some(&sessions)
+                        Some(&sessions),
+                        "second"
                     )
                     .is_err()
             );
-            let unavailable: Value = serde_json::from_slice(
+            let retained: Value = serde_json::from_slice(
                 &std::fs::read(root.join("apparmor-session-temporal.json")).unwrap(),
             )
             .unwrap();
-            assert_eq!(unavailable["status"], "unavailable");
+            assert_eq!(retained["publication"], "first");
             drop(session);
         }
         std::fs::write(

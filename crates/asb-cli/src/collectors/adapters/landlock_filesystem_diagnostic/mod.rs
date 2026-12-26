@@ -725,15 +725,11 @@ impl CollectorAdapter for LandlockCoreCollector {
         session: &mut measurements::Session,
         boundaries: &turns::Boundaries,
         sessions: Option<&turns::SessionTimeline>,
+        publication: &str,
     ) -> Result<(), String> {
         if !session.state::<CoreState>().borrow().enabled {
             return Ok(());
         }
-        measurements::write_json(
-            &session.dir.join("landlock-session-temporal.json"),
-            &serde_json::json!({"schema_version":1,"collector":"landlock","status":"unavailable",
-                "reason":"session temporal observations were not established for this measurement publication"}),
-        )?;
         let state = session.state::<CoreState>();
         let state = state.borrow();
         let sessions = sessions.ok_or("session timeline unavailable")?;
@@ -766,6 +762,7 @@ impl CollectorAdapter for LandlockCoreCollector {
             return Err("Landlock capture changed during session observation".into());
         }
         let mut document = counter.document("landlock");
+        document["publication"] = serde_json::json!(publication);
         document["capture_quality"] = serde_json::json!({
             "admission_precedes_execution":state.attached && !state.attach,
             "live_attach":state.attach,
