@@ -414,6 +414,77 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code)] // Only this fixture's owned socket is inherited.
+    fn marker_descriptor_crosses_private_controller_channel_and_guardian_releases_it() {
+        use std::os::fd::{AsFd, AsRawFd};
+        use std::os::unix::process::CommandExt;
+
+        let script = r#"import array,fcntl,json,os,socket,sys
+s=socket.socket(fileno=int(os.environ.pop('ASB_CONTROLLER_MARKER_FD')))
+fd=os.memfd_create('test-marker',os.MFD_ALLOW_SEALING)
+os.write(fd,b'marker')
+fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
+i=os.fstat(fd)
+s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[fd]))])
+print(json.dumps(dict(event='ready',device=i.st_dev,inode=i.st_ino)),flush=True)
+os.close(fd);s.close()
+sys.stdin.readline()
+print(json.dumps(dict(event='closed',cleanup='removed')),flush=True)
+"#;
+        let mut command = ControllerCommand::new("python3").unwrap();
+        command.args(["-u", "-c", script]);
+        let (parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = child.as_raw_fd();
+        command.env(crate::process_gate::CONTROLLER_MARKER_FD, fd.to_string());
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut controller = Controller::spawn(&mut command).unwrap();
+        drop(child);
+        let received = crate::measurements::marker_descriptor::receive_until(
+            parent.as_fd(),
+            Instant::now() + Duration::from_secs(8),
+        )
+        .unwrap();
+        let ready = controller
+            .receive(Instant::now() + Duration::from_secs(8))
+            .unwrap();
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(received.as_raw_fd(), &mut stat) }, 0);
+        assert_eq!(ready["device"].as_u64(), Some(stat.st_dev));
+        assert_eq!(ready["inode"].as_u64(), Some(stat.st_ino));
+        let (sink, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
+        crate::measurements::marker_descriptor::send_sealed_until(
+            sink.as_fd(),
+            received.as_fd(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        let forwarded = crate::measurements::marker_descriptor::receive_until(
+            receiver.as_fd(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        let mut forwarded_stat: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::fstat(forwarded.as_raw_fd(), &mut forwarded_stat) },
+            0
+        );
+        assert_eq!(
+            (stat.st_dev, stat.st_ino),
+            (forwarded_stat.st_dev, forwarded_stat.st_ino)
+        );
+        controller.finish(Duration::from_secs(8)).unwrap();
+    }
+
     #[test]
     fn explicit_cleanup_waits_for_confirmation_and_exit_beyond_drop_grace() {
         let mut command = ControllerCommand::new("python3").unwrap();
