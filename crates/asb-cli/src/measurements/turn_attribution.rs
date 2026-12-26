@@ -4,6 +4,14 @@
 //! provenance, task generations, capture completeness and scope membership;
 //! structural checks here do not establish any of those facts. Neither an
 //! association nor a supervisor apply observation establishes causality.
+//! An observed agent event may be temporally associated when aggregate capture
+//! or lifecycle coverage is partial or unavailable. The associated value
+//! retains both statuses: it is not evidence that the capture, task ancestry,
+//! set of events, or set of operations is complete. Input turn windows and
+//! the observed event itself must still be independently validated. Missing or
+//! unqualified turn boundaries, clock, attempt, task identity, or agent scope
+//! must never be represented as valid inputs. Supervisor apply observations
+//! remain unavailable unless both aggregate statuses are complete.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -172,10 +180,19 @@ pub(crate) struct ApplyObservation {
     pub(crate) sequence: u64,
 }
 
+/// A timestamp-only match for one retained observation. These status labels
+/// describe aggregate evidence and never establish complete event coverage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TemporalObservation {
+    pub(crate) turn: TurnId,
+    pub(crate) capture: EvidenceStatus,
+    pub(crate) lifecycle: EvidenceStatus,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Classification {
     /// Only a temporal association, not proof that the turn caused the event.
-    pub(crate) temporal: Association<TurnId>,
+    pub(crate) temporal: Association<TemporalObservation>,
     /// Only the supervisor's apply window, not the agent's tool execution.
     pub(crate) supervisor_apply: Association<ApplyObservation>,
 }
@@ -366,7 +383,7 @@ impl Classifier {
             Some(Unattributed::InvalidTask)
         } else if event.scope == Scope::Unknown {
             Some(Unattributed::UnknownScope)
-        } else {
+        } else if event.scope == Scope::Supervisor {
             match (event.capture, event.lifecycle) {
                 (EvidenceStatus::Incomplete, _) => Some(Unattributed::IncompleteCapture),
                 (EvidenceStatus::Unavailable, _) => Some(Unattributed::UnavailableCapture),
@@ -374,6 +391,8 @@ impl Classifier {
                 (_, EvidenceStatus::Unavailable) => Some(Unattributed::UnavailableLifecycle),
                 _ => None,
             }
+        } else {
+            None
         };
         if let Some(reason) = problem {
             return Classification {
@@ -383,7 +402,14 @@ impl Classifier {
         }
         match event.scope {
             Scope::Agent => Classification {
-                temporal: self.turns.classify(event.interval),
+                temporal: match self.turns.classify(event.interval) {
+                    Association::Associated(turn) => Association::Associated(TemporalObservation {
+                        turn,
+                        capture: event.capture,
+                        lifecycle: event.lifecycle,
+                    }),
+                    Association::Unattributed(reason) => Association::Unattributed(reason),
+                },
                 supervisor_apply: Association::Unattributed(Unattributed::NotApplicable),
             },
             Scope::Supervisor => {
@@ -519,7 +545,11 @@ mod tests {
             assert_eq!(
                 c.classify(event(Scope::Agent, 32, 33)),
                 Classification {
-                    temporal: Association::Associated(id),
+                    temporal: Association::Associated(TemporalObservation {
+                        turn: id,
+                        capture: EvidenceStatus::Complete,
+                        lifecycle: EvidenceStatus::Complete,
+                    }),
                     supervisor_apply: Association::Unattributed(Unattributed::NotApplicable),
                 }
             );
@@ -626,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_conflicting_and_lossy_evidence_is_never_associated() {
+    fn missing_and_conflicting_evidence_is_never_associated() {
         let c = classifier(vec![turn()], vec![operation()]);
         let base = event(Scope::Agent, 32, 33);
         let cases = [
@@ -666,34 +696,6 @@ mod tests {
                 },
                 Unattributed::UnknownScope,
             ),
-            (
-                Event {
-                    capture: EvidenceStatus::Incomplete,
-                    ..base
-                },
-                Unattributed::IncompleteCapture,
-            ),
-            (
-                Event {
-                    capture: EvidenceStatus::Unavailable,
-                    ..base
-                },
-                Unattributed::UnavailableCapture,
-            ),
-            (
-                Event {
-                    lifecycle: EvidenceStatus::Incomplete,
-                    ..base
-                },
-                Unattributed::IncompleteLifecycle,
-            ),
-            (
-                Event {
-                    lifecycle: EvidenceStatus::Unavailable,
-                    ..base
-                },
-                Unattributed::UnavailableLifecycle,
-            ),
         ];
         for (e, expected) in cases {
             assert_eq!(
@@ -704,6 +706,100 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn temporal_matches_preserve_each_partial_quality_and_supervisor_stays_strict() {
+        let c = classifier(vec![turn()], vec![operation()]);
+        for capture in [
+            EvidenceStatus::Complete,
+            EvidenceStatus::Incomplete,
+            EvidenceStatus::Unavailable,
+        ] {
+            for lifecycle in [
+                EvidenceStatus::Complete,
+                EvidenceStatus::Incomplete,
+                EvidenceStatus::Unavailable,
+            ] {
+                let agent = Event {
+                    capture,
+                    lifecycle,
+                    ..event(Scope::Agent, 32, 33)
+                };
+                assert_eq!(
+                    c.classify(agent).temporal,
+                    Association::Associated(TemporalObservation {
+                        turn: TURN,
+                        capture,
+                        lifecycle,
+                    })
+                );
+                let supervisor = Event {
+                    scope: Scope::Supervisor,
+                    ..agent
+                };
+                if capture == EvidenceStatus::Complete && lifecycle == EvidenceStatus::Complete {
+                    assert!(matches!(
+                        c.classify(supervisor).supervisor_apply,
+                        Association::Associated(_)
+                    ));
+                } else {
+                    assert!(matches!(
+                        c.classify(supervisor).supervisor_apply,
+                        Association::Unattributed(_)
+                    ));
+                }
+                let boundary = Event {
+                    interval: Interval { start: 10, end: 12 },
+                    ..agent
+                };
+                assert_eq!(
+                    c.classify(boundary).temporal,
+                    Association::Unattributed(Unattributed::Boundary)
+                );
+                let missing = Event {
+                    task: None,
+                    ..agent
+                };
+                assert_eq!(
+                    c.classify(missing).temporal,
+                    Association::Unattributed(Unattributed::MissingTask)
+                );
+                let wrong_clock = Event {
+                    clock: Clock([8; 16]),
+                    ..agent
+                };
+                assert_eq!(
+                    c.classify(wrong_clock).temporal,
+                    Association::Unattributed(Unattributed::ClockMismatch)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_quality_does_not_hide_overlapping_turns_or_ambiguous_scope() {
+        let mut other = turn();
+        other.id.turn = 2;
+        other.interval = Interval { start: 20, end: 35 };
+        let c = classifier(vec![turn(), other], vec![]);
+        let partial = Event {
+            capture: EvidenceStatus::Incomplete,
+            lifecycle: EvidenceStatus::Unavailable,
+            ..event(Scope::Agent, 32, 33)
+        };
+        assert_eq!(
+            c.classify(partial).temporal,
+            Association::Unattributed(Unattributed::OverlappingWindows)
+        );
+        assert_eq!(
+            c.classify(Event {
+                scope: Scope::Unknown,
+                ..partial
+            })
+            .temporal,
+            Association::Unattributed(Unattributed::UnknownScope)
+        );
     }
 
     #[test]
@@ -782,9 +878,13 @@ mod tests {
         let c = classifier(turns.clone(), vec![]);
         assert_eq!(
             c.classify(event(Scope::Agent, 4, 4)).temporal,
-            Association::Associated(TurnId {
-                session: 1,
-                turn: 1
+            Association::Associated(TemporalObservation {
+                turn: TurnId {
+                    session: 1,
+                    turn: 1
+                },
+                capture: EvidenceStatus::Complete,
+                lifecycle: EvidenceStatus::Complete,
             })
         );
         let mut too_many = turns;
