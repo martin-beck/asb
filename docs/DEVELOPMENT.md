@@ -1,5 +1,18 @@
 # Development
 
+The private `__asb-supervisor-collect` service is a controller-owned building
+block, not a user-facing command and not yet connected to snapshot replay. It
+attaches separate AppArmor and Landlock instances to one PID and start-tick
+identity using the `clog attach` path, writes private bounded capture files to
+a new directory, and sends a readiness frame only after both helper receipts
+and a pinned-root recheck. Closing its input requests bounded settlement. An
+opt-in real-kernel fixture is `crates/asb-cli/tests/fixtures/snapshot_supervisor_capture.py`;
+it requires an isolated Linux guest with both collectors installed and takes
+absolute `--asb`, `--project`, and fresh `--output` paths. It exercises a
+post-readiness child, not a replay or an agent. Live-attach incompleteness,
+loss, a tick-based root match, and unknown causal ownership remain explicit;
+readiness does not prove complete ancestry or permit per-turn attribution.
+
 New AppArmor wire versions retain task-exit observations with thread and
 process-leader generations. Exit counts and a bounded observed-identity
 consistency diagnostic are checked against the raw stream; legacy streams

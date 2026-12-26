@@ -19,6 +19,106 @@ struct Options {
     collector_options: crate::collectors::StandaloneOptions,
 }
 
+#[cfg(target_os = "linux")]
+struct SupervisorControl {
+    expected: crate::measurements::ProcessIdentity,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+fn supervisor_ready(control: &SupervisorControl, writer: &mut impl Write) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    if control.stopped.load(Ordering::Acquire) {
+        return Err("supervisor control closed before readiness".into());
+    }
+    serde_json::to_writer(
+        &mut *writer,
+        &serde_json::json!({
+            "schema_version": 1,
+            "status": "ready",
+            "pid": control.expected.pid,
+            "start_time_ticks": control.expected.start_time_ticks,
+            "collectors": ["apparmor", "landlock"],
+            "scope": "live-attach-unqualified"
+        }),
+    )
+    .map_err(|error| error.to_string())?;
+    writer
+        .write_all(b"\n")
+        .and_then(|()| writer.flush())
+        .map_err(|error| format!("cannot send supervisor collector readiness: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+fn supervisor_options(
+    args: &[OsString],
+) -> Result<(Options, crate::measurements::ProcessIdentity), String> {
+    if args.len() != 4 {
+        return Err("expected project directory, new output directory, PID and start ticks".into());
+    }
+    let project = PathBuf::from(&args[0]);
+    let output = PathBuf::from(&args[1]);
+    if !project.is_absolute() || !output.is_absolute() {
+        return Err("project and output directories must be absolute".into());
+    }
+    let pid = args[2]
+        .to_str()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|pid| *pid > 1)
+        .ok_or("invalid supervisor PID")?;
+    let start_time_ticks = args[3]
+        .to_str()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ticks| *ticks > 0)
+        .ok_or("invalid supervisor start ticks")?;
+    Ok((
+        Options {
+            project,
+            project_explicit: true,
+            output,
+            collectors: vec!["apparmor".into(), "landlock".into()],
+            command: Vec::new(),
+            collector_options: crate::collectors::StandaloneOptions {
+                attach: true,
+                scoped_sudo: true,
+                ..Default::default()
+            },
+        },
+        crate::measurements::ProcessIdentity {
+            pid,
+            start_time_ticks,
+        },
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn supervisor_entry(args: &[OsString]) -> ExitCode {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let result = (|| -> Result<u8, String> {
+        let (options, expected) = supervisor_options(args)?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let watcher = Arc::clone(&stopped);
+        std::thread::spawn(move || {
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+            watcher.store(true, Ordering::Release);
+        });
+        attach(
+            options,
+            vec![expected.pid],
+            Some(SupervisorControl { expected, stopped }),
+        )
+    })();
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("ASB supervisor collector: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 enum Request {
     Help,
     Check(CheckOptions),
@@ -224,7 +324,7 @@ pub(super) fn entry(args: Vec<OsString>) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Ok(Request::Attach(options, pids)) => match attach(options, pids) {
+        Ok(Request::Attach(options, pids)) => match attach(options, pids, None) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("clog: {error}");
@@ -1044,7 +1144,7 @@ fn run(_: Options) -> Result<u8, String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn attach(_: Options, _: Vec<u32>) -> Result<u8, String> {
+fn attach(_: Options, _: Vec<u32>, _: Option<()>) -> Result<u8, String> {
     Err("clog requires Linux".into())
 }
 
@@ -1458,7 +1558,11 @@ fn attached_roots_alive(roots: &[AttachedRoot]) -> Result<bool, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn attach(mut options: Options, pids: Vec<u32>) -> Result<u8, String> {
+fn attach(
+    mut options: Options,
+    pids: Vec<u32>,
+    control: Option<SupervisorControl>,
+) -> Result<u8, String> {
     use crate::collectors::LifecycleEvent;
     use crate::measurements::ProcessIdentity;
     use std::os::unix::fs::DirBuilderExt;
@@ -1472,6 +1576,11 @@ fn attach(mut options: Options, pids: Vec<u32>) -> Result<u8, String> {
         .iter()
         .map(|root| root.identity)
         .collect::<Vec<ProcessIdentity>>();
+    if let Some(control) = &control
+        && identities.as_slice() != [control.expected]
+    {
+        return Err("supervisor identity changed before collector attachment".into());
+    }
     for root in &identities {
         let mut ancestor = root.parent();
         while let Some(parent) = ancestor {
@@ -1581,7 +1690,30 @@ fn attach(mut options: Options, pids: Vec<u32>) -> Result<u8, String> {
         );
     }
     let mut failure = startup.err();
-    while failure.is_none() && !crate::interruption::requested() {
+    if failure.is_none()
+        && let Some(control) = &control
+    {
+        use std::sync::atomic::Ordering;
+        let readiness = (|| -> Result<(), String> {
+            if control.stopped.load(Ordering::Acquire) {
+                return Err("supervisor control closed before readiness".into());
+            }
+            if !attached_roots_alive(&roots)? || !control.expected.matches() {
+                return Err("supervisor exited or changed before collector readiness".into());
+            }
+            for (_, _, session) in &mut sessions {
+                session.check_collector_health()?;
+            }
+            supervisor_ready(control, &mut std::io::stdout().lock())
+        })();
+        failure = readiness.err();
+    }
+    while failure.is_none()
+        && !crate::interruption::requested()
+        && !control
+            .as_ref()
+            .is_some_and(|control| control.stopped.load(std::sync::atomic::Ordering::Acquire))
+    {
         match attached_roots_alive(&roots) {
             Ok(false) => break,
             Ok(true) => {}
@@ -1615,6 +1747,11 @@ fn attach(mut options: Options, pids: Vec<u32>) -> Result<u8, String> {
             "interrupted"
         } else if failure.is_some() {
             "error"
+        } else if control
+            .as_ref()
+            .is_some_and(|control| control.stopped.load(std::sync::atomic::Ordering::Acquire))
+        {
+            "controller-stop"
         } else {
             "last-requested-root-exited"
         };
@@ -1963,6 +2100,79 @@ fn render_report_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_capture_rejects_bad_request_and_qualifies_ready() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        for request in [
+            vec!["/p", "/o", "1", "12"],
+            vec!["p", "/o", "2", "12"],
+            vec!["/p", "o", "2", "12"],
+            vec!["/p", "/o", "2", "0"],
+            vec!["/p", "/o", "bad", "12"],
+            vec!["/p", "/o", "2"],
+        ] {
+            assert!(supervisor_options(&args(&request)).is_err());
+        }
+        let (options, expected) = supervisor_options(&args(&["/p", "/o", "42", "123"])).unwrap();
+        assert_eq!(options.collectors, ["apparmor", "landlock"]);
+        assert!(options.collector_options.attach && options.collector_options.scoped_sudo);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let control = SupervisorControl {
+            expected,
+            stopped: Arc::clone(&stopped),
+        };
+        let mut bytes = Vec::new();
+        supervisor_ready(&control, &mut bytes).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["pid"], 42);
+        assert_eq!(value["start_time_ticks"], 123);
+        assert_eq!(value["scope"], "live-attach-unqualified");
+        assert_eq!(
+            value["collectors"],
+            serde_json::json!(["apparmor", "landlock"])
+        );
+        stopped.store(true, Ordering::Release);
+        let mut empty = Vec::new();
+        assert!(supervisor_ready(&control, &mut empty).is_err());
+        assert!(empty.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_capture_rejects_reused_identity_before_creating_output() {
+        let current = crate::measurements::ProcessIdentity::read(std::process::id()).unwrap();
+        let output = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        let options = Options {
+            project: std::env::temp_dir(),
+            project_explicit: true,
+            output: output.clone(),
+            collectors: vec!["apparmor".into(), "landlock".into()],
+            command: Vec::new(),
+            collector_options: crate::collectors::StandaloneOptions {
+                attach: true,
+                scoped_sudo: true,
+                ..Default::default()
+            },
+        };
+        let control = SupervisorControl {
+            expected: crate::measurements::ProcessIdentity {
+                pid: current.pid,
+                start_time_ticks: current.start_time_ticks + 1,
+            },
+            stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        assert!(
+            attach(options, vec![current.pid], Some(control))
+                .unwrap_err()
+                .contains("identity changed")
+        );
+        assert!(!output.exists());
+    }
     use serde_json::json;
 
     #[test]
