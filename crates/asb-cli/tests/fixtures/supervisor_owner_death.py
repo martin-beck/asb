@@ -38,19 +38,28 @@ def wait_exit(descriptors, timeout):
                 pending.discard(descriptor)
 
 
+def identity(pid):
+    raw = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(raw[1]), int(raw[19])
+
+
 def owner(asb, directory, mode):
     principal = """import os,signal,sys,time
 from pathlib import Path
 root=Path(sys.argv[1])
+def publish(name):
+    path=root/name; temporary=path.with_suffix('.tmp')
+    temporary.write_text(str(os.getpid())); temporary.replace(path)
 if sys.argv[2] == 'timeout': signal.signal(signal.SIGTERM,signal.SIG_IGN)
 child=os.fork()
 if child == 0:
-    (root/'descendant').write_text(str(os.getpid()))
-    while True: time.sleep(1)
-(root/'principal').write_text(str(os.getpid()))
+    publish('descendant')
+    time.sleep(20)
+    os._exit(0)
+publish('principal')
 while not (root/'descendant').exists(): time.sleep(.01)
 (root/'ready').touch()
-while True: time.sleep(1)
+os.waitpid(child,0)
 """
     environment = os.environ.copy()
     environment["ASB_GATE_OWNER_PID"] = str(os.getpid())
@@ -59,9 +68,14 @@ while True: time.sleep(1)
                              sys.executable, "-c", principal, str(directory), mode],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, env=environment)
+    def interrupt(_signal, _frame):
+        raise RuntimeError("fixture owner interrupted before readiness")
+    signal.signal(signal.SIGTERM, interrupt)
     admitted = False
     try:
-        (directory / "guardian").write_text(str(gate.pid))
+        temporary = directory / "guardian.tmp"
+        temporary.write_text(str(gate.pid))
+        temporary.replace(directory / "guardian")
         deadline = time.monotonic() + 10
         while True:
             if gate.poll() is not None:
@@ -94,6 +108,7 @@ def main():
     parser.add_argument("--asb", required=True, type=Path)
     parser.add_argument("--scratch", required=True, type=Path)
     parser.add_argument("--mode", choices=("cooperative", "timeout"), default="cooperative")
+    parser.add_argument("--fail-after-pins", type=int, choices=(0, 1, 2, 3), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.asb.is_absolute() or not args.asb.is_file() or not args.scratch.is_dir():
         parser.error("--asb must be an absolute executable and --scratch an existing directory")
@@ -103,25 +118,36 @@ def main():
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         descriptors = []
         settled = False
+        admitted = False
         try:
             readable, _, _ = select.select([process.stdout], [], [], 15)
             if not readable or process.stdout.readline() != b"READY\n":
                 raise RuntimeError("fixture controller did not publish readiness")
+            admitted = True
             pids = [int((directory / name).read_text())
                     for name in ("guardian", "principal", "descendant")]
             if len(set(pids)) != 3 or min(pids) <= 1:
                 raise RuntimeError("fixture process identities are invalid")
-            for pid in pids:
-                descriptors.append(os.pidfd_open(pid))
+            if args.fail_after_pins == 0:
+                raise RuntimeError("injected pidfd acquisition failure")
+            expected_parents = [process.pid, pids[0], pids[1]]
+            for pid, parent in zip(pids, expected_parents):
+                before = identity(pid)
+                if before[0] != parent:
+                    raise RuntimeError("fixture process parent changed before pinning")
+                descriptor = os.pidfd_open(pid)
+                descriptors.append(descriptor)
+                if identity(pid) != before:
+                    raise RuntimeError("fixture process generation changed during pinning")
+                if args.fail_after_pins == len(descriptors):
+                    raise RuntimeError("injected pidfd acquisition failure")
             process.kill()
             process.wait(timeout=5)
             if args.mode == "timeout":
-                try:
-                    wait_exit(descriptors, 1)
-                except RuntimeError:
-                    pass
-                else:
-                    raise RuntimeError("noncooperative fixture unexpectedly settled before timeout")
+                guardian = select.poll()
+                guardian.register(descriptors[0], select.POLLIN)
+                if guardian.poll(1000):
+                    raise RuntimeError("guardian did not retain custody through timeout")
                 # This is explicitly unconfirmed, not successful settlement.
                 for descriptor in reversed(descriptors[1:]):
                     try:
@@ -134,8 +160,21 @@ def main():
                               "scope": "guardian owner death; no collector qualification"}))
         finally:
             if process.poll() is None:
-                process.kill()
-                process.wait(timeout=5)
+                if admitted:
+                    process.kill()
+                    process.wait(timeout=5)
+                else:
+                    try:
+                        process.wait(timeout=20)
+                    except subprocess.TimeoutExpired:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=20)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
             if not settled:
                 # These descriptors pin only processes created by this fixture.
                 # Terminate descendants before the guardian so it can reap them.
@@ -144,14 +183,18 @@ def main():
                         signal.pidfd_send_signal(descriptor, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
-                if descriptors:
+                if descriptors and len(descriptors) == 3:
                     try:
                         wait_exit(descriptors, 5)
                     except RuntimeError:
-                        try:
-                            signal.pidfd_send_signal(descriptors[0], signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
+                        print("guardian cleanup remains unconfirmed", file=sys.stderr, flush=True)
+                elif descriptors:
+                    # The bounded fixture exits naturally even if acquiring a
+                    # later pidfd failed; never signal an unpinned PID.
+                    try:
+                        wait_exit(descriptors, 25)
+                    except RuntimeError:
+                        print("guardian cleanup remains unconfirmed", file=sys.stderr, flush=True)
             for descriptor in descriptors:
                 os.close(descriptor)
 
