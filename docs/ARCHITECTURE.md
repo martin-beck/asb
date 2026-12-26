@@ -4,9 +4,9 @@ An experimental, unwired marker-to-identity join retains the string semantic
 operation ID and returns independently qualified pairs separately. It checks
 the collector-specific transport, attempt, clock, supervisor generation,
 handler generation, broker snapshot sequence and identity correspondence.
-Unrelated, failed, incomplete, mismatched, unexplained, or cross-scope markers
-invalidate this collector stream until an ambiguity-only interval inventory is
-implemented. Independently validated aggregate
+Valid unrelated, failed and semantically unmatched pairs become ambiguity-only
+intervals; missing, malformed, unexplained or cross-scope markers invalidate the
+collector stream. Independently validated aggregate
 capture and lifecycle statuses accompany each pair, even when incomplete or
 unavailable; they cannot establish marker integrity or broker correspondence. Task-writable
 identity pages and their checksums cannot supply controller provenance; no
@@ -22,10 +22,10 @@ collector validator, not inferred from matching records. The classifier keeps
 marker and event quality separately on an exact-thread, strictly contained
 observed association. This is not a completeness or causality claim; missing,
 malformed, overlapping, out-of-scope or unproven evidence stays unavailable.
-If marker capture is incomplete or unavailable, an independent witness must
-establish marker completeness around that operation, including the absence of
-entirely dropped overlapping pairs. A valid retained pair and aggregate loss
-count cannot establish that fact. No such production witness exists yet.
+An independent witness must establish marker completeness around each operation,
+including the absence of entirely dropped overlapping pairs, regardless of
+aggregate capture status. A valid retained pair or aggregate loss count cannot
+establish that fact. No such production witness exists yet.
 A future adapter must
 independently bind agent source and session to the controller witness; the
 prototype does not yet establish those bindings or any real provenance.
