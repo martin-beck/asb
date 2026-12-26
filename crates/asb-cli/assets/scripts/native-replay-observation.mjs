@@ -8,14 +8,10 @@ export function createReplayObserver(agent, keyText, format) {
   let overflow = false;
   return {
     capture(message) {
-      let id = agent === 'pi' ? message.request?.call_id : message.observation?.call_id;
+      const id = agent === 'pi' ? message.request?.call_id : message.observation?.call_id;
       let digest = null;
       if (typeof id === 'string' && Buffer.byteLength(id, 'utf8') > 0 && Buffer.byteLength(id, 'utf8') <= 256) {
-        if (agent === 'pi' && format === 'responses' && id.includes('|')) {
-          const parts = id.split('|');
-          id = parts.length === 2 && parts[0] && parts[1] ? parts[0] : undefined;
-        }
-        if (id) digest = createHmac('sha256', key).update(id, 'utf8').digest('hex');
+        digest = createHmac('sha256', key).update(id, 'utf8').digest('hex');
       }
       return ordinal => {
         if (entries.length >= 64) { overflow = true; return; }

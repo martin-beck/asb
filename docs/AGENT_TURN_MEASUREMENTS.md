@@ -155,6 +155,8 @@ provider response caused the tool execution or identify collector events.
 
 For native snapshot replay, the optional private broker observation can also
 link a replay ordinal to a semantic tool result by unique keyed call identity.
+It uses a separate keyed digest of the complete adapter call ID, without
+provider-specific normalization; absent exact IDs remain unassigned.
 It is available in both isolated controller custody and in-guest custody, when
 the native broker settles and its bounded receipt is complete. This is only an
 identity correspondence, not a process-generation witness: it does not join the

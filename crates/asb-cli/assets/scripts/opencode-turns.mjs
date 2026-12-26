@@ -249,7 +249,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       operations.push({id, turn:index, parent:null, kind:'agent.turn', source});
       operations.push({id:`${id}-model`, turn:index, parent:id, kind:'model.response', source});
       let ordinal = 0;
-      for (const {kind, digest} of active.tools.values()) operations.push({id:`${id}-tool-${++ordinal}`, turn:index, parent:id, kind, source, ...(digest ? {proxy_call_id_sha256:digest} : {})});
+      for (const {kind, digest} of active.tools.values()) operations.push({id:`${id}-tool-${++ordinal}`, turn:index, parent:id, kind, source, ...(digest ? {proxy_call_id_sha256:digest, native_call_id_sha256:digest} : {})});
       active = undefined;
       write();
     }
