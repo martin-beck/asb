@@ -17,7 +17,7 @@ for (const agent of ['pi', 'opencode']) {
   assert.deepEqual(await Promise.all([first.release(),second.release()]), [0,1]);
   session.finish();
   const result = observer.finish(2);
-  assert.deepEqual(result.entries, [{ordinal:0,digest:hmac('first')},{ordinal:1,digest:hmac('second')}]);
+  assert.deepEqual(result.entries, [{ordinal:0,digest:hmac(agent === 'pi' ? 'first|item' : 'first')},{ordinal:1,digest:hmac('second')}]);
   assert(!JSON.stringify(result).includes(key));
   assert(!JSON.stringify(result).includes('first'));
   const missing = createReplayObserver(agent, key, 'exact');
@@ -33,7 +33,11 @@ for (const agent of ['pi', 'opencode']) {
 }
 const pi = createReplayObserver('pi', key, 'responses');
 pi.capture({request:{call_id:'malformed|multiple|parts'}})(0);
-assert.equal(pi.finish(1).entries[0].digest, null);
+assert.equal(pi.finish(1).entries[0].digest, hmac('malformed|multiple|parts'));
+const distinct = createReplayObserver('pi', key, 'responses');
+distinct.capture({request:{call_id:'same|first'}})(0);
+distinct.capture({request:{call_id:'same|second'}})(1);
+assert.notEqual(distinct.finish(2).entries[0].digest, distinct.finish(2).entries[1].digest);
 for (const count of [0,64,65,2048]) {
   const observer = createReplayObserver('pi', key, 'exact');
   for (let i=0;i<count;i++) observer.capture({request:{call_id:`item-${i}`}})(i);

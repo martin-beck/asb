@@ -1134,6 +1134,9 @@ pub(crate) struct SemanticOperation {
     /// Ephemeral keyed tool result call ID digest, never the ID or tool input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_call_id_sha256: Option<String>,
+    /// Attempt-keyed exact native call identity; never retained in reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_call_id_sha256: Option<String>,
 }
 
 impl SemanticOperation {
@@ -1157,7 +1160,13 @@ impl SemanticOperation {
                 | "agent.delegate"
                 | "other"
         ) || !turns.contains(&self.turn)
-            || self.proxy_call_id_sha256.as_ref().is_some_and(|digest| {
+            || [
+                self.proxy_call_id_sha256.as_ref(),
+                self.native_call_id_sha256.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|digest| {
                 matches!(self.kind.as_str(), "agent.turn" | "model.response")
                     || digest.len() != 64
                     || !digest
@@ -2048,6 +2057,7 @@ pub(crate) fn publish(
     let mut public_semantic_operations = semantic_operations.clone();
     for operation in &mut public_semantic_operations {
         operation.proxy_call_id_sha256 = None;
+        operation.native_call_id_sha256 = None;
     }
     let within_record_limit = validate_operation_document_record_count(
         semantic_operations.len(),
@@ -2315,14 +2325,14 @@ pub(crate) fn correlate_native_replay_operations(
     let semantic_missing = semantic.iter().any(|operation| {
         operation.source == source
             && !matches!(operation.kind.as_str(), "agent.turn" | "model.response")
-            && operation.proxy_call_id_sha256.is_none()
+            && operation.native_call_id_sha256.is_none()
     });
     for operation in semantic
         .iter()
         .filter(|operation| operation.source == source)
     {
         *semantic_id_counts.entry(operation.id.as_str()).or_default() += 1;
-        if let Some(digest) = operation.proxy_call_id_sha256.as_deref() {
+        if let Some(digest) = operation.native_call_id_sha256.as_deref() {
             semantic_by_digest
                 .entry(digest)
                 .or_default()
@@ -2832,6 +2842,7 @@ mod tests {
                     kind: "tool.call".into(),
                     source: source.into(),
                     proxy_call_id_sha256: Some(format!("{ordinal:064x}")),
+                    native_call_id_sha256: Some(format!("{ordinal:064x}")),
                 })
                 .collect::<Vec<_>>();
             let entries = (0..MAX_REPLAY_OBSERVATIONS)
@@ -2853,6 +2864,7 @@ mod tests {
             let mut public_semantic = semantic.clone();
             for operation in &mut public_semantic {
                 operation.proxy_call_id_sha256 = None;
+                operation.native_call_id_sha256 = None;
             }
             let mut document = serde_json::json!({"semantic_operations":public_semantic});
             attach_optional_replay_identity(
@@ -2866,6 +2878,11 @@ mod tests {
                 !serde_json::to_string(&document)
                     .unwrap()
                     .contains("proxy_call_id_sha256")
+            );
+            assert!(
+                !serde_json::to_string(&document)
+                    .unwrap()
+                    .contains("native_call_id_sha256")
             );
             let first = document["semantic_operations"][0].clone();
             document["semantic_operations"]
@@ -3383,6 +3400,7 @@ mod tests {
                 kind: "tool.call".into(),
                 source: source.into(),
                 proxy_call_id_sha256: Some(digest.clone()),
+                native_call_id_sha256: Some(digest.clone()),
             };
             let mut receipt = ReplayObservation {
                 schema_version: 2,
@@ -3402,6 +3420,20 @@ mod tests {
             assert_eq!(joined.assigned.len(), 1);
             assert_eq!(joined.unassigned_count, 0);
             assert!(!serde_json::to_string(&joined).unwrap().contains(&digest));
+            let mut normalized_only = operation.clone();
+            normalized_only.native_call_id_sha256 = None;
+            assert!(
+                correlate_native_replay_operations(&[normalized_only], &receipt, true)
+                    .assigned
+                    .is_empty()
+            );
+            let mut different_native = operation.clone();
+            different_native.native_call_id_sha256 = Some("cd".repeat(32));
+            assert!(
+                correlate_native_replay_operations(&[different_native], &receipt, true)
+                    .assigned
+                    .is_empty()
+            );
             assert!(
                 correlate_native_replay_operations(
                     std::slice::from_ref(&operation),
@@ -3448,7 +3480,7 @@ mod tests {
             receipt.completed_exchanges = 1;
             let mut missing = operation.clone();
             missing.id = "turn-1-tool-2".into();
-            missing.proxy_call_id_sha256 = None;
+            missing.native_call_id_sha256 = None;
             assert!(
                 correlate_native_replay_operations(&[operation.clone(), missing], &receipt, true)
                     .assigned
@@ -3949,6 +3981,7 @@ mod tests {
             kind: kind.into(),
             source: PI_OPERATION_SOURCE.into(),
             proxy_call_id_sha256: digest,
+            native_call_id_sha256: None,
         };
         let mut operations = vec![
             operation("turn-1", "agent.turn", None, None),
@@ -3974,6 +4007,7 @@ mod tests {
                 kind: "agent.turn".into(),
                 source: PI_OPERATION_SOURCE.into(),
                 proxy_call_id_sha256: None,
+                native_call_id_sha256: None,
             },
             SemanticOperation {
                 id: "turn-2-model".into(),
@@ -3982,6 +4016,7 @@ mod tests {
                 kind: "model.response".into(),
                 source: PI_OPERATION_SOURCE.into(),
                 proxy_call_id_sha256: None,
+                native_call_id_sha256: None,
             },
         ]);
         let state = session.state::<State>();
@@ -4089,6 +4124,7 @@ mod tests {
                 kind: "tool.call".into(),
                 source: source.into(),
                 proxy_call_id_sha256: Some(digest.clone()),
+                native_call_id_sha256: Some(digest.clone()),
             }];
             let identity = correlate_native_replay_operations(&semantic, &receipt, true);
             let guest: GuestEnvelope = serde_json::from_slice(
@@ -4110,6 +4146,7 @@ mod tests {
                         kind: "agent.turn".into(),
                         source: source.into(),
                         proxy_call_id_sha256: None,
+                        native_call_id_sha256: None,
                     },
                     SemanticOperation {
                         id: "turn-1-model".into(),
@@ -4118,6 +4155,7 @@ mod tests {
                         kind: "model.response".into(),
                         source: source.into(),
                         proxy_call_id_sha256: None,
+                        native_call_id_sha256: None,
                     },
                     SemanticOperation {
                         id: "turn-1-tool-1".into(),
@@ -4126,6 +4164,7 @@ mod tests {
                         kind: "tool.call".into(),
                         source: source.into(),
                         proxy_call_id_sha256: Some(digest.clone()),
+                        native_call_id_sha256: Some(digest.clone()),
                     },
                     SemanticOperation {
                         id: "turn-2".into(),
@@ -4134,6 +4173,7 @@ mod tests {
                         kind: "agent.turn".into(),
                         source: source.into(),
                         proxy_call_id_sha256: None,
+                        native_call_id_sha256: None,
                     },
                     SemanticOperation {
                         id: "turn-2-model".into(),
@@ -4142,6 +4182,7 @@ mod tests {
                         kind: "model.response".into(),
                         source: source.into(),
                         proxy_call_id_sha256: None,
+                        native_call_id_sha256: None,
                     },
                 ];
                 state.proxy_call_key = Some(key);
@@ -4172,6 +4213,7 @@ mod tests {
             kind: "tool.call".into(),
             source: PI_OPERATION_SOURCE.into(),
             proxy_call_id_sha256: digest,
+            native_call_id_sha256: None,
         };
         let digest = proxy_call_hmac(&key, b"private-semantic-identity");
         let semantic = vec![
@@ -4399,6 +4441,7 @@ mod tests {
                     kind: "agent.turn".into(),
                     source: PI_OPERATION_SOURCE.into(),
                     proxy_call_id_sha256: None,
+                    native_call_id_sha256: None,
                 },
                 SemanticOperation {
                     id: "turn-1-model".into(),
@@ -4407,6 +4450,7 @@ mod tests {
                     kind: "model.response".into(),
                     source: PI_OPERATION_SOURCE.into(),
                     proxy_call_id_sha256: None,
+                    native_call_id_sha256: None,
                 },
             ];
         }
@@ -4493,6 +4537,7 @@ mod tests {
                             kind: "agent.turn".into(),
                             source: PI_OPERATION_SOURCE.into(),
                             proxy_call_id_sha256: None,
+                            native_call_id_sha256: None,
                         },
                         SemanticOperation {
                             id: "turn-1-model".into(),
@@ -4501,6 +4546,7 @@ mod tests {
                             kind: "model.response".into(),
                             source: PI_OPERATION_SOURCE.into(),
                             proxy_call_id_sha256: None,
+                            native_call_id_sha256: None,
                         },
                     ];
                 }
@@ -5107,6 +5153,7 @@ mod tests {
                     kind: "agent.turn".into(),
                     source: PI_OPERATION_SOURCE.into(),
                     proxy_call_id_sha256: None,
+                    native_call_id_sha256: None,
                 },
                 SemanticOperation {
                     id: format!("turn-{turn}-model"),
@@ -5115,6 +5162,7 @@ mod tests {
                     kind: "model.response".into(),
                     source: PI_OPERATION_SOURCE.into(),
                     proxy_call_id_sha256: None,
+                    native_call_id_sha256: None,
                 },
             ]
         };
@@ -5145,6 +5193,7 @@ mod tests {
             kind: "process.execute".into(),
             source: PI_OPERATION_SOURCE.into(),
             proxy_call_id_sha256: None,
+            native_call_id_sha256: None,
         });
         model_below_tool[1].parent = Some("turn-1-tool-1".into());
         assert!(validate_semantic_operations(&model_below_tool, &boundaries).is_err());
@@ -5163,6 +5212,7 @@ mod tests {
                 kind: "process.execute".into(),
                 source: PI_OPERATION_SOURCE.into(),
                 proxy_call_id_sha256: None,
+                native_call_id_sha256: None,
             },
             SemanticOperation {
                 id: "turn-1-tool-2".into(),
@@ -5171,6 +5221,7 @@ mod tests {
                 kind: "filesystem.read".into(),
                 source: PI_OPERATION_SOURCE.into(),
                 proxy_call_id_sha256: None,
+                native_call_id_sha256: None,
             },
         ]);
         canonical_tools.extend(profile(2));
@@ -5207,6 +5258,7 @@ mod tests {
             kind: "process.execute".into(),
             source: PI_OPERATION_SOURCE.into(),
             proxy_call_id_sha256: Some(proxy_call_hmac(&key, id.as_bytes())),
+            native_call_id_sha256: None,
         };
         let call = |id: Option<&str>| crate::proxy::tool_calls::ToolCall {
             ordinal: 1,

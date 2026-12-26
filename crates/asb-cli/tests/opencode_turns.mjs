@@ -144,7 +144,9 @@ try {
   const keyedResult = keyed.read();
   const expected = createHmac('sha256', Buffer.from(key, 'hex')).update('call-private').digest('hex');
   assert.equal(keyedResult.semantic_operations[2].proxy_call_id_sha256, expected);
+  assert.equal(keyedResult.semantic_operations[2].native_call_id_sha256, expected);
   assert.equal(keyedResult.semantic_operations[3].proxy_call_id_sha256, undefined);
+  assert.equal(keyedResult.semantic_operations[3].native_call_id_sha256, undefined);
   assert.equal(keyedResult.semantic_operations[4].proxy_call_id_sha256, undefined);
   assert(!JSON.stringify(keyedResult).includes('call-private'));
   const noKey = create('invalid-key.json', 'invalid');
