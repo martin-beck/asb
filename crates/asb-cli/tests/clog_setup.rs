@@ -255,6 +255,49 @@ fn check_reports_live_attach_prerequisite_as_unprobed() {
 }
 
 #[test]
+fn automatic_check_does_not_infer_helper_authorization_from_broad_sudo() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = project();
+    let bin = root.join("sentinels");
+    fs::create_dir(&bin).unwrap();
+    let sudo = bin.join("sudo");
+    fs::write(
+        &sudo,
+        "#!/bin/sh\nprintf invoked >> \"$CLOG_SENTINEL\"\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(sudo, fs::Permissions::from_mode(0o700)).unwrap();
+    let sentinel = root.join("sudo-invoked");
+    let output = Command::new(env!("CARGO_BIN_EXE_clog"))
+        .current_dir(&root)
+        .env("PATH", &bin)
+        .env("CLOG_SENTINEL", &sentinel)
+        .args(["check", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for collector in ["apparmor", "landlock"] {
+        let report = value["collectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|report| report["id"] == collector)
+            .unwrap();
+        let privilege = report["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|feature| feature["name"].as_str().unwrap().ends_with("privilege"))
+            .unwrap();
+        assert_eq!(privilege["status"], "unknown");
+        assert!(privilege["available"].is_null());
+    }
+    assert!(!sentinel.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn failed_selected_install_reports_partial_state_and_preserves_other_collector() {
     let root = project();
     let result = clog(

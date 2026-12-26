@@ -239,7 +239,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
             _ => return Err(format!("unexpected option: {}", arg.to_string_lossy())),
         }
     }
-    collector_options.scoped_sudo = !collectors.is_empty() || probe_output.is_some();
+    collector_options.scoped_sudo = true;
     if check {
         collector_options.probe = probe_output.is_some();
         if apply != yes {
@@ -2696,8 +2696,16 @@ mod tests {
             parse(args(&["check", "--collector", "landlock", "--json"])),
             Ok(Request::Check(options)) if options.collectors == ["landlock"] && options.json && options.collector_options.scoped_sudo
         ));
+        assert!(matches!(
+            parse(args(&["check", "--json"])),
+            Ok(Request::Check(options)) if options.collectors.is_empty() && options.collector_options.scoped_sudo
+        ));
+        assert!(matches!(
+            parse(args(&["attach", "42"])),
+            Ok(Request::Attach(options, _)) if options.collectors.is_empty() && options.collector_options.scoped_sudo
+        ));
         assert!(
-            matches!(parse(args(&["run", "--", "true"])), Ok(Request::Run(options)) if !options.collector_options.scoped_sudo)
+            matches!(parse(args(&["run", "--", "true"])), Ok(Request::Run(options)) if options.collector_options.scoped_sudo)
         );
         assert!(
             matches!(parse(args(&["run", "--collector", "landlock", "--", "true"])), Ok(Request::Run(options)) if options.collector_options.scoped_sudo)
