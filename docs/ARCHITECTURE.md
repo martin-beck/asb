@@ -22,6 +22,13 @@ by the supervisor path and does not prove that writers have stopped,
 authenticate capture paths, establish collector completeness, authorize
 quarantine promotion, or attribute events to turns.
 
+A separate unwired Linux snapshot primitive copies a bounded prefix from an
+already-opened regular file into an anonymous, kernel-sealed file. Its 64 MiB
+limit bounds memory pressure; larger captures need a disk-backed design. The
+snapshot is an immutable copy of the bytes read, not proof that the source was
+stable while read, that a pump joined, or that collector evidence is complete.
+It does not publish or promote quarantine data or authorize turn attribution.
+
 An experimental, unwired marker-to-identity join retains the string semantic
 operation ID and returns independently qualified pairs separately. It checks
 the collector-specific transport, attempt, clock, supervisor generation,

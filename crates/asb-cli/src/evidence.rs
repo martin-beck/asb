@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod capture;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // Prerequisite only; supervisor publication remains unwired.
+mod sealed_capture_snapshot;
 pub(crate) use capture::Capture;
 
 const MAX_RECORD: usize = 16 * 1024 * 1024;
