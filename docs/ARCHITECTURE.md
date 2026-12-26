@@ -1,5 +1,15 @@
 # Architecture
 
+AppArmor and Landlock may additionally publish bounded `*-session-temporal.json`
+summaries over their captured hook streams and validated adapter session turns.
+They count a turn only when one observed session window strictly contains the
+entire event, leaving overlapping windows, boundary events, missing clocks,
+and out-of-window observations separate. These are timestamp associations,
+not process or tool ownership; capture, lifecycle, and session completeness are
+not established by the summary. Pi contributes its observed root session;
+OpenCode contributes validated session windows when available. Incomplete
+session timelines are not used. Existing turn measurements remain unchanged.
+
 Pi and OpenCode can publish `agent-semantic-marker-timing.json` beside the
 existing `agent-semantic-markers.json`. Its version-one timestamps correspond
 positionally to marker sequence numbers and preserve the monotonic time

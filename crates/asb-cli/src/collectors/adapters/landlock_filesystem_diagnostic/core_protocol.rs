@@ -1912,6 +1912,73 @@ mod tests {
         bytes
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_temporal_publication_consumes_the_validated_capture() {
+        use crate::collectors::CollectorAdapter;
+        use std::io::Write;
+
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-landlock-session-")
+                .unwrap();
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        let _boot = crate::measurements::turns::TestBoundaryBoot::new(boot);
+        let clock = crate::measurements::turns::KernelMonotonicClock::new(boot, 0, 0).unwrap();
+        let boundaries: crate::measurements::turns::Boundaries = serde_json::from_value(
+            serde_json::json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+                "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+                "completed":true,"turn_end_events":1,"total_turns":1,
+                "turns":[{"index":1,"start_ns":10,"end_ns":40}]}),
+        ).unwrap();
+        let sessions = crate::measurements::turns::SessionTimeline::pi_root(&boundaries);
+        let bytes = generation_stream(1200, false);
+        let summary = visit_with_losses(&bytes[..], false, |_| Ok(())).unwrap();
+        let mut capture = crate::evidence::Capture::create(&root.join("landlock.stdout")).unwrap();
+        capture.writer().unwrap().write_all(&bytes).unwrap();
+        capture.freeze().unwrap();
+        let mut session =
+            crate::measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+        {
+            let cell = session.state::<super::super::CoreState>();
+            let mut state = cell.borrow_mut();
+            state.enabled = true;
+            state.attached = true;
+            state.clock = Some(clock);
+            state.capture = Some(capture);
+            state.capture_summary = Some(summary);
+        }
+        super::super::CORE_ADAPTER
+            .publish_session_temporal_observations(&mut session, &boundaries, Some(&sessions))
+            .unwrap();
+        let output: Value = serde_json::from_slice(
+            &std::fs::read(root.join("landlock-session-temporal.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(output["observed"], 1);
+        assert_eq!(
+            output["by_session_turn"],
+            serde_json::json!([
+                {"session":1,"turn":1,"events":1}
+            ])
+        );
+        session
+            .state::<super::super::CoreState>()
+            .borrow_mut()
+            .capture_summary = None;
+        assert!(
+            super::super::CORE_ADAPTER
+                .publish_session_temporal_observations(&mut session, &boundaries, Some(&sessions),)
+                .is_err()
+        );
+        let unavailable: Value = serde_json::from_slice(
+            &std::fs::read(root.join("landlock-session-temporal.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unavailable["status"], "unavailable");
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn lifecycle_stream() -> (Vec<u8>, usize) {
         let mut identity = [0u8; 24];
         identity[0..4].copy_from_slice(&42u32.to_le_bytes());

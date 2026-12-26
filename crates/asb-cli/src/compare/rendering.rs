@@ -2154,6 +2154,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 None,
             ));
         }
+        html.push_str(&render_session_temporal_summaries(&row.collector_documents));
         html.push_str(&render_apparmor_section(
             apparmor,
             typed_apparmor,
@@ -2260,6 +2261,70 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
     }
     html.push_str("</main></body></html>");
     fs::write(stage.join("landlock-analysis-report.html"), html).map_err(crate::io_error)
+}
+
+fn render_session_temporal_summaries(documents: &BTreeMap<String, Value>) -> String {
+    let mut html = String::new();
+    for (name, collector, label) in [
+        ("apparmor-session-temporal", "apparmor", "AppArmor"),
+        ("landlock-session-temporal", "landlock", "Landlock"),
+    ] {
+        let Some(document) = documents.get(name) else {
+            continue;
+        };
+        let Some(summary) = session_temporal_summary(document, collector) else {
+            html.push_str(&format!(
+                "<p>{label} observed session timing unavailable: invalid recorded summary.</p>"
+            ));
+            continue;
+        };
+        html.push_str(&format!(
+            "<details><summary>{label} observed session timing (recorded, unverified)</summary><p>Time-window matches do not establish causal ownership or complete session or capture coverage. The recorded summary has not been independently reconciled against the source stream.</p>{summary}</details>"
+        ));
+    }
+    html
+}
+
+fn session_temporal_summary(document: &Value, collector: &str) -> Option<String> {
+    if document.get("schema_version")?.as_u64()? != 1
+        || document.get("collector")?.as_str()? != collector
+        || document.get("status")?.as_str()? != "temporal-observation"
+    {
+        return None;
+    }
+    let observed = document.get("observed")?.as_u64()?;
+    let outside = document.get("outside_observed_windows")?.as_u64()?;
+    let boundary = document.get("boundary")?.as_u64()?;
+    let overlapping = document.get("overlapping_windows")?.as_u64()?;
+    let invalid = document.get("invalid_clock_or_interval")?.as_u64()?;
+    let turns = document.get("by_session_turn")?.as_array()?;
+    if turns.len() > 4096 {
+        return None;
+    }
+    let mut total = outside
+        .checked_add(boundary)?
+        .checked_add(overlapping)?
+        .checked_add(invalid)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rows = String::new();
+    for turn in turns {
+        let session = turn.get("session")?.as_u64()?;
+        let index = turn.get("turn")?.as_u64()?;
+        let events = turn.get("events")?.as_u64()?;
+        if session == 0 || index == 0 || events == 0 || !seen.insert((session, index)) {
+            return None;
+        }
+        total = total.checked_add(events)?;
+        rows.push_str(&format!(
+            "<tr><td>{session}</td><td>{index}</td><td>{events}</td></tr>"
+        ));
+    }
+    if total != observed {
+        return None;
+    }
+    Some(format!(
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p><table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+    ))
 }
 
 fn render_landlock_event_attribution(
@@ -3750,6 +3815,33 @@ fn write_histogram_svg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_temporal_report_is_bounded_and_unverified() {
+        let valid = serde_json::json!({
+            "schema_version":1,"collector":"apparmor","status":"temporal-observation",
+            "observed":5,"by_session_turn":[{"session":1,"turn":2,"events":2}],
+            "outside_observed_windows":1,"boundary":1,"overlapping_windows":1,
+            "invalid_clock_or_interval":0,"untrusted":"<script>private</script>"
+        });
+        let documents = BTreeMap::from([("apparmor-session-temporal".to_owned(), valid.clone())]);
+        let html = render_session_temporal_summaries(&documents);
+        assert!(html.contains("AppArmor observed session timing (recorded, unverified)"));
+        assert!(html.contains("<td>1</td><td>2</td><td>2</td>"));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("private"));
+        assert!(html.contains("do not establish causal ownership"));
+        assert!(render_session_temporal_summaries(&BTreeMap::new()).is_empty());
+        let mut malformed = valid.clone();
+        malformed["observed"] = 6.into();
+        assert!(session_temporal_summary(&malformed, "apparmor").is_none());
+        malformed = valid.clone();
+        malformed["by_session_turn"] = serde_json::json!([
+            {"session":1,"turn":2,"events":1}, {"session":1,"turn":2,"events":1}
+        ]);
+        assert!(session_temporal_summary(&malformed, "apparmor").is_none());
+        assert!(session_temporal_summary(&valid, "landlock").is_none());
+    }
 
     #[test]
     fn final_lifecycle_report_preserves_unknowns_and_legacy_evidence() {

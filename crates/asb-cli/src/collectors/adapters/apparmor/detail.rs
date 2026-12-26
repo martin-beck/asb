@@ -18,7 +18,11 @@ pub(super) fn visit_pages(
     mut visit: impl FnMut(&[Value]) -> Result<(), String>,
 ) -> Result<(), String> {
     use sha2::{Digest, Sha256};
-    if manifest["schema_version"] != 1 || manifest["directory"] != DETAIL_DIR {
+    let page_dir = manifest["directory"]
+        .as_str()
+        .filter(|name| matches!(*name, DETAIL_DIR | "apparmor-attributed-event-details"))
+        .ok_or("invalid AppArmor page directory")?;
+    if manifest["schema_version"] != 1 {
         return Err("invalid AppArmor page manifest".into());
     }
     let pages = manifest["pages"]
@@ -34,9 +38,8 @@ pub(super) fn visit_pages(
         if page["file"] != filename {
             return Err("AppArmor page name or order mismatch".into());
         }
-        let text =
-            crate::compare::read_apparmor_detail_page(&directory.join(DETAIL_DIR), &filename)
-                .map_err(|error| error.to_string())?;
+        let text = crate::compare::read_apparmor_detail_page(&directory.join(page_dir), &filename)
+            .map_err(|error| error.to_string())?;
         total_bytes = check_page_limits(index, total_bytes, text.len())?;
         if page["sha256"].as_str()
             != Some(format!("{:x}", Sha256::digest(text.as_bytes())).as_str())
@@ -1680,6 +1683,67 @@ mod tests {
         let unqualified = publish(&root, &bytes[..], &inventory, None, None).unwrap();
         let attributed =
             attribute_existing(&root, &unqualified.manifest, &boundaries, &clock).unwrap();
+        for manifest in [&unqualified.manifest, &attributed] {
+            let mut observed = 0;
+            visit_pages(&root, manifest, |events| {
+                observed += events.len();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(observed, 5);
+        }
+        let mut invalid_directory = attributed.clone();
+        invalid_directory["directory"] = json!("../apparmor-event-details");
+        assert!(visit_pages(&root, &invalid_directory, |_| Ok(())).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            let _boot = turns::TestBoundaryBoot::new("12345678-1234-1234-1234-123456789abc");
+            let mut session =
+                measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+            {
+                let cell = session.state::<super::super::State>();
+                let mut state = cell.borrow_mut();
+                state.enabled = true;
+                state.attached = true;
+                state.root_clock = Some(clock.clone());
+                state.detail_manifest = Some(attributed.clone());
+            }
+            let sessions = turns::SessionTimeline::pi_root(&boundaries);
+            use crate::collectors::CollectorAdapter;
+            super::super::AppArmorCollector
+                .publish_session_temporal_observations(&mut session, &boundaries, Some(&sessions))
+                .unwrap();
+            let summary: Value = serde_json::from_slice(
+                &std::fs::read(root.join("apparmor-session-temporal.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(summary["observed"], 5);
+            assert_eq!(
+                summary["by_session_turn"],
+                json!([
+                    {"session":1,"turn":1,"events":2}, {"session":1,"turn":2,"events":1}
+                ])
+            );
+            session
+                .state::<super::super::State>()
+                .borrow_mut()
+                .root_clock = None;
+            assert!(
+                super::super::AppArmorCollector
+                    .publish_session_temporal_observations(
+                        &mut session,
+                        &boundaries,
+                        Some(&sessions)
+                    )
+                    .is_err()
+            );
+            let unavailable: Value = serde_json::from_slice(
+                &std::fs::read(root.join("apparmor-session-temporal.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(unavailable["status"], "unavailable");
+            drop(session);
+        }
         std::fs::write(
             root.join("agent-turns.json"),
             serde_json::to_vec(&boundaries).unwrap(),
