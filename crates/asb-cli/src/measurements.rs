@@ -1123,7 +1123,7 @@ pub struct Session {
     #[cfg(target_os = "linux")]
     pub(crate) supervisor_observation: Option<serde_json::Value>,
     #[cfg(target_os = "linux")]
-    pub(crate) supervisor_stream: Option<std::fs::File>,
+    pub(crate) supervisor_stream: Option<supervisor_stream::ReservedStream>,
     #[cfg(target_os = "linux")]
     pub(crate) supervisor_stream_target: Option<ProcessIdentity>,
     #[cfg(target_os = "linux")]

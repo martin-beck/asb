@@ -2021,7 +2021,7 @@ mod tests {
         assert_eq!(
             output["by_session_turn"],
             serde_json::json!([
-                {"session":1,"turn":1,"events":1}
+                {"session":1,"turn":1,"events":1,"hooks":[]}
             ])
         );
         session

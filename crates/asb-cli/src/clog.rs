@@ -1897,11 +1897,17 @@ fn attach(
                 eprintln!("clog: optional supervisor observations could not be handed off");
             } else {
                 let stream_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                let stream = crate::measurements::marker_descriptor::sealed_stream_until(
-                    crate::measurements::supervisor_stream::MAX_BYTES,
+                let stream = crate::measurements::supervisor_stream::await_stream_admission(
+                    std::io::stdin().as_fd(),
                     stream_deadline,
-                    |output| session.supervisor_timed_stream(identities[index], output),
-                );
+                )
+                .and_then(|()| {
+                    crate::measurements::marker_descriptor::sealed_stream_until(
+                        crate::measurements::supervisor_stream::MAX_BYTES,
+                        stream_deadline,
+                        |output| session.supervisor_timed_stream(identities[index], output),
+                    )
+                });
                 if stream
                     .and_then(|stream| {
                         crate::measurements::marker_descriptor::send_snapshot_until(

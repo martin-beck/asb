@@ -1726,7 +1726,8 @@ mod tests {
             assert_eq!(
                 summary["by_session_turn"],
                 json!([
-                    {"session":1,"turn":1,"events":2}, {"session":1,"turn":2,"events":1}
+                    {"session":1,"turn":1,"events":2,"hooks":[]},
+                    {"session":1,"turn":2,"events":1,"hooks":[]}
                 ])
             );
             session

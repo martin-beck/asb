@@ -10,6 +10,101 @@ use std::os::fd::AsFd;
 // memfd pages consume system memory. High-volume captures exceeding this
 // per-replica budget remain explicitly unavailable, never silently truncated.
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Bound aggregate retained stream memory within one ASB process. Contended
+/// replicas skip optional capture rather than delaying benchmark execution.
+static ACTIVE_STREAMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// No stream is constructed unless the controller has reserved capacity.
+#[allow(unsafe_code)] // The borrowed socket and poll/recv buffers remain live for both syscalls.
+pub(crate) fn await_stream_admission(
+    socket: std::os::fd::BorrowedFd<'_>,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err("supervisor stream admission timed out".into());
+    }
+    let millis = remaining.as_millis().min(i32::MAX as u128) as i32;
+    let mut poll = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&mut poll, 1, millis) } <= 0 {
+        return Err("supervisor stream admission timed out".into());
+    }
+    let mut byte = [0u8; 1];
+    let count = unsafe {
+        libc::recv(
+            socket.as_raw_fd(),
+            byte.as_mut_ptr().cast(),
+            1,
+            libc::MSG_DONTWAIT,
+        )
+    };
+    if count != 1 || byte[0] != b'S' {
+        return Err("supervisor stream admission unavailable".into());
+    }
+    Ok(())
+}
+
+pub(crate) struct StreamPermit;
+
+impl StreamPermit {
+    pub(crate) fn try_acquire() -> Option<Self> {
+        ACTIVE_STREAMS
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acquire_for_test() -> Self {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(permit) = Self::try_acquire() {
+                return permit;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stream permit remained occupied"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+pub(crate) struct ReservedStream {
+    pub(crate) file: std::fs::File,
+    _permit: StreamPermit,
+}
+
+/// A producer with an unconfirmed exit may still hold its memfd. Keep the
+/// process-wide reservation unavailable rather than admitting another spool.
+pub(crate) fn retain_unconfirmed(permit: StreamPermit) {
+    std::mem::forget(permit);
+}
+
+impl ReservedStream {
+    pub(crate) fn new(file: std::fs::File, permit: StreamPermit) -> Self {
+        Self {
+            file,
+            _permit: permit,
+        }
+    }
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        ACTIVE_STREAMS.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 const MAGIC: &[u8; 8] = b"ASBSUP01";
 const EVENT_BYTES: usize = 51;
 
@@ -402,6 +497,49 @@ mod tests {
             native_call_id_sha256: None,
         };
         assert!(!has_valid_turn_evidence(Some(&boundaries), Some(2), &[bad]));
+    }
+
+    #[test]
+    fn stream_permit_excludes_competitors_and_releases_with_descriptor() {
+        // Other tests may temporarily hold the process-wide permit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let permit = loop {
+            if let Some(permit) = StreamPermit::try_acquire() {
+                break permit;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        let stream = ReservedStream::new(std::fs::File::open("/dev/null").unwrap(), permit);
+        let denied = std::thread::spawn(|| StreamPermit::try_acquire().is_none())
+            .join()
+            .unwrap();
+        assert!(denied);
+        drop(stream);
+        assert!(StreamPermit::try_acquire().is_some());
+    }
+
+    #[test]
+    fn stream_admission_requires_explicit_controller_byte() {
+        use std::os::fd::AsFd;
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(await_stream_admission(reader.as_fd(), std::time::Instant::now()).is_err());
+        writer.write_all(b"X").unwrap();
+        assert!(
+            await_stream_admission(
+                reader.as_fd(),
+                std::time::Instant::now() + std::time::Duration::from_secs(1)
+            )
+            .is_err()
+        );
+        writer.write_all(b"S").unwrap();
+        assert!(
+            await_stream_admission(
+                reader.as_fd(),
+                std::time::Instant::now() + std::time::Duration::from_secs(1)
+            )
+            .is_ok()
+        );
     }
 
     #[test]

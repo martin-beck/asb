@@ -51,7 +51,7 @@ struct SupervisorCollector {
     owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
     target: crate::measurements::ProcessIdentity,
     observation: Option<Value>,
-    stream: Option<std::fs::File>,
+    stream: Option<crate::measurements::supervisor_stream::ReservedStream>,
 }
 
 #[cfg(target_os = "linux")]
@@ -266,11 +266,14 @@ impl SupervisorCollector {
 
     fn settle(&mut self, deadline: Instant) -> &'static str {
         drop(self.input.take());
-        if let Some(channel) = self.marker_input.as_ref() {
-            let _ = channel.shutdown(std::net::Shutdown::Write);
-        }
+        // The small receipt remains useful even when spool admission fails.
         let mut received = None;
         let mut stream = None;
+        // The producer waits for admission before constructing its memfd.
+        let mut permit = self
+            .marker_input
+            .as_ref()
+            .and_then(|_| crate::measurements::supervisor_stream::StreamPermit::try_acquire());
         loop {
             if received.is_none()
                 && let Some(channel) = self.marker_input.as_ref()
@@ -279,6 +282,17 @@ impl SupervisorCollector {
                 match receive_supervisor_snapshot(channel, self.target, poll_deadline) {
                     Ok(value) => {
                         received = value;
+                        if received.is_some() {
+                            let admitted = permit.is_some()
+                                && self.marker_input.as_ref().is_some_and(|channel| {
+                                    channel.set_nonblocking(true).is_ok()
+                                        && (&*channel).write_all(b"S").is_ok()
+                                });
+                            if !admitted {
+                                permit.take();
+                                self.marker_input.take();
+                            }
+                        }
                     }
                     Err(error)
                         if error.kind() == std::io::ErrorKind::TimedOut
@@ -290,6 +304,7 @@ impl SupervisorCollector {
             }
             if received.is_some()
                 && stream.is_none()
+                && permit.is_some()
                 && let Some(channel) = self.marker_input.as_ref()
             {
                 use std::os::fd::AsFd;
@@ -303,7 +318,10 @@ impl SupervisorCollector {
                 )
                 .is_ok()
                 {
-                    stream = Some(std::fs::File::from(fd));
+                    stream = Some(crate::measurements::supervisor_stream::ReservedStream::new(
+                        std::fs::File::from(fd),
+                        permit.take().expect("stream permit held"),
+                    ));
                     self.marker_input.take();
                 }
             }
@@ -319,9 +337,13 @@ impl SupervisorCollector {
                         )
                         .ok()
                         .flatten();
+                        // The service has exited; no producer can construct a
+                        // new stream even when a late receipt was queued.
+                        permit.take();
                     }
                     if received.is_some()
                         && stream.is_none()
+                        && permit.is_some()
                         && let Some(channel) = self.marker_input.as_ref()
                     {
                         use std::os::fd::AsFd;
@@ -334,7 +356,11 @@ impl SupervisorCollector {
                         )
                         .is_ok()
                         {
-                            stream = Some(std::fs::File::from(fd));
+                            stream =
+                                Some(crate::measurements::supervisor_stream::ReservedStream::new(
+                                    std::fs::File::from(fd),
+                                    permit.take().expect("stream permit held"),
+                                ));
                         }
                     }
                     self.marker_input.take();
@@ -348,12 +374,20 @@ impl SupervisorCollector {
                 }
                 Err(_) => {
                     self.observation = received;
+                    if let Some(permit) = permit.take() {
+                        crate::measurements::supervisor_stream::retain_unconfirmed(permit);
+                    }
                     self.retain_owner();
                     return "unavailable-cleanup-unconfirmed";
                 }
                 Ok(None) if Instant::now() >= deadline || crate::interruption::requested() => {
                     self.observation = received;
                     let _ = self.gate.request_cancel();
+                    // A blocked producer may still hold its memfd after the
+                    // deadline. Do not reissue its budget in this process.
+                    if let Some(permit) = permit.take() {
+                        crate::measurements::supervisor_stream::retain_unconfirmed(permit);
+                    }
                     self.retain_owner();
                     return "unavailable-settlement-timeout";
                 }
@@ -1533,7 +1567,7 @@ struct Session {
     #[cfg(target_os = "linux")]
     supervisor_observation: Option<Value>,
     #[cfg(target_os = "linux")]
-    supervisor_stream: Option<std::fs::File>,
+    supervisor_stream: Option<crate::measurements::supervisor_stream::ReservedStream>,
     #[cfg(target_os = "linux")]
     supervisor_stream_target: Option<crate::measurements::ProcessIdentity>,
     #[cfg(target_os = "linux")]
@@ -3488,6 +3522,70 @@ mod tests {
             stalled.settle(std::time::Instant::now() + std::time::Duration::from_millis(100)),
             "unavailable-settlement-timeout"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_supervisor_retains_receipt_when_stream_build_stalls() {
+        use std::os::fd::AsFd;
+        if std::env::var_os("ASB_TEST_STALLED_SUPERVISOR_CHILD").is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "workloads::remote::tests::managed_supervisor_retains_receipt_when_stream_build_stalls",
+                ])
+                .env("ASB_TEST_STALLED_SUPERVISOR_CHILD", "1")
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(
+                        status.success(),
+                        "stalled supervisor child failed: {status}"
+                    );
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("stalled supervisor child did not exit");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let mut stalled =
+            supervisor_fixture("import sys,time; sys.stdin.buffer.read(); time.sleep(60)");
+        let (receiver, sender) = std::os::unix::net::UnixStream::pair().unwrap();
+        let target = stalled.target;
+        let receipt = serde_json::json!({"schema_version":1,"scope":"live-attach-unqualified",
+            "target":{"pid":target.pid,"start_time_ticks":target.start_time_ticks},
+            "collectors":{"apparmor":{"status":"unavailable"},"landlock":{"status":"unavailable"}}});
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        let snapshot =
+            crate::measurements::marker_descriptor::sealed_snapshot(&bytes, 8192).unwrap();
+        crate::measurements::marker_descriptor::send_snapshot_until(
+            sender.as_fd(),
+            snapshot.as_fd(),
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            8192,
+        )
+        .unwrap();
+        stalled.marker_input = Some(receiver);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            stalled.settle(started + std::time::Duration::from_millis(100)),
+            "unavailable-settlement-timeout"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(stalled.observation, Some(receipt));
+        assert!(stalled.stream.is_none());
+        assert!(crate::measurements::supervisor_stream::StreamPermit::try_acquire().is_none());
+        use std::io::Read;
+        let mut admission = [0];
+        (&sender).read_exact(&mut admission).unwrap();
+        assert_eq!(admission, [b'S']);
+        drop(sender);
     }
 
     #[cfg(target_os = "linux")]

@@ -2265,7 +2265,11 @@ pub(crate) fn publish(
             .ok_or_else(|| "session timeline unavailable".to_owned())
             .and_then(|(target, (boundaries, sessions))| {
                 super::supervisor_stream::summarize(
-                    &stream, target, boundaries, sessions, &execution,
+                    &stream.file,
+                    target,
+                    boundaries,
+                    sessions,
+                    &execution,
                 )
             });
         // The supervisor summaries share one publication: a partial or failed
@@ -4471,7 +4475,10 @@ mod tests {
                 .map_err(|error| error.to_string())
         })
         .unwrap();
-        session.supervisor_stream = Some(stream);
+        session.supervisor_stream = Some(super::super::supervisor_stream::ReservedStream::new(
+            stream,
+            super::super::supervisor_stream::StreamPermit::acquire_for_test(),
+        ));
         session.supervisor_stream_target = Some(super::super::ProcessIdentity {
             pid: 42,
             start_time_ticks: 100,
