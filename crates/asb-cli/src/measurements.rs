@@ -4584,6 +4584,143 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Exercise a retained, real dual-collector fixture without requiring the
+    /// privileged collector on the test host. The fixture directory contains
+    /// the original stopped apparmor.stdout and landlock.stdout captures.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_supervisor_capture_reaches_compare_report() {
+        let Some(capture_dir) = std::env::var_os("ASB_TEST_SUPERVISOR_CAPTURE") else {
+            eprintln!(
+                "skipped: set ASB_TEST_SUPERVISOR_CAPTURE to the retained fixture measurements directory"
+            );
+            return;
+        };
+        let capture_dir = PathBuf::from(capture_dir);
+        let target: serde_json::Value =
+            serde_json::from_slice(&fs::read(capture_dir.join("measurement-target.json")).unwrap())
+                .unwrap();
+        let target = ProcessIdentity {
+            pid: u32::try_from(target["pid"].as_u64().unwrap()).unwrap(),
+            start_time_ticks: target["start_time_ticks"].as_u64().unwrap(),
+        };
+        let apparmor = collectors::adapters::apparmor::supervisor_marker_observations(
+            fs::File::open(capture_dir.join("apparmor.stdout")).unwrap(),
+            target,
+        )
+        .unwrap();
+        let landlock =
+            collectors::adapters::landlock::implementation::supervisor_marker_observations(
+                fs::File::open(capture_dir.join("landlock.stdout")).unwrap(),
+                target,
+            )
+            .unwrap();
+        let mut items = serde_json::Map::new();
+        for (name, (markers, events, quality, hook_quality)) in
+            [("apparmor", apparmor), ("landlock", landlock)]
+        {
+            assert!(!markers.is_empty(), "{name} must contain real markers");
+            assert!(!events.is_empty(), "{name} must contain real hooks");
+            items.insert(
+                name.into(),
+                serde_json::json!({"status":"observed", "quality":quality,
+                "hook_quality":hook_quality, "markers":markers, "events":events}),
+            );
+        }
+        let observation = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified",
+            "settlement_status":"settled-unqualified","target":target,"collectors":items});
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-real-supervisor-report-",
+        )
+        .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        let mut session = Session::start_with_collectors(&measurements, &[], None).unwrap();
+        session.supervisor_observation = Some(observation.clone());
+        let run = RunMeasurement {
+            supervisor_observation: None,
+            approximate_replay: false,
+            ignored_failures: &[],
+            replay_selection: None,
+            native_replay_consumed: None,
+            planning: None,
+            effective_budgets: None,
+            execution: None,
+            recording: None,
+            observation: Default::default(),
+            workload_resource_disposition: None,
+            workload_artifacts: &[],
+            execution_plan_fingerprint: None,
+            module: None,
+            benchmark_outcome: None,
+            replica_index: None,
+            execution_cohort: None,
+            schema_version: 1,
+            run_id: "fixture".into(),
+            status: crate::runner::disposition::RunStatus::Completed,
+            success: true,
+            process_success: true,
+            workload_success: Some(true),
+            failure_kind: None,
+            failure_reason: None,
+            success_rate: Some(1.0),
+            adapter_smoke_success: None,
+            agent: "fixture",
+            workload: "bug-fix",
+            task: None,
+            workload_evaluation: "bundled-fixture",
+            workload_baseline_passed: Some(false),
+            workload_baseline: None,
+            workload_failure: None,
+            provider: "fixture",
+            model: "fixture",
+            elapsed_ms: 10,
+            exit_code: Some(0),
+            token_usage: TokenUsage::default(),
+            steps: None,
+            tool_call_count: None,
+            tool_calls: &[],
+            started_unix_ms: 1,
+        };
+        session.finish(run).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(measurements.join("run.json")).unwrap()).unwrap();
+        assert_eq!(saved["supervisor_observation"], observation);
+        let summary =
+            super::supervisor_observation::summarize(&saved["supervisor_observation"], None);
+        for name in ["apparmor", "landlock"] {
+            assert_eq!(summary["collectors"][name]["status"], "partial");
+            assert_eq!(
+                summary["collectors"][name]["assigned"],
+                serde_json::json!([])
+            );
+            let observed = summary["collectors"][name]["observed"].as_u64().unwrap();
+            let unmatched: u64 = summary["collectors"][name]["unmatched"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|value| value.as_u64().unwrap())
+                .sum();
+            assert_eq!(observed, unmatched, "{name} count conservation");
+        }
+        let manifest = root.join("sweep.toml");
+        fs::write(&manifest, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='fixture'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        crate::compare::run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+        let html =
+            fs::read_to_string(root.join("results/sweep-comparison/landlock-analysis-report.html"))
+                .unwrap();
+        assert!(html.contains("settled-unqualified"));
+        assert!(html.contains("not assigned to turns"));
+        assert!(html.contains("unqualified-live-attach"));
+        assert!(!html.contains("start_time_ticks"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn parses_openrouter_usage_details_from_agent_json() {
         let usage = token_usage_from_sources(
