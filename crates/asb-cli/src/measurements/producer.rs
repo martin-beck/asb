@@ -2395,6 +2395,52 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn compressed_supervisor_capture_apparmor_short_stream_settles() {
+        let fixture = Fixture::new();
+        let mut producer = with_supervisor_compression(Some(3336), || {
+            fixture.spawn(
+                "import sys,time\nsys.stdout.write('r'*3336+'short-final')\nsys.stdout.flush()\ntime.sleep(30)",
+                None,
+                false,
+            )
+        });
+        until(|| std::fs::metadata(fixture.path.join("stdout")).is_ok_and(|m| m.len() >= 3336));
+        assert_eq!(
+            &std::fs::read(fixture.path.join("stdout")).unwrap()[..3336],
+            &[b'r'; 3336]
+        );
+        let completion = producer.stop();
+        assert!(completion.capture_complete, "{:?}", completion.error);
+        let stored = std::fs::read(fixture.path.join("stdout")).unwrap();
+        let mut decoded = Vec::new();
+        crate::measurements::supervisor_stream::capture_reader(&stored[..], 3336)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(
+            decoded,
+            [vec![b'r'; 3336], b"short-final".to_vec()].concat()
+        );
+        assert!(
+            crate::measurements::supervisor_stream::capture_reader(
+                &stored[..stored.len() - 1],
+                3336
+            )
+            .unwrap()
+            .read_to_end(&mut Vec::new())
+            .is_err()
+        );
+        let mut corrupt = stored;
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(
+            crate::measurements::supervisor_stream::capture_reader(&corrupt[..], 3336)
+                .unwrap()
+                .read_to_end(&mut Vec::new())
+                .is_err()
+        );
+    }
+
+    #[test]
     fn quota_failure_identifies_the_actual_limit_and_retains_prefix() {
         let mut reader = &b"12345678"[..];
         let mut output = Vec::new();

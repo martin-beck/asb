@@ -8,10 +8,8 @@ use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
 
-/// Keep startup receipts directly readable while the collector is running.
-pub(crate) const CAPTURE_PREFIX_BYTES: u64 = 4096;
-// Current supervisor Landlock wire versions include the 24-byte target receipt.
-pub(crate) const LANDLOCK_PREFIX_BYTES: u64 = 32 + 24 + 33 * (32 + 8);
+/// Bound the adapter-selected startup prefix before allocating or decoding it.
+const MAX_CAPTURE_PREFIX_BYTES: u64 = 4096;
 const CAPTURE_MAGIC: &[u8; 8] = b"ASBGZ001";
 
 /// Decode the private supervisor format without materializing its contents.
@@ -20,7 +18,7 @@ pub(crate) fn capture_reader<R: Read>(
     mut source: R,
     prefix_bytes: u64,
 ) -> Result<impl Read, String> {
-    if !matches!(prefix_bytes, CAPTURE_PREFIX_BYTES | LANDLOCK_PREFIX_BYTES) {
+    if prefix_bytes == 0 || prefix_bytes > MAX_CAPTURE_PREFIX_BYTES {
         return Err("invalid supervisor capture prefix length".into());
     }
     let mut prefix = vec![0; prefix_bytes as usize];

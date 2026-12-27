@@ -35,6 +35,8 @@ const PROCESS_GENERATION_EVENT_BYTES: usize = 96;
 const FINAL_BYTES: usize = 48;
 const HOOK_RECEIPT_BYTES: usize = 8;
 const EXPECTED_HOOK_RECEIPTS: usize = 33;
+pub(super) const SUPERVISOR_READINESS_BYTES: usize =
+    HEADER_BYTES + 24 + EXPECTED_HOOK_RECEIPTS * (HEADER_BYTES + HOOK_RECEIPT_BYTES);
 const OPERATION_NONE: u16 = 0;
 const OPERATION_CAPABILITY: u16 = 1;
 const OPERATION_NAMESPACE: u16 = 2;
@@ -1737,7 +1739,7 @@ mod tests {
         };
         let mut attached = bytes.clone();
         attached[HEADER_BYTES + 4..HEADER_BYTES + 8].copy_from_slice(&1u32.to_le_bytes());
-        let readiness = crate::measurements::supervisor_stream::LANDLOCK_PREFIX_BYTES as usize;
+        let readiness = SUPERVISOR_READINESS_BYTES;
         assert!(startup_ready(&attached[..readiness]).unwrap());
         assert!(!startup_ready(&attached[..readiness - 1]).unwrap());
         let short_compressed =

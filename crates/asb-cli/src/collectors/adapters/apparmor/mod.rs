@@ -1666,8 +1666,7 @@ impl measurements::Session {
         let supervisor_compressed = self.state::<State>().borrow().supervisor_capture;
         #[cfg(target_os = "linux")]
         if supervisor_compressed {
-            captures[0]
-                .set_supervisor_compressed(measurements::supervisor_stream::CAPTURE_PREFIX_BYTES);
+            captures[0].set_supervisor_compressed(protocol::SUPERVISOR_READINESS_BYTES as u64);
         }
         let policy = measurements::ProducerPolicy {
             stream_bytes: quota,
@@ -1675,7 +1674,7 @@ impl measurements::Session {
         };
         #[cfg(target_os = "linux")]
         let mut collector = measurements::with_supervisor_compression(
-            supervisor_compressed.then_some(measurements::supervisor_stream::CAPTURE_PREFIX_BYTES),
+            supervisor_compressed.then_some(protocol::SUPERVISOR_READINESS_BYTES as u64),
             || {
                 if channel {
                     measurements::Collector::spawn_with_boundary_channel_reserved(
