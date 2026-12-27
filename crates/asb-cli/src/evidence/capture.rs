@@ -194,6 +194,19 @@ impl Capture {
             reserved_bytes: None,
         })
     }
+
+    /// Duplicate a settled supervisor source before releasing its reservation.
+    /// Only the bounded owner may release the original reservation afterward.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn duplicate_reserved_quiesced(&self) -> Result<Self, String> {
+        Ok(Self {
+            path: self.path.clone(),
+            file: self.file.try_clone().map_err(|error| error.to_string())?,
+            metadata: self.metadata.clone(),
+            stopped: None,
+            reserved_bytes: None,
+        })
+    }
     /// Startup acknowledgements also come from the admitted handle, while its
     /// producer is still running. This prefix is not a complete result reader.
     pub(crate) fn startup_bytes(&self, limit: usize) -> Result<Vec<u8>, String> {

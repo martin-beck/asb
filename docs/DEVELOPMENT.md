@@ -38,6 +38,18 @@ be promoted.
 This optional path has a short preparation budget, and no marker is enabled
 until a separate kernel observer has actually attached.
 
+Supervisor raw capture limits are independent from the agent collectors:
+`ASB_SUPERVISOR_APPARMOR_CAPTURE_MIB` and
+`ASB_SUPERVISOR_LANDLOCK_CAPTURE_MIB` each default to 1024 MiB and accept
+integers from 1 through 4096. Each applies separately to stdout and stderr;
+ASB checks the combined four-stream budget before optional attachment and
+reserves each stream. Exhaustion retains partial capture and makes the
+observer unavailable; it does not silently drop events. Replay disk estimates
+include this budget per attempt when the snapshot and marker opt-ins are set.
+The immutable supervisor handoff remains capped at 16 MiB, so a larger raw
+capture can still have an unavailable temporal summary. Increasing capture
+limits alone does not establish high-volume attribution or completeness.
+
 Snapshot replay accepts an optional controller-supplied synchronous kernel
 marker observer at the actual apply boundary. The marker carries a nonzero
 128-bit attempt token (two big-endian 64-bit halves), broker ordinal, snapshot
@@ -97,7 +109,8 @@ building blocks, not qualified attribution. They exchange a sealed marker inode
 over a Unix descriptor channel and can send an ENABLE decision only when the
 caller has independently authenticated the supervisor, checked the returned
 inode and retained a ready observer. Their `observer_ready` input is not proof
-of any of those prerequisites. No production caller enables them yet. A marker
+of any of those prerequisites. The isolated replay controller opts into the
+marker when its peer, pinned-inode and observer-readiness checks succeed. A marker
 or `attached-unqualified` receipt does not establish collector completeness,
 operation ownership, or per-turn attribution. The offline protocol fixture is
 `crates/asb-cli/tests/benchmark_replay_marker_handoff.py`.
