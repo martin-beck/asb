@@ -1113,7 +1113,9 @@ so absolute-path tests exercise the same graph as relative-path build commands.
 Dense diagrams hide labels that cannot be placed without overlap; hover over
 their edges to reveal the relation. In the interactive HTML, search and the
 next/previous relation buttons navigate matching edges, and arrow keys browse
-from a focused edge. Each edge has an accessible name with both endpoints.
+within the focused node, edge, or module category. Each category has one tab
+stop, and search filters its arrow-key navigation. Each edge has an accessible
+name with both endpoints.
 Standalone flow SVGs embed the complete relation index in their description,
 and `make flows` also writes searchable `.relations.txt` companions. Standalone
 SVGs do not provide the interactive HTML's navigation controls.

@@ -143,7 +143,9 @@ class FlowLayoutTests(unittest.TestCase):
         self.assertIn("edge:is(.is-hovered, .is-pinned, :focus) path:not(.edge-hitbox)", css)
         self.assertIn("edge:is(.is-hovered, .is-pinned, :focus) polygon", css)
         self.assertIn("edges.forEach((edge, index) => edge.setAttribute('tabindex', index === 0 ? '0' : '-1'))", script)
-        self.assertIn("titleOf(edge).toLowerCase().includes(query)", script)
+        self.assertIn("nodes.forEach((node, index) => node.setAttribute('tabindex', index === 0 ? '0' : '-1'))", script)
+        self.assertIn("clusters.forEach((cluster, index) => cluster.setAttribute('tabindex', index === 0 ? '0' : '-1'))", script)
+        self.assertIn("titleOf(item).toLowerCase().includes(query)", script)
         self.assertIn("next.focus(); centerElements([next], false)", script)
         self.assertIn("link.setAttribute('tabindex', '-1')", script)
 
@@ -168,7 +170,7 @@ class FlowLayoutTests(unittest.TestCase):
         if not browser:
             self.skipTest("set ASB_TEST_CHROMIUM to qualify interactive graph in a browser")
         import tempfile
-        functions = [Function(f"F{i}", f"function_{i}", "fixture", "fixture.rs", i + 1, "{}", True)
+        functions = [Function(f"F{i}", f"function_{i}", f"module_{i % 2}", "fixture.rs", i + 1, "{}", True)
                      for i in range(4)]
         svg = render_svg(render(functions, {(f"F{i}", f"F{(i + 1) % 4}", "call")
                                             for i in range(4)}, "control"))
@@ -180,16 +182,29 @@ class FlowLayoutTests(unittest.TestCase):
             page = page.replace(token, value)
         probe = """<script>
         function probe(attempt = 0) {
-          if (document.querySelectorAll('.edge-hitbox').length < 4 && attempt < 100) {
+          if ((document.querySelectorAll('.edge-hitbox').length < 4 ||
+               !document.querySelector('.edge[aria-label]') ||
+               !document.querySelector('.node[tabindex="0"]') ||
+               !document.querySelector('.cluster[tabindex="0"]')) && attempt < 100) {
             setTimeout(() => probe(attempt + 1), 20); return;
           }
           try {
             const edges = [...document.querySelectorAll('.edge')];
+            const nodes = [...document.querySelectorAll('.node')];
+            const clusters = [...document.querySelectorAll('.cluster')];
             const edge = edges[0], path = edge.querySelector('g > a > path');
             const arrow = edge.querySelector('g > a > polygon');
             if (!path || !arrow || edges.filter(e => e.tabIndex === 0).length !== 1) throw Error('edge setup');
             if (!edge.getAttribute('aria-label').includes(' → ')) throw Error('missing accessible endpoints');
-            if ([...document.querySelectorAll('.node,.cluster')].some(e => e.tabIndex === 0)) throw Error('unbounded tab stops');
+            if (nodes.filter(e => e.tabIndex === 0).length !== 1 || clusters.filter(e => e.tabIndex === 0).length !== 1) throw Error('node/module tab stops');
+            for (const [items, name] of [[nodes, 'node'], [clusters, 'module']]) {
+              items[0].focus();
+              if (document.activeElement !== items[0] || !items[0].getAttribute('aria-label')) throw Error(name + ' focus/name');
+              items[0].dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true}));
+              if (document.activeElement !== items[1] || items.filter(e => e.tabIndex === 0).length !== 1) throw Error(name + ' keyboard');
+              items[1].dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
+              if (!items[1].classList.contains('is-pinned') || document.activeElement !== items[1]) throw Error(name + ' selection/focus');
+            }
             edge.classList.add('is-hovered');
             if (getComputedStyle(path).stroke !== 'rgb(37, 99, 235)' ||
                 getComputedStyle(arrow).fill !== 'rgb(37, 99, 235)') throw Error('hover highlight');
@@ -202,6 +217,11 @@ class FlowLayoutTests(unittest.TestCase):
             search.value = document.getElementById('selection').textContent.split(' → ')[1];
             search.dispatchEvent(new Event('input', {bubbles:true}));
             if (edges[1].classList.contains('is-dimmed')) throw Error('search mismatch:' + search.value);
+            const matchingNodes = nodes.filter(item => !item.classList.contains('is-dimmed'));
+            if (!matchingNodes.length) throw Error('no matching node');
+            nodes.find(item => !matchingNodes.includes(item)).focus();
+            document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true}));
+            if (!matchingNodes.includes(document.activeElement)) throw Error('filtered node keyboard');
             search.focus(); search.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
             if (!document.activeElement.classList.contains('edge') || document.activeElement.classList.contains('is-dimmed')) throw Error('search jump');
             document.getElementById('next-relation').click();

@@ -95,7 +95,7 @@
       titles.set(title, element);
       element.dataset.graphTitle = title;
       element.setAttribute('tabindex', '-1');
-      element.setAttribute('role', element.classList.contains('node') ? 'button' : 'img');
+      element.setAttribute('role', element.classList.contains('edge') ? 'img' : 'button');
       if (element.classList.contains('edge')) {
         element.dataset.relation = element.querySelector(':scope > text')?.textContent || '';
         element.querySelectorAll(':scope > path, :scope > g > a > path').forEach((path) => {
@@ -111,7 +111,10 @@
       if (element.classList.contains('edge')) element.querySelectorAll(':scope > g > a').forEach((link) => link.setAttribute('tabindex', '-1'));
     });
     edges.forEach((edge) => edge.setAttribute('aria-label', titleOf(edge)));
+    [...nodes, ...clusters].forEach((item) => item.setAttribute('aria-label', visibleName(item)));
+    nodes.forEach((node, index) => node.setAttribute('tabindex', index === 0 ? '0' : '-1'));
     edges.forEach((edge, index) => edge.setAttribute('tabindex', index === 0 ? '0' : '-1'));
+    clusters.forEach((cluster, index) => cluster.setAttribute('tabindex', index === 0 ? '0' : '-1'));
     svg.querySelectorAll('title').forEach((title) => title.remove());
     document.getElementById('counts').textContent = `${nodes.length} nodes · ${edges.length} edges · ${clusters.length} modules`;
 
@@ -242,14 +245,14 @@
       showTooltip(state.hover, event);
     }
     function clearPinned() { state.pinnedParts.forEach((item) => item.classList.remove('is-pinned')); state.pinnedParts.clear(); state.pinned = null; }
-    function select(element, reverseEdge = false) {
+    function select(element, reverseEdge = false, animated = true) {
       if (!element) return;
       elements.forEach((item) => item.classList.remove('is-hovered'));
       state.hover = null;
       hideTooltip();
       if (state.pinned === element) { clearPinned(); selection.textContent = instructions; return; }
       clearPinned(); state.pinned = element; state.pinnedParts = new Set(relatedTo(element)); state.pinnedParts.forEach((item) => item.classList.add('is-pinned')); selection.textContent = titleOf(element);
-      if (element.classList.contains('edge')) { const ends = edgeEnds(element), target = ends[reverseEdge ? 0 : 1]; centerElements([...state.pinnedParts, ...(target ? [target] : [])]); } else centerElements([...state.pinnedParts]);
+      if (element.classList.contains('edge')) { const ends = edgeEnds(element), target = ends[reverseEdge ? 0 : 1]; centerElements([...state.pinnedParts, ...(target ? [target] : [])], animated); } else centerElements([...state.pinnedParts], animated);
       state.hover = null;
       rasterDirty = true;
     }
@@ -300,16 +303,17 @@
     viewport.addEventListener('keydown', (event) => {
       const target = graphAncestor(event.target);
       if (!target) return;
-      if (target.classList.contains('edge') && ['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      if (['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
         const query = search.value.trim().toLowerCase();
-        const choices = edges.filter((edge) => !query || titleOf(edge).toLowerCase().includes(query));
+        const category = target.classList.contains('edge') ? edges : target.classList.contains('node') ? nodes : clusters;
+        const choices = category.filter((item) => !query || titleOf(item).toLowerCase().includes(query));
         if (!choices.length) return;
         const index = choices.indexOf(target);
         const next = event.key === 'Home' ? choices[0] : event.key === 'End' ? choices[choices.length - 1] :
           choices[(index < 0 ? 0 : (index + (['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1) + choices.length) % choices.length)];
         event.preventDefault();
         target.setAttribute('tabindex', '-1'); next.setAttribute('tabindex', '0'); next.focus(); centerElements([next], false);
-      } else if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(target); }
+      } else if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(target, false, false); }
     });
     document.getElementById('fit').addEventListener('click', () => { clearAll(); fit(); });
     document.getElementById('reset').addEventListener('click', () => { clearAll(); fit(false); });
