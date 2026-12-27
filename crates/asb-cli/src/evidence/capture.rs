@@ -431,18 +431,22 @@ impl Capture {
 }
 
 #[cfg(target_os = "linux")]
+fn reservation_offset(bytes: u64) -> io::Result<libc::off_t> {
+    libc::off_t::try_from(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "raw capture reservation exceeds the platform file offset limit",
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)] // fallocate borrows the live owned file descriptor.
 fn reserve_blocks(file: &File, bytes: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+    let length = reservation_offset(bytes)?;
     // KEEP_SIZE prevents unwritten reserved blocks becoming capture output.
-    let result = unsafe {
-        libc::fallocate(
-            file.as_raw_fd(),
-            libc::FALLOC_FL_KEEP_SIZE,
-            0,
-            bytes as libc::off_t,
-        )
-    };
+    let result = unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, length) };
     if result == 0 {
         Ok(())
     } else {
@@ -587,6 +591,17 @@ impl Read for CaptureReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reservation_offset_checks_platform_range_without_truncation() {
+        assert_eq!(reservation_offset(4096).unwrap(), 4096);
+        let maximum = libc::off_t::MAX as u64;
+        assert_eq!(reservation_offset(maximum).unwrap(), libc::off_t::MAX);
+        let error = reservation_offset(maximum + 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("platform file offset limit"));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
