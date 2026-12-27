@@ -49,6 +49,67 @@ def archive(root, files, extra=()):
 
 
 class SourceContracts(unittest.TestCase):
+    def test_retained_arm_source_requires_matching_receipt_and_image(self):
+        row, files = fixture()
+        original = (b"FROM --platform=linux/amd64 ubuntu:jammy\n"
+                    b"RUN wget Miniconda3-py311_23.11.0-2-Linux-x86_64.sh\n")
+        files["Dockerfile"] = original
+        image_id = "sha256:" + "1" * 64
+        labels = {"asb.owner": "asb", "asb.attempt": ATTEMPT, "asb.recovery": "2" * 32}
+        image = SimpleNamespace(id=image_id, attrs={"Architecture": "arm64", "Os": "linux",
+                                                    "Config": {"Labels": labels}})
+        client = SimpleNamespace(images=SimpleNamespace(get=lambda value: image if value == image_id else None))
+        docker, errors = ModuleType("docker"), ModuleType("docker.errors")
+        docker.errors = errors
+        errors.DockerException = type("DockerException", (Exception,), {})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source-image.json"
+            receipt = {"status": "built", "source": "https://github.com/SWE-bench/swe-bench-tasks",
+                       "revision": sources.SOURCE_REVISION, "archive_sha256": sources.SOURCE_SHA256,
+                       "dockerfile_sha256": hashlib.sha256(original).hexdigest(),
+                       "build_dockerfile_sha256": hashlib.sha256(sources.arm64_dockerfile(original)).hexdigest(),
+                       "architecture": "arm64", "task_id": row["instance_id"],
+                       "adaptation": "native-arm64-version-pinned-v1", "adaptation_lock_sha256": None,
+                       "tag": "asb-swebench:" + ATTEMPT, "image_id": image_id,
+                       "unrelated_private_field": "must-not-be-published"}
+            path.write_text(json.dumps(receipt))
+            with patch.dict(sys.modules, {"docker": docker, "docker.errors": errors}), \
+                 patch.object(sources, "read_sources", return_value={row["instance_id"]: files}):
+                selected, evidence = sources.retained_arm_source(client, path, row, DATASET, yaml_loader=json.loads)
+                self.assertIs(selected, image)
+                self.assertEqual(evidence["selection"], "retained-local-source-receipt")
+                self.assertEqual(evidence["source_owner_labels"], labels)
+                self.assertNotIn("unrelated_private_field", evidence)
+                for field, value in [("task_id", "wrong"), ("status", "failed"),
+                                     ("build_dockerfile_sha256", "0" * 64), ("image_id", "bad")]:
+                    broken = dict(receipt, **{field: value})
+                    path.write_text(json.dumps(broken))
+                    with self.assertRaises(sources.CatalogError, msg=field):
+                        sources.retained_arm_source(client, path, row, DATASET, yaml_loader=json.loads)
+                path.write_text(json.dumps(receipt))
+                image.attrs["Architecture"] = "amd64"
+                with self.assertRaisesRegex(sources.CatalogError, "architecture"):
+                    sources.retained_arm_source(client, path, row, DATASET, yaml_loader=json.loads)
+                image.attrs["Architecture"] = "arm64"
+                labels["asb.attempt"] = "asb-" + "3" * 32
+                with self.assertRaisesRegex(sources.CatalogError, "ownership"):
+                    sources.retained_arm_source(client, path, row, DATASET, yaml_loader=json.loads)
+                labels["asb.attempt"] = ATTEMPT
+                image.attrs["Os"] = "windows"
+                with self.assertRaisesRegex(sources.CatalogError, "architecture"):
+                    sources.retained_arm_source(client, path, row, DATASET, yaml_loader=json.loads)
+                image.attrs["Os"] = "linux"
+                client.images.get = lambda _value: (_ for _ in ()).throw(errors.DockerException())
+                with self.assertRaisesRegex(sources.CatalogError, "not available"):
+                    sources.retained_arm_source(client, path, row, DATASET, yaml_loader=json.loads)
+                path.write_bytes(b"x" * 16385)
+                with self.assertRaisesRegex(sources.CatalogError, "malformed"):
+                    sources.retained_arm_source(client, path, row, DATASET, yaml_loader=json.loads)
+                path.unlink()
+                path.symlink_to(Path(directory) / "other")
+                with self.assertRaisesRegex(sources.CatalogError, "unreadable"):
+                    sources.retained_arm_source(client, path, row, DATASET, yaml_loader=json.loads)
+
     def test_bundled_arm_scikit_lock_matches_recorded_digest(self):
         lock = (Path(sources.__file__).parent / sources.ARM_LEGACY_LOCK).read_bytes()
         self.assertEqual(hashlib.sha256(lock).hexdigest(), sources.ARM_LEGACY_LOCK_SHA256)
@@ -401,6 +462,50 @@ class SourceContracts(unittest.TestCase):
             self.assertIsNone(task.verified_replay_material)
             self.assertIsNone(task.invocation['prepared_baseline'])
             self.assertEqual(task.material_source_image_id, image.id)
+
+    def test_retained_source_is_used_for_recording_without_owning_old_image(self):
+        import asb_execution
+        import asb_swebench_task as task_module
+        swebench, harness, utils = ModuleType('swebench'), ModuleType('swebench.harness'), ModuleType('swebench.harness.utils')
+        builder, constants = ModuleType('swebench.image_builder'), ModuleType('swebench.image_builder.constants')
+        utils.make_test_spec = lambda _row: SimpleNamespace(image='official:latest')
+        constants.CONTAINER_WORKDIR = '/testbed'
+        modules = {'swebench': swebench, 'swebench.harness': harness, 'swebench.harness.utils': utils,
+                   'swebench.image_builder': builder, 'swebench.image_builder.constants': constants}
+        image = SimpleNamespace(id='sha256:' + 'b' * 64)
+        base = 'c' * 40
+        receipt = {'status': 'built', 'tag': 'asb-swebench:' + ATTEMPT,
+                   'selection': 'retained-local-source-receipt', 'image_id': image.id}
+        class Workspace:
+            def __init__(self, _client, workspace_image, *_args, **_kwargs):
+                self.image = workspace_image
+                self.image_identity = {'image_id': workspace_image.id}
+                self.container = SimpleNamespace()
+                self.limits = {}
+            def __enter__(self):
+                return self
+            def close(self):
+                self.cleanup_status = 'completed'
+        journal = SimpleNamespace(cleanup_images=lambda _client: [], close=lambda: None)
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(sys.modules, modules), \
+             patch.dict('os.environ', {'ASB_SWEBENCH_RETAINED_SOURCE_RECEIPT': '/receipt'}), \
+             patch.object(asb_execution, 'require_native_docker_host', return_value='arm64'), \
+             patch.object(task_module, 'sdk_identity', return_value={'revision': 'fixture'}), \
+             patch.object(task_module, 'read_task', return_value=({'workload': 'swe-bench', 'dataset': DATASET},
+                 {'repo': 'owner/repo', 'base_commit': base, 'problem_statement': 'fixture'})), \
+             patch.object(task_module, 'ResourceJournal', return_value=journal), \
+             patch.object(task_module, 'retained_arm_source', return_value=(image, receipt)) as retained, \
+             patch.object(task_module, 'resolve_image', side_effect=AssertionError('network resolution called')), \
+             patch.object(task_module, 'ManagedDockerWorkspace', Workspace):
+            task = task_module.SweBenchTask(SimpleNamespace(), Path(temporary) / 'catalog.json',
+                                            'owner__repo-1', Path(temporary) / 'attempt', tool_mode='record')
+            task.checked = lambda argv, **_kwargs: (base + '\n').encode() if 'rev-parse' in argv else b''
+            task.prepare_base_history = lambda *_args: None
+            task.__enter__()
+            self.assertEqual(retained.call_args.args[1], '/receipt')
+            self.assertIsNone(task.source_image_tag)
+            self.assertEqual(json.loads((task.artifacts / 'source-image.json').read_text()), receipt)
+            task.__exit__(None, None, None)
 
     def test_arm64_uses_only_native_upstream_images_without_x86_fallback(self):
         class DockerFailure(Exception): pass

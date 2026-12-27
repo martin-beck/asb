@@ -11,7 +11,7 @@ from asb_execution import ExecutionError, ManagedDockerWorkspace, _parse_cpu_lis
 from asb_swebench import (CatalogError, MAX_PATCH_BYTES, agent_instruction,
                           atomic_write, encoded, evaluate_submission, read_task,
                           remove_evaluation_container, run_harness, sdk_identity)
-from asb_swebench_sources import build_image, resolve_image, material_cache_tag
+from asb_swebench_sources import build_image, resolve_image, material_cache_tag, retained_arm_source
 from asb_resources import ResourceJournal
 
 SUBMISSION_GIT_DIR = "/opt/asb-swebench-baseline.git"
@@ -306,10 +306,17 @@ class SweBenchTask:
             from asb_docker import _docker_control_section
             control = _docker_control_section() if self.tool_mode == "replay" else nullcontext()
             with control:
-                image, source = resolve_image(self.client, spec.image, lambda: build_image(
-                    self.client, self.row, self.catalog["dataset"], self.artifacts, self.attempt,
-                    cancelled=self.cancelled,journal=self.journal), offline=self.tool_mode == "replay",
-                    material_sha256=expected_material)
+                retained = os.environ.get("ASB_SWEBENCH_RETAINED_SOURCE_RECEIPT")
+                if retained and self.tool_mode != "replay":
+                    from asb_execution import require_native_docker_host
+                    if require_native_docker_host(self.client) != "arm64":
+                        raise CatalogError("retained ARM64 source requires a native ARM64 Docker host")
+                    image, source = retained_arm_source(self.client, retained, self.row, self.catalog["dataset"])
+                else:
+                    image, source = resolve_image(self.client, spec.image, lambda: build_image(
+                        self.client, self.row, self.catalog["dataset"], self.artifacts, self.attempt,
+                        cancelled=self.cancelled,journal=self.journal), offline=self.tool_mode == "replay",
+                        material_sha256=expected_material)
                 base = self.row["base_commit"]
                 material_identity = (verified_replay_material(source, expected_material)
                                      if self.tool_mode == "replay" else None)
@@ -319,8 +326,8 @@ class SweBenchTask:
                     load_prepared_baseline(self.client, image, self.task_id, base, material_identity)
                     if self.tool_mode == "replay" and material_identity is not None else None
                 )
-            self.source_image_tag = source.get("tag")
-            if self.source_image_tag is not None:
+            self.source_image_tag = (source.get("tag") if source.get("selection") != "retained-local-source-receipt" else None)
+            if source.get("tag") is not None:
                 atomic_write(self.artifacts / "source-image.json", encoded(source))
             snapshot_storage = None
             if self.snapshot:
