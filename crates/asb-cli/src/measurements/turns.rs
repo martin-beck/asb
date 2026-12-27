@@ -2414,6 +2414,9 @@ pub(crate) fn publish(
         collector_order.push(adapter.id());
         #[cfg(target_os = "linux")]
         if matches!(adapter.id(), "apparmor" | "landlock") {
+            let budget = super::supervisor_stream::agent_summary_budget(
+                adapter.session_temporal_bytes(session),
+            );
             let result = adapter
                 .session_temporal_job(
                     session,
@@ -2429,7 +2432,7 @@ pub(crate) fn publish(
                             let _owner = owner;
                             job()
                         }),
-                        std::time::Instant::now() + std::time::Duration::from_secs(2),
+                        std::time::Instant::now() + budget,
                     )
                 });
             let document = result.unwrap_or_else(|_| serde_json::json!({"schema_version":1,

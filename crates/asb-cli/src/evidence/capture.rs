@@ -149,6 +149,9 @@ impl Capture {
             length,
         })
     }
+    pub(crate) fn stopped_len(&self) -> Option<u64> {
+        self.stopped.as_ref().map(Metadata::len)
+    }
     /// Retain the admitted stopped object for later bounded processing without
     /// resolving its pathname again.
     pub(crate) fn retain_stopped(&self) -> Result<Self, String> {

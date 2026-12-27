@@ -2367,6 +2367,17 @@ impl Session {
         supervisor_stream::end(output)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn supervisor_stream_budget(&self) -> Duration {
+        let bytes = self
+            .stopped_collectors
+            .iter()
+            .filter(|item| matches!(item.collector.name.as_str(), "apparmor" | "landlock"))
+            .filter_map(|item| item.collector.captures[0].stopped_len())
+            .fold(0u64, u64::saturating_add);
+        supervisor_stream::agent_summary_budget(bytes)
+    }
+
     /// Settle collectors without creating benchmark or agent-turn records.
     pub(crate) fn finish_standalone(mut self) -> Result<(), String> {
         let mut errors = Vec::new();

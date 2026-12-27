@@ -113,6 +113,8 @@ pub(super) fn supervisor_entry(args: &[OsString]) -> ExitCode {
         let stopped = Arc::new(AtomicBool::new(false));
         let watcher = Arc::clone(&stopped);
         std::thread::spawn(move || {
+            // The marker socket carries an explicit stop byte; the legacy pipe
+            // still stops on EOF. Either wakes this watcher exactly once.
             let _ = std::io::stdin().read(&mut [0u8; 1]);
             watcher.store(true, Ordering::Release);
         });
@@ -1896,7 +1898,8 @@ fn attach(
             if !sent {
                 eprintln!("clog: optional supervisor observations could not be handed off");
             } else {
-                let stream_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let stream_deadline =
+                    std::time::Instant::now() + session.supervisor_stream_budget();
                 let stream = crate::measurements::supervisor_stream::await_stream_admission(
                     std::io::stdin().as_fd(),
                     stream_deadline,

@@ -40,7 +40,7 @@ const PROGRESS_POLL: Duration = Duration::from_millis(250);
 const PROGRESS_TRANSCRIPT_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_PRIVATE_REPLAY_INPUT: u64 = 64 * 1024 * 1024;
 #[cfg(target_os = "linux")]
-const SUPERVISOR_SETTLEMENT_BUDGET: Duration = Duration::from_secs(30);
+const SUPERVISOR_SETTLEMENT_BUDGET: Duration = Duration::from_secs(360);
 
 #[cfg(target_os = "linux")]
 struct SupervisorCollector {
@@ -266,6 +266,16 @@ impl SupervisorCollector {
 
     fn settle(&mut self, deadline: Instant) -> &'static str {
         drop(self.input.take());
+        if let Some(channel) = self.marker_input.as_ref() {
+            let stopped =
+                channel.set_nonblocking(true).is_ok() && (&*channel).write_all(b"X").is_ok();
+            if !stopped {
+                let _ = self.gate.request_cancel();
+                self.marker_input.take();
+                self.retain_owner();
+                return "unavailable-stop-signal";
+            }
+        }
         // The small receipt remains useful even when spool admission fails.
         let mut received = None;
         let mut stream = None;
@@ -3649,6 +3659,8 @@ mod tests {
         use std::io::Read;
         let mut admission = [0];
         (&sender).read_exact(&mut admission).unwrap();
+        assert_eq!(admission, [b'X']);
+        (&sender).read_exact(&mut admission).unwrap();
         assert_eq!(admission, [b'S']);
         drop(sender);
     }
@@ -3776,6 +3788,7 @@ def send(data):
  s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
  return fd
 send({payload:?}.encode())
+assert getbyte()==b'X'
 assert getbyte()==b'S'
 fd=send(b'stream')
 r,w=os.pipe()
@@ -3999,6 +4012,7 @@ os._exit(1)
         let script = format!(
             r#"import array,fcntl,os,socket,sys
 s=socket.socket(fileno=0)
+assert s.recv(1)==b'X'
 fd=os.memfd_create('observation',os.MFD_ALLOW_SEALING)
 os.write(fd,{payload:?}.encode())
 fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
@@ -4043,6 +4057,19 @@ s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro2]))])
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn supervisor_settlement_handles_closed_stop_channel_without_failing_run() {
+        let mut collector = supervisor_fixture("import sys; sys.stdin.buffer.read()");
+        let (parent, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(peer);
+        collector.marker_input = Some(parent);
+        assert_eq!(
+            collector.settle(Instant::now() + Duration::from_secs(2)),
+            "unavailable-stop-signal"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn supervisor_settlement_retains_receipt_when_service_stalls() {
         use std::os::fd::OwnedFd;
         use std::process::Stdio;
@@ -4060,6 +4087,7 @@ s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro2]))])
         let script = format!(
             r#"import array,fcntl,os,socket,time
 s=socket.socket(fileno=0)
+assert s.recv(1)==b'X'
 fd=os.memfd_create('observation',os.MFD_ALLOW_SEALING)
 os.write(fd,{payload:?}.encode())
 fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)

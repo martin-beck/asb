@@ -840,6 +840,15 @@ impl CollectorAdapter for LandlockCoreCollector {
     fn supports_phase_enriched_turn_attribution(&self) -> bool {
         false
     }
+    fn session_temporal_bytes(&self, session: &mut measurements::Session) -> u64 {
+        session
+            .state::<CoreState>()
+            .borrow()
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.stopped_len())
+            .unwrap_or(0)
+    }
     fn session_temporal_job(
         &self,
         session: &mut measurements::Session,

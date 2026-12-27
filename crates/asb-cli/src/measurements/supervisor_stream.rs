@@ -87,6 +87,13 @@ pub(crate) fn summarize_agent_bounded(
     })?
 }
 
+/// Allow large validated inputs more processing time while bounding stalled readers.
+pub(crate) fn agent_summary_budget(bytes: u64) -> std::time::Duration {
+    const MIB: u64 = 1024 * 1024;
+    let seconds = 2u64.saturating_add(bytes.saturating_add(4 * MIB - 1) / (4 * MIB));
+    std::time::Duration::from_secs(seconds.min(300))
+}
+
 impl StreamPermit {
     pub(crate) fn try_acquire() -> Option<Self> {
         ACTIVE_STREAMS
@@ -401,10 +408,22 @@ fn wait_bounded<T: Send + 'static>(
             let _ = sender.send(work());
         })
         .map_err(|error| error.to_string())?;
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    receiver
-        .recv_timeout(remaining)
-        .map_err(|_| "supervisor summary deadline exceeded".to_owned())
+    loop {
+        if crate::interruption::requested() {
+            return Err("supervisor summary interrupted".into());
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("supervisor summary deadline exceeded".into());
+        }
+        match receiver.recv_timeout(remaining.min(std::time::Duration::from_millis(50))) {
+            Ok(value) => return Ok(value),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("supervisor summary worker exited".into());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -445,6 +464,50 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(AgentSummaryPermit::try_acquire().is_none());
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while AgentSummaryPermit::try_acquire().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn agent_summary_budget_scales_and_is_capped() {
+        assert_eq!(agent_summary_budget(0), std::time::Duration::from_secs(2));
+        assert_eq!(
+            agent_summary_budget(653_857_981),
+            std::time::Duration::from_secs(158)
+        );
+        assert!(agent_summary_budget(1_020_000_000) >= std::time::Duration::from_secs(240));
+        assert_eq!(
+            agent_summary_budget(u64::MAX),
+            std::time::Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn interrupted_summary_stops_waiting_and_keeps_worker_custody() {
+        if std::env::var_os("ASB_TEST_INTERRUPTED_SUMMARY").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::supervisor_stream::tests::interrupted_summary_stops_waiting_and_keeps_worker_custody"])
+                .env("ASB_TEST_INTERRUPTED_SUMMARY", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        crate::interruption::request_from_for_test(interrupted);
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let result = summarize_agent_bounded(
+            Box::new(move || {
+                let _ = blocked.recv();
+                Ok(serde_json::json!({"status":"late"}))
+            }),
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        crate::interruption::clear_for_test();
+        assert!(result.unwrap_err().contains("interrupted"));
         assert!(AgentSummaryPermit::try_acquire().is_none());
         release.send(()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);

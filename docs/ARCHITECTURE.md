@@ -144,8 +144,8 @@ reservation per ASB process; contention makes optional summaries unavailable
 instead of delaying the run. This is not a global budget across ASB processes.
 Exceeding a section's descriptor budget makes that collector unavailable; the
 other section remains independently usable when it fits. The producer's
-two-second deadline covers admission, both capture decodes, stream sealing and
-transfer, and can make both summaries unavailable even below the byte cap.
+input-size-aware deadline covers admission, both capture decodes, stream sealing
+and transfer, and can make both summaries unavailable even below the byte cap.
 No throughput or high-concurrency coverage is implied without qualification.
 Optional aggregation has a separate two-second wait limit; a worker that
 outlives that limit retains its reservation and cannot publish a late result.
@@ -153,8 +153,9 @@ Summaries are embedded in the committed run record, subject to its size limit,
 rather than separately rewriting an earlier run's evidence. A temporal match is not causal ownership and
 the live attachment does not establish capture completeness.
 
-Agent-side session summaries likewise use a read-only worker with a bounded wait
-and a single process-wide worker reservation. The worker cannot publish files;
+Agent-side session summaries likewise use a read-only worker with a bounded,
+input-size-aware wait (two seconds plus one second per 4 MiB, capped at 300
+seconds) and a single process-wide worker reservation. The worker cannot publish files;
 its result is embedded in the current run record or marked unavailable. An
 unresponsive reader retains its reservation until it exits. Existing historical
 standalone timeline/summary files remain readable through their original

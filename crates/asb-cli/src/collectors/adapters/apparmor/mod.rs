@@ -1212,6 +1212,15 @@ impl CollectorAdapter for AppArmorCollector {
     fn supports_phase_enriched_turn_attribution(&self) -> bool {
         false
     }
+    fn session_temporal_bytes(&self, session: &mut measurements::Session) -> u64 {
+        session
+            .state::<State>()
+            .borrow()
+            .detail_manifest
+            .as_ref()
+            .and_then(|manifest| manifest["detail_bytes"].as_u64())
+            .unwrap_or(0)
+    }
     fn session_temporal_job(
         &self,
         session: &mut measurements::Session,

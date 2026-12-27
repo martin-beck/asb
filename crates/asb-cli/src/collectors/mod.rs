@@ -790,6 +790,10 @@ pub(crate) trait CollectorAdapter: Sync {
     ) -> Result<Option<SessionTemporalJob>, String> {
         Ok(None)
     }
+    /// Bounded expected input size for optional session analysis.
+    fn session_temporal_bytes(&self, _: &mut crate::measurements::Session) -> u64 {
+        0
+    }
     /// Optional collector-owned streaming event publication for large captures.
     fn publish_streamed_turn_events(
         &self,
