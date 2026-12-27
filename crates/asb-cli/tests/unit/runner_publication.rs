@@ -164,8 +164,8 @@ pub(super) fn check(
         }
         assert!(root.join("measurements/capture-sibling.json").is_file());
     }
-    // Components and lifecycle survive a failed run publication, but an
-    // aggregate cannot advertise a run whose required record did not commit.
+    // Components and lifecycle survive failed run publication. The summary
+    // requires a committed run; a failed log does not skip measurements.
     for file in ["components.json", "lifecycle.json"] {
         let path = root.join("measurements").join(file);
         let _: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -207,7 +207,7 @@ pub(super) fn check(
     if case.contains("run-short") {
         assert!(
             !summary_path.exists(),
-            "uncommitted runs cannot enter the summary"
+            "uncommitted run must not publish summary"
         );
     } else if !case.contains("malformed") {
         let aggregate: serde_json::Value =

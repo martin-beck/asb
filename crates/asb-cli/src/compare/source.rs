@@ -2449,8 +2449,11 @@ fn load_collectors_inner(
             documents.insert(name.to_owned(), value);
             continue;
         }
-        if name == "supervisor-marker-observation" {
-            // Legacy standalone receipts cannot be bound to the current run.
+        if matches!(
+            name,
+            "supervisor-marker-observation" | "supervisor-observation-report"
+        ) {
+            // Only a run-bound observation may supply the synthesized report.
             continue;
         }
         let collector = if matches!(
@@ -3268,6 +3271,35 @@ mod landlock_qualification_tests {
         fs::write(&path, "malformed").unwrap();
         let (_, _, _, documents) = load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
         assert!(!documents.contains_key("supervisor-observation-report"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn synthetic_supervisor_report_cannot_be_loaded_from_disk() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-reserved-report-",
+        )
+        .unwrap();
+        let path = root.join("supervisor-observation-report.json");
+        for contents in [
+            r#"{"collectors":{"apparmor":{"assigned":[{"turn":17,"hook_id":7,"count":5}]}}}"#,
+            "malformed",
+        ] {
+            fs::write(&path, contents).unwrap();
+            let (_, _, _, mut documents) =
+                load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
+            assert!(!documents.contains_key("supervisor-observation-report"));
+            attach_supervisor_run_observation(&serde_json::json!({}), &mut documents);
+            assert!(!documents.contains_key("supervisor-observation-report"));
+            attach_supervisor_run_observation(
+                &serde_json::json!({"supervisor_observation":{"invalid":true}}),
+                &mut documents,
+            );
+            assert!(documents.contains_key("supervisor-observation-report"));
+            let report = &documents["supervisor-observation-report"];
+            assert!(!report.to_string().contains("\"turn\":17"));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

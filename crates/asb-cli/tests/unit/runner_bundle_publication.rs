@@ -138,7 +138,10 @@ impl Write for Output {
 }
 
 fn read(path: &Path) -> Value {
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    serde_json::from_slice(
+        &fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
+    )
+    .unwrap()
 }
 fn last_log(path: &Path) -> Value {
     serde_json::from_slice(
@@ -426,7 +429,7 @@ fn check(
     let summary = if case.contains("run-short") {
         assert!(
             !summary_path.exists(),
-            "uncommitted runs cannot enter the summary"
+            "uncommitted run must not publish summary"
         );
         None
     } else {

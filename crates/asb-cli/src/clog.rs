@@ -26,6 +26,11 @@ struct SupervisorControl {
     marker: Option<std::os::fd::OwnedFd>,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static SUPERVISOR_READY_PAUSE: std::cell::RefCell<Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicBool>)>> = const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(target_os = "linux")]
 fn supervisor_ready(control: &SupervisorControl, writer: &mut impl Write) -> Result<(), String> {
     use std::sync::atomic::Ordering;
@@ -1143,7 +1148,8 @@ fn probe_one(
         let gate = gate.as_mut().expect("spawned gate");
         let pid = gate
             .start_measured_principal_when(|| !crate::interruption::requested())
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?
+            .ok_or("measured principal startup interrupted")?;
         crate::interruption::check().map_err(|error| error.to_string())?;
         let root =
             crate::measurements::ProcessIdentity::read(pid).ok_or("probe principal disappeared")?;
@@ -1282,6 +1288,40 @@ fn attach(_: Options, _: Vec<u32>, _: Option<()>) -> Result<u8, String> {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum StartupFailure {
+    Interrupted,
+    InterruptedDetail(String),
+    Failed(String),
+}
+
+#[cfg(target_os = "linux")]
+impl From<String> for StartupFailure {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl StartupFailure {
+    fn status(&self) -> &'static str {
+        match self {
+            Self::Interrupted | Self::InterruptedDetail(_) => "interrupted",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_startup_interruption() -> Result<(), StartupFailure> {
+    if crate::interruption::requested() {
+        Err(StartupFailure::Interrupted)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run(mut options: Options) -> Result<u8, String> {
     use crate::collectors::LifecycleEvent;
     let _interruption = crate::interruption::Guard::install();
@@ -1330,9 +1370,22 @@ fn run(mut options: Options) -> Result<u8, String> {
             )
         })?;
     let output = fs::canonicalize(&options.output).map_err(|error| error.to_string())?;
-    write_selection_receipt(&output, "run", automatic, &options.collectors, &available)?;
+    write_selection_receipt(&output, "run", automatic, &options.collectors, &available)
+        .map_err(|error| finish_failed_before_session(&output, error))?;
+    if check_startup_interruption().is_err() {
+        write_incomplete_marker(
+            &output,
+            "Workload startup interrupted before process gate creation",
+        )
+        .map_err(|error| format!("{error}; evidence retained in {}", output.display()))?;
+        eprintln!(
+            "clog: startup interrupted; evidence retained in {}",
+            output.display()
+        );
+        return Ok(130);
+    }
     let measurements = output.join("measurements");
-    let mut session = crate::measurements::Session::start_with_resolved_collectors_and_parent(
+    let session = crate::measurements::Session::start_with_resolved_collectors_and_parent(
         &project,
         &measurements,
         &options.collectors,
@@ -1342,53 +1395,97 @@ fn run(mut options: Options) -> Result<u8, String> {
         false,
         true,
         options.collector_options,
-    )?;
-    session.event(LifecycleEvent::RunStarted)?;
-    if crate::interruption::requested() {
-        session.finish_standalone()?;
-        return Ok(130);
-    }
-    let mut launch = crate::launch::ProcessLaunch::new(&options.command[0]);
-    for arg in &options.command[1..] {
-        launch.arg(arg);
-    }
-    let executable = crate::process_gate::executable().map_err(|error| error.to_string())?;
-    let (mut command, route) = launch.native(Some(&executable));
-    command.env_remove(crate::process_gate::APPARMOR_PROFILE_REQUEST);
-    for name in &options.collectors {
-        crate::collectors::find(name)
-            .expect("validated collector")
-            .standalone_prepare_launch(&mut command, &options.collector_options)?;
-    }
-    let target = route.target(&command);
-    session.agent_launch_prepared(&target);
-    let validated = route
-        .validate_gate(&mut command)
-        .map_err(|error| error.to_string())?;
-    let admission = crate::process_gate::Admission::with_natural_descendants(validated)
-        .map_err(|error| error.to_string())?;
-    session.event(LifecycleEvent::MeasurementsReady)?;
-    session.event(LifecycleEvent::AgentSpawn)?;
-    let mut gate = admission
-        .spawn()
-        .map_err(|error| format!("cannot start process gate: {error}"))?;
-    let pid = gate
-        .start_measured_principal()
-        .map_err(|error| error.to_string())?;
-    let root = crate::measurements::ProcessIdentity::read(pid)
-        .ok_or("principal disappeared before attachment")?;
-    let guardian = crate::measurements::ProcessIdentity::read(gate.id())
-        .ok_or("guardian disappeared before attachment")?;
-    for name in &options.collectors {
-        crate::collectors::find(name)
-            .expect("validated collector")
-            .standalone_verify_launch(&mut session, pid, &options.collector_options)?;
-    }
-    session.event(LifecycleEvent::AgentStarted)?;
-    session.attach_native_principal(root, guardian)?;
-    session.event(LifecycleEvent::AgentExecuteBegin)?;
+    );
+    let mut session = match session {
+        Ok(session) => session,
+        Err(error) if crate::measurements::take_constructor_interruption().is_some() => {
+            write_incomplete_marker(
+                &output,
+                &format!("Workload startup interrupted before process gate creation: {error}"),
+            )
+            .map_err(|failure| {
+                format!(
+                    "{error}; {failure}; evidence retained in {}",
+                    output.display()
+                )
+            })?;
+            eprintln!("clog: {error}; evidence retained in {}", output.display());
+            return Ok(130);
+        }
+        Err(error) => return Err(finish_failed_before_session(&output, error)),
+    };
+    let prepare = (|| -> Result<crate::process_gate::ManagedGate, StartupFailure> {
+        check_startup_interruption()?;
+        session.event(LifecycleEvent::RunStarted)?;
+        check_startup_interruption()?;
+        let mut launch = crate::launch::ProcessLaunch::new(&options.command[0]);
+        for arg in &options.command[1..] {
+            launch.arg(arg);
+        }
+        let executable = crate::process_gate::executable().map_err(|error| error.to_string())?;
+        let (mut command, route) = launch.native(Some(&executable));
+        command.env_remove(crate::process_gate::APPARMOR_PROFILE_REQUEST);
+        for name in &options.collectors {
+            crate::collectors::find(name)
+                .expect("validated collector")
+                .standalone_prepare_launch(&mut command, &options.collector_options)?;
+        }
+        let target = route.target(&command);
+        session.agent_launch_prepared(&target);
+        let validated = route
+            .validate_gate(&mut command)
+            .map_err(|error| error.to_string())?;
+        let admission = crate::process_gate::Admission::with_natural_descendants(validated)
+            .map_err(|error| error.to_string())?;
+        session.event(LifecycleEvent::MeasurementsReady)?;
+        session.event(LifecycleEvent::AgentSpawn)?;
+        check_startup_interruption()?;
+        admission
+            .spawn()
+            .map_err(|error| StartupFailure::Failed(format!("cannot start process gate: {error}")))
+    })();
+    let mut gate = match prepare {
+        Ok(gate) => gate,
+        Err(error) => return finish_before_gate(session, &output, error),
+    };
+    let startup = (|| -> Result<u32, StartupFailure> {
+        let pid = gate
+            .start_measured_principal_when(|| !crate::interruption::requested())
+            .map_err(|error| StartupFailure::Failed(error.to_string()))?
+            .ok_or(StartupFailure::Interrupted)?;
+        check_startup_interruption()?;
+        let root = crate::measurements::ProcessIdentity::read(pid).ok_or_else(|| {
+            StartupFailure::Failed("principal disappeared before attachment".into())
+        })?;
+        let guardian = crate::measurements::ProcessIdentity::read(gate.id()).ok_or_else(|| {
+            StartupFailure::Failed("guardian disappeared before attachment".into())
+        })?;
+        for name in &options.collectors {
+            check_startup_interruption()?;
+            crate::collectors::find(name)
+                .expect("validated collector")
+                .standalone_verify_launch(&mut session, pid, &options.collector_options)?;
+        }
+        session.event(LifecycleEvent::AgentStarted)?;
+        check_startup_interruption()?;
+        if let Err(error) = session.attach_native_principal(root, guardian) {
+            return Err(if session.take_startup_interrupted() {
+                StartupFailure::InterruptedDetail(error)
+            } else {
+                StartupFailure::Failed(error)
+            });
+        }
+        check_startup_interruption()?;
+        session.event(LifecycleEvent::AgentExecuteBegin)?;
+        Ok(pid)
+    })();
+    let pid = match startup {
+        Ok(pid) => pid,
+        Err(error) => return finish_failed_startup(session, &mut gate, &output, error),
+    };
     let mut interrupted = crate::interruption::requested();
     let mut execution_error = None;
+    let mut collector_health_error = None;
     let mut cancellation_deadline = None;
     if interrupted {
         cancellation_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(6));
@@ -1396,10 +1493,18 @@ fn run(mut options: Options) -> Result<u8, String> {
             execution_error = Some(format!("cannot cancel process gate: {error}"));
             cancellation_deadline = Some(std::time::Instant::now());
         }
-    } else if !gate
-        .resume_measured_principal_when(pid, || !crate::interruption::requested())
-        .map_err(|error| error.to_string())?
+    } else if !match gate.resume_measured_principal_when(pid, || !crate::interruption::requested())
     {
+        Ok(resumed) => resumed,
+        Err(error) => {
+            return finish_failed_startup(
+                session,
+                &mut gate,
+                &output,
+                StartupFailure::Failed(format!("cannot resume measured principal: {error}")),
+            );
+        }
+    } {
         interrupted = true;
         cancellation_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(6));
         if let Err(error) = gate.request_cancel() {
@@ -1441,12 +1546,18 @@ fn run(mut options: Options) -> Result<u8, String> {
             }
         }
         if !interrupted {
-            if let Err(error) = session.check_collector_health() {
+            let (health, health_cancellation) = check_run_collector_health(&mut session, &mut gate);
+            if let Err(error) = health {
+                collector_health_error = session
+                    .last_collector_health_failure
+                    .clone()
+                    .or_else(|| Some(("unknown".into(), error.clone())));
                 execution_error = Some(error);
                 interrupted = true;
                 cancellation_deadline =
                     Some(std::time::Instant::now() + std::time::Duration::from_secs(6));
-                if let Err(error) = gate.request_cancel() {
+                let cancellation = health_cancellation.unwrap_or_else(|| gate.request_cancel());
+                if let Err(error) = cancellation {
                     execution_error = Some(format!(
                         "{}; cannot cancel process gate: {error}",
                         execution_error.as_deref().unwrap_or("collector failed")
@@ -1478,9 +1589,21 @@ fn run(mut options: Options) -> Result<u8, String> {
             errors.push(error);
         }
     }
+    let measurement_owner = session._directory_owner.clone();
     if let Err(error) = session.finish_standalone() {
         errors.push(error);
     }
+    if let Some((collector, error)) = &collector_health_error
+        && let Err(publication) = crate::measurements::write_json(
+            &measurements.join("collector-failure.json"),
+            &serde_json::json!({"schema_version":1,"collector":collector,"reason":error,"raw_captures_retained":true}),
+        )
+    {
+        errors.push(format!(
+            "cannot publish collector failure receipt: {publication}"
+        ));
+    }
+    drop(measurement_owner);
     if let Some(error) = execution_error {
         errors.push(error);
     }
@@ -1515,12 +1638,12 @@ fn run(mut options: Options) -> Result<u8, String> {
     {
         errors.push(error);
     }
-    for collector in &options.collectors {
-        if let Err(error) = render_report(&measurements, &output, collector, incomplete_reason) {
-            errors.push(format!("{collector} report: {error}"));
-        }
-    }
-    eprintln!("clog: reports written to {}", output.display());
+    errors.extend(render_run_reports(
+        &measurements,
+        &output,
+        &options.collectors,
+        incomplete_reason,
+    ));
     if !errors.is_empty() {
         return Err(format!(
             "{}; evidence retained in {}",
@@ -1529,11 +1652,13 @@ fn run(mut options: Options) -> Result<u8, String> {
         ));
     }
     if interrupted {
+        eprintln!("clog: reports written to {}", output.display());
         return Ok(130);
     }
     if gate.guardian_failed() {
         return Err("process gate failed after the principal exited; reports retained".into());
     }
+    eprintln!("clog: reports written to {}", output.display());
     let termination = termination.expect("missing termination recorded as an error");
     Ok(match termination {
         crate::process_termination::ProcessTermination::Code(code) => code.clamp(0, 255) as u8,
@@ -1541,6 +1666,166 @@ fn run(mut options: Options) -> Result<u8, String> {
             (128 + signal).min(255) as u8
         }
     })
+}
+
+#[cfg(target_os = "linux")]
+fn render_run_reports(
+    measurements: &Path,
+    output: &Path,
+    collectors: &[String],
+    incomplete_reason: Option<&str>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for collector in collectors {
+        if let Err(error) = render_report(measurements, output, collector, incomplete_reason) {
+            errors.push(format!("{collector} report: {error}"));
+        }
+    }
+    if incomplete_reason.is_none()
+        && !errors.is_empty()
+        && let Err(error) = write_incomplete_marker(
+            output,
+            "One or more collector reports failed; other reports cover only their own collector. Check the command error and retained evidence.",
+        )
+    {
+        errors.push(error);
+    }
+    errors
+}
+
+#[cfg(target_os = "linux")]
+fn finish_failed_before_session(output: &Path, error: String) -> String {
+    let reason = format!("Workload startup failed before process gate creation: {error}");
+    let marker_error = write_incomplete_marker(output, &reason).err();
+    format!(
+        "{error}{}; evidence retained in {}",
+        marker_error
+            .map(|error| format!("; {error}"))
+            .unwrap_or_default(),
+        output.display()
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn finish_before_gate(
+    mut session: crate::measurements::Session,
+    output: &Path,
+    failure: StartupFailure,
+) -> Result<u8, String> {
+    let interrupted = matches!(
+        failure,
+        StartupFailure::Interrupted | StartupFailure::InterruptedDetail(_)
+    );
+    let reason = match failure {
+        StartupFailure::Interrupted => "startup interrupted".into(),
+        StartupFailure::InterruptedDetail(error) => error,
+        StartupFailure::Failed(error) => error,
+    };
+    let mut errors = Vec::new();
+    session.request_standalone_stop();
+    if let Err(error) = session.event(crate::collectors::LifecycleEvent::RunFailed) {
+        errors.push(error);
+    }
+    if let Err(error) = session.finish_standalone() {
+        errors.push(error);
+    }
+    let settlement = if errors.is_empty() {
+        "collector settlement completed".to_owned()
+    } else {
+        format!("collector settlement failed: {}", errors.join("; "))
+    };
+    if let Err(error) = write_incomplete_marker(
+        output,
+        &format!(
+            "Workload startup did not complete before process gate creation: {reason}; {settlement}."
+        ),
+    ) {
+        errors.push(error);
+    }
+    if errors.is_empty() && interrupted {
+        eprintln!("clog: {reason}; evidence retained in {}", output.display());
+        Ok(130)
+    } else {
+        errors.insert(0, reason);
+        Err(format!(
+            "{}; evidence retained in {}",
+            errors.join("; "),
+            output.display()
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_failed_startup(
+    mut session: crate::measurements::Session,
+    gate: &mut crate::process_gate::ManagedGate,
+    output: &Path,
+    failure: StartupFailure,
+) -> Result<u8, String> {
+    use crate::collectors::LifecycleEvent;
+
+    let interrupted = matches!(
+        failure,
+        StartupFailure::Interrupted | StartupFailure::InterruptedDetail(_)
+    );
+    let error = match failure {
+        StartupFailure::Interrupted => "startup interrupted".into(),
+        StartupFailure::InterruptedDetail(error) => error,
+        StartupFailure::Failed(error) => error,
+    };
+    let mut errors = vec![error];
+    session.request_standalone_stop();
+    let cleanup_confirmed = match gate.stop() {
+        Ok(_) => gate.quiescence_confirmed(),
+        Err(error) => {
+            errors.push(format!("process cleanup unconfirmed: {error}"));
+            false
+        }
+    };
+    if !cleanup_confirmed && errors.len() == 1 {
+        errors.push("process cleanup unconfirmed: guardian did not establish quiescence".into());
+    }
+    if gate.guardian_failed() {
+        errors.push("process gate reported a guardian failure during startup".into());
+    }
+    let settlement_start = errors.len();
+    if let Err(error) = session.event(LifecycleEvent::RunFailed) {
+        errors.push(error);
+    }
+    if let Err(error) = session.finish_standalone() {
+        errors.push(error);
+    }
+    let process = if cleanup_confirmed {
+        "process cleanup confirmed"
+    } else {
+        "process cleanup is unconfirmed and the process tree may still be running"
+    };
+    let settlement = if errors.len() == settlement_start {
+        "collector settlement completed".to_owned()
+    } else {
+        format!(
+            "collector settlement failed: {}",
+            errors[settlement_start..].join("; ")
+        )
+    };
+    let reason = format!(
+        "Workload startup failed: {}; {process}; {settlement}.",
+        errors.join("; ")
+    );
+    if let Err(error) = write_incomplete_marker(output, &reason) {
+        errors.push(error);
+    }
+    let message = format!(
+        "{}; evidence retained in {}",
+        errors.join("; "),
+        output.display()
+    );
+    if interrupted && cleanup_confirmed && errors.len() == 1 {
+        eprintln!("clog: {message}");
+        Ok(130)
+    } else {
+        Err(message)
+    }
 }
 
 fn gate_termination_error(
@@ -1564,11 +1849,7 @@ fn write_incomplete_marker(output: &Path, reason: &str) -> Result<(), String> {
     let marker = serde_json::json!({"complete": false, "reason": reason});
     let data = serde_json::to_vec_pretty(&marker)
         .map_err(|error| format!("cannot encode incomplete execution marker: {error}"))?;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output.join("execution-incomplete.json"))
-        .and_then(|mut file| file.write_all(&data))
+    publish_report(&data[..], &output.join("execution-incomplete.json"))
         .map_err(|error| format!("cannot write incomplete execution marker: {error}"))
 }
 
@@ -1667,16 +1948,128 @@ fn attached_roots_alive(roots: &[AttachedRoot]) -> Result<bool, String> {
 }
 
 #[cfg(target_os = "linux")]
+fn check_run_collector_health(
+    session: &mut crate::measurements::Session,
+    gate: &mut crate::process_gate::ManagedGate,
+) -> (Result<(), String>, Option<std::io::Result<()>>) {
+    let mut cancellation = None;
+    let result = session.check_collector_health_deferred(&mut || {
+        cancellation = Some(gate.request_cancel());
+    });
+    (result, cancellation)
+}
+
+#[cfg(target_os = "linux")]
+struct AttachSession {
+    directory: PathBuf,
+    measurements: PathBuf,
+    session: crate::measurements::Session,
+    startup_completed: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn check_attach_session_health(
+    sessions: &mut [AttachSession],
+    stop_request_unix_ms: &mut Option<Option<u128>>,
+) -> Result<(), StartupFailure> {
+    let handles = sessions
+        .iter()
+        .flat_map(|session| session.session.standalone_stop_request_handles())
+        .collect::<Vec<_>>();
+    for session in sessions {
+        session
+            .session
+            .check_collector_health_before_failure(&mut || {
+                if stop_request_unix_ms.is_none() {
+                    *stop_request_unix_ms = Some(attach_stop_timestamp());
+                }
+                for handle in &handles {
+                    handle.store(true, std::sync::atomic::Ordering::Release);
+                }
+            })
+            .map_err(|error| {
+                StartupFailure::Failed(format!("{}: {error}", session.directory.display()))
+            })?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn begin_attach_execution(session: &mut AttachSession) -> Result<(), String> {
+    session
+        .session
+        .event(crate::collectors::LifecycleEvent::AgentExecuteBegin)?;
+    session.startup_completed = true;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn attach_terminal_events(startup_completed: bool) -> &'static [crate::collectors::LifecycleEvent] {
+    use crate::collectors::LifecycleEvent;
+    if startup_completed {
+        &[
+            LifecycleEvent::AgentExecuteEnd,
+            LifecycleEvent::AgentExited,
+            LifecycleEvent::RunFinishing,
+        ]
+    } else {
+        &[LifecycleEvent::RunFailed]
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn render_attach_reports(
+    measurements: &Path,
+    directory: &Path,
+    collectors: &[String],
+    startup_completed: bool,
+    report_reason: &str,
+) -> (&'static str, Vec<String>) {
+    let mut status = if startup_completed {
+        "completed"
+    } else {
+        "not-started"
+    };
+    let mut errors = Vec::new();
+    for collector in collectors {
+        if !startup_completed {
+            match fs::symlink_metadata(measurements.join(format!("{collector}-analysis.json"))) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    status = "failed";
+                    errors.push(format!("{collector} analysis inspection: {error}"));
+                    continue;
+                }
+                Ok(_) if status != "failed" => status = "partial",
+                Ok(_) => {}
+            }
+        }
+        if let Err(error) = render_report(measurements, directory, collector, Some(report_reason)) {
+            status = "failed";
+            errors.push(format!("{collector} report: {error}"));
+        }
+    }
+    (status, errors)
+}
+
+#[cfg(target_os = "linux")]
 fn attach(
     mut options: Options,
     pids: Vec<u32>,
     control: Option<SupervisorControl>,
 ) -> Result<u8, String> {
-    use crate::collectors::LifecycleEvent;
     use crate::measurements::ProcessIdentity;
     use std::os::unix::fs::DirBuilderExt;
 
     let _interruption = crate::interruption::Guard::install();
+    let control_stopped = || {
+        control
+            .as_ref()
+            .is_some_and(|control| control.stopped.load(std::sync::atomic::Ordering::Acquire))
+    };
+    if control_stopped() || crate::interruption::requested() {
+        return Ok(130);
+    }
     let roots = pids
         .into_iter()
         .map(AttachedRoot::open)
@@ -1702,6 +2095,9 @@ fn attach(
             ancestor = parent.parent();
         }
     }
+    if control_stopped() || crate::interruption::requested() {
+        return Ok(130);
+    }
     let available = capabilities(
         &options.project,
         options.project_explicit,
@@ -1710,6 +2106,9 @@ fn attach(
     let automatic = options.collectors.is_empty();
     options.collectors = select_collectors(&options.collectors, &available)
         .map_err(|error| selection_error(error, &options.collectors))?;
+    if control_stopped() || crate::interruption::requested() {
+        return Ok(130);
+    }
     let (project, config) = resolve_project(&options.project, options.project_explicit)
         .map_err(|error| error.to_string())?;
     let tools = crate::project::resolve(&project, &config.tools_dir);
@@ -1729,18 +2128,82 @@ fn attach(
         automatic,
         &options.collectors,
         &available,
-    )?;
-    let mut sessions = Vec::new();
-    let startup = (|| -> Result<(), String> {
+    )
+    .map_err(|error| finish_failed_before_session(&output, error))?;
+    attach_selected(
+        options,
+        roots,
+        identities,
+        control,
+        project,
+        tools,
+        output,
+        &mut |project, measurements, collectors, tools, collector_options, failure_hook| {
+            crate::measurements::Session::start_with_resolved_collectors_and_failure_hook(
+                project,
+                measurements,
+                collectors,
+                collectors,
+                Some(tools),
+                None,
+                false,
+                true,
+                collector_options,
+                failure_hook,
+            )
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+type AttachSessionFactory<'a> = dyn FnMut(
+        &Path,
+        &Path,
+        &[String],
+        &Path,
+        crate::collectors::StandaloneOptions,
+        &mut dyn FnMut(),
+    ) -> Result<crate::measurements::Session, String>
+    + 'a;
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn attach_selected(
+    options: Options,
+    roots: Vec<AttachedRoot>,
+    identities: Vec<crate::measurements::ProcessIdentity>,
+    control: Option<SupervisorControl>,
+    project: PathBuf,
+    tools: PathBuf,
+    output: PathBuf,
+    start_session: &mut AttachSessionFactory<'_>,
+) -> Result<u8, String> {
+    use crate::collectors::LifecycleEvent;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let control_request = control
+        .as_ref()
+        .map(|control| crate::interruption::ScopedRequest::install(control.stopped.clone()));
+    let mut sessions: Vec<AttachSession> = Vec::new();
+    let mut stop_request_unix_ms = None;
+    let mut constructor_failure_result = None;
+    let mut attempted_roots = 0;
+    let startup = (|| -> Result<(), StartupFailure> {
         for (root, pinned) in identities.iter().zip(&roots) {
-            if crate::interruption::requested() {
-                return Err("attachment interrupted during startup".into());
-            }
+            check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
+            check_startup_interruption()?;
+            attempted_roots += 1;
             if !attached_roots_alive(std::slice::from_ref(pinned))? {
-                return Err(format!("PID {} exited during attachment", root.pid));
+                return Err(StartupFailure::Failed(format!(
+                    "PID {} exited during attachment",
+                    root.pid
+                )));
             }
             if !root.matches() {
-                return Err(format!("PID {} exited during attachment", root.pid));
+                return Err(StartupFailure::Failed(format!(
+                    "PID {} exited during attachment",
+                    root.pid
+                )));
             }
             let directory = output.join(format!("pid-{}", root.pid));
             fs::DirBuilder::new()
@@ -1748,42 +2211,166 @@ fn attach(
                 .create(&directory)
                 .map_err(|error| error.to_string())?;
             let measurements = directory.join("measurements");
-            let mut session =
-                crate::measurements::Session::start_with_resolved_collectors_and_parent(
-                    &project,
-                    &measurements,
-                    &options.collectors,
-                    &options.collectors,
-                    Some(&tools),
-                    None,
-                    false,
-                    true,
-                    options.collector_options,
-                )?;
+            let session = start_session(
+                &project,
+                &measurements,
+                &options.collectors,
+                &tools,
+                options.collector_options,
+                &mut || {
+                    stop_request_unix_ms = Some(attach_stop_timestamp());
+                    for session in &sessions {
+                        session.session.request_standalone_stop();
+                    }
+                },
+            );
+            let session = match session {
+                Ok(session) => session,
+                Err(error) => {
+                    let interruption = crate::measurements::take_constructor_interruption();
+                    let interrupted = interruption.is_some();
+                    let settlement = match interruption {
+                        Some(crate::measurements::ConstructorInterruption::Preflight) => {
+                            "not-started"
+                        }
+                        Some(crate::measurements::ConstructorInterruption::Settled) => "completed",
+                        None => "unconfirmed",
+                    };
+                    if stop_request_unix_ms.is_none() {
+                        stop_request_unix_ms = Some(attach_stop_timestamp());
+                        for session in &sessions {
+                            session.session.request_standalone_stop();
+                        }
+                    }
+                    let metadata = crate::measurements::write_json(
+                        &directory.join("attach-session.json"),
+                        &serde_json::json!({
+                            "schema_version": 1,
+                            "root": root,
+                            "stop_reason": if interrupted { "interrupted" } else { "error" },
+                            "stop_request_unix_ms": null,
+                            "stop_request_semantics": "not recorded during session construction failure",
+                            "error": error,
+                            "overall_startup_status": if interrupted { "interrupted" } else { "failed" },
+                            "settlement_status": settlement,
+                            "settlement_errors": [],
+                            "initial_tree_snapshot_complete": false,
+                            "unmatched_hook_return_accounting_qualified": false,
+                            "targets_signalled": false
+                        }),
+                    );
+                    constructor_failure_result = Some(serde_json::json!({
+                        "root": root,
+                        "startup_status": if interrupted { "interrupted" } else { "constructor-failed" },
+                        "settlement_status": settlement,
+                        "reports_status": "not-started",
+                        "metadata_status": if metadata.is_ok() { "published" } else { "unconfirmed" },
+                        "errors": if let Err(metadata_error) = &metadata {
+                            vec![error.clone(), format!("cannot write attach session metadata: {metadata_error}")]
+                        } else {
+                            vec![error.clone()]
+                        },
+                    }));
+                    return Err(match metadata {
+                        Ok(()) if interrupted => StartupFailure::InterruptedDetail(error),
+                        Ok(()) => StartupFailure::Failed(error),
+                        Err(metadata) => StartupFailure::Failed(format!(
+                            "{error}; cannot write attach session metadata: {metadata}"
+                        )),
+                    });
+                }
+            };
+            sessions.push(AttachSession {
+                directory,
+                measurements,
+                session,
+                startup_completed: false,
+            });
             if let Some(marker) = control.as_ref().and_then(|control| control.marker.as_ref()) {
-                session.replay_marker_descriptor =
+                sessions
+                    .last_mut()
+                    .expect("session just inserted")
+                    .session
+                    .replay_marker_descriptor =
                     Some(marker.try_clone().map_err(|error| error.to_string())?);
             }
-            session.event(LifecycleEvent::RunStarted)?;
-            session.event(LifecycleEvent::MeasurementsReady)?;
-            session.event(LifecycleEvent::AgentSpawn)?;
-            sessions.push((directory, measurements, session));
-            let session = &mut sessions.last_mut().expect("session just inserted").2;
-            crate::measurements::write_json(&session.dir.join("measurement-target.json"), root)?;
+            check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
+            for event in [
+                LifecycleEvent::RunStarted,
+                LifecycleEvent::MeasurementsReady,
+                LifecycleEvent::AgentSpawn,
+            ] {
+                sessions
+                    .last_mut()
+                    .expect("session just inserted")
+                    .session
+                    .event(event)?;
+                check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
+                check_startup_interruption()?;
+            }
+            let session_dir = &sessions.last().expect("session just inserted").session.dir;
+            crate::measurements::write_json(&session_dir.join("measurement-target.json"), root)?;
             crate::measurements::write_json(
-                &session.dir.join("live-attach.json"),
+                &session_dir.join("live-attach.json"),
                 &serde_json::json!({"schema_version":1,"root":root,"complete":false}),
             )?;
-            session.verify_apparmor_existing(root.pid)?;
-            session.event(LifecycleEvent::AgentStarted)?;
-            session.attach_existing(*root)?;
+            check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
+            check_startup_interruption()?;
+            sessions
+                .last_mut()
+                .expect("session just inserted")
+                .session
+                .verify_apparmor_existing(root.pid)?;
+            check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
+            check_startup_interruption()?;
+            sessions
+                .last_mut()
+                .expect("session just inserted")
+                .session
+                .event(LifecycleEvent::AgentStarted)?;
+            check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
+            check_startup_interruption()?;
+            // A collector may request peer stops before returning from failed startup;
+            // timestamp the attempt, not a purported capture cutoff.
+            let peer_stop_requests = sessions
+                .iter()
+                .flat_map(|session| session.session.standalone_stop_request_handles())
+                .collect();
+            let peer_observations = sessions
+                .iter()
+                .flat_map(|session| session.session.startup_observations())
+                .collect();
+            stop_request_unix_ms = Some(attach_stop_timestamp());
+            sessions
+                .last_mut()
+                .expect("session just inserted")
+                .session
+                .set_attach_peer_stop_requests(peer_stop_requests);
+            sessions
+                .last_mut()
+                .expect("session just inserted")
+                .session
+                .set_attach_peer_observations(peer_observations);
+            let session = &mut sessions.last_mut().expect("session just inserted").session;
+            if let Err(error) = session.attach_existing(*root) {
+                return Err(if session.take_startup_interrupted() {
+                    StartupFailure::InterruptedDetail(error)
+                } else {
+                    StartupFailure::Failed(error)
+                });
+            }
+            stop_request_unix_ms = None;
+            check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
+            check_startup_interruption()?;
             if !attached_roots_alive(std::slice::from_ref(pinned))? {
-                return Err(format!(
+                return Err(StartupFailure::Failed(format!(
                     "PID {} exited during collector startup; capture cannot be tied to the pinned process",
                     root.pid
-                ));
+                )));
             }
-            session.event(LifecycleEvent::AgentExecuteBegin)?;
+            begin_attach_execution(sessions.last_mut().expect("session just inserted"))?;
+            check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
+            check_startup_interruption()?;
         }
         Ok(())
     })();
@@ -1793,78 +2380,129 @@ fn attach(
             identities.len()
         );
     }
-    let mut failure = startup.err();
-    if failure.is_none()
+    let mut startup_outcome = startup;
+    if startup_outcome.is_ok()
         && let Some(control) = &control
     {
         use std::sync::atomic::Ordering;
-        let readiness = (|| -> Result<(), String> {
+        #[cfg(test)]
+        if let Some((reached, release)) =
+            SUPERVISOR_READY_PAUSE.with(|slot| slot.borrow_mut().take())
+        {
+            reached.store(true, Ordering::Release);
+            while !release.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let readiness = (|| -> Result<(), StartupFailure> {
+            check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
             if control.stopped.load(Ordering::Acquire) {
-                return Err("supervisor control closed before readiness".into());
+                return Err(StartupFailure::Interrupted);
             }
             if !attached_roots_alive(&roots)? || !control.expected.matches() {
-                return Err("supervisor exited or changed before collector readiness".into());
+                return Err(StartupFailure::Failed(
+                    "supervisor exited or changed before collector readiness".into(),
+                ));
             }
-            for (_, _, session) in &mut sessions {
-                session.check_collector_health()?;
+            check_startup_interruption()?;
+            match supervisor_ready(control, &mut std::io::stdout().lock()) {
+                Ok(()) => Ok(()),
+                Err(error) if control.stopped.load(Ordering::Acquire) => {
+                    check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
+                    Err(StartupFailure::InterruptedDetail(error))
+                }
+                Err(error) => Err(StartupFailure::Failed(error)),
             }
-            supervisor_ready(control, &mut std::io::stdout().lock())
         })();
-        failure = readiness.err();
+        startup_outcome = readiness;
     }
-    while failure.is_none()
-        && !crate::interruption::requested()
-        && !control
-            .as_ref()
-            .is_some_and(|control| control.stopped.load(std::sync::atomic::Ordering::Acquire))
-    {
-        match attached_roots_alive(&roots) {
-            Ok(false) => break,
-            Ok(true) => {}
-            Err(error) => {
-                failure = Some(error);
-                break;
-            }
+    drop(control_request);
+    let startup_status = startup_outcome
+        .as_ref()
+        .map_or_else(StartupFailure::status, |()| "completed");
+    let startup_interrupted = matches!(
+        startup_outcome,
+        Err(StartupFailure::Interrupted | StartupFailure::InterruptedDetail(_))
+    );
+    let startup_error = match startup_outcome {
+        Ok(()) => None,
+        Err(StartupFailure::Interrupted) => {
+            Some("attachment interrupted during startup".to_owned())
         }
-        for (_, _, session) in &mut sessions {
-            if let Err(error) = session.check_collector_health() {
-                failure = Some(error);
-                break;
-            }
-        }
+        Err(StartupFailure::InterruptedDetail(error)) => Some(error),
+        Err(StartupFailure::Failed(error)) => Some(error),
+    };
+    let mut failure = if startup_interrupted {
+        None
+    } else {
+        startup_error.clone()
+    };
+    let stop_reason = loop {
         if failure.is_some() {
-            break;
+            break "error";
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let interrupted = crate::interruption::requested();
-    let stop_request_unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_millis());
-    for (_, _, session) in &sessions {
-        session.request_standalone_stop();
-    }
-    let mut errors = Vec::new();
-    for (index, (directory, measurements, mut session)) in sessions.into_iter().enumerate() {
-        let stop_reason = if interrupted {
-            "interrupted"
-        } else if failure.is_some() {
-            "error"
-        } else if control
+        if startup_interrupted || crate::interruption::requested() {
+            break "interrupted";
+        }
+        if control
             .as_ref()
             .is_some_and(|control| control.stopped.load(std::sync::atomic::Ordering::Acquire))
         {
-            "controller-stop"
-        } else {
-            "last-requested-root-exited"
-        };
+            break "controller-stop";
+        }
+        match attached_roots_alive(&roots) {
+            Ok(false) => break "last-requested-root-exited",
+            Ok(true) => {}
+            Err(error) => {
+                failure = Some(error);
+                break "error";
+            }
+        }
+        if let Err(error) = check_attach_session_health(&mut sessions, &mut stop_request_unix_ms) {
+            failure = Some(match error {
+                StartupFailure::Failed(error) => error,
+                StartupFailure::Interrupted => "collector health check interrupted".into(),
+                StartupFailure::InterruptedDetail(error) => error,
+            });
+        }
+        if failure.is_some() {
+            break "error";
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let stop_request_unix_ms = stop_request_unix_ms.unwrap_or_else(attach_stop_timestamp);
+    for session in &sessions {
+        session.session.request_standalone_stop();
+    }
+    if let Some(error) = &startup_error {
+        let receipt = crate::measurements::write_json(
+            &output.join("attach-startup-failed.json"),
+            &serde_json::json!({
+                "schema_version": 1,
+                "requested_roots": identities,
+                "overall_startup_status": startup_status,
+                "error": error,
+                "constructed_session_count": sessions.len(),
+                "settlement": "see per-root attach-session.json where available"
+            }),
+        );
+        if let Err(receipt_error) = receipt {
+            failure = Some(format!(
+                "{error}; cannot write attach startup failure receipt: {receipt_error}"
+            ));
+        }
+    }
+    let mut errors = Vec::new();
+    let mut root_results = Vec::new();
+    for (index, current) in sessions.into_iter().enumerate() {
+        let AttachSession {
+            directory,
+            measurements,
+            mut session,
+            startup_completed,
+        } = current;
         let errors_before = errors.len();
-        for event in [
-            LifecycleEvent::AgentExecuteEnd,
-            LifecycleEvent::AgentExited,
-            LifecycleEvent::RunFinishing,
-        ] {
+        for &event in attach_terminal_events(startup_completed) {
             if let Err(error) = session.event(event) {
                 errors.push(error);
             }
@@ -1900,40 +2538,102 @@ fn attach(
         if let Err(error) = session.finish_standalone() {
             errors.push(error);
         }
-        for collector in &options.collectors {
-            if let Err(error) = render_report(
-                &measurements,
-                &directory,
-                collector,
-                Some(
-                    "Attached to an already-running process; activity before attachment and processes racing the initial snapshot may be missing, including later descendants of missed tasks. Unmatched hook returns are not counted in live-attach mode, so zero unmatched entries does not establish correlation integrity.",
-                ),
-            ) {
-                errors.push(format!("{collector} report: {error}"));
-            }
-        }
-        if let Err(error) = crate::measurements::write_json(
+        let report_reason = attach_report_reason(
+            failure.as_deref().or(startup_error.as_deref()),
+            errors.len() != errors_before,
+        );
+        let (reports_status, report_errors) = render_attach_reports(
+            &measurements,
+            &directory,
+            &options.collectors,
+            startup_completed,
+            &report_reason,
+        );
+        errors.extend(report_errors);
+        let settlement_status = if errors.len() == errors_before {
+            "completed"
+        } else {
+            "failed"
+        };
+        let metadata = crate::measurements::write_json(
             &directory.join("attach-session.json"),
             &serde_json::json!({
                 "schema_version": 1,
                 "root": identities[index],
                 "stop_reason": stop_reason,
                 "stop_request_unix_ms": stop_request_unix_ms,
-                "stop_request_semantics": "before asynchronous per-collector stop requests; not a capture cutoff",
-                "error": failure,
-                "settlement_status": if errors.len() == errors_before { "completed" } else { "failed" },
+                "stop_request_semantics": "no later than the first known asynchronous per-collector stop request; during attachment failures this can precede the request; not a capture cutoff",
+                "error": failure.as_deref().or(startup_error.as_deref()),
+                "settlement_status": settlement_status,
+                "reports_status": reports_status,
+                "overall_startup_status": startup_status,
+                "root_startup_completed": startup_completed,
                 "settlement_errors": &errors[errors_before..],
                 "initial_tree_snapshot_complete": false,
                 "unmatched_hook_return_accounting_qualified": false,
                 "targets_signalled": false
             }),
-        ) {
+        );
+        let metadata_status = if metadata.is_ok() {
+            "published"
+        } else {
+            "unconfirmed"
+        };
+        if let Err(error) = metadata {
             errors.push(format!("cannot write attach session metadata: {error}"));
         }
+        root_results.push(serde_json::json!({
+            "root": identities[index],
+            "startup_status": if startup_completed { "completed" } else { "failed-or-interrupted" },
+            "settlement_status": settlement_status,
+            "reports_status": reports_status,
+            "metadata_status": metadata_status,
+            "errors": &errors[errors_before..]
+        }));
     }
-    eprintln!("clog: reports written to {}", output.display());
+    let constructor_settlement_unconfirmed = constructor_failure_result
+        .as_ref()
+        .is_some_and(|result| result["settlement_status"] == "unconfirmed");
+    if let Some(result) = constructor_failure_result {
+        root_results.push(result);
+    }
+    if root_results.len() < attempted_roots {
+        root_results.push(serde_json::json!({
+            "root": identities[root_results.len()],
+            "startup_status": "failed-or-interrupted-before-construction",
+            "settlement_status": "not-started",
+            "reports_status": "not-started",
+            "metadata_status": "not-published",
+            "errors": startup_error.as_ref().map_or_else(Vec::new, |error| vec![error.clone()]),
+        }));
+    }
+    for root in identities.iter().skip(root_results.len()) {
+        root_results.push(serde_json::json!({
+            "root": root,
+            "startup_status": "not-attempted",
+            "settlement_status": "not-started",
+            "reports_status": "not-started",
+            "metadata_status": "not-published",
+            "errors": [],
+        }));
+    }
     if let Some(error) = failure {
         errors.push(error);
+    }
+    if let Err(error) = crate::measurements::write_json(
+        &output.join("attach-summary.json"),
+        &serde_json::json!({
+            "schema_version": 1,
+            "overall_startup_status": startup_status,
+            "startup_error": startup_error,
+            "stop_reason": stop_reason,
+            "settlement_status": if !errors.is_empty() { "failed" } else if constructor_settlement_unconfirmed { "unconfirmed" } else { "completed" },
+            "requested_roots": identities,
+            "roots": root_results,
+            "errors": errors,
+        }),
+    ) {
+        errors.push(format!("cannot write attach summary: {error}"));
     }
     if !errors.is_empty() {
         return Err(format!(
@@ -1942,7 +2642,34 @@ fn attach(
             output.display()
         ));
     }
-    Ok(if interrupted { 130 } else { 0 })
+    if startup_interrupted {
+        eprintln!(
+            "clog: attachment interrupted; evidence retained in {}",
+            output.display()
+        );
+    } else {
+        eprintln!("clog: reports written to {}", output.display());
+    }
+    Ok(if stop_reason == "interrupted" { 130 } else { 0 })
+}
+
+#[cfg(target_os = "linux")]
+fn attach_stop_timestamp() -> Option<u128> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis())
+}
+
+fn attach_report_reason(failure: Option<&str>, settlement_failed: bool) -> String {
+    let mut reason = "Attached to an already-running process; activity before attachment and processes racing the initial snapshot may be missing, including later descendants of missed tasks. Unmatched hook returns are not counted in live-attach mode, so zero unmatched entries does not establish correlation integrity.".to_owned();
+    if let Some(failure) = failure {
+        reason.push_str(&format!(" Collection failed: {failure}"));
+    }
+    if settlement_failed {
+        reason.push_str(" Collector settlement failed; see attach-session.json for details.");
+    }
+    reason
 }
 
 fn visit_events(
@@ -2134,19 +2861,72 @@ fn anonymous_report_scratch(path: PathBuf) -> Result<fs::File, String> {
     Ok(file)
 }
 
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 fn publish_report(mut report: impl Read, destination: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let name = destination
+        .file_name()
+        .ok_or("report destination has no filename")?;
+    let mut pending_name = OsString::from(".");
+    pending_name.push(name);
+    pending_name.push(".pending");
+    let pending = destination.with_file_name(pending_name);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(destination)
-        .map_err(|error| format!("cannot create report {}: {error}", destination.display()))?;
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&pending)
+        .map_err(|error| {
+            format!(
+                "cannot create pending report {}: {error}",
+                pending.display()
+            )
+        })?;
     std::io::copy(&mut report, &mut file).map_err(|error| {
         format!(
-            "cannot write report {}; partial output may remain: {error}",
-            destination.display()
+            "cannot write report; incomplete output retained at {}: {error}",
+            pending.display()
         )
     })?;
+    file.flush()
+        .map_err(|error| format!("cannot flush pending report {}: {error}", pending.display()))?;
+    let pinned = file.metadata().map_err(|error| error.to_string())?;
+    let current = fs::symlink_metadata(&pending).map_err(|error| error.to_string())?;
+    if !current.is_file() || (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+        return Err("pending report was replaced; report not published".into());
+    }
+    let source = std::ffi::CString::new(pending.as_os_str().as_bytes())
+        .map_err(|error| error.to_string())?;
+    let target = std::ffi::CString::new(destination.as_os_str().as_bytes())
+        .map_err(|error| error.to_string())?;
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result != 0 {
+        return Err(format!(
+            "cannot publish report {}; pending output retained at {}: {}",
+            destination.display(),
+            pending.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn publish_report(_: impl Read, _: &Path) -> Result<(), String> {
+    Err("standalone reports require Linux".into())
 }
 
 fn render_report(
@@ -2310,6 +3090,8 @@ fn render_report_with_limits(
         crate::compare::escape(collector)
     )
     .map_err(|error| error.to_string())?;
+    write!(file, "<p>This report covers only this collector; check the command status and companion reports for overall completion.</p>")
+        .map_err(|error| error.to_string())?;
     if let Some(reason) = incomplete_reason {
         write!(
             file,
@@ -2448,6 +3230,7 @@ fn render_report_with_limits(
                         .map_err(|error| error.to_string())?;
                     }
                     write!(next, "</p><p>Captured events only; see the index for coverage and qualifications. Pages in a pending directory may be incomplete.</p>").map_err(|error| error.to_string())?;
+                    write!(next, "<p>This page covers only this collector; check the command status and companion reports for overall completion.</p>").map_err(|error| error.to_string())?;
                     if let Some(reason) = incomplete_reason {
                         write!(
                             next,
@@ -2512,6 +3295,2033 @@ fn render_report_with_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    struct AttachTarget(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl AttachTarget {
+        fn spawn() -> Self {
+            Self(
+                std::process::Command::new("/bin/sleep")
+                    .arg("30")
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+
+        fn assert_alive(&mut self) {
+            assert!(
+                self.0.try_wait().unwrap().is_none(),
+                "target exited during attach"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for AttachTarget {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attach_fixture_options(output: &Path) -> Options {
+        Options {
+            project: output.to_path_buf(),
+            project_explicit: true,
+            output: output.to_path_buf(),
+            collectors: vec!["landlock".into()],
+            command: Vec::new(),
+            collector_options: crate::collectors::StandaloneOptions::default(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_attach_fixture(
+        output: &Path,
+        targets: &[AttachTarget],
+        factory: &mut AttachSessionFactory<'_>,
+    ) -> Result<u8, String> {
+        let roots = targets
+            .iter()
+            .map(|target| AttachedRoot::open(target.0.id()).unwrap())
+            .collect::<Vec<_>>();
+        let identities = roots.iter().map(|root| root.identity).collect();
+        attach_selected(
+            attach_fixture_options(output),
+            roots,
+            identities,
+            None,
+            output.to_path_buf(),
+            output.to_path_buf(),
+            output.to_path_buf(),
+            factory,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attach_fixture_summary(output: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(output.join("attach-summary.json")).unwrap()).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    struct StartupFixture;
+
+    #[cfg(target_os = "linux")]
+    impl crate::collectors::CollectorAdapter for StartupFixture {
+        fn id(&self) -> &'static str {
+            "landlock"
+        }
+
+        fn must_run_during_execution(&self, _: &str) -> bool {
+            true
+        }
+
+        fn producer_policy(&self, _: &str) -> crate::measurements::ProducerPolicy {
+            crate::measurements::ProducerPolicy {
+                stream_bytes: 1024 * 1024,
+                graceful: Some(std::time::Duration::from_secs(1)),
+            }
+        }
+
+        fn retain_raw_on_success(&self) -> bool {
+            true
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_startup_settles_gate_and_collector_and_marks_evidence_incomplete() {
+        use crate::collectors::LifecycleEvent;
+        use crate::measurements::{Collector, Session};
+
+        static FIXTURE: StartupFixture = StartupFixture;
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-failed-startup-")
+                .unwrap();
+        let measurements = output.join("measurements");
+        let marker = output.join("command-ran");
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/touch");
+        launch.arg(marker.as_os_str());
+        let (mut command, route) = launch.native(Some(&binary));
+        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        gate.start_measured_principal().unwrap();
+        let mut session = Session::start_with_collectors(&measurements, &[], None).unwrap();
+        session.event(LifecycleEvent::RunStarted).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&measurements.join("landlock.stdout")).unwrap(),
+            crate::evidence::Capture::create(&measurements.join("landlock.stderr")).unwrap(),
+        ];
+        session
+            .collectors
+            .push(Collector::fixture("landlock", &FIXTURE, captures));
+        let error = finish_failed_startup(
+            session,
+            &mut gate,
+            &output,
+            StartupFailure::Failed("fixture authorization denied".into()),
+        )
+        .unwrap_err();
+        assert!(error.contains("fixture authorization denied"), "{error}");
+        assert!(error.contains("evidence retained"), "{error}");
+        assert!(!marker.exists());
+        let incomplete: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("execution-incomplete.json")).unwrap())
+                .unwrap();
+        assert_eq!(incomplete["complete"], false);
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(measurements.join("landlock.json")).unwrap()).unwrap();
+        assert_eq!(
+            receipt["final_lifecycle"]["collector_guardian_cleanup_confirmed"],
+            true
+        );
+        assert_eq!(
+            receipt["final_lifecycle"]["producer_capture_complete"],
+            true
+        );
+        assert!(measurements.join("landlock.stdout").is_file());
+        drop(gate);
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_startup_preserves_ambiguous_guardian_failure_and_evidence() {
+        use crate::collectors::LifecycleEvent;
+        use crate::measurements::Session;
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-interrupted-startup-")
+                .unwrap();
+        let marker = output.join("command-ran");
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/touch");
+        launch.arg(marker.as_os_str());
+        let (mut command, route) = launch.native(Some(&binary));
+        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        assert_eq!(gate.start_measured_principal_when(|| false).unwrap(), None);
+        let mut session =
+            Session::start_with_collectors(&output.join("measurements"), &[], None).unwrap();
+        session.event(LifecycleEvent::RunStarted).unwrap();
+        let error = finish_failed_startup(session, &mut gate, &output, StartupFailure::Interrupted)
+            .unwrap_err();
+        assert!(error.contains("guardian failure"), "{error}");
+        assert!(!marker.exists());
+        let evidence: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("execution-incomplete.json")).unwrap())
+                .unwrap();
+        assert!(
+            evidence["reason"]
+                .as_str()
+                .unwrap()
+                .contains("cleanup confirmed")
+        );
+        drop(gate);
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_startup_marker_includes_collector_settlement_failure() {
+        use crate::collectors::LifecycleEvent;
+        use crate::measurements::Session;
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-settlement-failure-")
+                .unwrap();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let launch = crate::launch::ProcessLaunch::new("/bin/true");
+        let (mut command, route) = launch.native(Some(&binary));
+        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        assert_eq!(gate.start_measured_principal_when(|| false).unwrap(), None);
+        let mut session =
+            Session::start_with_collectors(&output.join("measurements"), &[], None).unwrap();
+        session.event(LifecycleEvent::RunStarted).unwrap();
+        session.test_event_failure = Some(LifecycleEvent::RunFailed);
+        let error = finish_failed_startup(session, &mut gate, &output, StartupFailure::Interrupted)
+            .unwrap_err();
+        assert!(error.contains("fixture collector event failure"), "{error}");
+        let evidence: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("execution-incomplete.json")).unwrap())
+                .unwrap();
+        let reason = evidence["reason"].as_str().unwrap();
+        assert!(reason.contains("process cleanup confirmed"), "{reason}");
+        assert!(reason.contains("collector settlement failed"), "{reason}");
+        assert!(
+            reason.contains("fixture collector event failure"),
+            "{reason}"
+        );
+        drop(gate);
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_startup_does_not_hide_guardian_failure() {
+        use crate::collectors::LifecycleEvent;
+        use crate::measurements::Session;
+        use std::os::unix::fs::PermissionsExt;
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-guardian-failure-")
+                .unwrap();
+        let launcher = output.join("launcher.py");
+        crate::write_test_file(&output, &launcher, "#!/usr/bin/python3\nimport os,signal,socket,struct\nr=socket.socket(fileno=int(os.environ['ASB_GATE_RECEIPT_FD']))\nc=socket.socket(fileno=int(os.environ['ASB_GATE_CONTROL_FD']))\nsignal.signal(signal.SIGTERM,lambda *_:None)\nr.sendall(b'ASBGATE2'+bytes([1,0,2,0])+struct.pack('<I',os.getpid()))\nc.sendall(b'ASBCTRL1'+bytes([1,0,0,0])+struct.pack('<I',os.getpid()))\nos.kill(os.getpid(),signal.SIGSTOP)\nr.sendall(b'ASBGATE2'+bytes([2,0,1,0])+struct.pack('<I',os.getpid()))\nos._exit(0)\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let launch = crate::launch::ProcessLaunch::new("/bin/true");
+        let (mut command, route) = launch.native(Some(&launcher));
+        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        assert_eq!(gate.start_measured_principal_when(|| false).unwrap(), None);
+        let mut session =
+            Session::start_with_collectors(&output.join("measurements"), &[], None).unwrap();
+        session.event(LifecycleEvent::RunStarted).unwrap();
+        let error = finish_failed_startup(session, &mut gate, &output, StartupFailure::Interrupted)
+            .unwrap_err();
+        assert!(error.contains("guardian failure"), "{error}");
+        let evidence: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("execution-incomplete.json")).unwrap())
+                .unwrap();
+        assert!(
+            evidence["reason"]
+                .as_str()
+                .unwrap()
+                .contains("guardian failure")
+        );
+        drop(gate);
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_startup_preserves_and_reports_an_unwritable_incomplete_marker() {
+        use crate::collectors::LifecycleEvent;
+        use crate::measurements::Session;
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "clog-failed-startup-marker-",
+        )
+        .unwrap();
+        let marker = output.join("execution-incomplete.json");
+        fs::write(&marker, "existing evidence").unwrap();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let launch = crate::launch::ProcessLaunch::new("/bin/true");
+        let (mut command, route) = launch.native(Some(&binary));
+        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        gate.start_measured_principal().unwrap();
+        let mut session =
+            Session::start_with_collectors(&output.join("measurements"), &[], None).unwrap();
+        session.event(LifecycleEvent::RunStarted).unwrap();
+        let error = finish_failed_startup(session, &mut gate, &output, StartupFailure::Interrupted)
+            .unwrap_err();
+        assert!(error.contains("cannot write incomplete execution marker"));
+        assert_eq!(fs::read_to_string(marker).unwrap(), "existing evidence");
+        drop(gate);
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn before_gate_failure_and_interruption_preserve_incomplete_evidence() {
+        use crate::collectors::LifecycleEvent;
+        use crate::measurements::Session;
+
+        for interrupted in [false, true] {
+            let output =
+                crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-before-gate-")
+                    .unwrap();
+            let mut session =
+                Session::start_with_collectors(&output.join("measurements"), &[], None).unwrap();
+            session.event(LifecycleEvent::RunStarted).unwrap();
+            let result = finish_before_gate(
+                session,
+                &output,
+                if interrupted {
+                    StartupFailure::Interrupted
+                } else {
+                    StartupFailure::Failed("fixture failure".into())
+                },
+            );
+            assert_eq!(result.is_ok(), interrupted);
+            if interrupted {
+                assert_eq!(result.unwrap(), 130);
+            }
+            let marker: serde_json::Value = serde_json::from_slice(
+                &fs::read(output.join("execution-incomplete.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(marker["complete"], false);
+            assert!(marker["reason"].as_str().unwrap().contains(if interrupted {
+                "startup interrupted"
+            } else {
+                "fixture failure"
+            }));
+            let lifecycle: serde_json::Value = serde_json::from_slice(
+                &fs::read(output.join("measurements/lifecycle.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                lifecycle
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| { entry["event"]["kind"] == "run_failed" })
+            );
+            fs::remove_dir_all(output).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_interrupt_does_not_hide_an_unrelated_startup_failure() {
+        use crate::collectors::LifecycleEvent;
+        use crate::measurements::Session;
+
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-startup-failure-")
+                .unwrap();
+        let mut session =
+            Session::start_with_collectors(&output.join("measurements"), &[], None).unwrap();
+        session.event(LifecycleEvent::RunStarted).unwrap();
+        crate::interruption::request_for_test();
+        let result = finish_before_gate(
+            session,
+            &output,
+            StartupFailure::Failed("collector authorization denied".into()),
+        );
+        crate::interruption::clear_for_test();
+        let error = result.unwrap_err();
+        assert!(error.contains("collector authorization denied"), "{error}");
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn attach_report_qualification_includes_collection_and_settlement_failures() {
+        let reason = attach_report_reason(Some("fixture authorization denied"), true);
+        assert!(reason.contains("Collection failed: fixture authorization denied"));
+        assert!(reason.contains("Collector settlement failed"));
+        assert!(reason.contains("initial snapshot"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_startup_status_and_stop_reason_preserve_the_actual_outcome() {
+        assert_eq!(StartupFailure::Interrupted.status(), "interrupted");
+        assert_eq!(
+            StartupFailure::InterruptedDetail("raw retained".into()).status(),
+            "interrupted"
+        );
+        assert_eq!(StartupFailure::Failed("denied".into()).status(), "failed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_orchestration_partial_second_root_keeps_targets_and_receipts() {
+        use crate::collectors::LifecycleEvent;
+        use crate::measurements::Session;
+
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-attach-partial-")
+                .unwrap();
+        let mut targets = [
+            AttachTarget::spawn(),
+            AttachTarget::spawn(),
+            AttachTarget::spawn(),
+        ];
+        let mut starts = 0;
+        let error = run_attach_fixture(&output, &targets, &mut |_, measurements, _, _, _, _| {
+            let mut session = Session::start_with_collectors(measurements, &[], None)?;
+            starts += 1;
+            if starts == 2 {
+                session.test_event_failure = Some(LifecycleEvent::AgentExecuteBegin);
+            }
+            Ok(session)
+        })
+        .unwrap_err();
+        assert!(error.contains("AgentExecuteBegin"), "{error}");
+        for target in &mut targets {
+            target.assert_alive();
+        }
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["overall_startup_status"], "failed");
+        assert_eq!(summary["stop_reason"], "error");
+        assert_eq!(summary["roots"].as_array().unwrap().len(), 3);
+        assert_eq!(summary["roots"][0]["startup_status"], "completed");
+        assert_eq!(
+            summary["roots"][1]["startup_status"],
+            "failed-or-interrupted"
+        );
+        assert_eq!(summary["roots"][2]["startup_status"], "not-attempted");
+        let second = output.join(format!("pid-{}", targets[1].0.id()));
+        let lifecycle: serde_json::Value =
+            serde_json::from_slice(&fs::read(second.join("measurements/lifecycle.json")).unwrap())
+                .unwrap();
+        assert!(
+            lifecycle
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["event"]["kind"] == "run_failed")
+        );
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(second.join("attach-session.json")).unwrap()).unwrap();
+        assert_eq!(receipt["root_startup_completed"], false);
+        assert_eq!(receipt["overall_startup_status"], "failed");
+        assert!(output.join("attach-startup-failed.json").exists());
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_health_failure_identifies_owner_and_does_not_blame_next_root() {
+        use crate::collectors::{CollectorAdapter, LifecycleEvent};
+        use crate::measurements::Session;
+
+        struct FailAfterBegin;
+        impl CollectorAdapter for FailAfterBegin {
+            fn id(&self) -> &'static str {
+                "fixture-attach-health"
+            }
+            fn lifecycle_event(
+                &self,
+                session: &mut Session,
+                event: LifecycleEvent,
+            ) -> Result<(), String> {
+                if event == LifecycleEvent::AgentExecuteBegin {
+                    session.test_health_failure = true;
+                }
+                Ok(())
+            }
+        }
+        static FAIL: FailAfterBegin = FailAfterBegin;
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-attach-health-")
+                .unwrap();
+        let mut targets = [AttachTarget::spawn(), AttachTarget::spawn()];
+        let error = run_attach_fixture(&output, &targets, &mut |_, measurements, _, _, _, _| {
+            let mut session = Session::start_with_collectors(measurements, &[], None)?;
+            session.add_test_adapter(&FAIL);
+            Ok(session)
+        })
+        .unwrap_err();
+        let owner = format!("pid-{}", targets[0].0.id());
+        assert!(
+            error.contains(&owner) && error.contains("fixture collector health failure"),
+            "{error}"
+        );
+        for target in &mut targets {
+            target.assert_alive();
+        }
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["roots"][0]["startup_status"], "completed");
+        assert_eq!(summary["roots"][1]["startup_status"], "not-attempted");
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_health_failure_stops_peers_before_blocked_receipt() {
+        use crate::measurements::{Collector, Session};
+        use std::sync::atomic::Ordering;
+
+        static FIXTURE: StartupFixture = StartupFixture;
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-health-receipt-")
+                .unwrap();
+        let mut targets = [AttachTarget::spawn(), AttachTarget::spawn()];
+        let mut sessions = Vec::new();
+        let mut handles = Vec::new();
+        for target in &targets {
+            let directory = output.join(format!("pid-{}", target.0.id()));
+            fs::create_dir(&directory).unwrap();
+            let measurements = directory.join("measurements");
+            let mut session = Session::start_with_collectors(&measurements, &[], None).unwrap();
+            let captures = [
+                crate::evidence::Capture::create(&measurements.join("landlock.stdout")).unwrap(),
+                crate::evidence::Capture::create(&measurements.join("landlock.stderr")).unwrap(),
+            ];
+            let collector = Collector::fixture("landlock", &FIXTURE, captures);
+            handles.push(collector.producer.stop_request_handle().unwrap());
+            session.collectors.push(collector);
+            sessions.push(AttachSession {
+                directory,
+                measurements,
+                session,
+                startup_completed: true,
+            });
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        sessions[1].session.test_health_failure = true;
+        sessions[1].session.test_before_health_receipt = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        }));
+        let observer = std::thread::spawn(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let stopped = handles.iter().all(|handle| handle.load(Ordering::Acquire));
+            release_tx.send(()).unwrap();
+            stopped
+        });
+        let mut timestamp = None;
+        let error = match check_attach_session_health(&mut sessions, &mut timestamp) {
+            Err(StartupFailure::Failed(error)) => error,
+            _ => panic!("expected health failure"),
+        };
+        assert!(observer.join().unwrap());
+        assert!(timestamp.is_some());
+        assert!(
+            error.contains(&format!("pid-{}", targets[1].0.id())),
+            "{error}"
+        );
+        for session in sessions {
+            session.session.finish_standalone().unwrap();
+        }
+        for target in &mut targets {
+            target.assert_alive();
+        }
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_health_failure_cancels_workload_without_publishing_receipt() {
+        use crate::measurements::Session;
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-run-health-").unwrap();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let mut launch = crate::launch::ProcessLaunch::new("/bin/sleep");
+        launch.arg("30");
+        let (mut command, route) = launch.native(Some(&binary));
+        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        let pid = gate.start_measured_principal().unwrap();
+        assert!(gate.resume_measured_principal_when(pid, || true).unwrap());
+        let mut session =
+            Session::start_with_collectors(&output.join("measurements"), &[], None).unwrap();
+        session.test_health_failure = true;
+        session.test_before_health_receipt = Some(Box::new(move || {
+            panic!("run health check must not publish before workload settlement");
+        }));
+        let (health, cancellation) = check_run_collector_health(&mut session, &mut gate);
+        assert!(
+            health
+                .unwrap_err()
+                .contains("fixture collector health failure")
+        );
+        assert!(cancellation.unwrap().is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::measurements::ProcessIdentity::read(pid).is_some()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(crate::measurements::ProcessIdentity::read(pid).is_none());
+        gate.stop().unwrap();
+        drop(gate);
+        session.finish_standalone().unwrap();
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_cancels_on_real_capture_failure_before_collector_cleanup() {
+        use crate::measurements::{Collector, Session};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static FIXTURE: StartupFixture = StartupFixture;
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-run-early-failure-")
+                .unwrap();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let mut launch = crate::launch::ProcessLaunch::new("/bin/sleep");
+        launch.arg("30");
+        let (mut command, route) = launch.native(Some(&binary));
+        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        let pid = gate.start_measured_principal().unwrap();
+        assert!(gate.resume_measured_principal_when(pid, || true).unwrap());
+        let measurements = output.join("measurements");
+        let mut session = Session::start_with_collectors(&measurements, &[], None).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&measurements.join("landlock.stdout")).unwrap(),
+            crate::evidence::Capture::create(&measurements.join("landlock.stderr")).unwrap(),
+        ];
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        crate::measurements::inject_early_capture_failure(reached.clone(), release.clone());
+        let mut producer = crate::launch::ProcessLaunch::new("python3");
+        producer
+            .arg("-I")
+            .arg("-S")
+            .arg("-u")
+            .arg("-c")
+            .arg("print('data', flush=True); import time; time.sleep(30)");
+        let (command, route) = crate::measurements::producer_command(&mut producer).unwrap();
+        session
+            .collectors
+            .push(Collector::spawn("landlock", &FIXTURE, command, route, captures).unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !reached.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(reached.load(Ordering::Acquire));
+        assert!(matches!(
+            session.collectors[0].producer.startup_poll(),
+            Err(error) if error.contains("cleanup remains pending")
+        ));
+        let (health, cancellation) = check_run_collector_health(&mut session, &mut gate);
+        assert!(
+            health
+                .unwrap_err()
+                .contains("collector cleanup remains pending")
+        );
+        assert!(cancellation.unwrap().is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::measurements::ProcessIdentity::read(pid).is_some()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            crate::measurements::ProcessIdentity::read(pid).is_none(),
+            "workload survived real capture failure"
+        );
+        release.store(true, Ordering::Release);
+        gate.stop().unwrap();
+        drop(gate);
+        assert!(session.finish_standalone().is_err());
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_health_publishes_real_early_failure_before_collector_cleanup() {
+        use crate::measurements::{Collector, Session};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static FIXTURE: StartupFixture = StartupFixture;
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-attach-early-failure-")
+                .unwrap();
+        let measurements = output.join("measurements");
+        let mut session = Session::start_with_collectors(&measurements, &[], None).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&measurements.join("landlock.stdout")).unwrap(),
+            crate::evidence::Capture::create(&measurements.join("landlock.stderr")).unwrap(),
+        ];
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        crate::measurements::inject_early_capture_failure(reached.clone(), release.clone());
+        let mut launch = crate::launch::ProcessLaunch::new("python3");
+        launch
+            .arg("-I")
+            .arg("-S")
+            .arg("-u")
+            .arg("-c")
+            .arg("print('data', flush=True); import time; time.sleep(30)");
+        let (command, route) = crate::measurements::producer_command(&mut launch).unwrap();
+        session
+            .collectors
+            .push(Collector::spawn("landlock", &FIXTURE, command, route, captures).unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !reached.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(reached.load(Ordering::Acquire));
+        let mut stopped = false;
+        let error = session
+            .check_collector_health_before_failure(&mut || stopped = true)
+            .unwrap_err();
+        assert!(stopped);
+        assert!(error.contains("cleanup remains pending"));
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(measurements.join("collector-failure.json")).unwrap())
+                .unwrap();
+        assert_eq!(receipt["collector"], "landlock");
+        assert_eq!(receipt["cleanup"], "pending");
+        assert_eq!(receipt["raw_captures_retained"], true);
+        release.store(true, Ordering::Release);
+        assert!(session.finish_standalone().is_err());
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_orchestration_constructor_failure_requests_stop_before_cleanup() {
+        use crate::measurements::{Collector, Session};
+        use std::sync::atomic::Ordering;
+
+        static FIXTURE: StartupFixture = StartupFixture;
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-attach-constructor-")
+                .unwrap();
+        let mut targets = [
+            AttachTarget::spawn(),
+            AttachTarget::spawn(),
+            AttachTarget::spawn(),
+        ];
+        let mut handle: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
+        let mut starts = 0;
+        let error = run_attach_fixture(
+            &output,
+            &targets,
+            &mut |_, measurements, _, _, _, before_cleanup| {
+                starts += 1;
+                if starts == 2 {
+                    before_cleanup();
+                    assert!(
+                        handle.as_ref().unwrap().load(Ordering::Acquire),
+                        "earlier producer was not asked to stop before constructor cleanup"
+                    );
+                    return Err("fixture constructor denied".into());
+                }
+                let mut session = Session::start_with_collectors(measurements, &[], None)?;
+                let captures = [
+                    crate::evidence::Capture::create(&measurements.join("landlock.stdout"))?,
+                    crate::evidence::Capture::create(&measurements.join("landlock.stderr"))?,
+                ];
+                let collector = Collector::fixture("landlock", &FIXTURE, captures);
+                handle = collector.producer.stop_request_handle();
+                session.collectors.push(collector);
+                Ok(session)
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("fixture constructor denied"), "{error}");
+        for target in &mut targets {
+            target.assert_alive();
+        }
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["roots"][1]["startup_status"], "constructor-failed");
+        assert_eq!(summary["roots"][1]["settlement_status"], "unconfirmed");
+        assert_eq!(summary["roots"][2]["startup_status"], "not-attempted");
+        let first = output.join(format!("pid-{}", targets[0].0.id()));
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(first.join("attach-session.json")).unwrap()).unwrap();
+        assert!(receipt["stop_request_unix_ms"].is_number());
+        assert_eq!(receipt["stop_reason"], "error");
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_later_constructor_preflight_interruption_reports_not_started() {
+        use crate::collectors::{CollectorAdapter, PreflightContext};
+        use crate::measurements::Session;
+
+        struct InterruptPreflight;
+        impl CollectorAdapter for InterruptPreflight {
+            fn id(&self) -> &'static str {
+                "fixture-preflight-interrupt"
+            }
+            fn preflight(&self, _: &mut PreflightContext<'_>) -> Result<(), String> {
+                crate::interruption::request_for_test();
+                Ok(())
+            }
+        }
+        static INTERRUPT: InterruptPreflight = InterruptPreflight;
+        let output = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "clog-attach-preflight-interrupt-",
+        )
+        .unwrap();
+        let mut targets = [AttachTarget::spawn(), AttachTarget::spawn()];
+        let mut starts = 0;
+        let roots = targets
+            .iter()
+            .map(|target| AttachedRoot::open(target.0.id()).unwrap())
+            .collect::<Vec<_>>();
+        let identities = roots.iter().map(|root| root.identity).collect();
+        let mut options = attach_fixture_options(&output);
+        options.collectors.clear();
+        let result = attach_selected(
+            options,
+            roots,
+            identities,
+            None,
+            output.clone(),
+            output.clone(),
+            output.clone(),
+            &mut |_, measurements, _, _, _, _| {
+                starts += 1;
+                if starts == 2 {
+                    Session::start_with_test_preflight_adapter(measurements, &INTERRUPT)
+                } else {
+                    Session::start_with_collectors(measurements, &[], None)
+                }
+            },
+        );
+        crate::interruption::clear_for_test();
+        assert_eq!(result.unwrap(), 130);
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["overall_startup_status"], "interrupted");
+        assert_eq!(summary["settlement_status"], "completed");
+        assert_eq!(summary["roots"][1]["settlement_status"], "not-started");
+        for target in &mut targets {
+            target.assert_alive();
+        }
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_later_constructor_interruption_reports_confirmed_settlement() {
+        use crate::collectors::CollectorAdapter;
+        use crate::measurements::{Collector, Session};
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        struct OwnedFixture;
+        impl CollectorAdapter for OwnedFixture {
+            fn id(&self) -> &'static str {
+                "constructor-owned-fixture"
+            }
+            fn producer_policy(&self, _: &str) -> crate::measurements::ProducerPolicy {
+                crate::measurements::ProducerPolicy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(std::time::Duration::from_secs(5)),
+                }
+            }
+        }
+        static OWNED: OwnedFixture = OwnedFixture;
+        struct InterruptDuringStart;
+        impl CollectorAdapter for InterruptDuringStart {
+            fn id(&self) -> &'static str {
+                "fixture-constructor-interrupt"
+            }
+            fn start(&self, session: &mut Session) -> Result<(), String> {
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("owned.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("owned.stderr"))?,
+                ];
+                session.collectors.push(Collector::fixture(
+                    "constructor-owned-fixture",
+                    &OWNED,
+                    captures,
+                ));
+                session.mark_startup_interrupted();
+                Err("fixture interrupted during construction".into())
+            }
+        }
+        static INTERRUPT: InterruptDuringStart = InterruptDuringStart;
+        let output = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "clog-attach-settled-interrupt-",
+        )
+        .unwrap();
+        let mut targets = [AttachTarget::spawn(), AttachTarget::spawn()];
+        let roots = targets
+            .iter()
+            .map(|target| AttachedRoot::open(target.0.id()).unwrap())
+            .collect::<Vec<_>>();
+        let identities = roots.iter().map(|root| root.identity).collect();
+        let mut options = attach_fixture_options(&output);
+        options.collectors.clear();
+        let mut starts = 0;
+        let result = attach_selected(
+            options,
+            roots,
+            identities,
+            None,
+            output.clone(),
+            output.clone(),
+            output.clone(),
+            &mut |_, measurements, _, _, _, _| {
+                starts += 1;
+                if starts == 2 {
+                    Session::start_with_test_preflight_adapter(measurements, &INTERRUPT)
+                } else {
+                    Session::start_with_collectors(measurements, &[], None)
+                }
+            },
+        );
+        assert_eq!(result.unwrap(), 130);
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["overall_startup_status"], "interrupted");
+        assert_eq!(summary["settlement_status"], "completed");
+        assert_eq!(summary["roots"][1]["settlement_status"], "completed");
+        let measurement = output.join(format!(
+            "pid-{}/measurements/constructor-owned-fixture.json",
+            targets[1].0.id()
+        ));
+        assert!(measurement.exists());
+        for target in &mut targets {
+            target.assert_alive();
+        }
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_orchestration_collector_failure_stops_peers_before_blocked_cleanup() {
+        use crate::collectors::CollectorAdapter;
+        use crate::measurements::{Collector, Session};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+
+        struct First {
+            handles: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
+        }
+        impl CollectorAdapter for First {
+            fn id(&self) -> &'static str {
+                "landlock"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn retain_raw_on_success(&self) -> bool {
+                true
+            }
+            fn attach_pid(&self, session: &mut Session, _: u32) -> Result<(), String> {
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("landlock.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("landlock.stderr"))?,
+                ];
+                static ADAPTER: StartupFixture = StartupFixture;
+                let collector = Collector::fixture("landlock", &ADAPTER, captures);
+                self.handles
+                    .lock()
+                    .unwrap()
+                    .push(collector.producer.stop_request_handle().unwrap());
+                session.collectors.push(collector);
+                Ok(())
+            }
+        }
+        struct Denied;
+        impl CollectorAdapter for Denied {
+            fn id(&self) -> &'static str {
+                "fixture-attach-denied"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn attach_pid(&self, session: &mut Session, _: u32) -> Result<(), String> {
+                static ADAPTER: StartupFixture = StartupFixture;
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("denied.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("denied.stderr"))?,
+                ];
+                let collector = Collector::fixture("fixture-denied", &ADAPTER, captures);
+                Err(session.collector_startup_failure(collector, "fixture readiness denied".into()))
+            }
+        }
+        static DENIED: Denied = Denied;
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-attach-peer-stop-")
+                .unwrap();
+        let mut targets = [AttachTarget::spawn(), AttachTarget::spawn()];
+        let handles = Arc::new(Mutex::new(Vec::new()));
+        let first = Box::leak(Box::new(First {
+            handles: handles.clone(),
+        }));
+        let mut starts = 0;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let observer_handles = handles.clone();
+        let observer = std::thread::spawn(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let handles = observer_handles.lock().unwrap();
+            let observed =
+                handles.len() == 2 && handles.iter().all(|handle| handle.load(Ordering::Acquire));
+            release_tx.send(()).unwrap();
+            observed
+        });
+        let mut entered_tx = Some(entered_tx);
+        let mut release_rx = Some(release_rx);
+        let error = run_attach_fixture(&output, &targets, &mut |_, measurements, _, _, _, _| {
+            starts += 1;
+            let mut session = Session::start_with_collectors(measurements, &[], None)?;
+            session.add_test_adapter(&*first);
+            if starts == 2 {
+                session.add_test_adapter(&DENIED);
+                let entered_tx = entered_tx.take().unwrap();
+                let release_rx = release_rx.take().unwrap();
+                session.test_before_startup_cleanup = Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                }));
+            }
+            Ok(session)
+        })
+        .unwrap_err();
+        assert!(
+            observer.join().unwrap(),
+            "peer producers were not stopped before failed producer cleanup"
+        );
+        assert!(error.contains("fixture readiness denied"), "{error}");
+        for target in &mut targets {
+            target.assert_alive();
+        }
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["overall_startup_status"], "failed");
+        assert_eq!(summary["roots"][0]["startup_status"], "completed");
+        assert_eq!(
+            summary["roots"][1]["startup_status"],
+            "failed-or-interrupted"
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &fs::read(output.join(format!("pid-{}/attach-session.json", targets[0].0.id())))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(receipt["stop_request_unix_ms"].is_number());
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_later_readiness_observes_earlier_root_capture_failure() {
+        use crate::collectors::CollectorAdapter;
+        use crate::measurements::{Collector, Session};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct First {
+            failure: Arc<Mutex<Option<crate::measurements::StartupObservation>>>,
+            fail_now: Arc<AtomicBool>,
+        }
+        impl CollectorAdapter for First {
+            fn id(&self) -> &'static str {
+                "landlock"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn attach_pid(&self, session: &mut Session, _: u32) -> Result<(), String> {
+                static ADAPTER: StartupFixture = StartupFixture;
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("landlock.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("landlock.stderr"))?,
+                ];
+                let collector = Collector::fixture("landlock", &ADAPTER, captures);
+                if self.failure.lock().unwrap().is_none() {
+                    *self.failure.lock().unwrap() = collector.producer.startup_observation();
+                } else {
+                    self.fail_now.store(true, Ordering::Release);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while std::time::Instant::now() < deadline {
+                        if let Err(error) = session.check_startup_collector_health() {
+                            return Err(session.collector_startup_failure(collector, error));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    return Err(session.collector_startup_failure(
+                        collector,
+                        "peer failure was not observed".into(),
+                    ));
+                }
+                session.collectors.push(collector);
+                assert_eq!(session.startup_observations().len(), 1);
+                Ok(())
+            }
+        }
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-attach-peer-observe-")
+                .unwrap();
+        let mut targets = [AttachTarget::spawn(), AttachTarget::spawn()];
+        let failure = Arc::new(Mutex::new(None));
+        let fail_now = Arc::new(AtomicBool::new(false));
+        let adapter = Box::leak(Box::new(First {
+            failure: failure.clone(),
+            fail_now: fail_now.clone(),
+        }));
+        let observer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !fail_now.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if let Some(observation) = failure.lock().unwrap().as_ref() {
+                observation.inject_test_failure();
+            }
+        });
+        let error = run_attach_fixture(&output, &targets, &mut |_, measurements, _, _, _, _| {
+            let mut session = Session::start_with_collectors(measurements, &[], None)?;
+            session.add_test_adapter(&*adapter);
+            Ok(session)
+        })
+        .unwrap_err();
+        observer.join().unwrap();
+        assert!(
+            error.contains(&format!("pid-{}", targets[0].0.id())),
+            "{error}"
+        );
+        assert!(error.contains("injected capture failure"), "{error}");
+        for target in &mut targets {
+            target.assert_alive();
+        }
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_worker_spawn_failure_stops_peers_before_guardian_cleanup() {
+        use crate::collectors::CollectorAdapter;
+        use crate::measurements::{Collector, Session};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct First {
+            handles: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
+        }
+        impl CollectorAdapter for First {
+            fn id(&self) -> &'static str {
+                "landlock"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn retain_raw_on_success(&self) -> bool {
+                true
+            }
+            fn attach_pid(&self, session: &mut Session, _: u32) -> Result<(), String> {
+                static ADAPTER: StartupFixture = StartupFixture;
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("landlock.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("landlock.stderr"))?,
+                ];
+                let collector = Collector::fixture("landlock", &ADAPTER, captures);
+                self.handles
+                    .lock()
+                    .unwrap()
+                    .push(collector.producer.stop_request_handle().unwrap());
+                session.collectors.push(collector);
+                Ok(())
+            }
+        }
+        struct SpawnFault {
+            reached: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+        impl CollectorAdapter for SpawnFault {
+            fn id(&self) -> &'static str {
+                "fixture-worker-spawn"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn attach_pid(&self, session: &mut Session, _: u32) -> Result<(), String> {
+                static ADAPTER: StartupFixture = StartupFixture;
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("fault.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("fault.stderr"))?,
+                ];
+                crate::measurements::inject_worker_spawn_failure(
+                    self.reached.clone(),
+                    self.release.clone(),
+                );
+                let mut launch = crate::launch::ProcessLaunch::new("/bin/sleep");
+                launch.arg("30");
+                let (command, route) = crate::measurements::producer_command(&mut launch)?;
+                match Collector::spawn("fixture-worker-spawn", &ADAPTER, command, route, captures) {
+                    Ok(_) => Err("fixture worker unexpectedly spawned".into()),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-attach-worker-fault-")
+                .unwrap();
+        let mut targets = [AttachTarget::spawn(), AttachTarget::spawn()];
+        let handles = Arc::new(Mutex::new(Vec::new()));
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let first = Box::leak(Box::new(First {
+            handles: handles.clone(),
+        }));
+        let fault = Box::leak(Box::new(SpawnFault {
+            reached: reached.clone(),
+            release: release.clone(),
+        }));
+        let observer_handles = handles.clone();
+        let observer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !reached.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let handles = observer_handles.lock().unwrap();
+            let observed = reached.load(Ordering::Acquire)
+                && handles.len() == 2
+                && handles.iter().all(|handle| handle.load(Ordering::Acquire));
+            release.store(true, Ordering::Release);
+            observed
+        });
+        let mut starts = 0;
+        let error = run_attach_fixture(&output, &targets, &mut |_, measurements, _, _, _, _| {
+            starts += 1;
+            let mut session = Session::start_with_collectors(measurements, &[], None)?;
+            session.add_test_adapter(&*first);
+            if starts == 2 {
+                session.add_test_adapter(&*fault);
+            }
+            Ok(session)
+        })
+        .unwrap_err();
+        assert!(
+            observer.join().unwrap(),
+            "peer stop requests were not set before guardian cleanup"
+        );
+        assert!(
+            error.contains("injected collector worker spawn failure"),
+            "{error}"
+        );
+        for target in &mut targets {
+            target.assert_alive();
+        }
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_worker_spawn_failure_stops_producer_started_by_same_adapter() {
+        use crate::collectors::CollectorAdapter;
+        use crate::measurements::{Collector, Session};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct Multi {
+            handle: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+            reached: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+        impl CollectorAdapter for Multi {
+            fn id(&self) -> &'static str {
+                "fixture-multi"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn attach_pid(&self, session: &mut Session, _: u32) -> Result<(), String> {
+                static ADAPTER: StartupFixture = StartupFixture;
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("landlock.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("landlock.stderr"))?,
+                ];
+                let collector = Collector::fixture("landlock", &ADAPTER, captures);
+                *self.handle.lock().unwrap() = collector.producer.stop_request_handle();
+                Session::register_startup_collector_stop(&collector);
+                session.collectors.push(collector);
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("fault.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("fault.stderr"))?,
+                ];
+                crate::measurements::inject_worker_spawn_failure(
+                    self.reached.clone(),
+                    self.release.clone(),
+                );
+                let mut launch = crate::launch::ProcessLaunch::new("/bin/sleep");
+                launch.arg("30");
+                let (command, route) = crate::measurements::producer_command(&mut launch)?;
+                match Collector::spawn("fixture-worker-spawn", &ADAPTER, command, route, captures) {
+                    Ok(_) => Err("fixture worker unexpectedly spawned".into()),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-attach-multi-fault-")
+                .unwrap();
+        let mut targets = [AttachTarget::spawn()];
+        let handle = Arc::new(Mutex::new(None));
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let adapter = Box::leak(Box::new(Multi {
+            handle: handle.clone(),
+            reached: reached.clone(),
+            release: release.clone(),
+        }));
+        let observer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !reached.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let observed = reached.load(Ordering::Acquire)
+                && handle
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|handle| handle.load(Ordering::Acquire));
+            release.store(true, Ordering::Release);
+            observed
+        });
+        let error = run_attach_fixture(&output, &targets, &mut |_, measurements, _, _, _, _| {
+            let mut session = Session::start_with_collectors(measurements, &[], None)?;
+            session.add_test_adapter(&*adapter);
+            Ok(session)
+        })
+        .unwrap_err();
+        assert!(observer.join().unwrap());
+        assert!(
+            error.contains("injected collector worker spawn failure"),
+            "{error}"
+        );
+        targets[0].assert_alive();
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_orchestration_interruption_keeps_target_and_publishes_status() {
+        use crate::collectors::{CollectorAdapter, LifecycleEvent};
+        use crate::measurements::Session;
+
+        struct Interrupt;
+        impl CollectorAdapter for Interrupt {
+            fn id(&self) -> &'static str {
+                "fixture-attach-interrupt"
+            }
+            fn lifecycle_event(
+                &self,
+                _: &mut Session,
+                event: LifecycleEvent,
+            ) -> Result<(), String> {
+                if event == LifecycleEvent::AgentSpawn {
+                    crate::interruption::request_for_test();
+                }
+                Ok(())
+            }
+        }
+        static INTERRUPT: Interrupt = Interrupt;
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-attach-interrupt-")
+                .unwrap();
+        let mut targets = [AttachTarget::spawn(), AttachTarget::spawn()];
+        let result = run_attach_fixture(&output, &targets, &mut |_, measurements, _, _, _, _| {
+            let mut session = Session::start_with_collectors(measurements, &[], None)?;
+            session.add_test_adapter(&INTERRUPT);
+            Ok(session)
+        });
+        crate::interruption::clear_for_test();
+        assert_eq!(result.unwrap(), 130);
+        for target in &mut targets {
+            target.assert_alive();
+        }
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["overall_startup_status"], "interrupted");
+        assert_eq!(summary["stop_reason"], "interrupted");
+        assert_eq!(
+            summary["roots"][0]["startup_status"],
+            "failed-or-interrupted"
+        );
+        assert_eq!(summary["roots"][1]["startup_status"], "not-attempted");
+        assert_eq!(
+            summary["startup_error"],
+            "attachment interrupted during startup"
+        );
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_disconnect_interrupts_collector_startup() {
+        use crate::collectors::CollectorAdapter;
+        use crate::measurements::{Collector, Session};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Waiting {
+            reached: Arc<AtomicBool>,
+        }
+        impl CollectorAdapter for Waiting {
+            fn id(&self) -> &'static str {
+                "fixture-supervisor-disconnect"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn attach_pid(&self, session: &mut Session, _: u32) -> Result<(), String> {
+                static ADAPTER: StartupFixture = StartupFixture;
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("waiting.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("waiting.stderr"))?,
+                ];
+                session
+                    .collectors
+                    .push(Collector::fixture("landlock", &ADAPTER, captures));
+                self.reached.store(true, Ordering::Release);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    session.check_startup_interruption()?;
+                    if std::time::Instant::now() >= deadline {
+                        return Err("supervisor disconnect was not observed".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "clog-supervisor-disconnect-",
+        )
+        .unwrap();
+        let reached = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let adapter = Box::leak(Box::new(Waiting {
+            reached: reached.clone(),
+        }));
+        let mut target = AttachTarget::spawn();
+        let root = AttachedRoot::open(target.0.id()).unwrap();
+        let identity = root.identity;
+        let control = SupervisorControl {
+            expected: identity,
+            stopped: stopped.clone(),
+            marker: None,
+        };
+        let observer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !reached.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let observed = reached.load(Ordering::Acquire);
+            stopped.store(true, Ordering::Release);
+            observed
+        });
+        let result = attach_selected(
+            attach_fixture_options(&output),
+            vec![root],
+            vec![identity],
+            Some(control),
+            output.clone(),
+            output.clone(),
+            output.clone(),
+            &mut |_, measurements, _, _, _, _| {
+                let mut session = Session::start_with_collectors(measurements, &[], None)?;
+                session.add_test_adapter(adapter);
+                Ok(session)
+            },
+        );
+        assert!(observer.join().unwrap());
+        assert_eq!(result.unwrap(), 130);
+        target.assert_alive();
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["overall_startup_status"], "interrupted");
+        assert_eq!(summary["stop_reason"], "interrupted");
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_disconnect_before_preflight_does_not_create_output() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-supervisor-preflight-")
+                .unwrap();
+        let target = AttachTarget::spawn();
+        let identity = crate::measurements::ProcessIdentity::read(target.0.id()).unwrap();
+        let control = SupervisorControl {
+            expected: identity,
+            stopped: Arc::new(AtomicBool::new(true)),
+            marker: None,
+        };
+        let destination = output.join("not-created");
+        assert_eq!(
+            attach(
+                attach_fixture_options(&destination),
+                vec![identity.pid],
+                Some(control),
+            )
+            .unwrap(),
+            130
+        );
+        assert!(!destination.exists());
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_disconnect_at_readiness_stops_started_collector() {
+        use crate::collectors::CollectorAdapter;
+        use crate::measurements::{Collector, Session};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Attached;
+        impl CollectorAdapter for Attached {
+            fn id(&self) -> &'static str {
+                "fixture-disconnect-readiness"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn attach_pid(&self, session: &mut Session, _: u32) -> Result<(), String> {
+                static ADAPTER: StartupFixture = StartupFixture;
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("readiness.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("readiness.stderr"))?,
+                ];
+                session
+                    .collectors
+                    .push(Collector::fixture("landlock", &ADAPTER, captures));
+                Ok(())
+            }
+        }
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-supervisor-readiness-")
+                .unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        SUPERVISOR_READY_PAUSE.with(|slot| {
+            *slot.borrow_mut() = Some((reached.clone(), release.clone()));
+        });
+        let disconnected = stopped.clone();
+        let observer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !reached.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let observed = reached.load(Ordering::Acquire);
+            disconnected.store(true, Ordering::Release);
+            release.store(true, Ordering::Release);
+            observed
+        });
+        static ADAPTER: Attached = Attached;
+        let mut target = AttachTarget::spawn();
+        let root = AttachedRoot::open(target.0.id()).unwrap();
+        let identity = root.identity;
+        let mut options = attach_fixture_options(&output);
+        options.collectors.clear();
+        let result = attach_selected(
+            options,
+            vec![root],
+            vec![identity],
+            Some(SupervisorControl {
+                expected: identity,
+                stopped,
+                marker: None,
+            }),
+            output.clone(),
+            output.clone(),
+            output.clone(),
+            &mut |_, measurements, _, _, _, _| {
+                let mut session = Session::start_with_collectors(measurements, &[], None)?;
+                session.add_test_adapter(&ADAPTER);
+                Ok(session)
+            },
+        );
+        assert!(observer.join().unwrap());
+        assert_eq!(result.unwrap(), 130);
+        target.assert_alive();
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["overall_startup_status"], "interrupted");
+        assert_eq!(summary["settlement_status"], "completed");
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_real_startup_cleanup_timeout_retains_lock_and_fails_receipts() {
+        use crate::collectors::CollectorAdapter;
+        use crate::measurements::{Collector, Session};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Blocked {
+            reached: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+        impl CollectorAdapter for Blocked {
+            fn id(&self) -> &'static str {
+                "fixture-blocked-startup"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn attach_pid(&self, session: &mut Session, _: u32) -> Result<(), String> {
+                static ADAPTER: StartupFixture = StartupFixture;
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("blocked.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("blocked.stderr"))?,
+                ];
+                let collector = Collector::fixture("landlock", &ADAPTER, captures);
+                crate::measurements::pause_test_principal_exit(
+                    &collector.producer,
+                    self.reached.clone(),
+                    self.release.clone(),
+                );
+                Err(session.collector_startup_failure(collector, "fixture readiness failed".into()))
+            }
+        }
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-attach-real-custody-")
+                .unwrap();
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let adapter = Box::leak(Box::new(Blocked {
+            reached: reached.clone(),
+            release: release.clone(),
+        }));
+        let mut targets = [AttachTarget::spawn()];
+        crate::measurements::set_test_startup_settlement_budget(Some(
+            std::time::Duration::from_secs(2),
+        ));
+        let result = run_attach_fixture(&output, &targets, &mut |_, measurements, _, _, _, _| {
+            let mut session = Session::start_with_collectors(measurements, &[], None)?;
+            session.add_test_adapter(adapter);
+            Ok(session)
+        });
+        crate::measurements::set_test_startup_settlement_budget(None);
+        let error = result.unwrap_err();
+        assert!(
+            reached.load(Ordering::Acquire),
+            "producer cleanup was not blocked"
+        );
+        assert!(error.contains("custody unconfirmed"), "{error}");
+        targets[0].assert_alive();
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["settlement_status"], "failed");
+        assert_eq!(summary["roots"][0]["settlement_status"], "failed");
+        let measurement = output.join(format!("pid-{}/measurements", targets[0].0.id()));
+        assert!(Session::start_with_collectors(&measurement, &[], None).is_err());
+        release.store(true, Ordering::Release);
+        scope.wait_finished();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Ok(session) = Session::start_with_collectors(&measurement, &[], None) {
+                drop(session);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "output lock was not released"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_unconfirmed_startup_custody_is_reported_as_failed_settlement() {
+        use crate::collectors::CollectorAdapter;
+        use crate::measurements::Session;
+
+        struct Unconfirmed;
+        impl CollectorAdapter for Unconfirmed {
+            fn id(&self) -> &'static str {
+                "fixture-unconfirmed-startup"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn attach_pid(&self, session: &mut Session, _: u32) -> Result<(), String> {
+                session.record_unconfirmed_startup_custody("fixture cleanup unconfirmed".into());
+                Err("fixture startup failed".into())
+            }
+        }
+        static UNCONFIRMED: Unconfirmed = Unconfirmed;
+        let output = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "clog-attach-unconfirmed-custody-",
+        )
+        .unwrap();
+        let mut targets = [AttachTarget::spawn()];
+        let error = run_attach_fixture(&output, &targets, &mut |_, measurements, _, _, _, _| {
+            let mut session = Session::start_with_collectors(measurements, &[], None)?;
+            session.add_test_adapter(&UNCONFIRMED);
+            Ok(session)
+        })
+        .unwrap_err();
+        assert!(error.contains("fixture cleanup unconfirmed"), "{error}");
+        targets[0].assert_alive();
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["settlement_status"], "failed");
+        assert_eq!(summary["roots"][0]["settlement_status"], "failed");
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_orchestration_preserves_settlement_and_receipt_failures() {
+        use crate::collectors::{CollectorAdapter, LifecycleEvent};
+        use crate::measurements::Session;
+
+        struct FailFinish;
+        impl CollectorAdapter for FailFinish {
+            fn id(&self) -> &'static str {
+                "fixture-attach-finish"
+            }
+            fn lifecycle_event(
+                &self,
+                _: &mut Session,
+                event: LifecycleEvent,
+            ) -> Result<(), String> {
+                if event == LifecycleEvent::RunFailed {
+                    Err("fixture settlement failure".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        static FAIL: FailFinish = FailFinish;
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-attach-receipt-")
+                .unwrap();
+        let mut targets = [AttachTarget::spawn(), AttachTarget::spawn()];
+        let error = run_attach_fixture(&output, &targets, &mut |_, measurements, _, _, _, _| {
+            let mut session = Session::start_with_collectors(measurements, &[], None)?;
+            session.add_test_adapter(&FAIL);
+            session.test_event_failure = Some(LifecycleEvent::AgentExecuteBegin);
+            fs::create_dir(measurements.parent().unwrap().join("attach-session.json")).unwrap();
+            Ok(session)
+        })
+        .unwrap_err();
+        assert!(error.contains("fixture settlement failure"), "{error}");
+        assert!(
+            error.contains("cannot write attach session metadata"),
+            "{error}"
+        );
+        for target in &mut targets {
+            target.assert_alive();
+        }
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["roots"][0]["settlement_status"], "failed");
+        assert_eq!(summary["roots"][0]["metadata_status"], "unconfirmed");
+        assert_eq!(summary["roots"][1]["startup_status"], "not-attempted");
+        let errors = summary["roots"][0]["errors"].as_array().unwrap();
+        assert!(errors.iter().any(|error| {
+            error
+                .as_str()
+                .unwrap()
+                .contains("fixture settlement failure")
+        }));
+        assert!(errors.iter().any(|error| {
+            error
+                .as_str()
+                .unwrap()
+                .contains("cannot write attach session metadata")
+        }));
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_failed_begin_dispatches_failed_terminal_event() {
+        use crate::collectors::LifecycleEvent;
+        use crate::measurements::Session;
+
+        let directory =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-attach-begin-")
+                .unwrap();
+        let measurements = directory.join("measurements");
+        let mut session = Session::start_with_collectors(&measurements, &[], None).unwrap();
+        session.event(LifecycleEvent::RunStarted).unwrap();
+        session.test_event_failure = Some(LifecycleEvent::AgentExecuteBegin);
+        let mut attach = AttachSession {
+            directory: directory.clone(),
+            measurements: measurements.clone(),
+            session,
+            startup_completed: false,
+        };
+        assert!(begin_attach_execution(&mut attach).is_err());
+        assert!(!attach.startup_completed);
+        for &event in attach_terminal_events(attach.startup_completed) {
+            attach.session.event(event).unwrap();
+        }
+        attach.session.finish_standalone().unwrap();
+        let lifecycle: serde_json::Value =
+            serde_json::from_slice(&fs::read(measurements.join("lifecycle.json")).unwrap())
+                .unwrap();
+        let events = lifecycle.as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|entry| entry["event"]["kind"] == "run_failed")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|entry| entry["event"]["kind"] == "agent_execute_end")
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unadmitted_gate_exit_is_not_reported_as_tree_quiescence() {
+        use crate::collectors::LifecycleEvent;
+        use crate::measurements::Session;
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-unadmitted-gate-")
+                .unwrap();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let launch = crate::launch::ProcessLaunch::new("/bin/true");
+        let (mut command, route) = launch.native(Some(&binary));
+        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        let mut session =
+            Session::start_with_collectors(&output.join("measurements"), &[], None).unwrap();
+        session.event(LifecycleEvent::RunStarted).unwrap();
+        let error = finish_failed_startup(
+            session,
+            &mut gate,
+            &output,
+            "fixture failure".to_owned().into(),
+        )
+        .unwrap_err();
+        assert!(error.contains("process cleanup unconfirmed"), "{error}");
+        let marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("execution-incomplete.json")).unwrap())
+                .unwrap();
+        assert!(
+            marker["reason"]
+                .as_str()
+                .unwrap()
+                .contains("cleanup is unconfirmed")
+        );
+        drop(gate);
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_resume_settles_gate_without_running_the_principal() {
+        use crate::collectors::LifecycleEvent;
+        use crate::measurements::Session;
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-failed-resume-")
+                .unwrap();
+        let marker = output.join("command-ran");
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/touch");
+        launch.arg(marker.as_os_str());
+        let (mut command, route) = launch.native(Some(&binary));
+        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        gate.start_measured_principal().unwrap();
+        let mut session =
+            Session::start_with_collectors(&output.join("measurements"), &[], None).unwrap();
+        session.event(LifecycleEvent::RunStarted).unwrap();
+        let resume_error = gate
+            .resume_measured_principal_when(std::process::id(), || true)
+            .unwrap_err();
+        let error = finish_failed_startup(
+            session,
+            &mut gate,
+            &output,
+            format!("cannot resume measured principal: {resume_error}").into(),
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot resume measured principal"));
+        let incomplete: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("execution-incomplete.json")).unwrap())
+                .unwrap();
+        assert!(
+            incomplete["reason"]
+                .as_str()
+                .unwrap()
+                .contains("cleanup confirmed")
+        );
+        assert!(!marker.exists());
+        drop(gate);
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -3154,6 +5964,7 @@ mod tests {
         assert!(!attached_roots_alive(&roots).unwrap());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn report_publication_preserves_existing_destination() {
         let root =
@@ -3166,13 +5977,13 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn report_publication_failure_never_removes_replacement() {
         struct ReplaceThenFail(PathBuf);
 
         impl Read for ReplaceThenFail {
             fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
-                fs::remove_file(&self.0)?;
                 fs::write(&self.0, b"replacement")?;
                 Err(std::io::Error::other("injected read failure"))
             }
@@ -3182,8 +5993,61 @@ mod tests {
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-publish-").unwrap();
         let destination = root.join("report.html");
         let error = publish_report(ReplaceThenFail(destination.clone()), &destination).unwrap_err();
-        assert!(error.contains("partial output may remain"), "{error}");
+        assert!(error.contains("incomplete output retained"), "{error}");
         assert_eq!(fs::read(&destination).unwrap(), b"replacement");
+        assert!(root.join(".report.html.pending").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_inline_report_never_appears_at_final_path() {
+        struct FailAfterFirstRead(bool);
+        impl Read for FailAfterFirstRead {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    return Err(std::io::Error::other("injected read failure"));
+                }
+                self.0 = true;
+                buffer[..4].copy_from_slice(b"part");
+                Ok(4)
+            }
+        }
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-publish-").unwrap();
+        let destination = root.join("report.html");
+        assert!(publish_report(FailAfterFirstRead(false), &destination).is_err());
+        assert!(!destination.exists());
+        assert_eq!(
+            fs::read(root.join(".report.html.pending")).unwrap(),
+            b"part"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inline_publication_does_not_replace_late_destination() {
+        struct InsertDestination(Option<PathBuf>);
+        impl Read for InsertDestination {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(path) = self.0.take() {
+                    fs::write(path, b"existing")?;
+                    buffer[..3].copy_from_slice(b"new");
+                    Ok(3)
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-clog-publish-").unwrap();
+        let destination = root.join("report.html");
+        assert!(
+            publish_report(InsertDestination(Some(destination.clone())), &destination).is_err()
+        );
+        assert_eq!(fs::read(&destination).unwrap(), b"existing");
+        assert_eq!(fs::read(root.join(".report.html.pending")).unwrap(), b"new");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3290,6 +6154,47 @@ mod tests {
             serde_json::to_vec(&analysis).unwrap(),
         )
         .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let partial_output = root.join("partial-attach-output");
+            fs::create_dir(&partial_output).unwrap();
+            fs::write(measurements.join("landlock-analysis.json"), b"not JSON").unwrap();
+            let (status, errors) = render_attach_reports(
+                &measurements,
+                &partial_output,
+                &["landlock".into(), "apparmor".into()],
+                false,
+                "incomplete startup",
+            );
+            assert_eq!(status, "failed");
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("landlock report:"));
+            assert!(partial_output.join("apparmor.html").exists());
+            fs::remove_file(measurements.join("landlock-analysis.json")).unwrap();
+        }
+        let report_failure_output = root.join("report-failure-output");
+        fs::create_dir(&report_failure_output).unwrap();
+        let errors = render_run_reports(
+            &measurements,
+            &report_failure_output,
+            &["apparmor".into(), "landlock".into()],
+            None,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("landlock report:"));
+        let report = fs::read_to_string(report_failure_output.join("apparmor.html")).unwrap();
+        assert!(report.contains("check the command status and companion reports"));
+        let marker: serde_json::Value = serde_json::from_slice(
+            &fs::read(report_failure_output.join("execution-incomplete.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(marker["complete"], false);
+        assert!(
+            marker["reason"]
+                .as_str()
+                .unwrap()
+                .contains("reports failed")
+        );
         render_report(
             &measurements,
             &output,

@@ -347,8 +347,11 @@ fn start(session: &mut Session, pid: u32) -> Result<(), String> {
     let mut collector =
         measurements::Collector::spawn("arm-spe", &ADAPTER, command, route, captures)?;
     if let Err(reason) = ready.enable(Duration::from_secs(10), || collector.startup_exit()) {
-        state.borrow_mut().reason =
-            Some(collector.startup_failure(reason, session._directory_owner.clone()));
+        let error = session.optional_collector_startup_failure(collector, reason);
+        if session.startup_custody_unconfirmed() {
+            return Err(error);
+        }
+        state.borrow_mut().reason = Some(error);
         return Ok(());
     }
     let mut state = state.borrow_mut();

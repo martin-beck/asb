@@ -10,6 +10,11 @@ use std::sync::{
 use std::cell::Cell;
 
 #[cfg(unix)]
+thread_local! {
+    static SCOPED_REQUESTED: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(unix)]
 static REQUESTED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
 // Unit tests need to exercise an interruption without delivering a process
@@ -62,6 +67,14 @@ impl Guard {
 }
 
 pub(crate) fn requested() -> bool {
+    #[cfg(unix)]
+    if SCOPED_REQUESTED.with(|flag| {
+        flag.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }) {
+        return true;
+    }
     #[cfg(all(test, unix))]
     if TEST_REQUESTED.with(Cell::get)
         || TEST_DEFERRED.with(|deferred| {
@@ -79,6 +92,23 @@ pub(crate) fn requested() -> bool {
         .is_some_and(|requested| requested.load(Ordering::Acquire));
     #[cfg(not(unix))]
     false
+}
+
+#[cfg(unix)]
+pub(crate) struct ScopedRequest(Option<Arc<AtomicBool>>);
+
+#[cfg(unix)]
+impl ScopedRequest {
+    pub(crate) fn install(flag: Arc<AtomicBool>) -> Self {
+        Self(SCOPED_REQUESTED.with(|slot| slot.replace(Some(flag))))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ScopedRequest {
+    fn drop(&mut self) {
+        SCOPED_REQUESTED.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
 }
 
 /// Stop starting new work after a foreground interruption.  Callers that own

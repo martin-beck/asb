@@ -40,11 +40,11 @@ impl Fixture {
 case "$3" in
   *'WITH marks AS'*) printf 'ready,terminal,loss\n1,1,0\n';;
   *'SELECT EXISTS(SELECT 1 FROM stats'*) printf 'loss\n0\n';;
-  *'SELECT COUNT(*) FROM attached WHERE CASE WHEN'*) printf 'count\n0\n';;
+  *'SELECT COUNT(*) AS count FROM attached WHERE CASE WHEN'*) printf 'count\n0\n';;
   *"SELECT 'bounds' AS kind"*) printf 'kind,state,io_wait,duration_ns,intervals,threads,start_ts,end_ts,unfinished\nbounds,,-1,0,6,2,1000000,7000000,0\nstate,Running,0,1000000,1,0,0,0,0\nstate,R,0,2000000,1,0,0,0,0\nstate,D,1,3000000,1,0,0,0,0\nstate,D,0,4000000,1,0,0,0,0\nstate,S,0,1000000,1,0,0,0,0\nstate,Z,0,1000000,1,0,0,0,0\n';;
   *'SELECT utid,tid,ts,dur,state'*) printf 'utid,tid,ts,dur,state,io_wait\n1,11,1000000,1000000,Running,0\n1,11,2000000,2000000,R,0\n1,11,4000000,3000000,D,1\n2,12,1000000,4000000,D,0\n2,12,5000000,1000000,S,0\n2,12,6000000,1000000,Z,0\n';;
   *'timestamp_s'*) printf 'timestamp_s,value\n0,10\n1,20\n';;
-  *'SELECT COUNT(*) FROM sched '*|*'SELECT COUNT(*) FROM process '*|*'SELECT COUNT(*) FROM thread '*) printf 'count\n7\n';;
+  *'SELECT COUNT(*) AS count FROM sched '*|*'SELECT COUNT(*) AS count FROM process '*|*'SELECT COUNT(*) AS count FROM thread '*) printf 'count\n7\n';;
   *'SELECT COUNT(*) FROM root CROSS JOIN bounds WHERE'*) printf 'count\n1\n';;
   *'SELECT COUNT(*) FROM slice WHERE'*) printf 'count\n1\n';;
   *) exit 10;;
@@ -58,6 +58,47 @@ impl Drop for Fixture {
         #[cfg(not(unix))]
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn processor_timeout_stops_the_owned_descendant_before_returning() {
+    let fixture = Fixture::new();
+    let marker = fixture.0.join("descendant-wrote");
+    let ready = fixture.0.join("descendant-ready");
+    let processor = fixture.processor(&format!(
+        "( printf ready > '{}'; sleep 1; printf late > '{}' ) &\nsleep 60",
+        ready.display(),
+        marker.display()
+    ));
+    let start = Instant::now();
+    let result = processor_query_with_timeout(
+        &processor,
+        &fixture.0.join("trace"),
+        "query",
+        Duration::from_millis(300),
+    );
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(ready.is_file(), "descendant did not start before timeout");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!marker.exists(), "descendant wrote after cleanup returned");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn processor_waits_for_output_from_a_naturally_finishing_descendant() {
+    let fixture = Fixture::new();
+    let processor = fixture.processor("( sleep 0.3; printf complete ) &\nexit 0");
+    let output = processor_query_with_timeout(
+        &processor,
+        &fixture.0.join("trace"),
+        "query",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"complete");
 }
 
 #[test]

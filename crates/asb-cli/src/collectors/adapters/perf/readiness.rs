@@ -80,6 +80,9 @@ impl Readiness {
                 Ok(n) => {
                     bytes.extend_from_slice(&buffer[..n]);
                     if bytes.starts_with(b"ack\n") {
+                        if let Some(reason) = exited()? {
+                            return Err(reason);
+                        }
                         return Ok(());
                     }
                     if bytes.len() >= 32 || !b"ack\n".starts_with(&bytes) {
@@ -150,6 +153,26 @@ mod tests {
         thread.join().unwrap();
         drop(ready);
         assert!(!root.join(".perf-record-control").exists());
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn queued_ack_does_not_hide_published_producer_failure() {
+        let root = root();
+        let mut ready = Readiness::new(&root, "record").unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(ready.dir.join("ack"))
+            .unwrap()
+            .write_all(b"ack\n")
+            .unwrap();
+        let error = ready
+            .enable(Duration::from_secs(1), || {
+                Err("capture failure remains pending".into())
+            })
+            .unwrap_err();
+        assert!(error.contains("capture failure remains pending"));
+        drop(ready);
         fs::remove_dir(root).unwrap();
     }
     #[test]

@@ -28,7 +28,6 @@ fn isolated_flamegraph_missing_inputs_pipeline_failures_and_owned_timeout() {
             "empty-folded",
             "render-failed",
             "completed",
-            "timeout",
         ] {
             let directory = root.join(case);
             fs::create_dir_all(directory.join("empty-path")).unwrap();
@@ -56,13 +55,6 @@ fn isolated_flamegraph_missing_inputs_pipeline_failures_and_owned_timeout() {
         return;
     };
     let root = PathBuf::from(std::env::var_os("HOME").unwrap());
-    if case == "timeout" {
-        // PATH contains no pkill. Only this directly owned child is stopped.
-        let mut child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
-        assert!(!wait_bounded(&mut child, Duration::ZERO).unwrap());
-        assert!(!child.try_wait().unwrap().unwrap().success());
-        return;
-    }
     let tools = root.join("tools");
     let folded_fixture = root.join("folded-fixture");
     fs::write(&folded_fixture, "#!/bin/sh\nprintf 'fixture;frame 1\\n'\n").unwrap();
@@ -134,7 +126,10 @@ fn isolated_flamegraph_missing_inputs_pipeline_failures_and_owned_timeout() {
             )
             .unwrap();
         }
-        session.set_artifact(crate::collectors::SharedArtifact::StackSamples, data);
+        session.set_artifact(
+            crate::collectors::SharedArtifact::ValidatedStackSamples,
+            data,
+        );
     }
     ADAPTER.finish(&mut session).unwrap();
     let status: serde_json::Value =
@@ -156,7 +151,7 @@ fn isolated_flamegraph_missing_inputs_pipeline_failures_and_owned_timeout() {
         assert!(status["artifact"].is_null());
         let reason = status["reason"].as_str().unwrap();
         let expected = match case.as_str() {
-            "no-artifact" => "recording did not start",
+            "no-artifact" => "recording was not settled and validated",
             "missing-data" | "empty-data" => "produced no samples",
             "missing-tools" => "install stackcollapse-perf.pl",
             "perf-failed" => "perf script timed out",

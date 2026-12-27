@@ -153,8 +153,27 @@ creation and reparenting, and activity before attachment is unavailable.
 Reports therefore mark capture as incomplete. In live-attach mode unmatched hook
 returns are not counted, so a zero unmatched count does not establish
 correlation integrity. Each root's `attach-session.json` records its identity,
-stop reason, and generic snapshot and unmatched-return qualifications. Process
-leaders and Linux pidfds are required. Processes may keep running after an interrupted capture or after the
+stop reason, and generic snapshot and unmatched-return qualifications. The
+startup outcome for the entire requested PID list is recorded in
+`overall_startup_status`; `settlement_status` records the separate cleanup and
+report settlement outcome for that root. A completed settlement does not mean
+that attachment startup succeeded. The startup status can be `completed`,
+`failed`, or `interrupted`. When startup fails or is interrupted, the
+output-level `attach-startup-failed.json` identifies all requested roots and the
+reason, if the receipt can be written. A root whose startup did not reach the
+execution phase has `reports_status: "not-started"` if no report was produced,
+or `partial` if available analyses were rendered. The output-level
+`attach-summary.json` records settlement and report outcomes for every requested
+root, including constructor failures and roots not attempted, and the startup
+error, if any, after all constructed sessions settle. An absent summary
+means that this aggregate outcome was not published. Receipt publication errors
+are reported as `metadata_status: "unconfirmed"`:
+the receipt may or may not have reached its final path. Collector health is checked
+between startup steps, but a blocking startup step can delay detection of a
+failure in another root. The recorded stop-request time is a lower bound on
+the first known stop request, and can precede it when attachment fails; it is not
+a capture cutoff. Process leaders and Linux pidfds are required.
+Processes may keep running after an interrupted capture or after the
 last requested root exits. Collector failure stops capture early and is reported
 as an error with the retained evidence path. Recorded integrity losses produce
 a nonzero exit status, even when incomplete reports can be retained.
@@ -254,8 +273,13 @@ locally; no web server or JavaScript is needed. Pagination limits event rows to
 512 and 2 MiB of escaped row data per page, but does not reduce the capture's
 total output size or guarantee faster processing. An oversized individual row
 fails report generation and preserves the raw evidence. A failed large report
-may leave a `.<collector>-report.pending` directory; its contents are incomplete
-and should not be treated as a completed report. Protect output directories
+may leave a `.<collector>-report.pending` directory; a failed inline report may
+leave a `.<collector>.html.pending` file. A failed incomplete-marker write may
+leave `.execution-incomplete.json.pending`. Pending output is incomplete and
+should not be treated as a completed report. Collector reports are published
+individually, so a report can be present even when a later report fails. Check
+the command's exit status and retained error evidence for the entire capture.
+Protect output directories
 against concurrent modification, including by other processes of the same user;
 pathname checks cannot prevent replacement races. Publication does not sync
 files to durable storage, so a crash or power loss can leave incomplete output
@@ -276,6 +300,12 @@ the run also writes `execution-incomplete.json` and marks any generated HTML as
 incomplete. If workload quiescence cannot be confirmed, descendants may still be
 running. `ASB_APPARMOR_CAPTURE_MIB` controls the AppArmor capture quota; its
 preflight also requires space for bounded detail and report work.
+
+During startup, interruptions reported directly by Clog return 130 only when
+cleanup and evidence publication are confirmed. The current gate receipt does
+not distinguish cancellation from every guardian failure, and collector hooks
+can return untyped errors, so some startup interruptions conservatively return
+an error instead. Inspect the retained incomplete marker and diagnostics.
 
 On a disposable host where both collectors are available, the opt-in end-to-end
 suite exercises ordinary Linux tools, a process pipeline, a surviving child,
