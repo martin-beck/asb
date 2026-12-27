@@ -1253,21 +1253,76 @@ fn settle_probe_target(
     gate: &mut crate::process_gate::ManagedGate,
     pid: u32,
 ) -> Result<(), String> {
+    settle_probe_target_before(
+        session,
+        gate,
+        pid,
+        std::time::Instant::now() + std::time::Duration::from_secs(6),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn settle_probe_target_before(
+    session: &mut crate::measurements::Session,
+    gate: &mut crate::process_gate::ManagedGate,
+    pid: u32,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    settle_probe_target_observed(session, gate, pid, deadline, || {})
+}
+
+#[cfg(target_os = "linux")]
+fn settle_probe_target_observed(
+    session: &mut crate::measurements::Session,
+    gate: &mut crate::process_gate::ManagedGate,
+    pid: u32,
+    deadline: std::time::Instant,
+    requested: impl FnOnce(),
+) -> Result<(), String> {
     use crate::process_termination::ProcessTermination;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
     session.check_collector_health_deferred(&mut || {})?;
     crate::interruption::check().map_err(|error| error.to_string())?;
     gate.interrupt_principal(deadline)
         .map_err(|error| format!("cannot interrupt probe principal: {error}"))?;
+    requested();
+    loop {
+        crate::interruption::check().map_err(|error| error.to_string())?;
+        session.check_collector_health_deferred(&mut || {})?;
+        if gate
+            .try_wait()
+            .map_err(|error| format!("probe guardian observation failed: {error}"))?
+            .is_some()
+        {
+            return Err("probe guardian exited before interruption acknowledgment".into());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("probe principal interruption acknowledgment timed out".into());
+        }
+        if gate.interruption_acknowledged() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let health_error = std::cell::RefCell::new(None);
     if !gate
         .resume_measured_principal_when(pid, || {
             if crate::interruption::requested() {
                 return false;
             }
+            if std::time::Instant::now() >= deadline {
+                *health_error.borrow_mut() =
+                    Some("probe principal resume deadline exceeded".into());
+                return false;
+            }
             let result = session.check_collector_health_deferred(&mut || {});
             if let Err(error) = result {
                 *health_error.borrow_mut() = Some(error);
+                false
+            } else if crate::interruption::requested() {
+                false
+            } else if std::time::Instant::now() >= deadline {
+                *health_error.borrow_mut() =
+                    Some("probe principal resume deadline exceeded".into());
                 false
             } else {
                 true
@@ -1282,13 +1337,8 @@ fn settle_probe_target(
     let status = loop {
         crate::interruption::check().map_err(|error| error.to_string())?;
         session.check_collector_health_deferred(&mut || {})?;
-        match gate.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => return Err(format!("probe guardian observation failed: {error}")),
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err("probe principal cleanup timed out".into());
+        if let Some(status) = probe_settlement_observation(gate.try_wait(), deadline)? {
+            break status;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
@@ -1313,6 +1363,19 @@ fn settle_probe_target(
         ));
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn probe_settlement_observation<T>(
+    observation: std::io::Result<Option<T>>,
+    deadline: std::time::Instant,
+) -> Result<Option<T>, String> {
+    let observation =
+        observation.map_err(|error| format!("probe guardian observation failed: {error}"))?;
+    if std::time::Instant::now() >= deadline {
+        return Err("probe principal cleanup timed out".into());
+    }
+    Ok(observation)
 }
 
 fn apply_setup(options: &CheckOptions, report: &CheckReport) -> Result<(), String> {
@@ -4169,6 +4232,101 @@ mod tests {
         drop(gate);
         scope.wait_finished();
         fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_settlement_preserves_observation_error_at_deadline() {
+        let deadline = std::time::Instant::now();
+        let error = probe_settlement_observation::<()>(
+            Err(std::io::Error::other("fixture guardian receipt failure")),
+            deadline,
+        )
+        .unwrap_err();
+        assert!(error.contains("fixture guardian receipt failure"));
+        assert!(
+            probe_settlement_observation(Ok(Some(())), deadline)
+                .unwrap_err()
+                .contains("cleanup timed out")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn probe_waits_for_guardian_acknowledgment_before_resume() {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+
+        {
+            let scope = crate::process_cleanup::test_support::Scope::new();
+            let output = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "clog-probe-delayed-ack-",
+            )
+            .unwrap();
+            let binary = std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("clog");
+            let launch = crate::launch::ProcessLaunch::new(&binary);
+            let (mut command, route) = launch.native(Some(&binary));
+            let mut gate = crate::process_gate::Admission::with_probe_principal(
+                route.validate_gate(&mut command).unwrap(),
+            )
+            .unwrap()
+            .spawn()
+            .unwrap();
+            let pid = gate.start_measured_principal().unwrap();
+            let mut session = crate::measurements::Session::start_with_collectors(
+                &output.join("measurements"),
+                &[],
+                None,
+            )
+            .unwrap();
+            let guardian = AttachedRoot::open(gate.id()).unwrap();
+            let signal = |signal: i32| unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    guardian.fd.as_raw_fd(),
+                    signal,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            };
+            assert_eq!(signal(libc::SIGSTOP), 0);
+            let mut observed_stopped = false;
+            let result = settle_probe_target_observed(
+                &mut session,
+                &mut gate,
+                pid,
+                Instant::now() + Duration::from_secs(1),
+                || {
+                    let stopped = fs::read_to_string(format!("/proc/{pid}/status"))
+                        .map(|status| {
+                            status.lines().any(|line| {
+                                line.strip_prefix("State:")
+                                    .is_some_and(|state| state.trim_start().starts_with('T'))
+                            })
+                        })
+                        .unwrap_or(false);
+                    observed_stopped = stopped;
+                },
+            );
+            let continued = signal(libc::SIGCONT);
+            assert!(observed_stopped, "principal resumed before acknowledgment");
+            assert_eq!(continued, 0);
+            assert!(result.unwrap_err().contains("acknowledgment timed out"));
+            assert!(!gate.interruption_acknowledged());
+            gate.stop().unwrap();
+            session.finish_standalone().unwrap();
+            drop(gate);
+            scope.wait_finished();
+            fs::remove_dir_all(output).unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]
