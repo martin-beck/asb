@@ -71,12 +71,14 @@ _Static_assert(sizeof(struct lifecycle_event) == 80, "Landlock v6 lifecycle ABI"
  * callback quiescence. 1 means poll consumed no records, 2 means unavailable/error. */
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved, drain_outcome; } __attribute__((packed));
 struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes[9]; };
+#ifndef ASB_BOUNDARY_TEST
 static uint64_t lifecycle_cause_bits(const struct bpf_integrity *receipt) {
   uint64_t bits = 0;
   for (unsigned int i = 0; i < 9; i++)
     if (receipt->lifecycle_causes[i]) bits |= 1ULL << i;
   return bits;
 }
+#endif
 #define LIFECYCLE_DIAGNOSTIC_V1 (1ULL << 63)
 #define LIFECYCLE_RESIDUAL_DEPTH (1ULL << 3)
 #define LIFECYCLE_RESIDUAL_ADMITTED (1ULL << 4)
