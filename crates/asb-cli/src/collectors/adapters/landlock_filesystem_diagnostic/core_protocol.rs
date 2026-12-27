@@ -2792,6 +2792,39 @@ mod tests {
     }
 
     #[test]
+    fn capability_preflight_rejection_is_not_an_absent_hook() {
+        let make_stream = |status| {
+            let mut bytes = frame(1, 0, 1, 1, &[]);
+            let mut sequence = 1u64;
+            for id in 1..=EXPECTED_HOOK_RECEIPTS as u16 {
+                sequence += 1;
+                bytes.extend(frame(
+                    4,
+                    0,
+                    sequence,
+                    sequence,
+                    &hook(id, if id == 29 { status } else { 1 }),
+                ));
+            }
+            sequence += 1;
+            bytes.extend(frame(3, 0, sequence, sequence, &[0; FINAL_BYTES]));
+            bytes
+        };
+        let absent = make_stream(2);
+        assert!(startup_ready(&absent).unwrap());
+        assert_eq!(
+            decode(&absent).unwrap().hooks[28].status,
+            HookStatus::Unsupported
+        );
+        let incompatible = make_stream(4);
+        assert!(startup_ready(&incompatible).is_err());
+        assert_eq!(
+            decode(&incompatible).unwrap().hooks[28].status,
+            HookStatus::VerifierRejected
+        );
+    }
+
+    #[test]
     fn generic_dispatcher_receipts_bind_only_matching_fallback_events() {
         let make_stream = |receipt_hook: u16, status: u8, fallback: u8, event_hook: u16| {
             let mut bytes = frame(1, 0, 1, 1, &[]);

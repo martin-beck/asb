@@ -39,10 +39,14 @@ def validate_generic_fallbacks(document):
             matches = re.findall(pattern, document, re.S)
             if len(matches) != 1:
                 raise ValueError("generic security probe has missing or mismatched program")
-            expected_call = (f"enter_hook({identifier}, {operation}," if direction == "enter"
+            expected_call = (f"enter_capset({identifier}, old, inheritable)"
+                             if name == "security_capset" and direction == "enter"
+                             else f"enter_hook({identifier}, {operation}," if direction == "enter"
                              else f"exit_hook({identifier}, result)")
             if expected_call not in matches[0]:
                 raise ValueError("generic security probe uses unexpected wire ID or operation")
+    if "return enter_hook(hook, OPERATION_CAPSET, requested, previous, permitted, known ? 0 : 1);" not in document:
+        raise ValueError("generic capability probe does not retain capset operation and read status")
     # No extra generic security symbols may be smuggled outside their sections.
     symbols = set(re.findall(r'\bsecurity_[a-z_]+\b', document))
     if symbols != set(GENERIC_FALLBACKS):
@@ -57,10 +61,10 @@ class InventoryTests(unittest.TestCase):
         for cause in ("LIFECYCLE_IDENTITY_MISMATCH", "LIFECYCLE_FORK_MISSING_START",
                       "LIFECYCLE_FORK_MAP_UPDATE", "LIFECYCLE_FORK_PARENT_MISMATCH",
                       "LIFECYCLE_AMBIGUOUS_EXEC"):
-            self.assertIn("__sync_fetch_and_or(&stats->lifecycle_causes, " + cause + ")", bpf)
+            self.assertIn("__sync_fetch_and_add(&stats->lifecycle_causes[" + cause + "], 1)", bpf)
         self.assertIn("if (depths_left) total->reserved |= LIFECYCLE_RESIDUAL_DEPTH", helper)
         self.assertIn("if (admitted_left) total->reserved |= LIFECYCLE_RESIDUAL_ADMITTED", helper)
-        self.assertIn("LIFECYCLE_DIAGNOSTIC_V1 | instance->receipt.lifecycle_causes", helper)
+        self.assertIn("LIFECYCLE_DIAGNOSTIC_V1 | lifecycle_cause_bits(&instance->receipt)", helper)
         self.assertIn("lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH)", bpf)
         self.assertIn("lifecycle_failure(LIFECYCLE_OWNER_RACE)", bpf)
         self.assertIn("landlock_file_owner_registered", helper)
@@ -206,6 +210,8 @@ LSM_HOOK_INIT(path_mkdir, mkdir_hook),
             document + '\nSEC("fentry/security_unreviewed") int extra(void) { return 0; }\n',
             document.replace('SEC("fexit/security_capset")', 'SEC("fexit/security_unreviewed")'),
             document.replace('return exit_hook(34, result);', 'return exit_hook(35, result);'),
+            document.replace('return enter_capset(35, old, inheritable);', 'return enter_capset(34, old, inheritable);'),
+            document.replace('return enter_hook(hook, OPERATION_CAPSET,', 'return enter_hook(hook, OPERATION_NONE,'),
             document.replace('landlock_security_capable_enter', 'landlock_security_capable_extra'),
             document + '\n/* security_unreviewed */\n',
         ]:

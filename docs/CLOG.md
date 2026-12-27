@@ -249,6 +249,14 @@ ownership must be assessed by the host administrator. A sudo-free
 root/capability route is not yet supported. Check results do not prove that the
 helper's actual argument-bearing invocation is authorized.
 
+For example, on one Ubuntu 5.15.0-208 ARM64 guest, the Landlock helper
+loaded but its fexit hook attachments failed, and the AppArmor helper hit a
+verifier complexity limit. These observations do not determine support on
+other 5.15 builds or architectures. Use `clog check --collector landlock
+--probe-output NEWDIR --json` (or select `apparmor`) to attempt an actual
+attachment and retain its diagnostic output. A successful preliminary check
+alone does not establish that the helper will load or attach.
+
 The optional replay-marker observer invokes each helper directly using the same
 helper-scoped sudo policy, and transfers its private control socket through
 standard input. Sudo policies that proxy standard input for I/O logging may

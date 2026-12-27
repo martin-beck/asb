@@ -30,6 +30,7 @@ app_prepare = body(apparmor, "static __always_inline void check_prepare_exec(")
 land_exit = body(landlock, "static __always_inline void release_task(")
 land_fork = body(landlock, "int BPF_PROG(landlock_admit_fork,")
 land_current = body(landlock, "static __always_inline int admitted_current(")
+land_capability = body(landlock, "static __always_inline int capability_set(")
 
 fixture = r"""
 #include <assert.h>
@@ -43,7 +44,7 @@ typedef uint8_t __u8;
 struct task_struct { __u32 pid, tgid; __u64 start_boottime; struct task_struct *group_leader; };
 struct linux_binprm {};
 struct lifetime { __u32 tgid, pad; __u64 start_ticks; };
-struct task_lifetime { __u32 tgid; __u64 start_ticks; };
+struct task_lifetime { __u32 tgid, pad; __u64 start_ticks; };
 struct depth_key { __u32 tid; __u64 start_ticks; __u16 hook_id; };
 struct pending_key { __u32 tid; __u64 start_ticks; __u16 hook_id; __u8 depth; };
 struct app_depth_key { __u32 tid, pad; __u64 start_ticks; __u16 id, reserved; __u32 zero; };
@@ -59,11 +60,11 @@ struct lifecycle_event {
     __u64 parent_start_ticks, child_start_ticks, parent_start_boottime_ns, child_start_boottime_ns;
     __u64 parent_process_start_boottime_ns, child_process_start_boottime_ns, timestamp_ns;
 };
-struct integrity { __u64 lifecycle_gaps, lifecycle_causes, unmatched_entries, ring_drops; };
+struct integrity { __u64 lifecycle_gaps, lifecycle_causes[9], unmatched_entries, ring_drops; };
 static int admitted_tasks, root_task, depths, inflight, events, live_attach;
-enum { BPF_NOEXIST = 1, MAX_DEPTH = 8, APPARMOR_HOOK_COUNT = 81, LIFECYCLE_IDENTITY_MISMATCH = 1,
-       LIFECYCLE_FORK_PARENT_MISMATCH = 2, LIFECYCLE_FORK_MISSING_START = 4, LIFECYCLE_FORK_MAP_UPDATE = 8,
-       LIFECYCLE_GENERATION_MISMATCH = 128 };
+enum { BPF_NOEXIST = 1, MAX_DEPTH = 8, APPARMOR_HOOK_COUNT = 81, LIFECYCLE_IDENTITY_MISMATCH = 0,
+       LIFECYCLE_FORK_MISSING_START = 1, LIFECYCLE_FORK_MAP_UPDATE = 2,
+       LIFECYCLE_FORK_PARENT_MISMATCH = 5, LIFECYCLE_GENERATION_MISMATCH = 7 };
 static struct lifetime app_slot, app_root;
 static struct task_lifetime land_slot;
 static struct task_lifetime land_root, current;
@@ -139,7 +140,7 @@ static void *bpf_get_current_task_btf(void) { return 0; }
 static int promote_live_thread(struct task_struct *task) { (void)task; return promoted; }
 static void mark_snapshot_exit(__u32 tid) { (void)tid; }
 static int current_identity(struct task_lifetime *identity) { *identity = current; return identity_available; }
-static void lifecycle_failure(__u64 cause) { integrity.lifecycle_gaps++; integrity.lifecycle_causes |= cause; }
+static void lifecycle_failure(__u64 cause) { integrity.lifecycle_gaps++; integrity.lifecycle_causes[cause]++; }
 #define lifecycle_gaps gaps
 #define ring_drops drops
 static int apparmor_fork(struct task_struct *parent, struct task_struct *child) { @APP_FORK@ }
@@ -182,9 +183,9 @@ int main(void) {
     slot_tid = 12;
     apparmor_prepare(&thread); assert(gaps == 2 && slot_tid == 12);
     promoted = 1; apparmor_prepare(&thread); assert(gaps == 3 && slot_tid == 12); promoted = 0; gaps--;
-    for_landlock = true; slot_tid = 9; land_slot = (struct task_lifetime){9, 11}; deleted = 0;
+    for_landlock = true; slot_tid = 9; land_slot = (struct task_lifetime){.tgid = 9, .start_ticks = 11}; deleted = 0;
     landlock_exit(&old);
-    assert(integrity.lifecycle_gaps == 1 && integrity.lifecycle_causes == 1 && deleted == 0);
+    assert(integrity.lifecycle_gaps == 1 && integrity.lifecycle_causes[LIFECYCLE_IDENTITY_MISMATCH] == 1 && deleted == 0);
     assert(slot_tid == 9 && land_slot.start_ticks == 11);
     land_slot.start_ticks = 10; landlock_exit(&old);
     assert(integrity.lifecycle_gaps == 1 && deleted == 1 && slot_tid == 0);
@@ -206,36 +207,36 @@ int main(void) {
     reserved = submitted = discarded = 0;
     assert(apparmor_fork(&same, &child) == 0 && gaps == 4 && discarded == 1 && app_slot.start_ticks == 21);
     reserved = submitted = discarded = 0;
-    for_landlock = true; slot_tid = 11; land_slot = (struct task_lifetime){11, 21};
+    for_landlock = true; slot_tid = 11; land_slot = (struct task_lifetime){.tgid = 11, .start_ticks = 21};
     assert(landlock_fork(&same, &child) == 0 && integrity.lifecycle_gaps == 2);
-    assert((integrity.lifecycle_causes & LIFECYCLE_FORK_MAP_UPDATE) && land_slot.start_ticks == 21 && discarded == 1);
-    reserved = submitted = discarded = 0; slot_tid = 9; land_slot = (struct task_lifetime){9, 10};
+    assert(integrity.lifecycle_causes[LIFECYCLE_FORK_MAP_UPDATE] && land_slot.start_ticks == 21 && discarded == 1);
+    reserved = submitted = discarded = 0; slot_tid = 9; land_slot = (struct task_lifetime){.tgid = 9, .start_ticks = 10};
     assert(landlock_fork(&old, &child) == 0 && slot_tid == 11 && submitted == 1);
     assert(land_record.kind == 1 && land_record.parent_tid == 9 && land_record.child_tid == 11 &&
            land_record.parent_start_boottime_ns == 10 && land_record.child_start_boottime_ns == 20);
-    reserved = submitted = discarded = 0; slot_tid = 9; land_slot = (struct task_lifetime){9, 10};
+    reserved = submitted = discarded = 0; slot_tid = 9; land_slot = (struct task_lifetime){.tgid = 9, .start_ticks = 10};
     reserve_failure = 1;
     assert(landlock_fork(&old, &child) == 0 && slot_tid == 11 && integrity.ring_drops == 1 && !submitted);
-    reserve_failure = 0; slot_tid = 9; land_slot = (struct task_lifetime){9, 10};
+    reserve_failure = 0; slot_tid = 9; land_slot = (struct task_lifetime){.tgid = 9, .start_ticks = 10};
     reserve_failure = 1;
     landlock_exit(&old);
     assert(slot_tid == 0 && integrity.ring_drops == 2 && !submitted);
     reserve_failure = 0;
-    integrity = (struct integrity){}; deleted = 0; current = (struct task_lifetime){9, 10};
-    land_root = (struct task_lifetime){1, 1}; slot_tid = 0;
+    integrity = (struct integrity){}; deleted = 0; current = (struct task_lifetime){.tgid = 9, .start_ticks = 10};
+    land_root = (struct task_lifetime){.tgid = 1, .start_ticks = 1}; slot_tid = 0;
     struct task_lifetime observed = {};
     assert(!landlock_current(&observed) && !integrity.lifecycle_gaps && !deleted);
-    slot_tid = 9; land_slot = (struct task_lifetime){9, 10};
+    slot_tid = 9; land_slot = (struct task_lifetime){.tgid = 9, .start_ticks = 10};
     assert(landlock_current(&observed) && !integrity.lifecycle_gaps);
     land_slot.start_ticks = 11;
     assert(!landlock_current(&observed) && integrity.lifecycle_gaps == 1 && !deleted && land_slot.start_ticks == 11);
-    land_slot = (struct task_lifetime){8, 10};
+    land_slot = (struct task_lifetime){.tgid = 8, .start_ticks = 10};
     assert(!landlock_current(&observed) && integrity.lifecycle_gaps == 2 && !deleted && land_slot.tgid == 8);
-    land_slot = current; land_root = (struct task_lifetime){9, 11};
+    land_slot = current; land_root = (struct task_lifetime){.tgid = 9, .start_ticks = 11};
     assert(!landlock_current(&observed) && integrity.lifecycle_gaps == 3 && !deleted);
     land_root.start_ticks = 10; identity_available = false;
     assert(!landlock_current(&observed) && integrity.lifecycle_gaps == 4 && !deleted);
-    assert(integrity.lifecycle_causes & LIFECYCLE_IDENTITY_MISMATCH);
+    assert(integrity.lifecycle_causes[LIFECYCLE_IDENTITY_MISMATCH]);
     slot_tid = 0;
     assert(!landlock_current(&observed) && integrity.lifecycle_gaps == 4 && !deleted);
     return 0;
@@ -247,4 +248,55 @@ with tempfile.TemporaryDirectory(prefix="asb-bpf-lifecycle-") as temporary:
     executable = pathlib.Path(temporary) / "fixture"
     source.write_text(fixture)
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", str(source), "-o", str(executable)], check=True)
+    subprocess.run([str(executable)], check=True)
+
+capability_fixture = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint32_t __u32;
+typedef uint64_t __u64;
+typedef struct { __u64 val; } kernel_cap_t;
+static int capability_layout;
+static __u32 layout;
+static int map_missing, read_count, read_failure;
+static void *bpf_map_lookup_elem(void *map, const void *key) {
+    assert(map == &capability_layout && *(__u32 *)key == 0);
+    return map_missing ? 0 : &layout;
+}
+static int bpf_probe_read_kernel(void *destination, unsigned size, const void *source) {
+    if (++read_count == read_failure) return -1;
+    memcpy(destination, source, size);
+    return 0;
+}
+static int capability_set(const kernel_cap_t *set, __u64 *result) { @BODY@ }
+int main(void) {
+    __u64 result = 0;
+    kernel_cap_t modern = { .val = 0x87654321fedcba98ULL };
+    __u32 legacy[2] = { 0xfedcba98U, 0x87654321U };
+    layout = 1;
+    assert(capability_set(&modern, &result) && result == modern.val);
+    layout = 2; read_count = 0; result = 0;
+    assert(capability_set((const kernel_cap_t *)legacy, &result) && result == modern.val);
+    read_count = 0; read_failure = 1;
+    assert(!capability_set((const kernel_cap_t *)legacy, &result));
+    read_count = 0; read_failure = 2;
+    assert(!capability_set((const kernel_cap_t *)legacy, &result));
+    read_count = 0; read_failure = 1; layout = 1;
+    assert(!capability_set(&modern, &result));
+    read_failure = 0; layout = 0;
+    assert(!capability_set(&modern, &result));
+    layout = 1; map_missing = 1;
+    assert(!capability_set(&modern, &result));
+    map_missing = 0;
+    assert(!capability_set(0, &result));
+    return 0;
+}
+""".replace("@BODY@", land_capability)
+
+with tempfile.TemporaryDirectory(prefix="asb-bpf-capability-") as temporary:
+    source = pathlib.Path(temporary) / "fixture.c"
+    executable = pathlib.Path(temporary) / "fixture"
+    source.write_text(capability_fixture)
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True)

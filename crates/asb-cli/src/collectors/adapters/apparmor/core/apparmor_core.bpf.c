@@ -5,6 +5,7 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 #define MAX_DEPTH 8
+_Static_assert(APPARMOR_HOOK_COUNT <= 128, "AppArmor hook cookie mask is too small");
 struct lifetime { __u32 tgid, pad; __u64 start_ticks; };
 struct depth_key { __u32 tid, pad; __u64 start_ticks; __u16 id, reserved; __u32 zero; };
 struct pending_key { struct depth_key task; __u32 depth, pad; };
@@ -240,8 +241,12 @@ static __always_inline int apparmor_hook_exit(struct pt_regs *ctx)
 {
     __u64 cookie = bpf_get_attach_cookie(ctx);
     if (!cookie || cookie > APPARMOR_HOOK_COUNT) return 0;
-    __u32 index = cookie - 1;
-    __u16 is_void = (apparmor_void_bits[index / 8] >> (index % 8)) & 1;
+    /* Mask after the bounds check for older verifiers that lose 32-bit bounds
+     * when subtracting one from a checked 64-bit cookie. */
+    __u32 index = (cookie - 1) & 127;
+    __u32 byte = index >> 3;
+    if (byte >= sizeof(apparmor_void_bits)) return 0;
+    __u16 is_void = (apparmor_void_bits[byte] >> (index & 7)) & 1;
     __u32 zero = 0;
     __u64 *unqualified = bpf_map_lookup_elem(&unqualified_returns, &zero);
     if (unqualified && *unqualified) is_void = 1;

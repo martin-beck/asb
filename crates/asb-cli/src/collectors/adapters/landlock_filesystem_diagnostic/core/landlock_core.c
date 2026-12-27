@@ -30,6 +30,7 @@
 
 #define MAGIC 0x41534c4cU
 #define VERSION 6U
+#define OPERATION_CAPSET 14U
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
 #define FALLBACK_COUNT 5U
@@ -69,7 +70,15 @@ _Static_assert(sizeof(struct lifecycle_event) == 80, "Landlock v6 lifecycle ABI"
 /* Version 4 appends the nonblocking final poll outcome; it is not a proof of
  * callback quiescence. 1 means poll consumed no records, 2 means unavailable/error. */
 struct final { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, reserved, drain_outcome; } __attribute__((packed));
-struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes; };
+struct bpf_integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes[9]; };
+#ifndef ASB_BOUNDARY_TEST
+static uint64_t lifecycle_cause_bits(const struct bpf_integrity *receipt) {
+  uint64_t bits = 0;
+  for (unsigned int i = 0; i < 9; i++)
+    if (receipt->lifecycle_causes[i]) bits |= 1ULL << i;
+  return bits;
+}
+#endif
 #define LIFECYCLE_DIAGNOSTIC_V1 (1ULL << 63)
 #define LIFECYCLE_RESIDUAL_DEPTH (1ULL << 3)
 #define LIFECYCLE_RESIDUAL_ADMITTED (1ULL << 4)
@@ -153,6 +162,13 @@ static int receive(void *ctx, void *data, size_t size) {
   }
   if (size == sizeof(struct lifecycle_event)) return emit(5, data, size);
   if (size != sizeof(struct event)) { reader->truncations++; return -1; }
+  const struct event *event = data;
+  if (event->operation == OPERATION_CAPSET && event->values[3]) {
+    if (!reader->truncations)
+      fprintf(stderr, "landlock-core: unreadable capability-set inputs; event omitted\n");
+    reader->truncations++;
+    return 0;
+  }
   return emit(2, data, size);
 }
 #ifndef ASB_BOUNDARY_TEST
@@ -327,6 +343,76 @@ static bool has_struct_field(const struct btf *btf, const char *name, const char
   }
   return false;
 }
+static int unique_named_type(const struct btf *btf, const char *name, uint32_t kind) {
+  int found = -1;
+  for (uint32_t id = 1; id < btf__type_cnt(btf); id++) {
+    const struct btf_type *type = btf__type_by_id(btf, id);
+    const char *type_name = type ? btf__name_by_offset(btf, type->name_off) : NULL;
+    if (type && btf_kind(type) == kind && type_name && !strcmp(type_name, name)) {
+      if (found >= 0) return -1;
+      found = (int)id;
+    }
+  }
+  return found;
+}
+static uint32_t capability_layout(const struct btf *btf, int *cap_type) {
+  int id = unique_named_type(btf, "kernel_cap_t", BTF_KIND_TYPEDEF);
+  int resolved = id < 0 ? -1 : btf__resolve_type(btf, (uint32_t)id);
+  *cap_type = resolved;
+  const struct btf_type *type = resolved < 0 ? NULL : btf__type_by_id(btf, (uint32_t)resolved);
+  if (!type || !btf_is_struct(type) || type->size != 8 || btf_vlen(type) != 1) return 0;
+  const struct btf_member *member = btf_members(type);
+  const char *name = btf__name_by_offset(btf, member->name_off);
+  if (!name || btf_member_bit_offset(type, 0) || btf_member_bitfield_size(type, 0)) return 0;
+  resolved = btf__resolve_type(btf, member->type);
+  const struct btf_type *field = resolved < 0 ? NULL : btf__type_by_id(btf, (uint32_t)resolved);
+  if (!field) return 0;
+  if (!strcmp(name, "val") && btf_is_int(field) && field->size == 8 &&
+      !btf_int_offset(field) && btf_int_bits(field) == 64 && !btf_int_encoding(field)) return 1;
+  if (!strcmp(name, "cap") && btf_is_array(field)) {
+    const struct btf_array *array = btf_array(field);
+    resolved = btf__resolve_type(btf, array->type);
+    const struct btf_type *word = resolved < 0 ? NULL : btf__type_by_id(btf, (uint32_t)resolved);
+    if (array->nelems == 2 && word && btf_is_int(word) && word->size == 4 &&
+        !btf_int_offset(word) && btf_int_bits(word) == 32 && !btf_int_encoding(word)) return 2;
+  }
+  return 0;
+}
+static bool capability_cred_fields(const struct btf *btf, int cap_type, int *cred_type) {
+  int id = unique_named_type(btf, "cred", BTF_KIND_STRUCT);
+  const struct btf_type *type = id < 0 ? NULL : btf__type_by_id(btf, (uint32_t)id);
+  bool inheritable = false, permitted = false;
+  if (!type || cap_type < 0) return false;
+  const struct btf_member *members = btf_members(type);
+  for (unsigned index = 0; index < btf_vlen(type); index++) {
+    const char *name = btf__name_by_offset(btf, members[index].name_off);
+    if (!name || (strcmp(name, "cap_inheritable") && strcmp(name, "cap_permitted"))) continue;
+    if (btf_member_bitfield_size(type, index) || btf_member_bit_offset(type, index) % 8 ||
+        btf__resolve_type(btf, members[index].type) != cap_type) return false;
+    if (!strcmp(name, "cap_inheritable")) { if (inheritable) return false; inheritable = true; }
+    else { if (permitted) return false; permitted = true; }
+  }
+  *cred_type = id;
+  return inheritable && permitted;
+}
+static bool capability_hook_signature(const struct btf *btf, const char *name, int cred_type, int cap_type) {
+  int id = unique_named_type(btf, name, BTF_KIND_FUNC);
+  const struct btf_type *fn = id < 0 ? NULL : btf__type_by_id(btf, (uint32_t)id);
+  const struct btf_type *proto = fn ? btf__type_by_id(btf, fn->type) : NULL;
+  if (!proto || !btf_is_func_proto(proto) || btf_vlen(proto) != 5) return false;
+  int return_id = btf__resolve_type(btf, proto->type);
+  const struct btf_type *ret = return_id < 0 ? NULL : btf__type_by_id(btf, (uint32_t)return_id);
+  if (!ret || !btf_is_int(ret) || ret->size != 4 || btf_int_offset(ret) ||
+      btf_int_bits(ret) != 32 || btf_int_encoding(ret) != BTF_INT_SIGNED) return false;
+  const struct btf_param *args = btf_params(proto);
+  for (unsigned index = 0; index < 5; index++) {
+    int resolved = btf__resolve_type(btf, args[index].type);
+    const struct btf_type *pointer = resolved < 0 ? NULL : btf__type_by_id(btf, (uint32_t)resolved);
+    if (!pointer || !btf_is_ptr(pointer) ||
+        btf__resolve_type(btf, pointer->type) != (index < 2 ? cred_type : cap_type)) return false;
+  }
+  return true;
+}
 static bool copy_namespaces_signature(const struct btf *btf) {
   int id = btf__find_by_name_kind(btf, "copy_namespaces", BTF_KIND_FUNC);
   const struct btf_type *fn = id < 0 ? NULL : btf__type_by_id(btf, (uint32_t)id);
@@ -349,6 +435,26 @@ static bool has_hook(const struct btf *btf, const char *name) {
   char target[128];
   snprintf(target, sizeof(target), "hook_%s", name);
   return has_function(btf, target);
+}
+static uint32_t select_capability_hooks(const struct btf *btf, struct hook_state states[HOOK_COUNT]) {
+  int cap_type = -1, cred_type = -1;
+  uint32_t layout = capability_layout(btf, &cap_type);
+  bool fields = layout && capability_cred_fields(btf, cap_type, &cred_type);
+  bool direct = states[28].status == HOOK_ATTACHED;
+  bool fallback = states[28].fallback == FALLBACK_ATTACHED;
+  if (direct && (!fields || !capability_hook_signature(btf, "hook_capset", cred_type, cap_type))) {
+    fprintf(stderr, "landlock-core: hook_capset is present but its capability layout or signature is unsupported\n");
+    states[28].status = HOOK_VERIFIER_REJECTED;
+    states[28].fallback = FALLBACK_NONE;
+    return 0;
+  }
+  if (fallback && (!fields || !capability_hook_signature(btf, "security_capset", cred_type, cap_type))) {
+    fprintf(stderr, "landlock-core: security_capset is present but its capability layout or signature is unsupported\n");
+    states[28].status = HOOK_VERIFIER_REJECTED;
+    states[28].fallback = FALLBACK_NONE;
+    return 0;
+  }
+  return direct || fallback ? layout : 0;
 }
 static bool select_hook_capabilities(const struct btf *btf, struct hook_state states[HOOK_COUNT]) {
   for (size_t index = 0; index < HOOK_COUNT; index++)
@@ -402,20 +508,22 @@ static int configure_autoload(struct bpf_object *object, const struct hook_state
 static bool live_attach_mode;
 #include "live_attach.h"
 static int seed(struct bpf_object *object, const struct task_lifetime *root, const struct time_base *base,
-  const struct mmap_minimum *minimum) {
+  const struct mmap_minimum *minimum, uint32_t cap_layout) {
   struct bpf_map *target = bpf_object__find_map_by_name(object, "root_task");
   struct bpf_map *admitted = bpf_object__find_map_by_name(object, "admitted_tasks");
   struct bpf_map *clock = bpf_object__find_map_by_name(object, "time_base");
   struct bpf_map *mmap = bpf_object__find_map_by_name(object, "mmap_minimum");
   struct bpf_map *live = bpf_object__find_map_by_name(object, "live_attach");
+  struct bpf_map *caps = bpf_object__find_map_by_name(object, "capability_layout");
   uint64_t live_value = live_attach_mode;
   uint32_t index = ROOT_SLOT;
-  return !target || !admitted || !clock || !mmap || !live ||
+  return !target || !admitted || !clock || !mmap || !live || !caps ||
     bpf_map_update_elem(bpf_map__fd(target), &index, root, BPF_ANY) ||
     bpf_map_update_elem(bpf_map__fd(admitted), &root->tgid, root, BPF_ANY) ||
     bpf_map_update_elem(bpf_map__fd(clock), &index, base, BPF_ANY) ||
     bpf_map_update_elem(bpf_map__fd(live), &index, &live_value, BPF_ANY) ||
-    bpf_map_update_elem(bpf_map__fd(mmap), &index, minimum, BPF_ANY);
+    bpf_map_update_elem(bpf_map__fd(mmap), &index, minimum, BPF_ANY) ||
+    bpf_map_update_elem(bpf_map__fd(caps), &index, &cap_layout, BPF_ANY);
 }
 static void rollback_links(struct instance *instance, size_t before) {
   while (instance->links_count > before)
@@ -539,6 +647,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
   if (!btf || libbpf_get_error(btf)) return -1;
   /* SIGIO evidence requires owner lifecycle hooks and a recoverable file. */
   bool owner_tracking = select_hook_capabilities(btf, states);
+  uint32_t cap_layout = select_capability_hooks(btf, states);
   btf__free(btf);
   unsigned available = 0;
   for (size_t index = 0; index < FALLBACK_COUNT; index++)
@@ -602,7 +711,7 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     if (loaded && mask == previous_mask && ring_bytes < previous_ring_bytes) usleep(100000);
     if (ring_bytes == RING_PREFERRED_BYTES) object_load_was_attempted = false;
   }
-  if (seed(instance->object, root, base, minimum)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1; }
+  if (seed(instance->object, root, base, minimum, cap_layout)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1; }
   const char *lifecycle[] = { "landlock_admit_fork", "landlock_admit_exec", "landlock_release_exit" };
   for (size_t index = 0; index < 3; index++) {
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle[index]))) {
@@ -700,7 +809,7 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
   if (instance->receipt.lifecycle_gaps || depths_left || admitted_left ||
       (instance->exit_destroy_attempted && instance->exit_destroy_result)) {
     fprintf(stderr, "landlock-core: lifecycle diagnostics causes=0x%llx remaining_depths=%llu remaining_admitted=%llu\n",
-      (unsigned long long)instance->receipt.lifecycle_causes,
+      (unsigned long long)lifecycle_cause_bits(&instance->receipt),
       (unsigned long long)depths_left, (unsigned long long)admitted_left);
     fprintf(stderr, "landlock-core: exit_link_destroy_call attempted=%u begin_monotonic_ns=%llu end_monotonic_ns=%llu result=%d\n",
       instance->exit_destroy_attempted,
@@ -715,7 +824,7 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
   total->unmatched_entries += instance->receipt.unmatched_entries;
   total->lifecycle_gaps += instance->receipt.lifecycle_gaps;
   total->reader_truncations += instance->receipt.reader_truncations;
-  total->reserved = LIFECYCLE_DIAGNOSTIC_V1 | instance->receipt.lifecycle_causes;
+  total->reserved = LIFECYCLE_DIAGNOSTIC_V1 | lifecycle_cause_bits(&instance->receipt);
   if (inflight_left == UINT64_MAX || depths_left == UINT64_MAX || admitted_left == UINT64_MAX) {
     reader->truncations++;
   } else {
