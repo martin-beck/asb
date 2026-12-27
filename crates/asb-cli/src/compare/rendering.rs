@@ -1691,10 +1691,24 @@ fn usable_collector_document<'a>(
     documents.get(analysis).or(receipt)
 }
 
+fn shutdown_raw_verified(documents: &BTreeMap<String, Value>, collector: &str) -> bool {
+    match collector {
+        "landlock" => documents
+            .get("landlock-raw-verification")
+            .is_some_and(|verification| {
+                verification["raw_capture_bound"] == true
+                    && verification["status"] != "raw-capture-unavailable"
+            }),
+        "apparmor" => documents.contains_key("apparmor-complete-event-details"),
+        _ => false,
+    }
+}
+
 fn render_final_lifecycle(
     collector: &str,
     receipt: Option<&Value>,
     analysis: Option<&Value>,
+    raw_verified: bool,
 ) -> String {
     let evidence = receipt
         .and_then(|value| value.get("final_lifecycle"))
@@ -1718,7 +1732,9 @@ fn render_final_lifecycle(
     } else {
         "unconfirmed"
     };
-    let shutdown = analysis.and_then(|value| value.pointer("/coverage/shutdown_evidence"));
+    let shutdown = analysis
+        .filter(|_| raw_verified)
+        .and_then(|value| value.pointer("/coverage/shutdown_evidence"));
     let poll = match shutdown.and_then(|value| value["final_ring_poll"].as_str()) {
         Some("observed-empty") => "observed empty",
         Some("not-empty-or-failed") => "not empty or failed",
@@ -1924,6 +1940,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     row.collector_documents.get(collector),
                     row.collector_documents
                         .get(&format!("{collector}-analysis")),
+                    shutdown_raw_verified(&row.collector_documents, collector),
                 ));
             }
         }
@@ -4589,7 +4606,7 @@ mod tests {
         let analysis = serde_json::json!({"coverage":{"shutdown_evidence":{
             "final_ring_poll":"observed-empty","probe_detach_calls":"unconfirmed",
             "kernel_callback_quiescence":"unknown"}}});
-        let html = render_final_lifecycle("landlock", Some(&receipt), Some(&analysis));
+        let html = render_final_lifecycle("landlock", Some(&receipt), Some(&analysis), true);
         assert!(html.contains("interruption requested: yes; acknowledged: no; stop preceded terminal observation: unknown"));
         assert!(html.contains(
             "Buffered producer pipe drain: observed after collector guardian settlement"
@@ -4599,26 +4616,65 @@ mod tests {
         assert!(html.contains("not EOF or kernel ring drain"));
         assert!(html.contains("Kernel callback quiescence: unknown"));
         assert!(
-            render_final_lifecycle("apparmor", Some(&serde_json::json!({})), None)
+            render_final_lifecycle("apparmor", Some(&serde_json::json!({})), None, false)
                 .contains("legacy, missing or unsupported")
         );
         let mut malformed = receipt.clone();
         malformed["final_lifecycle"]["collector_guardian_cleanup_confirmed"] =
             serde_json::json!("true");
         assert!(
-            render_final_lifecycle("apparmor", Some(&malformed), None)
+            render_final_lifecycle("apparmor", Some(&malformed), None, false)
                 .contains("Buffered producer pipe drain: unconfirmed")
         );
         malformed["final_lifecycle"]["schema_version"] = serde_json::json!(2);
         assert!(
-            render_final_lifecycle("apparmor", Some(&malformed), None)
+            render_final_lifecycle("apparmor", Some(&malformed), None, false)
                 .contains("legacy, missing or unsupported")
         );
         let unexpected = serde_json::json!({"coverage":{"shutdown_evidence":{
             "final_ring_poll":"<script>"}}});
-        let fallback = render_final_lifecycle("apparmor", Some(&receipt), Some(&unexpected));
+        let fallback = render_final_lifecycle("apparmor", Some(&receipt), Some(&unexpected), true);
         assert!(fallback.contains("Final ring poll: unconfirmed"));
         assert!(!fallback.contains("<script>"));
+    }
+
+    #[test]
+    fn final_lifecycle_landlock_requires_loader_verified_raw_poll() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "landlock-shutdown-raw-verification-",
+        )
+        .unwrap();
+        let receipt = json!({"status":"observed-incomplete", "final_lifecycle": {
+            "schema_version":1,
+            "producer_capture_complete":true,
+            "collector_guardian_cleanup_confirmed":true,
+            "producer_pipe_buffer_drain":"observed"
+        }});
+        let analysis = json!({"status":"observed-incomplete", "coverage": {
+            "shutdown_evidence":{"final_ring_poll":"observed-empty"}
+        }});
+        fs::write(root.join("landlock.json"), receipt.to_string()).unwrap();
+        fs::write(root.join("landlock-analysis.json"), analysis.to_string()).unwrap();
+        for status in [None, Some("failed"), Some("unavailable")] {
+            let mut receipt = receipt.clone();
+            if let Some(status) = status {
+                receipt["status"] = json!(status);
+            }
+            fs::write(root.join("landlock.json"), receipt.to_string()).unwrap();
+            let (_, _, _, documents) =
+                source::load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
+            assert!(!shutdown_raw_verified(&documents, "landlock"));
+            let html = render_final_lifecycle(
+                "landlock",
+                documents.get("landlock"),
+                documents.get("landlock-analysis"),
+                shutdown_raw_verified(&documents, "landlock"),
+            );
+            assert!(html.contains("Final ring poll: unconfirmed"), "{status:?}");
+            assert!(!html.contains("Final ring poll: observed empty"));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
