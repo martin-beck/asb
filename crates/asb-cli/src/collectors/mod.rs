@@ -856,6 +856,7 @@ pub(crate) trait CollectorAdapter: Sync {
         _: &crate::measurements::turns::Boundaries,
         _: Option<&crate::measurements::turns::SessionTimeline>,
         _: &str,
+        _: Option<&crate::measurements::callback_windows::Projection>,
     ) -> Result<(), String> {
         Ok(())
     }

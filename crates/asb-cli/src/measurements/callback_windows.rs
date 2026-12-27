@@ -43,6 +43,23 @@ pub(crate) struct Projection {
     sessions: BTreeSet<u64>,
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_projection(start_ns: u64, end_ns: u64) -> Projection {
+    Projection {
+        clock_domain: "fixture".into(),
+        primary_quality: Quality::Partial,
+        delegated_quality: Quality::Unavailable,
+        windows: vec![CallbackWindow {
+            session: 1,
+            turn: 1,
+            operation: "turn-1-tool-1".into(),
+            start_ns,
+            end_ns,
+        }],
+        sessions: BTreeSet::from([1]),
+    }
+}
+
 /// A separate producer must establish delegation coverage for this attempt.
 /// Existing adapter timelines alone cannot construct this proof.
 #[allow(dead_code)] // No production consumer has established this contract yet.
@@ -60,6 +77,94 @@ pub(crate) enum Classification<'a> {
     Ambiguous,
     Unavailable,
     Outside,
+}
+
+/// Candidate counts are temporal observations, not ownership or exhaustive coverage.
+pub(crate) struct CandidateCounter {
+    windows: super::turn_attribution::WindowIndex<usize>,
+    projection: Projection,
+    counts: BTreeMap<usize, u64>,
+    observed: u64,
+    outside: u64,
+    boundary: u64,
+    overlap: u64,
+    invalid: u64,
+}
+
+impl CandidateCounter {
+    pub(crate) fn new(projection: &Projection) -> Self {
+        use super::turn_attribution::{Interval, WindowIndex};
+        Self {
+            windows: WindowIndex::new(
+                projection
+                    .windows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, window)| {
+                        (
+                            Interval {
+                                start: window.start_ns,
+                                end: window.end_ns,
+                            },
+                            index,
+                        )
+                    })
+                    .collect(),
+            ),
+            projection: projection.clone(),
+            counts: BTreeMap::new(),
+            observed: 0,
+            outside: 0,
+            boundary: 0,
+            overlap: 0,
+            invalid: 0,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, start: Option<u64>, end: Option<u64>) -> Result<(), String> {
+        use super::turn_attribution::{Association, Interval, Unattributed};
+        self.observed = self
+            .observed
+            .checked_add(1)
+            .ok_or("callback count overflow")?;
+        let Some((start, end)) = start
+            .zip(end)
+            .filter(|(start, end)| *start > 0 && start < end)
+        else {
+            self.invalid = self
+                .invalid
+                .checked_add(1)
+                .ok_or("callback count overflow")?;
+            return Ok(());
+        };
+        let slot = match self.windows.classify(Interval { start, end }) {
+            Association::Associated(index) => self.counts.entry(index).or_default(),
+            Association::Unattributed(Unattributed::NoWindow) => &mut self.outside,
+            Association::Unattributed(Unattributed::Boundary) => &mut self.boundary,
+            Association::Unattributed(Unattributed::OverlappingWindows) => &mut self.overlap,
+            Association::Unattributed(_) => &mut self.invalid,
+        };
+        *slot = slot.checked_add(1).ok_or("callback count overflow")?;
+        Ok(())
+    }
+
+    pub(crate) fn document(&self) -> serde_json::Value {
+        let quality = |value| match value {
+            Quality::Observed => "observed",
+            Quality::Partial => "partial",
+            Quality::Unavailable => "unavailable",
+        };
+        let rows: Vec<_> = self.counts.iter().map(|(index, events)| {
+            let window = &self.projection.windows[*index];
+            serde_json::json!({"session":window.session,"turn":window.turn,"operation":window.operation,"events":events})
+        }).collect();
+        serde_json::json!({"schema_version":1,"status":"candidate-temporal-observation",
+            "interpretation":"Observed callback overlap only; not causal ownership or complete delegation coverage.",
+            "delegation_coverage":"unknown", "primary_quality":quality(self.projection.primary_quality),
+            "delegated_quality":quality(self.projection.delegated_quality),
+            "observed":self.observed,"candidates":rows,"outside_observed_windows":self.outside,
+            "boundary":self.boundary,"overlapping_windows":self.overlap,"invalid_clock_or_interval":self.invalid})
+    }
 }
 
 #[allow(dead_code)]
@@ -408,6 +513,40 @@ mod tests {
                 ),
                 Classification::Unavailable
             );
+        }
+    }
+
+    #[test]
+    fn candidate_counts_are_observational_bounded_and_partitioned() {
+        for source in ["pi-extension-lifecycle-v1", "opencode-plugin-lifecycle-v1"] {
+            let mut projection = run(source, |_, _| {});
+            projection.primary_quality = Quality::Partial;
+            projection.windows.push(CallbackWindow {
+                session: 2,
+                turn: 1,
+                operation: "session-2-turn-1-tool-1".into(),
+                start_ns: 150,
+                end_ns: 170,
+            });
+            let mut counter = CandidateCounter::new(&projection);
+            for (start, end) in [
+                (Some(125), Some(130)),
+                (Some(120), Some(130)),
+                (Some(155), Some(160)),
+                (Some(190), Some(195)),
+                (None, Some(140)),
+            ] {
+                counter.observe(start, end).unwrap();
+            }
+            let document = counter.document();
+            assert_eq!(document["observed"], 5);
+            assert_eq!(document["candidates"][0]["events"], 1);
+            assert_eq!(document["boundary"], 1);
+            assert_eq!(document["overlapping_windows"], 1);
+            assert_eq!(document["outside_observed_windows"], 1);
+            assert_eq!(document["invalid_clock_or_interval"], 1);
+            assert_eq!(document["primary_quality"], "partial");
+            assert_eq!(document["delegation_coverage"], "unknown");
         }
     }
 

@@ -1716,6 +1716,9 @@ mod tests {
                     &boundaries,
                     Some(&sessions),
                     "first",
+                    Some(&crate::measurements::callback_windows::fixture_projection(
+                        1, 30,
+                    )),
                 )
                 .unwrap();
             let summary: Value = serde_json::from_slice(
@@ -1723,6 +1726,12 @@ mod tests {
             )
             .unwrap();
             assert_eq!(summary["observed"], 5);
+            assert_eq!(summary["callback_candidates"]["observed"], 5);
+            assert_eq!(summary["callback_candidates"]["primary_quality"], "partial");
+            assert_eq!(
+                summary["callback_candidates"]["delegation_coverage"],
+                "unknown"
+            );
             assert_eq!(
                 summary["by_session_turn"],
                 json!([
@@ -1739,7 +1748,8 @@ mod tests {
                         &mut session,
                         &boundaries,
                         Some(&sessions),
-                        "second"
+                        "second",
+                        None,
                     )
                     .is_err()
             );

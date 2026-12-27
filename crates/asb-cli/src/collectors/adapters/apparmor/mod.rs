@@ -1171,6 +1171,7 @@ impl CollectorAdapter for AppArmorCollector {
         boundaries: &turns::Boundaries,
         sessions: Option<&turns::SessionTimeline>,
         publication: &str,
+        callbacks: Option<&measurements::callback_windows::Projection>,
     ) -> Result<(), String> {
         if !session.state::<State>().borrow().enabled {
             return Ok(());
@@ -1189,20 +1190,27 @@ impl CollectorAdapter for AppArmorCollector {
             .ok_or("AppArmor event pages unavailable")?;
         let mut counter =
             measurements::turn_attribution::SessionCounter::new(boundaries, sessions)?;
+        let mut candidates = callbacks.map(measurements::callback_windows::CandidateCounter::new);
         detail::visit_pages(&session.dir, manifest, |events| {
             for event in events {
-                counter.observe(
-                    event["entry_kernel_ns"]
-                        .as_u64()
-                        .and_then(|value| clock.normalize(value)),
-                    event["exit_kernel_ns"]
-                        .as_u64()
-                        .and_then(|value| clock.normalize(value)),
-                );
+                let start = event["entry_kernel_ns"]
+                    .as_u64()
+                    .and_then(|value| clock.normalize(value));
+                let end = event["exit_kernel_ns"]
+                    .as_u64()
+                    .and_then(|value| clock.normalize(value));
+                counter.observe(start, end);
+                if let Some(candidates) = &mut candidates {
+                    candidates.observe(start, end)?;
+                }
             }
             Ok(())
         })?;
         let mut document = counter.document("apparmor");
+        document["callback_candidates"] = candidates.map_or_else(
+            || serde_json::json!({"schema_version":1,"status":"unavailable"}),
+            |counter| counter.document(),
+        );
         document["publication"] = serde_json::json!(publication);
         document["capture_quality"] = serde_json::json!({
             "admission_precedes_execution":state.attached && !state.attach,

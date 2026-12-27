@@ -2350,9 +2350,83 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
         return None;
     }
     let quality = session_temporal_quality(document.get("capture_quality"), collector);
+    let callbacks = match document.get("callback_candidates") {
+        None => String::new(),
+        Some(value) => render_callback_candidates(value).unwrap_or_else(|| {
+            "<p>Callback candidate observations unavailable or invalid.</p>".into()
+        }),
+    };
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p>{quality}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p>{quality}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{callbacks}"
     ))
+}
+
+fn render_callback_candidates(value: &Value) -> Option<String> {
+    if value["schema_version"] != 1
+        || value["status"] != "candidate-temporal-observation"
+        || value["delegation_coverage"] != "unknown"
+    {
+        return None;
+    }
+    let quality = |name: &str| {
+        value[name]
+            .as_str()
+            .filter(|v| matches!(*v, "observed" | "partial" | "unavailable"))
+    };
+    let primary = quality("primary_quality")?;
+    let delegated = quality("delegated_quality")?;
+    let observed = value["observed"].as_u64()?;
+    let outside = value["outside_observed_windows"].as_u64()?;
+    let boundary = value["boundary"].as_u64()?;
+    let overlap = value["overlapping_windows"].as_u64()?;
+    let invalid = value["invalid_clock_or_interval"].as_u64()?;
+    let mut total = outside
+        .checked_add(boundary)?
+        .checked_add(overlap)?
+        .checked_add(invalid)?;
+    let candidates = value["candidates"].as_array()?;
+    if candidates.len() > 4096 {
+        return None;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rows = String::new();
+    for candidate in candidates {
+        let session = candidate["session"].as_u64()?;
+        let turn = candidate["turn"].as_u64()?;
+        let operation = candidate["operation"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)?;
+        let events = candidate["events"].as_u64()?;
+        if session == 0 || turn == 0 || events == 0 || !seen.insert((session, turn, operation)) {
+            return None;
+        }
+        total = total.checked_add(events)?;
+        rows.push_str(&format!(
+            "<tr><td>{session}</td><td>{turn}</td><td>{}</td><td>{events}</td></tr>",
+            escape(operation)
+        ));
+    }
+    if total != observed {
+        return None;
+    }
+    Some(format!(
+        "<details><summary>Observed callback candidates (not causal)</summary><p>Callback overlap is not causal ownership; delegation coverage is unknown. Primary callbacks: {primary}; delegated callbacks: {delegated}. Unobserved delegated work can change these candidates.</p><p>Intervals: {observed}; outside observed callbacks: {outside}; crossing a boundary: {boundary}; overlapping callbacks: {overlap}; invalid clock or interval: {invalid}.</p><table><thead><tr><th>Session</th><th>Turn</th><th>Operation</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table></details>"
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn callback_candidates_render_uncertainty_and_reject_invalid_partition() {
+    let mut value = serde_json::json!({"schema_version":1,"status":"candidate-temporal-observation",
+        "delegation_coverage":"unknown","primary_quality":"partial","delegated_quality":"unavailable",
+        "observed":3,"outside_observed_windows":1,"boundary":0,"overlapping_windows":1,"invalid_clock_or_interval":0,
+        "candidates":[{"session":1,"turn":1,"operation":"<tool>","events":1}]});
+    let html = render_callback_candidates(&value).unwrap();
+    assert!(html.contains("not causal"));
+    assert!(html.contains("delegation coverage is unknown"));
+    assert!(html.contains("&lt;tool&gt;"));
+    value["observed"] = 4.into();
+    assert!(render_callback_candidates(&value).is_none());
 }
 
 fn session_temporal_quality(quality: Option<&Value>, collector: &str) -> String {

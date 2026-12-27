@@ -398,6 +398,43 @@ mod tests {
     }
 
     #[test]
+    fn callback_candidates_require_current_published_session_turn() {
+        let token = "current";
+        let (boundaries, timeline) = temporal_timeline_fixture(token);
+        let mut documents = BTreeMap::from([
+            ("agent-turns".into(), boundaries),
+            ("agent-sessions".into(), timeline),
+            (
+                "turn-measurements".into(),
+                serde_json::json!({"session_temporal_publication":token}),
+            ),
+            (
+                "apparmor-session-temporal".into(),
+                serde_json::json!({"publication":token,
+                "status":"temporal-observation","by_session_turn":[],"callback_candidates":{
+                    "status":"candidate-temporal-observation","candidates":[{"session":1,"turn":1}]}}),
+            ),
+        ]);
+        let run = serde_json::json!({"session_temporal_publication":token});
+        validate_session_temporal_publication(&mut documents, Some(&run));
+        assert_eq!(
+            documents["apparmor-session-temporal"]["callback_candidates"]["status"],
+            "candidate-temporal-observation"
+        );
+        documents.get_mut("apparmor-session-temporal").unwrap()["callback_candidates"]["candidates"]
+            [0]["session"] = 2.into();
+        validate_session_temporal_publication(&mut documents, Some(&run));
+        assert_eq!(
+            documents["apparmor-session-temporal"]["callback_candidates"]["status"],
+            "unavailable"
+        );
+        assert_eq!(
+            documents["apparmor-session-temporal"]["status"],
+            "temporal-observation"
+        );
+    }
+
+    #[test]
     fn optional_session_temporal_evidence_never_blocks_historical_comparison() {
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-optional-session-")
@@ -2287,6 +2324,27 @@ fn validate_session_temporal_publication(
                 || value.get("publication").and_then(Value::as_str) != publication.as_deref())
         {
             *value = serde_json::json!({"schema_version":1,"status":"unavailable"});
+        }
+        if let Some(value) = documents.get_mut(name)
+            && value["callback_candidates"]["status"] == "candidate-temporal-observation"
+            && !value["callback_candidates"]["candidates"]
+                .as_array()
+                .is_some_and(|rows| {
+                    rows.len() <= 4096
+                        && rows.iter().all(|row| {
+                            row["session"]
+                                .as_u64()
+                                .zip(row["turn"].as_u64())
+                                .is_some_and(|(session, turn)| {
+                                    timeline.as_ref().is_some_and(|timeline| {
+                                        timeline.contains_turn(session, turn)
+                                    })
+                                })
+                        })
+                })
+        {
+            value["callback_candidates"] =
+                serde_json::json!({"schema_version":1,"status":"unavailable"});
         }
     }
 }

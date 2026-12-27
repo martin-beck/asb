@@ -2363,6 +2363,30 @@ pub(crate) fn publish(
         }
     });
     validate_semantic_operations(&semantic_operations, &raw_boundaries)?;
+    // Keep callback candidates tied to this attempt's successfully published evidence.
+    let callback_projection = if marker_publication.is_ok()
+        && timing_result.is_ok()
+        && (delegated.is_none() || delegated_result.is_ok())
+    {
+        published_sessions
+            .and_then(|sessions| {
+                super::callback_windows::project(
+                    &raw_boundaries,
+                    sessions,
+                    &semantic_operations,
+                    accepted_markers.as_ref(),
+                    timing,
+                    delegated,
+                )
+                .ok()
+            })
+            .filter(|projection| {
+                projection.primary_quality != super::callback_windows::Quality::Unavailable
+                    || projection.delegated_quality != super::callback_windows::Quality::Unavailable
+            })
+    } else {
+        None
+    };
     let execution = session.execution_window_document();
     let controller_execution_envelope =
         controller_execution_envelope_from_document(&execution, &raw_boundaries);
@@ -2389,6 +2413,7 @@ pub(crate) fn publish(
             &raw_boundaries,
             published_sessions,
             &temporal_publication,
+            callback_projection.as_ref(),
         ) {
             eprintln!(
                 "ASB: optional {} session temporal observations unavailable: {error}",
@@ -5763,6 +5788,7 @@ mod tests {
                 _: &Boundaries,
                 _: Option<&SessionTimeline>,
                 _: &str,
+                _: Option<&super::super::callback_windows::Projection>,
             ) -> Result<(), String> {
                 Err("simulated optional write failure".into())
             }
@@ -5797,6 +5823,7 @@ mod tests {
                 _: &Boundaries,
                 sessions: Option<&SessionTimeline>,
                 publication: &str,
+                _: Option<&super::super::callback_windows::Projection>,
             ) -> Result<(), String> {
                 let sessions = sessions.ok_or("timeline unavailable")?;
                 super::super::write_json(
