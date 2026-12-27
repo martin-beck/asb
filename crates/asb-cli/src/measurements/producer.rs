@@ -351,6 +351,13 @@ enum SpawnMode {
 pub(super) struct PreparedOwnedChannel(OwnedChannel, std::process::Stdio);
 
 #[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(super) struct SpawnCustody {
+    pub(super) safe_to_release: bool,
+    pub(super) receipt: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) enum StartupPoll {
     Running,
     PrincipalExited,
@@ -487,7 +494,7 @@ impl Producer {
             startup_timeout,
             SpawnMode::Ordinary,
             #[cfg(target_os = "linux")]
-            None,
+            (None, None),
         )
     }
 
@@ -506,7 +513,7 @@ impl Producer {
             None,
             None,
             SpawnMode::RetryBusyExecutable,
-            None,
+            (None, None),
         )
     }
 
@@ -529,7 +536,7 @@ impl Producer {
             dependency,
             startup_timeout,
             SpawnMode::OwnedChannel,
-            None,
+            (None, None),
         )
     }
 
@@ -552,6 +559,7 @@ impl Producer {
         files: [File; 2],
         startup_timeout: Duration,
         channel: PreparedOwnedChannel,
+        custody: &mut SpawnCustody,
     ) -> Result<Self, String> {
         Self::spawn_inner(
             command,
@@ -561,7 +569,7 @@ impl Producer {
             None,
             Some(startup_timeout),
             SpawnMode::OwnedChannel,
-            Some(channel),
+            (Some(channel), Some(custody)),
         )
     }
 
@@ -574,10 +582,17 @@ impl Producer {
         dependency: Option<Arc<dyn Send + Sync>>,
         startup_timeout: Option<Duration>,
         mode: SpawnMode,
-        #[cfg(target_os = "linux")] prepared_channel: Option<PreparedOwnedChannel>,
+        #[cfg(target_os = "linux")] prepared: (
+            Option<PreparedOwnedChannel>,
+            Option<&mut SpawnCustody>,
+        ),
     ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
+            let (prepared_channel, mut custody) = prepared;
+            if let Some(custody) = custody.as_deref_mut() {
+                custody.safe_to_release = true;
+            }
             let request_channel = matches!(mode, SpawnMode::OwnedChannel);
             let retry_busy_exec = matches!(mode, SpawnMode::RetryBusyExecutable);
             // Privileged launchers may suppress forwarding a targeted SIGINT
@@ -628,6 +643,9 @@ impl Producer {
                 command.env_remove(crate::process_gate::COLLECTOR_CHANNEL_STDIN);
             }
             let gate = gate.map_err(|error| error.to_string())?;
+            if let Some(custody) = custody.as_deref_mut() {
+                custody.safe_to_release = false;
+            }
             let stopped = Arc::new(AtomicBool::new(false));
             let request = Arc::clone(&stopped);
             let principal_state = Arc::new(AtomicU32::new(0));
@@ -750,10 +768,16 @@ impl Producer {
                                 }
                             }
                         });
+                    if cleanup.is_none() && let Some(custody) = custody.as_deref_mut() {
+                        custody.safe_to_release = true;
+                    }
                     if let Some(cleanup) = &cleanup {
                         let context = STARTUP_CUSTODY.with(|slot| slot.borrow().clone());
                         if let Some(context) = context {
                             let receipt = gate.retain_until_reaped();
+                            if let Some(custody) = custody {
+                                custody.receipt = receipt.clone();
+                            }
                             let mut failure = context
                                 .failure
                                 .lock()
