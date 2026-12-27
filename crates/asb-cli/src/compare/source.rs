@@ -30,6 +30,88 @@ pub(crate) fn open_landlock_capture(directory: &Path) -> Result<Option<fs::File>
     Ok(Some(file))
 }
 
+fn failed_landlock_diagnostic(directory: &Path, documents: &BTreeMap<String, Value>) -> Value {
+    failed_landlock_diagnostic_with_hook(directory, documents, |_| {})
+}
+
+fn failed_landlock_diagnostic_with_hook(
+    directory: &Path,
+    documents: &BTreeMap<String, Value>,
+    between_reads: impl FnOnce(&fs::File),
+) -> Value {
+    let unavailable = || serde_json::json!({"schema_version":1,"status":"unavailable"});
+    let Some(receipt) = documents.get("landlock") else {
+        return unavailable();
+    };
+    if receipt["status"] != "failed"
+        || receipt["final_lifecycle"]["schema_version"] != 1
+        || receipt["final_lifecycle"]["producer_capture_complete"] != true
+        || receipt["final_lifecycle"]["collector_guardian_cleanup_confirmed"] != true
+    {
+        return unavailable();
+    }
+    let identity = |value: &Value| {
+        Some((
+            u32::try_from(value["pid"].as_u64()?)
+                .ok()
+                .filter(|pid| *pid != 0)?,
+            value["start_time_ticks"]
+                .as_u64()
+                .filter(|ticks| *ticks != 0)?,
+        ))
+    };
+    let direct = documents.get("execution-target").and_then(|value| {
+        (value["schema_version"] == 1).then(|| {
+            identity(&serde_json::json!({"pid":value["host_pid"],"start_time_ticks":value["start_time_ticks"]}))
+        }).flatten()
+    });
+    let attached = documents.get("measurement-target").and_then(|value| {
+        (value["schema_version"] == 1)
+            .then(|| identity(&value["root"]))
+            .flatten()
+    });
+    if documents.contains_key("execution-target") && direct.is_none()
+        || documents.contains_key("measurement-target") && attached.is_none()
+    {
+        return unavailable();
+    }
+    if direct.is_some() && attached.is_some() && direct != attached {
+        return unavailable();
+    }
+    let Some((pid, ticks, attach)) = attached
+        .map(|(pid, ticks)| (pid, ticks, true))
+        .or_else(|| direct.map(|(pid, ticks)| (pid, ticks, false)))
+    else {
+        return unavailable();
+    };
+    let Some(mut raw) = open_landlock_capture(directory).ok().flatten() else {
+        return unavailable();
+    };
+    let decode = |file: &mut fs::File| {
+        crate::collectors::adapters::landlock::failed_capture_diagnostic(
+            std::io::BufReader::new(file),
+            pid,
+            ticks,
+            attach,
+        )
+    };
+    let Ok(first) = decode(&mut raw) else {
+        return unavailable();
+    };
+    between_reads(&raw);
+    use std::io::Seek;
+    if raw.rewind().is_err() {
+        return unavailable();
+    }
+    let Ok(second) = decode(&mut raw) else {
+        return unavailable();
+    };
+    if first != second {
+        return unavailable();
+    }
+    first
+}
+
 pub(crate) fn open_apparmor_capture(directory: &Path) -> Result<fs::File, String> {
     let path = directory.join("apparmor.stdout");
     let mut options = fs::OpenOptions::new();
@@ -2953,6 +3035,7 @@ fn load_collectors_inner(
                         | "apparmor-complete-event-details.json"
                         | "landlock-raw-verification.json"
                         | "landlock-effective-qualification.json"
+                        | "landlock-failure-diagnostic.json"
                         | "landlock-page-directory.json"
                         | "landlock-candidate-events.json"
                 )
@@ -3551,6 +3634,8 @@ fn load_collectors_inner(
             && !key.starts_with("landlock-analysis.")
     });
     if let Some(status) = &landlock_failure {
+        let diagnostic = failed_landlock_diagnostic(measurement_dir, &documents);
+        documents.insert("landlock-failure-diagnostic".into(), diagnostic);
         documents.insert(
             "landlock-effective-qualification".into(),
             serde_json::json!({
@@ -3694,6 +3779,142 @@ fn load_collectors_inner(
 #[cfg(test)]
 mod landlock_qualification_tests {
     use super::*;
+
+    #[test]
+    fn failed_landlock_diagnostic_is_optional_and_cannot_be_forged() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "landlock-failure-diagnostic-",
+        )
+        .unwrap();
+        fs::write(
+            root.join("landlock.json"),
+            serde_json::json!({"status":"failed",
+            "final_lifecycle":{"schema_version":1,"producer_capture_complete":true,
+                "collector_guardian_cleanup_confirmed":true}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("execution-target.json"),
+            serde_json::json!({"schema_version":1,"host_pid":42,"start_time_ticks":123})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("landlock-failure-diagnostic.json"),
+            serde_json::json!({"status":"recorded-unverified","private":"forged"}).to_string(),
+        )
+        .unwrap();
+        let mut metrics = BTreeMap::new();
+        let (_, _, _, documents) = load_collectors(&root, true, &mut metrics).unwrap();
+        assert_eq!(
+            documents["landlock-failure-diagnostic"]["status"],
+            "unavailable"
+        );
+        assert!(
+            documents["landlock-failure-diagnostic"]
+                .get("private")
+                .is_none()
+        );
+        fs::write(root.join("landlock.stdout"), b"malformed").unwrap();
+        let (_, _, _, documents) = load_collectors(&root, true, &mut metrics).unwrap();
+        assert_eq!(
+            documents["landlock-failure-diagnostic"]["status"],
+            "unavailable"
+        );
+        assert!(metrics.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_landlock_real_report_diagnostic_when_supplied() {
+        let Some(directory) = std::env::var_os("ASB_TEST_LANDLOCK_FAILURE_CAPTURE") else {
+            return;
+        };
+        let mut metrics = BTreeMap::new();
+        let (_, _, _, documents) =
+            load_collectors(Path::new(&directory), true, &mut metrics).unwrap();
+        let diagnostic = &documents["landlock-failure-diagnostic"];
+        assert_eq!(diagnostic["status"], "recorded-unverified");
+        assert_eq!(diagnostic["attempt_association"], "unverified");
+        assert_eq!(diagnostic["capture_association"], "unverified");
+        assert_eq!(diagnostic["integrity"]["lifecycle_gaps"], 1);
+        assert_eq!(
+            diagnostic["lifecycle_causes"],
+            serde_json::json!(["residual_admitted"])
+        );
+        assert_eq!(
+            documents["landlock-effective-qualification"]["status"],
+            "failed"
+        );
+        assert!(metrics.is_empty());
+    }
+
+    #[test]
+    fn failed_landlock_stale_receipt_and_capture_races_are_unverified_when_supplied() {
+        let Some(directory) = std::env::var_os("ASB_TEST_LANDLOCK_FAILURE_CAPTURE") else {
+            return;
+        };
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-failure-races-")
+                .unwrap();
+        for name in ["landlock.stdout", "landlock.json", "execution-target.json"] {
+            fs::copy(Path::new(&directory).join(name), root.join(name)).unwrap();
+        }
+        let mut metrics = BTreeMap::new();
+        let (_, _, _, documents) = load_collectors_for_run(
+            &root,
+            true,
+            &mut metrics,
+            &serde_json::json!({"task":{"attempt_id":"different-attempt"}}),
+        )
+        .unwrap();
+        let diagnostic = &documents["landlock-failure-diagnostic"];
+        assert_eq!(diagnostic["status"], "recorded-unverified");
+        assert_eq!(diagnostic["attempt_association"], "unverified");
+        assert_eq!(diagnostic["capture_association"], "unverified");
+
+        let receipt = documents["landlock"].clone();
+        let target = documents["execution-target"].clone();
+        let evidence = BTreeMap::from([
+            ("landlock".to_owned(), receipt),
+            ("execution-target".to_owned(), target),
+        ]);
+        let changed = failed_landlock_diagnostic_with_hook(&root, &evidence, |_| {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(root.join("landlock.stdout"))
+                .unwrap()
+                .write_all(b"changed")
+                .unwrap();
+        });
+        assert_eq!(changed["status"], "unavailable");
+
+        fs::copy(
+            Path::new(&directory).join("landlock.stdout"),
+            root.join("landlock.stdout"),
+        )
+        .unwrap();
+        let replaced = failed_landlock_diagnostic_with_hook(&root, &evidence, |_| {
+            fs::rename(root.join("landlock.stdout"), root.join("old.stdout")).unwrap();
+            fs::write(root.join("landlock.stdout"), b"replacement").unwrap();
+        });
+        assert_eq!(replaced["status"], "recorded-unverified");
+        assert_eq!(replaced["capture_association"], "unverified");
+        assert_eq!(replaced["attempt_association"], "unverified");
+        fs::copy(
+            Path::new(&directory).join("landlock.stdout"),
+            root.join("landlock.stdout"),
+        )
+        .unwrap();
+        let changed_after = failed_landlock_diagnostic(&root, &evidence);
+        fs::write(root.join("landlock.stdout"), b"changed after reading").unwrap();
+        assert_eq!(changed_after["status"], "recorded-unverified");
+        assert_eq!(changed_after["capture_association"], "unverified");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn streamed_apply_rows_require_current_attempt_identity_and_turns() {

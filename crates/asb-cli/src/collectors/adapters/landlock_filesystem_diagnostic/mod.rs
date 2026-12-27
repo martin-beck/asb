@@ -210,6 +210,29 @@ fn boundary_fixture_rejects_reused_process_ids() {
 pub(crate) use report::normalize_legacy_setter_display;
 pub(crate) use report::verify_report_details_and_qualification;
 
+/// Decode a failed capture as a diagnostic only, never as qualified observations.
+pub(crate) fn failed_capture_diagnostic(
+    reader: impl std::io::Read,
+    pid: u32,
+    start_ticks: u64,
+    attach: bool,
+) -> Result<serde_json::Value, String> {
+    let stream = core_protocol::visit_with_losses(reader, true, |_| Ok(()))?;
+    let target = stream.target.ok_or("Landlock target receipt unavailable")?;
+    if target.pid != pid || target.start_ticks != start_ticks || target.attach != attach {
+        return Err("Landlock target receipt does not match the recorded target".into());
+    }
+    Ok(serde_json::json!({
+        "schema_version":1,
+        "status":"recorded-unverified",
+        "attempt_association":"unverified",
+        "capture_association":"unverified",
+        "integrity":stream.integrity,
+        "lifecycle_causes":stream.integrity.lifecycle_causes(),
+        "capture_sha256":format!("{:x}", sha2::digest::Output::<sha2::Sha256>::from(stream.sha256)),
+    }))
+}
+
 pub(crate) fn publish_turn_pages(
     directory: &Path,
     events: impl Iterator<Item = serde_json::Value>,
