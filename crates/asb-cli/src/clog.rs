@@ -1164,16 +1164,29 @@ fn probe_one(
         crate::interruption::check().map_err(|error| error.to_string())?;
         Ok(())
     })();
-    session.request_standalone_stop();
     let mut errors = Vec::new();
     if let Err(error) = result {
         errors.push(error);
+    }
+    if crate::interruption::requested() {
+        errors.push("attachment probe interrupted".into());
+    }
+    if errors.is_empty()
+        && let Err(error) = session.check_collector_health()
+    {
+        errors.push(error);
+    }
+    // On a successful attachment, leave probes active until the owned stopped
+    // principal exits so collectors can witness its actual kernel identity.
+    if !errors.is_empty() {
+        session.request_standalone_stop();
     }
     if let Some(gate) = &mut gate
         && let Err(error) = gate.stop()
     {
         errors.push(format!("probe process cleanup unconfirmed: {error}"));
     }
+    session.request_standalone_stop();
     let terminal = if errors.is_empty() {
         vec![
             LifecycleEvent::AgentExecuteEnd,
