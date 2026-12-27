@@ -339,6 +339,20 @@ pub(super) struct Event {
 }
 
 impl Event {
+    pub(super) fn attribution_task(&self) -> Option<crate::measurements::turn_attribution::Task> {
+        // The asynchronous file-owner record identifies a setter, not the
+        // task executing this hook. Do not assign it an executor identity.
+        if self.operation == OPERATION_ASYNC_SIGNAL || self.hook_id == 22 {
+            return None;
+        }
+        crate::measurements::turn_attribution::Task::from_parts(
+            self.pid,
+            self.tid,
+            self.process_start_boottime_ns?,
+            self.start_boottime_ns?,
+        )
+    }
+
     /// Path-free decoded hook evidence, including observations that have no
     /// corresponding Landlock interface candidate.
     pub(super) fn captured_detail(&self, inventory: &Inventory) -> Result<Value, String> {
@@ -1951,6 +1965,14 @@ mod tests {
             operation: OPERATION_ASYNC_SIGNAL,
             values: [0, 19, 0, 0],
         };
+        event.start_boottime_ns = Some(120);
+        event.process_start_boottime_ns = Some(100);
+        assert!(event.attribution_task().is_none());
+        event.operation = OPERATION_OPEN;
+        event.hook_id = 1;
+        assert!(event.attribution_task().is_some());
+        event.operation = OPERATION_ASYNC_SIGNAL;
+        event.hook_id = 22;
         assert_eq!(
             event.captured_detail(&inventory).unwrap()["source_context"]["kind"],
             "file-owner-setter"
@@ -2104,6 +2126,8 @@ mod tests {
             .unwrap();
         let output = job().unwrap();
         assert_eq!(output["observed"], 1);
+        assert_eq!(output["process_generations"]["unknown_identity"], 1);
+        assert_eq!(output["process_generations"]["causal_ownership"], "unknown");
         assert_eq!(output["callback_candidates"]["observed"], 1);
         assert_eq!(output["callback_candidates"]["primary_quality"], "partial");
         assert_eq!(
@@ -2126,6 +2150,70 @@ mod tests {
             .unwrap();
         assert!(job().is_err());
         assert!(!root.join("landlock-session-temporal.json").exists());
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_temporal_collects_current_landlock_process_generations() {
+        use crate::collectors::CollectorAdapter;
+        use std::io::Write;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-landlock-process-")
+                .unwrap();
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        let _boot = crate::measurements::turns::TestBoundaryBoot::new(boot);
+        let clock = crate::measurements::turns::KernelMonotonicClock::new(boot, 0, 0).unwrap();
+        let boundaries: crate::measurements::turns::Boundaries = serde_json::from_value(
+            serde_json::json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+                "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+                "completed":true,"turn_end_events":1,"total_turns":1,
+                "turns":[{"index":1,"start_ns":10,"end_ns":40}]})).unwrap();
+        let mut bytes = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        sequence += 1;
+        let mut body = event();
+        body.extend(123u64.to_le_bytes());
+        body.extend(100u64.to_le_bytes());
+        bytes.extend(frame(2, 0, sequence, 30, &body));
+        sequence += 1;
+        bytes.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let length =
+                u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            bytes[offset + 4..offset + 6]
+                .copy_from_slice(&PROCESS_GENERATION_VERSION.to_le_bytes());
+            offset += length;
+        }
+        let summary = visit_with_losses(&bytes[..], false, |_| Ok(())).unwrap();
+        let mut capture = crate::evidence::Capture::create(&root.join("landlock.stdout")).unwrap();
+        capture.writer().unwrap().write_all(&bytes).unwrap();
+        capture.freeze().unwrap();
+        let mut session =
+            crate::measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+        {
+            let cell = session.state::<super::super::CoreState>();
+            let mut state = cell.borrow_mut();
+            state.enabled = true;
+            state.attached = true;
+            state.clock = Some(clock);
+            state.capture = Some(capture);
+            state.capture_summary = Some(summary);
+        }
+        let sessions = crate::measurements::turns::SessionTimeline::pi_root(&boundaries);
+        let output = super::super::CORE_ADAPTER
+            .session_temporal_job(&mut session, &boundaries, Some(&sessions), "first", None)
+            .unwrap()
+            .unwrap()()
+        .unwrap();
+        assert_eq!(output["process_generations"]["unknown_identity"], 0);
+        let generation = &output["process_generations"]["generations"][0];
+        assert_eq!(generation["process_start_boottime_ns"], 100);
+        assert_eq!(generation["role"], "unknown");
+        assert_eq!(generation["by_session_turn"][0]["events"], 1);
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
     }

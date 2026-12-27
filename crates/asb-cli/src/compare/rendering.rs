@@ -2502,6 +2502,7 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
         .checked_add(invalid)?
         .checked_add(incomplete_uncertain)?;
     let mut seen = std::collections::BTreeSet::new();
+    let mut turn_counts = std::collections::BTreeMap::new();
     let mut rows = String::new();
     for turn in turns {
         let session = turn.get("session")?.as_u64()?;
@@ -2510,6 +2511,7 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
         if session == 0 || index == 0 || events == 0 || !seen.insert((session, index)) {
             return None;
         }
+        turn_counts.insert((session, index), events);
         total = total.checked_add(events)?;
         let hooks = if let Some(hooks) = turn.get("hooks") {
             let hooks = hooks.as_array()?;
@@ -2567,8 +2569,126 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
         }
         _ => "",
     };
+    let processes = document
+        .get("process_generations")
+        .map(|value| {
+            render_process_generation_observations(value, observed, outside, &turn_counts)
+                .unwrap_or_else(|| {
+                    "<p>Process-generation observations unavailable or invalid.</p>".into()
+                })
+        })
+        .unwrap_or_default();
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{spool}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{callbacks}{replay}"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{spool}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{processes}{callbacks}{replay}"
+    ))
+}
+
+fn render_process_generation_observations(
+    value: &Value,
+    observed: u64,
+    outside: u64,
+    known_turns: &std::collections::BTreeMap<(u64, u64), u64>,
+) -> Option<String> {
+    if value["schema_version"] != 1
+        || value["status"] != "observed-partial"
+        || value["causal_ownership"] != "unknown"
+        || value["capture_and_ancestry"] != "unqualified"
+    {
+        return None;
+    }
+    let rows = value["generations"].as_array()?;
+    if rows.len() > 256 {
+        return None;
+    }
+    let unknown = value["unknown_identity"].as_u64()?;
+    let unretained = value["unretained_generation_events"].as_u64()?;
+    let ambiguous = value["root_identity_ambiguous"].as_bool()?;
+    let unresolved = unknown.checked_add(unretained)?;
+    let mut total = unresolved;
+    let mut outside_total = 0u64;
+    let mut roots = 0;
+    let mut associations = 0usize;
+    let mut identities = std::collections::BTreeSet::new();
+    let mut turn_totals = std::collections::BTreeMap::<(u64, u64), u64>::new();
+    let mut unclassified_total = 0u64;
+    let mut html = String::new();
+    for row in rows {
+        let pid = row["pid"].as_u64()?;
+        let generation = row["process_start_boottime_ns"].as_u64()?;
+        let count = row["events"].as_u64()?;
+        let outside_count = row["outside_observed_windows"].as_u64()?;
+        let other = row["other_or_unretained"].as_u64()?;
+        if pid == 0
+            || pid > u32::MAX as u64
+            || generation == 0
+            || count == 0
+            || !identities.insert((pid, generation))
+        {
+            return None;
+        }
+        let role = match row["role"].as_str()? {
+            "capture-root-tick-match" if !ambiguous && unretained == 0 && unknown == 0 => {
+                roots += 1;
+                "capture root (tick match only)"
+            }
+            "unknown" => "unknown",
+            _ => return None,
+        };
+        let turns = row["by_session_turn"].as_array()?;
+        associations = associations.checked_add(turns.len())?;
+        if associations > 1024 {
+            return None;
+        }
+        let mut turn_seen = std::collections::BTreeSet::new();
+        let mut sum = outside_count.checked_add(other)?;
+        let mut labels = Vec::new();
+        for turn in turns {
+            let session = turn["session"].as_u64()?;
+            let index = turn["turn"].as_u64()?;
+            let events = turn["events"].as_u64()?;
+            if events == 0
+                || !known_turns.contains_key(&(session, index))
+                || !turn_seen.insert((session, index))
+            {
+                return None;
+            }
+            let total = turn_totals.entry((session, index)).or_default();
+            *total = total.checked_add(events)?;
+            sum = sum.checked_add(events)?;
+            labels.push(format!("{session}/{index}: {events}"));
+        }
+        if sum != count {
+            return None;
+        }
+        total = total.checked_add(count)?;
+        outside_total = outside_total.checked_add(outside_count)?;
+        unclassified_total = unclassified_total.checked_add(other)?;
+        html.push_str(&format!("<tr><td>{pid}</td><td>{generation}</td><td>{role}</td><td>{count}</td><td>{outside_count}</td><td>{other}</td><td>{}</td></tr>", labels.join(", ")));
+    }
+    if total != observed
+        || outside_total > outside
+        || outside - outside_total > unresolved
+        || roots > 1
+        || (!ambiguous && roots != 1)
+        || turn_totals
+            .iter()
+            .any(|(turn, count)| *count > known_turns[turn])
+    {
+        return None;
+    }
+    let assigned_total = known_turns
+        .values()
+        .try_fold(0u64, |sum, n| sum.checked_add(*n))?;
+    let retained_assigned = turn_totals
+        .values()
+        .try_fold(0u64, |sum, n| sum.checked_add(*n))?;
+    if assigned_total.checked_sub(retained_assigned)?
+        > unresolved.checked_add(unclassified_total)?
+    {
+        return None;
+    }
+    Some(format!(
+        "<details><summary>Observed process generations</summary><p>Counts group captured events by PID and process birth generation. Turn matches are temporal, not causal. Root identity is only a PID and clock-tick match; same-tick reuse, incomplete lifecycle coverage, delegated-agent roles and event ownership remain unknown. Unknown identity: {unknown}; events beyond generation limit: {unretained}; ambiguous root: {ambiguous}. Other includes boundary, invalid, incomplete-session and association-limit events.</p><table><thead><tr><th>PID</th><th>Process start (boottime ns)</th><th>Observed role</th><th>Events</th><th>Outside turns</th><th>Other</th><th>Session/turn: events</th></tr></thead><tbody>{html}</tbody></table></details>"
     ))
 }
 
@@ -4431,6 +4551,29 @@ fn write_histogram_svg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_generation_report_requires_bounded_consistent_noncausal_counts() {
+        let valid = json!({"schema_version":1,"status":"observed-partial",
+            "capture_and_ancestry":"unqualified","causal_ownership":"unknown",
+            "unknown_identity":1,"unretained_generation_events":0,"root_identity_ambiguous":true,
+            "generations":[{"pid":42,"process_start_boottime_ns":123,"role":"unknown",
+                "events":3,"outside_observed_windows":1,"other_or_unretained":0,
+                "by_session_turn":[{"session":1,"turn":2,"events":2}]}]});
+        let turns = std::collections::BTreeMap::from([((1, 2), 2)]);
+        let html = render_process_generation_observations(&valid, 4, 2, &turns).unwrap();
+        assert!(html.contains("not causal"));
+        assert!(html.contains("<td>42</td><td>123</td><td>unknown</td>"));
+        let mut malformed = valid.clone();
+        malformed["generations"][0]["role"] = "capture-root-tick-match".into();
+        assert!(render_process_generation_observations(&malformed, 4, 2, &turns).is_none());
+        malformed = valid.clone();
+        malformed["generations"][0]["by_session_turn"][0]["events"] = 3.into();
+        assert!(render_process_generation_observations(&malformed, 4, 2, &turns).is_none());
+        malformed = valid.clone();
+        malformed["generations"][0]["role"] = "<script>".into();
+        assert!(render_process_generation_observations(&malformed, 4, 2, &turns).is_none());
+    }
 
     #[test]
     fn streamed_replay_apply_report_checks_counts_and_does_not_render_untrusted_text() {

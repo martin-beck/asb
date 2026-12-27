@@ -1,5 +1,13 @@
 # Development
 
+Agent-tree AppArmor and Landlock temporal summaries retain bounded process
+generation observations in the existing capture pass. Run the focused
+`process_generation` and `session_temporal_publication_consumes_the_validated_capture`
+unit tests for changes to this grouping, and the focused
+`captured_hook_details_require_valid_async_setter_provenance` test for Landlock
+asynchronous setter handling. These summaries identify observed continuity,
+not process ancestry, delegated-agent roles or causal turn ownership.
+
 AppArmor and Landlock analysis report buffered producer pipe drainage, helper
 detach-call status and the last empty ring poll separately. Buffered drainage
 does not establish pipe EOF. Existing wire versions do not
