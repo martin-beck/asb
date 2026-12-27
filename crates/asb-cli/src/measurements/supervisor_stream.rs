@@ -73,7 +73,7 @@ pub(crate) fn summary_budget(bytes: u64) -> std::time::Duration {
     agent_summary_budget(bytes).max(SUMMARY_BUDGET)
 }
 
-/// Bound aggregate retained stream memory within one ASB process. Contended
+/// Bound aggregate retained stream storage within one ASB process. Contended
 /// replicas skip optional capture rather than delaying benchmark execution.
 static ACTIVE_STREAMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
