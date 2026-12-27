@@ -257,6 +257,8 @@ pub(crate) struct SessionTimeline {
     source: String,
     clock: String,
     clock_domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<String>,
     sessions: Vec<ObservedSession>,
 }
 
@@ -303,6 +305,16 @@ impl SessionTimeline {
         &self.source
     }
 
+    pub(crate) fn publication(&self) -> Option<&str> {
+        self.publication.as_deref()
+    }
+
+    pub(crate) fn contains_turn(&self, session: u64, turn: u64) -> bool {
+        self.sessions
+            .iter()
+            .any(|entry| entry.id == session && entry.turns.iter().any(|item| item.index == turn))
+    }
+
     /// Pi observes only its root session; this does not assert no delegation.
     pub(crate) fn pi_root(boundaries: &Boundaries) -> Self {
         Self {
@@ -310,6 +322,7 @@ impl SessionTimeline {
             source: PI_OPERATION_SOURCE.into(),
             clock: boundaries.clock.clone(),
             clock_domain: boundaries.clock_domain.clone(),
+            publication: None,
             sessions: vec![ObservedSession {
                 id: 1,
                 parent: None,
@@ -1242,6 +1255,7 @@ pub(crate) struct State {
     pub delegated_callbacks: Option<DelegatedCallbacks>,
     pub proxy_call_key: Option<[u8; 32]>,
     pub replay_observation: Option<NativeReplayIdentity>,
+    pub replay_attempt: Option<String>,
 }
 
 /// Adapter-observed child session callbacks, without kernel causal ownership.
@@ -2245,6 +2259,7 @@ pub(crate) fn publish(
     let delegated_callbacks = state.delegated_callbacks.clone();
     let proxy_call_key = state.proxy_call_key;
     let replay_observation = state.replay_observation.clone();
+    let replay_attempt = state.replay_attempt.clone();
     drop(state);
     #[cfg(target_os = "linux")]
     let supervisor_stream = session.supervisor_stream.take();
@@ -2366,12 +2381,18 @@ pub(crate) fn publish(
         );
     };
     boundary_validation.expect("present boundaries were validated")?;
-    if let Some(sessions) = sessions.as_ref()
-        && (sessions.validate(&raw_boundaries).is_err()
-            || super::write_json(&session.dir.join("agent-sessions.json"), &sessions).is_err())
-    {
-        eprintln!("ASB: optional session timeline is invalid or could not be published");
-    }
+    let published_sessions = sessions.as_ref().filter(|sessions| {
+        let mut timeline = (*sessions).clone();
+        timeline.publication = Some(temporal_publication.clone());
+        if sessions.validate(&raw_boundaries).is_err()
+            || super::write_json(&session.dir.join("agent-sessions.json"), &timeline).is_err()
+        {
+            eprintln!("ASB: optional session timeline is invalid or could not be published");
+            false
+        } else {
+            true
+        }
+    });
     validate_semantic_operations(&semantic_operations, &raw_boundaries)?;
     let execution = session.execution_window_document();
     let controller_execution_envelope =
@@ -2397,7 +2418,7 @@ pub(crate) fn publish(
         if let Err(error) = adapter.publish_session_temporal_observations(
             session,
             &raw_boundaries,
-            sessions.as_ref(),
+            published_sessions,
             &temporal_publication,
         ) {
             eprintln!(
@@ -2680,6 +2701,12 @@ pub(crate) fn publish(
         "proxy_join_diagnostics":proxy_join_diagnostics,
         "limitations":"Semantic operations are emitted only by an adapter. A provider-cassette observation is linked to a current-turn tool result only by a unique matching keyed call-ID digest on both sides; ambiguous or absent identities remain unassigned. This establishes identity correspondence, not that replay-time provider delivery caused the tool result: native replay may supply it independently. Observed operation records identify their collector event within this capture; the link does not establish causal ownership, capture completeness, or correctness of every source field. Source classification applies to the overall source subset. This document does not establish intent, completeness, isolation, or task correctness.",
     });
+    if replay_identity.is_some()
+        && let Some(attempt) = replay_attempt
+    {
+        document["native_replay_controller_attempt_v1"] =
+            serde_json::json!({"schema_version":1,"attempt_id":attempt});
+    }
     publish_operation_document_with_replay_identity(
         &session.dir,
         within_record_limit,
@@ -5599,6 +5626,7 @@ mod tests {
                 ];
                 state.proxy_call_key = Some(key);
                 state.replay_observation = guest.replay_observation;
+                state.replay_attempt = Some("asb-00000000000000010000000000000002".into());
             }
             publish(&mut session, Some(2), &[]).unwrap();
             let text = std::fs::read_to_string(dir.join("operation-events.json")).unwrap();
@@ -5613,6 +5641,74 @@ mod tests {
             assert_eq!(
                 identity["assigned"][0]["broker_observed_snapshot_sequence"],
                 2
+            );
+            let attempt = "asb-00000000000000010000000000000002";
+            assert_eq!(
+                output["native_replay_controller_attempt_v1"]["attempt_id"],
+                attempt
+            );
+            let observation = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified",
+                "controller_attempt":attempt,"settlement_status":"settled-unqualified",
+                "target":{"pid":42,"start_time_ticks":100},"collectors":{
+                  "apparmor":{"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach",
+                    "markers":[
+                      {"sequence":1,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":1,"generation":10,"leader_generation":10,"monotonic_ns":100,"pid":42,"tid":42},
+                      {"sequence":3,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":2,"generation":10,"leader_generation":10,"monotonic_ns":200,"pid":42,"tid":42}],
+                    "events":[{"sequence":2,"pid":42,"tid":42,"generation":10,"leader_generation":10,"hook_id":7,"entry_ns":120,"exit_ns":130}]},
+                  "landlock":{"status":"unavailable"}}});
+            let mut run = serde_json::json!({"supervisor_observation":observation,"native_replay_consumed":true,
+                "replay_selection":{"tools":"native-snapshot"},"task":{"attempt_id":attempt}});
+            let report = crate::compare::test_supervisor_run_report(&dir, &run).unwrap();
+            let html = crate::compare::test_native_replay_turn_html(&dir, &run).unwrap();
+            assert!(html.contains("Native replay call identity correspondences: 1 linked"));
+            assert_eq!(
+                report["collectors"]["apparmor"]["assigned"],
+                serde_json::json!([{"turn":1,"hook_id":7,"count":1}])
+            );
+            let next_attempt = "asb-00000000000000010000000000000003";
+            run["task"]["attempt_id"] = next_attempt.into();
+            run["supervisor_observation"]["controller_attempt"] = next_attempt.into();
+            for marker in run["supervisor_observation"]["collectors"]["apparmor"]["markers"]
+                .as_array_mut()
+                .unwrap()
+            {
+                marker["attempt_lo"] = 3.into();
+            }
+            session
+                .state::<State>()
+                .borrow_mut()
+                .boundaries
+                .as_mut()
+                .unwrap()
+                .completed = false;
+            assert!(publish(&mut session, Some(2), &[]).is_err());
+            let stale = crate::compare::test_supervisor_run_report(&dir, &run).unwrap();
+            let html = crate::compare::test_native_replay_turn_html(&dir, &run).unwrap();
+            assert!(!html.contains("Native replay call identity correspondences: 1 linked"));
+            assert_eq!(
+                stale["collectors"]["apparmor"]["assigned"],
+                serde_json::json!([])
+            );
+            {
+                let state = session.state::<State>();
+                let mut state = state.borrow_mut();
+                state.boundaries.as_mut().unwrap().completed = true;
+                state.replay_attempt = Some(next_attempt.into());
+            }
+            publish(&mut session, Some(2), &[]).unwrap();
+            let retry = crate::compare::test_supervisor_run_report(&dir, &run).unwrap();
+            let html = crate::compare::test_native_replay_turn_html(&dir, &run).unwrap();
+            assert!(html.contains("Native replay call identity correspondences: 1 linked"));
+            let mut missing = run.clone();
+            missing["task"]
+                .as_object_mut()
+                .unwrap()
+                .remove("attempt_id");
+            let html = crate::compare::test_native_replay_turn_html(&dir, &missing).unwrap();
+            assert!(!html.contains("Native replay call identity correspondences: 1 linked"));
+            assert_eq!(
+                retry["collectors"]["apparmor"]["assigned"],
+                serde_json::json!([{"turn":1,"hook_id":7,"count":1}])
             );
             assert!(!text.contains(call_id));
             assert!(!text.contains(&digest));
@@ -5707,6 +5803,7 @@ mod tests {
             source: OPENCODE_OPERATION_SOURCE.into(),
             clock: root.clock.clone(),
             clock_domain: root.clock_domain.clone(),
+            publication: None,
             sessions: vec![
                 ObservedSession {
                     id: 1,
@@ -5825,6 +5922,79 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.join("turn-measurements.json")).unwrap())
                 .unwrap();
         assert!(document["session_temporal_publication"].as_str().is_some());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_summary_requires_successful_current_timeline_publication() {
+        use crate::collectors::CollectorAdapter;
+        use crate::evidence::{FaultPoint, tests::Scope};
+        struct SummaryAdapter;
+        impl CollectorAdapter for SummaryAdapter {
+            fn id(&self) -> &'static str {
+                "session-timeline-fixture"
+            }
+            fn publish_session_temporal_observations(
+                &self,
+                session: &mut super::super::Session,
+                _: &Boundaries,
+                sessions: Option<&SessionTimeline>,
+                publication: &str,
+            ) -> Result<(), String> {
+                let sessions = sessions.ok_or("timeline unavailable")?;
+                super::super::write_json(
+                    &session.dir.join("session-summary-fixture.json"),
+                    &serde_json::json!({"publication":publication,"timeline":sessions}),
+                )
+            }
+        }
+        static ADAPTER: SummaryAdapter = SummaryAdapter;
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-session-fault-")
+            .unwrap();
+        let timeline_path = dir.join("agent-sessions.json");
+        let summary_path = dir.join("session-summary-fixture.json");
+        std::fs::write(&timeline_path, "old timeline").unwrap();
+        std::fs::write(&summary_path, "old summary").unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.set_test_adapters(vec![&ADAPTER]);
+        {
+            let cell = session.state::<State>();
+            let mut state = cell.borrow_mut();
+            let boundaries = boundaries();
+            state.sessions = Some(SessionTimeline::pi_root(&boundaries));
+            state.boundaries = Some(boundaries);
+        }
+        let fault = Scope::new(timeline_path.clone(), Some(FaultPoint::FileSync), vec![]);
+        publish(&mut session, Some(2), &[]).unwrap();
+        assert_eq!(fault.hits(), 1);
+        drop(fault);
+        assert_eq!(
+            std::fs::read_to_string(&timeline_path).unwrap(),
+            "old timeline"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&summary_path).unwrap(),
+            "old summary"
+        );
+        assert!(dir.join("turn-measurements.json").is_file());
+
+        publish(&mut session, Some(2), &[]).unwrap();
+        let timeline: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&timeline_path).unwrap()).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        let mut timeline_without_publication = timeline.clone();
+        timeline_without_publication
+            .as_object_mut()
+            .unwrap()
+            .remove("publication");
+        assert_eq!(summary["timeline"], timeline_without_publication);
+        assert_eq!(
+            timeline["publication"],
+            session.session_temporal_publication
+        );
+        assert_eq!(summary["publication"], session.session_temporal_publication);
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }

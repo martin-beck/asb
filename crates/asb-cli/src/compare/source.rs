@@ -381,6 +381,22 @@ pub(super) fn validate_external_svg(path: &Path, artifact: &str) -> Result<(), E
 mod tests {
     use super::*;
 
+    fn temporal_timeline_fixture(token: &str) -> (Value, Value) {
+        let boundaries = serde_json::json!({"schema_version":1,"clock":"CLOCK_MONOTONIC",
+            "clock_domain":"a".repeat(64),"completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20}]});
+        let timeline = serde_json::json!({"schema_version":1,"source":"pi-extension-turn-end-v1",
+            "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"publication":token,
+            "sessions":[{"id":1,"parent":null,"completed":true,"turns":boundaries["turns"]}]});
+        (boundaries, timeline)
+    }
+
+    fn write_temporal_timeline(root: &Path, token: &str) {
+        let (boundaries, timeline) = temporal_timeline_fixture(token);
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("agent-sessions.json"), timeline.to_string()).unwrap();
+    }
+
     #[test]
     fn supervisor_temporal_uses_only_embedded_current_run() {
         let summary = serde_json::json!({"publication":"old","status":"temporal-observation"});
@@ -445,7 +461,7 @@ mod tests {
         assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
         fs::write(
             &path,
-            br#"{"schema_version":1,"status":"temporal-observation","publication":"new"}"#,
+            br#"{"schema_version":1,"status":"temporal-observation","publication":"new","by_session_turn":[]}"#,
         )
         .unwrap();
         assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
@@ -454,10 +470,38 @@ mod tests {
             br#"{"session_temporal_publication":"new"}"#,
         )
         .unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        fs::write(
+            root.join("agent-sessions.json"),
+            br#"{"publication":"new"}"#,
+        )
+        .unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        write_temporal_timeline(&root, "new");
         assert_eq!(
             load()["apparmor-session-temporal"]["status"],
             "temporal-observation"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn optional_session_timeline_is_not_loaded_or_trusted() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-optional-timeline-")
+                .unwrap();
+        let timeline = root.join("agent-sessions.json");
+        for bytes in [
+            b"{invalid".as_slice(),
+            br#"{"schema_version":1}"#.as_slice(),
+        ] {
+            fs::write(&timeline, bytes).unwrap();
+            let mut documents = load_collectors(&root, true, &mut BTreeMap::new())
+                .unwrap()
+                .3;
+            validate_session_temporal_publication(&mut documents, None);
+            assert!(!documents.contains_key("apparmor-session-temporal"));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -471,13 +515,14 @@ mod tests {
                 .3
         };
         let write_pair = |token: &str| {
+            write_temporal_timeline(&root, token);
             fs::write(
                 root.join("turn-measurements.json"),
                 serde_json::json!({"session_temporal_publication":token}).to_string(),
             )
             .unwrap();
             fs::write(root.join("apparmor-session-temporal.json"),
-                serde_json::json!({"schema_version":1,"status":"temporal-observation","publication":token}).to_string()).unwrap();
+                serde_json::json!({"schema_version":1,"status":"temporal-observation","publication":token,"by_session_turn":[]}).to_string()).unwrap();
         };
         let first = crate::measurements::Session::start_with_collectors(&root, &[], None).unwrap();
         let first_token = first.session_temporal_publication.clone();
@@ -491,6 +536,35 @@ mod tests {
             load()["apparmor-session-temporal"]["status"],
             "temporal-observation"
         );
+        fs::write(
+            root.join("agent-sessions.json"),
+            br#"{"publication":"other"}"#,
+        )
+        .unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        fs::write(root.join("agent-sessions.json"), b"malformed").unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        write_pair(&first_token);
+        let (_, mut mismatched) = temporal_timeline_fixture(&first_token);
+        mismatched["sessions"][0]["turns"][0]["end_ns"] = serde_json::json!(19);
+        fs::write(root.join("agent-sessions.json"), mismatched.to_string()).unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        write_pair(&first_token);
+        for (session, turn, expected) in [
+            (1, 1, "temporal-observation"),
+            (2, 1, "unavailable"),
+            (1, 2, "unavailable"),
+        ] {
+            let summary = serde_json::json!({"schema_version":1,"status":"temporal-observation",
+                "publication":first_token,"by_session_turn":[{"session":session,"turn":turn,"events":1}]});
+            fs::write(
+                root.join("apparmor-session-temporal.json"),
+                summary.to_string(),
+            )
+            .unwrap();
+            assert_eq!(load()["apparmor-session-temporal"]["status"], expected);
+        }
+        write_pair(&first_token);
         drop(first);
 
         let mut second =
@@ -502,12 +576,10 @@ mod tests {
             serde_json::from_slice(&fs::read(root.join("turn-measurements.json")).unwrap())
                 .unwrap();
         assert_eq!(unchanged["session_temporal_publication"], first_token);
-        // Until the required run record commits, the old completed run remains
-        // an old result. A new run must never borrow its temporal summary.
-        assert_eq!(
-            load()["apparmor-session-temporal"]["status"],
-            "temporal-observation"
-        );
+        // The retry replaced root turns with an unavailable record, so the
+        // old summary no longer has matching timeline evidence, even before
+        // the new run record commits.
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
         fs::write(
             root.join("run.json"),
             serde_json::json!({"session_temporal_publication":second_token}).to_string(),
@@ -563,12 +635,17 @@ mod tests {
                 serde_json::json!({"session_temporal_publication":"new"}),
             ),
             (
+                "agent-sessions.json",
+                serde_json::json!({"publication":"new"}),
+            ),
+            (
                 "apparmor-session-temporal.json",
-                serde_json::json!({"schema_version":1,"status":"temporal-observation","publication":"new"}),
+                serde_json::json!({"schema_version":1,"status":"temporal-observation","publication":"new","by_session_turn":[]}),
             ),
         ] {
             fs::write(root.join(name), value.to_string()).unwrap();
         }
+        write_temporal_timeline(&root, "new");
         let mut documents = load_collectors(&root, true, &mut BTreeMap::new())
             .unwrap()
             .3;
@@ -595,6 +672,7 @@ mod tests {
                 .unwrap();
         let run = root.join("run.json");
         for point in [FaultPoint::FileSync, FaultPoint::DirectorySync] {
+            write_temporal_timeline(&root, "new");
             fs::write(&run, br#"{"session_temporal_publication":"old"}"#).unwrap();
             fs::write(
                 root.join("turn-measurements.json"),
@@ -603,7 +681,7 @@ mod tests {
             .unwrap();
             fs::write(
                 root.join("apparmor-session-temporal.json"),
-                br#"{"schema_version":1,"status":"temporal-observation","publication":"new"}"#,
+                br#"{"schema_version":1,"status":"temporal-observation","publication":"new","by_session_turn":[]}"#,
             )
             .unwrap();
             let fault = Scope::new(run.clone(), Some(point), vec![]);
@@ -1543,10 +1621,11 @@ fn load_attempt(
         metrics.remove("steps");
     }
     let (series, host_metadata, components, mut collector_documents) =
-        load_collectors(&measurement_dir, measured, &mut metrics)?;
+        load_collectors_for_run(&measurement_dir, measured, &mut metrics, &run_value)?;
     validate_supervisor_temporal_publication(&run_value, &mut collector_documents);
-    attach_supervisor_run_observation(&run_value, &mut collector_documents);
     validate_session_temporal_publication(&mut collector_documents, Some(&run_value));
+    collector_documents.remove("agent-sessions");
+    attach_supervisor_run_observation(&run_value, &mut collector_documents);
     super::analysis::regenerate(&mut collector_documents, &mut metrics)?;
     let replay_selection = if grade_only_closed
         || outcome.is_some_and(|record| record.source == "imported-official-grade")
@@ -2214,25 +2293,6 @@ fn validate_historical_semantic_operations(
     Ok(())
 }
 
-fn attach_supervisor_run_observation(run: &Value, documents: &mut BTreeMap<String, Value>) {
-    let Some(observation) = run.get("supervisor_observation") else {
-        return;
-    };
-    let identity = documents
-        .get("operation-events")
-        .and_then(|document| document.get("native_replay_observation"))
-        .and_then(|value| {
-            serde_json::from_value::<crate::measurements::turns::NativeReplayIdentity>(
-                value.clone(),
-            )
-            .ok()
-        });
-    documents.insert(
-        "supervisor-observation-report".into(),
-        crate::measurements::supervisor_observation::summarize(observation, identity.as_ref()),
-    );
-}
-
 fn validate_session_temporal_publication(
     documents: &mut BTreeMap<String, Value>,
     run: Option<&Value>,
@@ -2246,10 +2306,43 @@ fn validate_session_temporal_publication(
     let run_publication = run
         .and_then(|value| value.get("session_temporal_publication"))
         .and_then(Value::as_str);
+    let timeline = documents
+        .get("agent-sessions")
+        .and_then(|value| {
+            serde_json::from_value::<crate::measurements::turns::SessionTimeline>(value.clone())
+                .ok()
+        })
+        .filter(|timeline| {
+            documents
+                .get("agent-turns")
+                .and_then(|value| {
+                    serde_json::from_value::<crate::measurements::turns::Boundaries>(value.clone())
+                        .ok()
+                })
+                .is_some_and(|boundaries| {
+                    boundaries.validate(Some(boundaries.total_turns)).is_ok()
+                        && timeline.temporal_windows(&boundaries).is_ok()
+                })
+        });
     for name in ["apparmor-session-temporal", "landlock-session-temporal"] {
         if let Some(value) = documents.get_mut(name)
             && (publication.is_none()
                 || publication.as_deref() != run_publication
+                || timeline.as_ref().and_then(|value| value.publication())
+                    != publication.as_deref()
+                || !value["by_session_turn"].as_array().is_some_and(|rows| {
+                    rows.len() <= 4096
+                        && rows.iter().all(|row| {
+                            row["session"]
+                                .as_u64()
+                                .zip(row["turn"].as_u64())
+                                .is_some_and(|(session, turn)| {
+                                    timeline.as_ref().is_some_and(|timeline| {
+                                        timeline.contains_turn(session, turn)
+                                    })
+                                })
+                        })
+                })
                 || value.get("publication").and_then(Value::as_str) != publication.as_deref())
         {
             *value = serde_json::json!({"schema_version":1,"status":"unavailable"});
@@ -2257,18 +2350,99 @@ fn validate_session_temporal_publication(
     }
 }
 
+fn discard_stale_replay_identity(run: &Value, documents: &mut BTreeMap<String, Value>) {
+    let attempt = (run["native_replay_consumed"] == true
+        && run["replay_selection"]["tools"] == "native-snapshot")
+        .then(|| run["task"]["attempt_id"].as_str())
+        .flatten();
+    if let Some(document) = documents.get_mut("operation-events") {
+        let binding = &document["native_replay_controller_attempt_v1"];
+        let matches_attempt = binding.as_object().is_some_and(|object| object.len() == 2)
+            && binding["schema_version"] == 1
+            && attempt.is_some()
+            && binding["attempt_id"].as_str() == attempt;
+        if !matches_attempt && let Some(object) = document.as_object_mut() {
+            object.remove("native_replay_observation");
+            object.remove("native_replay_observation_pages");
+            object.remove("native_replay_snapshot_sequences_v1");
+            object.remove("native_replay_controller_attempt_v1");
+        }
+    }
+}
+
+pub(super) fn attach_supervisor_run_observation(
+    run: &Value,
+    documents: &mut BTreeMap<String, Value>,
+) {
+    discard_stale_replay_identity(run, documents);
+    let attempt = (run["native_replay_consumed"] == true
+        && run["replay_selection"]["tools"] == "native-snapshot")
+        .then(|| run["task"]["attempt_id"].as_str())
+        .flatten();
+    // This derived report belongs to this run, even when the map is reused.
+    documents.remove("supervisor-observation-report");
+    let Some(observation) = run.get("supervisor_observation") else {
+        return;
+    };
+    let identity = documents
+        .get("operation-events")
+        .filter(|document| {
+            let binding = &document["native_replay_controller_attempt_v1"];
+            binding.as_object().is_some_and(|object| object.len() == 2)
+                && binding["schema_version"] == 1
+                && attempt.is_some()
+                && binding["attempt_id"].as_str() == attempt
+        })
+        .and_then(|document| document.get("native_replay_observation"))
+        .and_then(|value| {
+            serde_json::from_value::<crate::measurements::turns::NativeReplayIdentity>(
+                value.clone(),
+            )
+            .ok()
+        });
+    documents.insert(
+        "supervisor-observation-report".into(),
+        crate::measurements::supervisor_observation::summarize_with_attempt(
+            observation,
+            identity.as_ref(),
+            attempt,
+        ),
+    );
+}
+
+#[cfg(test)]
 pub(super) fn load_collectors(
     measurement_dir: &Path,
     measured: bool,
     metrics: &mut BTreeMap<String, f64>,
 ) -> Result<CollectorRecords, Error> {
-    load_collectors_with_hook(measurement_dir, measured, metrics, || {})
+    load_collectors_inner(measurement_dir, measured, metrics, None, || {})
 }
 
+pub(super) fn load_collectors_for_run(
+    measurement_dir: &Path,
+    measured: bool,
+    metrics: &mut BTreeMap<String, f64>,
+    run: &Value,
+) -> Result<CollectorRecords, Error> {
+    load_collectors_inner(measurement_dir, measured, metrics, Some(run), || {})
+}
+
+#[cfg(test)]
 pub(super) fn load_collectors_with_hook(
     measurement_dir: &Path,
     measured: bool,
     metrics: &mut BTreeMap<String, f64>,
+    after_load: impl FnOnce(),
+) -> Result<CollectorRecords, Error> {
+    load_collectors_inner(measurement_dir, measured, metrics, None, after_load)
+}
+
+fn load_collectors_inner(
+    measurement_dir: &Path,
+    measured: bool,
+    metrics: &mut BTreeMap<String, f64>,
+    run: Option<&Value>,
     after_load: impl FnOnce(),
 ) -> Result<CollectorRecords, Error> {
     let mut series = BTreeMap::new();
@@ -2308,8 +2482,14 @@ pub(super) fn load_collectors_with_hook(
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or("collector");
-        if name == "supervisor-marker-observation" {
-            // Legacy standalone receipts cannot be bound to the current run.
+        if name == "agent-sessions" {
+            let value =
+                read_text_limit_with_policy(&file, "optional session timeline", 1024 * 1024, true)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            if let Some(value) = value {
+                documents.insert(name.to_owned(), value);
+            }
             continue;
         }
         if matches!(
@@ -2329,6 +2509,10 @@ pub(super) fn load_collectors_with_hook(
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .unwrap_or_else(|| serde_json::json!({"schema_version":1,"status":"unavailable"}));
             documents.insert(name.to_owned(), value);
+            continue;
+        }
+        if name == "supervisor-marker-observation" {
+            // Legacy standalone receipts cannot be bound to the current run.
             continue;
         }
         let collector = if matches!(
@@ -2447,7 +2631,7 @@ pub(super) fn load_collectors_with_hook(
         }
     }
     after_load();
-    let run = documents.get("run").cloned().or_else(|| {
+    let temporal_run = documents.get("run").cloned().or_else(|| {
         read_text_limit_with_policy(
             &measurement_dir.join("run.json"),
             "run measurement",
@@ -2457,7 +2641,7 @@ pub(super) fn load_collectors_with_hook(
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
     });
-    validate_session_temporal_publication(&mut documents, run.as_ref());
+    validate_session_temporal_publication(&mut documents, temporal_run.as_ref());
     validate_recorded_semantic_operations(&mut documents)?;
     let mut apparmor_details_verified = false;
     if let Some(collector) = pending_apparmor_analysis
@@ -2651,6 +2835,9 @@ pub(super) fn load_collectors_with_hook(
         documents.insert("security-turn-attribution".into(), serde_json::json!({
             "status":"unavailable", "reason":"independent execution clock witnesses are unavailable"
         }));
+    }
+    if let Some(run) = run {
+        discard_stale_replay_identity(run, &mut documents);
     }
     let mut resolved_replay_identity = None;
     if let Some(operations) = documents.get("operation-events") {
@@ -3016,6 +3203,81 @@ mod landlock_qualification_tests {
     use super::*;
 
     #[test]
+    fn supervisor_correspondence_requires_current_native_replay_attempt() {
+        let attempt = "asb-00000000000000010000000000000002";
+        let observation = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified",
+            "controller_attempt":attempt,"settlement_status":"settled-unqualified",
+            "target":{"pid":42,"start_time_ticks":100},"collectors":{
+              "apparmor":{"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach",
+                "markers":[
+                  {"sequence":1,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":1,"generation":10,"leader_generation":10,"monotonic_ns":100,"pid":42,"tid":42},
+                  {"sequence":3,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":2,"generation":10,"leader_generation":10,"monotonic_ns":200,"pid":42,"tid":42}],
+                "events":[{"sequence":2,"pid":42,"tid":42,"generation":10,"leader_generation":10,"hook_id":7,"entry_ns":120,"exit_ns":130}]},
+              "landlock":{"status":"unavailable"}}});
+        let identity = serde_json::json!({"schema_version":1,"agent":"pi","completed_exchanges":1,"overflow":false,"unassigned_count":0,
+            "assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-0","turn":1,"broker_observed_snapshot_sequence":2}]});
+        let mut run = serde_json::json!({"supervisor_observation":observation,"native_replay_consumed":true,
+            "replay_selection":{"tools":"native-snapshot"},"task":{"attempt_id":attempt}});
+        let mut documents = BTreeMap::from([(
+            "operation-events".to_owned(),
+            serde_json::json!({"native_replay_observation":identity,
+                "native_replay_controller_attempt_v1":{"schema_version":1,"attempt_id":attempt}}),
+        )]);
+        attach_supervisor_run_observation(&run, &mut documents);
+        assert_eq!(
+            documents["supervisor-observation-report"]["collectors"]["apparmor"]["assigned"],
+            serde_json::json!([{"turn":1,"hook_id":7,"count":1}])
+        );
+        let valid_documents = documents.clone();
+        for (field, value) in [
+            ("native_replay_consumed", serde_json::json!(false)),
+            (
+                "replay_selection",
+                serde_json::json!({"tools":"other-selected"}),
+            ),
+            (
+                "task",
+                serde_json::json!({"attempt_id":"asb-00000000000000010000000000000003"}),
+            ),
+        ] {
+            documents = valid_documents.clone();
+            let original = run[field].clone();
+            run[field] = value;
+            attach_supervisor_run_observation(&run, &mut documents);
+            assert_eq!(
+                documents["supervisor-observation-report"]["collectors"]["apparmor"]["assigned"],
+                serde_json::json!([])
+            );
+            assert!(
+                documents["operation-events"]
+                    .get("native_replay_observation")
+                    .is_none()
+            );
+            run[field] = original;
+        }
+        for binding in [
+            serde_json::Value::Null,
+            serde_json::json!({"schema_version":1,"attempt_id":"asb-00000000000000010000000000000003"}),
+            serde_json::json!({"schema_version":2,"attempt_id":attempt}),
+            serde_json::json!({"schema_version":1,"attempt_id":attempt,"unexpected":true}),
+        ] {
+            documents = valid_documents.clone();
+            documents.get_mut("operation-events").unwrap()["native_replay_controller_attempt_v1"] =
+                binding;
+            attach_supervisor_run_observation(&run, &mut documents);
+            assert_eq!(
+                documents["supervisor-observation-report"]["collectors"]["apparmor"]["assigned"],
+                serde_json::json!([])
+            );
+            assert!(
+                documents["operation-events"]
+                    .get("native_replay_observation")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn embedded_supervisor_observation_is_rendered_without_unverified_attribution() {
         let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-run-")
             .unwrap();
@@ -3050,7 +3312,7 @@ mod landlock_qualification_tests {
         assert!(html.contains("unqualified-live-attach"));
         assert!(html.contains("marker-loss"));
         assert!(html.contains("observation-size-limit"));
-        assert!(html.contains("not assigned to turns"));
+        assert!(html.contains("Attempt correspondence is unverified"));
         assert!(!html.contains("start_time_ticks"));
         fs::remove_dir_all(root).unwrap();
     }
@@ -3068,6 +3330,53 @@ mod landlock_qualification_tests {
         fs::write(&path, "malformed").unwrap();
         let (_, _, _, documents) = load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
         assert!(!documents.contains_key("supervisor-observation-report"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_current_supervisor_observation_never_reuses_previous_evidence() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-retry-")
+                .unwrap();
+        let old_path = root.join("supervisor-marker-observation.json");
+        let old_capture = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified",
+            "controller_attempt":"asb-00000000000000010000000000000002",
+            "settlement_status":"settled-unqualified","target":{"pid":42,"start_time_ticks":100},
+            "collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach",
+              "hook_quality":"unqualified-live-attach","markers":[],"events":[
+                {"sequence":2,"pid":42,"tid":42,"generation":10,"leader_generation":10,
+                 "hook_id":7,"entry_ns":120,"exit_ns":130}]},"landlock":{"status":"unavailable"}}});
+        let old_bytes = old_capture.to_string();
+        fs::write(&old_path, &old_bytes).unwrap();
+
+        for observation in [
+            None,
+            Some(serde_json::json!({"status":"unavailable","reason":"observation-size-limit"})),
+        ] {
+            let mut run = serde_json::json!({"native_replay_consumed":true,
+                "replay_selection":{"tools":"native-snapshot"},
+                "task":{"attempt_id":"asb-00000000000000010000000000000003"}});
+            if let Some(value) = observation {
+                run["supervisor_observation"] = value;
+            }
+            fs::write(root.join("run.json"), run.to_string()).unwrap();
+            let current_run = read_json(&root.join("run.json")).unwrap();
+            let (_, _, _, mut documents) =
+                load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
+            assert!(!documents.contains_key("supervisor-marker-observation"));
+            documents.insert("supervisor-observation-report".into(), old_capture.clone());
+            attach_supervisor_run_observation(&current_run, &mut documents);
+            let report = documents.get("supervisor-observation-report");
+            let html = super::super::rendering::render_supervisor_observations(report);
+            if current_run.get("supervisor_observation").is_some() {
+                assert!(html.contains("observation-size-limit"));
+                assert!(!html.contains("settled-unqualified"));
+            } else {
+                assert!(report.is_none());
+                assert!(html.is_empty());
+            }
+        }
+        assert_eq!(fs::read_to_string(&old_path).unwrap(), old_bytes);
         fs::remove_dir_all(root).unwrap();
     }
 

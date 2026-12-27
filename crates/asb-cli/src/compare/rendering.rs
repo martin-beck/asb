@@ -1228,6 +1228,12 @@ fn landlock_report_file(prepared: &PreparedReport) -> Option<String> {
                 || row.collector_documents.contains_key("apparmor")
                 || row
                     .collector_documents
+                    .contains_key("apparmor-session-temporal")
+                || row
+                    .collector_documents
+                    .contains_key("landlock-session-temporal")
+                || row
+                    .collector_documents
                     .contains_key("supervisor-observation-report")
                 || has_temporal_security_evidence(&row.collector_documents)
                 || row
@@ -1786,6 +1792,12 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             && apparmor.is_none()
             && !row
                 .collector_documents
+                .contains_key("apparmor-session-temporal")
+            && !row
+                .collector_documents
+                .contains_key("landlock-session-temporal")
+            && !row
+                .collector_documents
                 .contains_key("supervisor-observation-report")
             && turn_document
                 .and_then(|document| document["collectors"].get("apparmor"))
@@ -2173,10 +2185,10 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 None,
             ));
         }
+        html.push_str(&render_session_temporal_summaries(&row.collector_documents));
         html.push_str(&render_supervisor_observations(
             row.collector_documents.get("supervisor-observation-report"),
         ));
-        html.push_str(&render_session_temporal_summaries(&row.collector_documents));
         html.push_str(&render_apparmor_section(
             apparmor,
             typed_apparmor,
@@ -2679,7 +2691,7 @@ pub(super) fn render_supervisor_observations(document: Option<&Value>) -> String
         return String::new();
     };
     let mut html = String::from(
-        "<details><summary>Replay supervisor observations</summary><p>Partial observations from the live-attached replay supervisor and observed descendants. Streamed hook totals cover the captured observation interval, not just snapshot application; they are not classified into individual intervals. Attempt correspondence is unverified; observations are not assigned to turns and are not causal attribution. They do not cover the agent's tool execution or all descendant tasks. Unmatched observations remain counted below; absent evidence is not zero.</p>",
+        "<details><summary>Replay supervisor observations</summary><p>Partial observations from the live-attached replay supervisor and observed descendants. Individual same-task intervals can be matched to snapshot application; streamed hook totals cover the captured observation interval, not just snapshot application. Attempt correspondence is unverified; any turn matches use observed replay correspondence and are not causal attribution. They do not cover the agent's tool execution or all descendant tasks. Unmatched observations remain counted below; absent evidence is not zero.</p>",
     );
     if let Some(status) = document["settlement_status"].as_str() {
         html.push_str(&format!(
@@ -2755,6 +2767,11 @@ pub(super) fn render_supervisor_observations(document: Option<&Value>) -> String
     }
     html.push_str("</details>");
     html
+}
+
+#[cfg(test)]
+pub(super) fn test_native_replay_turn_html(documents: &BTreeMap<String, Value>) -> String {
+    render_landlock_turn_section(None, None, None, documents.get("operation-events"), None)
 }
 
 fn render_landlock_turn_section(

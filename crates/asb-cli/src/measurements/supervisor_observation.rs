@@ -23,6 +23,8 @@ struct Capture {
     collectors: BTreeMap<String, Collector>,
     #[serde(default)]
     settlement_status: Option<String>,
+    #[serde(default)]
+    controller_attempt: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -98,7 +100,17 @@ fn unavailable(reason: &str) -> Value {
 }
 
 /// Interpret an already size-bounded optional capture without assuming attempt binding.
+#[cfg(test)]
 pub(crate) fn summarize(value: &Value, identity: Option<&NativeReplayIdentity>) -> Value {
+    summarize_with_attempt(value, identity, None)
+}
+
+/// Compare attempt-local identifiers as observations, not authentication.
+pub(crate) fn summarize_with_attempt(
+    value: &Value,
+    identity: Option<&NativeReplayIdentity>,
+    run_attempt: Option<&str>,
+) -> Value {
     if let Some(object) = value.as_object()
         && object.len() == 2
         && value["status"] == "unavailable"
@@ -139,6 +151,12 @@ pub(crate) fn summarize(value: &Value, identity: Option<&NativeReplayIdentity>) 
     {
         return unavailable("invalid capture scope or target");
     }
+    let attempt = capture
+        .controller_attempt
+        .as_deref()
+        .filter(|value| Some(*value) == run_attempt)
+        .filter(|_| capture.settlement_status.as_deref() == Some("settled-unqualified"))
+        .and_then(parse_attempt);
     let mut summaries = serde_json::Map::new();
     for (name, collector) in capture.collectors {
         let summary = summarize_collector(
@@ -146,6 +164,7 @@ pub(crate) fn summarize(value: &Value, identity: Option<&NativeReplayIdentity>) 
             capture.target.pid,
             collector,
             identity,
+            attempt,
         )
         .unwrap_or_else(unavailable);
         summaries.insert(name, summary);
@@ -153,11 +172,22 @@ pub(crate) fn summarize(value: &Value, identity: Option<&NativeReplayIdentity>) 
     json!({"status":"partial", "settlement_status":capture.settlement_status, "collectors":summaries})
 }
 
+fn parse_attempt(value: &str) -> Option<(u64, u64)> {
+    let hex = value.strip_prefix("asb-")?;
+    if hex.len() != 32 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hi = u64::from_str_radix(&hex[..16], 16).ok()?;
+    let lo = u64::from_str_radix(&hex[16..], 16).ok()?;
+    (hi != 0 || lo != 0).then_some((hi, lo))
+}
+
 fn summarize_collector(
     version: u8,
     target_pid: u32,
     collector: Collector,
     identity: Option<&NativeReplayIdentity>,
+    attempt: Option<(u64, u64)>,
 ) -> Result<Value, &'static str> {
     if collector.status == "unavailable" {
         return if collector.quality.is_none()
@@ -279,9 +309,23 @@ fn summarize_collector(
     if collector.quality.as_deref() == Some("not-recorded") {
         return Err("marker capture unavailable");
     }
-    // The guest replay identity does not contain an independently witnessed
-    // attempt binding. Ordinal and sequence matches cannot establish it.
-    let _ = identity;
+    // Agent-side correspondence is an observation, not an authenticated claim.
+    let assignments: BTreeMap<_, _> = identity
+        .into_iter()
+        .flat_map(NativeReplayIdentity::join_assignments)
+        .filter_map(|(ordinal, _, turn, sequence)| {
+            sequence.map(|sequence| (ordinal, (turn, sequence)))
+        })
+        .collect();
+    let mut assignment_sequences = BTreeSet::new();
+    let assignments = if assignments
+        .values()
+        .all(|(_, sequence)| assignment_sequences.insert(*sequence))
+    {
+        assignments
+    } else {
+        BTreeMap::new()
+    };
     let mut marker_validator = super::replay_marker::Validator::default();
     let mut active = BTreeMap::<u64, Marker>::new();
     let mut ordinals = BTreeSet::new();
@@ -335,8 +379,12 @@ fn summarize_collector(
             if begin.monotonic_ns >= marker.monotonic_ns {
                 return Err("invalid marker interval");
             }
-            // Failed or unmapped operations remain ambiguity-only windows.
-            let turn: Option<u64> = None;
+            // Failed, foreign or unmapped operations remain ambiguity-only windows.
+            let turn = (marker.phase == 2
+                && attempt == Some((marker.attempt_hi, marker.attempt_lo)))
+            .then(|| assignments.get(&marker.ordinal))
+            .flatten()
+            .and_then(|(turn, sequence)| (*sequence == marker.operation).then_some(*turn));
             windows.entry(marker_task).or_default().push((
                 Interval {
                     start: begin.monotonic_ns,
@@ -448,6 +496,111 @@ mod tests {
                 {"sequence":4,"pid":42,"tid":42,"generation":10,"leader_generation":10,"hook_id":7,"entry_ns":200,"exit_ns":210},
                 {"sequence":5,"pid":43,"tid":43,"generation":11,"leader_generation":11,"hook_id":8,"entry_ns":120,"exit_ns":130}
             ]},"landlock":{"status":"unavailable"}}})
+    }
+
+    #[test]
+    fn observed_correspondence_requires_matching_attempt_and_sequence_for_both_agents() {
+        let attempt = "asb-00000000000000010000000000000002";
+        for agent in ["pi", "opencode"] {
+            let mut raw = serde_json::to_value(identity()).unwrap();
+            raw["agent"] = json!(agent);
+            let identity: NativeReplayIdentity = serde_json::from_value(raw.clone()).unwrap();
+            let mut data = capture();
+            data["controller_attempt"] = json!(attempt);
+            let observed = summarize_with_attempt(&data, Some(&identity), Some(attempt));
+            assert_eq!(
+                observed["collectors"]["apparmor"]["assigned"],
+                json!([{"turn":1,"hook_id":7,"count":1}])
+            );
+            assert_eq!(
+                observed["collectors"]["apparmor"]["unmatched"]["boundary"],
+                1
+            );
+            for other in [
+                None,
+                Some("asb-00000000000000010000000000000003"),
+                Some("bad"),
+            ] {
+                let result = summarize_with_attempt(&data, Some(&identity), other);
+                assert_eq!(result["collectors"]["apparmor"]["assigned"], json!([]));
+            }
+            data["settlement_status"] = json!("unavailable-settlement-timeout");
+            assert_eq!(
+                summarize_with_attempt(&data, Some(&identity), Some(attempt))["collectors"]["apparmor"]
+                    ["assigned"],
+                json!([])
+            );
+            data["settlement_status"] = json!("settled-unqualified");
+            for marker in data["collectors"]["apparmor"]["markers"]
+                .as_array_mut()
+                .unwrap()
+            {
+                marker["attempt_lo"] = json!(3);
+            }
+            assert_eq!(
+                summarize_with_attempt(&data, Some(&identity), Some(attempt))["collectors"]["apparmor"]
+                    ["assigned"],
+                json!([])
+            );
+            for marker in data["collectors"]["apparmor"]["markers"]
+                .as_array_mut()
+                .unwrap()
+            {
+                marker["attempt_lo"] = json!(2);
+            }
+            raw["assigned"][0]["broker_observed_snapshot_sequence"] = json!(3);
+            let wrong: NativeReplayIdentity = serde_json::from_value(raw).unwrap();
+            assert_eq!(
+                summarize_with_attempt(&data, Some(&wrong), Some(attempt))["collectors"]["apparmor"]
+                    ["assigned"],
+                json!([])
+            );
+            data["collectors"]["apparmor"]["quality"] = json!("unavailable-recorded-loss");
+            assert_eq!(
+                summarize_with_attempt(&data, Some(&identity), Some(attempt))["collectors"]["apparmor"]
+                    ["unmatched"]["marker-loss"],
+                3
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_unmapped_or_failed_window_prevents_observed_correspondence() {
+        let attempt = "asb-00000000000000010000000000000002";
+        for phase in [2, 3] {
+            let mut data = capture();
+            data["controller_attempt"] = json!(attempt);
+            let markers = data["collectors"]["apparmor"]["markers"]
+                .as_array_mut()
+                .unwrap();
+            let mut begin = markers[0].clone();
+            let mut end = markers[1].clone();
+            begin["sequence"] = json!(2);
+            begin["ordinal"] = json!(1);
+            begin["operation"] = json!(3);
+            begin["monotonic_ns"] = json!(110);
+            end["sequence"] = json!(4);
+            end["ordinal"] = json!(1);
+            end["operation"] = json!(3);
+            end["phase"] = json!(phase);
+            end["monotonic_ns"] = json!(190);
+            markers.insert(1, begin);
+            markers.push(end);
+            for (index, event) in data["collectors"]["apparmor"]["events"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                event["sequence"] = json!(index + 5);
+            }
+            let result = summarize_with_attempt(&data, Some(&identity()), Some(attempt));
+            assert_eq!(result["collectors"]["apparmor"]["assigned"], json!([]));
+            assert_eq!(
+                result["collectors"]["apparmor"]["unmatched"]["overlapping-windows"],
+                1
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,14 @@ not process or tool ownership; capture, lifecycle, and session completeness are
 not established by the summary. Pi contributes its observed root session;
 OpenCode contributes validated session windows when available. Incomplete
 session timelines are not used. Existing turn measurements remain unchanged.
+Only summaries matching the committed run, turn publication and timeline are rendered;
+raw summary files and unbound session timelines are not linked from reports.
+Malformed or missing optional session timelines do not block comparison.
+Measurement directories are not
+an atomic multi-file transaction: if a directory is reused and a new attempt
+crashes while replacing evidence, the old run record can coexist with partially
+replaced collector files. Use a fresh measurements directory for each attempt;
+the publication token alone does not establish a consistent historical snapshot.
 
 Pi and OpenCode can publish `agent-semantic-marker-timing.json` beside the
 existing `agent-semantic-markers.json`. Its version-one timestamps correspond
@@ -109,14 +117,19 @@ pairs identify synchronous supervisor apply calls, not the original agent tool
 execution or its causal effects.
 
 The comparison report can additionally show an explicitly partial summary of
-bounded supervisor hook observations and marker intervals. Because the
-available replay identity does not establish correspondence to the marker
-attempt, no hook observation is assigned to a semantic turn. Loss, unavailable
-binding, boundary-crossing and overlapping observations remain separately
-counted as unassigned. Marker and hook quality and collector settlement are
-reported separately. This does not establish causality, cover agent tool
-execution or account for events that were not captured. Marker-only receipts
-cannot provide hook counts and are shown as unavailable, not as zero.
+bounded supervisor hook observations and marker intervals. For a settled
+native replay, a controller-recorded attempt identifier can be compared with
+the run and marker attempt, and an agent-observed ordinal and snapshot sequence
+can be matched to a semantic turn. These matches are observational and
+unverified; they do not satisfy the independent witness required by the
+experimental qualified join above. The versioned operation-document binding
+must match the current run's controller attempt; historical or stale identity
+documents without a matching binding remain unassigned. Loss, unavailable
+binding, failed applies, boundary-crossing and overlapping observations remain
+unassigned. Marker and hook quality and collector settlement are reported
+separately. This does not establish causality, cover agent tool execution or
+account for events that were not captured. Marker-only receipts cannot provide
+hook counts and are shown as unavailable, not as zero.
 Small supervisor captures retain individual marker and hook records in the
 receipt. Larger captures fall back to bounded per-hook totals, without
 individual interval detail. The raw collector capture remains subject to its
