@@ -10,12 +10,20 @@ use std::os::fd::AsFd;
 
 /// Keep startup receipts directly readable while the collector is running.
 pub(crate) const CAPTURE_PREFIX_BYTES: u64 = 4096;
+// Current supervisor Landlock wire versions include the 24-byte target receipt.
+pub(crate) const LANDLOCK_PREFIX_BYTES: u64 = 32 + 24 + 33 * (32 + 8);
 const CAPTURE_MAGIC: &[u8; 8] = b"ASBGZ001";
 
 /// Decode the private supervisor format without materializing its contents.
 /// Existing collector parsers still impose their decoded-byte limits.
-pub(crate) fn capture_reader<R: Read>(mut source: R) -> Result<impl Read, String> {
-    let mut prefix = vec![0; CAPTURE_PREFIX_BYTES as usize];
+pub(crate) fn capture_reader<R: Read>(
+    mut source: R,
+    prefix_bytes: u64,
+) -> Result<impl Read, String> {
+    if !matches!(prefix_bytes, CAPTURE_PREFIX_BYTES | LANDLOCK_PREFIX_BYTES) {
+        return Err("invalid supervisor capture prefix length".into());
+    }
+    let mut prefix = vec![0; prefix_bytes as usize];
     source
         .read_exact(&mut prefix)
         .map_err(|error| format!("truncated supervisor capture prefix: {error}"))?;
@@ -61,14 +69,12 @@ pub(crate) fn write_capture_magic(output: &mut impl Write) -> std::io::Result<()
 }
 
 #[cfg(test)]
-pub(crate) fn compressed_fixture(bytes: &[u8]) -> Vec<u8> {
-    assert!(bytes.len() >= CAPTURE_PREFIX_BYTES as usize);
-    let mut result = bytes[..CAPTURE_PREFIX_BYTES as usize].to_vec();
+pub(crate) fn compressed_fixture(bytes: &[u8], prefix_bytes: usize) -> Vec<u8> {
+    assert!(bytes.len() >= prefix_bytes);
+    let mut result = bytes[..prefix_bytes].to_vec();
     write_capture_magic(&mut result).unwrap();
     let mut encoder = flate2::write::GzEncoder::new(result, flate2::Compression::fast());
-    encoder
-        .write_all(&bytes[CAPTURE_PREFIX_BYTES as usize..])
-        .unwrap();
+    encoder.write_all(&bytes[prefix_bytes..]).unwrap();
     encoder.finish().unwrap()
 }
 

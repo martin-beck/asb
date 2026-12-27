@@ -8,7 +8,7 @@ pub(crate) struct Capture {
     reader_file: File,
     metadata: Metadata,
     stopped: Option<Metadata>,
-    supervisor_compressed: bool,
+    supervisor_compressed: Option<u64>,
     #[cfg(target_os = "linux")]
     reserved_bytes: Option<u64>,
 }
@@ -42,7 +42,7 @@ impl Capture {
             reader_file,
             metadata,
             stopped: None,
-            supervisor_compressed: false,
+            supervisor_compressed: None,
             #[cfg(target_os = "linux")]
             reserved_bytes: None,
         })
@@ -155,16 +155,16 @@ impl Capture {
         })
     }
     #[cfg(target_os = "linux")]
-    pub(crate) fn set_supervisor_compressed(&mut self) {
-        self.supervisor_compressed = true;
+    pub(crate) fn set_supervisor_compressed(&mut self, prefix_bytes: u64) {
+        self.supervisor_compressed = Some(prefix_bytes);
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn supervisor_reader(&self) -> Result<Box<dyn Read + '_>, String> {
         let reader = self.reader()?;
-        if self.supervisor_compressed {
+        if let Some(prefix_bytes) = self.supervisor_compressed {
             Ok(Box::new(
-                crate::measurements::supervisor_stream::capture_reader(reader)?,
+                crate::measurements::supervisor_stream::capture_reader(reader, prefix_bytes)?,
             ))
         } else {
             Ok(Box::new(reader))
@@ -305,7 +305,7 @@ impl Capture {
             #[cfg(windows)]
             reader_file,
             stopped: Some(metadata.clone()),
-            supervisor_compressed: false,
+            supervisor_compressed: None,
             metadata,
             #[cfg(target_os = "linux")]
             reserved_bytes: None,

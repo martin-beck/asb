@@ -1641,11 +1641,13 @@ impl measurements::Session {
         let supervisor_quota = self.state::<CoreState>().borrow().capture_quota;
         #[cfg(target_os = "linux")]
         if supervisor_quota.is_some() {
-            captures[0].set_supervisor_compressed();
+            captures[0]
+                .set_supervisor_compressed(measurements::supervisor_stream::LANDLOCK_PREFIX_BYTES);
         }
         #[cfg(target_os = "linux")]
-        let mut collector =
-            measurements::with_supervisor_compression(supervisor_quota.is_some(), || {
+        let mut collector = measurements::with_supervisor_compression(
+            supervisor_quota.map(|_| measurements::supervisor_stream::LANDLOCK_PREFIX_BYTES),
+            || {
                 if channel {
                     let policy = measurements::ProducerPolicy {
                         stream_bytes: supervisor_quota.unwrap_or(
@@ -1698,7 +1700,8 @@ impl measurements::Session {
                         std::time::Duration::from_secs(15),
                     )
                 }
-            })?;
+            },
+        )?;
         #[cfg(target_os = "linux")]
         if let Some(marker) = self.replay_marker_descriptor.as_ref() {
             use std::os::fd::AsFd;

@@ -1737,6 +1737,17 @@ mod tests {
         };
         let mut attached = bytes.clone();
         attached[HEADER_BYTES + 4..HEADER_BYTES + 8].copy_from_slice(&1u32.to_le_bytes());
+        let readiness = crate::measurements::supervisor_stream::LANDLOCK_PREFIX_BYTES as usize;
+        assert!(startup_ready(&attached[..readiness]).unwrap());
+        assert!(!startup_ready(&attached[..readiness - 1]).unwrap());
+        let short_compressed =
+            crate::measurements::supervisor_stream::compressed_fixture(&attached, readiness);
+        let short_decoded = crate::measurements::supervisor_stream::capture_reader(
+            &short_compressed[..],
+            readiness as u64,
+        )
+        .unwrap();
+        assert!(super::super::supervisor_hook_totals(short_decoded, target).is_ok());
         let (markers, _events, quality, hook_quality) =
             super::super::supervisor_marker_observations(&attached[..], target).unwrap();
         assert_eq!(markers.len(), 2);
@@ -1761,15 +1772,16 @@ mod tests {
         many.splice(attached_final_offset..attached_final_offset, records);
         let totals = super::super::supervisor_hook_totals(&many[..], target).unwrap();
         assert_eq!(totals["hook_totals"]["observed"], extra);
-        let compressed = crate::measurements::supervisor_stream::compressed_fixture(&many);
+        let compressed = crate::measurements::supervisor_stream::compressed_fixture(&many, 1376);
         let decoded =
-            crate::measurements::supervisor_stream::capture_reader(&compressed[..]).unwrap();
+            crate::measurements::supervisor_stream::capture_reader(&compressed[..], 1376).unwrap();
         assert_eq!(
             super::super::supervisor_hook_totals(decoded, target).unwrap(),
             totals
         );
         let truncated = &compressed[..compressed.len() - 1];
-        let decoded = crate::measurements::supervisor_stream::capture_reader(truncated).unwrap();
+        let decoded =
+            crate::measurements::supervisor_stream::capture_reader(truncated, 1376).unwrap();
         assert!(super::super::supervisor_hook_totals(decoded, target).is_err());
         let mut order = Vec::new();
         let mixed = super::super::supervisor_mixed_stream(&many[..], target, |record| {

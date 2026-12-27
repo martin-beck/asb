@@ -981,15 +981,17 @@ mod tests {
         high_volume.extend(versioned_frame(version, 3, 86 + many, &final_body));
         let streamed = super::super::supervisor_hook_totals(&high_volume[..], target).unwrap();
         assert_eq!(streamed["hook_totals"]["observed"], many);
-        let compressed = crate::measurements::supervisor_stream::compressed_fixture(&high_volume);
+        let compressed =
+            crate::measurements::supervisor_stream::compressed_fixture(&high_volume, 4096);
         let decoded =
-            crate::measurements::supervisor_stream::capture_reader(&compressed[..]).unwrap();
+            crate::measurements::supervisor_stream::capture_reader(&compressed[..], 4096).unwrap();
         assert_eq!(
             super::super::supervisor_hook_totals(decoded, target).unwrap(),
             streamed
         );
         let truncated = &compressed[..compressed.len() - 1];
-        let decoded = crate::measurements::supervisor_stream::capture_reader(truncated).unwrap();
+        let decoded =
+            crate::measurements::supervisor_stream::capture_reader(truncated, 4096).unwrap();
         assert!(super::super::supervisor_hook_totals(decoded, target).is_err());
         let mut order = Vec::new();
         let mixed = super::super::supervisor_mixed_stream(&high_volume[..], target, |record| {
