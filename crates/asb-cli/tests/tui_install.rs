@@ -24,17 +24,23 @@ fn isolated_fixture_tmpdir_requires_an_existing_absolute_directory() {
     assert_eq!(validated_tmpdir(None).unwrap(), None);
     assert!(validated_tmpdir(Some("".into())).is_err());
     assert!(validated_tmpdir(Some("relative".into())).is_err());
-    assert!(validated_tmpdir(Some(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into()
-    ))
-    .is_err());
-    assert!(validated_tmpdir(Some(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/no-such-fixture-dir").into()
-    ))
-    .is_err());
-    assert!(validated_tmpdir(Some(env!("CARGO_MANIFEST_DIR").into()))
-        .unwrap()
-        .is_some());
+    assert!(
+        validated_tmpdir(Some(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into()
+        ))
+        .is_err()
+    );
+    assert!(
+        validated_tmpdir(Some(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/no-such-fixture-dir").into()
+        ))
+        .is_err()
+    );
+    assert!(
+        validated_tmpdir(Some(env!("CARGO_MANIFEST_DIR").into()))
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
