@@ -499,6 +499,27 @@ impl Producer {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn spawn_with_reserved_custody(
+        command: &mut Command,
+        route: crate::launch::CommandRoute,
+        policy: Policy,
+        files: [File; 2],
+        startup_timeout: Duration,
+        custody: &mut SpawnCustody,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(
+            command,
+            route,
+            policy,
+            files,
+            None,
+            Some(startup_timeout),
+            SpawnMode::Ordinary,
+            (None, Some(custody)),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn spawn_with_busy_exec_retry(
         command: &mut Command,
         route: crate::launch::CommandRoute,
@@ -768,7 +789,9 @@ impl Producer {
                                 }
                             }
                         });
-                    if cleanup.is_none() && let Some(custody) = custody.as_deref_mut() {
+                    if cleanup.is_none()
+                        && let Some(custody) = custody.as_deref_mut()
+                    {
                         custody.safe_to_release = true;
                     }
                     if let Some(cleanup) = &cleanup {
