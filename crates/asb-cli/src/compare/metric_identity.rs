@@ -61,7 +61,10 @@ pub(super) fn flatten_numbers(
                         | "process_termination"
                         | "process_termination_diagnostic"
                 ) || (prefix.is_empty()
-                    && matches!(key.as_str(), "execution_cohort" | "replica_index"))
+                    && matches!(
+                        key.as_str(),
+                        "execution_cohort" | "replica_index" | "supervisor_observation"
+                    ))
                 {
                     continue;
                 }
@@ -123,6 +126,18 @@ impl GraphNames {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn supervisor_receipt_is_not_flattened_into_metrics() {
+        let mut values = BTreeMap::new();
+        flatten_numbers(
+            "",
+            &json!({"elapsed_ms":4,"supervisor_observation":{"markers":[{"pid":123}]}}),
+            &mut values,
+        )
+        .unwrap();
+        assert_eq!(values, BTreeMap::from([("elapsed_ms".into(), 4.0)]));
+    }
 
     #[test]
     fn termination_observations_are_categorical_at_every_metric_root() {
