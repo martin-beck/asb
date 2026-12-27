@@ -1073,6 +1073,11 @@ fn interrupted_modern_sweep_discloses_pending_incomplete_selection_before_execut
 }
 
 #[test]
+fn interrupted_snapshot_sweep_discloses_pending_incomplete_selection_before_execution() {
+    check_interrupted_continuation("snapshot-incomplete", false);
+}
+
+#[test]
 fn interrupted_modern_sweep_continues_live_batches_without_retrying_old_clients() {
     check_interrupted_continuation("live", true);
 }
@@ -1139,7 +1144,7 @@ fn check_interrupted_generations(source_kind: &str, measured: bool, successive: 
     .unwrap();
     let input = project.0.join("replay-input/000-benchmark/cassettes");
     fs::create_dir_all(&input).unwrap();
-    let source_path = if matches!(source_kind, "zip" | "incomplete") {
+    let source_path = if matches!(source_kind, "zip" | "incomplete" | "snapshot-incomplete") {
         let source = registered_project(2);
         let provider = RecordingProvider::new();
         let recorded = record(&source, &provider, Some("2"));
@@ -1152,6 +1157,9 @@ fn check_interrupted_generations(source_kind: &str, measured: bool, successive: 
             rewrite_bundle(&source, |manifest, _| {
                 manifest.tracks[0].complete = false;
             });
+        }
+        if source_kind == "snapshot-incomplete" {
+            mark_snapshot_track_incomplete(&source);
         }
         let destination = input.join("recording.asb.zip");
         fs::copy(source.0.join("new-recording.jsonl"), &destination).unwrap();
@@ -1192,10 +1200,10 @@ fn check_interrupted_generations(source_kind: &str, measured: bool, successive: 
         }
     } else {
         command.args(["--replay", "--cassette-root", "replay-input"]);
-        if matches!(source_kind, "zip" | "incomplete") {
+        if matches!(source_kind, "zip" | "incomplete" | "snapshot-incomplete") {
             command.args(["--seed", "73"]);
         }
-        if source_kind == "incomplete" {
+        if matches!(source_kind, "incomplete" | "snapshot-incomplete") {
             command.args(["--track", "1"]);
         }
     }
@@ -1221,6 +1229,17 @@ fn check_interrupted_generations(source_kind: &str, measured: bool, successive: 
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if source_kind == "snapshot-incomplete" {
+        let selection = source.event(&mut child);
+        assert_eq!(selection["type"], "replay-selection");
+        assert_eq!(selection["selection"]["tracks"], json!(vec![1; 8]));
+        let warning = source.event(&mut child);
+        assert_eq!(warning["code"], "incomplete-track");
+        assert_eq!(warning["track_ids"], json!([1]));
+        assert_eq!(warning["complete"], false);
+        assert_eq!(warning["strict_matching"], true);
+        assert_eq!(warning["full_consumption_required"], true);
     }
     // The shared four-way batch still settles after presentation fails. This
     // is an actual supported broken-pipe route, not erased start observations.
@@ -1530,7 +1549,7 @@ fn check_interrupted_generations(source_kind: &str, measured: bool, successive: 
                 );
             }
         }
-        if source_kind == "incomplete" && iteration == 0 {
+        if matches!(source_kind, "incomplete" | "snapshot-incomplete") && iteration == 0 {
             let events = records(&resumed.stdout);
             let warning = events
                 .iter()
@@ -1565,7 +1584,7 @@ fn check_interrupted_generations(source_kind: &str, measured: bool, successive: 
                 .count(),
             if legacy_provider_only { 0 } else { 4 }
         );
-        if matches!(source_kind, "zip" | "incomplete") {
+        if matches!(source_kind, "zip" | "incomplete" | "snapshot-incomplete") {
             for attempt in &attempts {
                 let index = ((attempt["batch"].as_u64().unwrap() - 1) * 4
                     + attempt["replica"].as_u64().unwrap()
