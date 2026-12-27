@@ -396,7 +396,7 @@ fn native_consumption_measurement_preserves_unknown_and_observed_states() {
 }
 
 #[cfg(unix)]
-pub(super) fn fixture_measurement() -> RunMeasurement<'static> {
+pub(crate) fn fixture_measurement() -> RunMeasurement<'static> {
     RunMeasurement {
         supervisor_observation: None,
         approximate_replay: false,
