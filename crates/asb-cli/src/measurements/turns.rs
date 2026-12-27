@@ -1558,7 +1558,34 @@ struct ReplayIdentityPages {
 
 impl NativeReplayIdentity {
     /// Validated projection only; it is not proof of broker or controller custody.
-    pub(super) fn join_assignments(&self) -> impl Iterator<Item = (u64, &str, u64, Option<u64>)> {
+    pub(crate) fn matches_operation(&self, operation: &SemanticOperation) -> bool {
+        let expected = match self.agent.as_str() {
+            "pi" => PI_OPERATION_SOURCE,
+            "opencode" => OPENCODE_OPERATION_SOURCE,
+            _ => return false,
+        };
+        operation.source == expected
+            && !matches!(operation.kind.as_str(), "agent.turn" | "model.response")
+    }
+
+    /// Retain duplicate counts so ambiguous assignments remain unqualified.
+    pub(crate) fn operation_match_counts<'a>(
+        &self,
+        operations: &'a [SemanticOperation],
+    ) -> std::collections::BTreeMap<(&'a str, u64), usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for operation in operations
+            .iter()
+            .filter(|item| self.matches_operation(item))
+        {
+            *counts
+                .entry((operation.id.as_str(), operation.turn))
+                .or_default() += 1;
+        }
+        counts
+    }
+
+    pub(crate) fn join_assignments(&self) -> impl Iterator<Item = (u64, &str, u64, Option<u64>)> {
         self.assigned.iter().map(|item| {
             (
                 item.ordinal,
@@ -2293,12 +2320,20 @@ pub(crate) fn publish(
                     .ok_or_else(|| "session timeline unavailable".to_owned())
             })
             .and_then(|(target, (boundaries, sessions))| {
+                let binding = super::supervisor_stream::JoinBinding::from_observation(
+                    session.supervisor_observation.as_ref(),
+                    target,
+                    replay_attempt.as_deref(),
+                    replay_observation.as_ref(),
+                    &semantic_operations,
+                );
                 super::supervisor_stream::summarize_bounded(
                     stream,
                     target,
                     boundaries.clone(),
                     sessions.clone(),
                     execution,
+                    binding,
                     std::time::Instant::now() + super::supervisor_stream::SUMMARY_BUDGET,
                 )
             });

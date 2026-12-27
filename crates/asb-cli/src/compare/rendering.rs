@@ -2411,9 +2411,75 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
         return None;
     }
     let quality = session_temporal_quality(document.get("capture_quality"), collector);
+    let replay = document
+        .get("replay_apply_observation")
+        .map(render_streamed_apply_observation)
+        .unwrap_or_default();
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p>{quality}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p>{quality}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{replay}"
     ))
+}
+
+fn render_streamed_apply_observation(value: &Value) -> String {
+    fn checked(value: &Value) -> Option<String> {
+        if value.get("status")?.as_str()? != "partial" {
+            return None;
+        }
+        let quality = match value.get("marker_quality")?.as_str()? {
+            "unqualified-live-attach" => "unqualified live attachment",
+            "recorded-loss" => "recorded marker loss",
+            "not-recorded" => "markers not recorded",
+            _ => return None,
+        };
+        let observed = value.get("observed")?.as_u64()?;
+        let assigned = value.get("assigned")?.as_array()?;
+        let unmatched = value.get("unmatched")?.as_object()?;
+        if assigned.len() > 16_384 || unmatched.len() > 5 {
+            return None;
+        }
+        let mut total = 0u64;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut rows = String::new();
+        for item in assigned {
+            let turn = item.get("turn")?.as_u64()?;
+            let hook = item.get("hook")?.as_u64()?;
+            let count = item.get("count")?.as_u64()?;
+            if turn == 0
+                || count == 0
+                || hook > crate::measurements::MAX_SUPERVISOR_HOOK_KIND as u64
+                || !seen.insert((turn, hook))
+            {
+                return None;
+            }
+            total = total.checked_add(count)?;
+            rows.push_str(&format!(
+                "<tr><td>{turn}</td><td>{hook}</td><td>{count}</td></tr>"
+            ));
+        }
+        let mut unassigned = 0u64;
+        for (reason, count) in unmatched {
+            if !matches!(
+                reason.as_str(),
+                "marker-unavailable-or-loss"
+                    | "unbound-or-failed-apply"
+                    | "boundary"
+                    | "overlapping-apply-windows"
+                    | "outside-observed-apply"
+            ) {
+                return None;
+            }
+            unassigned = unassigned.checked_add(count.as_u64()?)?;
+        }
+        if total.checked_add(unassigned)? != observed {
+            return None;
+        }
+        Some(format!(
+            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+        ))
+    }
+    checked(value).unwrap_or_else(|| {
+        "<p>Replay apply interval observations unavailable or invalid.</p>".into()
+    })
 }
 
 fn session_temporal_quality(quality: Option<&Value>, collector: &str) -> String {
@@ -4080,6 +4146,23 @@ fn write_histogram_svg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_replay_apply_report_checks_counts_and_does_not_render_untrusted_text() {
+        let valid = serde_json::json!({"status":"partial","marker_quality":"unqualified-live-attach",
+            "observed":3,"assigned":[{"turn":1,"hook":7,"count":2}],
+            "unmatched":{"outside-observed-apply":1}});
+        let html = render_streamed_apply_observation(&valid);
+        assert!(html.contains("Replay apply interval observations"));
+        assert!(html.contains("not causal ownership"));
+        assert!(html.contains("<td>7</td><td>2</td>"));
+        let mut malformed = valid.clone();
+        malformed["observed"] = 4.into();
+        assert!(render_streamed_apply_observation(&malformed).contains("unavailable or invalid"));
+        malformed = valid;
+        malformed["unmatched"] = serde_json::json!({"<script>":1});
+        assert!(!render_streamed_apply_observation(&malformed).contains("<script>"));
+    }
 
     #[test]
     fn session_temporal_report_is_bounded_and_unverified() {

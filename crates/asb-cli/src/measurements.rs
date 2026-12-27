@@ -181,6 +181,13 @@ impl SupervisorHookObservation {
 }
 pub(crate) mod phase_alignment;
 mod producer;
+/// A marker or hook in its original collector wire order.
+#[cfg(target_os = "linux")]
+pub(crate) enum SupervisorStreamRecord<'a> {
+    Marker(&'a replay_marker::Marker),
+    Hook(&'a SupervisorHookObservation),
+}
+
 pub(crate) mod replay_marker;
 pub(crate) mod supervisor_observation;
 #[cfg(target_os = "linux")]
@@ -1289,17 +1296,22 @@ impl SupervisorProjection {
                     .as_mut()
                     .ok_or("supervisor collector settlement unavailable")?;
                 capture.verify_stopped()?;
-                let mut emit = |event: &SupervisorHookObservation| {
-                    supervisor_stream::event(output, index as u8, event)
+                let mut emit = |record: SupervisorStreamRecord<'_>| match record {
+                    SupervisorStreamRecord::Hook(event) => {
+                        supervisor_stream::event(output, index as u8, event)
+                    }
+                    SupervisorStreamRecord::Marker(marker) => {
+                        supervisor_stream::marker(output, index as u8, marker)
+                    }
                 };
                 let totals = match *name {
-                    "apparmor" => collectors::adapters::apparmor::supervisor_hook_stream(
+                    "apparmor" => collectors::adapters::apparmor::supervisor_mixed_stream(
                         capture.reader()?,
                         target,
                         &mut emit,
                     )?,
                     "landlock" => {
-                        collectors::adapters::landlock::implementation::supervisor_hook_stream(
+                        collectors::adapters::landlock::implementation::supervisor_mixed_stream(
                             capture.reader()?,
                             target,
                             &mut emit,
@@ -7008,6 +7020,82 @@ mod tests {
             "asb-real-supervisor-report-",
         )
         .unwrap();
+        // Exercise the same stopped capture -> sealed mixed stream -> bounded
+        // summary path used by the production supervisor projection.
+        let captured = ["apparmor", "landlock"].map(|name| {
+            let path = root.join(format!("{name}.owned"));
+            let mut capture = crate::evidence::Capture::create(&path).unwrap();
+            let mut writer = capture.writer().unwrap();
+            std::io::copy(
+                &mut fs::File::open(capture_dir.join(format!("{name}.stdout"))).unwrap(),
+                &mut writer,
+            )
+            .unwrap();
+            drop(writer);
+            capture.freeze().unwrap();
+            Some(capture)
+        });
+        let owner = std::sync::Arc::new(
+            crate::output_lock::OutputLock::acquire(&root.join("stream-lock"), "busy").unwrap(),
+        );
+        let projection = SupervisorProjection {
+            captures: captured,
+            _directory_owner: owner,
+        };
+        let permit = supervisor_stream::StreamPermit::acquire_for_test();
+        let stream = projection
+            .stream_bounded(target, Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        let clock = turns::current_monotonic_clock_evidence().unwrap();
+        let boundaries = turns::Boundaries {
+            schema_version: 1,
+            clock: "CLOCK_MONOTONIC".into(),
+            clock_domain: turns::clock_domain().unwrap(),
+            kernel_monotonic_offset_seconds: Some(clock.offset_seconds),
+            kernel_monotonic_offset_nanos: Some(clock.offset_nanos),
+            kernel_monotonic_boot_domain: Some(clock.boot_domain.clone()),
+            edge_attribution_envelope: None,
+            completed: true,
+            turn_end_events: 1,
+            total_turns: 1,
+            turns: vec![turns::Turn {
+                index: 1,
+                start_ns: 1,
+                end_ns: u64::MAX - 1,
+                tool_calls: None,
+            }],
+        };
+        let sessions = turns::SessionTimeline::pi_root(&boundaries);
+        let execution = serde_json::json!({"schema_version":1,"status":"observed",
+            "scope":"controller-post-resume-observation-v1","clock":"CLOCK_MONOTONIC",
+            "root":null,"live_observations":0,"start_bound_ns":1,"end_bound_ns":u64::MAX,
+            "phase_clock_begin":clock,"phase_clock_end":clock});
+        let streamed = supervisor_stream::summarize_bounded(
+            supervisor_stream::ReservedStream::new(stream, permit),
+            target,
+            boundaries,
+            sessions,
+            execution,
+            supervisor_stream::JoinBinding::default(),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap();
+        for item in &streamed {
+            assert_ne!(item["status"], "unavailable", "{item}");
+            let joined = &item["replay_apply_observation"];
+            assert_eq!(joined["status"], "partial", "{item}");
+            assert!(joined["observed"].as_u64().unwrap() > 0);
+            assert_eq!(joined["assigned"], serde_json::json!([]));
+            assert_eq!(
+                joined["observed"].as_u64().unwrap(),
+                joined["unmatched"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .map(|value| value.as_u64().unwrap())
+                    .sum::<u64>()
+            );
+        }
         let measurements = root.join("sweep-results/000-0/measurements");
         let mut session = Session::start_with_collectors(&measurements, &[], None).unwrap();
         session.supervisor_observation = Some(observation.clone());
@@ -7089,7 +7177,7 @@ mod tests {
             fs::read_to_string(root.join("results/sweep-comparison/landlock-analysis-report.html"))
                 .unwrap();
         assert!(html.contains("settled-unqualified"));
-        assert!(html.contains("not assigned to turns"));
+        assert!(html.contains("Unmatched observations"));
         assert!(html.contains("unqualified-live-attach"));
         assert!(!html.contains("start_time_ticks"));
         fs::remove_dir_all(root).unwrap();

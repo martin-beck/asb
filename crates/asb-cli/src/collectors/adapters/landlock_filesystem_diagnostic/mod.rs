@@ -41,6 +41,18 @@ pub(crate) fn supervisor_hook_stream(
     target: measurements::ProcessIdentity,
     mut emit: impl FnMut(&measurements::SupervisorHookObservation) -> Result<(), String>,
 ) -> Result<serde_json::Value, String> {
+    supervisor_mixed_stream(reader, target, |record| match record {
+        measurements::SupervisorStreamRecord::Hook(event) => emit(event),
+        measurements::SupervisorStreamRecord::Marker(_) => Ok(()),
+    })
+}
+
+pub(crate) fn supervisor_mixed_stream(
+    reader: impl std::io::Read,
+    target: measurements::ProcessIdentity,
+    emit: impl FnMut(measurements::SupervisorStreamRecord<'_>) -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
+    let emit = std::cell::RefCell::new(emit);
     let mut counts = measurements::SupervisorHookCounts::default();
     let stream = core_protocol::visit_with_marker_observations(
         reader,
@@ -59,10 +71,10 @@ pub(crate) fn supervisor_hook_stream(
                 exit_ns: event.exit_ns,
             };
             counts.observe(&observation)?;
-            emit(&observation)
+            (emit.borrow_mut())(measurements::SupervisorStreamRecord::Hook(&observation))
         },
         |_| Ok(()),
-        |_| Ok(()),
+        |marker| (emit.borrow_mut())(measurements::SupervisorStreamRecord::Marker(&marker)),
     )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid

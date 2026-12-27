@@ -2471,9 +2471,7 @@ pub(super) fn attach_supervisor_run_observation(
         .flatten();
     // This derived report belongs to this run, even when the map is reused.
     documents.remove("supervisor-observation-report");
-    let Some(observation) = run.get("supervisor_observation") else {
-        return;
-    };
+    let observation = run.get("supervisor_observation").unwrap_or(&Value::Null);
     let identity = documents
         .get("operation-events")
         .filter(|document| {
@@ -2490,6 +2488,70 @@ pub(super) fn attach_supervisor_run_observation(
             )
             .ok()
         });
+    let turns = documents
+        .get("agent-turns")
+        .and_then(|value| {
+            serde_json::from_value::<crate::measurements::turns::Boundaries>(value.clone()).ok()
+        })
+        .filter(|boundaries| boundaries.validate(Some(boundaries.total_turns)).is_ok());
+    let operation_document = documents.get("operation-events");
+    let valid_identity = operation_document
+        .and_then(|document| identity.as_ref().map(|identity| (document, identity)))
+        .filter(|(document, identity)| {
+            let operations: Option<Vec<crate::measurements::turns::SemanticOperation>> = document
+                .get("semantic_operations")
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok());
+            operations.is_some_and(|operations| {
+                let matching = identity.operation_match_counts(&operations);
+                turns.as_ref().is_some_and(|bounds| {
+                    crate::measurements::turns::validate_semantic_operations(&operations, bounds)
+                        .is_ok()
+                }) && identity.valid()
+                    && identity
+                        .join_assignments()
+                        .all(|(_, id, turn, _)| matching.get(&(id, turn)) == Some(&1))
+            })
+        });
+    let identity_valid = valid_identity.is_some();
+    let boundary_turns: std::collections::BTreeSet<u64> = turns
+        .iter()
+        .flat_map(|bounds| bounds.turns.iter().map(|entry| entry.index))
+        .collect();
+    let valid_turns: std::collections::BTreeSet<u64> = valid_identity
+        .into_iter()
+        .flat_map(|(_, identity)| identity.join_assignments())
+        .filter_map(|(_, _, turn, sequence)| sequence.map(|_| turn))
+        .filter(|turn| boundary_turns.contains(turn))
+        .collect();
+    for name in [
+        "apparmor-supervisor-session-temporal",
+        "landlock-supervisor-session-temporal",
+    ] {
+        if let Some(value) = documents.get_mut(name)
+            && let Some(join) = value.get_mut("replay_apply_observation")
+            && join["status"] == "partial"
+        {
+            let current_attempt = attempt.is_some()
+                && observation["controller_attempt"].as_str() == attempt
+                && observation["settlement_status"] == "settled-unqualified";
+            let assigned = join["assigned"].as_array();
+            let rows_valid = assigned.is_some_and(|rows| {
+                rows.len() <= 16_384
+                    && rows.iter().all(|row| {
+                        row["turn"]
+                            .as_u64()
+                            .is_some_and(|turn| valid_turns.contains(&turn))
+                    })
+            });
+            if !current_attempt || !rows_valid || !identity_valid {
+                *join = serde_json::json!({"status":"unavailable","reason":"current replay identity or turn binding unavailable"});
+            }
+        }
+    }
+    if observation.is_null() {
+        return;
+    }
     documents.insert(
         "supervisor-observation-report".into(),
         crate::measurements::supervisor_observation::summarize_with_attempt(
@@ -3294,6 +3356,97 @@ fn load_collectors_inner(
 #[cfg(test)]
 mod landlock_qualification_tests {
     use super::*;
+
+    #[test]
+    fn streamed_apply_rows_require_current_attempt_identity_and_turns() {
+        use crate::measurements::turns::{Boundaries, Turn};
+        let attempt = "asb-00000000000000010000000000000002";
+        let boundaries = Boundaries {
+            schema_version: 1,
+            clock: "CLOCK_MONOTONIC".into(),
+            clock_domain: "a".repeat(64),
+            kernel_monotonic_offset_seconds: None,
+            kernel_monotonic_offset_nanos: None,
+            kernel_monotonic_boot_domain: None,
+            edge_attribution_envelope: None,
+            completed: true,
+            turn_end_events: 1,
+            total_turns: 1,
+            turns: vec![Turn {
+                index: 1,
+                start_ns: 10,
+                end_ns: 20,
+                tool_calls: Some(1),
+            }],
+        };
+        let operation = serde_json::json!({"id":"turn-1-tool-1","turn":1,"parent":"turn-1","kind":"tool.call","source":"pi-extension-turn-end-v1"});
+        let identity = serde_json::json!({"schema_version":1,"agent":"pi","completed_exchanges":1,"overflow":false,"unassigned_count":0,
+            "assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-1","turn":1,"broker_observed_snapshot_sequence":2}]});
+        let run = serde_json::json!({"native_replay_consumed":true,"replay_selection":{"tools":"native-snapshot"},
+            "task":{"attempt_id":attempt},"supervisor_observation":{"controller_attempt":attempt,"settlement_status":"settled-unqualified"}});
+        let join =
+            serde_json::json!({"status":"partial","assigned":[{"turn":1,"hook":7,"count":1}]});
+        let initial = BTreeMap::from([
+            (
+                "agent-turns".into(),
+                serde_json::to_value(boundaries).unwrap(),
+            ),
+            (
+                "operation-events".into(),
+                serde_json::json!({"semantic_operations":[
+                    {"id":"turn-1","turn":1,"kind":"agent.turn","source":"pi-extension-turn-end-v1"},
+                    {"id":"turn-1-model","turn":1,"parent":"turn-1","kind":"model.response","source":"pi-extension-turn-end-v1"},
+                    operation],"native_replay_observation":identity,
+                "native_replay_controller_attempt_v1":{"schema_version":1,"attempt_id":attempt}}),
+            ),
+            (
+                "apparmor-supervisor-session-temporal".into(),
+                serde_json::json!({"replay_apply_observation":join}),
+            ),
+        ]);
+        let mut valid = initial.clone();
+        attach_supervisor_run_observation(&run, &mut valid);
+        assert_eq!(
+            valid["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
+            "partial"
+        );
+        let mut stale = run.clone();
+        stale["task"]["attempt_id"] = "asb-00000000000000010000000000000003".into();
+        let mut documents = initial.clone();
+        attach_supervisor_run_observation(&stale, &mut documents);
+        assert_eq!(
+            documents["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
+            "unavailable"
+        );
+        let mut documents = initial.clone();
+        documents
+            .get_mut("apparmor-supervisor-session-temporal")
+            .unwrap()["replay_apply_observation"]["assigned"][0]["turn"] = 2.into();
+        attach_supervisor_run_observation(&run, &mut documents);
+        assert_eq!(
+            documents["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
+            "unavailable"
+        );
+        let mut documents = initial.clone();
+        documents.get_mut("operation-events").unwrap()["semantic_operations"][0]["source"] =
+            "opencode-step-finish-v1".into();
+        attach_supervisor_run_observation(&run, &mut documents);
+        assert_eq!(
+            documents["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
+            "unavailable"
+        );
+        let mut missing = run;
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("supervisor_observation");
+        let mut documents = initial;
+        attach_supervisor_run_observation(&missing, &mut documents);
+        assert_eq!(
+            documents["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
+            "unavailable"
+        );
+    }
 
     #[test]
     fn supervisor_correspondence_requires_current_native_replay_attempt() {

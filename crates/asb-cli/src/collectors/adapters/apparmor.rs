@@ -13,5 +13,5 @@ pub(crate) use implementation::{boundary_fixture_ready, validate_boundary_fixtur
 #[cfg(test)]
 pub(crate) use implementation::{publish_test_details, verify_report_details};
 pub(crate) use implementation::{
-    supervisor_hook_stream, supervisor_hook_totals, supervisor_marker_observations,
+    supervisor_hook_totals, supervisor_marker_observations, supervisor_mixed_stream,
 };

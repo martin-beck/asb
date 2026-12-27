@@ -173,7 +173,7 @@ pub(crate) fn summarize_with_attempt(
     json!({"status":"partial", "settlement_status":capture.settlement_status, "collectors":summaries})
 }
 
-fn parse_attempt(value: &str) -> Option<(u64, u64)> {
+pub(super) fn parse_attempt(value: &str) -> Option<(u64, u64)> {
     let hex = value.strip_prefix("asb-")?;
     if hex.len() != 32 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;

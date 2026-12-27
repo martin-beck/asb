@@ -23,23 +23,40 @@ pub(crate) fn supervisor_hook_stream(
     target: measurements::ProcessIdentity,
     mut emit: impl FnMut(&measurements::SupervisorHookObservation) -> Result<(), String>,
 ) -> Result<serde_json::Value, String> {
+    supervisor_mixed_stream(reader, target, |record| match record {
+        measurements::SupervisorStreamRecord::Hook(event) => emit(event),
+        measurements::SupervisorStreamRecord::Marker(_) => Ok(()),
+    })
+}
+
+pub(crate) fn supervisor_mixed_stream(
+    reader: impl std::io::Read,
+    target: measurements::ProcessIdentity,
+    emit: impl FnMut(measurements::SupervisorStreamRecord<'_>) -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
+    let emit = std::cell::RefCell::new(emit);
     let mut counts = measurements::SupervisorHookCounts::default();
-    let stream = protocol::decode_reader_events_with_losses(reader, true, |event| {
-        let observation = measurements::SupervisorHookObservation {
-            sequence: event.sequence,
-            pid: event.pid,
-            tid: event.tid,
-            generation: event.start_boottime_ns.ok_or("missing task generation")?,
-            leader_generation: event
-                .process_start_boottime_ns
-                .ok_or("missing leader generation")?,
-            hook_id: event.id,
-            entry_ns: event.entry_ns,
-            exit_ns: event.exit_ns,
-        };
-        counts.observe(&observation)?;
-        emit(&observation)
-    })?;
+    let stream = protocol::decode_reader_mixed_with_losses(
+        reader,
+        true,
+        |event| {
+            let observation = measurements::SupervisorHookObservation {
+                sequence: event.sequence,
+                pid: event.pid,
+                tid: event.tid,
+                generation: event.start_boottime_ns.ok_or("missing task generation")?,
+                leader_generation: event
+                    .process_start_boottime_ns
+                    .ok_or("missing leader generation")?,
+                hook_id: event.id,
+                entry_ns: event.entry_ns,
+                exit_ns: event.exit_ns,
+            };
+            counts.observe(&observation)?;
+            (emit.borrow_mut())(measurements::SupervisorStreamRecord::Hook(&observation))
+        },
+        |marker| (emit.borrow_mut())(measurements::SupervisorStreamRecord::Marker(marker)),
+    )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid
             || receipt.start_ticks != target.start_time_ticks
