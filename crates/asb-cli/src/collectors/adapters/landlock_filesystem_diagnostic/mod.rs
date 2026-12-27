@@ -490,7 +490,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         false
     }
     fn description(&self) -> &'static str {
-        "Complete bounded Landlock-restrictable interface usage"
+        "Bounded observations of Landlock-restrictable interface usage"
     }
     fn id(&self) -> &'static str {
         "landlock"
@@ -1400,9 +1400,9 @@ impl measurements::Session {
             )?
         };
         #[cfg(target_os = "linux")]
-        if self.replay_marker_descriptor.is_some() {
+        if let Some(marker) = self.replay_marker_descriptor.as_ref() {
             use std::os::fd::AsFd;
-            let marker = match self.replay_marker_descriptor.as_ref().unwrap().try_clone() {
+            let marker = match marker.try_clone() {
                 Ok(marker) => marker,
                 Err(error) => {
                     return Err(self.collector_startup_failure(collector, error.to_string()));
