@@ -21,6 +21,7 @@ GENERIC_FALLBACKS = {
     "security_mmap_addr": (36, "OPERATION_MMAP_ADDRESS"),
     "security_vm_enough_memory_mm": (37, "OPERATION_MEMORY_RESERVE"),
 }
+NAMESPACE_COPY_HOOK_ID = 38
 
 
 def validate_generic_fallbacks(document):
@@ -303,9 +304,9 @@ int main(void) {
         exit = document.split('SEC("fexit/copy_namespaces")', 1)[1].split('SEC("fentry/hook_ptrace_access_check")', 1)[0]
         self.assertIn("if (!(flags & ASB_COPY_NAMESPACE_FLAGS)) return 0;", entry)
         self.assertIn("if (!(flags & ASB_COPY_NAMESPACE_FLAGS)) return 0;", exit)
-        self.assertIn("enter_hook(38, OPERATION_NAMESPACE_COPY, flags & ASB_COPY_NAMESPACE_FLAGS", entry)
+        self.assertIn(f"enter_hook({NAMESPACE_COPY_HOOK_ID}, OPERATION_NAMESPACE_COPY, flags & ASB_COPY_NAMESPACE_FLAGS", entry)
         self.assertIn("struct task_struct *task, int result", exit)
-        self.assertIn("exit_hook(38, result)", exit)
+        self.assertIn(f"exit_hook({NAMESPACE_COPY_HOOK_ID}, result)", exit)
 
     def test_namespace_copy_btf_signature_fails_closed(self):
         harness = self.source / "namespace_btf.c"
@@ -392,7 +393,11 @@ int main(void) {
         cleanup = cleanup[:cleanup.index('SEC("tp_btf/sched_process_fork")')]
         bound = re.search(r"for \(hook = 1; hook <= (\d+); hook\+\+\)", cleanup)
         self.assertIsNotNone(bound, "task exit cleanup must have an explicit bounded hook range")
-        self.assertGreaterEqual(int(bound.group(1)), max(identifier for identifier, _ in GENERIC_FALLBACKS.values()))
+        reader_hooks = [int(identifier) for identifier in re.findall(r'\{(\d+), "[a-z_]+"\}', reader)]
+        self.assertTrue(reader_hooks, "reader hook inventory must not be empty")
+        highest_hook = max(*reader_hooks, NAMESPACE_COPY_HOOK_ID,
+                           *(identifier for identifier, _ in GENERIC_FALLBACKS.values()))
+        self.assertGreaterEqual(int(bound.group(1)), highest_hook)
         self.assertIn("landlock_file_owner_register", program)
         self.assertIn("landlock_file_owner_release", program)
         self.assertIn("file_owners", program)
