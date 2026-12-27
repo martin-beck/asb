@@ -2552,6 +2552,11 @@ fn attach_selected(
                 errors.push(error);
             }
         }
+        if control.is_some()
+            && let Err(error) = session.settle_supervisor_collectors()
+        {
+            errors.push(error);
+        }
         if control.is_some() && !session.supervisor_capture_settled() {
             projection_unconfirmed = true;
         }

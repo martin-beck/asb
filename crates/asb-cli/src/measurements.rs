@@ -3309,6 +3309,12 @@ impl Session {
         self.supervisor_settlement_deadline = Some(deadline);
     }
 
+    /// Settle all standalone producers before projecting their captures.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settle_supervisor_collectors(&mut self) -> Result<(), String> {
+        self.stop_collector_processes(false)
+    }
+
     /// Retain stopped captures untouched when optional projection cannot finish.
     #[cfg(target_os = "linux")]
     pub(crate) fn retain_unprocessed_supervisor(mut self) {
@@ -4726,6 +4732,40 @@ mod tests {
         let error = session
             .event(collectors::LifecycleEvent::AgentExecuteEnd)
             .unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(session.collectors.is_empty());
+        assert!(!session.stopped_collectors[0].completion.capture_complete);
+        assert!(!session.supervisor_capture_settled());
+        session.retain_unprocessed_supervisor();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_whole_run_settlement_honors_expired_deadline() {
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "deadline-whole-run"
+            }
+        }
+        static FIXTURE: Fixture = Fixture;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-whole-run-budget-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        session
+            .collectors
+            .push(Collector::fixture("deadline-whole-run", &FIXTURE, captures));
+        session.set_supervisor_settlement_deadline(Instant::now());
+        let start = Instant::now();
+        let error = session.settle_supervisor_collectors().unwrap_err();
         assert!(error.contains("deadline"), "{error}");
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(session.collectors.is_empty());
