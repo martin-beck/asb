@@ -46,7 +46,7 @@
 
 #if !defined(ASB_BOUNDARY_TEST) && !defined(ASB_FALLBACK_SELECTION_TEST)
 static const char *const lifecycle_programs[] = {
-  "landlock_release_exit", "landlock_admit_fork", "landlock_admit_exec"
+  "landlock_release_exit", "landlock_admit_exec", "landlock_admit_fork"
 };
 #endif
 
@@ -587,7 +587,7 @@ static int attach_program(struct instance *instance, struct bpf_program *program
   return 0;
 }
 static int attach_lifecycle(struct instance *instance) {
-  /* Exit must be observed before fork can admit a short-lived child. */
+  /* Observe exit and exec before fork can admit a short-lived child. */
   for (size_t index = 0; index < sizeof(lifecycle_programs) / sizeof(lifecycle_programs[0]); index++) {
     if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle_programs[index]))) return -1;
     if (index == 0) instance->exit_link = instance->links[instance->links_count - 1];

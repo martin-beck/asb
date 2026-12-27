@@ -15,6 +15,8 @@ static int test_next_key(int, const void *, void *);
 static int test_link_destroy(struct bpf_link *);
 static struct bpf_program *test_find_program(const struct bpf_object *, const char *);
 static struct bpf_link *test_program_attach(const struct bpf_program *);
+static struct bpf_link *test_program_attach_kprobe(const struct bpf_program *, bool, const char *);
+static FILE *test_fopen(const char *, const char *);
 static int test_program_fd(const struct bpf_program *);
 static int test_program_info(int, void *, __u32 *);
 #define ring_buffer__poll test_ring_buffer__poll
@@ -26,6 +28,8 @@ static int test_program_info(int, void *, __u32 *);
 #define bpf_link__destroy test_link_destroy
 #define bpf_object__find_program_by_name test_find_program
 #define bpf_program__attach test_program_attach
+#define bpf_program__attach_kprobe test_program_attach_kprobe
+#define fopen test_fopen
 #define bpf_program__fd test_program_fd
 #define bpf_obj_get_info_by_fd test_program_info
 #include <stdint.h>
@@ -44,6 +48,8 @@ static int boundary_integrity_ok(struct instance *);
 #undef bpf_link__destroy
 #undef bpf_object__find_program_by_name
 #undef bpf_program__attach
+#undef bpf_program__attach_kprobe
+#undef fopen
 #undef bpf_program__fd
 #undef bpf_obj_get_info_by_fd
 #include <assert.h>
@@ -72,6 +78,19 @@ static struct bpf_link *test_program_attach(const struct bpf_program *program)
     if (attach_attempts == attach_failure) { errno = EIO; return NULL; }
     return (struct bpf_link *)(uintptr_t)attach_attempts;
 }
+static struct bpf_link *test_program_attach_kprobe(const struct bpf_program *program, bool retprobe, const char *symbol)
+{
+    assert(!retprobe && !strcmp(symbol, "begin_new_exec"));
+    return test_program_attach(program);
+}
+static FILE *test_fopen(const char *path, const char *mode)
+{
+    if (!trace_attach || strcmp(path, "/proc/kallsyms")) return fopen(path, mode);
+    FILE *symbols = tmpfile();
+    assert(symbols && fputs("1 T begin_new_exec\n", symbols) >= 0);
+    rewind(symbols);
+    return symbols;
+}
 static int test_program_fd(const struct bpf_program *program) { (void)program; return 1; }
 static int test_program_info(int fd, void *output, __u32 *length)
 {
@@ -92,13 +111,13 @@ static int test_link_destroy(struct bpf_link *link)
 }
 static void check_lifecycle_attach_order(void)
 {
-    const char *expected[] = { "apparmor_task_exit", "apparmor_fork", "apparmor_prepare_exec" };
     trace_attach = true;
-    for (int failure_at = 0; failure_at <= 3; failure_at++) {
+    for (int fallback = 0; fallback <= 1; fallback++) for (int failure_at = 0; failure_at <= 3; failure_at++) {
+        const char *expected[] = { "apparmor_task_exit", fallback ? "apparmor_prepare_exec_fallback" : "apparmor_prepare_exec", "apparmor_fork" };
         struct instance in = {};
         attach_attempts = 0; attach_failure = failure_at; destroyed_count = 0;
         failed_link = NULL; reader_errors = 0;
-        assert((attach_lifecycle(&in, false) == 0) == (failure_at == 0));
+        assert((attach_lifecycle(&in, fallback) == 0) == (failure_at == 0));
         int attempts = failure_at ? failure_at : 3;
         assert(attach_attempts == attempts && in.count == (size_t)(failure_at ? failure_at - 1 : 3));
         for (int i = 0; i < attempts; i++) assert(!strcmp(attach_names[i], expected[i]));

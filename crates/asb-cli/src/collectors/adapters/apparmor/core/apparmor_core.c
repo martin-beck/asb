@@ -398,12 +398,12 @@ static int attach_pre_exec_fallback(struct instance *in)
 }
 static int attach_lifecycle(struct instance *in, bool prepare_fallback)
 {
-    /* Exit must be observed before fork can admit a short-lived child. */
+    /* Observe exit and exec before fork can admit a short-lived child. */
     if (attach_trace(in, "apparmor_task_exit")) return -1;
     in->exit_link = in->links[in->count - 1];
-    if (attach_trace(in, "apparmor_fork")) return -1;
-    return prepare_fallback ? attach_pre_exec_fallback(in)
-                            : attach_trace(in, "apparmor_prepare_exec");
+    if (prepare_fallback ? attach_pre_exec_fallback(in)
+                         : attach_trace(in, "apparmor_prepare_exec")) return -1;
+    return attach_trace(in, "apparmor_fork");
 }
 static int attach_symbol(struct instance *in, const char *program, const char *symbol, uint64_t cookie, bool retprobe)
 {

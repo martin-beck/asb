@@ -653,7 +653,7 @@ static void check_full_detach_order(void) {
   assert(released_count == 2 && released_links[0] == exec && released_links[1] == fork);
 }
 static void check_lifecycle_attach_order(void) {
-  const char *expected[] = { "landlock_release_exit", "landlock_admit_fork", "landlock_admit_exec" };
+  const char *expected[] = { "landlock_release_exit", "landlock_admit_exec", "landlock_admit_fork" };
   trace_attach = true;
   for (int failure_at = 0; failure_at <= 3; failure_at++) {
     struct instance instance = {};
