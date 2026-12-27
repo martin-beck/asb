@@ -1371,6 +1371,8 @@ impl CollectorAdapter for AppArmorCollector {
         let attach = state.attach;
         let losses = state.temporal_losses;
         let lifecycle = state.temporal_lifecycle;
+        let root = state.root_identity;
+        let hz = session.clock_ticks_per_second();
         Ok(Some(Box::new(move || {
             let mut counter =
                 measurements::turn_attribution::SessionCounter::new(&boundaries, &sessions)?;
@@ -1385,7 +1387,8 @@ impl CollectorAdapter for AppArmorCollector {
                     let end = event["exit_kernel_ns"]
                         .as_u64()
                         .and_then(|value| clock.normalize(value));
-                    counter.observe(start, end);
+                    let task = measurements::turn_attribution::Task::from_actor(&event["actor"]);
+                    counter.observe_process(start, end, None, task, root, hz);
                     if let Some(candidates) = &mut candidates {
                         candidates.observe(start, end)?;
                     }
@@ -1393,6 +1396,7 @@ impl CollectorAdapter for AppArmorCollector {
                 Ok(())
             })?;
             let mut document = counter.document("apparmor");
+            document["process_generations"] = counter.process_document();
             document["callback_candidates"] = candidates.map_or_else(
                 || serde_json::json!({"schema_version":1,"status":"unavailable"}),
                 |counter| counter.bounded_document(),
