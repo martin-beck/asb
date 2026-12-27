@@ -191,6 +191,15 @@ attach all selected programs, drain the ring buffer, and write bounded binary
 frames to its stdout. ASB decodes those frames with a fixed schema; stderr is
 diagnostic only and is never evidence.
 
+When unmatched hook state is observed, helper stderr additionally reports
+bounded per-hook counts for missing depth, missing pending entries, and
+task-exit cleanup, plus the residual in-flight count. These are diagnostic
+snapshots, not an independent loss proof: unavailable or mismatched detail is
+reported explicitly, and existing aggregate integrity failures are unchanged.
+Individual counters can wrap, and matching sums do not prove snapshot
+consistency or callback quiescence. Live attach still ignores returns whose
+entry may predate attachment.
+
 Each frame starts with a schema version, frame kind, fixed byte length,
 monotonic timestamp, a single-reader stream sequence, and bounded task
 lifetime identity.
