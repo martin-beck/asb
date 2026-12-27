@@ -28,22 +28,42 @@ fn lifecycle_miss_accounting_fails_closed() {
         env!("CARGO_MANIFEST_DIR"),
         "/src/collectors/adapters/lifecycle_misses_test.c"
     );
-    let binary = root.join("fixture");
-    let status = std::process::Command::new("cc")
-        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", source, "-o"])
-        .arg(&binary)
-        .status()
-        .expect("C compiler is required for the collector fixture");
-    assert!(
-        status.success(),
-        "lifecycle-misses fixture failed to compile"
-    );
-    assert!(
-        std::process::Command::new(&binary)
+    let bpf_header =
+        std::fs::read_to_string("/usr/include/linux/bpf.h").expect("Linux UAPI header");
+    let has_recursion = bpf_header.contains("__u64 recursion_misses;");
+    for (name, include_recursion) in [("current", has_recursion), ("pre-5.12", false)] {
+        let include = root.join(name);
+        std::fs::create_dir_all(include.join("linux")).unwrap();
+        let header = if include_recursion {
+            bpf_header.clone()
+        } else {
+            bpf_header.replace("__u64 recursion_misses;", "")
+        };
+        std::fs::write(include.join("linux/bpf.h"), header).unwrap();
+        let binary = root.join(format!("fixture-{name}"));
+        let mut command = std::process::Command::new("cc");
+        command.args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"]);
+        command.arg(&include);
+        if include_recursion {
+            command.arg("-DASB_TEST_HEADER_HAS_RECURSION_MISSES");
+        }
+        let status = command
+            .arg(source)
+            .arg("-o")
+            .arg(&binary)
             .status()
-            .unwrap()
-            .success()
-    );
+            .expect("C compiler is required for the collector fixture");
+        assert!(
+            status.success(),
+            "lifecycle-misses fixture failed to compile with {name} headers"
+        );
+        assert!(
+            std::process::Command::new(&binary)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

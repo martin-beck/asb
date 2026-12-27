@@ -58,7 +58,7 @@ static int test_program_info(int fd, void *output, __u32 *length)
 {
     (void)fd; (void)length;
     if (fake_program_info_failure) return -1;
-    ((struct bpf_prog_info *)output)->recursion_misses = fake_program_misses;
+    ((struct asb_bpf_prog_info_misses *)output)->recursion_misses = fake_program_misses;
     return 0;
 }
 

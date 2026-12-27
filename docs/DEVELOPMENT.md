@@ -469,6 +469,9 @@ boundary acknowledgements and after detach, failing closed when the counter is
 nonzero or unavailable; other probe misses remain unaccounted. Existing wire
 formats and strict residual-admission checks are unchanged. Reinstall both
 project-local security helpers after updating ASB.
+The counter is part of the Linux 5.12 program-info UAPI; helpers use its stable
+layout instead of a distribution header-version test, and reject a short kernel
+response rather than treating an unsupported counter as zero.
 
 For a disposable supported host with both BPF helpers freshly rebuilt, run
 `sudo python3 crates/asb-cli/tests/fixtures/apparmor/dual_exit_group.py
