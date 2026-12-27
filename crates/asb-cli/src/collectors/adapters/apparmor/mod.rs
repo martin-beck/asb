@@ -1212,19 +1212,20 @@ impl CollectorAdapter for AppArmorCollector {
     fn supports_phase_enriched_turn_attribution(&self) -> bool {
         false
     }
-    fn publish_session_temporal_observations(
+    fn session_temporal_job(
         &self,
         session: &mut measurements::Session,
         boundaries: &turns::Boundaries,
         sessions: Option<&turns::SessionTimeline>,
         publication: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
         if !session.state::<State>().borrow().enabled {
-            return Ok(());
+            return Ok(None);
         }
         let state = session.state::<State>();
         let state = state.borrow();
-        let sessions = sessions.ok_or("session timeline unavailable")?;
+        let sessions = sessions.ok_or("session timeline unavailable")?.clone();
+        let boundaries = boundaries.clone();
         let clock = turns::qualified_turn_clock(
             state.root_clock.as_ref(),
             boundaries.kernel_monotonic_clock(),
@@ -1234,34 +1235,40 @@ impl CollectorAdapter for AppArmorCollector {
             .detail_manifest
             .as_ref()
             .ok_or("AppArmor event pages unavailable")?;
-        let mut counter =
-            measurements::turn_attribution::SessionCounter::new(boundaries, sessions)?;
-        detail::visit_pages(&session.dir, manifest, |events| {
-            for event in events {
-                counter.observe(
-                    event["entry_kernel_ns"]
-                        .as_u64()
-                        .and_then(|value| clock.normalize(value)),
-                    event["exit_kernel_ns"]
-                        .as_u64()
-                        .and_then(|value| clock.normalize(value)),
-                );
-            }
-            Ok(())
-        })?;
-        let mut document = counter.document("apparmor");
-        document["publication"] = serde_json::json!(publication);
-        document["capture_quality"] = serde_json::json!({
-            "admission_precedes_execution":state.attached && !state.attach,
-            "live_attach":state.attach,
-            "transport_losses":state.temporal_losses,
-            "reader_drained":false,
-            "lifecycle_consistency":state.temporal_lifecycle
-        });
-        measurements::write_json(
-            &session.dir.join("apparmor-session-temporal.json"),
-            &document,
-        )
+        let manifest = manifest.clone();
+        let dir = session.dir.clone();
+        let publication = publication.to_owned();
+        let attached = state.attached;
+        let attach = state.attach;
+        let losses = state.temporal_losses;
+        let lifecycle = state.temporal_lifecycle;
+        Ok(Some(Box::new(move || {
+            let mut counter =
+                measurements::turn_attribution::SessionCounter::new(&boundaries, &sessions)?;
+            detail::visit_pages(&dir, &manifest, |events| {
+                for event in events {
+                    counter.observe(
+                        event["entry_kernel_ns"]
+                            .as_u64()
+                            .and_then(|value| clock.normalize(value)),
+                        event["exit_kernel_ns"]
+                            .as_u64()
+                            .and_then(|value| clock.normalize(value)),
+                    );
+                }
+                Ok(())
+            })?;
+            let mut document = counter.document("apparmor");
+            document["publication"] = serde_json::json!(publication);
+            document["capture_quality"] = serde_json::json!({
+                "admission_precedes_execution":attached && !attach,
+                "live_attach":attach,
+                "transport_losses":losses,
+                "reader_drained":false,
+                "lifecycle_consistency":lifecycle
+            });
+            Ok(document)
+        })))
     }
     fn turn_observations_are_aggregated(&self) -> bool {
         true

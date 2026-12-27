@@ -2261,6 +2261,8 @@ pub(crate) fn publish(
     let replay_observation = state.replay_observation.clone();
     let replay_attempt = state.replay_attempt.clone();
     drop(state);
+    session.agent_temporal_observations.clear();
+    session.agent_temporal_timeline = None;
     #[cfg(target_os = "linux")]
     let supervisor_stream = session.supervisor_stream.take();
     #[cfg(target_os = "linux")]
@@ -2381,17 +2383,12 @@ pub(crate) fn publish(
         );
     };
     boundary_validation.expect("present boundaries were validated")?;
-    let published_sessions = sessions.as_ref().filter(|sessions| {
-        let mut timeline = (*sessions).clone();
+    let published_sessions = sessions
+        .as_ref()
+        .filter(|sessions| sessions.temporal_windows(&raw_boundaries).is_ok());
+    session.agent_temporal_timeline = published_sessions.cloned().map(|mut timeline| {
         timeline.publication = Some(temporal_publication.clone());
-        if sessions.validate(&raw_boundaries).is_err()
-            || super::write_json(&session.dir.join("agent-sessions.json"), &timeline).is_err()
-        {
-            eprintln!("ASB: optional session timeline is invalid or could not be published");
-            false
-        } else {
-            true
-        }
+        timeline
     });
     validate_semantic_operations(&semantic_operations, &raw_boundaries)?;
     let execution = session.execution_window_document();
@@ -2415,16 +2412,31 @@ pub(crate) fn publish(
     let mut operation_sequence = 0usize;
     for adapter in session.adapters.clone() {
         collector_order.push(adapter.id());
-        if let Err(error) = adapter.publish_session_temporal_observations(
-            session,
-            &raw_boundaries,
-            published_sessions,
-            &temporal_publication,
-        ) {
-            eprintln!(
-                "ASB: optional {} session temporal observations unavailable: {error}",
-                adapter.id()
-            );
+        #[cfg(target_os = "linux")]
+        if matches!(adapter.id(), "apparmor" | "landlock") {
+            let result = adapter
+                .session_temporal_job(
+                    session,
+                    &raw_boundaries,
+                    published_sessions,
+                    &temporal_publication,
+                )
+                .and_then(|job| job.ok_or_else(|| "collector unavailable".to_owned()))
+                .and_then(|job| {
+                    let owner = session._directory_owner.clone();
+                    super::supervisor_stream::summarize_agent_bounded(
+                        Box::new(move || {
+                            let _owner = owner;
+                            job()
+                        }),
+                        std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    )
+                });
+            let document = result.unwrap_or_else(|_| serde_json::json!({"schema_version":1,
+                "collector":adapter.id(),"status":"unavailable","reason":"optional analysis unavailable"}));
+            session
+                .agent_temporal_observations
+                .insert(adapter.id().into(), document);
         }
         let boundaries = if adapter.supports_phase_enriched_turn_attribution() {
             &phase_boundaries
@@ -5894,21 +5906,23 @@ mod tests {
     }
 
     #[test]
-    fn optional_session_summary_write_failure_does_not_fail_turn_publication() {
+    fn optional_session_summary_read_failure_does_not_fail_turn_publication() {
         use crate::collectors::CollectorAdapter;
         struct FailingOptional;
         impl CollectorAdapter for FailingOptional {
             fn id(&self) -> &'static str {
-                "failing-optional-session"
+                "apparmor"
             }
-            fn publish_session_temporal_observations(
+            fn session_temporal_job(
                 &self,
                 _: &mut super::super::Session,
                 _: &Boundaries,
                 _: Option<&SessionTimeline>,
                 _: &str,
-            ) -> Result<(), String> {
-                Err("simulated optional write failure".into())
+            ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
+                Ok(Some(Box::new(|| {
+                    Err("simulated optional read failure".into())
+                })))
             }
         }
         static ADAPTER: FailingOptional = FailingOptional;
@@ -5922,31 +5936,101 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.join("turn-measurements.json")).unwrap())
                 .unwrap();
         assert!(document["session_temporal_publication"].as_str().is_some());
+        assert_eq!(
+            session.agent_temporal_observations["apparmor"]["status"],
+            "unavailable"
+        );
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn session_summary_requires_successful_current_timeline_publication() {
+    fn stalled_agent_summary_cannot_write_after_turn_publication() {
+        if std::env::var_os("ASB_TEST_STALLED_AGENT_PUBLICATION").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::turns::tests::stalled_agent_summary_cannot_write_after_turn_publication"])
+                .env("ASB_TEST_STALLED_AGENT_PUBLICATION", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
         use crate::collectors::CollectorAdapter;
-        use crate::evidence::{FaultPoint, tests::Scope};
+        static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        struct Slow;
+        impl CollectorAdapter for Slow {
+            fn id(&self) -> &'static str {
+                "apparmor"
+            }
+            fn session_temporal_job(
+                &self,
+                _: &mut super::super::Session,
+                _: &Boundaries,
+                _: Option<&SessionTimeline>,
+                _: &str,
+            ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
+                Ok(Some(Box::new(|| {
+                    while !RELEASED.load(std::sync::atomic::Ordering::Acquire) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Ok(serde_json::json!({"status":"late"}))
+                })))
+            }
+        }
+        static ADAPTER: Slow = Slow;
+        let dir =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-stalled-turn-").unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.set_test_adapters(vec![&ADAPTER]);
+        session.state::<State>().borrow_mut().boundaries = Some(boundaries());
+        publish(&mut session, Some(2), &[]).unwrap();
+        assert_eq!(
+            session.agent_temporal_observations["apparmor"]["status"],
+            "unavailable"
+        );
+        let output = std::fs::read(dir.join("turn-measurements.json")).unwrap();
+        let owner = std::sync::Arc::downgrade(&session._directory_owner);
+        drop(session);
+        assert!(
+            owner.upgrade().is_some(),
+            "stalled reader must retain output ownership"
+        );
+        RELEASED.store(true, std::sync::atomic::Ordering::Release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while owner.upgrade().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            owner.upgrade().is_none(),
+            "reader must release output ownership"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("turn-measurements.json")).unwrap(),
+            output
+        );
+        assert!(!dir.join("apparmor-session-temporal.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_summary_uses_current_timeline_without_writing_optional_files() {
+        use crate::collectors::CollectorAdapter;
         struct SummaryAdapter;
         impl CollectorAdapter for SummaryAdapter {
             fn id(&self) -> &'static str {
-                "session-timeline-fixture"
+                "apparmor"
             }
-            fn publish_session_temporal_observations(
+            fn session_temporal_job(
                 &self,
-                session: &mut super::super::Session,
+                _: &mut super::super::Session,
                 _: &Boundaries,
                 sessions: Option<&SessionTimeline>,
                 publication: &str,
-            ) -> Result<(), String> {
-                let sessions = sessions.ok_or("timeline unavailable")?;
-                super::super::write_json(
-                    &session.dir.join("session-summary-fixture.json"),
-                    &serde_json::json!({"publication":publication,"timeline":sessions}),
-                )
+            ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
+                let sessions = sessions.ok_or("timeline unavailable")?.clone();
+                let publication = publication.to_owned();
+                Ok(Some(Box::new(move || {
+                    Ok(serde_json::json!({"publication":publication,"timeline":sessions}))
+                })))
             }
         }
         static ADAPTER: SummaryAdapter = SummaryAdapter;
@@ -5956,6 +6040,7 @@ mod tests {
         let summary_path = dir.join("session-summary-fixture.json");
         std::fs::write(&timeline_path, "old timeline").unwrap();
         std::fs::write(&summary_path, "old summary").unwrap();
+        std::fs::create_dir(dir.join("apparmor-session-temporal.json")).unwrap();
         let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
         session.set_test_adapters(vec![&ADAPTER]);
         {
@@ -5965,10 +6050,7 @@ mod tests {
             state.sessions = Some(SessionTimeline::pi_root(&boundaries));
             state.boundaries = Some(boundaries);
         }
-        let fault = Scope::new(timeline_path.clone(), Some(FaultPoint::FileSync), vec![]);
         publish(&mut session, Some(2), &[]).unwrap();
-        assert_eq!(fault.hits(), 1);
-        drop(fault);
         assert_eq!(
             std::fs::read_to_string(&timeline_path).unwrap(),
             "old timeline"
@@ -5977,23 +6059,10 @@ mod tests {
             std::fs::read_to_string(&summary_path).unwrap(),
             "old summary"
         );
+        assert!(dir.join("apparmor-session-temporal.json").is_dir());
         assert!(dir.join("turn-measurements.json").is_file());
 
-        publish(&mut session, Some(2), &[]).unwrap();
-        let timeline: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&timeline_path).unwrap()).unwrap();
-        let summary: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
-        let mut timeline_without_publication = timeline.clone();
-        timeline_without_publication
-            .as_object_mut()
-            .unwrap()
-            .remove("publication");
-        assert_eq!(summary["timeline"], timeline_without_publication);
-        assert_eq!(
-            timeline["publication"],
-            session.session_temporal_publication
-        );
+        let summary = &session.agent_temporal_observations["apparmor"];
         assert_eq!(summary["publication"], session.session_temporal_publication);
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();

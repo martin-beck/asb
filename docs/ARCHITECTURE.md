@@ -150,9 +150,15 @@ No throughput or high-concurrency coverage is implied without qualification.
 Optional aggregation has a separate two-second wait limit; a worker that
 outlives that limit retains its reservation and cannot publish a late result.
 Summaries are embedded in the committed run record, subject to its size limit,
-rather than separately
-rewriting an earlier run's evidence. A temporal match is not causal ownership and
+rather than separately rewriting an earlier run's evidence. A temporal match is not causal ownership and
 the live attachment does not establish capture completeness.
+
+Agent-side session summaries likewise use a read-only worker with a bounded wait
+and a single process-wide worker reservation. The worker cannot publish files;
+its result is embedded in the current run record or marked unavailable. An
+unresponsive reader retains its reservation until it exits. Existing historical
+standalone timeline/summary files remain readable through their original
+publication-token validation; new runs do not rewrite those optional files.
 
 Snapshot replay offers an opt-in bounded application witness for an embedding
 caller. It records before and after the synchronous snapshot apply operation,

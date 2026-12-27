@@ -430,6 +430,74 @@ mod tests {
     }
 
     #[test]
+    fn embedded_agent_summary_requires_matching_timeline_and_publication() {
+        let current = serde_json::json!({"schema_version":1,"collector":"apparmor",
+            "status":"temporal-observation","publication":"current","observed":0,
+            "by_session_turn":[{"session":1,"turn":1}],"outside_observed_windows":0,"boundary":0,
+            "overlapping_windows":0,"invalid_clock_or_interval":0});
+        let (boundaries, timeline) = temporal_timeline_fixture("current");
+        let run = serde_json::json!({"agent_temporal_schema":1,
+            "session_temporal_publication":"current", "agent_temporal_timeline":timeline,
+            "agent_temporal_observations":{"apparmor":current}});
+        let documents = BTreeMap::from([
+            (
+                "apparmor-session-temporal".into(),
+                serde_json::json!({"status":"old"}),
+            ),
+            (
+                "landlock-session-temporal".into(),
+                serde_json::json!({"status":"old"}),
+            ),
+            ("agent-turns".into(), boundaries),
+            (
+                "turn-measurements".into(),
+                serde_json::json!({"session_temporal_publication":"current"}),
+            ),
+        ]);
+        let mut valid = documents.clone();
+        validate_session_temporal_publication(&mut valid, Some(&run));
+        assert_eq!(valid["apparmor-session-temporal"], current);
+        assert_eq!(valid["landlock-session-temporal"]["status"], "unavailable");
+        for invalid in [
+            serde_json::json!({"agent_temporal_schema":1,"agent_temporal_observations":{"apparmor":current}}),
+            {
+                let mut value = run.clone();
+                value["agent_temporal_timeline"]["publication"] = "old".into();
+                value
+            },
+            {
+                let mut value = run.clone();
+                value["agent_temporal_observations"]["apparmor"]["by_session_turn"][0]["session"] =
+                    999.into();
+                value
+            },
+            {
+                let mut value = run.clone();
+                value["session_temporal_publication"] = "old".into();
+                value
+            },
+        ] {
+            let mut actual = documents.clone();
+            validate_session_temporal_publication(&mut actual, Some(&invalid));
+            assert_eq!(actual["apparmor-session-temporal"]["status"], "unavailable");
+        }
+        let mut no_security_retry = documents;
+        validate_session_temporal_publication(
+            &mut no_security_retry,
+            Some(&serde_json::json!({"agent_temporal_schema":1,
+                "session_temporal_publication":"current"})),
+        );
+        assert_eq!(
+            no_security_retry["apparmor-session-temporal"]["status"],
+            "unavailable"
+        );
+        assert_eq!(
+            no_security_retry["landlock-session-temporal"]["status"],
+            "unavailable"
+        );
+    }
+
+    #[test]
     fn optional_session_temporal_evidence_never_blocks_historical_comparison() {
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-optional-session-")
@@ -2297,6 +2365,26 @@ fn validate_session_temporal_publication(
     documents: &mut BTreeMap<String, Value>,
     run: Option<&Value>,
 ) {
+    let embedded = run
+        .and_then(|run| run.get("agent_temporal_observations"))
+        .and_then(Value::as_object);
+    let embedded_mode =
+        embedded.is_some() || run.is_some_and(|run| run["agent_temporal_schema"] == 1);
+    if embedded_mode {
+        for collector in ["apparmor", "landlock"] {
+            let name = format!("{collector}-session-temporal");
+            documents.remove(&name);
+            if let Some(value) = embedded.and_then(|items| items.get(collector)) {
+                documents.insert(name, value.clone());
+            } else {
+                documents.insert(
+                    name,
+                    serde_json::json!({"schema_version":1,
+                    "collector":collector,"status":"unavailable"}),
+                );
+            }
+        }
+    }
     let publication = documents
         .get("turn-measurements")
         .and_then(|value| value.get("session_temporal_publication"))
@@ -2306,26 +2394,28 @@ fn validate_session_temporal_publication(
     let run_publication = run
         .and_then(|value| value.get("session_temporal_publication"))
         .and_then(Value::as_str);
-    let timeline = documents
-        .get("agent-sessions")
-        .and_then(|value| {
-            serde_json::from_value::<crate::measurements::turns::SessionTimeline>(value.clone())
-                .ok()
-        })
-        .filter(|timeline| {
-            documents
-                .get("agent-turns")
-                .and_then(|value| {
-                    serde_json::from_value::<crate::measurements::turns::Boundaries>(value.clone())
-                        .ok()
-                })
-                .is_some_and(|boundaries| {
-                    boundaries.validate(Some(boundaries.total_turns)).is_ok()
-                        && timeline.temporal_windows(&boundaries).is_ok()
-                })
-        });
+    let timeline = (if embedded_mode {
+        run.and_then(|run| run.get("agent_temporal_timeline"))
+    } else {
+        documents.get("agent-sessions")
+    })
+    .and_then(|value| {
+        serde_json::from_value::<crate::measurements::turns::SessionTimeline>(value.clone()).ok()
+    })
+    .filter(|timeline| {
+        documents
+            .get("agent-turns")
+            .and_then(|value| {
+                serde_json::from_value::<crate::measurements::turns::Boundaries>(value.clone()).ok()
+            })
+            .is_some_and(|boundaries| {
+                boundaries.validate(Some(boundaries.total_turns)).is_ok()
+                    && timeline.temporal_windows(&boundaries).is_ok()
+            })
+    });
     for name in ["apparmor-session-temporal", "landlock-session-temporal"] {
         if let Some(value) = documents.get_mut(name)
+            && !(embedded_mode && value["status"] == "unavailable")
             && (publication.is_none()
                 || publication.as_deref() != run_publication
                 || timeline.as_ref().and_then(|value| value.publication())
