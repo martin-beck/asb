@@ -17,6 +17,12 @@ mod symbols;
 #[path = "../../../tests/unit/perf_stop_contract.rs"]
 mod stop_contract_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static PERF_STAT_BEFORE_PRINCIPAL: std::cell::RefCell<Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicBool>)>> = const { std::cell::RefCell::new(None) };
+    static PERF_STAT_CAPTURE_FAILURE: std::cell::RefCell<Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicBool>)>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Attach to the selected agent root, never the ASB runner. Inheritance follows
 /// subsequently created agent threads and children without sampling siblings,
 /// collector processes or unrelated host activity.
@@ -1166,6 +1172,18 @@ impl measurements::Session {
                     &hardware_events,
                 )?)
                 .args(["-D", "-1", "--control", &stat_ready.argument()]);
+            #[cfg(test)]
+            PERF_STAT_BEFORE_PRINCIPAL.with(|fault| {
+                if let Some((reached, release)) = fault.borrow_mut().take() {
+                    crate::measurements::inject_before_principal_pause(reached, release);
+                }
+            });
+            #[cfg(test)]
+            PERF_STAT_CAPTURE_FAILURE.with(|fault| {
+                if let Some((reached, release)) = fault.borrow_mut().take() {
+                    crate::measurements::inject_early_capture_failure(reached, release);
+                }
+            });
             let stat = Collector::spawn("perf-stat", &ADAPTER, command, route, captures)?;
             Ok((stat_ready, stat))
         })();
@@ -1325,6 +1343,14 @@ impl measurements::Session {
         let stat_deadline = std::time::Instant::now() + staged.stat.producer.stop_budget();
         let mut retry_disqualified = false;
         let mut peer_failure = None;
+        let acceptable_cleanup = |completion: &measurements::ProducerCompletion, sibling| {
+            if sibling && perf_sibling_cancelled_before_principal(completion) {
+                true
+            } else {
+                perf_cleanup_confirmed(completion)
+                    && (!sibling || perf_sibling_acceptable(completion))
+            }
+        };
         while (!staged.record.producer.worker_finished()
             && std::time::Instant::now() < record_deadline)
             || (!staged.stat.producer.worker_finished()
@@ -1363,59 +1389,58 @@ impl measurements::Session {
             }
             if staged.record.producer.worker_finished()
                 && let Some(completion) = staged.record.producer.poll().ok().flatten()
-                && (!perf_cleanup_confirmed(&completion)
-                    || (stat_failed && !perf_sibling_acceptable(&completion)))
+                && !acceptable_cleanup(&completion, stat_failed)
             {
                 retry_disqualified = true;
                 self.request_scoped_startup_stops();
             }
             if staged.stat.producer.worker_finished()
                 && let Some(completion) = staged.stat.producer.poll().ok().flatten()
-                && (!perf_cleanup_confirmed(&completion)
-                    || (!stat_failed && !perf_sibling_acceptable(&completion)))
+                && !acceptable_cleanup(&completion, !stat_failed)
             {
                 retry_disqualified = true;
                 self.request_scoped_startup_stops();
             }
-            if staged.record.producer.early_failure().is_some()
-                || staged.stat.producer.early_failure().is_some()
+            if staged.record.producer.independent_early_failure()
+                || staged.stat.producer.independent_early_failure()
             {
                 retry_disqualified = true;
                 self.request_scoped_startup_stops();
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        let settle = |collector: &mut Collector, deadline, session: &measurements::Session| {
-            let completion =
-                collector.stop_optional_before(deadline, session._directory_owner.clone());
-            if !perf_cleanup_confirmed(&completion) {
-                session.request_scoped_startup_stops();
-            }
-            completion
-        };
+        let settle =
+            |collector: &mut Collector, deadline, sibling, session: &measurements::Session| {
+                let completion =
+                    collector.stop_optional_before(deadline, session._directory_owner.clone());
+                if !acceptable_cleanup(&completion, sibling) {
+                    session.request_scoped_startup_stops();
+                }
+                completion
+            };
         for (collector, sibling) in [
             (&mut staged.record, stat_failed),
             (&mut staged.stat, !stat_failed),
         ] {
             if collector.producer.worker_finished()
                 && let Some(completion) = collector.producer.poll().ok().flatten()
-                && (!perf_cleanup_confirmed(&completion)
-                    || (sibling && !perf_sibling_acceptable(&completion)))
+                && !acceptable_cleanup(&completion, sibling)
             {
                 retry_disqualified = true;
                 self.request_scoped_startup_stops();
             }
         }
         let (record, stat) = if stat_failed {
-            let stat = settle(&mut staged.stat, stat_deadline, self);
-            let record = settle(&mut staged.record, record_deadline, self);
+            let stat = settle(&mut staged.stat, stat_deadline, false, self);
+            let record = settle(&mut staged.record, record_deadline, true, self);
             (record, stat)
         } else {
-            let record = settle(&mut staged.record, record_deadline, self);
-            let stat = settle(&mut staged.stat, stat_deadline, self);
+            let record = settle(&mut staged.record, record_deadline, false, self);
+            let stat = settle(&mut staged.stat, stat_deadline, true, self);
             (record, stat)
         };
-        let cleanup_confirmed = perf_cleanup_confirmed(&record) && perf_cleanup_confirmed(&stat);
+        let cleanup_confirmed =
+            acceptable_cleanup(&record, stat_failed) && acceptable_cleanup(&stat, !stat_failed);
         for (collector, completion) in [(&staged.record, &record), (&staged.stat, &stat)] {
             let detail = format!(
                 "{:?}; raw captures retained at {} and {}",
@@ -1443,7 +1468,8 @@ impl measurements::Session {
             &staged.stat
         };
         let sibling_diagnostic = sibling_collector.startup_diagnostic(4096);
-        let sibling_acceptable = perf_sibling_acceptable(sibling);
+        let sibling_acceptable =
+            perf_sibling_acceptable(sibling) || perf_sibling_cancelled_before_principal(sibling);
         let confirmed = [(&staged.record, record), (&staged.stat, stat)]
             .into_iter()
             .map(|(collector, completion)| {
@@ -1502,6 +1528,14 @@ fn perf_sibling_acceptable(completion: &measurements::ProducerCompletion) -> boo
         && completion.interruption_requested
         && completion.interruption_acknowledged
         && accepted_exit(completion.exit, true)
+}
+
+#[cfg(target_os = "linux")]
+fn perf_sibling_cancelled_before_principal(completion: &measurements::ProducerCompletion) -> bool {
+    completion.cancelled_before_principal
+        && completion.guardian_cleanup_confirmed == Some(true)
+        && completion.exit.is_none()
+        && completion.error.as_deref() == Some("collector cancelled before principal admission")
 }
 
 #[cfg(target_os = "linux")]
@@ -1954,6 +1988,119 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn retry_survives_sibling_cancelled_before_principal_admission() {
+        retry_with_sibling_cancelled_before_principal_admission(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retry_rejects_cancelled_sibling_reservation_release_failure() {
+        retry_with_sibling_cancelled_before_principal_admission(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retry_with_sibling_cancelled_before_principal_admission(release_failure: bool) {
+        use crate::collectors::CollectorAdapter;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-perf-unadmitted-")
+                .unwrap();
+        let tools = root.join("tools");
+        std::fs::create_dir_all(tools.join("bin")).unwrap();
+        let perf = tools.join("bin/perf");
+        let marker = root.join("attempted");
+        std::fs::write(&perf, format!("#!/usr/bin/python3\nimport os,signal,sys,time\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(0))\na=sys.argv[1:]\nif a[0]=='record' and not os.path.exists({marker:?}):\n open({marker:?},'w').close()\n print('No such process',file=sys.stderr,flush=True)\n sys.exit(1)\nc=a[a.index('--control')+1].split(',')\nwith open(c[0][5:]) as f: f.readline()\nwith open(c[1],'w') as f: f.write('ack\\n')\nwhile True: time.sleep(1)\n", marker=marker.to_string_lossy())).unwrap();
+        std::fs::set_permissions(&perf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut target = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut session = crate::measurements::Session::start_with_collectors(
+            &root.join("measurements"),
+            &[],
+            Some(&tools),
+        )
+        .unwrap();
+        super::ADAPTER
+            .configure(&mut session, &["perf".into()])
+            .unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&session.dir.join("peer.stdout")).unwrap(),
+            crate::evidence::Capture::create(&session.dir.join("peer.stderr")).unwrap(),
+        ];
+        let peer = crate::measurements::Collector::fixture("peer", &super::ADAPTER, captures);
+        let peer_stop = peer.producer.stop_request_handle().unwrap();
+        session.collectors.push(peer);
+        session.set_test_adapters(vec![&super::ADAPTER]);
+        session.set_test_measurement_target(
+            crate::measurements::ProcessIdentity::read(target.id()).unwrap(),
+        );
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        super::PERF_STAT_BEFORE_PRINCIPAL
+            .with(|fault| *fault.borrow_mut() = Some((reached.clone(), release.clone())));
+        if release_failure {
+            crate::measurements::TEST_RESERVATION_RELEASE_FAILURE
+                .with(|fault| *fault.borrow_mut() = Some("perf-stat".into()));
+        }
+        session.stage_isolated_perf(target.id()).unwrap();
+        let state = session.state::<super::PerfState>();
+        let stat_stop = state
+            .borrow()
+            .staged
+            .as_ref()
+            .unwrap()
+            .stat
+            .producer
+            .stop_request_handle()
+            .unwrap();
+        let observer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !reached.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let reached_pause = reached.load(Ordering::Acquire);
+            while !stat_stop.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let stopped = stat_stop.load(Ordering::Acquire);
+            release.store(true, Ordering::Release);
+            reached_pause && stopped
+        });
+        let first = session.activate_staged_perf_attempt(target.id(), true);
+        assert!(observer.join().unwrap());
+        if release_failure {
+            match first {
+                Err(super::PerfStartFailure::Terminal(error)) => assert!(
+                    error.contains("cannot release unused raw capture reservation"),
+                    "{error}"
+                ),
+                _ => panic!("reservation failure must be terminal"),
+            }
+            assert!(peer_stop.load(Ordering::Acquire));
+        } else {
+            match first {
+                Err(super::PerfStartFailure::Retryable(_)) => (),
+                _ => panic!("confirmed pre-admission sibling cancellation must permit a retry"),
+            }
+            assert!(!peer_stop.load(Ordering::Acquire));
+            super::preserve_failed_startup_files(&session.dir, 1).unwrap();
+            session.start_perf(target.id()).unwrap();
+            assert!(session.dir.join("perf.stdout.startup-attempt-1").exists());
+        }
+        let _ = session.finish_standalone();
+        target.kill().unwrap();
+        target.wait().unwrap();
+        scope.wait_finished();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn invalid_perf_ack_is_terminal_even_with_retryable_stderr() {
         use crate::collectors::CollectorAdapter;
         use std::os::unix::fs::PermissionsExt;
@@ -2308,6 +2455,29 @@ mod tests {
         )
         .with_stop_observation(Some(false));
         assert!(!super::perf_sibling_acceptable(&premature));
+        let cancelled = crate::measurements::ProducerCompletion::test_failed(
+            "collector cancelled before principal admission",
+        )
+        .with_cancelled_before_principal(true);
+        assert!(super::perf_sibling_cancelled_before_principal(&cancelled));
+        let unconfirmed = crate::measurements::ProducerCompletion::test_failed(
+            "collector cancelled before principal admission",
+        )
+        .with_cancelled_before_principal(false);
+        assert!(!super::perf_sibling_cancelled_before_principal(
+            &unconfirmed
+        ));
+        let untyped = crate::measurements::ProducerCompletion::test_failed(
+            "collector cancelled before principal admission",
+        );
+        assert!(!super::perf_sibling_cancelled_before_principal(&untyped));
+        let release_failed = crate::measurements::ProducerCompletion::test_failed(
+            "collector cancelled before principal admission; cannot release unused raw capture reservation",
+        )
+        .with_cancelled_before_principal(true);
+        assert!(!super::perf_sibling_cancelled_before_principal(
+            &release_failed
+        ));
     }
 
     #[cfg(target_os = "linux")]
@@ -2835,6 +3005,113 @@ mod tests {
         target.wait().unwrap();
         scope.wait_finished();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn perf_retry_sibling_capture_failure_stops_peers_before_cleanup() {
+        use crate::collectors::CollectorAdapter;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for sibling in ["record", "stat"] {
+            let scope = crate::process_cleanup::test_support::Scope::new();
+            let root = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-perf-sibling-failure-",
+            )
+            .unwrap();
+            let tools = root.join("tools");
+            std::fs::create_dir_all(tools.join("bin")).unwrap();
+            let trigger = root.join("trigger");
+            let failed = if sibling == "record" {
+                "stat"
+            } else {
+                "record"
+            };
+            let script = format!(
+                "#!/usr/bin/python3\nimport os,signal,sys,time\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(0))\nif sys.argv[1]=={failed:?}:\n while not os.path.exists({trigger:?}): time.sleep(.005)\n print('No such process',file=sys.stderr,flush=True)\n sys.exit(1)\nprint('ready',flush=True)\nwhile True: time.sleep(1)\n",
+                trigger = trigger.to_string_lossy()
+            );
+            let perf = tools.join("bin/perf");
+            std::fs::write(&perf, script).unwrap();
+            std::fs::set_permissions(&perf, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut target = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let mut session = crate::measurements::Session::start_with_collectors(
+                &root.join("measurements"),
+                &[],
+                Some(&tools),
+            )
+            .unwrap();
+            super::ADAPTER
+                .configure(&mut session, &["perf".into()])
+                .unwrap();
+            let captures = [
+                crate::evidence::Capture::create(&session.dir.join("peer.stdout")).unwrap(),
+                crate::evidence::Capture::create(&session.dir.join("peer.stderr")).unwrap(),
+            ];
+            let peer = crate::measurements::Collector::fixture("peer", &super::ADAPTER, captures);
+            let peer_stop = peer.producer.stop_request_handle().unwrap();
+            session.collectors.push(peer);
+            session.set_test_measurement_target(
+                crate::measurements::ProcessIdentity::read(target.id()).unwrap(),
+            );
+            let reached = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(AtomicBool::new(false));
+            if sibling == "record" {
+                crate::measurements::inject_early_capture_failure(reached.clone(), release.clone());
+            } else {
+                super::PERF_STAT_CAPTURE_FAILURE
+                    .with(|fault| *fault.borrow_mut() = Some((reached.clone(), release.clone())));
+            }
+            session.stage_isolated_perf(target.id()).unwrap();
+            let staged = session
+                .state::<super::PerfState>()
+                .borrow_mut()
+                .staged
+                .take()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !reached.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(reached.load(Ordering::Acquire));
+            std::fs::write(trigger, b"exit").unwrap();
+            let failed_producer = if failed == "record" {
+                &staged.record.producer
+            } else {
+                &staged.stat.producer
+            };
+            while !failed_producer.worker_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(failed_producer.worker_finished());
+            let observer = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !peer_stop.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let stopped = peer_stop.load(Ordering::Acquire);
+                release.store(true, Ordering::Release);
+                stopped
+            });
+            let result =
+                session.fail_staged_perf(staged, "No such process".into(), true, failed == "stat");
+            assert!(
+                observer.join().unwrap(),
+                "peer was not stopped before sibling cleanup"
+            );
+            assert!(matches!(result, super::PerfStartFailure::Terminal(_)));
+            let _ = session.finish_standalone();
+            target.kill().unwrap();
+            target.wait().unwrap();
+            scope.wait_finished();
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]

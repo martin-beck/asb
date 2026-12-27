@@ -98,8 +98,8 @@ pub(crate) use producer::StartupObservation;
 pub(crate) use producer::StartupPoll;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use producer::{
-    inject_admission_cleanup_failure, inject_early_capture_failure, inject_principal_exit_pause,
-    inject_worker_spawn_failure, pause_test_principal_exit,
+    inject_admission_cleanup_failure, inject_before_principal_pause, inject_early_capture_failure,
+    inject_principal_exit_pause, inject_worker_spawn_failure, pause_test_principal_exit,
 };
 #[allow(dead_code)] // Experimental join; controller-owned provenance is not yet available.
 pub(crate) mod replay_identity_join;
@@ -408,7 +408,11 @@ pub struct RunMeasurement<'a> {
 }
 
 impl RunMeasurement<'_> {
-    fn accept_supervisor_observation(&mut self, observation: Option<serde_json::Value>) {
+    fn accept_supervisor_observation(
+        &mut self,
+        observation: Option<serde_json::Value>,
+        session_temporal_publication: &str,
+    ) {
         // Sweep checkpoint recovery has a 1 MiB run-record limit. Optional
         // evidence must never make an otherwise valid run exceed that limit.
         self.supervisor_observation = None;
@@ -418,9 +422,26 @@ impl RunMeasurement<'_> {
         self.supervisor_observation = bound_supervisor_observation(observation, |candidate| {
             let mut record = self.clone();
             record.supervisor_observation = Some(candidate.clone());
-            crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
+            run_measurement_record(&record, session_temporal_publication)
+                .and_then(|record| crate::evidence::json_bytes(&record))
+                .is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
         });
     }
+}
+
+fn run_measurement_record(
+    measurement: &RunMeasurement<'_>,
+    session_temporal_publication: &str,
+) -> Result<serde_json::Value, String> {
+    let mut record = serde_json::to_value(measurement).map_err(|error| error.to_string())?;
+    record
+        .as_object_mut()
+        .ok_or("measurement is not an object")?
+        .insert(
+            "session_temporal_publication".into(),
+            serde_json::Value::String(session_temporal_publication.to_owned()),
+        );
+    Ok(record)
 }
 
 /// Retain the largest useful subset, preferring the smaller collector when
@@ -695,6 +716,11 @@ fn release_confirmed_capture_reservations(
         .filter_map(|capture| capture.release_reservation().err())
         .collect()
 }
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    pub(crate) static TEST_RESERVATION_RELEASE_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
 impl Collector {
     /// Opt-in infrastructure only. The caller must complete its adapter's
     /// ordinary readiness checks before registering this collector in Session.
@@ -770,6 +796,20 @@ impl Collector {
                     None => error,
                 });
             }
+            #[cfg(test)]
+            TEST_RESERVATION_RELEASE_FAILURE.with(|fault| {
+                if fault.borrow().as_deref() == Some(&self.name) {
+                    fault.borrow_mut().take();
+                    completion.capture_complete = false;
+                    completion.error = Some(format!(
+                        "{}; cannot release unused raw capture reservation: injected failure",
+                        completion
+                            .error
+                            .as_deref()
+                            .unwrap_or("collector capture failed")
+                    ));
+                }
+            });
             completion
         };
         completion
@@ -2863,7 +2903,10 @@ impl Session {
         // Publish the required run record last: until this commits, new
         // optional summaries cannot match the previously committed run.
         #[cfg(target_os = "linux")]
-        measurement.accept_supervisor_observation(self.supervisor_observation.take());
+        measurement.accept_supervisor_observation(
+            self.supervisor_observation.take(),
+            &self.session_temporal_publication,
+        );
         match self.write_run_measurement(&measurement) {
             Ok(()) => {
                 measurement.supervisor_observation = None;
@@ -3073,7 +3116,10 @@ impl Session {
             measurement.success_rate = None;
             let custody_error = format!("{reason}; {}", errors.join("; "));
             #[cfg(target_os = "linux")]
-            measurement.accept_supervisor_observation(self.supervisor_observation.take());
+            measurement.accept_supervisor_observation(
+                self.supervisor_observation.take(),
+                &self.session_temporal_publication,
+            );
             let record = self.run_measurement_record(&measurement)?;
             self.write_bounded_run_record(record)?;
             measurement.supervisor_observation = None;
@@ -3092,7 +3138,10 @@ impl Session {
             measurement.failure_reason = Some("collector boundary evidence finalization failed");
             measurement.success_rate = None;
             #[cfg(target_os = "linux")]
-            measurement.accept_supervisor_observation(self.supervisor_observation.take());
+            measurement.accept_supervisor_observation(
+                self.supervisor_observation.take(),
+                &self.session_temporal_publication,
+            );
             let record = self.run_measurement_record(&measurement)?;
             self.write_bounded_run_record(record)?;
             measurement.supervisor_observation = None;
@@ -3161,15 +3210,7 @@ impl Session {
         &self,
         measurement: &RunMeasurement<'_>,
     ) -> Result<serde_json::Value, String> {
-        let mut record = serde_json::to_value(measurement).map_err(|error| error.to_string())?;
-        record
-            .as_object_mut()
-            .ok_or("measurement is not an object")?
-            .insert(
-                "session_temporal_publication".into(),
-                serde_json::Value::String(self.session_temporal_publication.clone()),
-            );
-        Ok(record)
+        run_measurement_record(measurement, &self.session_temporal_publication)
     }
 
     fn write_run_measurement(&self, measurement: &RunMeasurement<'_>) -> Result<(), String> {
@@ -5599,15 +5640,16 @@ mod tests {
                 .as_millis(),
         };
         let mut bounded_run = run.clone();
-        bounded_run.accept_supervisor_observation(Some(
-            serde_json::json!({"oversize": "x".repeat(1024 * 1024)}),
-        ));
+        bounded_run.accept_supervisor_observation(
+            Some(serde_json::json!({"oversize": "x".repeat(1024 * 1024)})),
+            &session.session_temporal_publication,
+        );
         assert_eq!(
             bounded_run.supervisor_observation.as_ref().unwrap()["reason"],
             "observation-size-limit"
         );
         let mut bounded_run = run.clone();
-        bounded_run.accept_supervisor_observation(Some(serde_json::json!({"schema_version":2,"collectors":{"apparmor":{"events":"x".repeat(1024 * 1024)},"landlock":{"status":"observed"}}})));
+        bounded_run.accept_supervisor_observation(Some(serde_json::json!({"schema_version":2,"collectors":{"apparmor":{"events":"x".repeat(1024 * 1024)},"landlock":{"status":"observed"}}})), &session.session_temporal_publication);
         let bounded = bounded_run.supervisor_observation.as_ref().unwrap();
         assert_eq!(
             bounded["collectors"]["apparmor"]["reason"],
@@ -5616,13 +5658,47 @@ mod tests {
         assert_eq!(bounded["collectors"]["landlock"]["status"], "observed");
         assert!(crate::evidence::json_bytes(&bounded_run).is_ok());
         let mut bounded_run = run.clone();
-        bounded_run.accept_supervisor_observation(Some(serde_json::json!({"schema_version":2,"collectors":{"apparmor":{"status":"observed"},"landlock":{"events":"x".repeat(1024 * 1024)}}})));
+        bounded_run.accept_supervisor_observation(Some(serde_json::json!({"schema_version":2,"collectors":{"apparmor":{"status":"observed"},"landlock":{"events":"x".repeat(1024 * 1024)}}})), &session.session_temporal_publication);
         let bounded = bounded_run.supervisor_observation.as_ref().unwrap();
         assert_eq!(
             bounded["collectors"]["landlock"]["reason"],
             "observation-size-limit"
         );
         assert_eq!(bounded["collectors"]["apparmor"]["status"], "observed");
+        let mut near_limit = run.clone();
+        near_limit.supervisor_observation =
+            Some(serde_json::json!({"schema_version":2,"collectors":{
+                "apparmor":{"status":"observed","events":""},
+                "landlock":{"status":"observed"}
+            }}));
+        let base_len = crate::evidence::json_bytes(&near_limit).unwrap().len();
+        near_limit.supervisor_observation.as_mut().unwrap()["collectors"]["apparmor"]["events"] =
+            serde_json::json!("x".repeat(1024 * 1024 - base_len));
+        assert_eq!(
+            crate::evidence::json_bytes(&near_limit).unwrap().len(),
+            1024 * 1024
+        );
+        assert!(
+            crate::evidence::json_bytes(&session.run_measurement_record(&near_limit).unwrap())
+                .unwrap()
+                .len()
+                > 1024 * 1024
+        );
+        let observation = near_limit.supervisor_observation.take();
+        near_limit
+            .accept_supervisor_observation(observation, &session.session_temporal_publication);
+        session.write_run_measurement(&near_limit).unwrap();
+        let written = fs::read(dir.join("run.json")).unwrap();
+        assert!(written.len() <= 1024 * 1024);
+        let written: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(
+            written["supervisor_observation"]["collectors"]["apparmor"]["reason"],
+            "observation-size-limit"
+        );
+        assert_eq!(
+            written["supervisor_observation"]["collectors"]["landlock"]["status"],
+            "observed"
+        );
         session
             .event(collectors::LifecycleEvent::RunFinishing)
             .unwrap();

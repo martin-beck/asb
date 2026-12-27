@@ -166,6 +166,17 @@ pub(crate) fn inject_principal_exit_pause(reached: Arc<AtomicBool>, release: Arc
 }
 
 #[cfg(all(test, target_os = "linux"))]
+pub(crate) fn inject_before_principal_pause(reached: Arc<AtomicBool>, release: Arc<AtomicBool>) {
+    FAULT.with(|slot| {
+        *slot.borrow_mut() = Some(Fault {
+            kind: "before-principal",
+            reached,
+            release,
+        })
+    });
+}
+
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn pause_test_principal_exit(
     producer: &Producer,
     reached: Arc<AtomicBool>,
@@ -187,6 +198,7 @@ pub(crate) struct Completion {
     pub interruption_acknowledged_evidence: Option<bool>,
     pub error: Option<String>,
     pub(crate) stop_preceded_terminal_observation: Option<bool>,
+    pub(crate) cancelled_before_principal: bool,
     custody_receipt: Option<Arc<AtomicBool>>,
     both_pipe_eofs_observed: bool,
     pump_joined: bool,
@@ -224,6 +236,7 @@ impl Completion {
             interruption_acknowledged_evidence: None,
             error: Some(reason.into()),
             stop_preceded_terminal_observation: None,
+            cancelled_before_principal: false,
             custody_receipt: None,
             both_pipe_eofs_observed: false,
             pump_joined: false,
@@ -245,6 +258,7 @@ impl Completion {
             interruption_acknowledged_evidence: Some(false),
             error: None,
             stop_preceded_terminal_observation: None,
+            cancelled_before_principal: false,
             custody_receipt: None,
             both_pipe_eofs_observed: false,
             pump_joined: false,
@@ -268,6 +282,12 @@ impl Completion {
         self.guardian_cleanup_confirmed = Some(false);
         self.capture_complete = false;
         self.custody_receipt = Some(receipt);
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn with_cancelled_before_principal(mut self, cleanup_confirmed: bool) -> Self {
+        self.cancelled_before_principal = true;
+        self.guardian_cleanup_confirmed = Some(cleanup_confirmed);
         self
     }
 }
@@ -342,9 +362,16 @@ pub(crate) enum MarkerHandoffFailure {
 #[derive(Clone)]
 pub(crate) struct StartupObservation {
     principal_state: Arc<AtomicU32>,
-    early_failure: Arc<std::sync::Mutex<Option<String>>>,
+    early_failure: Arc<std::sync::Mutex<Option<EarlyFailure>>>,
     completion: Arc<std::sync::Mutex<Option<Completion>>>,
     stop_budget: Duration,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct EarlyFailure {
+    reason: String,
+    cancelled_before_principal: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -369,24 +396,15 @@ impl StartupObservation {
         self.early_failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|failure| failure.reason.clone())
     }
     pub(crate) fn failure(&self) -> Option<String> {
-        if let Some(error) = self
-            .early_failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
+        if let Some(error) = self.capture_failure() {
             return Some(format!("capture failed: {error}; cleanup remains pending"));
         }
         if matches!(self.principal_state.load(Ordering::Acquire), 1 | u32::MAX) {
-            if let Some(error) = self
-                .early_failure
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-            {
+            if let Some(error) = self.capture_failure() {
                 return Some(format!("capture failed: {error}; cleanup remains pending"));
             }
             return Some("collector principal exited; cleanup remains pending".into());
@@ -396,7 +414,10 @@ impl StartupObservation {
 
     #[cfg(test)]
     pub(crate) fn inject_test_failure(&self) {
-        *self.early_failure.lock().unwrap() = Some("injected capture failure".into());
+        *self.early_failure.lock().unwrap() = Some(EarlyFailure {
+            reason: "injected capture failure".into(),
+            cancelled_before_principal: false,
+        });
     }
 }
 
@@ -861,17 +882,36 @@ impl Producer {
                 .early_failure
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
+                .as_ref()
+                .map(|failure| failure.reason.clone()),
             #[cfg(test)]
             Some(Active::Snapshot(_)) => None,
             None => None,
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn independent_early_failure(&self) -> bool {
+        match self.active.as_ref() {
+            Some(Active::Process(process)) => process
+                .early_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|failure| !failure.cancelled_before_principal),
+            #[cfg(test)]
+            Some(Active::Snapshot(_)) => false,
+            None => false,
+        }
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn inject_test_early_failure(&self) {
         if let Some(Active::Process(process)) = self.active.as_ref() {
-            *process.early_failure.lock().unwrap() = Some("injected capture failure".into());
+            *process.early_failure.lock().unwrap() = Some(EarlyFailure {
+                reason: "injected capture failure".into(),
+                cancelled_before_principal: false,
+            });
         }
     }
 
@@ -1193,6 +1233,7 @@ impl Producer {
                         interruption_acknowledged_evidence: None,
                         error: None,
                         stop_preceded_terminal_observation: None,
+                        cancelled_before_principal: false,
                         custody_receipt: None,
                         both_pipe_eofs_observed: false,
                         pump_joined: false,
@@ -1247,7 +1288,7 @@ struct Process {
     handle: Option<std::thread::JoinHandle<Completion>>,
     policy: Policy,
     principal_state: Arc<AtomicU32>,
-    early_failure: Arc<std::sync::Mutex<Option<String>>>,
+    early_failure: Arc<std::sync::Mutex<Option<EarlyFailure>>>,
     completion: Arc<std::sync::Mutex<Option<Completion>>>,
     #[cfg(test)]
     test_exit_pause: TestExitPause,
@@ -1414,7 +1455,7 @@ fn capture(
     stop: &AtomicBool,
     dependency: Option<Arc<dyn Send + Sync>>,
     principal: (bool, bool, &AtomicU32),
-    early_failure: &std::sync::Mutex<Option<String>>,
+    early_failure: &std::sync::Mutex<Option<EarlyFailure>>,
     #[cfg(test)] test_exit_pause: &std::sync::Mutex<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>>,
     #[cfg(test)] fault: Option<Fault>,
 ) -> Completion {
@@ -1433,6 +1474,7 @@ fn capture(
     let mut interruption_requested_evidence = Some(false);
     let mut interruption_in_progress = false;
     let mut stop_preceded_terminal_observation = None;
+    let mut cancelled_before_principal = false;
     #[cfg(test)]
     let mut injected = false;
     #[cfg(test)]
@@ -1454,6 +1496,7 @@ fn capture(
             .map_err(|error| error.to_string())?;
         pipes_nonblocking = true;
         if stop.load(Ordering::Acquire) || crate::interruption::requested() {
+            cancelled_before_principal = true;
             return Err("collector cancelled before principal admission".into());
         }
         #[cfg(test)]
@@ -1462,16 +1505,20 @@ fn capture(
         }
         if measured_principal {
             let Some(principal) = gate.start_measured_principal_when(|| !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())? else {
+                cancelled_before_principal = true;
                 return Err("collector cancelled before principal admission".into());
             };
             if stop.load(Ordering::Acquire) || crate::interruption::requested() {
+                cancelled_before_principal = true;
                 return Err("collector cancelled before principal admission".into());
             }
             if !gate.resume_measured_principal_when(principal, || !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())? {
+                cancelled_before_principal = true;
                 return Err("collector cancelled before principal admission".into());
             }
             principal_state.store(principal, Ordering::Release);
         } else if !gate.resume_when(|| !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())? {
+            cancelled_before_principal = true;
             return Err("collector cancelled before principal admission".into());
         }
         let mut lengths = [0, 0];
@@ -1674,6 +1721,7 @@ fn capture(
             interruption_acknowledged_evidence: Some(gate.interruption_acknowledged()),
             error: None,
             stop_preceded_terminal_observation,
+            cancelled_before_principal: false,
             custody_receipt: None,
             both_pipe_eofs_observed: cleanup_confirmed && pipe_eof.into_iter().all(|eof| eof),
             pump_joined: false,
@@ -1681,7 +1729,10 @@ fn capture(
         Err(error) => {
             *early_failure
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.clone());
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(EarlyFailure {
+                reason: error.clone(),
+                cancelled_before_principal,
+            });
             principal_state.store(1, Ordering::Release);
             // Do not hand only the child to the generic reaper: capture files
             // and producer dependencies have the same proof-aware lifetime.
@@ -1768,6 +1819,7 @@ fn capture(
                 .map(|principal| principal.status())
                 .or(exit);
             let mut completion = Completion::failed(exit, error);
+            completion.cancelled_before_principal = cancelled_before_principal;
             completion.guardian_cleanup_confirmed = Some(cleanup_confirmed);
             completion.interruption_requested = interruption_requested;
             completion.interruption_acknowledged = gate.interruption_acknowledged();
@@ -2258,6 +2310,7 @@ pub(super) mod tests {
         );
         assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
         assert!(!completion.capture_complete);
+        assert!(completion.cancelled_before_principal);
         assert!(!marker_path.exists());
     }
 
