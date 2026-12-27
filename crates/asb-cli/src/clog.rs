@@ -2822,19 +2822,25 @@ fn attach_selected(
                 )
                 .and_then(|()| {
                     projection
-                        .stream_bounded(identities[index], stream_deadline)
+                        .disk_stream_bounded(identities[index], output.clone(), stream_deadline)
                         .inspect_err(|_| {
                             projection_unconfirmed = true;
                         })
                 });
                 if stream
                     .and_then(|stream| {
-                        crate::measurements::marker_descriptor::send_snapshot_until(
-                            std::io::stdin().as_fd(),
+                        crate::measurements::marker_descriptor::validate_disk_stream(
                             stream.as_fd(),
-                            stream_deadline,
-                            crate::measurements::supervisor_stream::MAX_BYTES as i64,
+                            crate::measurements::supervisor_stream::MAX_DISK_BYTES as i64,
                         )
+                        .and_then(|()| {
+                            crate::measurements::marker_descriptor::send_with_check(
+                                std::io::stdin().as_fd(),
+                                stream.as_fd(),
+                                stream_deadline,
+                                &mut || Ok(()),
+                            )
+                        })
                         .map_err(|error| error.to_string())
                     })
                     .is_err()
