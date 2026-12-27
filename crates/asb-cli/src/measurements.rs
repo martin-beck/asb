@@ -7188,7 +7188,73 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn mixed_replay_assignment_survives_run_publication_and_report() {
-        use crate::measurements::replay_marker::Marker;
+        fn capture(version: u16, first_hook: u16, hook_count: u16) -> Vec<u8> {
+            fn frame(version: u16, kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
+                let mut bytes = vec![0; 32 + body.len()];
+                bytes[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
+                bytes[4..6].copy_from_slice(&version.to_le_bytes());
+                bytes[6..8].copy_from_slice(&kind.to_le_bytes());
+                bytes[8..12].copy_from_slice(&((32 + body.len()) as u32).to_le_bytes());
+                bytes[16..24].copy_from_slice(&sequence.to_le_bytes());
+                bytes[24..32].copy_from_slice(&100u64.to_le_bytes());
+                bytes[32..].copy_from_slice(body);
+                bytes
+            }
+            let mut identity = [0u8; 24];
+            identity[0..4].copy_from_slice(&42u32.to_le_bytes());
+            identity[4..8].copy_from_slice(&1u32.to_le_bytes());
+            identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+            identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+            let mut bytes = frame(version, 1, 1, &identity);
+            for index in 0..hook_count {
+                let mut receipt = [0u8; 8];
+                receipt[0..2].copy_from_slice(&(first_hook + index).to_le_bytes());
+                receipt[2] = 1;
+                bytes.extend(frame(version, 4, u64::from(index) + 2, &receipt));
+            }
+            let mut sequence = u64::from(hook_count) + 2;
+            let marker_kind = if version == 24 { 7 } else { 6 };
+            let mut marker = [0u8; 80];
+            for (index, value) in [
+                0x4153_4252u64,
+                1,
+                2,
+                0,
+                2,
+                1,
+                1_230_000_000,
+                1_230_000_000,
+                10,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                marker[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            marker[72..76].copy_from_slice(&42u32.to_le_bytes());
+            marker[76..80].copy_from_slice(&42u32.to_le_bytes());
+            bytes.extend(frame(version, marker_kind, sequence, &marker));
+            sequence += 1;
+            let mut hook = [0u8; 96];
+            hook[0..2].copy_from_slice(&7u16.to_le_bytes());
+            hook[4..8].copy_from_slice(&42u32.to_le_bytes());
+            hook[8..12].copy_from_slice(&42u32.to_le_bytes());
+            hook[16..24].copy_from_slice(&123u64.to_le_bytes());
+            hook[24..32].copy_from_slice(&11u64.to_le_bytes());
+            hook[32..40].copy_from_slice(&12u64.to_le_bytes());
+            hook[80..88].copy_from_slice(&1_230_000_000u64.to_le_bytes());
+            hook[88..96].copy_from_slice(&1_230_000_000u64.to_le_bytes());
+            bytes.extend(frame(version, 2, sequence, &hook));
+            sequence += 1;
+            marker[40..48].copy_from_slice(&2u64.to_le_bytes());
+            marker[64..72].copy_from_slice(&15u64.to_le_bytes());
+            bytes.extend(frame(version, marker_kind, sequence, &marker));
+            sequence += 1;
+            let mut final_body = vec![0u8; if version == 24 { 104 } else { 56 }];
+            final_body[if version == 24 { 40 } else { 48 }] = 1;
+            bytes.extend(frame(version, 3, sequence, &final_body));
+            bytes
+        }
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-mixed-assignment-")
                 .unwrap();
@@ -7196,15 +7262,53 @@ mod tests {
         let mut session = Session::start_with_collectors(&measurements, &[], None).unwrap();
         let target = ProcessIdentity {
             pid: 42,
-            start_time_ticks: 100,
+            start_time_ticks: 123,
         };
         let attempt = "asb-00000000000000010000000000000002";
-        let collector = serde_json::json!({"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach","hook_totals":{"observed":1,"counts":[{"hook_id":7,"count":1}]}});
-        session.supervisor_observation = Some(
-            serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified",
-            "target":target,"settlement_status":"settled-unqualified","controller_attempt":attempt,
-            "collectors":{"apparmor":collector,"landlock":collector}}),
+        let captured = [("apparmor", 24, 0, 82), ("landlock", 7, 1, 33)].map(
+            |(name, version, first_hook, hook_count)| {
+                let owned =
+                    crate::evidence::Capture::create(&root.join(format!("{name}.owned"))).unwrap();
+                let mut writer = owned.writer().unwrap();
+                std::io::Write::write_all(&mut writer, &capture(version, first_hook, hook_count))
+                    .unwrap();
+                drop(writer);
+                Some(owned)
+            },
         );
+        let projection = SupervisorProjection {
+            captures: captured,
+            _directory_owner: std::sync::Arc::new(
+                crate::output_lock::OutputLock::acquire(&root.join("stream-lock"), "busy").unwrap(),
+            ),
+        };
+        let (mut observation, projection) = projection
+            .marker_bounded(target, Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(observation["schema_version"], 2);
+        for collector in ["apparmor", "landlock"] {
+            assert_eq!(
+                observation["collectors"][collector]["status"], "observed",
+                "{collector}: {observation}"
+            );
+            assert_eq!(
+                observation["collectors"][collector]["events"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                observation["collectors"][collector]["markers"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+        observation["settlement_status"] = "settled-unqualified".into();
+        observation["controller_attempt"] = attempt.into();
+        session.supervisor_observation = Some(observation);
         let clock = turns::current_monotonic_clock_evidence().unwrap();
         let boundaries = turns::Boundaries {
             schema_version: 1,
@@ -7241,57 +7345,9 @@ mod tests {
                 "semantic_operation":"turn-1-tool-1","turn":1,"broker_observed_snapshot_sequence":2}]})).unwrap());
             state.replay_attempt = Some(attempt.into());
         }
-        let stream = marker_descriptor::sealed_stream(supervisor_stream::MAX_BYTES, |output| {
-            supervisor_stream::header(output, target)?;
-            for index in 0..2 {
-                let begin = Marker {
-                    sequence: 1,
-                    attempt_hi: 1,
-                    attempt_lo: 2,
-                    ordinal: 0,
-                    operation: 2,
-                    phase: 1,
-                    generation: 1,
-                    leader_generation: 1,
-                    monotonic_ns: 10,
-                    pid: 42,
-                    tid: 42,
-                };
-                supervisor_stream::marker(output, index, &begin)?;
-                supervisor_stream::event(
-                    output,
-                    index,
-                    &SupervisorHookObservation {
-                        sequence: 2,
-                        pid: 42,
-                        tid: 42,
-                        generation: 1,
-                        leader_generation: 1,
-                        hook_id: 7,
-                        entry_ns: 11,
-                        exit_ns: 12,
-                    },
-                )?;
-                supervisor_stream::marker(
-                    output,
-                    index,
-                    &Marker {
-                        sequence: 3,
-                        phase: 2,
-                        monotonic_ns: 15,
-                        ..begin
-                    },
-                )?;
-                supervisor_stream::collector_end(
-                    output,
-                    index,
-                    &serde_json::json!({"hook_totals":{"observed":1},
-                    "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}),
-                )?;
-            }
-            supervisor_stream::end(output)
-        })
-        .unwrap();
+        let stream = projection
+            .stream_bounded(target, Instant::now() + Duration::from_secs(5))
+            .unwrap();
         session.supervisor_stream = Some(supervisor_stream::ReservedStream::new(
             stream,
             supervisor_stream::StreamPermit::acquire_for_test(),
@@ -7332,26 +7388,87 @@ mod tests {
         let html =
             fs::read_to_string(root.join("results/sweep-comparison/landlock-analysis-report.html"))
                 .unwrap();
-        assert!(html.contains("Replay apply interval observations"));
-        assert!(html.contains("<td>1</td><td>7</td><td>1</td>"));
-        assert!(!html.contains("start_time_ticks"));
-        // Exercise the same published stream against a compact v2 detailed
-        // receipt, which the production projection prefers for small captures.
-        let detailed = serde_json::json!({"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach",
-            "markers":[{"sequence":1,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":1,"generation":1,"leader_generation":1,"monotonic_ns":10,"pid":42,"tid":42},
-                {"sequence":3,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":2,"generation":1,"leader_generation":1,"monotonic_ns":15,"pid":42,"tid":42}],
-            "events":[{"sequence":2,"pid":42,"tid":42,"generation":1,"leader_generation":1,"hook_id":7,"entry_ns":11,"exit_ns":12}]});
-        let mut v2 = saved.clone();
-        v2["supervisor_observation"]["schema_version"] = 2.into();
-        for collector in ["apparmor", "landlock"] {
-            v2["supervisor_observation"]["collectors"][collector] = detailed.clone();
-        }
-        crate::evidence::write_json(&measurements.join("run.json"), &v2).unwrap();
-        crate::compare::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
-        let v2_html =
-            fs::read_to_string(root.join("results/sweep-comparison/landlock-analysis-report.html"))
+        let collector_section = |html: &str, label: &str| -> String {
+            let heading = format!(
+                "<summary>{label} supervisor observed session timing (recorded, unverified)</summary>"
+            );
+            html.split_once(&heading)
+                .unwrap()
+                .1
+                .split("</details>")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        for label in ["AppArmor", "Landlock"] {
+            let section = collector_section(&html, label);
+            let section = section
+                .split_once("<h4>Replay apply interval observations</h4>")
+                .unwrap()
+                .1
+                .split("</table>")
+                .next()
                 .unwrap();
-        assert!(v2_html.contains("<td>1</td><td>7</td><td>1</td>"));
+            assert!(
+                section.contains("<td>1</td><td>7</td><td>1</td>"),
+                "{section}"
+            );
+            assert!(!section.contains("unavailable or invalid"));
+        }
+        assert!(!html.contains("start_time_ticks"));
+        for collector in ["apparmor", "landlock"] {
+            let mut mismatched = saved.clone();
+            mismatched["supervisor_observation"]["collectors"][collector]["events"][0]["hook_id"] =
+                8.into();
+            crate::evidence::write_json(&measurements.join("run.json"), &mismatched).unwrap();
+            crate::compare::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new())
+                .unwrap();
+            let report = fs::read_to_string(
+                root.join("results/sweep-comparison/landlock-analysis-report.html"),
+            )
+            .unwrap();
+            let label = if collector == "apparmor" {
+                "AppArmor"
+            } else {
+                "Landlock"
+            };
+            let other = if collector == "apparmor" {
+                "Landlock"
+            } else {
+                "AppArmor"
+            };
+            assert!(
+                collector_section(&report, label)
+                    .contains("Replay apply interval observations unavailable or invalid."),
+                "{collector}"
+            );
+            let other_section = collector_section(&report, other);
+            let other_section = other_section
+                .split_once("<h4>Replay apply interval observations</h4>")
+                .unwrap()
+                .1
+                .split("</table>")
+                .next()
+                .unwrap();
+            assert!(
+                other_section.contains("<td>1</td><td>7</td><td>1</td>"),
+                "{collector}"
+            );
+            assert_eq!(
+                report
+                    .matches("<h4>Replay apply interval observations</h4>")
+                    .count(),
+                1,
+                "{collector}"
+            );
+            assert_eq!(
+                report
+                    .matches("Replay apply interval observations unavailable or invalid.")
+                    .count(),
+                1,
+                "{collector}"
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
