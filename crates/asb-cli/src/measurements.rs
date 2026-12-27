@@ -798,7 +798,8 @@ impl Collector {
             }
             #[cfg(test)]
             TEST_RESERVATION_RELEASE_FAILURE.with(|fault| {
-                if fault.borrow().as_deref() == Some(&self.name) {
+                let matches = fault.borrow().as_deref() == Some(&self.name);
+                if matches {
                     fault.borrow_mut().take();
                     completion.capture_complete = false;
                     completion.error = Some(format!(
