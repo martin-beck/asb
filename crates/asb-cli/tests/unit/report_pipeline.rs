@@ -2164,6 +2164,8 @@ fn unavailable_apparmor_turns_do_not_claim_zero_usage() {
 fn report_rejects_malformed_persisted_native_replay_identity() {
     let fixture = Fixture::new();
     let manifest = fixture.seed("", 1);
+    let attempt = "asb-00000000000000010000000000000002";
+    fixture.native_replay_run(attempt);
     let directory = "sweep-results/000-0/measurements";
     fixture.write(
         &format!("{directory}/agent-turns.json"),
@@ -2173,6 +2175,7 @@ fn report_rejects_malformed_persisted_native_replay_identity() {
         .to_string(),
     );
     let operations = json!({"schema_version":1,"status":"partial","semantic_validation_version":1,
+        "native_replay_controller_attempt_v1":{"schema_version":1,"attempt_id":attempt},
         "semantic_operations":[
             {"id":"turn-1","turn":1,"kind":"agent.turn","source":"pi-extension-turn-end-v1"},
             {"id":"turn-1-model","turn":1,"parent":"turn-1","kind":"model.response","source":"pi-extension-turn-end-v1"},
@@ -2295,6 +2298,10 @@ fn report_consumes_validated_paged_native_replay_identity_without_exposing_pages
     assert!(!comparison.contains("hard-alias.json"));
     assert!(!comparison.contains("sym-alias.json"));
     assert!(!comparison.contains("dir-alias"));
+    #[cfg(unix)]
+    for alias in ["hard-alias.json", "sym-alias.json", "dir-alias"] {
+        fs::remove_file(fixture.0.join(format!("{directory}/{alias}"))).unwrap();
+    }
     let mut legacy = operations.clone();
     legacy
         .as_object_mut()
@@ -2313,6 +2320,29 @@ fn report_consumes_validated_paged_native_replay_identity_without_exposing_pages
     );
     fs::write(&page_path, b"corrupt").unwrap();
     assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+    fixture.native_replay_run("asb-00000000000000010000000000000003");
+    let mut stale = operations.clone();
+    stale["native_replay_snapshot_sequences_v1"] = json!({"invalid":"stale"});
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        stale.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(report.join("landlock-analysis-report.html")).unwrap();
+    assert!(!html.contains("Native replay call identity correspondences: 1 linked"));
+    fs::remove_file(&page_path).unwrap();
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        operations.to_string(),
+    );
+    fixture.native_replay_run(attempt);
+    assert!(run(manifest.to_str().unwrap(), &mut Vec::new()).is_err());
+    fixture.write(
+        &format!("{directory}/operation-events.json"),
+        legacy.to_string(),
+    );
+    run(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
 }
 
 #[test]

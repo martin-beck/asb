@@ -1295,7 +1295,7 @@ fn load_attempt(
         metrics.remove("steps");
     }
     let (series, host_metadata, components, mut collector_documents) =
-        load_collectors(&measurement_dir, measured, &mut metrics)?;
+        load_collectors_for_run(&measurement_dir, measured, &mut metrics, &run_value)?;
     attach_supervisor_run_observation(&run_value, &mut collector_documents);
     super::analysis::regenerate(&mut collector_documents, &mut metrics)?;
     let replay_selection = if grade_only_closed
@@ -1939,10 +1939,7 @@ fn validate_historical_semantic_operations(
     Ok(())
 }
 
-pub(super) fn attach_supervisor_run_observation(
-    run: &Value,
-    documents: &mut BTreeMap<String, Value>,
-) {
+fn discard_stale_replay_identity(run: &Value, documents: &mut BTreeMap<String, Value>) {
     let attempt = (run["native_replay_consumed"] == true
         && run["replay_selection"]["tools"] == "native-snapshot")
         .then(|| run["task"]["attempt_id"].as_str())
@@ -1956,9 +1953,21 @@ pub(super) fn attach_supervisor_run_observation(
         if !matches_attempt && let Some(object) = document.as_object_mut() {
             object.remove("native_replay_observation");
             object.remove("native_replay_observation_pages");
+            object.remove("native_replay_snapshot_sequences_v1");
             object.remove("native_replay_controller_attempt_v1");
         }
     }
+}
+
+pub(super) fn attach_supervisor_run_observation(
+    run: &Value,
+    documents: &mut BTreeMap<String, Value>,
+) {
+    discard_stale_replay_identity(run, documents);
+    let attempt = (run["native_replay_consumed"] == true
+        && run["replay_selection"]["tools"] == "native-snapshot")
+        .then(|| run["task"]["attempt_id"].as_str())
+        .flatten();
     // This derived report belongs to this run, even when the map is reused.
     documents.remove("supervisor-observation-report");
     let Some(observation) = run.get("supervisor_observation") else {
@@ -1990,18 +1999,39 @@ pub(super) fn attach_supervisor_run_observation(
     );
 }
 
+#[cfg(test)]
 pub(super) fn load_collectors(
     measurement_dir: &Path,
     measured: bool,
     metrics: &mut BTreeMap<String, f64>,
 ) -> Result<CollectorRecords, Error> {
-    load_collectors_with_hook(measurement_dir, measured, metrics, || {})
+    load_collectors_inner(measurement_dir, measured, metrics, None, || {})
 }
 
+pub(super) fn load_collectors_for_run(
+    measurement_dir: &Path,
+    measured: bool,
+    metrics: &mut BTreeMap<String, f64>,
+    run: &Value,
+) -> Result<CollectorRecords, Error> {
+    load_collectors_inner(measurement_dir, measured, metrics, Some(run), || {})
+}
+
+#[cfg(test)]
 pub(super) fn load_collectors_with_hook(
     measurement_dir: &Path,
     measured: bool,
     metrics: &mut BTreeMap<String, f64>,
+    after_load: impl FnOnce(),
+) -> Result<CollectorRecords, Error> {
+    load_collectors_inner(measurement_dir, measured, metrics, None, after_load)
+}
+
+fn load_collectors_inner(
+    measurement_dir: &Path,
+    measured: bool,
+    metrics: &mut BTreeMap<String, f64>,
+    run: Option<&Value>,
     after_load: impl FnOnce(),
 ) -> Result<CollectorRecords, Error> {
     let mut series = BTreeMap::new();
@@ -2353,6 +2383,9 @@ pub(super) fn load_collectors_with_hook(
         documents.insert("security-turn-attribution".into(), serde_json::json!({
             "status":"unavailable", "reason":"independent execution clock witnesses are unavailable"
         }));
+    }
+    if let Some(run) = run {
+        discard_stale_replay_identity(run, &mut documents);
     }
     let mut resolved_replay_identity = None;
     if let Some(operations) = documents.get("operation-events") {
