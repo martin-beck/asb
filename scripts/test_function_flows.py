@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from generate_function_flows import Function, render
 from collections import defaultdict
-from render_function_flow import place_label, render_svg
+from render_function_flow import cells, intersects, place_label, render_svg, reserve
 
 
 class FlowLayoutTests(unittest.TestCase):
@@ -69,6 +69,25 @@ class FlowLayoutTests(unittest.TestCase):
             self.assertEqual(sum(group.get("class") == "node" for group in groups), len(functions))
             self.assertTrue(all(group.find("{http://www.w3.org/2000/svg}text") is not None
                                 for group in groups if group.get("class") == "edge"))
+            occupied = defaultdict(list)
+            ns = "{http://www.w3.org/2000/svg}"
+            for group in (group for group in groups if group.get("class") == "node"):
+                path = group.find(ns + "path")
+                polygon = group.find(ns + "polygon")
+                shape = polygon if polygon is not None else path
+                coords = re.findall(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?",
+                                    shape.get("points" if polygon is not None else "d"))
+                xs, ys = list(map(float, coords[::2])), list(map(float, coords[1::2]))
+                reserve((min(xs), min(ys), max(xs), max(ys)), occupied)
+            for group in (group for group in groups if group.get("class") == "edge"):
+                text = group.find(ns + "text")
+                x, y = float(text.get("x")), float(text.get("y"))
+                half = max(8, len(text.text) * 4.5) / 2
+                bounds = (x - half, y - 8, x + half, y + 2)
+                self.assertFalse(any(intersects(bounds, other)
+                                     for cell in cells(bounds) for other in occupied[cell]),
+                                 f"overlapping edge label {text.text!r}")
+                reserve(bounds, occupied)
 
     def test_control_endpoints_annotate_real_functions_without_fake_calls(self):
         functions = [Function("A", "start", "first", "fixture.rs", 1, "{}", True),
@@ -98,8 +117,54 @@ class FlowLayoutTests(unittest.TestCase):
     def test_nearby_labels_are_separated_and_far_labels_stay_on_edge(self):
         occupied = defaultdict(list)
         self.assertEqual(place_label(20, 20, "calls alpha()", occupied), (20, 20))
-        self.assertEqual(place_label(20, 20, "calls beta()", occupied), (20, 29))
+        self.assertEqual(place_label(20, 20, "calls beta()", occupied), (20, 30))
         self.assertEqual(place_label(200, 20, "calls gamma()", occupied), (200, 20))
+
+    def test_node_boundary_row_uses_exact_rectangle(self):
+        occupied = defaultdict(list)
+        reserve((0, 0, 100, 37), occupied)
+        self.assertEqual(place_label(50, 43, "label", occupied), (50, 53))
+
+    def test_rejects_nontrivial_graphviz_transform(self):
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 5 5">'
+               '<g transform="scale(2 2) rotate(0) translate(0 0)"/></svg>')
+        with patch("render_function_flow.subprocess.run") as run:
+            run.return_value.stdout = svg
+            with self.assertRaisesRegex(ValueError, "unsupported graph transform"):
+                render_svg("digraph {}")
+
+    def test_real_graphviz_labels_fit_viewbox_after_up_and_down_moves(self):
+        if not shutil.which("dot"):
+            self.skipTest("Graphviz is an optional build dependency")
+        functions = [Function(f"F{i}", f"function_{i}", "fixture", "fixture.rs", i + 1, "{}", True)
+                     for i in range(12)]
+        relations = {("F0", f"F{i}", "call") for i in range(1, 12)}
+        diagram = render(functions, relations, "control")
+        raw = ET.fromstring(subprocess.run(["dot", "-Tsvg"], input=diagram, text=True,
+                                          capture_output=True, check=True).stdout)
+        raw_bounds = list(map(float, raw.attrib["viewBox"].split()))
+        root = ET.fromstring(render_svg(diagram))
+        left, top, width, height = map(float, root.attrib["viewBox"].split())
+        transform = root.find("{http://www.w3.org/2000/svg}g").attrib["transform"]
+        match = re.fullmatch(r"scale\(1 1\) rotate\(0\) translate\(([-+\d.eE]+)[ ,]+([-+\d.eE]+)\)", transform)
+        self.assertIsNotNone(match, transform)
+        dx, dy = map(float, match.groups())
+        self.assertGreater(dy, 0)
+        self.assertGreater(width * height, raw_bounds[2] * raw_bounds[3])
+        local_ys = []
+        for group in root.iter("{http://www.w3.org/2000/svg}g"):
+            if group.get("class") != "edge":
+                continue
+            text = group.find("{http://www.w3.org/2000/svg}text")
+            x, y = float(text.get("x")) + dx, float(text.get("y")) + dy
+            local_ys.append(float(text.get("y")))
+            half_width = max(8, len(text.text) * 4.5) / 2
+            self.assertGreaterEqual(x - half_width, left)
+            self.assertLessEqual(x + half_width, left + width)
+            self.assertGreaterEqual(y - 8, top)
+            self.assertLessEqual(y + 2, top + height)
+        self.assertLess(min(local_ys), 0)
+        self.assertGreater(max(local_ys), 0)
 
     def test_render_expands_viewbox_when_labels_move_outside_graph(self):
         svg = ('<svg xmlns="http://www.w3.org/2000/svg" '
@@ -131,8 +196,8 @@ class FlowLayoutTests(unittest.TestCase):
             shape = node.find(ns + "path")
             coords = re.findall(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)", shape.get("d"))
             xs, ys = list(map(float, coords[::2])), list(map(float, coords[1::2]))
-            self.assertTrue(x + half_width < min(xs) or x - half_width > max(xs)
-                            or y + 2 < min(ys) or y - 8 > max(ys))
+            self.assertFalse(intersects((x - half_width, y - 8, x + half_width, y + 2),
+                                        (min(xs), min(ys), max(xs), max(ys))))
 
 
 if __name__ == "__main__":

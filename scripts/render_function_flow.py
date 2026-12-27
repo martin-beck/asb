@@ -17,21 +17,32 @@ CELL_WIDTH = 256
 CELL_HEIGHT = 10
 
 
+def cells(bounds: tuple[float, float, float, float]):
+    left, top, right, bottom = bounds
+    for col in range(floor(left / CELL_WIDTH), floor(right / CELL_WIDTH) + 1):
+        for row in range(floor(top / CELL_HEIGHT), floor(bottom / CELL_HEIGHT) + 1):
+            yield col, row
+
+
+def intersects(a, b):
+    return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+
+def reserve(bounds, occupied):
+    for cell in cells(bounds):
+        occupied[cell].append(bounds)
+
+
 def place_label(x: float, y: float, label: str, occupied: dict) -> tuple[float, float]:
     # Estimate Helvetica 7pt width conservatively; long labels span cells.
     width = max(8, len(label) * 4.5)
-    for offset in range(0, 1000):
-        candidate_y = y + (0 if offset == 0 else ((offset + 1) // 2) * 9 * (1 if offset % 2 else -1))
-        first = floor((x - width / 2) / CELL_WIDTH)
-        last = floor((x + width / 2) / CELL_WIDTH)
-        row = floor(candidate_y / CELL_HEIGHT)
-        if all(not (abs(candidate_y - other_y) < 8 and
-                    abs(x - other_x) < (width + other_width) / 2 + 2)
-               for col in range(first, last + 1)
-               for adjacent in range(row - 1, row + 2)
-               for other_x, other_y, other_width in occupied[col, adjacent]):
-            for col in range(first, last + 1):
-                occupied[col, row].append((x, candidate_y, width))
+    for offset in range(0, 10000):
+        candidate_y = y + (0 if offset == 0 else ((offset + 1) // 2) * 10 * (1 if offset % 2 else -1))
+        bounds = (x - width / 2 - 1, candidate_y - 8,
+                  x + width / 2 + 1, candidate_y + 2)
+        if all(not intersects(bounds, other)
+               for cell in cells(bounds) for other in occupied[cell]):
+            reserve(bounds, occupied)
             return x, candidate_y
     raise ValueError(f"cannot place flow edge label without overlap: {label!r}")
 
@@ -48,10 +59,7 @@ def reserve_nodes(root: ET.Element, occupied: dict) -> None:
             raise ValueError("flow node is missing its outline coordinates")
         xs, ys = list(map(float, coords[::2])), list(map(float, coords[1::2]))
         left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
-        centre, width = (left + right) / 2, right - left
-        for col in range(floor(left / CELL_WIDTH), floor(right / CELL_WIDTH) + 1):
-            for row in range(floor(top / CELL_HEIGHT), floor(bottom / CELL_HEIGHT) + 1):
-                occupied[col, row].append((centre, (row + 0.5) * CELL_HEIGHT, width))
+        reserve((left, top, right, bottom), occupied)
 
 
 def render_svg(diagram: str) -> str:
@@ -65,10 +73,12 @@ def render_svg(diagram: str) -> str:
     right, bottom = left + width, top + height
     graph = root.find(f"{{{SVG}}}g")
     transform = graph.get("transform", "") if graph is not None else ""
-    translate = re.search(r"translate\(([-+\d.eE]+)[ ,]+([-+\d.eE]+)\)", transform)
-    if translate is None:
+    supported = re.fullmatch(
+        r"(?:scale\(1(?:\.0+)?[ ,]+1(?:\.0+)?\)\s+rotate\(0(?:\.0+)?\)\s+)?"
+        r"translate\(([-+\d.eE]+)[ ,]+([-+\d.eE]+)\)", transform)
+    if supported is None:
         raise ValueError("flow SVG has an unsupported graph transform")
-    translate_x, translate_y = map(float, translate.groups())
+    translate_x, translate_y = map(float, supported.groups())
     for group in root.iter(f"{{{SVG}}}g"):
         if group.get("class") != "edge":
             continue
