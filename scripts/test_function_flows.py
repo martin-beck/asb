@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from generate_function_flows import Function, render
 from collections import defaultdict
-from render_function_flow import cells, intersects, place_label, render_svg, reserve
+from render_function_flow import cells, intersects, label_width, place_label, render_svg, reserve
 
 
 class FlowLayoutTests(unittest.TestCase):
@@ -82,7 +82,7 @@ class FlowLayoutTests(unittest.TestCase):
             for group in (group for group in groups if group.get("class") == "edge"):
                 text = group.find(ns + "text")
                 x, y = float(text.get("x")), float(text.get("y"))
-                half = max(8, len(text.text) * 4.5) / 2
+                half = label_width(text.text) / 2
                 bounds = (x - half, y - 8, x + half, y + 2)
                 self.assertFalse(any(intersects(bounds, other)
                                      for cell in cells(bounds) for other in occupied[cell]),
@@ -125,6 +125,12 @@ class FlowLayoutTests(unittest.TestCase):
         reserve((0, 0, 100, 37), occupied)
         self.assertEqual(place_label(50, 43, "label", occupied), (50, 53))
 
+    def test_wide_glyphs_use_full_em_for_collision_and_viewbox(self):
+        occupied = defaultdict(list)
+        self.assertEqual(label_width("WWWWWWWW"), 56)
+        reserve((25, -5, 40, 5), occupied)
+        self.assertNotEqual(place_label(0, 0, "WWWWWWWW", occupied), (0, 0))
+
     def test_rejects_nontrivial_graphviz_transform(self):
         svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 5 5">'
                '<g transform="scale(2 2) rotate(0) translate(0 0)"/></svg>')
@@ -158,7 +164,7 @@ class FlowLayoutTests(unittest.TestCase):
             text = group.find("{http://www.w3.org/2000/svg}text")
             x, y = float(text.get("x")) + dx, float(text.get("y")) + dy
             local_ys.append(float(text.get("y")))
-            half_width = max(8, len(text.text) * 4.5) / 2
+            half_width = label_width(text.text) / 2
             self.assertGreaterEqual(x - half_width, left)
             self.assertLessEqual(x + half_width, left + width)
             self.assertGreaterEqual(y - 8, top)
@@ -191,7 +197,7 @@ class FlowLayoutTests(unittest.TestCase):
         groups = list(root.iter(ns + "g"))
         text = next(group.find(ns + "text") for group in groups if group.get("class") == "edge")
         x, y = float(text.get("x")), float(text.get("y"))
-        half_width = max(8, len(text.text) * 4.5) / 2
+        half_width = label_width(text.text) / 2
         for node in (group for group in groups if group.get("class") == "node"):
             shape = node.find(ns + "path")
             coords = re.findall(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)", shape.get("d"))

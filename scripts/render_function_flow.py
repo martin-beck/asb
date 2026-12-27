@@ -15,6 +15,13 @@ ET.register_namespace("xlink", XLINK)
 COORDINATE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 CELL_WIDTH = 256
 CELL_HEIGHT = 10
+GLYPH_WIDTH = 7
+
+
+def label_width(label: str) -> float:
+    # Graphviz's Helvetica substitute can make W almost a full em wide.
+    # Reserve one em per character for the 7pt labels.
+    return max(8, len(label) * GLYPH_WIDTH)
 
 
 def cells(bounds: tuple[float, float, float, float]):
@@ -34,8 +41,7 @@ def reserve(bounds, occupied):
 
 
 def place_label(x: float, y: float, label: str, occupied: dict) -> tuple[float, float]:
-    # Estimate Helvetica 7pt width conservatively; long labels span cells.
-    width = max(8, len(label) * 4.5)
+    width = label_width(label)
     for offset in range(0, 10000):
         candidate_y = y + (0 if offset == 0 else ((offset + 1) // 2) * 10 * (1 if offset % 2 else -1))
         bounds = (x - width / 2 - 1, candidate_y - 8,
@@ -91,7 +97,7 @@ def render_svg(diagram: str) -> str:
         # A point on the edge, without Graphviz's quadratic label solver.
         point = (len(coords) // 4) * 2
         x, y = place_label(float(coords[point]), float(coords[point + 1]), label, occupied)
-        half_width = max(8, len(label) * 4.5) / 2
+        half_width = label_width(label) / 2
         left, right = min(left, x + translate_x - half_width), max(right, x + translate_x + half_width)
         top, bottom = min(top, y + translate_y - 8), max(bottom, y + translate_y + 2)
         text = ET.SubElement(group, f"{{{SVG}}}text", {
