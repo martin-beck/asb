@@ -1,6 +1,6 @@
 //! Conservative associations for already validated, same-clock observations.
 //!
-//! This module is not connected to collectors or reports. Callers must verify
+//! Callers must verify
 //! provenance, task generations, capture completeness and scope membership;
 //! structural checks here do not establish any of those facts. Neither an
 //! association nor a supervisor apply observation establishes causality.
@@ -530,6 +530,78 @@ impl Classifier {
             }
             Scope::Unknown => unreachable!("unknown scope was rejected"),
         }
+    }
+}
+
+/// A bounded aggregate of same-clock temporal observations. This deliberately
+/// does not assign operations or infer ownership from a process tree.
+pub(crate) struct SessionCounter {
+    windows: WindowIndex<TurnId>,
+    session_source: String,
+    counts: BTreeMap<TurnId, u64>,
+    observed: u64,
+    outside: u64,
+    boundary: u64,
+    ambiguous: u64,
+    invalid: u64,
+}
+
+impl SessionCounter {
+    pub(crate) fn new(
+        boundaries: &super::turns::Boundaries,
+        sessions: &super::turns::SessionTimeline,
+    ) -> Result<Self, String> {
+        boundaries.validate(Some(boundaries.total_turns))?;
+        let windows = sessions.temporal_windows(boundaries)?;
+        if windows.len() > MAX_WINDOWS {
+            return Err("session turn windows exceed the observation bound".into());
+        }
+        Ok(Self {
+            session_source: sessions.temporal_source().to_owned(),
+            windows: WindowIndex::new(
+                windows
+                    .into_iter()
+                    .map(|turn| (turn.interval, turn.id))
+                    .collect(),
+            ),
+            counts: BTreeMap::new(),
+            observed: 0,
+            outside: 0,
+            boundary: 0,
+            ambiguous: 0,
+            invalid: 0,
+        })
+    }
+
+    pub(crate) fn observe(&mut self, start: Option<u64>, end: Option<u64>) {
+        self.observed += 1;
+        let Some((start, end)) = start.zip(end).filter(|(start, end)| start < end) else {
+            self.invalid += 1;
+            return;
+        };
+        match self.windows.classify(Interval { start, end }) {
+            Association::Associated(turn) => *self.counts.entry(turn).or_default() += 1,
+            Association::Unattributed(Unattributed::NoWindow) => self.outside += 1,
+            Association::Unattributed(Unattributed::Boundary) => self.boundary += 1,
+            Association::Unattributed(Unattributed::OverlappingWindows) => self.ambiguous += 1,
+            Association::Unattributed(_) => self.invalid += 1,
+        }
+    }
+
+    pub(crate) fn document(&self, collector: &str) -> serde_json::Value {
+        let counts: Vec<_> = self.counts.iter().map(|(turn, count)| {
+            serde_json::json!({"session":turn.session,"turn":turn.turn,"events":count})
+        }).collect();
+        serde_json::json!({
+            "schema_version":1,"collector":collector,"status":"temporal-observation",
+            "scope":"captured hook intervals; temporal overlap is not causal ownership",
+            "quality":"capture and lifecycle completeness are not established; consult collector evidence",
+            "window_scope":"unique only among completed observed session windows; missing sessions remain unknown",
+            "session_source":self.session_source,
+            "observed":self.observed,"by_session_turn":counts,
+            "outside_observed_windows":self.outside,"boundary":self.boundary,
+            "overlapping_windows":self.ambiguous,"invalid_clock_or_interval":self.invalid,
+        })
     }
 }
 
