@@ -51,6 +51,42 @@ pub(crate) fn await_stream_admission(
 
 pub(crate) struct StreamPermit;
 
+static ACTIVE_AGENT_SUMMARY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct AgentSummaryPermit;
+
+impl AgentSummaryPermit {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_AGENT_SUMMARY
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for AgentSummaryPermit {
+    fn drop(&mut self) {
+        ACTIVE_AGENT_SUMMARY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn summarize_agent_bounded(
+    job: Box<dyn FnOnce() -> Result<serde_json::Value, String> + Send>,
+    deadline: std::time::Instant,
+) -> Result<serde_json::Value, String> {
+    let permit = AgentSummaryPermit::try_acquire().ok_or("optional agent summary busy")?;
+    wait_bounded(deadline, move || {
+        let _permit = permit;
+        job()
+    })?
+}
+
 impl StreamPermit {
     pub(crate) fn try_acquire() -> Option<Self> {
         ACTIVE_STREAMS
@@ -387,6 +423,35 @@ mod tests {
         assert!(result.is_err());
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
         release.send(()).unwrap();
+    }
+
+    #[test]
+    fn stalled_agent_read_is_bounded_and_holds_its_reservation() {
+        if std::env::var_os("ASB_TEST_STALLED_AGENT_SUMMARY").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::supervisor_stream::tests::stalled_agent_read_is_bounded_and_holds_its_reservation"])
+                .env("ASB_TEST_STALLED_AGENT_SUMMARY", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        let result = summarize_agent_bounded(
+            Box::new(move || {
+                blocked.recv().unwrap();
+                Ok(serde_json::json!({"status":"late"}))
+            }),
+            start + std::time::Duration::from_millis(50),
+        );
+        assert!(result.is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(AgentSummaryPermit::try_acquire().is_none());
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while AgentSummaryPermit::try_acquire().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     fn fixture() -> (Boundaries, SessionTimeline, serde_json::Value) {

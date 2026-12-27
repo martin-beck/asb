@@ -778,15 +778,15 @@ pub(crate) trait CollectorAdapter: Sync {
     fn turn_observations_are_aggregated(&self) -> bool {
         false
     }
-    /// Optional session-aware temporal summary; never changes turn ownership.
-    fn publish_session_temporal_observations(
+    /// Prepare optional read-only session analysis without publishing files.
+    fn session_temporal_job(
         &self,
         _: &mut crate::measurements::Session,
         _: &crate::measurements::turns::Boundaries,
         _: Option<&crate::measurements::turns::SessionTimeline>,
         _: &str,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<Option<Box<dyn FnOnce() -> Result<serde_json::Value, String> + Send>>, String> {
+        Ok(None)
     }
     /// Optional collector-owned streaming event publication for large captures.
     fn publish_streamed_turn_events(

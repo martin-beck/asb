@@ -430,6 +430,35 @@ mod tests {
     }
 
     #[test]
+    fn embedded_agent_summary_supersedes_stale_standalone_without_timeline_files() {
+        let current = serde_json::json!({"schema_version":1,"collector":"apparmor",
+            "status":"temporal-observation","publication":"current","observed":0,
+            "by_session_turn":[],"outside_observed_windows":0,"boundary":0,
+            "overlapping_windows":0,"invalid_clock_or_interval":0});
+        let mut documents = BTreeMap::from([
+            (
+                "apparmor-session-temporal".into(),
+                serde_json::json!({"status":"old"}),
+            ),
+            (
+                "landlock-session-temporal".into(),
+                serde_json::json!({"status":"old"}),
+            ),
+        ]);
+        validate_session_temporal_publication(
+            &mut documents,
+            Some(&serde_json::json!({
+                "agent_temporal_observations":{"apparmor":current}
+            })),
+        );
+        assert_eq!(documents["apparmor-session-temporal"], current);
+        assert_eq!(
+            documents["landlock-session-temporal"]["status"],
+            "unavailable"
+        );
+    }
+
+    #[test]
     fn optional_session_temporal_evidence_never_blocks_historical_comparison() {
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-optional-session-")
@@ -2297,6 +2326,25 @@ fn validate_session_temporal_publication(
     documents: &mut BTreeMap<String, Value>,
     run: Option<&Value>,
 ) {
+    let embedded = run
+        .and_then(|run| run.get("agent_temporal_observations"))
+        .and_then(Value::as_object);
+    if embedded.is_some() || run.is_some_and(|run| run["agent_temporal_schema"] == 1) {
+        for collector in ["apparmor", "landlock"] {
+            let name = format!("{collector}-session-temporal");
+            documents.remove(&name);
+            if let Some(value) = embedded.and_then(|items| items.get(collector)) {
+                documents.insert(name, value.clone());
+            } else {
+                documents.insert(
+                    name,
+                    serde_json::json!({"schema_version":1,
+                    "collector":collector,"status":"unavailable"}),
+                );
+            }
+        }
+        return;
+    }
     let publication = documents
         .get("turn-measurements")
         .and_then(|value| value.get("session_temporal_publication"))

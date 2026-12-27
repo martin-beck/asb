@@ -2005,18 +2005,11 @@ mod tests {
             state.capture = Some(capture);
             state.capture_summary = Some(summary);
         }
-        super::super::CORE_ADAPTER
-            .publish_session_temporal_observations(
-                &mut session,
-                &boundaries,
-                Some(&sessions),
-                "first",
-            )
+        let job = super::super::CORE_ADAPTER
+            .session_temporal_job(&mut session, &boundaries, Some(&sessions), "first")
+            .unwrap()
             .unwrap();
-        let output: Value = serde_json::from_slice(
-            &std::fs::read(root.join("landlock-session-temporal.json")).unwrap(),
-        )
-        .unwrap();
+        let output = job().unwrap();
         assert_eq!(output["observed"], 1);
         assert_eq!(
             output["by_session_turn"],
@@ -2028,21 +2021,12 @@ mod tests {
             .state::<super::super::CoreState>()
             .borrow_mut()
             .capture_summary = None;
-        assert!(
-            super::super::CORE_ADAPTER
-                .publish_session_temporal_observations(
-                    &mut session,
-                    &boundaries,
-                    Some(&sessions),
-                    "second"
-                )
-                .is_err()
-        );
-        let retained: Value = serde_json::from_slice(
-            &std::fs::read(root.join("landlock-session-temporal.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(retained["publication"], "first");
+        let job = super::super::CORE_ADAPTER
+            .session_temporal_job(&mut session, &boundaries, Some(&sessions), "second")
+            .unwrap()
+            .unwrap();
+        assert!(job().is_err());
+        assert!(!root.join("landlock-session-temporal.json").exists());
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
     }

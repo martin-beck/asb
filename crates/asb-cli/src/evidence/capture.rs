@@ -153,6 +153,14 @@ impl Capture {
     /// resolving its pathname again.
     pub(crate) fn retain_stopped(&self) -> Result<Self, String> {
         self.verify_stopped()?;
+        self.duplicate_stopped()
+    }
+    /// Duplicate the admitted handle without filesystem I/O; the worker must
+    /// verify the stopped boundary before and after consuming it.
+    pub(crate) fn duplicate_stopped(&self) -> Result<Self, String> {
+        if self.stopped.is_none() {
+            return Err("raw capture has not reached its stopped boundary".into());
+        }
         Ok(Self {
             path: self.path.clone(),
             file: self.file.try_clone().map_err(|error| error.to_string())?,
