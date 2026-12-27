@@ -129,10 +129,15 @@ Incomplete frames, unavailable clocks, and failed settlement produce no
 temporal summary. The descriptor has a 16 MiB per-stream cap and one stream
 reservation per ASB process; contention makes optional summaries unavailable
 instead of delaying the run. This is not a global budget across ASB processes.
-Exceeding the descriptor cap makes this optional summary unavailable. Optional
-aggregation has a two-second wait limit; a worker that outlives that limit
-retains its reservation and cannot publish a late result. Summaries are embedded
-in the committed run record, subject to its size limit, rather than separately
+Exceeding a section's descriptor budget makes that collector unavailable; the
+other section remains independently usable when it fits. The producer's
+two-second deadline covers admission, both capture decodes, stream sealing and
+transfer, and can make both summaries unavailable even below the byte cap.
+No throughput or high-concurrency coverage is implied without qualification.
+Optional aggregation has a separate two-second wait limit; a worker that
+outlives that limit retains its reservation and cannot publish a late result.
+Summaries are embedded in the committed run record, subject to its size limit,
+rather than separately
 rewriting an earlier run's evidence. A temporal match is not causal ownership and
 the live attachment does not establish capture completeness.
 

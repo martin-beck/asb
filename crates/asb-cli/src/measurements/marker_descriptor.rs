@@ -150,6 +150,96 @@ pub(crate) fn sealed_stream_until(
     })
 }
 
+/// Build independently rollbackable sections in one bounded immutable stream.
+pub(crate) fn sealed_section_stream_until(
+    limit: usize,
+    deadline: std::time::Instant,
+    build: impl FnOnce(&mut SectionWriter<'_>) -> Result<(), String>,
+) -> Result<std::fs::File, String> {
+    let name = std::ffi::CString::new("asb-supervisor-stream").unwrap();
+    let fd =
+        unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    build(&mut SectionWriter {
+        file: &mut file,
+        written: 0,
+        limit,
+        capacity: limit,
+        deadline,
+    })?;
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) struct SectionWriter<'a> {
+    file: &'a mut std::fs::File,
+    written: usize,
+    limit: usize,
+    capacity: usize,
+    deadline: std::time::Instant,
+}
+
+impl SectionWriter<'_> {
+    pub(crate) fn position(&self) -> usize {
+        self.written
+    }
+
+    pub(crate) fn rollback(&mut self, position: usize) -> Result<(), String> {
+        use std::io::Seek;
+        if position > self.written {
+            return Err("invalid supervisor stream rollback".into());
+        }
+        self.file
+            .set_len(position as u64)
+            .map_err(|e| e.to_string())?;
+        self.file
+            .seek(io::SeekFrom::Start(position as u64))
+            .map_err(|e| e.to_string())?;
+        self.written = position;
+        Ok(())
+    }
+
+    pub(crate) fn set_limit(&mut self, limit: usize) -> Result<(), String> {
+        if limit < self.written || limit > self.capacity {
+            return Err("supervisor section budget exhausted".into());
+        }
+        self.limit = limit;
+        Ok(())
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
+impl io::Write for SectionWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if std::time::Instant::now() >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "supervisor stream budget expired",
+            ));
+        }
+        if bytes.len() > self.limit.saturating_sub(self.written) {
+            return Err(io::Error::other("supervisor spool exceeds its bound"));
+        }
+        let count = self.file.write(bytes)?;
+        self.written += count;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 pub(crate) fn send_snapshot_until(
     socket: BorrowedFd<'_>,
     descriptor: BorrowedFd<'_>,

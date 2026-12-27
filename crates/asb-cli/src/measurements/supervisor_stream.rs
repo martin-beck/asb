@@ -167,6 +167,29 @@ pub(crate) fn collector_unavailable(output: &mut dyn Write, collector: u8) -> Re
     write(output, &[4, collector])
 }
 
+pub(crate) fn section(
+    output: &mut marker_descriptor::SectionWriter<'_>,
+    collector: u8,
+    build: impl FnOnce(&mut marker_descriptor::SectionWriter<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let checkpoint = output.position();
+    let capacity = output.capacity();
+    output.set_limit(capacity)?;
+    let reserve = if collector == 0 { 3 } else { 1 };
+    let result = capacity
+        .checked_sub(reserve)
+        .ok_or_else(|| "supervisor section budget exhausted".to_owned())
+        .and_then(|limit| output.set_limit(limit))
+        .and_then(|()| build(output));
+    if result.is_err() {
+        output.rollback(checkpoint)?;
+        output.set_limit(capacity)?;
+        collector_unavailable(output, collector)?;
+    }
+    output.set_limit(capacity)?;
+    Ok(())
+}
+
 fn read_u64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().expect("fixed field"))
 }
@@ -531,6 +554,187 @@ mod tests {
             .unwrap();
             assert!(summarize(&stream, target, &boundaries, &sessions, &execution).is_err());
         }
+    }
+
+    #[test]
+    fn failed_collector_section_rolls_back_every_partial_frame_offset() {
+        let (boundaries, sessions, execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let item = SupervisorHookObservation {
+            sequence: 1,
+            pid: 42,
+            tid: 42,
+            generation: 1,
+            leader_generation: 1,
+            hook_id: 7,
+            entry_ns: 11,
+            exit_ns: 12,
+        };
+        for offset in 0..52 {
+            let stream = marker_descriptor::sealed_section_stream_until(
+                256,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                |output| {
+                    header(output, target)?;
+                    section(output, 0, |output| {
+                        output
+                            .write_all(&vec![1; offset])
+                            .map_err(|e| e.to_string())?;
+                        Err("injected partial write".into())
+                    })?;
+                    section(output, 1, |output| {
+                        event(output, 1, &item)?;
+                        collector_end(
+                            output,
+                            1,
+                            &serde_json::json!({"hook_totals":{"observed":1},
+                            "hook_quality":"unqualified-live-attach"}),
+                        )
+                    })?;
+                    end(output)
+                },
+            )
+            .unwrap();
+            let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+            assert_eq!(result[0]["status"], "unavailable", "offset {offset}");
+            assert_eq!(result[1]["observed"], 1, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn overflowing_first_collector_leaves_room_for_second_collector() {
+        let (boundaries, sessions, execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let item = SupervisorHookObservation {
+            sequence: 1,
+            pid: 42,
+            tid: 42,
+            generation: 1,
+            leader_generation: 1,
+            hook_id: 7,
+            entry_ns: 11,
+            exit_ns: 12,
+        };
+        for capacity in 86..=138 {
+            let stream = marker_descriptor::sealed_section_stream_until(
+                capacity,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                |output| {
+                    header(output, target)?;
+                    section(output, 0, |output| {
+                        for _ in 0..10 {
+                            event(output, 0, &item)?;
+                        }
+                        Ok(())
+                    })?;
+                    section(output, 1, |output| {
+                        event(output, 1, &item)?;
+                        collector_end(
+                            output,
+                            1,
+                            &serde_json::json!({"hook_totals":{"observed":1},
+                            "hook_quality":"unqualified-live-attach"}),
+                        )
+                    })?;
+                    end(output)
+                },
+            )
+            .unwrap();
+            let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+            assert_eq!(result[0]["status"], "unavailable", "capacity {capacity}");
+            assert_eq!(result[1]["observed"], 1, "capacity {capacity}");
+        }
+    }
+
+    #[test]
+    fn full_first_section_can_leave_only_second_unavailable_marker() {
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let stream = marker_descriptor::sealed_section_stream_until(
+            34,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            |output| {
+                header(output, target)?;
+                section(output, 0, |output| {
+                    collector_end(
+                        output,
+                        0,
+                        &serde_json::json!({"hook_totals":{"observed":0},
+                        "hook_quality":"unqualified-live-attach"}),
+                    )
+                })?;
+                section(output, 1, |output| {
+                    collector_end(
+                        output,
+                        1,
+                        &serde_json::json!({"hook_totals":{"observed":0},
+                        "hook_quality":"unqualified-live-attach"}),
+                    )
+                })?;
+                end(output)
+            },
+        )
+        .unwrap();
+        let (boundaries, sessions, execution) = fixture();
+        let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+        assert_eq!(result[0]["observed"], 0);
+        assert_eq!(result[1]["status"], "unavailable");
+    }
+
+    #[test]
+    fn near_capacity_valid_first_section_survives_second_failure() {
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let item = SupervisorHookObservation {
+            sequence: 1,
+            pid: 42,
+            tid: 42,
+            generation: 1,
+            leader_generation: 1,
+            hook_id: 7,
+            entry_ns: 11,
+            exit_ns: 12,
+        };
+        let stream = marker_descriptor::sealed_section_stream_until(
+            86,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            |output| {
+                header(output, target)?;
+                section(output, 0, |output| {
+                    event(output, 0, &item)?;
+                    collector_end(
+                        output,
+                        0,
+                        &serde_json::json!({"hook_totals":{"observed":1},
+                        "hook_quality":"unqualified-live-attach"}),
+                    )
+                })?;
+                section(output, 1, |output| {
+                    collector_end(
+                        output,
+                        1,
+                        &serde_json::json!({"hook_totals":{"observed":0},
+                        "hook_quality":"unqualified-live-attach"}),
+                    )
+                })?;
+                end(output)
+            },
+        )
+        .unwrap();
+        let (boundaries, sessions, execution) = fixture();
+        let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+        assert_eq!(result[0]["observed"], 1);
+        assert_eq!(result[1]["status"], "unavailable");
     }
 
     #[test]

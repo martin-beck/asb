@@ -1902,7 +1902,7 @@ fn attach(
                     stream_deadline,
                 )
                 .and_then(|()| {
-                    crate::measurements::marker_descriptor::sealed_stream_until(
+                    crate::measurements::marker_descriptor::sealed_section_stream_until(
                         crate::measurements::supervisor_stream::MAX_BYTES,
                         stream_deadline,
                         |output| session.supervisor_timed_stream(identities[index], output),

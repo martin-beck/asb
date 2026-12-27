@@ -2298,11 +2298,12 @@ impl Session {
     pub(crate) fn supervisor_timed_stream(
         &mut self,
         target: ProcessIdentity,
-        output: &mut dyn std::io::Write,
+        output: &mut marker_descriptor::SectionWriter<'_>,
     ) -> Result<(), String> {
         supervisor_stream::header(output, target)?;
+        let capacity = output.capacity();
         for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
-            let result = (|| -> Result<(), String> {
+            supervisor_stream::section(output, index as u8, |output| {
                 let mut matching = self
                     .stopped_collectors
                     .iter_mut()
@@ -2340,11 +2341,9 @@ impl Session {
                 capture.verify_stopped()?;
                 supervisor_stream::collector_end(output, index as u8, &totals)?;
                 Ok(())
-            })();
-            if result.is_err() {
-                supervisor_stream::collector_unavailable(output, index as u8)?;
-            }
+            })?;
         }
+        output.set_limit(capacity)?;
         supervisor_stream::end(output)
     }
 

@@ -269,6 +269,7 @@ impl SupervisorCollector {
         // The small receipt remains useful even when spool admission fails.
         let mut received = None;
         let mut stream = None;
+        let mut admitted = false;
         // The producer waits for admission before constructing its memfd.
         let mut permit = self
             .marker_input
@@ -283,7 +284,7 @@ impl SupervisorCollector {
                     Ok(value) => {
                         received = value;
                         if received.is_some() {
-                            let admitted = permit.is_some()
+                            admitted = permit.is_some()
                                 && self.marker_input.as_ref().is_some_and(|channel| {
                                     channel.set_nonblocking(true).is_ok()
                                         && (&*channel).write_all(b"S").is_ok()
@@ -374,7 +375,7 @@ impl SupervisorCollector {
                 }
                 Err(_) => {
                     self.observation = received;
-                    if let Some(permit) = permit.take() {
+                    if let Some(permit) = permit.take().filter(|_| admitted) {
                         crate::measurements::supervisor_stream::retain_unconfirmed(permit);
                     }
                     if let Some(stream) = stream.take() {
@@ -388,7 +389,7 @@ impl SupervisorCollector {
                     let _ = self.gate.request_cancel();
                     // A blocked producer may still hold its memfd after the
                     // deadline. Do not reissue its budget in this process.
-                    if let Some(permit) = permit.take() {
+                    if let Some(permit) = permit.take().filter(|_| admitted) {
                         crate::measurements::supervisor_stream::retain_unconfirmed(permit);
                     }
                     if let Some(stream) = stream.take() {
@@ -3544,6 +3545,44 @@ mod tests {
             stalled.settle(std::time::Instant::now() + std::time::Duration::from_millis(100)),
             "unavailable-settlement-timeout"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_supervisor_pre_admission_stall_releases_permit() {
+        if std::env::var_os("ASB_TEST_PRE_ADMISSION_STALL_CHILD").is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "workloads::remote::tests::managed_supervisor_pre_admission_stall_releases_permit",
+                ])
+                .env("ASB_TEST_PRE_ADMISSION_STALL_CHILD", "1")
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "supervisor fixture failed: {status}");
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("supervisor fixture did not exit");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let mut stalled =
+            supervisor_fixture("import sys,time; sys.stdin.buffer.read(); time.sleep(60)");
+        let (receiver, _sender) = std::os::unix::net::UnixStream::pair().unwrap();
+        stalled.marker_input = Some(receiver);
+        assert_eq!(
+            stalled.settle(std::time::Instant::now() + std::time::Duration::from_millis(100)),
+            "unavailable-settlement-timeout"
+        );
+        assert!(stalled.observation.is_none());
+        assert!(crate::measurements::supervisor_stream::StreamPermit::try_acquire().is_some());
     }
 
     #[cfg(target_os = "linux")]
