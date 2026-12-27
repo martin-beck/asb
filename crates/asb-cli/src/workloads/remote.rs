@@ -2737,6 +2737,10 @@ impl Session {
             self.supervisor_observation.take(),
             context.measurements.as_deref_mut(),
         ) {
+            let mut observation = observation;
+            if observation.get("schema_version").is_some() {
+                observation["controller_attempt"] = json!(self.invocation.identity.attempt_id);
+            }
             session.supervisor_observation = Some(observation);
         }
         if result.is_err() && self.preparation_active {

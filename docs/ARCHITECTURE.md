@@ -117,14 +117,18 @@ pairs identify synchronous supervisor apply calls, not the original agent tool
 execution or its causal effects.
 
 The comparison report can additionally show an explicitly partial summary of
-bounded supervisor hook observations and marker intervals. Because the
-available replay identity does not establish correspondence to the marker
-attempt, no hook observation is assigned to a semantic turn. Loss, unavailable
-binding, boundary-crossing and overlapping observations remain separately
-counted as unassigned. Marker and hook quality and collector settlement are
-reported separately. This does not establish causality, cover agent tool
-execution or account for events that were not captured. Marker-only receipts
-cannot provide hook counts and are shown as unavailable, not as zero.
+bounded supervisor hook observations and marker intervals. For a settled
+native replay, a controller-recorded attempt identifier can be compared with
+the run and marker attempt, and an agent-observed ordinal and snapshot sequence
+can be matched to a semantic turn. These matches are observational and
+unverified; they do not satisfy the independent witness required by the
+experimental qualified join above. The versioned operation-document binding
+must match the current run's controller attempt; historical or stale identity
+documents without a matching binding remain unassigned. Loss, unavailable binding, failed applies,
+boundary-crossing and overlapping observations remain unassigned. Marker and
+hook quality and collector settlement are reported separately. This does not
+establish causality, cover agent tool execution or account for events that were
+not captured. Marker-only receipts are unavailable, not zero.
 
 Snapshot replay offers an opt-in bounded application witness for an embedding
 caller. It records before and after the synchronous snapshot apply operation,
