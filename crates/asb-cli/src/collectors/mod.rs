@@ -146,13 +146,24 @@ pub(crate) fn lsm_config_observation_for_failure(
     if result.is_ok() {
         return None;
     }
-    lsm_config_observation(running_kernel_config().as_deref().map(Path::new), symbol)
+    kernel_config_observation_from_paths(&running_kernel_configs(), symbol)
 }
 
+fn kernel_config_observation_from_paths(paths: &[String], symbol: &str) -> Option<String> {
+    paths
+        .iter()
+        .find_map(|path| kernel_config_observation(Path::new(path), symbol, path.ends_with(".gz")))
+}
+
+#[cfg(test)]
 fn lsm_config_observation(path: Option<&Path>, symbol: &str) -> Option<String> {
+    let path = path?;
+    kernel_config_observation(path, symbol, path == Path::new("/proc/config.gz"))
+}
+
+fn kernel_config_observation(path: &Path, symbol: &str, compressed: bool) -> Option<String> {
     use std::io::Read;
     const LIMIT: u64 = 4 * 1024 * 1024;
-    let path = path?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -165,7 +176,19 @@ fn lsm_config_observation(path: Option<&Path>, symbol: &str) -> Option<String> {
         return None;
     }
     let mut config = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut config).ok()?;
+    if compressed {
+        let mut input = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut input).ok()?;
+        if input.len() as u64 > LIMIT {
+            return None;
+        }
+        flate2::read::MultiGzDecoder::new(input.as_slice())
+            .take(LIMIT + 1)
+            .read_to_end(&mut config)
+            .ok()?;
+    } else {
+        file.take(LIMIT + 1).read_to_end(&mut config).ok()?;
+    }
     if config.len() as u64 > LIMIT {
         return None;
     }
@@ -247,10 +270,10 @@ pub(crate) fn scoped_privilege_advice(
 }
 
 pub(crate) fn lsm_inspection_advice() -> Vec<StandaloneAdvice> {
-    lsm_inspection_advice_for(running_kernel_config())
+    lsm_inspection_advice_for(running_kernel_configs())
 }
 
-fn lsm_inspection_advice_for(config: Option<String>) -> Vec<StandaloneAdvice> {
+fn lsm_inspection_advice_for(configs: Vec<String>) -> Vec<StandaloneAdvice> {
     let mut advice = vec![
         StandaloneAdvice {
             description: "Inspect the active LSM list (securityfs must be mounted).",
@@ -265,10 +288,14 @@ fn lsm_inspection_advice_for(config: Option<String>) -> Vec<StandaloneAdvice> {
             persistent: false,
         },
     ];
-    if let Some(path) = config {
+    for path in configs {
+        let command = kernel_config_inspection_command(
+            &path,
+            "^#? ?CONFIG_(SECURITY_APPARMOR|SECURITY_LANDLOCK|LSM)(=| is not set$)",
+        );
         advice.push(StandaloneAdvice {
             description: "Inspect enabled or explicitly disabled LSM options; an absent option is unknown, not necessarily disabled.",
-            command: vec!["grep".into(), "-E".into(), "^#? ?CONFIG_(SECURITY_APPARMOR|SECURITY_LANDLOCK|LSM)(=| is not set$)".into(), path],
+            command,
             requires_privilege: false,
             persistent: false,
         });
@@ -277,25 +304,22 @@ fn lsm_inspection_advice_for(config: Option<String>) -> Vec<StandaloneAdvice> {
 }
 
 pub(crate) fn btf_inspection_advice() -> Vec<StandaloneAdvice> {
-    btf_inspection_advice_for(running_kernel_config())
+    btf_inspection_advice_for(running_kernel_configs())
 }
 
-fn btf_inspection_advice_for(config: Option<String>) -> Vec<StandaloneAdvice> {
+fn btf_inspection_advice_for(configs: Vec<String>) -> Vec<StandaloneAdvice> {
     let mut advice = vec![StandaloneAdvice {
         description: "Inspect the running kernel's BTF file (sysfs must be mounted).",
         command: vec!["ls".into(), "-l".into(), "/sys/kernel/btf/vmlinux".into()],
         requires_privilege: false,
         persistent: false,
     }];
-    if let Some(path) = config {
+    for path in configs {
+        let command =
+            kernel_config_inspection_command(&path, "^#? ?CONFIG_DEBUG_INFO_BTF(=| is not set$)");
         advice.push(StandaloneAdvice {
             description: "Inspect enabled or explicitly disabled BTF configuration; an absent option is unknown, not necessarily disabled.",
-            command: vec![
-                "grep".into(),
-                "-E".into(),
-                "^#? ?CONFIG_DEBUG_INFO_BTF(=| is not set$)".into(),
-                path,
-            ],
+            command,
             requires_privilege: false,
             persistent: false,
         });
@@ -303,7 +327,32 @@ fn btf_inspection_advice_for(config: Option<String>) -> Vec<StandaloneAdvice> {
     advice
 }
 
-fn running_kernel_config() -> Option<String> {
+fn kernel_config_inspection_command(path: &str, pattern: &str) -> Vec<String> {
+    vec![
+        if path == "/proc/config.gz" {
+            "zgrep"
+        } else {
+            "grep"
+        }
+        .into(),
+        "-E".into(),
+        pattern.into(),
+        path.into(),
+    ]
+}
+
+fn running_kernel_configs() -> Vec<String> {
+    let mut configs = Vec::new();
+    if Path::new("/proc/config.gz").is_file() {
+        configs.push("/proc/config.gz".into());
+    }
+    if let Some(path) = boot_kernel_config() {
+        configs.push(path);
+    }
+    configs
+}
+
+fn boot_kernel_config() -> Option<String> {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
     let release = release.trim();
     if release.is_empty()
@@ -1409,6 +1458,112 @@ mod tests {
     }
 
     #[test]
+    fn compressed_kernel_config_is_bounded_and_qualified() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("config.gz");
+        let gzip = |bytes: &[u8]| {
+            let mut writer =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            writer.write_all(bytes).unwrap();
+            std::fs::write(&path, writer.finish().unwrap()).unwrap();
+        };
+        gzip(b"# CONFIG_SECURITY_LANDLOCK is not set\n");
+        let observation =
+            kernel_config_observation(&path, "CONFIG_SECURITY_LANDLOCK", true).unwrap();
+        assert!(observation.contains("explicitly reports"));
+        assert!(observation.contains("not independently verified"));
+        let first = std::fs::read(&path).unwrap();
+        gzip(b"CONFIG_SECURITY_LANDLOCK=y\n");
+        let mut members = first.clone();
+        members.extend(std::fs::read(&path).unwrap());
+        std::fs::write(&path, &members).unwrap();
+        assert!(
+            kernel_config_observation(&path, "CONFIG_SECURITY_LANDLOCK", true)
+                .unwrap()
+                .contains("does not give one unambiguous")
+        );
+        let mut invalid = first.clone();
+        invalid.extend(b"invalid trailing data");
+        std::fs::write(&path, invalid).unwrap();
+        assert!(kernel_config_observation(&path, "CONFIG_SECURITY_LANDLOCK", true).is_none());
+        gzip(&vec![b'x'; 4 * 1024 * 1024 + 1]);
+        let mut oversized_members = first;
+        oversized_members.extend(std::fs::read(&path).unwrap());
+        std::fs::write(&path, oversized_members).unwrap();
+        assert!(kernel_config_observation(&path, "CONFIG_SECURITY_LANDLOCK", true).is_none());
+        std::fs::write(&path, b"not gzip").unwrap();
+        assert!(kernel_config_observation(&path, "CONFIG_SECURITY_LANDLOCK", true).is_none());
+        let boot = root.join("config-boot");
+        std::fs::write(&boot, "CONFIG_SECURITY_LANDLOCK=y\n").unwrap();
+        let paths = vec![
+            path.to_string_lossy().into_owned(),
+            boot.to_string_lossy().into_owned(),
+        ];
+        let fallback =
+            kernel_config_observation_from_paths(&paths, "CONFIG_SECURITY_LANDLOCK").unwrap();
+        assert!(fallback.contains("CONFIG_SECURITY_LANDLOCK=y"));
+        assert!(fallback.contains("not independently verified"));
+        std::fs::write(&path, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+        assert!(
+            kernel_config_observation_from_paths(&paths, "CONFIG_SECURITY_LANDLOCK")
+                .unwrap()
+                .contains("CONFIG_SECURITY_LANDLOCK=y")
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            kernel_config_observation_from_paths(&paths, "CONFIG_SECURITY_LANDLOCK")
+                .unwrap()
+                .contains("CONFIG_SECURITY_LANDLOCK=y")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compressed_kernel_config_enforces_input_limit_before_decoding() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("config.gz");
+        let limit = 4 * 1024 * 1024;
+        let mut writer =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        writer.write_all(b"CONFIG_SECURITY_LANDLOCK=y\n").unwrap();
+        let member = writer.finish().unwrap();
+        let encode = |length| {
+            let mut input = member.clone();
+            // Pad with bounded gzip header names so each member remains valid.
+            while length - input.len() >= member.len() {
+                input.extend_from_slice(&member);
+            }
+            let remainder = length - input.len();
+            if remainder > 0 {
+                let offset = input.len() - member.len();
+                input[offset + 3] |= 8;
+                input.splice(
+                    offset + 10..offset + 10,
+                    std::iter::repeat_n(b'a', remainder - 1).chain([0]),
+                );
+            }
+            assert_eq!(input.len(), length);
+            input
+        };
+        std::fs::write(&path, encode(limit)).unwrap();
+        assert!(
+            kernel_config_observation(&path, "CONFIG_SECURITY_LANDLOCK", true)
+                .unwrap()
+                .contains("does not give one unambiguous")
+        );
+        std::fs::write(&path, encode(limit + 1)).unwrap();
+        assert!(kernel_config_observation(&path, "CONFIG_SECURITY_LANDLOCK", true).is_none());
+        let boundary = encode(limit + member.len());
+        std::fs::write(&path, boundary).unwrap();
+        assert!(kernel_config_observation(&path, "CONFIG_SECURITY_LANDLOCK", true).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn config_inspection_commands_show_disabled_options_without_mutation() {
         let root = std::env::temp_dir().join(crate::tools::runtime::unique_id());
         std::fs::create_dir(&root).unwrap();
@@ -1416,11 +1571,11 @@ mod tests {
         std::fs::write(&config, "# CONFIG_SECURITY_APPARMOR is not set\nCONFIG_SECURITY_LANDLOCK=y\n# CONFIG_DEBUG_INFO_BTF is not set\n").unwrap();
         for (advice, expected) in [
             (
-                lsm_inspection_advice_for(Some(config.to_string_lossy().into_owned())),
+                lsm_inspection_advice_for(vec![config.to_string_lossy().into_owned()]),
                 "# CONFIG_SECURITY_APPARMOR is not set",
             ),
             (
-                btf_inspection_advice_for(Some(config.to_string_lossy().into_owned())),
+                btf_inspection_advice_for(vec![config.to_string_lossy().into_owned()]),
                 "# CONFIG_DEBUG_INFO_BTF is not set",
             ),
         ] {
@@ -1440,8 +1595,8 @@ mod tests {
         )
         .unwrap();
         for advice in [
-            lsm_inspection_advice_for(Some(config.to_string_lossy().into_owned())),
-            btf_inspection_advice_for(Some(config.to_string_lossy().into_owned())),
+            lsm_inspection_advice_for(vec![config.to_string_lossy().into_owned()]),
+            btf_inspection_advice_for(vec![config.to_string_lossy().into_owned()]),
         ] {
             let command = &advice.last().unwrap().command;
             let output = std::process::Command::new(&command[0])
@@ -1452,6 +1607,20 @@ mod tests {
             assert!(output.stdout.is_empty());
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn proc_config_inspection_commands_use_zgrep() {
+        for advice in [
+            lsm_inspection_advice_for(vec!["/proc/config.gz".into()]),
+            btf_inspection_advice_for(vec!["/proc/config.gz".into()]),
+        ] {
+            let advice = advice.last().unwrap();
+            assert_eq!(advice.command[0], "zgrep");
+            assert_eq!(advice.command.last().unwrap(), "/proc/config.gz");
+            assert!(!advice.requires_privilege);
+            assert!(!advice.persistent);
+        }
     }
 
     #[test]
