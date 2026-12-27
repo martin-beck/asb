@@ -3726,6 +3726,118 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn failed_supervisor_retains_stream_permit_until_descendant_quiesces() {
+        use std::os::fd::OwnedFd;
+        use std::process::Stdio;
+
+        if std::env::var_os("ASB_TEST_FAILED_SUPERVISOR_CHILD").is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "workloads::remote::tests::failed_supervisor_retains_stream_permit_until_descendant_quiesces"])
+                .env("ASB_TEST_FAILED_SUPERVISOR_CHILD", "1")
+                .spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(25);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "supervisor fixture failed: {status}");
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("supervisor fixture timed out");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("asb");
+        let (parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let target = crate::measurements::ProcessIdentity::read(std::process::id()).unwrap();
+        let receipt = serde_json::json!({"schema_version":1,"scope":"live-attach-unqualified",
+            "target":target,"collectors":{"apparmor":{"status":"unavailable"},"landlock":{"status":"unavailable"}}});
+        let script = format!(
+            r#"import array,fcntl,os,signal,socket,time
+s=socket.socket(fileno=0)
+def getbyte():
+ while True:
+  try: return s.recv(1)
+  except BlockingIOError: time.sleep(0.005)
+def send(data):
+ fd=os.memfd_create('fixture',os.MFD_ALLOW_SEALING)
+ os.write(fd,data)
+ fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
+ ro=os.open('/proc/self/fd/'+str(fd),os.O_RDONLY)
+ s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
+ return fd
+send({payload:?}.encode())
+assert getbyte()==b'S'
+fd=send(b'stream')
+r,w=os.pipe()
+if os.fork()==0:
+ os.close(r)
+ signal.signal(signal.SIGTERM,signal.SIG_IGN)
+ os.write(w,b'R')
+ os.close(w)
+ os.write(1,b'R')
+ time.sleep(20)
+ os._exit(0)
+os.close(w)
+assert os.read(r,1)==b'R'
+os._exit(1)
+"#,
+            payload = receipt.to_string()
+        );
+        let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/python3");
+        launch.arg("-u").arg("-c").arg(script);
+        let (mut command, route) = launch.native(Some(&binary));
+        command
+            .stdin(Stdio::from(OwnedFd::from(child)))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut gate = crate::process_gate::Admission::with_workload_controller(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        let mut ready = gate.take_stdout().unwrap();
+        gate.resume().unwrap();
+        let mut collector = supervisor_fixture("import sys; sys.stdin.buffer.read()");
+        let _ = collector.settle(Instant::now() + Duration::from_secs(8));
+        collector.gate = gate;
+        collector.input = None;
+        collector.marker_input = Some(parent);
+        collector.observation = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let status = collector.settle(Instant::now() + Duration::from_secs(12));
+            tx.send(status).unwrap();
+        });
+        use std::io::Read;
+        let mut byte = [0u8; 1];
+        ready.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'R']);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "guardian exited before descendant cleanup"
+        );
+        assert!(crate::measurements::supervisor_stream::StreamPermit::try_acquire().is_none());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(12)).unwrap(),
+            "unavailable-service-failed"
+        );
+        worker.join().unwrap();
+        assert!(crate::measurements::supervisor_stream::StreamPermit::try_acquire().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn missing_supervisor_stream_is_published_as_unavailable() {
         for (status, reason) in [
             (None, None),
