@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from generate_function_flows import Function, render
 from collections import defaultdict
-from render_function_flow import cells, intersects, label_width, place_label, render_svg, reserve
+from render_function_flow import cells, intersects, label_width, place_label, point_on_path, render_svg, reserve
 
 
 class FlowLayoutTests(unittest.TestCase):
@@ -82,6 +82,15 @@ class FlowLayoutTests(unittest.TestCase):
             for group in (group for group in groups if group.get("class") == "edge"):
                 text = group.find(ns + "text")
                 x, y = float(text.get("x")), float(text.get("y"))
+                path = group.find(".//" + ns + "path")
+                anchor_x, anchor_y = point_on_path(path.get("d"))
+                leader = group.find(ns + "line")
+                if (x, y) != (anchor_x, anchor_y):
+                    self.assertIsNotNone(leader)
+                    self.assertEqual((float(leader.get("x1")), float(leader.get("y1"))),
+                                     (anchor_x, anchor_y))
+                    self.assertEqual((float(leader.get("x2")), float(leader.get("y2"))),
+                                     (x, y - 3))
                 half = label_width(text.text) / 2
                 bounds = (x - half, y - 8, x + half, y + 2)
                 self.assertFalse(any(intersects(bounds, other)
@@ -131,6 +140,11 @@ class FlowLayoutTests(unittest.TestCase):
         reserve((25, -5, 40, 5), occupied)
         self.assertNotEqual(place_label(0, 0, "WWWWWWWW", occupied), (0, 0))
 
+    def test_connector_anchor_is_a_bezier_endpoint(self):
+        self.assertEqual(point_on_path("M0,0C1,2 3,4 5,6 7,8 9,10 11,12"), (5, 6))
+        with self.assertRaisesRegex(ValueError, "unsupported path"):
+            point_on_path("M0,0 L1,1")
+
     def test_rejects_nontrivial_graphviz_transform(self):
         svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 5 5">'
                '<g transform="scale(2 2) rotate(0) translate(0 0)"/></svg>')
@@ -176,7 +190,7 @@ class FlowLayoutTests(unittest.TestCase):
         svg = ('<svg xmlns="http://www.w3.org/2000/svg" '
                'xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 5 5">'
                '<g transform="translate(0 0)"><g class="edge">'
-               '<a xlink:title="calls a_long_name()"><path d="M0,0 L1,1"/></a>'
+               '<a xlink:title="calls a_long_name()"><path d="M0,0 C0,0 1,1 1,1"/></a>'
                '</g></g></svg>')
         with patch("render_function_flow.subprocess.run") as run:
             run.return_value.stdout = svg

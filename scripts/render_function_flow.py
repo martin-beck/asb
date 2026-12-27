@@ -68,6 +68,27 @@ def reserve_nodes(root: ET.Element, occupied: dict) -> None:
         reserve((left, top, right, bottom), occupied)
 
 
+def point_on_path(path: str) -> tuple[float, float]:
+    # Graphviz emits an SVG move followed by cubic Bezier segments. A curve
+    # endpoint is on the rendered edge; a control point need not be.
+    tokens = re.findall(r"[A-Za-z]|[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?", path)
+    if len(tokens) < 3 or tokens[0] != "M":
+        raise ValueError("flow edge has an unsupported path")
+    try:
+        start = (float(tokens[1]), float(tokens[2]))
+        if len(tokens) == 3:
+            return start
+        if tokens[3] != "C" or (len(tokens) - 4) % 6:
+            raise ValueError("flow edge has an unsupported path")
+        values = list(map(float, tokens[4:]))
+        if not values:
+            raise ValueError("flow edge has an unsupported path")
+        segment = (len(values) // 6 - 1) // 2
+        return values[segment * 6 + 4], values[segment * 6 + 5]
+    except (ValueError, IndexError) as error:
+        raise ValueError("flow edge has an unsupported path") from error
+
+
 def render_svg(diagram: str) -> str:
     result = subprocess.run(["dot", "-Tsvg"], input=diagram, text=True,
                             capture_output=True, check=True)
@@ -91,15 +112,19 @@ def render_svg(diagram: str) -> str:
         link = group.find(f".//{{{SVG}}}a")
         path = group.find(f".//{{{SVG}}}path")
         label = link.get(f"{{{XLINK}}}title") if link is not None else None
-        coords = COORDINATE.findall(path.get("d", "")) if path is not None else []
-        if label is None or len(coords) < 4 or len(coords) % 2:
+        if label is None or path is None:
             raise ValueError("flow edge is missing its label or path coordinates")
-        # A point on the edge, without Graphviz's quadratic label solver.
-        point = (len(coords) // 4) * 2
-        x, y = place_label(float(coords[point]), float(coords[point + 1]), label, occupied)
+        anchor_x, anchor_y = point_on_path(path.get("d", ""))
+        x, y = place_label(anchor_x, anchor_y, label, occupied)
         half_width = label_width(label) / 2
         left, right = min(left, x + translate_x - half_width), max(right, x + translate_x + half_width)
         top, bottom = min(top, y + translate_y - 8), max(bottom, y + translate_y + 2)
+        if (x, y) != (anchor_x, anchor_y):
+            ET.SubElement(group, f"{{{SVG}}}line", {
+                "class": "edge-label-leader", "x1": str(anchor_x), "y1": str(anchor_y),
+                "x2": str(x), "y2": str(y - 3), "stroke": "#475569",
+                "stroke-width": "0.5", "stroke-dasharray": "2,2", "pointer-events": "none",
+            })
         text = ET.SubElement(group, f"{{{SVG}}}text", {
             "text-anchor": "middle", "x": str(x), "y": str(y),
             "font-family": "Helvetica", "font-size": "7.00",
