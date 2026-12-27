@@ -1527,8 +1527,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let path = root.join("config.gz");
         let limit = 4 * 1024 * 1024;
-        let mut writer =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         writer.write_all(b"CONFIG_SECURITY_LANDLOCK=y\n").unwrap();
         let member = writer.finish().unwrap();
         let encode = |length| {
