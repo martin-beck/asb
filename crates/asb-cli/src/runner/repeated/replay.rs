@@ -756,7 +756,7 @@ pub(super) fn disclose_incomplete<'a>(
         .map_err(|error| Error::Io(error.to_string()))?;
         writeln!(output).map_err(crate::io_error)?;
     } else if !ids.is_empty() {
-        writeln!(output, "Warning: selected track(s) {} are incomplete; strict matching and full consumption are still required.", ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")).map_err(crate::io_error)?;
+        writeln!(output, "Warning: selected track(s) {} are marked incomplete; strict matching and full consumption are still required.", ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")).map_err(crate::io_error)?;
     }
     let unknown: Vec<_> = inputs
         .iter()

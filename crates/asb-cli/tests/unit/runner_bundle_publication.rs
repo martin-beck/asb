@@ -422,25 +422,38 @@ fn check(
     ] {
         assert_eq!(measured[key], shown[key], "measurement {key}");
     }
-    let summary = read(&batch.join("measurements/summary.json"));
-    for key in [
-        "task",
-        "execution",
-        "recording",
-        "benchmark_outcome",
-        "token_usage",
-        "execution_plan_fingerprint",
-        "execution_cohort",
-    ] {
-        assert_eq!(summary["runs"][0][key], shown[key], "summary {key}");
-    }
+    let summary_path = batch.join("measurements/summary.json");
+    let summary = if case.contains("run-short") {
+        assert!(
+            !summary_path.exists(),
+            "uncommitted runs cannot enter the summary"
+        );
+        None
+    } else {
+        let summary = read(&summary_path);
+        for key in [
+            "task",
+            "execution",
+            "recording",
+            "benchmark_outcome",
+            "token_usage",
+            "execution_plan_fingerprint",
+            "execution_cohort",
+        ] {
+            assert_eq!(summary["runs"][0][key], shown[key], "summary {key}");
+        }
+        Some(summary)
+    };
     // Validated tape usage remains authoritative even though the independent
     // frozen trajectory contains 34 tokens and stdout claims 999.
     let tokens = 5;
     assert_eq!(shown["token_usage"]["total_tokens"], tokens);
     if case.contains("artifact-") {
         assert_eq!(shown["agent"], "mini-swe");
-        for record in [shown, &measured, &summary["runs"][0]] {
+        for record in [shown, &measured]
+            .into_iter()
+            .chain(summary.as_ref().map(|value| &value["runs"][0]))
+        {
             assert_eq!(record["steps"], 4);
             assert!(
                 record["token_usage"]["source"]

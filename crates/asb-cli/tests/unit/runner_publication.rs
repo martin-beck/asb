@@ -164,8 +164,8 @@ pub(super) fn check(
         }
         assert!(root.join("measurements/capture-sibling.json").is_file());
     }
-    // A failed run.json must not skip summary, components or lifecycle; a failed
-    // log must not skip any measurement. No Drop rewrite retries publication.
+    // Components and lifecycle survive a failed run publication, but an
+    // aggregate cannot advertise a run whose required record did not commit.
     for file in ["components.json", "lifecycle.json"] {
         let path = root.join("measurements").join(file);
         let _: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -204,7 +204,12 @@ pub(super) fn check(
             "primary outcome must precede publication: {error}"
         );
     }
-    if !case.contains("malformed") {
+    if case.contains("run-short") {
+        assert!(
+            !summary_path.exists(),
+            "uncommitted runs cannot enter the summary"
+        );
+    } else if !case.contains("malformed") {
         let aggregate: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
         let aggregate = &aggregate["runs"][0];
