@@ -392,6 +392,22 @@ observations provide no association. A future join must independently verify
 the supervisor witness, task generation, capture completeness, and operation
 boundaries before attributing any collector event.
 
+The opt-in `crates/asb-cli/tests/fixtures/landlock/fallback_cleanup_kvm.c`
+fixture requires a disposable Linux tracing guest and a production Landlock
+CO-RE object built from that guest kernel BTF. It seeds task-exit cleanup with
+selected hook IDs, including namespace-copy ID 38 at depths 1 and 8, and
+expects all seeded entries to be removed and counted as unmatched. From the
+repository root, pass the guest-built object as `BPF_OBJECT`:
+
+```sh
+cc -O2 -Wall -Wextra -Werror crates/asb-cli/tests/fixtures/landlock/fallback_cleanup_kvm.c -lbpf -lelf -lz -o /tmp/asb-landlock-cleanup-test
+sudo /tmp/asb-landlock-cleanup-test "$BPF_OBJECT"
+```
+
+The fixture attaches the exit tracepoint only; it does not qualify the other
+probes or establish that a normal namespace-copy callback remains in flight at
+task exit. An unpatched object is expected to leave ID 38 pending and fail.
+
 The separate opt-in `epoch_pair_probe.bpf.c` and `epoch_pair_test.c` fixture
 attaches one real Landlock `hook_file_open` entry/exit pair in a disposable
 guest. It observes same-generation and unknown-generation real calls, uses a
