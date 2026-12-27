@@ -3350,6 +3350,17 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         let capture = root.join("capture");
         std::fs::create_dir(&capture).unwrap();
+        // The window below is a synthetic fixture interval, not an agent turn.
+        let report = root.join("report-fixture");
+        let measurements = report.join("sweep-results/000-one/measurements");
+        std::fs::create_dir_all(&measurements).unwrap();
+        let mut session =
+            crate::measurements::Session::start_with_collectors(&measurements, &[], None).unwrap();
+        session.mark_isolated_post_resume();
+        session
+            .event(crate::collectors::LifecycleEvent::AgentExecuteBegin)
+            .unwrap();
+        let turn_start = crate::measurements::monotonic_ns().unwrap();
         let owner = std::sync::Arc::new(
             crate::output_lock::OutputLock::acquire_retained(
                 &capture.join(".owner.lock"),
@@ -3385,6 +3396,10 @@ mod tests {
             super::EventKind::of(&completed),
             Some(super::EventKind::Completed)
         );
+        let turn_end = crate::measurements::monotonic_ns().unwrap();
+        session
+            .event(crate::collectors::LifecycleEvent::AgentExecuteEnd)
+            .unwrap();
         let settlement_started = Instant::now();
         assert_eq!(
             collector.settle(settlement_started + Duration::from_secs(30)),
@@ -3415,6 +3430,75 @@ mod tests {
             assert!(!events.is_empty());
             assert!(events.iter().all(|event| event.get("path").is_none()));
         }
+        let clock = crate::measurements::turns::current_monotonic_clock_evidence().unwrap();
+        let boundaries = crate::measurements::turns::Boundaries {
+            schema_version: 1,
+            clock: "CLOCK_MONOTONIC".into(),
+            clock_domain: crate::measurements::turns::clock_domain().unwrap(),
+            kernel_monotonic_offset_seconds: Some(clock.offset_seconds),
+            kernel_monotonic_offset_nanos: Some(clock.offset_nanos),
+            kernel_monotonic_boot_domain: Some(clock.boot_domain),
+            edge_attribution_envelope: None,
+            completed: true,
+            turn_end_events: 1,
+            total_turns: 1,
+            turns: vec![crate::measurements::turns::Turn {
+                index: 1,
+                start_ns: turn_start,
+                end_ns: turn_end,
+                tool_calls: None,
+            }],
+        };
+        {
+            let state = session.state::<crate::measurements::turns::State>();
+            let mut state = state.borrow_mut();
+            state.sessions = Some(crate::measurements::turns::SessionTimeline::pi_root(
+                &boundaries,
+            ));
+            state.boundaries = Some(boundaries);
+        }
+        session.supervisor_stream = Some(collector.stream.take().expect("sealed stream handoff"));
+        session.supervisor_stream_target = Some(collector.target);
+        let mut measurement = crate::measurements::publication_tests::fixture_measurement();
+        measurement.agent = "pi";
+        measurement.workload = "bug-fix";
+        measurement.steps = Some(1);
+        measurement.replica_index = None;
+        session
+            .finish(measurement)
+            .expect("publish synthetic measurement");
+        let run: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(measurements.join("run.json")).unwrap()).unwrap();
+        for name in ["apparmor", "landlock"] {
+            let summary = &run["supervisor_temporal_observations"][name];
+            assert_eq!(summary["status"], "temporal-observation");
+            assert!(summary["observed"].as_u64().unwrap() > 0);
+            assert_eq!(summary["capture_quality"]["live_attach"], true);
+            assert_eq!(summary["capture_quality"]["reader_drained"], false);
+            assert!(summary["by_session_turn"].as_array().unwrap().iter().any(
+                |turn| turn["session"] == 1
+                    && turn["turn"] == 1
+                    && turn["events"].as_u64().is_some_and(|count| count > 0)
+            ));
+        }
+        std::fs::write(
+            report.join("one.toml"),
+            "agent='pi'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        std::fs::write(report.join("sweep.toml"), "configs=['one.toml']\n").unwrap();
+        crate::compare::run(report.join("sweep.toml").to_str().unwrap(), &mut Vec::new())
+            .expect("generate synthetic fixture report");
+        let html = std::fs::read_to_string(
+            report.join("results/sweep-comparison/landlock-analysis-report.html"),
+        )
+        .unwrap();
+        for label in ["AppArmor supervisor", "Landlock supervisor"] {
+            assert!(html.contains(&format!(
+                "{label} observed session timing (recorded, unverified)"
+            )));
+        }
+        assert!(html.contains("do not establish causal ownership"));
         controller.finish(Duration::from_secs(15)).unwrap();
 
         let pid = event["pid"].as_u64().unwrap();
