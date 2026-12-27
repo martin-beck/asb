@@ -9,8 +9,12 @@ SHA-256 digest before summaries are published. The disk spool is not sealed;
 matching passes detect changes between those reads but do not authenticate the
 content or prove that it was immutable. Unconfirmed producer cleanup retains
 the reservation, and disk estimates include the spool for opted-in snapshot
-replays. Temporal associations remain noncausal and live-attach coverage is
-unqualified.
+replays. The first collector may use at most half the remaining spool payload;
+the second may use its half plus unused space. An oversized section becomes
+unavailable in full, rather than silently truncated. Settlement and summary
+deadlines can also make large captures unavailable; the 2 GiB limit is a
+storage ceiling, not a processing guarantee. Temporal associations remain
+noncausal and live-attach coverage is unqualified.
 
 For a native ARM64 SWE-bench recording, an existing local source build can be
 selected explicitly with `ASB_SWEBENCH_RETAINED_SOURCE_RECEIPT` set to the

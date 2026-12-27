@@ -165,7 +165,8 @@ pub(crate) fn sealed_section_stream_until(
     if fd < 0 {
         return Err(io::Error::last_os_error().to_string());
     }
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut file = std::io::BufWriter::with_capacity(256 * 1024, file);
     build(&mut SectionWriter {
         file: &mut file,
         written: 0,
@@ -173,6 +174,9 @@ pub(crate) fn sealed_section_stream_until(
         capacity: limit,
         deadline,
     })?;
+    use std::io::Write;
+    file.flush().map_err(|error| error.to_string())?;
+    let file = file.into_inner().map_err(|error| error.to_string())?;
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
         return Err(io::Error::last_os_error().to_string());
@@ -206,7 +210,7 @@ pub(crate) fn disk_section_stream_until(
             io::Error::last_os_error()
         ));
     }
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
     // Reserve the maximum admitted spool before writing any events, so an
     // optional handoff cannot consume space promised to another collector.
     let result = unsafe {
@@ -223,6 +227,7 @@ pub(crate) fn disk_section_stream_until(
             io::Error::last_os_error()
         ));
     }
+    let mut file = std::io::BufWriter::with_capacity(256 * 1024, file);
     build(&mut SectionWriter {
         file: &mut file,
         written: 0,
@@ -230,6 +235,9 @@ pub(crate) fn disk_section_stream_until(
         capacity: limit,
         deadline,
     })?;
+    use std::io::Write;
+    file.flush().map_err(|error| error.to_string())?;
+    let file = file.into_inner().map_err(|error| error.to_string())?;
     // Release unused preallocated blocks without changing the written bytes.
     let length = file.metadata().map_err(|error| error.to_string())?.len();
     file.set_len(length).map_err(|error| error.to_string())?;
@@ -263,7 +271,7 @@ pub(crate) fn validate_disk_stream(descriptor: BorrowedFd<'_>, limit: i64) -> io
 }
 
 pub(crate) struct SectionWriter<'a> {
-    file: &'a mut std::fs::File,
+    file: &'a mut std::io::BufWriter<std::fs::File>,
     written: usize,
     limit: usize,
     capacity: usize,
@@ -281,10 +289,11 @@ impl SectionWriter<'_> {
             return Err("invalid supervisor stream rollback".into());
         }
         self.file
-            .set_len(position as u64)
+            .seek(io::SeekFrom::Start(position as u64))
             .map_err(|e| e.to_string())?;
         self.file
-            .seek(io::SeekFrom::Start(position as u64))
+            .get_ref()
+            .set_len(position as u64)
             .map_err(|e| e.to_string())?;
         self.written = position;
         Ok(())

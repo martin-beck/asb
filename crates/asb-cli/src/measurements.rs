@@ -1226,21 +1226,21 @@ impl SupervisorProjection {
                 capture.freeze()?;
                 let detail = match *name {
                     "apparmor" => collectors::adapters::apparmor::supervisor_marker_observations(
-                        capture.reader()?, target,
+                        std::io::BufReader::with_capacity(256 * 1024, capture.reader()?), target,
                     ),
                     "landlock" => collectors::adapters::landlock::implementation::supervisor_marker_observations(
-                        capture.reader()?, target,
+                        std::io::BufReader::with_capacity(256 * 1024, capture.reader()?), target,
                     ),
                     _ => unreachable!(),
                 };
                 let totals = match *name {
                     "apparmor" => collectors::adapters::apparmor::supervisor_hook_totals(
-                        capture.reader()?,
+                        std::io::BufReader::with_capacity(256 * 1024, capture.reader()?),
                         target,
                     )?,
                     "landlock" => {
                         collectors::adapters::landlock::implementation::supervisor_hook_totals(
-                            capture.reader()?,
+                            std::io::BufReader::with_capacity(256 * 1024, capture.reader()?),
                             target,
                         )?
                     }
@@ -1306,13 +1306,13 @@ impl SupervisorProjection {
                 };
                 let totals = match *name {
                     "apparmor" => collectors::adapters::apparmor::supervisor_mixed_stream(
-                        capture.reader()?,
+                        std::io::BufReader::with_capacity(256 * 1024, capture.reader()?),
                         target,
                         &mut emit,
                     )?,
                     "landlock" => {
                         collectors::adapters::landlock::implementation::supervisor_mixed_stream(
-                            capture.reader()?,
+                            std::io::BufReader::with_capacity(256 * 1024, capture.reader()?),
                             target,
                             &mut emit,
                         )?
