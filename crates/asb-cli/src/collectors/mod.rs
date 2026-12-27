@@ -953,6 +953,10 @@ pub(crate) trait CollectorAdapter: Sync {
     fn estimated_disk_mib(&self) -> u64 {
         128
     }
+    /// False only when an unselected adapter cannot produce any run output.
+    fn estimates_unselected_output(&self) -> bool {
+        true
+    }
     /// Explicit `all` still includes expensive or privileged opt-in adapters.
     fn default_enabled(&self) -> bool {
         true

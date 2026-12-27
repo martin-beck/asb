@@ -88,6 +88,11 @@ pub(crate) fn benchmark(
         |plan| {
             plan.collectors
                 .iter()
+                .filter(|collector| {
+                    collector.selected
+                        || crate::collectors::adapter_for_selection(&collector.id)
+                            .is_none_or(|adapter| adapter.estimates_unselected_output())
+                })
                 .map(|collector| collector.id.as_str())
                 .collect()
         },
@@ -121,6 +126,12 @@ pub(crate) fn benchmark(
         .saturating_add(collector_mib)
         .saturating_add(mode_mib)
         .saturating_add(supervisor_capture_mib(mode));
+    #[cfg(target_os = "linux")]
+    let non_workspace_per_attempt = non_workspace_per_attempt.saturating_add(supervisor_spool_mib(
+        mode,
+        std::env::var_os("ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED").as_deref(),
+        std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER").as_deref(),
+    ));
     // A compact configuration retains the official grade, submission and
     // measurement evidence, but releases each successfully settled private
     // task workspace before the next repetition.  Its workspace reservation
@@ -147,6 +158,22 @@ pub(crate) fn benchmark(
         attempts,
         retained_mib,
         transient_mib,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn supervisor_spool_mib(
+    mode: Option<tape::Mode>,
+    isolated: Option<&std::ffi::OsStr>,
+    marker: Option<&std::ffi::OsStr>,
+) -> u64 {
+    if mode == Some(tape::Mode::Replay)
+        && isolated == Some(std::ffi::OsStr::new("1"))
+        && marker == Some(std::ffi::OsStr::new("1"))
+    {
+        (crate::measurements::supervisor_stream::MAX_DISK_BYTES / (1024 * 1024)) as u64
+    } else {
+        0
     }
 }
 
@@ -370,6 +397,26 @@ pub(crate) fn available_mib(_path: &Path) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn optional_supervisor_spool_is_estimated_only_for_opted_in_replay() {
+        use std::ffi::OsStr;
+        let one = Some(OsStr::new("1"));
+        assert_eq!(
+            super::supervisor_spool_mib(Some(crate::tape::Mode::Replay), one, one),
+            2048
+        );
+        assert_eq!(
+            super::supervisor_spool_mib(Some(crate::tape::Mode::Replay), one, None),
+            0
+        );
+        assert_eq!(super::supervisor_spool_mib(None, one, one), 0);
+        assert_eq!(
+            super::supervisor_spool_mib(Some(crate::tape::Mode::Replay), one, one)
+                + super::supervisor_estimate_for(Some(crate::tape::Mode::Replay), true, true, 4096,),
+            6144
+        );
+    }
     use super::*;
 
     #[cfg(target_os = "linux")]
@@ -443,6 +490,33 @@ mod tests {
         let with = benchmark(&with_apparmor, None, 1, Some(tape::Mode::Replay));
         let without = benchmark(&without, None, 1, Some(tape::Mode::Replay));
         assert!(with.required_mib - without.required_mib >= collector_mib("apparmor"));
+    }
+
+    #[test]
+    fn resolved_estimate_omits_only_inactive_selection_gated_collectors() {
+        let config: BenchmarkConfig = toml::from_str(
+            "agent='opencode'\nprovider='openrouter'\nmodel='fixture'\nworkload='swe-bench'\nconcurrency=1\n[measurements]\nenabled=true\ndirectory='measurements'\ncollectors=['apparmor','landlock']\n",
+        )
+        .unwrap();
+        let plan = crate::planning::resolve(&config).unwrap();
+        let spe = plan.collectors.iter().find(|c| c.id == "arm-spe").unwrap();
+        let system = plan.collectors.iter().find(|c| c.id == "system").unwrap();
+        assert!(!spe.selected && !system.selected);
+        let without_spe = benchmark(&config, Some(&plan), 1, Some(tape::Mode::Replay));
+        let mut selected_spe = plan.clone();
+        selected_spe
+            .collectors
+            .iter_mut()
+            .find(|c| c.id == "arm-spe")
+            .unwrap()
+            .selected = true;
+        let with_spe = benchmark(&config, Some(&selected_spe), 1, Some(tape::Mode::Replay));
+        assert_eq!(with_spe.required_mib - without_spe.required_mib, 32);
+        let mut no_system = plan.clone();
+        no_system.collectors.retain(|c| c.id != "system");
+        let without_system = benchmark(&config, Some(&no_system), 1, Some(tape::Mode::Replay));
+        assert_eq!(without_spe.required_mib - without_system.required_mib, 32);
+        assert!(without_spe.required_mib > 80_618);
     }
 
     #[test]

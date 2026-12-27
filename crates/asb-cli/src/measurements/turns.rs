@@ -2329,6 +2329,7 @@ pub(crate) fn publish(
                     replay_observation.as_ref(),
                     &semantic_operations,
                 );
+                let summary_budget = stream.summary_budget();
                 super::supervisor_stream::summarize_bounded(
                     stream,
                     target,
@@ -2336,7 +2337,7 @@ pub(crate) fn publish(
                     sessions.clone(),
                     execution,
                     binding,
-                    std::time::Instant::now() + super::supervisor_stream::SUMMARY_BUDGET,
+                    std::time::Instant::now() + summary_budget,
                 )
             });
         session.supervisor_temporal_observations = Some(result.unwrap_or_else(|_| {

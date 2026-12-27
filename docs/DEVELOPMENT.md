@@ -1,5 +1,21 @@
 # Development
 
+Optional supervisor turn observations use an anonymous project-filesystem
+spool, bounded to 2 GiB and preallocated before use. Filesystems without
+anonymous temporary files or preallocation leave this optional observation
+unavailable; replay and the original captures remain available. The private
+descriptor is read twice and each complete pass must have the same size and
+SHA-256 digest before summaries are published. The disk spool is not sealed;
+matching passes detect changes between those reads but do not authenticate the
+content or prove that it was immutable. Unconfirmed producer cleanup retains
+the reservation, and disk estimates include the spool for opted-in snapshot
+replays. The first collector may use at most half the remaining spool payload;
+the second may use its half plus unused space. An oversized section becomes
+unavailable in full, rather than silently truncated. Settlement and summary
+deadlines can also make large captures unavailable; the 2 GiB limit is a
+storage ceiling, not a processing guarantee. Temporal associations remain
+noncausal and live-attach coverage is unqualified.
+
 For a native ARM64 SWE-bench recording, an existing local source build can be
 selected explicitly with `ASB_SWEBENCH_RETAINED_SOURCE_RECEIPT` set to the
 absolute path of its `source-image.json`. ASB verifies the pinned task source,
@@ -46,9 +62,10 @@ ASB checks the combined four-stream budget before optional attachment and
 reserves each stream. Exhaustion retains partial capture and makes the
 observer unavailable; it does not silently drop events. Replay disk estimates
 include this budget per attempt when the snapshot and marker opt-ins are set.
-The immutable supervisor handoff remains capped at 16 MiB, so a larger raw
-capture can still have an unavailable temporal summary. Increasing capture
-limits alone does not establish high-volume attribution or completeness.
+The separate disk handoff is capped at 2 GiB and reserves half its remaining
+payload for the second collector. A raw capture can still have an unavailable
+temporal summary if its section exceeds that limit or processing times out.
+Increasing capture limits alone does not establish attribution or completeness.
 
 Snapshot replay accepts an optional controller-supplied synchronous kernel
 marker observer at the actual apply boundary. The marker carries a nonzero
@@ -457,6 +474,29 @@ before child admission and timestamps that reservation before the map update;
 reservation or insertion failure remains fatal. The map lookup, comparison
 and delete are not atomic; same-tick reuse and exit/insert races are not
 proven impossible. These changes do not establish causal ownership.
+Their exit probes use the ordinary `sched:sched_process_exit` tracepoint and
+the current kernel task, rather than a `tp_btf` program: on the disposable
+arm64 Linux 7.3.8 PREEMPT guest, 100 synchronized 32-thread group exits
+produced 149 missed `tp_btf` callbacks and 149 residual admissions, while the
+ordinary tracepoint produced none. The ordinary tracepoint runs with kernel
+preemption disabled, unlike the observed BTF dispatch path. This observation
+does not prove losslessness on other kernels or under every workload. The
+helpers check the kernel's lifecycle-program `recursion_misses` counters at
+boundary acknowledgements and after detach, failing closed when the counter is
+nonzero or unavailable; other probe misses remain unaccounted. Existing wire
+formats and strict residual-admission checks are unchanged. Reinstall both
+project-local security helpers after updating ASB.
+The counter is part of the Linux 5.12 program-info UAPI; helpers use its stable
+layout instead of a distribution header-version test, and reject a short kernel
+response rather than treating an unsupported counter as zero.
+
+For a disposable supported host with both BPF helpers freshly rebuilt, run
+`sudo python3 crates/asb-cli/tests/fixtures/apparmor/dual_exit_group.py
+--apparmor-helper <helper> --apparmor-object <object>
+--landlock-helper <helper> --landlock-object <object> --output <new-directory>`.
+It runs both full helpers across 100 groups of 32 threads and verifies each
+fork's full-generation exit and the existing zero-loss receipts. It neither
+establishes coverage of all kernel hooks nor proves causal turn attribution.
 AppArmor also observes `sched_prepare_exec`, or falls back to a kprobe on
 `begin_new_exec` when that tracepoint is absent: an admitted non-leader that
 reaches the kernel's exec point of no return records a lifecycle gap before

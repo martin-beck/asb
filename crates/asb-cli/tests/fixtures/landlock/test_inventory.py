@@ -386,7 +386,8 @@ int main(void) {
     def test_core_settles_task_exit_and_reader_checks_residual_maps(self):
         program = CORE.read_text()
         reader = (CORE.parent / "landlock_core.c").read_text()
-        self.assertIn("release_task(task);", program)
+        self.assertIn('SEC("tracepoint/sched/sched_process_exit")', program)
+        self.assertIn("release_task((struct task_struct *)bpf_get_current_task_btf());", program)
         cleanup = program[program.index("static __always_inline void release_task"):]
         cleanup = cleanup[:cleanup.index('SEC("tp_btf/sched_process_fork")')]
         bound = re.search(r"for \(hook = 1; hook <= (\d+); hook\+\+\)", cleanup)
@@ -443,7 +444,7 @@ int main(void) {
     def test_core_ignores_execs_outside_the_admitted_process_tree(self):
         program = CORE.read_text()
         start = program.index('int BPF_PROG(landlock_admit_exec')
-        end = program.index('SEC("tp_btf/sched_process_exit")', start)
+        end = program.index('SEC("tracepoint/sched/sched_process_exit")', start)
         exec_hook = program[start:end]
         self.assertIn("if (!identity)\n        return 0;", exec_hook)
         self.assertIn("A leader exec preserves this task's pid and start-tick identity.", exec_hook)
