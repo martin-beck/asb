@@ -544,12 +544,10 @@ mod tests {
             serde_json::from_slice(&fs::read(root.join("turn-measurements.json")).unwrap())
                 .unwrap();
         assert_eq!(unchanged["session_temporal_publication"], first_token);
-        // Until the required run record commits, the old completed run remains
-        // an old result. A new run must never borrow its temporal summary.
-        assert_eq!(
-            load()["apparmor-session-temporal"]["status"],
-            "temporal-observation"
-        );
+        // The retry replaced root turns with an unavailable record, so the
+        // old summary no longer has matching timeline evidence, even before
+        // the new run record commits.
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
         fs::write(
             root.join("run.json"),
             serde_json::json!({"session_temporal_publication":second_token}).to_string(),
