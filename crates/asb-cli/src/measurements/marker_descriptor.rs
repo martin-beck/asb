@@ -77,6 +77,7 @@ pub(crate) fn sealed_snapshot(bytes: &[u8], limit: usize) -> io::Result<std::fs:
 }
 
 /// Build an immutable snapshot incrementally without buffering it in memory.
+#[cfg(test)]
 pub(crate) fn sealed_stream(
     limit: usize,
     build: impl FnOnce(&mut dyn io::Write) -> Result<(), String>,
@@ -122,6 +123,7 @@ pub(crate) fn sealed_stream(
 
 /// Bound construction as well as transport; a stalled filesystem operation may
 /// still be interrupted by the service guardian at the outer deadline.
+#[cfg(test)]
 pub(crate) fn sealed_stream_until(
     limit: usize,
     deadline: std::time::Instant,
