@@ -50,6 +50,26 @@ def drain_tail(stream, tail, errors, limit=8192):
         errors.append(error)
 
 
+def receive_observation(control, timeout):
+    control.settimeout(timeout)
+    data, ancillary, flags, _ = control.recvmsg(1, socket.CMSG_SPACE(array.array("i").itemsize))
+    if data != b"M" or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+        raise RuntimeError("invalid supervisor observation descriptor frame")
+    descriptors = array.array("i")
+    for level, kind, value in ancillary:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            descriptors.frombytes(value[:len(value) - len(value) % descriptors.itemsize])
+    if len(descriptors) != 1:
+        for descriptor in descriptors:
+            os.close(descriptor)
+        raise RuntimeError("invalid supervisor observation descriptor count")
+    with os.fdopen(descriptors[0], "rb") as source:
+        payload = source.read(1024 * 1024 + 1)
+    if len(payload) > 1024 * 1024:
+        raise RuntimeError("supervisor observation exceeds fixture bound")
+    return json.loads(payload)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--asb", type=Path, required=True)
@@ -135,7 +155,11 @@ sys.stdin.readline()
         child_pid = int(done[1])
         if child_pid == outsider_pid or outsider.poll() is not None:
             raise RuntimeError("unrelated process identity was not held live")
+        observation = None
         if control is not None:
+            control.sendall(b"X")
+            observation = receive_observation(control, 300)
+            control.sendall(b"N")  # Refuse the separate optional high-volume stream.
             control.close(); control = None
         else:
             collector.stdin.close()
@@ -148,31 +172,29 @@ sys.stdin.readline()
         if error_reader.is_alive() or drain_errors:
             raise RuntimeError("collector diagnostic drain did not complete successfully")
         root = args.output / f"pid-{target.pid}"
-        receipt = json.loads((root / "attach-session.json").read_text())
-        if receipt["stop_reason"] != "controller-stop" or receipt["settlement_status"] != "completed":
-            raise RuntimeError(f"collector settlement failed: {receipt}")
+        if observation is None or observation.get("scope") != "live-attach-unqualified":
+            raise RuntimeError("missing unqualified supervisor observation")
+        if (root / "attach-session.json").exists() or (args.output / "attach-summary.json").exists():
+            raise RuntimeError("internal supervisor capture published a standalone receipt")
         generations = []
         root_generations = []
         marker_pairs = []
         for name in ("apparmor", "landlock"):
             if (root / "measurements" / f"{name}.stdout").stat().st_size == 0:
                 raise RuntimeError(f"{name} raw capture is empty")
-            analysis = json.loads((root / "measurements" / f"{name}-analysis.json").read_text())
-            if analysis["captured_hook_events"] <= 0:
-                raise RuntimeError(f"{name} observed no hook events")
-            page_dir = root / "measurements" / ("apparmor-event-details" if name == "apparmor" else "landlock-hook-details")
-            events = [event for page in sorted(page_dir.glob("page-*.json"))
-                      for event in json.loads(page.read_text())["events"]]
-            if any(event["actor"]["pid"] == outsider_pid for event in events):
+            result = observation["collectors"][name]
+            if result.get("status") != "observed" or result.get("hook_quality") != "unqualified-live-attach":
+                raise RuntimeError(f"{name} observation unavailable or recorded loss: {result}")
+            events = result.get("events", [])
+            if any(event["pid"] == outsider_pid for event in events):
                 raise RuntimeError(f"{name} observed the unrelated process")
-            observed = {event["actor"]["process_start_boottime_ns"] for event in events
-                        if event["actor"]["pid"] == child_pid and
-                        event.get("hook", event.get("dispatcher")) == "file_open"}
+            file_open = 20 if name == "apparmor" else 1
+            observed = {event["leader_generation"] for event in events
+                        if event["pid"] == child_pid and event["hook_id"] == file_open}
             if len(observed) != 1 or None in observed or 0 in observed:
                 raise RuntimeError(f"{name} missing unique child generation: {observed}")
             generations.append(observed.pop())
-            parent = {event["actor"]["process_start_boottime_ns"] for event in events
-                      if event["actor"]["pid"] == target.pid}
+            parent = {event["leader_generation"] for event in events if event["pid"] == target.pid}
             if len(parent) != 1 or None in parent or 0 in parent:
                 raise RuntimeError(f"{name} missing unique parent generation: {parent}")
             root_generations.append(parent.pop())
@@ -200,9 +222,6 @@ sys.stdin.readline()
             raise RuntimeError("collectors observed different child generations")
         if root_generations[0] != root_generations[1]:
             raise RuntimeError("collectors observed different parent generations")
-        landlock = json.loads((root / "measurements" / "landlock-analysis.json").read_text())
-        if landlock["coverage"]["lifecycle_records"]["forks"] < 1:
-            raise RuntimeError("Landlock did not observe the post-readiness child")
         raw = (root / "measurements" / "landlock.stdout").read_bytes()
         offset, forks = 0, []
         while offset < len(raw):

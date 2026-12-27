@@ -10,6 +10,65 @@ use std::os::fd::AsFd;
 // memfd pages consume system memory. High-volume captures exceeding this
 // per-replica budget remain explicitly unavailable, never silently truncated.
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const APPARMOR_QUOTA_ENV: &str = "ASB_SUPERVISOR_APPARMOR_CAPTURE_MIB";
+pub(crate) const LANDLOCK_QUOTA_ENV: &str = "ASB_SUPERVISOR_LANDLOCK_CAPTURE_MIB";
+const DEFAULT_QUOTA_MIB: u64 = 1024;
+const MAX_QUOTA_MIB: u64 = 4096;
+
+fn parse_quota(name: &str, value: Option<&str>) -> Result<u64, String> {
+    let mib = match value {
+        None => DEFAULT_QUOTA_MIB,
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|_| format!("{name} must be an integer from 1 to {MAX_QUOTA_MIB} MiB"))?,
+    };
+    if !(1..=MAX_QUOTA_MIB).contains(&mib) {
+        return Err(format!(
+            "{name} must be an integer from 1 to {MAX_QUOTA_MIB} MiB"
+        ));
+    }
+    Ok(mib * 1024 * 1024)
+}
+
+pub(crate) fn capture_quota(name: &str) -> Result<u64, String> {
+    match std::env::var(name) {
+        Ok(value) => parse_quota(name, Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_quota(name, None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{name} must be a UTF-8 integer in MiB"))
+        }
+    }
+}
+
+pub(crate) fn capture_estimate_mib() -> u64 {
+    [APPARMOR_QUOTA_ENV, LANDLOCK_QUOTA_ENV]
+        .into_iter()
+        .map(|name| capture_quota(name).unwrap_or(MAX_QUOTA_MIB * 1024 * 1024))
+        .fold(0u64, |total, bytes| {
+            total.saturating_add(bytes.div_ceil(1024 * 1024).saturating_mul(2))
+        })
+}
+
+fn capture_space_check(apparmor: u64, landlock: u64, available: u64) -> Result<(), String> {
+    let required = apparmor
+        .saturating_add(landlock)
+        .saturating_mul(2)
+        .div_ceil(1024 * 1024);
+    if available < required {
+        return Err(format!(
+            "supervisor capture needs {required} MiB for four raw streams, but only {available} MiB is available; lower {APPARMOR_QUOTA_ENV} or {LANDLOCK_QUOTA_ENV}, or free space"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_capture_space(path: &std::path::Path) -> Result<(), String> {
+    let apparmor = capture_quota(APPARMOR_QUOTA_ENV)?;
+    let landlock = capture_quota(LANDLOCK_QUOTA_ENV)?;
+    let available = crate::disk_space::available_mib(path)
+        .ok_or("cannot check free space for supervisor capture")?;
+    capture_space_check(apparmor, landlock, available)
+}
 // The spool is capped at 16 MiB, but parsing it can take several seconds.
 // Bound optional work with headroom without delaying the benchmark indefinitely.
 pub(crate) const SUMMARY_BUDGET: std::time::Duration = std::time::Duration::from_secs(34);
@@ -862,6 +921,37 @@ pub(crate) fn wait_bounded<T: Send + 'static>(
 mod tests {
     use super::*;
     use crate::measurements::turns::{self, Turn};
+
+    #[test]
+    fn supervisor_capture_quotas_are_bounded_and_independent() {
+        assert_eq!(
+            parse_quota(APPARMOR_QUOTA_ENV, None).unwrap(),
+            1024 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_quota(LANDLOCK_QUOTA_ENV, Some("2048")).unwrap(),
+            2048 * 1024 * 1024
+        );
+        for value in ["0", "4097", "-1", "bad", ""] {
+            assert!(
+                parse_quota(APPARMOR_QUOTA_ENV, Some(value))
+                    .unwrap_err()
+                    .contains(APPARMOR_QUOTA_ENV)
+            );
+            assert!(
+                parse_quota(LANDLOCK_QUOTA_ENV, Some(value))
+                    .unwrap_err()
+                    .contains(LANDLOCK_QUOTA_ENV)
+            );
+        }
+        let mib = 1024 * 1024;
+        assert!(capture_space_check(2 * mib, 3 * mib, 10).is_ok());
+        assert!(
+            capture_space_check(2 * mib, 3 * mib, 9)
+                .unwrap_err()
+                .contains("10 MiB")
+        );
+    }
 
     #[test]
     fn stalled_summary_is_bounded_and_late_result_is_not_published() {

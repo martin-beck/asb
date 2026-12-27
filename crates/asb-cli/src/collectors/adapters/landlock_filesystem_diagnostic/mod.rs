@@ -54,9 +54,8 @@ pub(crate) fn supervisor_mixed_stream(
 ) -> Result<serde_json::Value, String> {
     let emit = std::cell::RefCell::new(emit);
     let mut counts = measurements::SupervisorHookCounts::default();
-    let stream = core_protocol::visit_with_marker_observations(
+    let stream = core_protocol::visit_supervisor(
         reader,
-        true,
         |event| {
             let observation = measurements::SupervisorHookObservation {
                 sequence: event.sequence,
@@ -83,6 +82,20 @@ pub(crate) fn supervisor_mixed_stream(
     }) {
         return Err("supervisor Landlock capture target mismatch".into());
     }
+    if !stream
+        .hooks
+        .iter()
+        .any(|hook| hook.status == core_protocol::HookStatus::Attached)
+        || stream.hooks.iter().any(|hook| {
+            matches!(
+                hook.status,
+                core_protocol::HookStatus::AttachFailed
+                    | core_protocol::HookStatus::VerifierRejected
+            )
+        })
+    {
+        return Err("Landlock hook attachment is incomplete; preserve the raw capture".into());
+    }
     let integrity = &stream.integrity;
     let hook_quality = if integrity.ring_buffer_drops != 0
         || integrity.correlation_overflows != 0
@@ -106,9 +119,8 @@ pub(crate) fn supervisor_marker_observations(
 ) -> Result<measurements::SupervisorObservations, String> {
     let mut markers = Vec::new();
     let mut events = Vec::new();
-    let stream = core_protocol::visit_with_marker_observations(
+    let stream = core_protocol::visit_supervisor(
         reader,
-        true,
         |event| {
             if events.len() >= measurements::MAX_SUPERVISOR_HOOK_EVENTS {
                 return Err("supervisor hook observation limit exceeded".into());
@@ -360,6 +372,7 @@ struct CoreState {
     object: Option<std::path::PathBuf>,
     attached: bool,
     attach: bool,
+    capture_quota: Option<u64>,
     attach_integrity_failure: bool,
     clock: Option<turns::KernelMonotonicClock>,
     turn_clock: Option<turns::KernelMonotonicClock>,
@@ -370,6 +383,18 @@ struct CoreState {
     capture_summary: Option<core_protocol::StreamSummary>,
     reason: Option<String>,
     turn_attribution_error: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn supervisor_finalization_ready(
+    session: &mut measurements::Session,
+) -> Result<(), String> {
+    let state = session.state::<CoreState>();
+    let state = state.borrow();
+    if !state.attached || !state.attach || state.clock.is_none() {
+        return Err("Landlock admission or clock is incomplete; preserve the raw capture".into());
+    }
+    Ok(())
 }
 
 fn core_prerequisites(
@@ -619,6 +644,12 @@ impl CollectorAdapter for LandlockCoreCollector {
             *context.states.state::<CoreState>().borrow_mut() = state;
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        if context.standalone_options.supervisor_capture {
+            state.capture_quota = Some(measurements::supervisor_stream::capture_quota(
+                measurements::supervisor_stream::LANDLOCK_QUOTA_ENV,
+            )?);
+        }
         let object = core_prerequisites(
             context.tool_dir,
             context.standalone,
@@ -666,6 +697,52 @@ impl CollectorAdapter for LandlockCoreCollector {
         }
         if data.status != "completed" {
             return Err("Landlock CO-RE collector did not complete; no interface-use evidence is authorized".into());
+        }
+        #[cfg(target_os = "linux")]
+        if session
+            .state::<CoreState>()
+            .borrow()
+            .capture_quota
+            .is_some()
+        {
+            {
+                let state = session.state::<CoreState>();
+                let state = state.borrow();
+                if !state.attached || !state.attach || state.clock.is_none() {
+                    return Err(
+                        "Landlock admission or clock is incomplete; preserve the raw capture"
+                            .into(),
+                    );
+                }
+            }
+            let target = session
+                .measurement_target()
+                .ok_or("supervisor Landlock target unavailable")?;
+            let deadline = session.supervisor_settlement_deadline()?;
+            let capture = context.duplicate_stdout_stopped()?;
+            let owner = session._directory_owner.clone();
+            let observation =
+                measurements::supervisor_stream::project_bounded(deadline, move || {
+                    let _owner = owner;
+                    capture.verify_stopped()?;
+                    let observation =
+                        supervisor_hook_totals(std::io::BufReader::new(capture.reader()?), target)?;
+                    capture.verify_stopped()?;
+                    Ok::<_, String>(observation)
+                })??;
+            if observation["hook_quality"] == "unavailable-recorded-loss" {
+                return Err(
+                    "supervisor Landlock capture recorded integrity losses; raw evidence retained"
+                        .into(),
+                );
+            }
+            data.metrics.insert(
+                "landlock.captured_events".into(),
+                observation["hook_totals"]["observed"]
+                    .as_u64()
+                    .ok_or("supervisor Landlock event count unavailable")? as f64,
+            );
+            return Ok(data);
         }
         let inventory = inventory::Inventory::bundled()?;
         let capture = context.retain_stdout()?;
@@ -1535,15 +1612,48 @@ impl measurements::Session {
             crate::evidence::Capture::create(&self.dir.join("landlock.stderr"))?,
         ];
         #[cfg(target_os = "linux")]
+        let supervisor_quota = self.state::<CoreState>().borrow().capture_quota;
+        #[cfg(target_os = "linux")]
         let mut collector = if channel {
-            measurements::Collector::spawn_with_boundary_channel(
+            let policy = measurements::ProducerPolicy {
+                stream_bytes: supervisor_quota
+                    .unwrap_or(CORE_ADAPTER.producer_policy(CORE_ADAPTER.id()).stream_bytes),
+                ..CORE_ADAPTER.producer_policy(CORE_ADAPTER.id())
+            };
+            if supervisor_quota.is_some() {
+                measurements::Collector::spawn_with_boundary_channel_reserved(
+                    CORE_ADAPTER.id(),
+                    &CORE_ADAPTER,
+                    command,
+                    route,
+                    captures,
+                    std::time::Duration::from_secs(15),
+                    policy,
+                )?
+            } else {
+                measurements::Collector::spawn_with_boundary_channel(
+                    CORE_ADAPTER.id(),
+                    &CORE_ADAPTER,
+                    command,
+                    route,
+                    captures,
+                    std::time::Duration::from_secs(15),
+                    policy,
+                )?
+            }
+        } else if let Some(stream_bytes) = supervisor_quota {
+            let policy = measurements::ProducerPolicy {
+                stream_bytes,
+                ..CORE_ADAPTER.producer_policy(CORE_ADAPTER.id())
+            };
+            measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(
                 CORE_ADAPTER.id(),
                 &CORE_ADAPTER,
                 command,
                 route,
                 captures,
                 std::time::Duration::from_secs(15),
-                CORE_ADAPTER.producer_policy(CORE_ADAPTER.id()),
+                policy,
             )?
         } else {
             measurements::Collector::spawn_with_startup_timeout(

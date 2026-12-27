@@ -88,6 +88,7 @@ fn supervisor_options(
             collector_options: crate::collectors::StandaloneOptions {
                 attach: true,
                 scoped_sudo: true,
+                supervisor_capture: true,
                 ..Default::default()
             },
         },
@@ -2455,39 +2456,45 @@ fn attach_selected(
                             session.session.request_standalone_stop();
                         }
                     }
-                    let metadata = crate::measurements::write_json(
-                        &directory.join("attach-session.json"),
-                        &serde_json::json!({
-                            "schema_version": 1,
-                            "root": root,
-                            "stop_reason": if interrupted { "interrupted" } else { "error" },
-                            "stop_request_unix_ms": null,
-                            "stop_request_semantics": "not recorded during session construction failure",
-                            "error": error,
-                            "overall_startup_status": if interrupted { "interrupted" } else { "failed" },
-                            "settlement_status": settlement,
-                            "settlement_errors": [],
-                            "initial_tree_snapshot_complete": false,
-                            "unmatched_hook_return_accounting_qualified": false,
-                            "targets_signalled": false
-                        }),
-                    );
+                    let metadata = if options.collector_options.supervisor_capture {
+                        None
+                    } else {
+                        Some(crate::measurements::write_json(
+                            &directory.join("attach-session.json"),
+                            &serde_json::json!({
+                                "schema_version": 1,
+                                "root": root,
+                                "stop_reason": if interrupted { "interrupted" } else { "error" },
+                                "stop_request_unix_ms": null,
+                                "stop_request_semantics": "not recorded during session construction failure",
+                                "error": error,
+                                "overall_startup_status": if interrupted { "interrupted" } else { "failed" },
+                                "settlement_status": settlement,
+                                "settlement_errors": [],
+                                "initial_tree_snapshot_complete": false,
+                                "unmatched_hook_return_accounting_qualified": false,
+                                "targets_signalled": false
+                            }),
+                        ))
+                    };
                     constructor_failure_result = Some(serde_json::json!({
                         "root": root,
                         "startup_status": if interrupted { "interrupted" } else { "constructor-failed" },
                         "settlement_status": settlement,
                         "reports_status": "not-started",
-                        "metadata_status": if metadata.is_ok() { "published" } else { "unconfirmed" },
-                        "errors": if let Err(metadata_error) = &metadata {
+                        "metadata_status": match &metadata { None => "not-published", Some(Ok(())) => "published", Some(Err(_)) => "unconfirmed" },
+                        "errors": if let Some(Err(metadata_error)) = &metadata {
                             vec![error.clone(), format!("cannot write attach session metadata: {metadata_error}")]
                         } else {
                             vec![error.clone()]
                         },
                     }));
                     return Err(match metadata {
-                        Ok(()) if interrupted => StartupFailure::InterruptedDetail(error),
-                        Ok(()) => StartupFailure::Failed(error),
-                        Err(metadata) => StartupFailure::Failed(format!(
+                        None | Some(Ok(())) if interrupted => {
+                            StartupFailure::InterruptedDetail(error)
+                        }
+                        None | Some(Ok(())) => StartupFailure::Failed(error),
+                        Some(Err(metadata)) => StartupFailure::Failed(format!(
                             "{error}; cannot write attach session metadata: {metadata}"
                         )),
                     });
@@ -2687,7 +2694,9 @@ fn attach_selected(
     for session in &sessions {
         session.session.request_standalone_stop();
     }
-    if let Some(error) = &startup_error {
+    if let Some(error) = &startup_error
+        && !options.collector_options.supervisor_capture
+    {
         let receipt = crate::measurements::write_json(
             &output.join("attach-startup-failed.json"),
             &serde_json::json!({
@@ -2816,51 +2825,68 @@ fn attach_selected(
             }));
             continue;
         }
-        if let Err(error) = session.finish_standalone() {
+        #[cfg(target_os = "linux")]
+        let finished = if options.collector_options.supervisor_capture {
+            session.finish_supervisor_capture()
+        } else {
+            session.finish_standalone()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let finished = session.finish_standalone();
+        if let Err(error) = finished {
             errors.push(error);
         }
         let report_reason = attach_report_reason(
             failure.as_deref().or(startup_error.as_deref()),
             errors.len() != errors_before,
         );
-        let (reports_status, report_errors) = render_attach_reports(
-            &measurements,
-            &directory,
-            &options.collectors,
-            startup_completed,
-            &report_reason,
-        );
+        let (reports_status, report_errors) = if options.collector_options.supervisor_capture {
+            // Supervisor capture is internal evidence, not a standalone detail report.
+            ("not-requested", Vec::new())
+        } else {
+            render_attach_reports(
+                &measurements,
+                &directory,
+                &options.collectors,
+                startup_completed,
+                &report_reason,
+            )
+        };
         errors.extend(report_errors);
         let settlement_status = if errors.len() == errors_before {
             "completed"
         } else {
             "failed"
         };
-        let metadata = crate::measurements::write_json(
-            &directory.join("attach-session.json"),
-            &serde_json::json!({
-                "schema_version": 1,
-                "root": identities[index],
-                "stop_reason": stop_reason,
-                "stop_request_unix_ms": stop_request_unix_ms,
-                "stop_request_semantics": "no later than the first known asynchronous per-collector stop request; during attachment failures this can precede the request; not a capture cutoff",
-                "error": failure.as_deref().or(startup_error.as_deref()),
-                "settlement_status": settlement_status,
-                "reports_status": reports_status,
-                "overall_startup_status": startup_status,
-                "root_startup_completed": startup_completed,
-                "settlement_errors": &errors[errors_before..],
-                "initial_tree_snapshot_complete": false,
-                "unmatched_hook_return_accounting_qualified": false,
-                "targets_signalled": false
-            }),
-        );
-        let metadata_status = if metadata.is_ok() {
-            "published"
+        let metadata = if options.collector_options.supervisor_capture {
+            None
         } else {
-            "unconfirmed"
+            Some(crate::measurements::write_json(
+                &directory.join("attach-session.json"),
+                &serde_json::json!({
+                    "schema_version": 1,
+                    "root": identities[index],
+                    "stop_reason": stop_reason,
+                    "stop_request_unix_ms": stop_request_unix_ms,
+                    "stop_request_semantics": "no later than the first known asynchronous per-collector stop request; during attachment failures this can precede the request; not a capture cutoff",
+                    "error": failure.as_deref().or(startup_error.as_deref()),
+                    "settlement_status": settlement_status,
+                    "reports_status": reports_status,
+                    "overall_startup_status": startup_status,
+                    "root_startup_completed": startup_completed,
+                    "settlement_errors": &errors[errors_before..],
+                    "initial_tree_snapshot_complete": false,
+                    "unmatched_hook_return_accounting_qualified": false,
+                    "targets_signalled": false
+                }),
+            ))
         };
-        if let Err(error) = metadata {
+        let metadata_status = match &metadata {
+            None => "not-published",
+            Some(Ok(())) => "published",
+            Some(Err(_)) => "unconfirmed",
+        };
+        if let Some(Err(error)) = metadata {
             errors.push(format!("cannot write attach session metadata: {error}"));
         }
         root_results.push(serde_json::json!({
@@ -2901,19 +2927,21 @@ fn attach_selected(
     if let Some(error) = failure {
         errors.push(error);
     }
-    if let Err(error) = crate::measurements::write_json(
-        &output.join("attach-summary.json"),
-        &serde_json::json!({
-            "schema_version": 1,
-            "overall_startup_status": startup_status,
-            "startup_error": startup_error,
-            "stop_reason": stop_reason,
-            "settlement_status": if !errors.is_empty() { "failed" } else if constructor_settlement_unconfirmed || projection_unconfirmed { "unconfirmed" } else { "completed" },
-            "requested_roots": identities,
-            "roots": root_results,
-            "errors": errors,
-        }),
-    ) {
+    if !options.collector_options.supervisor_capture
+        && let Err(error) = crate::measurements::write_json(
+            &output.join("attach-summary.json"),
+            &serde_json::json!({
+                "schema_version": 1,
+                "overall_startup_status": startup_status,
+                "startup_error": startup_error,
+                "stop_reason": stop_reason,
+                "settlement_status": if !errors.is_empty() { "failed" } else if constructor_settlement_unconfirmed || projection_unconfirmed { "unconfirmed" } else { "completed" },
+                "requested_roots": identities,
+                "roots": root_results,
+                "errors": errors,
+            }),
+        )
+    {
         errors.push(format!("cannot write attach summary: {error}"));
     }
     if !errors.is_empty() {
@@ -5922,6 +5950,7 @@ mod tests {
         let (options, expected) = supervisor_options(&args(&["/p", "/o", "42", "123"])).unwrap();
         assert_eq!(options.collectors, ["apparmor", "landlock"]);
         assert!(options.collector_options.attach && options.collector_options.scoped_sudo);
+        assert!(options.collector_options.supervisor_capture);
         let stopped = Arc::new(AtomicBool::new(false));
         let control = SupervisorControl {
             expected,
