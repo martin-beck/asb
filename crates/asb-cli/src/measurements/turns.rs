@@ -2423,8 +2423,12 @@ pub(crate) fn publish(
                 )
                 .and_then(|job| job.ok_or_else(|| "collector unavailable".to_owned()))
                 .and_then(|job| {
+                    let owner = session._directory_owner.clone();
                     super::supervisor_stream::summarize_agent_bounded(
-                        job,
+                        Box::new(move || {
+                            let _owner = owner;
+                            job()
+                        }),
                         std::time::Instant::now() + std::time::Duration::from_secs(2),
                     )
                 });
@@ -5984,14 +5988,26 @@ mod tests {
             "unavailable"
         );
         let output = std::fs::read(dir.join("turn-measurements.json")).unwrap();
+        let owner = std::sync::Arc::downgrade(&session._directory_owner);
+        drop(session);
+        assert!(
+            owner.upgrade().is_some(),
+            "stalled reader must retain output ownership"
+        );
         RELEASED.store(true, std::sync::atomic::Ordering::Release);
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while owner.upgrade().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            owner.upgrade().is_none(),
+            "reader must release output ownership"
+        );
         assert_eq!(
             std::fs::read(dir.join("turn-measurements.json")).unwrap(),
             output
         );
         assert!(!dir.join("apparmor-session-temporal.json").exists());
-        drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

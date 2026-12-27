@@ -2574,10 +2574,10 @@ impl Session {
             &mut record,
             self.supervisor_temporal_observations.as_ref(),
         );
+        record["agent_temporal_schema"] = serde_json::json!(1);
         if !self.agent_temporal_observations.is_empty() {
             record["agent_temporal_observations"] =
                 serde_json::json!(&self.agent_temporal_observations);
-            record["agent_temporal_schema"] = serde_json::json!(1);
             if let Some(timeline) = &self.agent_temporal_timeline {
                 record["agent_temporal_timeline"] = serde_json::json!(timeline);
             }
@@ -3506,6 +3506,33 @@ mod tests {
             assert_eq!(observation["status"], "unavailable");
             assert_eq!(observation["reason"], "turn publication failed");
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_security_collector_retry_stamps_new_temporal_schema() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-no-security-retry-")
+                .unwrap();
+        let stale = serde_json::json!({"publication":"old","status":"temporal-observation"});
+        fs::write(
+            root.join("apparmor-session-temporal.json"),
+            stale.to_string(),
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        session
+            .finish(publication_tests::fixture_measurement())
+            .unwrap();
+        let run: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
+        assert_eq!(run["agent_temporal_schema"], 1);
+        assert!(run.get("agent_temporal_observations").is_none());
+        assert_eq!(
+            fs::read_to_string(root.join("apparmor-session-temporal.json")).unwrap(),
+            stale.to_string()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

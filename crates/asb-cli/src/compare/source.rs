@@ -481,6 +481,20 @@ mod tests {
             validate_session_temporal_publication(&mut actual, Some(&invalid));
             assert_eq!(actual["apparmor-session-temporal"]["status"], "unavailable");
         }
+        let mut no_security_retry = documents;
+        validate_session_temporal_publication(
+            &mut no_security_retry,
+            Some(&serde_json::json!({"agent_temporal_schema":1,
+                "session_temporal_publication":"current"})),
+        );
+        assert_eq!(
+            no_security_retry["apparmor-session-temporal"]["status"],
+            "unavailable"
+        );
+        assert_eq!(
+            no_security_retry["landlock-session-temporal"]["status"],
+            "unavailable"
+        );
     }
 
     #[test]
