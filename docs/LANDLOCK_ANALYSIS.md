@@ -266,8 +266,8 @@ The repository contains the completed transport under
 Its object declares paired fentry/fexit programs for every reviewed ABI-12
 implementation hook, records a bounded nesting-aware correlation key, and
 admits the stopped root and observed descendants by `(TGID, start ticks)`.
-It has been smoke-tested with passwordless sudo against host BTF; a kernel
-that lacks a reviewed hook rejects the all-hook object before tracing starts.
+It has been smoke-tested with passwordless sudo against host BTF. The loader
+checks the running kernel's BTF before enabling the reviewed hook pairs.
 
 The helper preflights every target in kernel BTF before loading, disables
 unsupported pairs, and receipts each hook as `attached`, `unsupported`,
