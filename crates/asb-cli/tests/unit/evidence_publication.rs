@@ -169,6 +169,8 @@ pub(crate) enum WriteAction {
     Interrupted,
     Zero,
     NoSpace,
+    #[cfg(target_os = "linux")]
+    InterruptProbe,
 }
 struct Injection {
     path: PathBuf,
@@ -286,6 +288,11 @@ pub(super) fn write_stage(file: &mut File, bytes: &[u8]) -> io::Result<()> {
                 Some(WriteAction::Interrupted) => Err(io::ErrorKind::Interrupted.into()),
                 Some(WriteAction::Zero) => Ok(0),
                 Some(WriteAction::NoSpace) => Err(io::Error::from_raw_os_error(libc::ENOSPC)),
+                #[cfg(target_os = "linux")]
+                Some(WriteAction::InterruptProbe) => {
+                    crate::interruption::request_for_test();
+                    self.0.write(bytes)
+                }
                 None => self.0.write(bytes),
             }
         }

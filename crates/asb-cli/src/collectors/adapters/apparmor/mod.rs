@@ -11,6 +11,53 @@ use std::{
 mod detail;
 mod protocol;
 
+pub(crate) fn supervisor_hook_totals(
+    reader: impl std::io::Read,
+    target: measurements::ProcessIdentity,
+) -> Result<serde_json::Value, String> {
+    supervisor_hook_stream(reader, target, |_| Ok(()))
+}
+
+pub(crate) fn supervisor_hook_stream(
+    reader: impl std::io::Read,
+    target: measurements::ProcessIdentity,
+    mut emit: impl FnMut(&measurements::SupervisorHookObservation) -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
+    let mut counts = measurements::SupervisorHookCounts::default();
+    let stream = protocol::decode_reader_events_with_losses(reader, true, |event| {
+        let observation = measurements::SupervisorHookObservation {
+            sequence: event.sequence,
+            pid: event.pid,
+            tid: event.tid,
+            generation: event.start_boottime_ns.ok_or("missing task generation")?,
+            leader_generation: event
+                .process_start_boottime_ns
+                .ok_or("missing leader generation")?,
+            hook_id: event.id,
+            entry_ns: event.entry_ns,
+            exit_ns: event.exit_ns,
+        };
+        counts.observe(&observation)?;
+        emit(&observation)
+    })?;
+    if stream.target.is_none_or(|receipt| {
+        receipt.pid != target.pid
+            || receipt.start_ticks != target.start_time_ticks
+            || !receipt.attach
+    }) {
+        return Err("supervisor AppArmor capture target mismatch".into());
+    }
+    let hook_quality = if stream.losses.iter().any(|count| *count != 0) {
+        "unavailable-recorded-loss"
+    } else {
+        "unqualified-live-attach"
+    };
+    Ok(
+        serde_json::json!({"status":"observed", "quality":stream.replay_marker_status,
+        "hook_quality":hook_quality, "hook_totals":counts.json()}),
+    )
+}
+
 pub(crate) fn supervisor_marker_observations(
     reader: impl std::io::Read,
     target: measurements::ProcessIdentity,
@@ -1165,19 +1212,29 @@ impl CollectorAdapter for AppArmorCollector {
     fn supports_phase_enriched_turn_attribution(&self) -> bool {
         false
     }
-    fn publish_session_temporal_observations(
+    fn session_temporal_bytes(&self, session: &mut measurements::Session) -> u64 {
+        session
+            .state::<State>()
+            .borrow()
+            .detail_manifest
+            .as_ref()
+            .and_then(|manifest| manifest["detail_bytes"].as_u64())
+            .unwrap_or(0)
+    }
+    fn session_temporal_job(
         &self,
         session: &mut measurements::Session,
         boundaries: &turns::Boundaries,
         sessions: Option<&turns::SessionTimeline>,
         publication: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
         if !session.state::<State>().borrow().enabled {
-            return Ok(());
+            return Ok(None);
         }
         let state = session.state::<State>();
         let state = state.borrow();
-        let sessions = sessions.ok_or("session timeline unavailable")?;
+        let sessions = sessions.ok_or("session timeline unavailable")?.clone();
+        let boundaries = boundaries.clone();
         let clock = turns::qualified_turn_clock(
             state.root_clock.as_ref(),
             boundaries.kernel_monotonic_clock(),
@@ -1187,34 +1244,40 @@ impl CollectorAdapter for AppArmorCollector {
             .detail_manifest
             .as_ref()
             .ok_or("AppArmor event pages unavailable")?;
-        let mut counter =
-            measurements::turn_attribution::SessionCounter::new(boundaries, sessions)?;
-        detail::visit_pages(&session.dir, manifest, |events| {
-            for event in events {
-                counter.observe(
-                    event["entry_kernel_ns"]
-                        .as_u64()
-                        .and_then(|value| clock.normalize(value)),
-                    event["exit_kernel_ns"]
-                        .as_u64()
-                        .and_then(|value| clock.normalize(value)),
-                );
-            }
-            Ok(())
-        })?;
-        let mut document = counter.document("apparmor");
-        document["publication"] = serde_json::json!(publication);
-        document["capture_quality"] = serde_json::json!({
-            "admission_precedes_execution":state.attached && !state.attach,
-            "live_attach":state.attach,
-            "transport_losses":state.temporal_losses,
-            "reader_drained":false,
-            "lifecycle_consistency":state.temporal_lifecycle
-        });
-        measurements::write_json(
-            &session.dir.join("apparmor-session-temporal.json"),
-            &document,
-        )
+        let manifest = manifest.clone();
+        let dir = session.dir.clone();
+        let publication = publication.to_owned();
+        let attached = state.attached;
+        let attach = state.attach;
+        let losses = state.temporal_losses;
+        let lifecycle = state.temporal_lifecycle;
+        Ok(Some(Box::new(move || {
+            let mut counter =
+                measurements::turn_attribution::SessionCounter::new(&boundaries, &sessions)?;
+            detail::visit_pages(&dir, &manifest, |events| {
+                for event in events {
+                    counter.observe(
+                        event["entry_kernel_ns"]
+                            .as_u64()
+                            .and_then(|value| clock.normalize(value)),
+                        event["exit_kernel_ns"]
+                            .as_u64()
+                            .and_then(|value| clock.normalize(value)),
+                    );
+                }
+                Ok(())
+            })?;
+            let mut document = counter.document("apparmor");
+            document["publication"] = serde_json::json!(publication);
+            document["capture_quality"] = serde_json::json!({
+                "admission_precedes_execution":attached && !attach,
+                "live_attach":attach,
+                "transport_losses":losses,
+                "reader_drained":false,
+                "lifecycle_consistency":lifecycle
+            });
+            Ok(document)
+        })))
     }
     fn turn_observations_are_aggregated(&self) -> bool {
         true

@@ -87,7 +87,9 @@ the visible AppArmor profile list without starting a helper; an unreadable list
 leaves the status unknown. To explicitly test attachment, add
 `--probe-output NEWDIR`: Clog creates a private directory, starts each selected
 supported collector against its own stopped, ASB-owned process, verifies its
-startup receipt, stops the collector, and retains the evidence. The probe does
+startup receipt, then resumes a verified probe-only launcher while observing its
+exit before stopping the collector. It retains the evidence. Older runtimes
+that cannot prove this probe-only behavior are rejected before resume. The probe does
 require the new directory's parent to be owned by the current user and
 inaccessible to group and others. Ancestors must be owned by root or the
 current user and not writable by others unless sticky with a current-user-owned
@@ -96,7 +98,12 @@ against concurrent modification by other processes using the same account. It
 does not transition AppArmor profiles and cannot be combined with
 `--apparmor-complain`. Per-collector results distinguish an attached probe from
 unavailable prerequisites, unsupported probes and failures. Probe success is
-not proof of complete coverage or absence of event loss. Like ordinary checks,
+not proof of complete coverage or absence of event loss. The retained
+`probe-result.json` records the per-collector outcome, but retained files alone
+cannot prove that their publication succeeded. Confirm success using both the
+live check report and a successful command exit; `lifecycle.json` alone is not
+an outcome. An absent or unconfirmed result must not be interpreted as a
+successful probe. Like ordinary checks,
 the command reports diagnostics successfully even when a collector is not ready;
 inspect the result fields. The probe tests the helper's configured sudo route
 directly. With automatic or explicit collector selection, privilege is unknown until collector

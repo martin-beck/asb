@@ -1713,13 +1713,34 @@ mod tests {
         assert_eq!(markers.len(), 2);
         assert_eq!(quality, "unqualified-live-attach");
         assert_eq!(hook_quality, "unqualified-live-attach");
+        let streamed = super::super::supervisor_hook_totals(&attached[..], target).unwrap();
+        assert_eq!(streamed["hook_quality"], "unqualified-live-attach");
+        let attached_final_offset = final_offset + 2 * (HEADER_BYTES + 80);
+        let mut many = attached.clone();
+        let mut body = event();
+        body.extend(1_230_000_000u64.to_le_bytes());
+        body.extend(1_230_000_000u64.to_le_bytes());
+        let extra = 65_537u64;
+        let mut records = Vec::new();
+        for index in 0..extra {
+            let mut item = frame(2, 0, sequence + 2 + index, 21, &body);
+            item[4..6].copy_from_slice(&REPLAY_MARKER_VERSION.to_le_bytes());
+            records.extend(item);
+        }
+        many[attached_final_offset + 16..attached_final_offset + 24]
+            .copy_from_slice(&(sequence + 2 + extra).to_le_bytes());
+        many.splice(attached_final_offset..attached_final_offset, records);
+        let totals = super::super::supervisor_hook_totals(&many[..], target).unwrap();
+        assert_eq!(totals["hook_totals"]["observed"], extra);
         for index in 0..5 {
             let mut lost = attached.clone();
-            let body = final_offset + 2 * (HEADER_BYTES + 80) + HEADER_BYTES;
+            let body = attached_final_offset + HEADER_BYTES;
             lost[body + index * 8] = 1;
             let (_, _, marker_quality, hook_quality) =
                 super::super::supervisor_marker_observations(&lost[..], target).unwrap();
             assert_eq!(hook_quality, "unavailable-recorded-loss");
+            let streamed = super::super::supervisor_hook_totals(&lost[..], target).unwrap();
+            assert_eq!(streamed["hook_quality"], "unavailable-recorded-loss");
             assert_eq!(
                 marker_quality,
                 if index == 1 || index == 2 {
@@ -1984,44 +2005,28 @@ mod tests {
             state.capture = Some(capture);
             state.capture_summary = Some(summary);
         }
-        super::super::CORE_ADAPTER
-            .publish_session_temporal_observations(
-                &mut session,
-                &boundaries,
-                Some(&sessions),
-                "first",
-            )
+        let job = super::super::CORE_ADAPTER
+            .session_temporal_job(&mut session, &boundaries, Some(&sessions), "first")
+            .unwrap()
             .unwrap();
-        let output: Value = serde_json::from_slice(
-            &std::fs::read(root.join("landlock-session-temporal.json")).unwrap(),
-        )
-        .unwrap();
+        let output = job().unwrap();
         assert_eq!(output["observed"], 1);
         assert_eq!(
             output["by_session_turn"],
             serde_json::json!([
-                {"session":1,"turn":1,"events":1}
+                {"session":1,"turn":1,"events":1,"hooks":[]}
             ])
         );
         session
             .state::<super::super::CoreState>()
             .borrow_mut()
             .capture_summary = None;
-        assert!(
-            super::super::CORE_ADAPTER
-                .publish_session_temporal_observations(
-                    &mut session,
-                    &boundaries,
-                    Some(&sessions),
-                    "second"
-                )
-                .is_err()
-        );
-        let retained: Value = serde_json::from_slice(
-            &std::fs::read(root.join("landlock-session-temporal.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(retained["publication"], "first");
+        let job = super::super::CORE_ADAPTER
+            .session_temporal_job(&mut session, &boundaries, Some(&sessions), "second")
+            .unwrap()
+            .unwrap();
+        assert!(job().is_err());
+        assert!(!root.join("landlock-session-temporal.json").exists());
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
     }

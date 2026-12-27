@@ -746,6 +746,8 @@ pub(crate) struct ReportCommand {
     pub scope: &'static str,
 }
 
+pub(crate) type SessionTemporalJob = Box<dyn FnOnce() -> Result<serde_json::Value, String> + Send>;
+
 pub(crate) trait CollectorAdapter: Sync {
     #[cfg(target_os = "linux")]
     fn staged_stop_handles(
@@ -849,15 +851,19 @@ pub(crate) trait CollectorAdapter: Sync {
     fn turn_observations_are_aggregated(&self) -> bool {
         false
     }
-    /// Optional session-aware temporal summary; never changes turn ownership.
-    fn publish_session_temporal_observations(
+    /// Prepare optional read-only session analysis without publishing files.
+    fn session_temporal_job(
         &self,
         _: &mut crate::measurements::Session,
         _: &crate::measurements::turns::Boundaries,
         _: Option<&crate::measurements::turns::SessionTimeline>,
         _: &str,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<Option<SessionTemporalJob>, String> {
+        Ok(None)
+    }
+    /// Bounded expected input size for optional session analysis.
+    fn session_temporal_bytes(&self, _: &mut crate::measurements::Session) -> u64 {
+        0
     }
     /// Optional collector-owned streaming event publication for large captures.
     fn publish_streamed_turn_events(

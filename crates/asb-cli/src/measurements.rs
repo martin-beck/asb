@@ -20,6 +20,131 @@ pub(crate) mod marker_descriptor;
 #[cfg(target_os = "linux")]
 pub(crate) const MAX_SUPERVISOR_OBSERVATION_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_SUPERVISOR_HOOK_EVENTS: usize = 65_536;
+pub(crate) const MAX_SUPERVISOR_HOOK_KIND: usize = 81;
+
+/// Bounded totals of validated wire events; they do not imply turn ownership.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SupervisorHookCounts {
+    counts: BTreeMap<u16, u64>,
+    total: u64,
+}
+
+impl SupervisorHookCounts {
+    pub(crate) fn observe(&mut self, event: &SupervisorHookObservation) -> Result<(), String> {
+        if !event.valid() || usize::from(event.hook_id) > MAX_SUPERVISOR_HOOK_KIND {
+            return Err("invalid supervisor hook identity or interval".into());
+        }
+        let count = self.counts.entry(event.hook_id).or_default();
+        *count = count
+            .checked_add(1)
+            .ok_or("supervisor hook count overflow")?;
+        self.total = self
+            .total
+            .checked_add(1)
+            .ok_or("supervisor hook count overflow")?;
+        Ok(())
+    }
+
+    pub(crate) fn json(&self) -> serde_json::Value {
+        let counts: Vec<_> = self
+            .counts
+            .iter()
+            .map(|(hook_id, count)| serde_json::json!({"hook_id":hook_id,"count":count}))
+            .collect();
+        serde_json::json!({"observed":self.total,"counts":counts})
+    }
+}
+
+/// Validate bounded totals before accepting their optional transport.
+pub(crate) fn valid_supervisor_hook_counts(value: &serde_json::Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let Some(observed) = value["observed"].as_u64() else {
+        return false;
+    };
+    let Some(rows) = value["counts"].as_array() else {
+        return false;
+    };
+    if object.len() != 2 || rows.len() > MAX_SUPERVISOR_HOOK_KIND + 1 {
+        return false;
+    }
+    let mut previous = None;
+    let mut sum = 0u64;
+    for row in rows {
+        let (Some(row_object), Some(id), Some(count)) = (
+            row.as_object(),
+            row["hook_id"].as_u64(),
+            row["count"].as_u64(),
+        ) else {
+            return false;
+        };
+        if row_object.len() != 2
+            || id > MAX_SUPERVISOR_HOOK_KIND as u64
+            || count == 0
+            || previous.is_some_and(|prior| id <= prior)
+        {
+            return false;
+        }
+        let Some(next) = sum.checked_add(count) else {
+            return false;
+        };
+        previous = Some(id);
+        sum = next;
+    }
+    sum == observed
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn unavailable_supervisor_temporal_observations(
+    reason: &'static str,
+) -> [serde_json::Value; 2] {
+    std::array::from_fn(|index| {
+        serde_json::json!({
+            "schema_version":1,"collector":(["apparmor", "landlock"][index]),
+            "status":"unavailable", "reason":reason
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_supervisor_status_fits(record: &mut serde_json::Value) {
+    if record.get("supervisor_temporal_observations").is_none()
+        || crate::evidence::json_bytes(record).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
+    {
+        return;
+    }
+    let unavailable = unavailable_supervisor_temporal_observations("summary size limit exceeded");
+    record["supervisor_temporal_observations"] = serde_json::json!({
+        "apparmor": unavailable[0], "landlock": unavailable[1]
+    });
+    if crate::evidence::json_bytes(record).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
+        record["supervisor_temporal_observations"] = serde_json::json!({
+            "apparmor": {"status":"unavailable"},
+            "landlock": {"status":"unavailable"}
+        });
+    }
+    if crate::evidence::json_bytes(record).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
+        record
+            .as_object_mut()
+            .unwrap()
+            .remove("supervisor_temporal_observations");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn attach_supervisor_temporal_observations(
+    record: &mut serde_json::Value,
+    observations: Option<&[serde_json::Value; 2]>,
+) {
+    let Some(observations) = observations else {
+        return;
+    };
+    record["supervisor_temporal_observations"] = serde_json::json!({
+        "apparmor": observations[0], "landlock": observations[1]
+    });
+    ensure_supervisor_status_fits(record);
+}
 
 pub(crate) type SupervisorObservations = (
     Vec<replay_marker::Marker>,
@@ -58,6 +183,8 @@ pub(crate) mod phase_alignment;
 mod producer;
 pub(crate) mod replay_marker;
 pub(crate) mod supervisor_observation;
+#[cfg(target_os = "linux")]
+pub(crate) mod supervisor_stream;
 #[cfg(target_os = "linux")]
 pub(crate) use producer::StartupFailureStopGuard;
 #[cfg(target_os = "linux")]
@@ -101,6 +228,7 @@ pub(crate) use producer::{
     inject_admission_cleanup_failure, inject_before_principal_pause, inject_early_capture_failure,
     inject_principal_exit_pause, inject_worker_spawn_failure, pause_test_principal_exit,
 };
+pub(crate) mod callback_windows;
 #[allow(dead_code)] // Experimental join; controller-owned provenance is not yet available.
 pub(crate) mod replay_identity_join;
 mod snapshot;
@@ -1071,6 +1199,149 @@ struct StoppedCollector {
     elapsed_ms: u128,
 }
 
+/// Independent, path-free input to optional supervisor projection workers.
+#[cfg(target_os = "linux")]
+pub(crate) struct SupervisorProjection {
+    captures: [Option<crate::evidence::Capture>; 2],
+    _directory_owner: std::sync::Arc<crate::output_lock::OutputLock>,
+}
+
+#[cfg(target_os = "linux")]
+impl SupervisorProjection {
+    fn marker_observations(&mut self, target: ProcessIdentity) -> serde_json::Value {
+        let mut results = serde_json::Map::new();
+        let mut detailed = serde_json::Map::new();
+        for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
+            let result = (|| -> Result<_, String> {
+                let capture = self.captures[index]
+                    .as_mut()
+                    .ok_or("collector settlement unavailable")?;
+                capture.freeze()?;
+                let detail = match *name {
+                    "apparmor" => collectors::adapters::apparmor::supervisor_marker_observations(
+                        capture.reader()?, target,
+                    ),
+                    "landlock" => collectors::adapters::landlock::implementation::supervisor_marker_observations(
+                        capture.reader()?, target,
+                    ),
+                    _ => unreachable!(),
+                };
+                let totals = match *name {
+                    "apparmor" => collectors::adapters::apparmor::supervisor_hook_totals(
+                        capture.reader()?,
+                        target,
+                    )?,
+                    "landlock" => {
+                        collectors::adapters::landlock::implementation::supervisor_hook_totals(
+                            capture.reader()?,
+                            target,
+                        )?
+                    }
+                    _ => unreachable!(),
+                };
+                capture.verify_stopped()?;
+                Ok((detail, totals))
+            })();
+            match result {
+                Ok((detail, totals)) => {
+                    detailed.insert((*name).into(), detail.ok().map_or_else(
+                        || serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"}),
+                        |(markers, events, quality, hook_quality)| serde_json::json!({
+                            "status":"observed", "quality":quality, "hook_quality":hook_quality,
+                            "markers":markers, "events":events
+                        }),
+                    ));
+                    results.insert((*name).into(), totals);
+                }
+                Err(error) => {
+                    if error == "supervisor hook observation limit exceeded"
+                        || error == "supervisor marker observation limit exceeded"
+                    {
+                        results.insert((*name).into(), serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"}));
+                    } else {
+                        results.insert((*name).into(), serde_json::json!({"status":"unavailable"}));
+                    }
+                    detailed.insert((*name).into(), serde_json::json!({"status":"unavailable"}));
+                }
+            }
+        }
+        let full = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified","target":target,"collectors":detailed});
+        if ["apparmor", "landlock"]
+            .iter()
+            .all(|name| full["collectors"][name]["reason"] != "observation-size-limit")
+            && serde_json::to_vec(&full).is_ok_and(|bytes| bytes.len() <= 256 * 1024)
+        {
+            return full;
+        }
+        serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified","target":target,"collectors":results})
+    }
+
+    fn timed_stream(
+        &mut self,
+        target: ProcessIdentity,
+        output: &mut marker_descriptor::SectionWriter<'_>,
+    ) -> Result<(), String> {
+        supervisor_stream::header(output, target)?;
+        let capacity = output.capacity();
+        for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
+            supervisor_stream::section(output, index as u8, |output| {
+                let capture = self.captures[index]
+                    .as_mut()
+                    .ok_or("supervisor collector settlement unavailable")?;
+                capture.verify_stopped()?;
+                let mut emit = |event: &SupervisorHookObservation| {
+                    supervisor_stream::event(output, index as u8, event)
+                };
+                let totals = match *name {
+                    "apparmor" => collectors::adapters::apparmor::supervisor_hook_stream(
+                        capture.reader()?,
+                        target,
+                        &mut emit,
+                    )?,
+                    "landlock" => {
+                        collectors::adapters::landlock::implementation::supervisor_hook_stream(
+                            capture.reader()?,
+                            target,
+                            &mut emit,
+                        )?
+                    }
+                    _ => unreachable!(),
+                };
+                capture.verify_stopped()?;
+                supervisor_stream::collector_end(output, index as u8, &totals)?;
+                Ok(())
+            })?;
+        }
+        output.set_limit(capacity)?;
+        supervisor_stream::end(output)
+    }
+
+    pub(crate) fn marker_bounded(
+        mut self,
+        target: ProcessIdentity,
+        deadline: Instant,
+    ) -> Result<(serde_json::Value, Self), String> {
+        supervisor_stream::project_bounded(deadline, move || {
+            let observation = self.marker_observations(target);
+            (observation, self)
+        })
+    }
+
+    pub(crate) fn stream_bounded(
+        mut self,
+        target: ProcessIdentity,
+        deadline: Instant,
+    ) -> Result<std::fs::File, String> {
+        supervisor_stream::project_bounded(deadline, move || {
+            marker_descriptor::sealed_section_stream_until(
+                supervisor_stream::MAX_BYTES,
+                deadline,
+                |output| self.timed_stream(target, output),
+            )
+        })?
+    }
+}
+
 /// A measurement session owns all optional collector processes for one run.
 // Keep directory ownership while a timed-out worker still owns its captures.
 fn retain_owner_until_worker_exit<T: Send + 'static>(
@@ -1119,6 +1390,8 @@ pub struct Session {
     adapters: Vec<&'static dyn collectors::CollectorAdapter>,
     pub(crate) dir: PathBuf,
     pub(crate) session_temporal_publication: String,
+    pub(crate) agent_temporal_observations: BTreeMap<String, serde_json::Value>,
+    pub(crate) agent_temporal_timeline: Option<turns::SessionTimeline>,
     pub(crate) _directory_owner: std::sync::Arc<crate::output_lock::OutputLock>,
     pub(crate) project_root: Option<PathBuf>,
     pub(crate) tool_dir: Option<PathBuf>,
@@ -1149,6 +1422,12 @@ pub struct Session {
     #[cfg(target_os = "linux")]
     pub(crate) supervisor_observation: Option<serde_json::Value>,
     #[cfg(target_os = "linux")]
+    pub(crate) supervisor_stream: Option<supervisor_stream::ReservedStream>,
+    #[cfg(target_os = "linux")]
+    pub(crate) supervisor_stream_target: Option<ProcessIdentity>,
+    #[cfg(target_os = "linux")]
+    pub(crate) supervisor_temporal_observations: Option<[serde_json::Value; 2]>,
+    #[cfg(target_os = "linux")]
     boundary_handshake_incomplete: bool,
     #[cfg(target_os = "linux")]
     boundary_handshake_attempted: bool,
@@ -1162,6 +1441,8 @@ pub struct Session {
     run_failed: bool,
     run_finishing: bool,
     lifecycle_started: Instant,
+    #[cfg(target_os = "linux")]
+    supervisor_settlement_deadline: Option<Instant>,
     lifecycle: Vec<LifecycleRecord>,
     #[cfg(test)]
     pub(crate) test_attach_failure: bool,
@@ -1260,6 +1541,19 @@ mod lifecycle_fault_tests;
 mod collector_custody_tests;
 
 impl Session {
+    fn invalidate_agent_temporal_observations(&mut self) {
+        self.agent_temporal_timeline = None;
+        if self.agent_temporal_observations.is_empty() {
+            for collector in ["apparmor", "landlock"] {
+                self.agent_temporal_observations
+                    .insert(collector.into(), serde_json::Value::Null);
+            }
+        }
+        for value in self.agent_temporal_observations.values_mut() {
+            *value = serde_json::json!({"schema_version":1,"status":"unavailable",
+                "reason":"turn publication failed"});
+        }
+    }
     /// Detect a failed capture while the measured workload is still running.
     /// Polling leaves the producer's terminal receipt in place for settlement.
     pub(crate) fn check_collector_health(&mut self) -> Result<(), String> {
@@ -1907,6 +2201,8 @@ impl Session {
             adapters,
             dir: dir.to_path_buf(),
             session_temporal_publication: publication,
+            agent_temporal_observations: BTreeMap::new(),
+            agent_temporal_timeline: None,
             _directory_owner: std::sync::Arc::new(directory_owner),
             project_root: project_root.map(Path::to_path_buf),
             tool_dir: tool_dir.map(Path::to_path_buf),
@@ -1933,6 +2229,12 @@ impl Session {
             #[cfg(target_os = "linux")]
             supervisor_observation: None,
             #[cfg(target_os = "linux")]
+            supervisor_stream: None,
+            #[cfg(target_os = "linux")]
+            supervisor_stream_target: None,
+            #[cfg(target_os = "linux")]
+            supervisor_temporal_observations: None,
+            #[cfg(target_os = "linux")]
             boundary_handshake_incomplete: false,
             #[cfg(target_os = "linux")]
             boundary_handshake_attempted: false,
@@ -1943,6 +2245,8 @@ impl Session {
             states,
             shared_artifacts: BTreeMap::new(),
             run_started: false,
+            #[cfg(target_os = "linux")]
+            supervisor_settlement_deadline: None,
             run_failed: false,
             run_finishing: false,
             lifecycle_started: Instant::now(),
@@ -2876,11 +3180,17 @@ impl Session {
             observe(adapter.finish(&mut self));
         }
         observe(self.write_component_measurements());
-        observe(turns::publish(
-            &mut self,
-            measurement.steps,
-            measurement.tool_calls,
-        ));
+        let turns_result = turns::publish(&mut self, measurement.steps, measurement.tool_calls);
+        #[cfg(target_os = "linux")]
+        if turns_result.is_err() && self.supervisor_temporal_observations.is_some() {
+            self.supervisor_temporal_observations = Some(
+                unavailable_supervisor_temporal_observations("turn publication failed"),
+            );
+        }
+        if turns_result.is_err() {
+            self.invalidate_agent_temporal_observations();
+        }
+        observe(turns_result);
         observe(write_json(
             &self.dir.join("execution-window.json"),
             &self.execution_window_document(),
@@ -2912,7 +3222,7 @@ impl Session {
             Ok(()) => {
                 measurement.supervisor_observation = None;
                 observe(
-                    self.run_measurement_record(&measurement)
+                    self.summary_measurement_record(&measurement)
                         .and_then(|record| {
                             crate::workloads::summary::update_summary(&self.dir, record)
                         }),
@@ -2951,63 +3261,87 @@ impl Session {
         }
     }
 
-    /// Project only validated markers from the exact stopped capture handles.
-    /// This does not establish complete capture or semantic turn ownership.
+    /// Copy quiesced handles without filesystem reads; workers freeze and verify them.
     #[cfg(target_os = "linux")]
-    pub(crate) fn supervisor_marker_observations(
-        &mut self,
-        target: ProcessIdentity,
-    ) -> serde_json::Value {
-        let mut results = serde_json::Map::new();
-        for name in ["apparmor", "landlock"] {
-            let result = (|| -> Result<_, String> {
-                let mut matching = self
-                    .stopped_collectors
-                    .iter_mut()
-                    .filter(|item| item.collector.name == name);
-                let item = matching.next().ok_or("collector did not settle")?;
-                if matching.next().is_some() {
-                    return Err("duplicate collector settlement".into());
-                }
-                if !item.completion.capture_complete
-                    || item.completion.guardian_cleanup_confirmed != Some(true)
-                    || item.completion.error.is_some()
-                {
-                    return Err("collector settlement unavailable".into());
-                }
-                let capture = &mut item.collector.captures[0];
-                capture.freeze()?;
-                let (markers, events, status, hook_quality) = match name {
-                    "apparmor" => collectors::adapters::apparmor::supervisor_marker_observations(capture.reader()?, target)?,
-                    "landlock" => collectors::adapters::landlock::implementation::supervisor_marker_observations(capture.reader()?, target)?,
-                    _ => unreachable!(),
-                };
-                if markers.len() > 8192 {
-                    return Err("supervisor marker observation limit exceeded".into());
-                }
-                capture.verify_stopped()?;
-                Ok(
-                    serde_json::json!({"status":"observed", "quality":status, "hook_quality":hook_quality, "markers":markers, "events":events}),
-                )
-            })();
-            results.insert(
-                name.into(),
-                result.unwrap_or_else(|error| {
-                    if error == "supervisor hook observation limit exceeded"
-                        || error == "supervisor marker observation limit exceeded"
-                    {
-                        serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"})
-                    } else {
-                        serde_json::json!({"status":"unavailable"})
-                    }
-                }),
-            );
+    pub(crate) fn supervisor_projection(&self) -> SupervisorProjection {
+        let captures = std::array::from_fn(|index| {
+            let name = ["apparmor", "landlock"][index];
+            let mut matching = self
+                .stopped_collectors
+                .iter()
+                .filter(|item| item.collector.name == name);
+            let item = matching.next()?;
+            if matching.next().is_some()
+                || !item.completion.capture_complete
+                || item.completion.guardian_cleanup_confirmed != Some(true)
+                || item.completion.error.is_some()
+            {
+                return None;
+            }
+            item.collector.captures[0].duplicate_quiesced().ok()
+        });
+        SupervisorProjection {
+            captures,
+            _directory_owner: self._directory_owner.clone(),
         }
-        serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified","target":target,"collectors":results})
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn supervisor_stream_budget(&self) -> Duration {
+        // Captures are frozen in a bounded worker, so their size is not yet
+        // known without potentially blocking filesystem I/O here.
+        Duration::from_secs(300)
+    }
+
+    /// Evidence must not be consumed while any producer's custody is unresolved.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn supervisor_capture_settled(&self) -> bool {
+        self.collectors.is_empty()
+            && self.stopped_collectors.iter().all(|item| {
+                item.completion.guardian_cleanup_confirmed == Some(true)
+                    && item.completion.capture_complete
+                    && item.completion.error.is_none()
+            })
+    }
+
+    /// Limit collector shutdown to the controller's optional observation budget.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_supervisor_settlement_deadline(&mut self, deadline: Instant) {
+        self.supervisor_settlement_deadline = Some(deadline);
+    }
+
+    /// Settle all standalone producers before projecting their captures.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settle_supervisor_collectors(&mut self) -> Result<(), String> {
+        self.stop_collector_processes(false)
+    }
+
+    /// Retain stopped captures untouched when optional projection cannot finish.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_unprocessed_supervisor(mut self) {
+        // Never retry lifecycle/report publication from Drop. Outstanding
+        // producer cleanup keeps its own custody; raw paths are not consumed.
+        self.run_started = false;
+        self.run_finishing = true;
+        for mut collector in std::mem::take(&mut self.collectors) {
+            collector.producer.request_stop();
+            // Transfer unfinished producers to their existing custody keeper
+            // without waiting for another collector-specific stop budget.
+            let _ = collector.stop_before_with_owner(Instant::now(), self._directory_owner.clone());
+        }
     }
 
     /// Settle collectors without creating benchmark or agent-turn records.
-    pub(crate) fn finish_standalone(mut self) -> Result<(), String> {
+    pub(crate) fn finish_standalone(self) -> Result<(), String> {
+        self.finish_standalone_inner(false)
+    }
+
+    /// Publish probe failures discovered while settling collectors as lifecycle failures.
+    pub(crate) fn finish_attachment_probe(self) -> Result<(), String> {
+        self.finish_standalone_inner(true)
+    }
+
+    fn finish_standalone_inner(mut self, probe: bool) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         let _failure_stops = self.startup_failure_stop_scope();
         let mut errors = Vec::new();
@@ -3028,10 +3362,37 @@ impl Session {
         if let Some(error) = self.startup_custody_error() {
             errors.push(error);
         }
-        if self.run_started
-            && let Err(error) = write_json(&self.dir.join("lifecycle.json"), &self.lifecycle)
+        if probe && crate::interruption::requested() {
+            errors.push("attachment probe interrupted during finalization".into());
+        }
+        if probe
+            && !errors.is_empty()
+            && !self.run_failed
+            && let Err(error) = self.event(collectors::LifecycleEvent::RunFailed)
         {
             errors.push(error);
+        }
+        let lifecycle_written = if self.run_started {
+            match write_json(&self.dir.join("lifecycle.json"), &self.lifecycle) {
+                Ok(()) => true,
+                Err(error) => {
+                    errors.push(error);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if probe && lifecycle_written && crate::interruption::requested() && !self.run_failed {
+            errors.push("attachment probe interrupted during lifecycle publication".into());
+            if let Err(error) = self.event(collectors::LifecycleEvent::RunFailed) {
+                errors.push(error);
+            }
+            if self.run_started
+                && let Err(error) = write_json(&self.dir.join("lifecycle.json"), &self.lifecycle)
+            {
+                errors.push(error);
+            }
         }
         self.run_finishing = true;
         if errors.is_empty() {
@@ -3077,11 +3438,17 @@ impl Session {
             observe(adapter.finish(&mut self));
         }
         observe(self.write_component_measurements());
-        observe(turns::publish(
-            &mut self,
-            measurement.steps,
-            measurement.tool_calls,
-        ));
+        let turns_result = turns::publish(&mut self, measurement.steps, measurement.tool_calls);
+        #[cfg(target_os = "linux")]
+        if turns_result.is_err() && self.supervisor_temporal_observations.is_some() {
+            self.supervisor_temporal_observations = Some(
+                unavailable_supervisor_temporal_observations("turn publication failed"),
+            );
+        }
+        if turns_result.is_err() {
+            self.invalidate_agent_temporal_observations();
+        }
+        observe(turns_result);
         observe(write_json(
             &self.dir.join("execution-window.json"),
             &self.execution_window_document(),
@@ -3126,7 +3493,7 @@ impl Session {
             measurement.supervisor_observation = None;
             crate::workloads::summary::update_summary(
                 &self.dir,
-                self.run_measurement_record(&measurement)?,
+                self.summary_measurement_record(&measurement)?,
             )?;
             return Err(custody_error);
         }
@@ -3148,7 +3515,7 @@ impl Session {
             measurement.supervisor_observation = None;
             crate::workloads::summary::update_summary(
                 &self.dir,
-                self.run_measurement_record(&measurement)?,
+                self.summary_measurement_record(&measurement)?,
             )?;
             let failure = self.boundary_publication_failure.as_deref().unwrap_or("");
             return Err(format!(
@@ -3202,6 +3569,10 @@ impl Session {
         self.write_bounded_run_record(record.clone())?;
         if let Some(record) = record.as_object_mut() {
             record.remove("supervisor_observation");
+            record.remove("supervisor_temporal_observations");
+            record.remove("agent_temporal_observations");
+            record.remove("agent_temporal_schema");
+            record.remove("agent_temporal_timeline");
         }
         crate::workloads::summary::update_summary(&self.dir, record)?;
         Ok(errors)
@@ -3211,18 +3582,68 @@ impl Session {
         &self,
         measurement: &RunMeasurement<'_>,
     ) -> Result<serde_json::Value, String> {
-        run_measurement_record(measurement, &self.session_temporal_publication)
+        let mut record = run_measurement_record(measurement, &self.session_temporal_publication)?;
+        #[cfg(target_os = "linux")]
+        attach_supervisor_temporal_observations(
+            &mut record,
+            self.supervisor_temporal_observations.as_ref(),
+        );
+        record["agent_temporal_schema"] = serde_json::json!(1);
+        if !self.agent_temporal_observations.is_empty() {
+            record["agent_temporal_observations"] =
+                serde_json::json!(&self.agent_temporal_observations);
+            if let Some(timeline) = &self.agent_temporal_timeline {
+                record["agent_temporal_timeline"] = serde_json::json!(timeline);
+            }
+        }
+        Ok(record)
     }
 
     fn write_run_measurement(&self, measurement: &RunMeasurement<'_>) -> Result<(), String> {
         self.write_bounded_run_record(self.run_measurement_record(measurement)?)
     }
 
+    fn summary_measurement_record(
+        &self,
+        measurement: &RunMeasurement<'_>,
+    ) -> Result<serde_json::Value, String> {
+        let mut record = self.run_measurement_record(measurement)?;
+        if let Some(object) = record.as_object_mut() {
+            object.remove("supervisor_temporal_observations");
+            object.remove("agent_temporal_observations");
+            object.remove("agent_temporal_schema");
+            object.remove("agent_temporal_timeline");
+        }
+        Ok(record)
+    }
+
     fn write_bounded_run_record(&self, mut record: serde_json::Value) -> Result<(), String> {
+        if !crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
+            && let Some(object) = record.as_object_mut()
+            && object.contains_key("agent_temporal_observations")
+        {
+            object.insert("agent_temporal_observations".into(), serde_json::json!({
+                    "apparmor":{"schema_version":1,"collector":"apparmor","status":"unavailable","reason":"summary size limit exceeded"},
+                    "landlock":{"schema_version":1,"collector":"landlock","status":"unavailable","reason":"summary size limit exceeded"}
+                }));
+            object.remove("agent_temporal_timeline");
+        }
         if crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() > 1024 * 1024)
             && let Some(object) = record.as_object_mut()
         {
             object.remove("supervisor_observation");
+        }
+        #[cfg(target_os = "linux")]
+        ensure_supervisor_status_fits(&mut record);
+        if crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() > 1024 * 1024)
+            && let Some(object) = record.as_object_mut()
+        {
+            object.remove("supervisor_temporal_observations");
+        }
+        if crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() > 1024 * 1024)
+            && let Some(object) = record.as_object_mut()
+        {
+            object.remove("agent_temporal_observations");
         }
         write_json(&self.dir.join("run.json"), &record)
     }
@@ -3271,6 +3692,11 @@ impl Session {
                 .map(|collector| collector.producer.stop_budget())
                 .max()
                 .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let deadline = self
+            .supervisor_settlement_deadline
+            .map_or(deadline, |limit| deadline.min(limit));
+
         for collector in &collectors {
             collector.producer.request_stop();
         }
@@ -3965,6 +4391,265 @@ fn clock_ticks_per_second() -> Option<u64> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_finalization_publishes_late_failures_and_interruptions() {
+        struct FailingFinish(bool);
+        impl collectors::CollectorAdapter for FailingFinish {
+            fn id(&self) -> &'static str {
+                "probe-finish-fixture"
+            }
+            fn finish(&self, _: &mut Session) -> Result<(), String> {
+                if self.0 {
+                    crate::interruption::request_for_test();
+                    Ok(())
+                } else {
+                    Err("fixture finalization failure".into())
+                }
+            }
+        }
+        static FAILURE: FailingFinish = FailingFinish(false);
+        static INTERRUPTION: FailingFinish = FailingFinish(true);
+        for adapter in [&FAILURE, &INTERRUPTION] {
+            let root = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-probe-finalization-",
+            )
+            .unwrap();
+            let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+            session.add_test_adapter(adapter);
+            session
+                .event(collectors::LifecycleEvent::RunStarted)
+                .unwrap();
+            session
+                .event(collectors::LifecycleEvent::RunFinishing)
+                .unwrap();
+            assert!(session.finish_attachment_probe().is_err());
+            crate::interruption::clear_for_test();
+            let lifecycle: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join("lifecycle.json")).unwrap()).unwrap();
+            assert_eq!(
+                lifecycle.as_array().unwrap().last().unwrap()["event"]["kind"],
+                "run_failed"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn streamed_supervisor_hook_totals_are_bounded_and_exact() {
+        let event = SupervisorHookObservation {
+            sequence: 1,
+            pid: 42,
+            tid: 42,
+            generation: 10,
+            leader_generation: 10,
+            hook_id: 7,
+            entry_ns: 1,
+            exit_ns: 2,
+        };
+        let mut totals = SupervisorHookCounts::default();
+        for _ in 0..100_001 {
+            totals.observe(&event).unwrap();
+        }
+        let output = totals.json();
+        assert!(valid_supervisor_hook_counts(&output));
+        assert_eq!(output["observed"], 100_001);
+        assert_eq!(
+            output["counts"],
+            serde_json::json!([{"hook_id":7,"count":100001}])
+        );
+        let mut invalid = output.clone();
+        invalid["counts"][0]["count"] = serde_json::json!(100_000);
+        assert!(!valid_supervisor_hook_counts(&invalid));
+        invalid = output.clone();
+        invalid["counts"][0]["path"] = serde_json::json!("secret");
+        assert!(!valid_supervisor_hook_counts(&invalid));
+        invalid = output.clone();
+        invalid["counts"] =
+            serde_json::json!([{"hook_id":7,"count":1},{"hook_id":7,"count":100000}]);
+        assert!(!valid_supervisor_hook_counts(&invalid));
+        let mut invalid_event = event;
+        invalid_event.hook_id = (MAX_SUPERVISOR_HOOK_KIND + 1) as u16;
+        assert!(totals.observe(&invalid_event).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn optional_supervisor_publication_never_expands_run_past_limit() {
+        let mut run = serde_json::json!({"payload":"x".repeat(1024 * 1024 - 30)});
+        let original = run.clone();
+        let summaries = [
+            serde_json::json!({"status":"unavailable"}),
+            serde_json::json!({"status":"unavailable"}),
+        ];
+        attach_supervisor_temporal_observations(&mut run, Some(&summaries));
+        assert_eq!(run, original);
+        let mut small = serde_json::json!({});
+        attach_supervisor_temporal_observations(&mut small, Some(&summaries));
+        assert_eq!(
+            small["supervisor_temporal_observations"]["apparmor"],
+            summaries[0]
+        );
+        let mut bounded = serde_json::json!({});
+        let oversized = [
+            serde_json::json!({"payload":"x".repeat(1024 * 1024)}),
+            serde_json::json!({"status":"unavailable"}),
+        ];
+        attach_supervisor_temporal_observations(&mut bounded, Some(&oversized));
+        for collector in ["apparmor", "landlock"] {
+            let observation = &bounded["supervisor_temporal_observations"][collector];
+            assert_eq!(observation["status"], "unavailable");
+            assert_eq!(observation["reason"], "summary size limit exceeded");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn optional_supervisor_observations_are_not_repeated_in_aggregate_summary() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-summary-bound-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        session.supervisor_temporal_observations = Some([
+            serde_json::json!({"collector":"apparmor", "status":"unavailable"}),
+            serde_json::json!({"collector":"landlock", "status":"unavailable"}),
+        ]);
+        let measurement = publication_tests::fixture_measurement();
+        let run = session.run_measurement_record(&measurement).unwrap();
+        let summary = session.summary_measurement_record(&measurement).unwrap();
+        assert!(run.get("supervisor_temporal_observations").is_some());
+        assert!(summary.get("supervisor_temporal_observations").is_none());
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_supervisor_handoff_remains_unavailable_in_committed_run() {
+        let dir = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-missing-handoff-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.supervisor_temporal_observations =
+            Some(unavailable_supervisor_temporal_observations(
+                "supervisor stream admission or handoff unavailable",
+            ));
+        session
+            .finish(publication_tests::fixture_measurement())
+            .unwrap();
+        let run: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("run.json")).unwrap()).unwrap();
+        for collector in ["apparmor", "landlock"] {
+            assert_eq!(
+                run["supervisor_temporal_observations"][collector]["status"],
+                "unavailable"
+            );
+            assert_eq!(
+                run["supervisor_temporal_observations"][collector]["reason"],
+                "supervisor stream admission or handoff unavailable"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_finalization_reports_lifecycle_publication_failures() {
+        use crate::evidence::{FaultPoint, tests::Scope};
+        for point in [FaultPoint::FileSync, FaultPoint::DirectorySync] {
+            let root =
+                crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-probe-publication-")
+                    .unwrap();
+            let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+            session
+                .event(collectors::LifecycleEvent::RunStarted)
+                .unwrap();
+            session
+                .event(collectors::LifecycleEvent::RunFinishing)
+                .unwrap();
+            let fault = Scope::new(root.join("lifecycle.json"), Some(point), vec![]);
+            let error = session.finish_attachment_probe().unwrap_err();
+            assert_eq!(fault.hits(), 1);
+            if point == FaultPoint::FileSync {
+                assert!(error.contains("not published"), "{error}");
+                assert!(!root.join("lifecycle.json").exists());
+            } else {
+                assert!(error.contains("durability is unconfirmed"), "{error}");
+                assert!(root.join("lifecycle.json").exists());
+            }
+            drop(fault);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_turn_publication_marks_supervisor_observations_unavailable() {
+        use crate::evidence::{FaultPoint, tests::Scope};
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-turn-failure-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        session.supervisor_temporal_observations = Some([
+            serde_json::json!({"collector":"apparmor", "status":"partial"}),
+            serde_json::json!({"collector":"landlock", "status":"partial"}),
+        ]);
+        let fault = Scope::new(
+            root.join("agent-turns.json"),
+            Some(FaultPoint::FileSync),
+            vec![],
+        );
+        assert!(
+            session
+                .finish(publication_tests::fixture_measurement())
+                .is_err()
+        );
+        assert_eq!(fault.hits(), 1);
+        drop(fault);
+        let run: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
+        for collector in ["apparmor", "landlock"] {
+            let observation = &run["supervisor_temporal_observations"][collector];
+            assert_eq!(observation["status"], "unavailable");
+            assert_eq!(observation["reason"], "turn publication failed");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_security_collector_retry_stamps_new_temporal_schema() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-no-security-retry-")
+                .unwrap();
+        let stale = serde_json::json!({"publication":"old","status":"temporal-observation"});
+        fs::write(
+            root.join("apparmor-session-temporal.json"),
+            stale.to_string(),
+        )
+        .unwrap();
+        let session = Session::start_with_collectors(&root, &[], None).unwrap();
+        session
+            .finish(publication_tests::fixture_measurement())
+            .unwrap();
+        let run: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
+        assert_eq!(run["agent_temporal_schema"], 1);
+        assert!(run.get("agent_temporal_observations").is_none());
+        assert_eq!(
+            fs::read_to_string(root.join("apparmor-session-temporal.json")).unwrap(),
+            stale.to_string()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn run_commit_follows_real_security_adapter_and_failure_does_not_update_summary() {
@@ -4064,13 +4749,182 @@ mod tests {
             "asb-supervisor-observation-",
         )
         .unwrap();
-        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let session = Session::start_with_collectors(&root, &[], None).unwrap();
         let target = ProcessIdentity::read(std::process::id()).unwrap();
-        let value = session.supervisor_marker_observations(target);
+        let (value, projection) = session
+            .supervisor_projection()
+            .marker_bounded(target, Instant::now() + Duration::from_secs(2))
+            .unwrap();
         assert_eq!(value["scope"], "live-attach-unqualified");
         assert_eq!(value["collectors"]["apparmor"]["status"], "unavailable");
         assert_eq!(value["collectors"]["landlock"]["status"], "unavailable");
+        drop(projection);
         drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_out_supervisor_projection_retains_raw_and_owner_without_publication() {
+        if std::env::var_os("ASB_TEST_RETAIN_PROJECTION").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::tests::timed_out_supervisor_projection_retains_raw_and_owner_without_publication"])
+                .env("ASB_TEST_RETAIN_PROJECTION", "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-projection-continuation-",
+        )
+        .unwrap();
+        let session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let raw = root.join("retained.raw");
+        fs::write(&raw, b"original evidence").unwrap();
+        let projection = session.supervisor_projection();
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let start = Instant::now();
+        let result =
+            supervisor_stream::project_bounded(start + Duration::from_millis(100), move || {
+                let _projection = projection;
+                entered.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        assert!(result.is_err());
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        session.retain_unprocessed_supervisor();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(fs::read(&raw).unwrap(), b"original evidence");
+        assert!(!root.join("lifecycle.json").exists());
+        assert!(!root.join("measurements.json").exists());
+        let lock = root.join(".asb-measurement-session.lock");
+        assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(owner) = crate::output_lock::OutputLock::acquire(&lock, "busy") {
+                drop(owner);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_execution_end_uses_shared_settlement_deadline() {
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "deadline-fixture"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+        }
+        static FIXTURE: Fixture = Fixture;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-stop-budget-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        session
+            .collectors
+            .push(Collector::fixture("deadline-fixture", &FIXTURE, captures));
+        session.set_supervisor_settlement_deadline(Instant::now());
+        let start = Instant::now();
+        let error = session
+            .event(collectors::LifecycleEvent::AgentExecuteEnd)
+            .unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(session.collectors.is_empty());
+        assert!(!session.stopped_collectors[0].completion.capture_complete);
+        assert!(!session.supervisor_capture_settled());
+        session.retain_unprocessed_supervisor();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_whole_run_settlement_honors_expired_deadline() {
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "deadline-whole-run"
+            }
+        }
+        static FIXTURE: Fixture = Fixture;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-whole-run-budget-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        session
+            .collectors
+            .push(Collector::fixture("deadline-whole-run", &FIXTURE, captures));
+        session.set_supervisor_settlement_deadline(Instant::now());
+        let start = Instant::now();
+        let error = session.settle_supervisor_collectors().unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(session.collectors.is_empty());
+        assert!(!session.stopped_collectors[0].completion.capture_complete);
+        assert!(!session.supervisor_capture_settled());
+        session.retain_unprocessed_supervisor();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_stream_rejects_capture_mutated_after_marker_projection() {
+        use std::io::Read;
+        if std::env::var_os("ASB_TEST_CHANGED_PROJECTION").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::tests::supervisor_stream_rejects_capture_mutated_after_marker_projection"])
+                .env("ASB_TEST_CHANGED_PROJECTION", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-projection-change-")
+                .unwrap();
+        let capture_path = root.join("capture");
+        let capture = crate::evidence::Capture::create(&capture_path).unwrap();
+        let mut writer = capture.writer().unwrap();
+        writer.write_all(b"not a valid capture").unwrap();
+        let owner = std::sync::Arc::new(
+            crate::output_lock::OutputLock::acquire(&root.join("lock"), "busy").unwrap(),
+        );
+        let projection = SupervisorProjection {
+            captures: [Some(capture.duplicate_quiesced().unwrap()), None],
+            _directory_owner: owner,
+        };
+        let target = ProcessIdentity::read(std::process::id()).unwrap();
+        let (_, projection) = projection
+            .marker_bounded(target, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        writer.write_all(b" changed").unwrap();
+        let mut stream = projection
+            .stream_bounded(target, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        assert_eq!(&bytes[20..], &[4, 0, 4, 1, 3]);
+        drop(stream);
+        drop(writer);
+        drop(capture);
         fs::remove_dir_all(root).unwrap();
     }
 
