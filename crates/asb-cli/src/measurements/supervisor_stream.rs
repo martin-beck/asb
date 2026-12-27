@@ -1342,11 +1342,10 @@ mod tests {
             pid: 42,
             start_time_ticks: 123,
         };
-        let directory = crate::fixture_namespace::allocate(
-            &std::env::current_dir().unwrap().join("target"),
-            "landlock-large-handoff-",
-        )
-        .unwrap();
+        let fixture_root = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&fixture_root).unwrap();
+        let directory =
+            crate::fixture_namespace::allocate(&fixture_root, "landlock-large-handoff-").unwrap();
         let capture = crate::evidence::Capture::create(&directory.join("landlock.raw")).unwrap();
         let count = std::env::var("ASB_TEST_RAW_LANDLOCK_EVENTS")
             .ok()
@@ -1462,11 +1461,10 @@ mod tests {
             pid: target["pid"].as_u64().unwrap().try_into().unwrap(),
             start_time_ticks: target["start_time_ticks"].as_u64().unwrap(),
         };
-        let directory = crate::fixture_namespace::allocate(
-            &std::env::current_dir().unwrap().join("target"),
-            "collector-handoff-",
-        )
-        .unwrap();
+        let fixture_root = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&fixture_root).unwrap();
+        let directory =
+            crate::fixture_namespace::allocate(&fixture_root, "collector-handoff-").unwrap();
         let mut captures = [None, None];
         for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
             let capture = crate::evidence::Capture::create(&directory.join(name)).unwrap();
