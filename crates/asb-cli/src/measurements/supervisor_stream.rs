@@ -1,0 +1,1115 @@
+//! Bounded, sealed and path-free supervisor event spool. Temporal matches are not causality.
+use super::{
+    ProcessIdentity, SupervisorHookObservation, marker_descriptor,
+    turn_attribution::SessionCounter,
+    turns::{Boundaries, SessionTimeline},
+};
+use std::io::{BufReader, Read, Write};
+use std::os::fd::AsFd;
+
+// memfd pages consume system memory. High-volume captures exceeding this
+// per-replica budget remain explicitly unavailable, never silently truncated.
+pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
+// The spool is capped at 16 MiB, but parsing it can take several seconds.
+// Bound optional work with headroom without delaying the benchmark indefinitely.
+pub(crate) const SUMMARY_BUDGET: std::time::Duration = std::time::Duration::from_secs(34);
+
+/// Bound aggregate retained stream memory within one ASB process. Contended
+/// replicas skip optional capture rather than delaying benchmark execution.
+static ACTIVE_STREAMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// No stream is constructed unless the controller has reserved capacity.
+#[allow(unsafe_code)] // The borrowed socket and poll/recv buffers remain live for both syscalls.
+pub(crate) fn await_stream_admission(
+    socket: std::os::fd::BorrowedFd<'_>,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    let mut poll = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        if crate::interruption::requested() {
+            return Err("supervisor stream admission interrupted".into());
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("supervisor stream admission timed out".into());
+        }
+        let millis = remaining
+            .min(std::time::Duration::from_millis(50))
+            .as_millis()
+            .max(1) as i32;
+        let result = unsafe { libc::poll(&mut poll, 1, millis) };
+        if result > 0 {
+            break;
+        }
+        if result < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Err("supervisor stream admission unavailable".into());
+        }
+    }
+    let mut byte = [0u8; 1];
+    let count = unsafe {
+        libc::recv(
+            socket.as_raw_fd(),
+            byte.as_mut_ptr().cast(),
+            1,
+            libc::MSG_DONTWAIT,
+        )
+    };
+    if count != 1 || byte[0] != b'S' {
+        return Err("supervisor stream admission unavailable".into());
+    }
+    Ok(())
+}
+
+pub(crate) struct StreamPermit;
+
+static ACTIVE_AGENT_SUMMARY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static ACTIVE_PROJECTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct AgentSummaryPermit;
+
+struct ProjectionPermit;
+
+impl ProjectionPermit {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_PROJECTION
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ProjectionPermit {
+    fn drop(&mut self) {
+        ACTIVE_PROJECTION.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn project_bounded<T: Send + 'static>(
+    deadline: std::time::Instant,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    if crate::interruption::requested() || std::time::Instant::now() >= deadline {
+        return Err("supervisor projection unavailable after deadline or interruption".into());
+    }
+    let permit = ProjectionPermit::try_acquire().ok_or("optional supervisor projection busy")?;
+    wait_bounded(deadline, move || {
+        let _permit = permit;
+        work()
+    })
+}
+
+impl AgentSummaryPermit {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_AGENT_SUMMARY
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for AgentSummaryPermit {
+    fn drop(&mut self) {
+        ACTIVE_AGENT_SUMMARY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn summarize_agent_bounded(
+    job: crate::collectors::SessionTemporalJob,
+    deadline: std::time::Instant,
+) -> Result<serde_json::Value, String> {
+    let permit = AgentSummaryPermit::try_acquire().ok_or("optional agent summary busy")?;
+    wait_bounded(deadline, move || {
+        let _permit = permit;
+        job()
+    })?
+}
+
+/// Allow large validated inputs more processing time while bounding stalled readers.
+pub(crate) fn agent_summary_budget(bytes: u64) -> std::time::Duration {
+    const MIB: u64 = 1024 * 1024;
+    let seconds = 2u64.saturating_add(bytes.saturating_add(4 * MIB - 1) / (4 * MIB));
+    std::time::Duration::from_secs(seconds.min(300))
+}
+
+impl StreamPermit {
+    pub(crate) fn try_acquire() -> Option<Self> {
+        ACTIVE_STREAMS
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acquire_for_test() -> Self {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(permit) = Self::try_acquire() {
+                return permit;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stream permit remained occupied"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+pub(crate) struct ReservedStream {
+    pub(crate) file: std::fs::File,
+    _permit: StreamPermit,
+}
+
+/// A producer with an unconfirmed exit may still hold its memfd. Keep the
+/// process-wide reservation unavailable rather than admitting another spool.
+pub(crate) fn retain_unconfirmed(permit: StreamPermit) {
+    std::mem::forget(permit);
+}
+
+impl ReservedStream {
+    pub(crate) fn new(file: std::fs::File, permit: StreamPermit) -> Self {
+        Self {
+            file,
+            _permit: permit,
+        }
+    }
+
+    /// The peer may retain its descriptor even after handing this one off.
+    pub(crate) fn retain_unconfirmed(self) {
+        let Self { file, _permit } = self;
+        drop(file);
+        retain_unconfirmed(_permit);
+    }
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        ACTIVE_STREAMS.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+const MAGIC: &[u8; 8] = b"ASBSUP01";
+const EVENT_BYTES: usize = 51;
+
+fn write(output: &mut dyn Write, bytes: &[u8]) -> Result<(), String> {
+    output.write_all(bytes).map_err(|error| error.to_string())
+}
+
+pub(crate) fn header(output: &mut dyn Write, target: ProcessIdentity) -> Result<(), String> {
+    write(output, MAGIC)?;
+    write(output, &target.pid.to_le_bytes())?;
+    write(output, &target.start_time_ticks.to_le_bytes())
+}
+
+pub(crate) fn event(
+    output: &mut dyn Write,
+    collector: u8,
+    event: &SupervisorHookObservation,
+) -> Result<(), String> {
+    write(output, &[1, collector])?;
+    write(output, &event.sequence.to_le_bytes())?;
+    write(output, &event.pid.to_le_bytes())?;
+    write(output, &event.tid.to_le_bytes())?;
+    write(output, &event.generation.to_le_bytes())?;
+    write(output, &event.leader_generation.to_le_bytes())?;
+    write(output, &event.hook_id.to_le_bytes())?;
+    write(output, &event.entry_ns.to_le_bytes())?;
+    write(output, &event.exit_ns.to_le_bytes())
+}
+
+pub(crate) fn collector_end(
+    output: &mut dyn Write,
+    collector: u8,
+    totals: &serde_json::Value,
+) -> Result<(), String> {
+    let count = totals["hook_totals"]["observed"]
+        .as_u64()
+        .ok_or("missing supervisor count")?;
+    let loss = match totals["hook_quality"].as_str() {
+        Some("unqualified-live-attach") => 0,
+        Some("unavailable-recorded-loss") => 1,
+        _ => return Err("invalid supervisor hook quality".into()),
+    };
+    write(output, &[2, collector, loss])?;
+    write(output, &count.to_le_bytes())
+}
+
+pub(crate) fn end(output: &mut dyn Write) -> Result<(), String> {
+    write(output, &[3])
+}
+
+/// A failed section can follow partial events; the receiver discards them.
+pub(crate) fn collector_unavailable(output: &mut dyn Write, collector: u8) -> Result<(), String> {
+    write(output, &[4, collector])
+}
+
+pub(crate) fn section(
+    output: &mut marker_descriptor::SectionWriter<'_>,
+    collector: u8,
+    build: impl FnOnce(&mut marker_descriptor::SectionWriter<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let checkpoint = output.position();
+    let capacity = output.capacity();
+    output.set_limit(capacity)?;
+    let reserve = if collector == 0 { 3 } else { 1 };
+    let result = capacity
+        .checked_sub(reserve)
+        .ok_or_else(|| "supervisor section budget exhausted".to_owned())
+        .and_then(|limit| output.set_limit(limit))
+        .and_then(|()| build(output));
+    if result.is_err() {
+        output.rollback(checkpoint)?;
+        output.set_limit(capacity)?;
+        collector_unavailable(output, collector)?;
+    }
+    output.set_limit(capacity)?;
+    Ok(())
+}
+
+fn read_u64(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes.try_into().expect("fixed field"))
+}
+fn read_u32(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes.try_into().expect("fixed field"))
+}
+
+/// Consume only an immutable descriptor and require complete ordered collector frames.
+pub(crate) fn summarize(
+    file: &std::fs::File,
+    target: ProcessIdentity,
+    boundaries: &Boundaries,
+    sessions: &SessionTimeline,
+    execution: &serde_json::Value,
+) -> Result<[serde_json::Value; 2], String> {
+    marker_descriptor::validate_sealed(file.as_fd(), MAX_BYTES as i64)
+        .map_err(|error| error.to_string())?;
+    let clock = super::turns::supervisor_kernel_clock(boundaries, execution)
+        .ok_or("supervisor/agent clock correspondence unavailable")?;
+    let mut counters = [
+        SessionCounter::new(boundaries, sessions)?,
+        SessionCounter::new(boundaries, sessions)?,
+    ];
+    let reopened = std::fs::File::open(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(file)
+    ))
+    .map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(reopened);
+    let mut head = [0; 20];
+    reader
+        .read_exact(&mut head)
+        .map_err(|_| "truncated supervisor stream")?;
+    if &head[..8] != MAGIC
+        || read_u32(&head[8..12]) != target.pid
+        || read_u64(&head[12..20]) != target.start_time_ticks
+    {
+        return Err("supervisor stream target mismatch".into());
+    }
+    let mut current = 0usize;
+    let mut seen = [0u64; 2];
+    let mut previous = [0u64; 2];
+    let mut losses = [false; 2];
+    let mut unavailable = [false; 2];
+    loop {
+        let mut tag = [0u8; 1];
+        reader
+            .read_exact(&mut tag)
+            .map_err(|_| "truncated supervisor stream")?;
+        match tag[0] {
+            1 if current < 2 => {
+                let mut body = [0u8; EVENT_BYTES];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor event")?;
+                if body[0] as usize != current {
+                    return Err("supervisor collector order mismatch".into());
+                }
+                let event = SupervisorHookObservation {
+                    sequence: read_u64(&body[1..9]),
+                    pid: read_u32(&body[9..13]),
+                    tid: read_u32(&body[13..17]),
+                    generation: read_u64(&body[17..25]),
+                    leader_generation: read_u64(&body[25..33]),
+                    hook_id: u16::from_le_bytes(body[33..35].try_into().unwrap()),
+                    entry_ns: read_u64(&body[35..43]),
+                    exit_ns: read_u64(&body[43..51]),
+                };
+                if !event.valid()
+                    || usize::from(event.hook_id) > super::MAX_SUPERVISOR_HOOK_KIND
+                    || event.sequence <= previous[current]
+                {
+                    return Err("invalid supervisor event".into());
+                }
+                previous[current] = event.sequence;
+                seen[current] = seen[current]
+                    .checked_add(1)
+                    .ok_or("supervisor event count overflow")?;
+                counters[current].observe_hook(
+                    clock.normalize(event.entry_ns),
+                    clock.normalize(event.exit_ns),
+                    Some(event.hook_id),
+                );
+            }
+            2 if current < 2 => {
+                let mut body = [0u8; 10];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor collector end")?;
+                if body[0] as usize != current
+                    || body[1] > 1
+                    || read_u64(&body[2..10]) != seen[current]
+                {
+                    return Err("supervisor collector count or quality mismatch".into());
+                }
+                losses[current] = body[1] != 0;
+                current += 1;
+            }
+            3 if current == 2 => {
+                let mut trailing = [0u8; 1];
+                if reader
+                    .read(&mut trailing)
+                    .map_err(|error| error.to_string())?
+                    != 0
+                {
+                    return Err("trailing supervisor stream data".into());
+                }
+                break;
+            }
+            4 if current < 2 => {
+                let mut collector = [0u8; 1];
+                reader
+                    .read_exact(&mut collector)
+                    .map_err(|_| "truncated supervisor unavailable frame")?;
+                if collector[0] as usize != current {
+                    return Err("supervisor collector order mismatch".into());
+                }
+                unavailable[current] = true;
+                current += 1;
+            }
+            _ => return Err("invalid supervisor stream order".into()),
+        }
+    }
+    Ok(std::array::from_fn(|index| {
+        let name = ["apparmor", "landlock"][index];
+        if unavailable[index] {
+            return serde_json::json!({"schema_version":1,"collector":name,"status":"unavailable",
+                "reason":"supervisor collector capture unavailable"});
+        }
+        let mut document = counters[index].document(name);
+        document["scope"] = serde_json::json!(
+            "live-attached supervisor hook intervals; temporal overlap is not causal ownership"
+        );
+        document["capture_quality"] = serde_json::json!({"live_attach":true,"admission_precedes_execution":false,"reader_drained":false,"recorded_hook_loss":losses[index]});
+        document
+    }))
+}
+
+pub(crate) fn has_valid_turn_evidence(
+    boundaries: Option<&Boundaries>,
+    reported: Option<u64>,
+    operations: &[super::turns::SemanticOperation],
+) -> bool {
+    boundaries.is_some_and(|boundaries| {
+        boundaries.validate(reported).is_ok()
+            && super::turns::validate_semantic_operations(operations, boundaries).is_ok()
+    })
+}
+
+/// Bound the caller's wait for optional aggregation. A timed-out worker keeps
+/// its stream reservation until it exits and cannot publish a late result.
+pub(crate) fn summarize_bounded(
+    stream: ReservedStream,
+    target: ProcessIdentity,
+    boundaries: Boundaries,
+    sessions: SessionTimeline,
+    execution: serde_json::Value,
+    deadline: std::time::Instant,
+) -> Result<[serde_json::Value; 2], String> {
+    wait_bounded(deadline, move || {
+        summarize(&stream.file, target, &boundaries, &sessions, &execution)
+    })?
+}
+
+pub(crate) fn wait_bounded<T: Send + 'static>(
+    deadline: std::time::Instant,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("asb-supervisor-summary".into())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })
+        .map_err(|error| error.to_string())?;
+    loop {
+        if crate::interruption::requested() {
+            return Err("supervisor summary interrupted".into());
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("supervisor summary deadline exceeded".into());
+        }
+        match receiver.recv_timeout(remaining.min(std::time::Duration::from_millis(50))) {
+            Ok(value) => return Ok(value),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("supervisor summary worker exited".into());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::measurements::turns::{self, Turn};
+
+    #[test]
+    fn stalled_summary_is_bounded_and_late_result_is_not_published() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        let result = wait_bounded(start + std::time::Duration::from_millis(50), move || {
+            let _ = blocked.recv();
+            "late summary"
+        });
+        assert!(result.is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn stalled_projection_keeps_capture_custody_and_rejects_late_result() {
+        if std::env::var_os("ASB_TEST_STALLED_PROJECTION").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::supervisor_stream::tests::stalled_projection_keeps_capture_custody_and_rejects_late_result"])
+                .env("ASB_TEST_STALLED_PROJECTION", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-projection-custody-")
+                .unwrap();
+        let lock = root.join("lock");
+        let owner =
+            std::sync::Arc::new(crate::output_lock::OutputLock::acquire(&lock, "busy").unwrap());
+        let capture = crate::evidence::Capture::create(&root.join("capture")).unwrap();
+        let copied = capture.duplicate_quiesced().unwrap();
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker_owner = owner.clone();
+        let start = std::time::Instant::now();
+        let result = project_bounded(start + std::time::Duration::from_millis(100), move || {
+            let _capture = copied;
+            let _owner = worker_owner;
+            entered.send(()).unwrap();
+            release_rx.recv().unwrap();
+            "private late result"
+        });
+        assert!(result.is_err());
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        drop(owner);
+        assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
+        assert!(ProjectionPermit::try_acquire().is_none());
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(permit) = ProjectionPermit::try_acquire() {
+                drop(permit);
+                if let Ok(owner) = crate::output_lock::OutputLock::acquire(&lock, "busy") {
+                    drop(owner);
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(capture);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stalled_agent_read_is_bounded_and_holds_its_reservation() {
+        if std::env::var_os("ASB_TEST_STALLED_AGENT_SUMMARY").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::supervisor_stream::tests::stalled_agent_read_is_bounded_and_holds_its_reservation"])
+                .env("ASB_TEST_STALLED_AGENT_SUMMARY", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        let result = summarize_agent_bounded(
+            Box::new(move || {
+                blocked.recv().unwrap();
+                Ok(serde_json::json!({"status":"late"}))
+            }),
+            start + std::time::Duration::from_millis(50),
+        );
+        assert!(result.is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(AgentSummaryPermit::try_acquire().is_none());
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while AgentSummaryPermit::try_acquire().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn agent_summary_budget_scales_and_is_capped() {
+        assert_eq!(agent_summary_budget(0), std::time::Duration::from_secs(2));
+        assert_eq!(
+            agent_summary_budget(653_857_981),
+            std::time::Duration::from_secs(158)
+        );
+        assert!(agent_summary_budget(1_020_000_000) >= std::time::Duration::from_secs(240));
+        assert_eq!(
+            agent_summary_budget(u64::MAX),
+            std::time::Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn interrupted_summary_stops_waiting_and_keeps_worker_custody() {
+        if std::env::var_os("ASB_TEST_INTERRUPTED_SUMMARY").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::supervisor_stream::tests::interrupted_summary_stops_waiting_and_keeps_worker_custody"])
+                .env("ASB_TEST_INTERRUPTED_SUMMARY", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        crate::interruption::request_from_for_test(interrupted);
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let result = summarize_agent_bounded(
+            Box::new(move || {
+                let _ = blocked.recv();
+                Ok(serde_json::json!({"status":"late"}))
+            }),
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        crate::interruption::clear_for_test();
+        assert!(result.unwrap_err().contains("interrupted"));
+        assert!(AgentSummaryPermit::try_acquire().is_none());
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while AgentSummaryPermit::try_acquire().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn fixture() -> (Boundaries, SessionTimeline, serde_json::Value) {
+        let evidence = turns::current_monotonic_clock_evidence().unwrap();
+        let boundaries = Boundaries {
+            schema_version: 1,
+            clock: "CLOCK_MONOTONIC".into(),
+            clock_domain: turns::clock_domain().unwrap(),
+            kernel_monotonic_offset_seconds: Some(evidence.offset_seconds),
+            kernel_monotonic_offset_nanos: Some(evidence.offset_nanos),
+            kernel_monotonic_boot_domain: Some(evidence.boot_domain.clone()),
+            edge_attribution_envelope: None,
+            completed: true,
+            turn_end_events: 2,
+            total_turns: 2,
+            turns: vec![
+                Turn {
+                    index: 1,
+                    start_ns: 10,
+                    end_ns: 20,
+                    tool_calls: None,
+                },
+                Turn {
+                    index: 2,
+                    start_ns: 20,
+                    end_ns: 30,
+                    tool_calls: None,
+                },
+            ],
+        };
+        let sessions = SessionTimeline::pi_root(&boundaries);
+        let execution = serde_json::json!({"schema_version":1,"status":"observed",
+            "scope":"controller-post-resume-observation-v1","clock":"CLOCK_MONOTONIC",
+            "root":null,"live_observations":0,"start_bound_ns":1,"end_bound_ns":40,
+            "phase_clock_begin":evidence,"phase_clock_end":evidence});
+        assert_eq!(evidence.offset_seconds, 0);
+        assert_eq!(evidence.offset_nanos, 0);
+        (boundaries, sessions, execution)
+    }
+
+    fn make_stream(extra: usize) -> std::fs::File {
+        marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+            header(output, ProcessIdentity { pid: 42, start_time_ticks: 100 })?;
+            for collector in 0..2u8 {
+                for index in 0..extra {
+                    event(output, collector, &SupervisorHookObservation {
+                        sequence: index as u64 + 1, pid: 42, tid: 42, generation: 1,
+                        leader_generation: 1, hook_id: 7, entry_ns: 11, exit_ns: 12,
+                    })?;
+                }
+                collector_end(output, collector, &serde_json::json!({"hook_totals":{"observed":extra},
+                    "hook_quality":if collector == 0 { "unqualified-live-attach" } else { "unavailable-recorded-loss" }}))?;
+            }
+            end(output)
+        }).unwrap()
+    }
+    #[test]
+    fn near_capacity_stream_summarizes_within_bounded_budget() {
+        if std::env::var_os("ASB_TEST_NEAR_CAPACITY").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::supervisor_stream::tests::near_capacity_stream_summarizes_within_bounded_budget"])
+                .env("ASB_TEST_NEAR_CAPACITY", "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let file = make_stream(150_000);
+        assert!(file.metadata().unwrap().len() > 14 * 1024 * 1024);
+        let stream = ReservedStream::new(file, StreamPermit::try_acquire().unwrap());
+        let (boundaries, sessions, execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let result = summarize_bounded(
+            stream,
+            target,
+            boundaries,
+            sessions,
+            execution,
+            std::time::Instant::now() + SUMMARY_BUDGET,
+        )
+        .unwrap();
+        assert_eq!(result[0]["observed"], 150_000);
+        assert_eq!(result[1]["observed"], 150_000);
+    }
+
+    #[test]
+    fn supervisor_stream_classifies_large_validated_capture_and_rejects_bad_clock() {
+        let (boundaries, sessions, mut execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let stream = make_stream(100_001);
+        let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+        assert_eq!(result[0]["observed"], 100_001);
+        assert_eq!(result[0]["by_session_turn"][0]["events"], 100_001);
+        assert_eq!(result[1]["capture_quality"]["recorded_hook_loss"], true);
+        assert!(
+            summarize(
+                &stream,
+                ProcessIdentity {
+                    pid: 43,
+                    start_time_ticks: 100
+                },
+                &boundaries,
+                &sessions,
+                &execution
+            )
+            .is_err()
+        );
+        execution["phase_clock_end"]["offset_nanos"] = serde_json::json!(999);
+        assert!(summarize(&stream, target, &boundaries, &sessions, &execution).is_err());
+    }
+
+    #[test]
+    fn supervisor_stream_rejects_truncation_and_unsealed_data() {
+        let (boundaries, sessions, execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let truncated =
+            marker_descriptor::sealed_stream(MAX_BYTES, |output| header(output, target)).unwrap();
+        assert!(summarize(&truncated, target, &boundaries, &sessions, &execution).is_err());
+        assert!(marker_descriptor::sealed_stream(4, |output| header(output, target)).is_err());
+        let bad_count = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+            header(output, target)?;
+            collector_end(output, 0, &serde_json::json!({"hook_totals":{"observed":1},"hook_quality":"unqualified-live-attach"}))?;
+            collector_end(output, 1, &serde_json::json!({"hook_totals":{"observed":0},"hook_quality":"unqualified-live-attach"}))?;
+            end(output)
+        }).unwrap();
+        assert!(summarize(&bad_count, target, &boundaries, &sessions, &execution).is_err());
+    }
+
+    #[test]
+    fn supervisor_stream_discards_partial_collector_and_keeps_other_hook_counts() {
+        let (boundaries, sessions, execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let stream = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+            header(output, target)?;
+            let mut item = SupervisorHookObservation {
+                sequence: 1,
+                pid: 100,
+                tid: 101,
+                generation: 1,
+                leader_generation: 1,
+                hook_id: 7,
+                entry_ns: 11,
+                exit_ns: 12,
+            };
+            event(output, 0, &item)?;
+            collector_unavailable(output, 0)?;
+            event(output, 1, &item)?;
+            item.sequence = 2;
+            item.hook_id = 8;
+            event(output, 1, &item)?;
+            collector_end(
+                output,
+                1,
+                &serde_json::json!({"hook_totals":{"observed":2},
+                "hook_quality":"unavailable-recorded-loss"}),
+            )?;
+            end(output)
+        })
+        .unwrap();
+        let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+        assert_eq!(result[0]["status"], "unavailable");
+        assert_eq!(result[1]["observed"], 2);
+        assert_eq!(
+            result[1]["by_session_turn"][0]["hooks"],
+            serde_json::json!([
+            {"hook_id":7,"events":1}, {"hook_id":8,"events":1}])
+        );
+        assert_eq!(result[1]["capture_quality"]["recorded_hook_loss"], true);
+        assert!(result[1]["scope"].as_str().unwrap().contains("not causal"));
+    }
+
+    #[test]
+    fn supervisor_stream_rejects_wrong_partial_collector_and_truncated_frames() {
+        let (boundaries, sessions, execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        for bytes in [&[4, 1][..], &[4][..]] {
+            let stream = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+                header(output, target)?;
+                write(output, bytes)
+            })
+            .unwrap();
+            assert!(summarize(&stream, target, &boundaries, &sessions, &execution).is_err());
+        }
+    }
+
+    #[test]
+    fn failed_collector_section_rolls_back_every_partial_frame_offset() {
+        let (boundaries, sessions, execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let item = SupervisorHookObservation {
+            sequence: 1,
+            pid: 42,
+            tid: 42,
+            generation: 1,
+            leader_generation: 1,
+            hook_id: 7,
+            entry_ns: 11,
+            exit_ns: 12,
+        };
+        for offset in 0..52 {
+            let stream = marker_descriptor::sealed_section_stream_until(
+                256,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                |output| {
+                    header(output, target)?;
+                    section(output, 0, |output| {
+                        output
+                            .write_all(&vec![1; offset])
+                            .map_err(|e| e.to_string())?;
+                        Err("injected partial write".into())
+                    })?;
+                    section(output, 1, |output| {
+                        event(output, 1, &item)?;
+                        collector_end(
+                            output,
+                            1,
+                            &serde_json::json!({"hook_totals":{"observed":1},
+                            "hook_quality":"unqualified-live-attach"}),
+                        )
+                    })?;
+                    end(output)
+                },
+            )
+            .unwrap();
+            let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+            assert_eq!(result[0]["status"], "unavailable", "offset {offset}");
+            assert_eq!(result[1]["observed"], 1, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn overflowing_first_collector_leaves_room_for_second_collector() {
+        let (boundaries, sessions, execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let item = SupervisorHookObservation {
+            sequence: 1,
+            pid: 42,
+            tid: 42,
+            generation: 1,
+            leader_generation: 1,
+            hook_id: 7,
+            entry_ns: 11,
+            exit_ns: 12,
+        };
+        for capacity in 86..=138 {
+            let stream = marker_descriptor::sealed_section_stream_until(
+                capacity,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                |output| {
+                    header(output, target)?;
+                    section(output, 0, |output| {
+                        for _ in 0..10 {
+                            event(output, 0, &item)?;
+                        }
+                        Ok(())
+                    })?;
+                    section(output, 1, |output| {
+                        event(output, 1, &item)?;
+                        collector_end(
+                            output,
+                            1,
+                            &serde_json::json!({"hook_totals":{"observed":1},
+                            "hook_quality":"unqualified-live-attach"}),
+                        )
+                    })?;
+                    end(output)
+                },
+            )
+            .unwrap();
+            let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+            assert_eq!(result[0]["status"], "unavailable", "capacity {capacity}");
+            assert_eq!(result[1]["observed"], 1, "capacity {capacity}");
+        }
+    }
+
+    #[test]
+    fn full_first_section_can_leave_only_second_unavailable_marker() {
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let stream = marker_descriptor::sealed_section_stream_until(
+            34,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            |output| {
+                header(output, target)?;
+                section(output, 0, |output| {
+                    collector_end(
+                        output,
+                        0,
+                        &serde_json::json!({"hook_totals":{"observed":0},
+                        "hook_quality":"unqualified-live-attach"}),
+                    )
+                })?;
+                section(output, 1, |output| {
+                    collector_end(
+                        output,
+                        1,
+                        &serde_json::json!({"hook_totals":{"observed":0},
+                        "hook_quality":"unqualified-live-attach"}),
+                    )
+                })?;
+                end(output)
+            },
+        )
+        .unwrap();
+        let (boundaries, sessions, execution) = fixture();
+        let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+        assert_eq!(result[0]["observed"], 0);
+        assert_eq!(result[1]["status"], "unavailable");
+    }
+
+    #[test]
+    fn near_capacity_valid_first_section_survives_second_failure() {
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let item = SupervisorHookObservation {
+            sequence: 1,
+            pid: 42,
+            tid: 42,
+            generation: 1,
+            leader_generation: 1,
+            hook_id: 7,
+            entry_ns: 11,
+            exit_ns: 12,
+        };
+        let stream = marker_descriptor::sealed_section_stream_until(
+            86,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            |output| {
+                header(output, target)?;
+                section(output, 0, |output| {
+                    event(output, 0, &item)?;
+                    collector_end(
+                        output,
+                        0,
+                        &serde_json::json!({"hook_totals":{"observed":1},
+                        "hook_quality":"unqualified-live-attach"}),
+                    )
+                })?;
+                section(output, 1, |output| {
+                    collector_end(
+                        output,
+                        1,
+                        &serde_json::json!({"hook_totals":{"observed":0},
+                        "hook_quality":"unqualified-live-attach"}),
+                    )
+                })?;
+                end(output)
+            },
+        )
+        .unwrap();
+        let (boundaries, sessions, execution) = fixture();
+        let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+        assert_eq!(result[0]["observed"], 1);
+        assert_eq!(result[1]["status"], "unavailable");
+    }
+
+    #[test]
+    fn supervisor_stream_requires_valid_reported_turns_and_semantic_operations() {
+        let (boundaries, _, _) = fixture();
+        assert!(has_valid_turn_evidence(Some(&boundaries), Some(2), &[]));
+        assert!(!has_valid_turn_evidence(Some(&boundaries), Some(3), &[]));
+        assert!(!has_valid_turn_evidence(None, Some(2), &[]));
+        let bad = super::super::turns::SemanticOperation {
+            id: "invalid".into(),
+            turn: 999,
+            parent: None,
+            kind: "agent.turn".into(),
+            source: "invalid".into(),
+            proxy_call_id_sha256: None,
+            native_call_id_sha256: None,
+        };
+        assert!(!has_valid_turn_evidence(Some(&boundaries), Some(2), &[bad]));
+    }
+
+    #[test]
+    fn stream_permit_excludes_competitors_and_releases_with_descriptor() {
+        // Other tests may temporarily hold the process-wide permit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let permit = loop {
+            if let Some(permit) = StreamPermit::try_acquire() {
+                break permit;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        let stream = ReservedStream::new(std::fs::File::open("/dev/null").unwrap(), permit);
+        let denied = std::thread::spawn(|| StreamPermit::try_acquire().is_none())
+            .join()
+            .unwrap();
+        assert!(denied);
+        drop(stream);
+        assert!(StreamPermit::try_acquire().is_some());
+    }
+
+    #[test]
+    fn stream_admission_requires_explicit_controller_byte() {
+        use std::os::fd::AsFd;
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(await_stream_admission(reader.as_fd(), std::time::Instant::now()).is_err());
+        writer.write_all(b"X").unwrap();
+        assert!(
+            await_stream_admission(
+                reader.as_fd(),
+                std::time::Instant::now() + std::time::Duration::from_secs(1)
+            )
+            .is_err()
+        );
+        writer.write_all(b"S").unwrap();
+        assert!(
+            await_stream_admission(
+                reader.as_fd(),
+                std::time::Instant::now() + std::time::Duration::from_secs(1)
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn stream_admission_observes_interruption_while_waiting() {
+        use std::os::fd::AsFd;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let interrupted = std::sync::Arc::new(AtomicBool::new(false));
+        let signal = interrupted.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            signal.store(true, Ordering::Release);
+        });
+        crate::interruption::request_from_for_test(interrupted);
+        let start = std::time::Instant::now();
+        let result =
+            await_stream_admission(reader.as_fd(), start + std::time::Duration::from_secs(30));
+        crate::interruption::clear_for_test();
+        trigger.join().unwrap();
+        assert!(result.unwrap_err().contains("interrupted"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn supervisor_stream_explicitly_fails_above_memory_budget() {
+        assert!(
+            marker_descriptor::sealed_stream(128, |output| {
+                header(
+                    output,
+                    ProcessIdentity {
+                        pid: 42,
+                        start_time_ticks: 100,
+                    },
+                )?;
+                let event = SupervisorHookObservation {
+                    sequence: 1,
+                    pid: 42,
+                    tid: 42,
+                    generation: 1,
+                    leader_generation: 1,
+                    hook_id: 7,
+                    entry_ns: 11,
+                    exit_ns: 12,
+                };
+                for _ in 0..10 {
+                    super::event(output, 0, &event)?;
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+    }
+}

@@ -23,6 +23,7 @@ struct Options {
 struct SupervisorControl {
     expected: crate::measurements::ProcessIdentity,
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop_deadline: std::sync::Arc<std::sync::OnceLock<std::time::Instant>>,
     marker: Option<std::os::fd::OwnedFd>,
 }
 
@@ -117,8 +118,14 @@ pub(super) fn supervisor_entry(args: &[OsString]) -> ExitCode {
         };
         let stopped = Arc::new(AtomicBool::new(false));
         let watcher = Arc::clone(&stopped);
+        let stop_deadline = Arc::new(std::sync::OnceLock::new());
+        let watcher_deadline = Arc::clone(&stop_deadline);
         std::thread::spawn(move || {
+            // The marker socket carries an explicit stop byte; the legacy pipe
+            // still stops on EOF. Either wakes this watcher exactly once.
             let _ = std::io::stdin().read(&mut [0u8; 1]);
+            let _ = watcher_deadline
+                .set(std::time::Instant::now() + std::time::Duration::from_secs(300));
             watcher.store(true, Ordering::Release);
         });
         attach(
@@ -127,6 +134,7 @@ pub(super) fn supervisor_entry(args: &[OsString]) -> ExitCode {
             Some(SupervisorControl {
                 expected,
                 stopped,
+                stop_deadline,
                 marker,
             }),
         )
@@ -2172,6 +2180,34 @@ fn check_attach_session_health(
 }
 
 #[cfg(target_os = "linux")]
+fn send_supervisor_observation(
+    socket: std::os::fd::BorrowedFd<'_>,
+    observation: &serde_json::Value,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    use std::os::fd::AsFd;
+    use std::time::{Duration, Instant};
+
+    if crate::interruption::requested() {
+        return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+    }
+    if Instant::now() >= deadline {
+        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+    }
+    let bytes = serde_json::to_vec(observation).map_err(std::io::Error::other)?;
+    let snapshot = crate::measurements::marker_descriptor::sealed_snapshot(
+        &bytes,
+        crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES,
+    )?;
+    crate::measurements::marker_descriptor::send_snapshot_until(
+        socket,
+        snapshot.as_fd(),
+        deadline.min(Instant::now() + Duration::from_secs(2)),
+        crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES as i64,
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn begin_attach_execution(session: &mut AttachSession) -> Result<(), String> {
     session
         .session
@@ -2671,6 +2707,7 @@ fn attach_selected(
     }
     let mut errors = Vec::new();
     let mut root_results = Vec::new();
+    let mut projection_unconfirmed = false;
     for (index, current) in sessions.into_iter().enumerate() {
         let AttachSession {
             directory,
@@ -2678,11 +2715,27 @@ fn attach_selected(
             mut session,
             startup_completed,
         } = current;
+        // The supervisor deadline starts when its controller requests stop.
+        let projection_deadline = control
+            .as_ref()
+            .and_then(|control| control.stop_deadline.get().copied())
+            .unwrap_or_else(|| std::time::Instant::now() + session.supervisor_stream_budget());
+        if control.is_some() {
+            session.set_supervisor_settlement_deadline(projection_deadline);
+        }
         let errors_before = errors.len();
         for &event in attach_terminal_events(startup_completed) {
             if let Err(error) = session.event(event) {
                 errors.push(error);
             }
+        }
+        if control.is_some()
+            && let Err(error) = session.settle_supervisor_collectors()
+        {
+            errors.push(error);
+        }
+        if control.is_some() && !session.supervisor_capture_settled() {
+            projection_unconfirmed = true;
         }
         if control
             .as_ref()
@@ -2690,27 +2743,78 @@ fn attach_selected(
             .is_some()
         {
             use std::os::fd::AsFd;
-            let observation = crate::measurements::bound_supervisor_transport(
-                session.supervisor_marker_observations(identities[index]),
-            );
-            let sent = serde_json::to_vec(&observation).ok().is_some_and(|bytes| {
-                crate::measurements::marker_descriptor::sealed_snapshot(
-                    &bytes,
-                    crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES,
-                )
-                .is_ok_and(|snapshot| {
-                    crate::measurements::marker_descriptor::send_snapshot_until(
-                        std::io::stdin().as_fd(),
-                        snapshot.as_fd(),
-                        std::time::Instant::now() + std::time::Duration::from_secs(2),
-                        crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES as i64,
+            let stream_deadline = projection_deadline;
+            let projection = if projection_unconfirmed {
+                Err("supervisor collector settlement unconfirmed".into())
+            } else {
+                session
+                    .supervisor_projection()
+                    .marker_bounded(identities[index], stream_deadline)
+            };
+            let (observation, projection) = match projection {
+                Ok((observation, projection)) => (observation, Some(projection)),
+                Err(_) => {
+                    projection_unconfirmed = true;
+                    (
+                        serde_json::json!({
+                            "schema_version": 3, "scope": "live-attach-unqualified",
+                            "target": identities[index], "collectors": {
+                                "apparmor": {"status":"unavailable"},
+                                "landlock": {"status":"unavailable"}
+                            }
+                        }),
+                        None,
                     )
-                    .is_ok()
-                })
-            });
+                }
+            };
+            let observation = crate::measurements::bound_supervisor_transport(observation);
+            let sent = send_supervisor_observation(
+                std::io::stdin().as_fd(),
+                &observation,
+                stream_deadline,
+            )
+            .is_ok();
             if !sent {
                 eprintln!("clog: optional supervisor observations could not be handed off");
+            } else if let Some(projection) = projection {
+                let stream = crate::measurements::supervisor_stream::await_stream_admission(
+                    std::io::stdin().as_fd(),
+                    stream_deadline,
+                )
+                .and_then(|()| {
+                    projection
+                        .stream_bounded(identities[index], stream_deadline)
+                        .inspect_err(|_| {
+                            projection_unconfirmed = true;
+                        })
+                });
+                if stream
+                    .and_then(|stream| {
+                        crate::measurements::marker_descriptor::send_snapshot_until(
+                            std::io::stdin().as_fd(),
+                            stream.as_fd(),
+                            stream_deadline,
+                            crate::measurements::supervisor_stream::MAX_BYTES as i64,
+                        )
+                        .map_err(|error| error.to_string())
+                    })
+                    .is_err()
+                {
+                    eprintln!("clog: optional timestamped supervisor stream handoff failed");
+                }
             }
+        }
+        if projection_unconfirmed {
+            session.retain_unprocessed_supervisor();
+            root_results.push(serde_json::json!({
+                "root": identities[index],
+                "startup_status": if startup_completed { "completed" } else { "failed-or-interrupted" },
+                "settlement_status": "unconfirmed",
+                "reports_status": "unavailable",
+                "metadata_status": "not-published",
+                "errors": ["optional supervisor projection unavailable; raw capture retained"]
+            }));
+            continue;
         }
         if let Err(error) = session.finish_standalone() {
             errors.push(error);
@@ -2804,7 +2908,7 @@ fn attach_selected(
             "overall_startup_status": startup_status,
             "startup_error": startup_error,
             "stop_reason": stop_reason,
-            "settlement_status": if !errors.is_empty() { "failed" } else if constructor_settlement_unconfirmed { "unconfirmed" } else { "completed" },
+            "settlement_status": if !errors.is_empty() { "failed" } else if constructor_settlement_unconfirmed || projection_unconfirmed { "unconfirmed" } else { "completed" },
             "requested_roots": identities,
             "roots": root_results,
             "errors": errors,
@@ -3472,6 +3576,70 @@ fn render_report_with_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_receipt_handoff_obeys_projection_deadline_and_interruption() {
+        use std::io::{ErrorKind, Write};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        let (sender, _receiver) = UnixStream::pair().unwrap();
+        sender.set_nonblocking(true).unwrap();
+        let mut writer = &sender;
+        loop {
+            match writer.write(&[0; 4096]) {
+                Ok(0) => panic!("socket unexpectedly stopped accepting bytes"),
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("failed to fill socket: {error}"),
+            }
+        }
+        let observation = serde_json::json!({"schema_version": 3});
+        let started = Instant::now();
+        assert_eq!(
+            send_supervisor_observation(sender.as_fd(), &observation, started)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::TimedOut,
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let started = Instant::now();
+        assert_eq!(
+            send_supervisor_observation(
+                sender.as_fd(),
+                &observation,
+                started + Duration::from_millis(100)
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::TimedOut,
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let flag = Arc::new(AtomicBool::new(false));
+        crate::interruption::request_from_for_test(Arc::clone(&flag));
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            flag.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let result = send_supervisor_observation(
+            sender.as_fd(),
+            &observation,
+            started + Duration::from_secs(5),
+        );
+        crate::interruption::clear_for_test();
+        trigger.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 
     #[cfg(target_os = "linux")]
     struct AttachTarget(std::process::Child);
@@ -5246,6 +5414,7 @@ mod tests {
         let control = SupervisorControl {
             expected: identity,
             stopped: stopped.clone(),
+            stop_deadline: Default::default(),
             marker: None,
         };
         let observer = std::thread::spawn(move || {
@@ -5295,6 +5464,7 @@ mod tests {
         let control = SupervisorControl {
             expected: identity,
             stopped: Arc::new(AtomicBool::new(true)),
+            stop_deadline: Default::default(),
             marker: None,
         };
         let destination = output.join("not-created");
@@ -5374,6 +5544,7 @@ mod tests {
             Some(SupervisorControl {
                 expected: identity,
                 stopped,
+                stop_deadline: Default::default(),
                 marker: None,
             }),
             output.clone(),
@@ -5755,6 +5926,7 @@ mod tests {
         let control = SupervisorControl {
             expected,
             stopped: Arc::clone(&stopped),
+            stop_deadline: Default::default(),
             marker: None,
         };
         let mut bytes = Vec::new();
@@ -5796,6 +5968,7 @@ mod tests {
                 start_time_ticks: current.start_time_ticks + 1,
             },
             stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stop_deadline: Default::default(),
             marker: None,
         };
         assert!(
