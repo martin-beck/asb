@@ -2211,7 +2211,7 @@ impl SemanticMarkers {
         current.is_none() && active.is_empty()
     }
 
-    fn reconciles(&self, boundaries: &Boundaries) -> bool {
+    pub(super) fn reconciles(&self, boundaries: &Boundaries) -> bool {
         if !self.completed {
             return true;
         }

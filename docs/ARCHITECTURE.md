@@ -5,7 +5,9 @@ forming bounded, session-specific tool callback intervals. It is not wired into
 collector reports. Partial, missing, overlapping, or clock-mismatched evidence
 remains ambiguous or unavailable; a callback interval is neither a kernel
 execution boundary nor proof of causal ownership. A future consumer must bind
-attempt and process scope independently and must not infer missing intervals.
+attempt, process scope and session/delegation coverage independently and must
+not infer missing intervals. Its current point-only classification cannot be
+used for interval-valued collector events.
 
 AppArmor and Landlock may additionally publish bounded `*-session-temporal.json`
 summaries over their captured hook streams and validated adapter session turns.

@@ -43,6 +43,15 @@ pub(crate) struct Projection {
     sessions: BTreeSet<u64>,
 }
 
+/// A separate producer must establish delegation coverage for this attempt.
+/// Existing adapter timelines alone cannot construct this proof.
+#[allow(dead_code)] // No production consumer has established this contract yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SessionCoverage {
+    Unavailable,
+    IndependentlyVerified,
+}
+
 /// This classification is temporal only and does not assert causal ownership.
 #[allow(dead_code)]
 #[derive(Debug, Eq, PartialEq)]
@@ -55,13 +64,15 @@ pub(crate) enum Classification<'a> {
 
 #[allow(dead_code)]
 impl Projection {
-    /// Classify a point within one session. The caller must independently verify
-    /// attempt, clock domain and scope before supplying an event timestamp.
+    /// Classify a point within one session. This point-only interface must not
+    /// be used for interval-valued events. The caller must independently verify
+    /// attempt and process scope; adapter callbacks do not establish ownership.
     pub(crate) fn classify(
         &self,
         clock_domain: &str,
         session: u64,
         timestamp_ns: u64,
+        session_coverage: SessionCoverage,
     ) -> Classification<'_> {
         // Callback streams do not establish which task or delegated session
         // produced a kernel event. Any concurrent window is therefore a
@@ -77,6 +88,9 @@ impl Projection {
             || quality == Quality::Unavailable
         {
             return Classification::Unavailable;
+        }
+        if session_coverage != SessionCoverage::IndependentlyVerified {
+            return Classification::Ambiguous;
         }
         if self.sessions.len() > 1
             && (self.primary_quality != Quality::Observed
@@ -140,10 +154,11 @@ pub(crate) fn project(
     if let Some((markers, timing)) = markers.zip(timing)
         && markers.source_name() == expected_source
         && markers.valid()
+        && markers.reconciles(boundaries)
         && timing.valid(markers, boundaries, operations)
     {
-        // A partial binding inventory cannot prove that a missing overlapping
-        // callback was absent. Only complete binding coverage qualifies it.
+        // "partial" is the adapter's valid binding-quality label, not a
+        // completeness assertion. The inventory is checked separately below.
         result.primary_quality = if markers.completed
             && !markers.overflow
             && timing.quality == "complete-callback-stream"
@@ -344,27 +359,153 @@ mod tests {
         for source in ["pi-extension-lifecycle-v1", "opencode-plugin-lifecycle-v1"] {
             let result = run(source, |_, _| {});
             assert_eq!(result.primary_quality, Quality::Observed);
+            assert_eq!(
+                result.classify(&"a".repeat(64), 1, 150, SessionCoverage::Unavailable),
+                Classification::Ambiguous
+            );
             assert!(matches!(
-                result.classify(&"a".repeat(64), 1, 150),
+                result.classify(
+                    &"a".repeat(64),
+                    1,
+                    150,
+                    SessionCoverage::IndependentlyVerified
+                ),
                 Classification::Observed(_)
             ));
             assert_eq!(
-                result.classify(&"a".repeat(64), 1, 120),
+                result.classify(
+                    &"a".repeat(64),
+                    1,
+                    120,
+                    SessionCoverage::IndependentlyVerified
+                ),
                 Classification::Ambiguous
             );
             assert_eq!(
-                result.classify(&"a".repeat(64), 1, 110),
+                result.classify(
+                    &"a".repeat(64),
+                    1,
+                    110,
+                    SessionCoverage::IndependentlyVerified
+                ),
                 Classification::Outside
             );
             assert_eq!(
-                result.classify(&"b".repeat(64), 1, 150),
+                result.classify(
+                    &"b".repeat(64),
+                    1,
+                    150,
+                    SessionCoverage::IndependentlyVerified
+                ),
                 Classification::Unavailable
             );
             assert_eq!(
-                result.classify(&"a".repeat(64), 2, 150),
+                result.classify(
+                    &"a".repeat(64),
+                    2,
+                    150,
+                    SessionCoverage::IndependentlyVerified
+                ),
                 Classification::Unavailable
             );
         }
+    }
+
+    #[test]
+    fn root_only_adapters_do_not_prove_delegation_coverage() {
+        for source in ["pi-extension-lifecycle-v1", "opencode-plugin-lifecycle-v1"] {
+            let result = run(source, |_, _| {});
+            assert_eq!(
+                result.classify(&"a".repeat(64), 1, 150, SessionCoverage::Unavailable),
+                Classification::Ambiguous
+            );
+            assert_eq!(
+                result.classify(&"a".repeat(64), 1, 110, SessionCoverage::Unavailable),
+                Classification::Ambiguous
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_turns_and_wrong_tool_counts_disable_primary_projection() {
+        for source in ["pi-extension-lifecycle-v1", "opencode-plugin-lifecycle-v1"] {
+            let (mut boundaries, _, operations, markers, timing) = primary(source);
+            boundaries.turns[0].tool_calls = Some(2);
+            let mut two_operations = operations.clone();
+            let mut second = operations[2].clone();
+            second.id = "turn-1-tool-2".into();
+            two_operations.push(second);
+            let sessions = if source.starts_with("pi-") {
+                SessionTimeline::pi_root(&boundaries)
+            } else {
+                let mut value =
+                    serde_json::to_value(SessionTimeline::pi_root(&boundaries)).unwrap();
+                value["source"] = "opencode-step-finish-v1".into();
+                serde_json::from_value(value).unwrap()
+            };
+            assert_eq!(
+                project(
+                    &boundaries,
+                    &sessions,
+                    &two_operations,
+                    Some(&serde_json::from_value(markers.clone()).unwrap()),
+                    Some(&serde_json::from_value(timing.clone()).unwrap()),
+                    None
+                )
+                .unwrap()
+                .primary_quality,
+                Quality::Unavailable
+            );
+            boundaries.turns[0].tool_calls = Some(1);
+            boundaries.turns.push(super::super::turns::Turn {
+                index: 2,
+                start_ns: 210,
+                end_ns: 300,
+                tool_calls: Some(0),
+            });
+            boundaries.total_turns = 2;
+            boundaries.turn_end_events = 2;
+            let mut session = serde_json::to_value(SessionTimeline::pi_root(&boundaries)).unwrap();
+            if source.starts_with("opencode") {
+                session["source"] = "opencode-step-finish-v1".into();
+            }
+            let mut complete_operations = operations.clone();
+            complete_operations.extend(serde_json::from_value::<Vec<SemanticOperation>>(json!([
+                {"id":"turn-2","turn":2,"parent":null,"kind":"agent.turn","source":if source.starts_with("pi-") {"pi-extension-turn-end-v1"} else {"opencode-step-finish-v1"}},
+                {"id":"turn-2-model","turn":2,"parent":"turn-2","kind":"model.response","source":if source.starts_with("pi-") {"pi-extension-turn-end-v1"} else {"opencode-step-finish-v1"}}
+            ])).unwrap());
+            assert_eq!(
+                project(
+                    &boundaries,
+                    &serde_json::from_value(session).unwrap(),
+                    &complete_operations,
+                    Some(&serde_json::from_value(markers).unwrap()),
+                    Some(&serde_json::from_value(timing).unwrap()),
+                    None
+                )
+                .unwrap()
+                .primary_quality,
+                Quality::Unavailable
+            );
+        }
+    }
+
+    #[test]
+    fn absent_bindings_do_not_hide_observed_tool_callbacks() {
+        let result = run("opencode-plugin-lifecycle-v1", |_, timing| {
+            timing["bindings"] = json!([])
+        });
+        assert_eq!(result.primary_quality, Quality::Partial);
+        assert!(result.windows.is_empty());
+        assert_eq!(
+            result.classify(
+                &"a".repeat(64),
+                1,
+                150,
+                SessionCoverage::IndependentlyVerified
+            ),
+            Classification::Unavailable
+        );
     }
 
     #[test]
@@ -377,7 +518,12 @@ mod tests {
         });
         assert_eq!(overflow.primary_quality, Quality::Partial);
         assert_eq!(
-            overflow.classify(&"a".repeat(64), 1, 150),
+            overflow.classify(
+                &"a".repeat(64),
+                1,
+                150,
+                SessionCoverage::IndependentlyVerified
+            ),
             Classification::Ambiguous
         );
         let duplicate = run("opencode-plugin-lifecycle-v1", |markers, timing| {
@@ -394,7 +540,12 @@ mod tests {
         });
         assert_eq!(duplicate.primary_quality, Quality::Partial);
         assert_eq!(
-            duplicate.classify(&"a".repeat(64), 1, 150),
+            duplicate.classify(
+                &"a".repeat(64),
+                1,
+                150,
+                SessionCoverage::IndependentlyVerified
+            ),
             Classification::Ambiguous
         );
     }
@@ -407,11 +558,21 @@ mod tests {
         });
         assert_eq!(partial.primary_quality, Quality::Partial);
         assert_eq!(
-            partial.classify(&"a".repeat(64), 1, 150),
+            partial.classify(
+                &"a".repeat(64),
+                1,
+                150,
+                SessionCoverage::IndependentlyVerified
+            ),
             Classification::Ambiguous
         );
         assert_eq!(
-            partial.classify(&"a".repeat(64), 1, 110),
+            partial.classify(
+                &"a".repeat(64),
+                1,
+                110,
+                SessionCoverage::IndependentlyVerified
+            ),
             Classification::Unavailable
         );
         let invalid = run("pi-extension-lifecycle-v1", |_, timing| {
@@ -438,11 +599,21 @@ mod tests {
             end_ns: 160,
         });
         assert_eq!(
-            projection.classify(&"a".repeat(64), 1, 150),
+            projection.classify(
+                &"a".repeat(64),
+                1,
+                150,
+                SessionCoverage::IndependentlyVerified
+            ),
             Classification::Ambiguous
         );
         assert!(matches!(
-            projection.classify(&"a".repeat(64), 1, 130),
+            projection.classify(
+                &"a".repeat(64),
+                1,
+                130,
+                SessionCoverage::IndependentlyVerified
+            ),
             Classification::Observed(_)
         ));
     }
@@ -481,11 +652,21 @@ mod tests {
         .unwrap();
         assert_eq!(projection.primary_quality, Quality::Observed);
         assert_eq!(
-            projection.classify(&"a".repeat(64), 1, 150),
+            projection.classify(
+                &"a".repeat(64),
+                1,
+                150,
+                SessionCoverage::IndependentlyVerified
+            ),
             Classification::Ambiguous
         );
         assert!(matches!(
-            projection.classify(&"a".repeat(64), 1, 130),
+            projection.classify(
+                &"a".repeat(64),
+                1,
+                130,
+                SessionCoverage::IndependentlyVerified
+            ),
             Classification::Observed(_)
         ));
     }
@@ -522,15 +703,30 @@ mod tests {
         let observed = evaluate(session_document.clone(), callbacks.clone());
         assert_eq!(observed.delegated_quality, Quality::Observed);
         assert_eq!(
-            observed.classify(&"a".repeat(64), 2, 150),
+            observed.classify(
+                &"a".repeat(64),
+                2,
+                150,
+                SessionCoverage::IndependentlyVerified
+            ),
             Classification::Ambiguous
         );
         assert_eq!(
-            observed.classify(&"a".repeat(64), 1, 150),
+            observed.classify(
+                &"a".repeat(64),
+                1,
+                150,
+                SessionCoverage::IndependentlyVerified
+            ),
             Classification::Ambiguous
         );
         assert!(matches!(
-            observed.classify(&"a".repeat(64), 1, 125),
+            observed.classify(
+                &"a".repeat(64),
+                1,
+                125,
+                SessionCoverage::IndependentlyVerified
+            ),
             Classification::Observed(_)
         ));
         callbacks["quality"] = "incomplete".into();
@@ -538,7 +734,12 @@ mod tests {
         let partial = evaluate(session_document, callbacks.clone());
         assert_eq!(partial.delegated_quality, Quality::Partial);
         assert_eq!(
-            partial.classify(&"a".repeat(64), 2, 150),
+            partial.classify(
+                &"a".repeat(64),
+                2,
+                150,
+                SessionCoverage::IndependentlyVerified
+            ),
             Classification::Ambiguous
         );
         callbacks["kernel_monotonic_boot_domain"] = "c".repeat(64).into();
