@@ -14,6 +14,72 @@ const MAX_MARKERS: usize = 8_192;
 const MAX_EVENTS: usize = 65_536;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
+/// Validate the public bounded partition before retaining or rendering it.
+pub(crate) fn valid_streamed_partition(value: &Value) -> bool {
+    let Some(quality) = value["marker_quality"].as_str() else {
+        return false;
+    };
+    let Some(rows) = value["assigned"].as_array() else {
+        return false;
+    };
+    let Some(unmatched) = value["unmatched"].as_object() else {
+        return false;
+    };
+    let Some(observed) = value["observed"].as_u64() else {
+        return false;
+    };
+    if value["status"] != "partial"
+        || !matches!(
+            quality,
+            "unqualified-live-attach" | "recorded-loss" | "not-recorded"
+        )
+        || (quality != "unqualified-live-attach" && !rows.is_empty())
+        || rows.len() > 16_384
+        || unmatched.len() > 5
+    {
+        return false;
+    }
+    let mut total = 0u64;
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let (Some(turn), Some(hook), Some(count)) = (
+            row["turn"].as_u64(),
+            row["hook"].as_u64(),
+            row["count"].as_u64(),
+        ) else {
+            return false;
+        };
+        if turn == 0
+            || count == 0
+            || hook > super::MAX_SUPERVISOR_HOOK_KIND as u64
+            || !seen.insert((turn, hook))
+        {
+            return false;
+        }
+        let Some(next) = total.checked_add(count) else {
+            return false;
+        };
+        total = next;
+    }
+    for (reason, count) in unmatched {
+        if !matches!(
+            reason.as_str(),
+            "marker-unavailable-or-loss"
+                | "unbound-or-failed-apply"
+                | "boundary"
+                | "overlapping-apply-windows"
+                | "outside-observed-apply"
+        ) {
+            return false;
+        }
+        let Some(next) = count.as_u64().and_then(|value| total.checked_add(value)) else {
+            return false;
+        };
+        total = next;
+    }
+    total == observed
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Capture {

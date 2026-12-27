@@ -2443,7 +2443,7 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
 
 fn render_streamed_apply_observation(value: &Value) -> String {
     fn checked(value: &Value) -> Option<String> {
-        if value.get("status")?.as_str()? != "partial" {
+        if !crate::measurements::supervisor_observation::valid_streamed_partition(value) {
             return None;
         }
         let quality = match value.get("marker_quality")?.as_str()? {

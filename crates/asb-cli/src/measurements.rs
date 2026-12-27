@@ -7185,6 +7185,159 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mixed_replay_assignment_survives_run_publication_and_report() {
+        use crate::measurements::replay_marker::Marker;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-mixed-assignment-")
+                .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        let mut session = Session::start_with_collectors(&measurements, &[], None).unwrap();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let attempt = "asb-00000000000000010000000000000002";
+        let collector = serde_json::json!({"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach","hook_totals":{"observed":1}});
+        session.supervisor_observation = Some(
+            serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified",
+            "target":target,"settlement_status":"settled-unqualified","controller_attempt":attempt,
+            "collectors":{"apparmor":collector,"landlock":collector}}),
+        );
+        let clock = turns::current_monotonic_clock_evidence().unwrap();
+        let boundaries = turns::Boundaries {
+            schema_version: 1,
+            clock: "CLOCK_MONOTONIC".into(),
+            clock_domain: turns::clock_domain().unwrap(),
+            kernel_monotonic_offset_seconds: Some(clock.offset_seconds),
+            kernel_monotonic_offset_nanos: Some(clock.offset_nanos),
+            kernel_monotonic_boot_domain: Some(clock.boot_domain.clone()),
+            edge_attribution_envelope: None,
+            completed: true,
+            turn_end_events: 1,
+            total_turns: 1,
+            turns: vec![turns::Turn {
+                index: 1,
+                start_ns: 10,
+                end_ns: 20,
+                tool_calls: Some(1),
+            }],
+        };
+        session.restore_test_execution_phase(&serde_json::json!({"clock_domain":boundaries.clock_domain,
+            "start_bound_ns":1,"exit_bound_ns":40,"phase_clock_begin":clock,"phase_clock_end":clock}));
+        {
+            let state = session.state::<turns::State>();
+            let mut state = state.borrow_mut();
+            state.sessions = Some(turns::SessionTimeline::pi_root(&boundaries));
+            state.boundaries = Some(boundaries);
+            state.operations = serde_json::from_value(serde_json::json!([
+                {"id":"turn-1","turn":1,"kind":"agent.turn","source":"pi-extension-turn-end-v1"},
+                {"id":"turn-1-model","turn":1,"parent":"turn-1","kind":"model.response","source":"pi-extension-turn-end-v1"},
+                {"id":"turn-1-tool-1","turn":1,"parent":"turn-1","kind":"tool.call","source":"pi-extension-turn-end-v1"}
+            ])).unwrap();
+            state.replay_observation = Some(serde_json::from_value(serde_json::json!({"schema_version":1,"agent":"pi",
+                "completed_exchanges":1,"overflow":false,"unassigned_count":0,"assigned":[{"ordinal":0,
+                "semantic_operation":"turn-1-tool-1","turn":1,"broker_observed_snapshot_sequence":2}]})).unwrap());
+            state.replay_attempt = Some(attempt.into());
+        }
+        let stream = marker_descriptor::sealed_stream(supervisor_stream::MAX_BYTES, |output| {
+            supervisor_stream::header(output, target)?;
+            for index in 0..2 {
+                let begin = Marker {
+                    sequence: 1,
+                    attempt_hi: 1,
+                    attempt_lo: 2,
+                    ordinal: 0,
+                    operation: 2,
+                    phase: 1,
+                    generation: 1,
+                    leader_generation: 1,
+                    monotonic_ns: 10,
+                    pid: 42,
+                    tid: 42,
+                };
+                supervisor_stream::marker(output, index, &begin)?;
+                supervisor_stream::event(
+                    output,
+                    index,
+                    &SupervisorHookObservation {
+                        sequence: 2,
+                        pid: 42,
+                        tid: 42,
+                        generation: 1,
+                        leader_generation: 1,
+                        hook_id: 7,
+                        entry_ns: 11,
+                        exit_ns: 12,
+                    },
+                )?;
+                supervisor_stream::marker(
+                    output,
+                    index,
+                    &Marker {
+                        sequence: 3,
+                        phase: 2,
+                        monotonic_ns: 15,
+                        ..begin
+                    },
+                )?;
+                supervisor_stream::collector_end(
+                    output,
+                    index,
+                    &serde_json::json!({"hook_totals":{"observed":1},
+                    "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}),
+                )?;
+            }
+            supervisor_stream::end(output)
+        })
+        .unwrap();
+        session.supervisor_stream = Some(supervisor_stream::ReservedStream::new(
+            stream,
+            supervisor_stream::StreamPermit::acquire_for_test(),
+        ));
+        session.supervisor_stream_target = Some(target);
+        let task = crate::workloads::TaskIdentity {
+            workload: "bug-fix".into(),
+            task_id: "fixture".into(),
+            attempt_id: attempt.into(),
+            dataset: None,
+        };
+        let mut run = publication_tests::fixture_measurement();
+        run.replica_index = None;
+        run.task = Some(&task);
+        run.steps = Some(1);
+        run.replay_selection = Some(crate::runner::ReplaySelection {
+            provider_replay: true,
+            tools: crate::runner::ReplayToolSelection::NativeSnapshot,
+            mcp_replay: false,
+        });
+        run.native_replay_consumed = Some(true);
+        session.finish(run).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(measurements.join("run.json")).unwrap()).unwrap();
+        for collector in ["apparmor", "landlock"] {
+            assert_eq!(
+                saved["supervisor_temporal_observations"][collector]["replay_apply_observation"]["assigned"],
+                serde_json::json!([{"turn":1,"hook":7,"count":1}])
+            );
+        }
+        fs::write(root.join("sweep.toml"), "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='fixture'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        crate::compare::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        let html =
+            fs::read_to_string(root.join("results/sweep-comparison/landlock-analysis-report.html"))
+                .unwrap();
+        assert!(html.contains("Replay apply interval observations"));
+        assert!(html.contains("<td>1</td><td>7</td><td>1</td>"));
+        assert!(!html.contains("start_time_ticks"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn parses_openrouter_usage_details_from_agent_json() {
         let usage = token_usage_from_sources(
