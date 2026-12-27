@@ -1,5 +1,13 @@
 # Development
 
+Agent-tree AppArmor and Landlock temporal summaries retain bounded process
+generation observations in the existing capture pass. Run the focused
+`process_generation` and `session_temporal_publication_consumes_the_validated_capture`
+unit tests for changes to this grouping, and the focused
+`captured_hook_details_require_valid_async_setter_provenance` test for Landlock
+asynchronous setter handling. These summaries identify observed continuity,
+not process ancestry, delegated-agent roles or causal turn ownership.
+
 AppArmor and Landlock analysis report buffered producer pipe drainage, helper
 detach-call status and the last empty ring poll separately. Buffered drainage
 does not establish pipe EOF. Existing wire versions do not
@@ -66,20 +74,27 @@ until a separate kernel observer has actually attached.
 Supervisor raw capture limits are independent from the agent collectors:
 `ASB_SUPERVISOR_APPARMOR_CAPTURE_MIB` and
 `ASB_SUPERVISOR_LANDLOCK_CAPTURE_MIB` each default to 1024 MiB and accept
-integers from 1 through 4096. Each applies separately to stdout and stderr;
-ASB checks the combined four-stream budget before optional attachment and
-reserves each stream. Exhaustion retains partial capture and makes the
+integers from 1 through 16384. Each bounds decoded stdout and uncompressed
+stderr; ASB checks the combined four-stream budget before optional attachment
+and reserves each stream. Exhaustion retains partial capture and makes the
 observer unavailable; it does not silently drop events. Replay disk estimates
 include this budget per attempt when the snapshot and marker opt-ins are set.
 Supervisor stdout keeps its initial readiness prefix directly readable and
-stores the remaining private stream as gzip. Its quota still applies to the
-original decoded bytes, and the same disk reservation is made before capture;
-compression does not increase admitted event volume or lower disk estimates.
+stores the remaining private stream as gzip. Its capture quota applies to the
+original decoded bytes and stderr. Optional `ASB_SUPERVISOR_APPARMOR_STORED_MIB`
+and `ASB_SUPERVISOR_LANDLOCK_STORED_MIB` separately bound and reserve stored
+stdout, each defaulting to its collector's capture quota and accepting 1 to
+4096 MiB when explicitly set. Disk estimates include the stored stdout and stderr reservations.
+Stored quota exhaustion fails capture even when decoded bytes remain below the
+capture quota; gzip compression cannot guarantee a particular size reduction.
 The decoder requires a complete single gzip stream and rejects trailing data.
 Stderr and ordinary agent-tree captures are not compressed by this path.
-The separate disk handoff is capped at 2 GiB and reserves half its remaining
-payload for the second collector. A raw capture can still have an unavailable
-temporal summary if its section exceeds that limit or processing times out.
+The separate disk handoff defaults to 2 GiB; `ASB_SUPERVISOR_SPOOL_MIB` can
+set a bounded 1 to 16384 MiB reservation, included in disk admission and
+estimates. Half its remaining payload is reserved for the second collector.
+Supervisor processing has a bounded deadline based on decoded capture quotas
+(five to thirty minutes). A raw capture can still have an unavailable temporal
+summary if its section exceeds that limit or processing times out.
 Increasing capture limits alone does not establish attribution or completeness.
 
 Snapshot replay accepts an optional controller-supplied synchronous kernel

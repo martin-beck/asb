@@ -816,13 +816,21 @@ pub(crate) struct Collector {
     pub(crate) captures: [crate::evidence::Capture; 2],
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn reserve_collector_captures(
     captures: &mut [crate::evidence::Capture; 2],
     quota: u64,
 ) -> Result<(), String> {
+    reserve_capture_limits(captures, [quota; 2])
+}
+
+#[cfg(target_os = "linux")]
+fn reserve_capture_limits(
+    captures: &mut [crate::evidence::Capture; 2],
+    limits: [u64; 2],
+) -> Result<(), String> {
     for index in 0..captures.len() {
-        if let Err(error) = captures[index].reserve_empty(quota) {
+        if let Err(error) = captures[index].reserve_empty(limits[index]) {
             let rollback = captures[..index]
                 .iter_mut()
                 .filter_map(|capture| capture.release_reservation().err())
@@ -979,7 +987,10 @@ impl Collector {
             .map_err(|error| error.to_string())?;
         Producer::validate_policy(policy)?;
         let channel = Producer::prepare_owned_channel()?;
-        reserve_collector_captures(&mut captures, policy.stream_bytes)?;
+        reserve_capture_limits(
+            &mut captures,
+            producer::supervisor_capture_reservations(policy),
+        )?;
         let mut custody = producer::SpawnCustody::default();
         let producer = match Producer::spawn_with_prepared_owned_channel(
             &mut command,
@@ -1150,7 +1161,10 @@ impl Collector {
                 .validate_gate(&mut command)
                 .map_err(|error| error.to_string())?;
             Producer::validate_policy(policy)?;
-            reserve_collector_captures(&mut captures, policy.stream_bytes)?;
+            reserve_capture_limits(
+                &mut captures,
+                producer::supervisor_capture_reservations(policy),
+            )?;
             if crate::interruption::requested() {
                 let rollback = captures
                     .iter_mut()
@@ -1475,7 +1489,7 @@ impl SupervisorProjection {
         supervisor_stream::project_bounded(deadline, move || {
             marker_descriptor::disk_section_stream_until(
                 &directory,
-                supervisor_stream::MAX_DISK_BYTES,
+                supervisor_stream::spool_limit()?,
                 deadline,
                 |output| self.timed_stream(target, output),
             )
@@ -1690,6 +1704,42 @@ mod lifecycle_fault_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/collector_custody.rs"]
 mod collector_custody_tests;
+
+fn drop_process_summaries_when_oversized(record: &mut serde_json::Value) {
+    if !crate::evidence::json_bytes(record).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
+        && let Some(summaries) = record
+            .get_mut("agent_temporal_observations")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        for summary in summaries.values_mut() {
+            if summary.get("process_generations").is_some() {
+                summary["process_generations"] = serde_json::json!({"schema_version":1,
+                    "status":"unavailable","reason":"process summary size limit exceeded"});
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_process_summary_preserves_existing_temporal_evidence() {
+    let mut record = serde_json::json!({"agent_temporal_observations":{"apparmor":{
+        "observed":1,"process_generations":{"data":"x".repeat(1024 * 1024)}}}});
+    drop_process_summaries_when_oversized(&mut record);
+    assert_eq!(
+        record["agent_temporal_observations"]["apparmor"]["observed"],
+        1
+    );
+    assert_eq!(
+        record["agent_temporal_observations"]["apparmor"]["process_generations"]["status"],
+        "unavailable"
+    );
+    let mut small = serde_json::json!({"agent_temporal_observations":{"landlock":{
+        "process_generations":{"observed":1}}}});
+    let original = small.clone();
+    drop_process_summaries_when_oversized(&mut small);
+    assert_eq!(small, original);
+}
 
 impl Session {
     fn invalidate_agent_temporal_observations(&mut self) {
@@ -3523,7 +3573,7 @@ impl Session {
     pub(crate) fn supervisor_stream_budget(&self) -> Duration {
         // Captures are frozen in a bounded worker, so their size is not yet
         // known without potentially blocking filesystem I/O here.
-        Duration::from_secs(300)
+        supervisor_stream::processing_budget()
     }
 
     /// Evidence must not be consumed while any producer's custody is unresolved.
@@ -4040,6 +4090,7 @@ impl Session {
     }
 
     fn write_bounded_run_record(&self, mut record: serde_json::Value) -> Result<(), String> {
+        drop_process_summaries_when_oversized(&mut record);
         if !crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
             && let Some(object) = record.as_object_mut()
             && object.contains_key("agent_temporal_observations")
@@ -5548,6 +5599,91 @@ mod tests {
         assert_eq!(std::fs::metadata(root.join("stderr")).unwrap().blocks(), 0);
         drop(captures);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_stored_quota_failure_preserves_capture_and_releases_confirmed_reservations() {
+        use std::os::unix::fs::MetadataExt;
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "landlock"
+            }
+        }
+        static ADAPTER: Fixture = Fixture;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-stored-limit-").unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let mut launch = crate::launch::ProcessLaunch::new("/bin/sh");
+        launch
+            .arg("-c")
+            .arg("head -c 262144 /dev/urandom; sleep 30");
+        let (command, route) = producer::command(&mut launch).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        let mut collector = producer::with_supervisor_compression(Some((32, 8192)), || {
+            Collector::spawn_with_startup_timeout_and_policy_reserved(
+                "landlock",
+                &ADAPTER,
+                command,
+                route,
+                captures,
+                Duration::from_secs(5),
+                ProducerPolicy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(Duration::from_secs(2)),
+                },
+            )
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let completion = loop {
+            if let Some(completion) = collector.producer.poll().unwrap() {
+                break completion;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "producer did not settle after stored quota failure"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!completion.capture_complete);
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+        assert!(
+            completion
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("reserved storage")),
+            "{:?}",
+            completion.error
+        );
+        let retained = fs::read(root.join("stdout")).unwrap();
+        assert!(!retained.is_empty() && retained.len() <= 8192);
+        assert!(fs::metadata(root.join("stderr")).unwrap().blocks() * 512 >= 1024 * 1024);
+        session.stopped_collectors.push(StoppedCollector {
+            collector,
+            completion,
+            elapsed_ms: 0,
+        });
+        session.retain_unprocessed_supervisor();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::metadata(root.join("stderr")).unwrap().blocks() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "confirmed reservation was not released"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read(root.join("stdout")).unwrap(), retained);
+        let lock = root.join(".asb-measurement-session.lock");
+        while crate::output_lock::OutputLock::acquire(&lock, "busy").is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

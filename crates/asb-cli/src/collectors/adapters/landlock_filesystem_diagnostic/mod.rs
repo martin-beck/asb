@@ -996,6 +996,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         let attached = state.attached;
         let attach = state.attach;
         let expected = state.capture_summary.clone();
+        let target = expected.as_ref().and_then(|summary| summary.target);
         let publication = publication.to_owned();
         Ok(Some(Box::new(move || {
             capture.verify_stopped()?;
@@ -1011,7 +1012,18 @@ impl CollectorAdapter for LandlockCoreCollector {
                 |event| {
                     let start = clock.normalize(event.entry_ns);
                     let end = clock.normalize(event.exit_ns);
-                    counter.observe(start, end);
+                    let root = target.map(|target| measurements::ProcessIdentity {
+                        pid: target.pid,
+                        start_time_ticks: target.start_ticks,
+                    });
+                    counter.observe_process(
+                        start,
+                        end,
+                        None,
+                        event.attribution_task(),
+                        root,
+                        target.map(|target| target.ticks_per_second),
+                    );
                     if let Some(candidates) = &mut candidates {
                         candidates.observe(start, end)?;
                     }
@@ -1024,6 +1036,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                 return Err("Landlock capture changed during session observation".into());
             }
             let mut document = counter.document("landlock");
+            document["process_generations"] = counter.process_document();
             document["callback_candidates"] = candidates.map_or_else(
                 || serde_json::json!({"schema_version":1,"status":"unavailable"}),
                 |counter| counter.bounded_document(),
@@ -1646,12 +1659,22 @@ impl measurements::Session {
         #[cfg(target_os = "linux")]
         let supervisor_quota = self.state::<CoreState>().borrow().capture_quota;
         #[cfg(target_os = "linux")]
+        let supervisor_stored = supervisor_quota
+            .map(|quota| {
+                measurements::supervisor_stream::stored_quota(
+                    measurements::supervisor_stream::LANDLOCK_STORED_ENV,
+                    quota,
+                )
+            })
+            .transpose()?;
+        #[cfg(target_os = "linux")]
         if supervisor_quota.is_some() {
             captures[0].set_supervisor_compressed(core_protocol::SUPERVISOR_READINESS_BYTES as u64);
         }
         #[cfg(target_os = "linux")]
         let mut collector = measurements::with_supervisor_compression(
-            supervisor_quota.map(|_| core_protocol::SUPERVISOR_READINESS_BYTES as u64),
+            supervisor_stored
+                .map(|stored| (core_protocol::SUPERVISOR_READINESS_BYTES as u64, stored)),
             || {
                 if channel {
                     let policy = measurements::ProducerPolicy {

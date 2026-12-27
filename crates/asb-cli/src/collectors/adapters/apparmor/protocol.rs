@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
-pub(super) const MAX_BYTES: usize = crate::measurements::MAX_PRODUCER_STREAM_BYTES as usize;
+pub(super) const MAX_BYTES: u64 = crate::measurements::MAX_PRODUCER_STREAM_BYTES;
 pub(super) const MAX_EVENT_DETAILS: usize = 4_096;
 const MAX_FORKS: usize = 65_536;
 const MAX_EXITS: usize = 65_536;
@@ -459,11 +459,35 @@ pub(super) fn decode_reader_events_with_losses(
 pub(super) fn decode_reader_mixed_with_losses(
     reader: impl Read,
     allow_losses: bool,
+    observe: impl FnMut(&Event) -> Result<(), String>,
+    observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
+) -> Result<Stream, String> {
+    decode_reader_mixed_with_limit(reader, allow_losses, MAX_BYTES, observe, observe_marker)
+}
+
+pub(super) fn decode_supervisor_reader(
+    reader: impl Read,
+    observe: impl FnMut(&Event) -> Result<(), String>,
+    observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
+) -> Result<Stream, String> {
+    decode_reader_mixed_with_limit(
+        reader,
+        true,
+        crate::measurements::supervisor_stream::MAX_DECODED_BYTES,
+        observe,
+        observe_marker,
+    )
+}
+
+fn decode_reader_mixed_with_limit(
+    reader: impl Read,
+    allow_losses: bool,
+    limit: u64,
     mut observe: impl FnMut(&Event) -> Result<(), String>,
     mut observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
 ) -> Result<Stream, String> {
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, reader);
-    let mut consumed = 0usize;
+    let mut consumed = 0u64;
     let mut sequence = 0;
     let mut version = None;
     let mut target = None;
@@ -543,10 +567,12 @@ pub(super) fn decode_reader_mixed_with_losses(
             return Err(format!("invalid AppArmor frame {sequence}"));
         }
         consumed = consumed
-            .checked_add(length)
+            .checked_add(length as u64)
             .ok_or("AppArmor capture size overflow")?;
-        if consumed > MAX_BYTES {
-            return Err("AppArmor capture exceeds the 4 GiB supported producer bound".into());
+        if consumed > limit {
+            return Err(format!(
+                "AppArmor capture exceeds its {limit}-byte decoded bound"
+            ));
         }
         let mut payload = [0u8; 648];
         reader
@@ -908,6 +934,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_stream_limit_preserves_four_gib_on_32_bit_targets() {
+        let limit: u64 = MAX_BYTES;
+        assert_eq!(limit, 4_294_967_296);
+        assert_eq!(limit, crate::measurements::MAX_PRODUCER_STREAM_BYTES);
+        assert!(limit > u64::from(u32::MAX));
+        assert!(
+            decode_reader_mixed_with_losses(&complete()[..], true, |_| Ok(()), |_| Ok(())).is_ok()
+        );
+        assert!(
+            decode_reader_mixed_with_limit(&complete()[..], true, 0, |_| Ok(()), |_| Ok(()))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn replay_marker_is_versioned_bounded_and_loss_checked() {
         assert_eq!(
             decode(&complete()).unwrap().replay_marker_status,
@@ -958,6 +999,27 @@ mod tests {
         assert!(super::super::supervisor_marker_observations(&bytes[..], target).is_err());
         let mut attached = bytes.clone();
         attached[HEADER + 4..HEADER + 8].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            decode_reader_mixed_with_limit(
+                &attached[..],
+                true,
+                attached.len() as u64,
+                |_| Ok(()),
+                |_| Ok(())
+            )
+            .is_ok()
+        );
+        assert!(
+            decode_reader_mixed_with_limit(
+                &attached[..],
+                true,
+                attached.len() as u64 - 1,
+                |_| Ok(()),
+                |_| Ok(())
+            )
+            .unwrap_err()
+            .contains("decoded bound")
+        );
         assert!(ready(&attached[..SUPERVISOR_READINESS_BYTES]).unwrap());
         assert!(!ready(&attached[..SUPERVISOR_READINESS_BYTES - 1]).unwrap());
         let short_compressed = crate::measurements::supervisor_stream::compressed_fixture(

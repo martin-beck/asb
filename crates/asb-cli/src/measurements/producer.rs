@@ -307,22 +307,33 @@ pub(crate) struct Policy {
 
 #[cfg(target_os = "linux")]
 thread_local! {
-    static SUPERVISOR_COMPRESSION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static SUPERVISOR_COMPRESSION: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Scope compression to one producer admission, without changing ordinary
 /// collector policies or any concurrent admission on another thread.
 #[cfg(target_os = "linux")]
-pub(crate) fn with_supervisor_compression<T>(prefix: Option<u64>, action: impl FnOnce() -> T) -> T {
-    struct Restore(Option<u64>);
+pub(crate) fn with_supervisor_compression<T>(
+    config: Option<(u64, u64)>,
+    action: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<(u64, u64)>);
     impl Drop for Restore {
         fn drop(&mut self) {
             SUPERVISOR_COMPRESSION.with(|value| value.set(self.0));
         }
     }
-    let previous = SUPERVISOR_COMPRESSION.with(|value| value.replace(prefix));
+    let previous = SUPERVISOR_COMPRESSION.with(|value| value.replace(config));
     let _restore = Restore(previous);
     action()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn supervisor_capture_reservations(policy: Policy) -> [u64; 2] {
+    let stored = SUPERVISOR_COMPRESSION
+        .with(std::cell::Cell::get)
+        .map_or(policy.stream_bytes, |(_, stored)| stored);
+    [stored, policy.stream_bytes]
 }
 
 pub(crate) fn command(
@@ -464,8 +475,13 @@ enum Active {
 impl Producer {
     #[cfg(target_os = "linux")]
     pub(super) fn validate_policy(policy: Policy) -> Result<(), String> {
+        let maximum = SUPERVISOR_COMPRESSION
+            .with(std::cell::Cell::get)
+            .map_or(MAX_STREAM_BYTES, |_| {
+                super::supervisor_stream::MAX_DECODED_BYTES
+            });
         if policy.stream_bytes == 0
-            || policy.stream_bytes > MAX_STREAM_BYTES
+            || policy.stream_bytes > maximum
             || policy
                 .graceful
                 .is_some_and(|grace| grace.is_zero() || grace > MAX_GRACEFUL_STOP_BUDGET)
@@ -1579,7 +1595,7 @@ fn capture(
     mut gate: crate::process_gate::ManagedGate,
     mut files: [File; 2],
     policy: Policy,
-    supervisor_compressed: Option<u64>,
+    supervisor_compressed: Option<(u64, u64)>,
     stop: &AtomicBool,
     dependency: Option<Arc<dyn Send + Sync>>,
     principal: (bool, bool, &AtomicU32),
@@ -1782,7 +1798,7 @@ fn capture(
                 (0, &mut *out as &mut dyn Read),
                 (1, &mut *err as &mut dyn Read),
             ] {
-                drained[index] = if let (0, Some(prefix_bytes)) = (index, supervisor_compressed) {
+                drained[index] = if let (0, Some((prefix_bytes, stored_limit))) = (index, supervisor_compressed) {
                     pump_compressed(
                         pipe,
                         &mut files[index],
@@ -1790,6 +1806,7 @@ fn capture(
                         &mut lengths[index],
                         &mut pipe_eof[index],
                         policy.stream_bytes,
+                        stored_limit,
                         grace,
                         prefix_bytes,
                     )?
@@ -2115,6 +2132,7 @@ fn pump_compressed(
     length: &mut u64,
     eof: &mut bool,
     limit: u64,
+    stored_limit: u64,
     deadline: Option<Instant>,
     prefix_bytes: u64,
 ) -> Result<bool, String> {
@@ -2140,15 +2158,21 @@ fn pump_compressed(
                     ));
                 }
                 let plain = prefix_bytes.saturating_sub(previous).min(count as u64) as usize;
+                if plain != 0 && previous.saturating_add(plain as u64) > stored_limit {
+                    return Err("supervisor readiness prefix exceeds its reserved storage".into());
+                }
                 file.write_all(&buffer[..plain])
                     .map_err(|error| error.to_string())?;
                 if *length >= prefix_bytes && encoder.is_none() {
+                    if prefix_bytes.saturating_add(8) > stored_limit {
+                        return Err("supervisor capture header exceeds its reserved storage".into());
+                    }
                     write_capture_magic(file).map_err(|error| error.to_string())?;
                     *encoder = Some(flate2::write::GzEncoder::new(
                         LimitedCapture {
                             file: file.try_clone().map_err(|error| error.to_string())?,
                             stored: prefix_bytes + 8,
-                            limit,
+                            limit: stored_limit,
                         },
                         flate2::Compression::fast(),
                     ));
@@ -2238,6 +2262,7 @@ pub(super) mod tests {
                 &mut length,
                 &mut eof,
                 250_000,
+                250_000,
                 None,
                 4096,
             )
@@ -2302,6 +2327,7 @@ pub(super) mod tests {
                 &mut length,
                 &mut eof,
                 5000,
+                5000,
                 None,
                 4096,
             ) {
@@ -2317,12 +2343,142 @@ pub(super) mod tests {
             limit: 3,
         };
         assert!(bounded.write_all(b"four").is_err());
+
+        let mut reader = &b"12345678"[..];
+        let mut file = File::create(fixture.path.join("prefix")).unwrap();
+        let mut encoder = None;
+        let mut length = 0;
+        let mut eof = false;
+        let error = pump_compressed(
+            &mut reader,
+            &mut file,
+            &mut encoder,
+            &mut length,
+            &mut eof,
+            100,
+            4,
+            None,
+            8,
+        )
+        .unwrap_err();
+        assert!(error.contains("prefix exceeds its reserved storage"));
+        assert_eq!(
+            std::fs::metadata(fixture.path.join("prefix"))
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn compressed_supervisor_separates_decoded_and_stored_limits() {
+        let fixture = Fixture::new();
+        let input = vec![b'x'; 200_000];
+        let mut reader = &input[..];
+        let mut file = File::create(fixture.path.join("separate")).unwrap();
+        let mut encoder = None;
+        let mut length = 0;
+        let mut eof = false;
+        while !eof {
+            pump_compressed(
+                &mut reader,
+                &mut file,
+                &mut encoder,
+                &mut length,
+                &mut eof,
+                250_000,
+                16_384,
+                None,
+                4096,
+            )
+            .unwrap();
+        }
+        encoder.as_mut().unwrap().try_finish().unwrap();
+        drop(encoder);
+        let stored = std::fs::read(fixture.path.join("separate")).unwrap();
+        assert!(stored.len() <= 16_384);
+        let mut decoded = Vec::new();
+        crate::measurements::supervisor_stream::capture_reader(&stored[..], 4096)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, input);
+
+        let mut noisy = vec![0u8; 100_000];
+        let mut state = 0x1234_5678u32;
+        for byte in &mut noisy {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let mut reader = &noisy[..];
+        let mut file = File::create(fixture.path.join("noisy")).unwrap();
+        let mut encoder = None;
+        let mut length = 0;
+        let mut eof = false;
+        let result = loop {
+            match pump_compressed(
+                &mut reader,
+                &mut file,
+                &mut encoder,
+                &mut length,
+                &mut eof,
+                200_000,
+                8192,
+                None,
+                4096,
+            ) {
+                Ok(_) if !eof => continue,
+                Ok(_) => {
+                    break encoder
+                        .as_mut()
+                        .unwrap()
+                        .try_finish()
+                        .map_err(|e| e.to_string());
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        assert!(result.unwrap_err().contains("reserved storage"));
+        drop(encoder);
+        assert!(std::fs::metadata(fixture.path.join("noisy")).unwrap().len() <= 8192);
+
+        let policy = Policy {
+            stream_bytes: 4096,
+            graceful: None,
+        };
+        assert_eq!(supervisor_capture_reservations(policy), [4096, 4096]);
+        with_supervisor_compression(Some((32, 1024)), || {
+            assert_eq!(supervisor_capture_reservations(policy), [1024, 4096]);
+        });
+        assert_eq!(supervisor_capture_reservations(policy), [4096, 4096]);
+    }
+
+    #[test]
+    fn supervisor_decoded_policy_has_distinct_bounded_limit() {
+        let policy = Policy {
+            stream_bytes: MAX_STREAM_BYTES + 1,
+            graceful: None,
+        };
+        assert!(Producer::validate_policy(policy).is_err());
+        with_supervisor_compression(Some((4096, 1024 * 1024)), || {
+            assert!(Producer::validate_policy(policy).is_ok());
+            assert!(
+                Producer::validate_policy(Policy {
+                    stream_bytes: super::super::supervisor_stream::MAX_DECODED_BYTES + 1,
+                    graceful: None,
+                })
+                .is_err()
+            );
+        });
+        assert!(Producer::validate_policy(policy).is_err());
     }
 
     #[test]
     fn compressed_supervisor_capture_real_producer_keeps_stderr_and_settles() {
         let fixture = Fixture::new();
-        let mut producer = with_supervisor_compression(Some(4096), || {
+        let mut producer = with_supervisor_compression(Some((4096, 1024 * 1024)), || {
             fixture.spawn(
                 "import sys,time\nsys.stdout.write('r'*4096+'x'*100000)\nsys.stdout.flush()\nsys.stderr.write('diagnostic\\n')\nsys.stderr.flush()\ntime.sleep(30)",
                 None,
@@ -2351,7 +2507,7 @@ pub(super) mod tests {
     #[test]
     fn compressed_supervisor_capture_landlock_short_stream_settles() {
         let fixture = Fixture::new();
-        let mut producer = with_supervisor_compression(Some(1376), || {
+        let mut producer = with_supervisor_compression(Some((1376, 1024 * 1024)), || {
             fixture.spawn(
                 "import sys,time\nsys.stdout.write('r'*1376+'short-final')\nsys.stdout.flush()\ntime.sleep(30)",
                 None,
@@ -2397,7 +2553,7 @@ pub(super) mod tests {
     #[test]
     fn compressed_supervisor_capture_apparmor_short_stream_settles() {
         let fixture = Fixture::new();
-        let mut producer = with_supervisor_compression(Some(3336), || {
+        let mut producer = with_supervisor_compression(Some((3336, 1024 * 1024)), || {
             fixture.spawn(
                 "import sys,time\nsys.stdout.write('r'*3336+'short-final')\nsys.stdout.flush()\ntime.sleep(30)",
                 None,

@@ -36,9 +36,8 @@ pub(crate) fn supervisor_mixed_stream(
 ) -> Result<serde_json::Value, String> {
     let emit = std::cell::RefCell::new(emit);
     let mut counts = measurements::SupervisorHookCounts::default();
-    let stream = protocol::decode_reader_mixed_with_losses(
+    let stream = protocol::decode_supervisor_reader(
         reader,
-        true,
         |event| {
             let observation = measurements::SupervisorHookObservation {
                 sequence: event.sequence,
@@ -80,28 +79,32 @@ pub(crate) fn supervisor_marker_observations(
     target: measurements::ProcessIdentity,
 ) -> Result<measurements::SupervisorObservations, String> {
     let mut events = Vec::new();
-    let stream = protocol::decode_reader_events_with_losses(reader, true, |event| {
-        if events.len() >= measurements::MAX_SUPERVISOR_HOOK_EVENTS {
-            return Err("supervisor hook observation limit exceeded".into());
-        }
-        let event = measurements::SupervisorHookObservation {
-            sequence: event.sequence,
-            pid: event.pid,
-            tid: event.tid,
-            generation: event.start_boottime_ns.ok_or("missing task generation")?,
-            leader_generation: event
-                .process_start_boottime_ns
-                .ok_or("missing leader generation")?,
-            hook_id: event.id,
-            entry_ns: event.entry_ns,
-            exit_ns: event.exit_ns,
-        };
-        if !event.valid() {
-            return Err("invalid supervisor hook identity or interval".into());
-        }
-        events.push(event);
-        Ok(())
-    })?;
+    let stream = protocol::decode_supervisor_reader(
+        reader,
+        |event| {
+            if events.len() >= measurements::MAX_SUPERVISOR_HOOK_EVENTS {
+                return Err("supervisor hook observation limit exceeded".into());
+            }
+            let event = measurements::SupervisorHookObservation {
+                sequence: event.sequence,
+                pid: event.pid,
+                tid: event.tid,
+                generation: event.start_boottime_ns.ok_or("missing task generation")?,
+                leader_generation: event
+                    .process_start_boottime_ns
+                    .ok_or("missing leader generation")?,
+                hook_id: event.id,
+                entry_ns: event.entry_ns,
+                exit_ns: event.exit_ns,
+            };
+            if !event.valid() {
+                return Err("invalid supervisor hook identity or interval".into());
+            }
+            events.push(event);
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid
             || receipt.start_ticks != target.start_time_ticks
@@ -204,8 +207,10 @@ fn boundary_fixture_rejects_reused_process_ids() {
 // JSON pages can be considerably larger than the binary capture they describe.
 pub(crate) const DETAIL_PAGE_EVENTS: usize = 512;
 pub(crate) const DETAIL_MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
-pub(crate) const DETAIL_MAX_PAGES: usize = (protocol::MAX_BYTES / 112).div_ceil(DETAIL_PAGE_EVENTS);
-pub(crate) const DETAIL_MAX_BYTES: usize = DETAIL_MAX_PAGES * DETAIL_MAX_PAGE_BYTES;
+pub(crate) const DETAIL_MAX_PAGES: usize =
+    (protocol::MAX_BYTES / 112).div_ceil(DETAIL_PAGE_EVENTS as u64) as usize;
+// A 32-bit process cannot address the full expanded JSON budget.
+pub(crate) const DETAIL_MAX_BYTES: usize = DETAIL_MAX_PAGES.saturating_mul(DETAIL_MAX_PAGE_BYTES);
 
 #[cfg(test)]
 pub(crate) fn verify_report_details(
@@ -950,6 +955,20 @@ impl CollectorAdapter for AppArmorCollector {
             #[cfg(not(target_os = "linux"))]
             let quota = configured_capture_quota()?;
             state.capture_quota = Some(quota);
+            #[cfg(target_os = "linux")]
+            let required_mib = if context.standalone_options.supervisor_capture {
+                measurements::supervisor_stream::collector_budget(
+                    quota,
+                    measurements::supervisor_stream::stored_quota(
+                        measurements::supervisor_stream::APPARMOR_STORED_ENV,
+                        quota,
+                    )?,
+                )
+                .div_ceil(1024 * 1024)
+            } else {
+                capture_space_mib(quota)
+            };
+            #[cfg(not(target_os = "linux"))]
             let required_mib = capture_space_mib(quota);
             let available_mib = crate::disk_space::available_mib(context.measurement_dir)
                 .ok_or("cannot check free space for AppArmor capture; verify the measurement filesystem and retry")?;
@@ -1357,6 +1376,8 @@ impl CollectorAdapter for AppArmorCollector {
         let attach = state.attach;
         let losses = state.temporal_losses;
         let lifecycle = state.temporal_lifecycle;
+        let root = state.root_identity;
+        let hz = session.clock_ticks_per_second();
         Ok(Some(Box::new(move || {
             let mut counter =
                 measurements::turn_attribution::SessionCounter::new(&boundaries, &sessions)?;
@@ -1371,7 +1392,8 @@ impl CollectorAdapter for AppArmorCollector {
                     let end = event["exit_kernel_ns"]
                         .as_u64()
                         .and_then(|value| clock.normalize(value));
-                    counter.observe(start, end);
+                    let task = measurements::turn_attribution::Task::from_actor(&event["actor"]);
+                    counter.observe_process(start, end, None, task, root, hz);
                     if let Some(candidates) = &mut candidates {
                         candidates.observe(start, end)?;
                     }
@@ -1379,6 +1401,7 @@ impl CollectorAdapter for AppArmorCollector {
                 Ok(())
             })?;
             let mut document = counter.document("apparmor");
+            document["process_generations"] = counter.process_document();
             document["callback_candidates"] = candidates.map_or_else(
                 || serde_json::json!({"schema_version":1,"status":"unavailable"}),
                 |counter| counter.bounded_document(),
@@ -1670,6 +1693,15 @@ impl measurements::Session {
         #[cfg(target_os = "linux")]
         let supervisor_compressed = self.state::<State>().borrow().supervisor_capture;
         #[cfg(target_os = "linux")]
+        let stored_quota = if supervisor_compressed {
+            Some(measurements::supervisor_stream::stored_quota(
+                measurements::supervisor_stream::APPARMOR_STORED_ENV,
+                quota,
+            )?)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
         if supervisor_compressed {
             captures[0].set_supervisor_compressed(protocol::SUPERVISOR_READINESS_BYTES as u64);
         }
@@ -1679,7 +1711,7 @@ impl measurements::Session {
         };
         #[cfg(target_os = "linux")]
         let mut collector = measurements::with_supervisor_compression(
-            supervisor_compressed.then_some(protocol::SUPERVISOR_READINESS_BYTES as u64),
+            stored_quota.map(|stored| (protocol::SUPERVISOR_READINESS_BYTES as u64, stored)),
             || {
                 if channel {
                     measurements::Collector::spawn_with_boundary_channel_reserved(
