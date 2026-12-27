@@ -403,6 +403,8 @@ static __noinline void settle_task_hooks(__u32 tid, __u64 start_ticks)
         struct depth_key key = { .tid = tid, .start_ticks = start_ticks, .id = hook };
         __u32 *depth = bpf_map_lookup_elem(&depths, &key);
         if (!depth) continue;
+        /* Avoid nested bounded-loop verifier explosion on older kernels. */
+#pragma clang loop unroll(full)
         for (__u32 level = 1; level <= MAX_DEPTH; level++) {
             struct pending_key pair = { .task = key, .depth = level };
             if (!bpf_map_delete_elem(&inflight, &pair)) LOSS(unmatched_entries);

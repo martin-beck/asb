@@ -469,6 +469,12 @@ bpf_lifecycle_handlers_preserve_mismatched_admissions_and_order_forks` runs a
 deterministic host fixture against the actual handler bodies; it is not a BPF
 verifier or kernel concurrency test. Kernel testing remains necessary.
 
+The AppArmor exit cleanup unrolls its fixed eight correlation-depth slots to
+avoid a nested-loop verifier complexity failure observed on arm64 Linux
+5.15.0-208. An isolated test on that kernel loaded the resulting object and
+recorded hook events, but a high-churn run reported residual task identities
+at shutdown. This does not qualify capture completeness or other 5.15 kernels.
+
 For an opt-in real-kernel check, compile
 `crates/asb-cli/tests/fixtures/apparmor/exec_lifetime_kvm.c` with libbpf and
 run it against the newly compiled AppArmor BPF object on a disposable BPF-capable

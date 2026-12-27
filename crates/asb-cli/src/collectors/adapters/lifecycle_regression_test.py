@@ -73,8 +73,8 @@ static struct exit_event exit_record;
 static struct lifecycle_event land_record;
 static struct integrity integrity;
 static __u64 root_seen, clock_value, drops, gaps, unmatched_entries, live_attach_value;
-static __u32 app_depth;
-static int app_pending, app_depth_deleted;
+static __u32 app_depth[APPARMOR_HOOK_COUNT + 1];
+static int app_pending[APPARMOR_HOOK_COUNT + 1], app_depth_deleted;
 static int slot_tid, deleted, reserve_failure, update_failure, reserved, submitted, discarded, promoted;
 static bool for_landlock;
 static bool identity_available = true, root_available = true;
@@ -87,8 +87,11 @@ static struct integrity *receipt(void) { return &integrity; }
 static void *bpf_map_lookup_elem(const void *map, const void *key) {
     if (map == &live_attach) return &live_attach_value;
     if (map == &root_task) return for_landlock ? (root_available ? (void *)&land_root : 0) : (void *)&app_root;
-    if (map == &depths && !for_landlock && ((const struct app_depth_key *)key)->id == 2 && app_depth)
-        return &app_depth;
+    if (map == &depths && !for_landlock) {
+        const struct app_depth_key *depth = key;
+        if (depth->tid == 9 && depth->start_ticks == 10 && depth->id <= APPARMOR_HOOK_COUNT && app_depth[depth->id])
+            return &app_depth[depth->id];
+    }
     if (map == &admitted_tasks && *(__u32 *)key == (__u32)slot_tid)
         return for_landlock ? (void *)&land_slot : (void *)&app_slot;
     return 0;
@@ -96,12 +99,18 @@ static void *bpf_map_lookup_elem(const void *map, const void *key) {
 static int bpf_map_delete_elem(const void *map, const void *key) {
     if (map == &inflight && !for_landlock) {
         const struct app_pending_key *pending = key;
-        if (pending->task.id == 2 && pending->depth == 1 && app_pending) {
-            app_pending = 0;
+        int bit = 1 << (pending->depth - 1);
+        if (pending->task.tid == 9 && pending->task.start_ticks == 10 &&
+            pending->task.id <= APPARMOR_HOOK_COUNT && (app_pending[pending->task.id] & bit)) {
+            app_pending[pending->task.id] &= ~bit;
             return 0;
         }
     }
-    if (map == &depths && !for_landlock) { app_depth_deleted++; app_depth = 0; return 0; }
+    if (map == &depths && !for_landlock) {
+        const struct app_depth_key *depth = key;
+        assert(depth->tid == 9 && depth->start_ticks == 10 && depth->id <= APPARMOR_HOOK_COUNT);
+        app_depth_deleted++; app_depth[depth->id] = 0; return 0;
+    }
     if (map == &admitted_tasks) { deleted++; slot_tid = 0; return 0; }
     return -1;
 }
@@ -164,12 +173,19 @@ int main(void) {
     app_root = (struct lifetime){ .tgid = 1, .start_ticks = 1 };
     assert(apparmor_exit(&old) == 0 && gaps == 1 && deleted == 0 && slot_tid == 9);
     assert(app_slot.start_ticks == 11);
-    app_slot.start_ticks = 10; app_depth = 1; app_pending = 1;
+    app_slot.start_ticks = 10;
+    app_depth[2] = MAX_DEPTH; app_pending[2] = (1 << MAX_DEPTH) - 1;
+    app_depth[APPARMOR_HOOK_COUNT] = MAX_DEPTH;
+    app_pending[APPARMOR_HOOK_COUNT] = (1 << 1) | (1 << 7);
     assert(apparmor_exit(&old) == 0 && gaps == 1 && deleted == 1 && slot_tid == 0);
     assert(exit_record.tgid == 9 && exit_record.tid == 9 && exit_record.start_ticks == 10 &&
            exit_record.start_boottime_ns == 10 && exit_record.process_start_boottime_ns == 10 &&
            exit_record.exit_ns == 1 && submitted == 1);
-    assert(!app_pending && app_depth_deleted == 1 && unmatched_entries == 1);
+    assert(!app_pending[2] && !app_pending[APPARMOR_HOOK_COUNT] && app_depth_deleted == 2 && unmatched_entries == MAX_DEPTH + 2);
+    app_depth[2] = 1; app_pending[2] = 1;
+    settle_task_hooks(9, 11);
+    assert(app_depth[2] == 1 && app_pending[2] == 1 && app_depth_deleted == 2 && unmatched_entries == MAX_DEPTH + 2);
+    app_depth[2] = 0; app_pending[2] = 0;
     slot_tid = 9; app_slot = (struct lifetime){ .tgid = 9, .start_ticks = 10 };
     reserve_failure = 1;
     assert(apparmor_exit(&old) == 0 && drops == 1 && slot_tid == 0);
