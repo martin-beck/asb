@@ -16,13 +16,15 @@
       </div>
       <div class="toolbar" aria-label="Graph controls">
         <label class="search-wrap"><span class="sr-only">Search elements</span><input id="search" type="search" placeholder="Search functions or modules"></label>
+        <button id="previous-relation" type="button">Previous relation</button>
+        <button id="next-relation" type="button">Next relation</button>
         <button id="fit" type="button">Fit</button>
         <button id="reset" type="button">Reset</button>
         <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
         <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
       </div>
     </header>
-    <section class="statusbar"><span id="selection">Hover an element for details. Drag to pan; scroll to zoom.</span><span id="counts"></span></section>
+    <section class="statusbar"><span id="selection" aria-live="polite">Hover or focus for details. Use arrow keys to browse nodes, relations, or modules; search filters each category.</span><span id="counts"></span></section>
     <section id="viewport" class="viewport" aria-label="Interactive graph">
       <div id="canvas" class="canvas">__SVG__</div>
       <div id="tooltip" class="tooltip" role="status" aria-live="polite"></div>

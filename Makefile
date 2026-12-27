@@ -61,8 +61,8 @@ uml: $(AUTO_UML)
 flows:
 	command -v dot >/dev/null || (echo "Graphviz 'dot' is required for flow-diagram generation (install the graphviz package)." >&2; exit 1)
 	python3 "$(FLOW_SCRIPT)" crates "$(DATAFLOW_DOT)" "$(CONTROLFLOW_DOT)"
-	dot -Tsvg -o "$(DATAFLOW_SVG)" "$(DATAFLOW_DOT)"
-	dot -Tsvg -o "$(CONTROLFLOW_SVG)" "$(CONTROLFLOW_DOT)"
+	python3 scripts/render_function_flow.py "$(DATAFLOW_DOT)" "$(DATAFLOW_SVG)"
+	python3 scripts/render_function_flow.py "$(CONTROLFLOW_DOT)" "$(CONTROLFLOW_SVG)"
 
 interactive: flows
 	python3 scripts/render_interactive_graph.py "$(INTERACTIVE_TEMPLATE)" "$(INTERACTIVE_CSS)" "$(INTERACTIVE_JS)" "$(UML_SVG)" "$(TYPE_HTML)" "ASB Rust type diagram"
