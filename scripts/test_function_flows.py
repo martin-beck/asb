@@ -2,6 +2,7 @@
 """Provider-free checks for the build-time function diagrams."""
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import unittest
@@ -9,7 +10,8 @@ import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 from generate_function_flows import Function, render
-from render_function_flow import render_svg
+from collections import defaultdict
+from render_function_flow import place_label, render_svg
 
 
 class FlowLayoutTests(unittest.TestCase):
@@ -86,11 +88,51 @@ class FlowLayoutTests(unittest.TestCase):
         self.assertIn('B -> C [tooltip="calls remote()", style="dashed"]', diagram)
 
     def test_renderer_rejects_missing_edge_label_or_path(self):
-        svg = '<svg xmlns="http://www.w3.org/2000/svg"><g class="edge"/></svg>'
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+               '<g transform="translate(0 0)"><g class="edge"/></g></svg>')
         with patch("render_function_flow.subprocess.run") as run:
             run.return_value.stdout = svg
             with self.assertRaisesRegex(ValueError, "missing its label or path"):
                 render_svg("digraph {}")
+
+    def test_nearby_labels_are_separated_and_far_labels_stay_on_edge(self):
+        occupied = defaultdict(list)
+        self.assertEqual(place_label(20, 20, "calls alpha()", occupied), (20, 20))
+        self.assertEqual(place_label(20, 20, "calls beta()", occupied), (20, 29))
+        self.assertEqual(place_label(200, 20, "calls gamma()", occupied), (200, 20))
+
+    def test_render_expands_viewbox_when_labels_move_outside_graph(self):
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" '
+               'xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 5 5">'
+               '<g transform="translate(0 0)"><g class="edge">'
+               '<a xlink:title="calls a_long_name()"><path d="M0,0 L1,1"/></a>'
+               '</g></g></svg>')
+        with patch("render_function_flow.subprocess.run") as run:
+            run.return_value.stdout = svg
+            root = ET.fromstring(render_svg("digraph {}"))
+        left, top, width, height = map(float, root.attrib["viewBox"].split())
+        self.assertLess(left, 0)
+        self.assertLess(top, 0)
+        self.assertGreater(width, 5)
+        self.assertGreater(height, 5)
+
+    def test_edge_label_does_not_cover_either_node(self):
+        if not shutil.which("dot"):
+            self.skipTest("Graphviz is an optional build dependency")
+        functions = [Function("A", "start", "first", "fixture.rs", 1, "{}", True),
+                     Function("B", "finish", "last", "fixture.rs", 2, "{}", True)]
+        root = ET.fromstring(render_svg(render(functions, {("A", "B", "finish")}, "control")))
+        ns = "{http://www.w3.org/2000/svg}"
+        groups = list(root.iter(ns + "g"))
+        text = next(group.find(ns + "text") for group in groups if group.get("class") == "edge")
+        x, y = float(text.get("x")), float(text.get("y"))
+        half_width = max(8, len(text.text) * 4.5) / 2
+        for node in (group for group in groups if group.get("class") == "node"):
+            shape = node.find(ns + "path")
+            coords = re.findall(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)", shape.get("d"))
+            xs, ys = list(map(float, coords[::2])), list(map(float, coords[1::2]))
+            self.assertTrue(x + half_width < min(xs) or x - half_width > max(xs)
+                            or y + 2 < min(ys) or y - 8 > max(ys))
 
 
 if __name__ == "__main__":
