@@ -1,15 +1,71 @@
-//! Bounded, sealed and path-free supervisor event spool. Temporal matches are not causality.
+//! Bounded, path-free supervisor event spool. Temporal matches are not causality.
 use super::{
     ProcessIdentity, SupervisorHookObservation, marker_descriptor,
     turn_attribution::SessionCounter,
     turns::{Boundaries, SessionTimeline},
 };
+use sha2::{Digest, Sha256};
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsFd;
 
+type Fingerprint = (u64, [u8; 32]);
+
+struct CheckedReader<R> {
+    inner: R,
+    hash: Sha256,
+    count: u64,
+}
+
+impl<R: Read> Read for CheckedReader<R> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(output)?;
+        self.count = self
+            .count
+            .checked_add(count as u64)
+            .filter(|count| *count <= MAX_DISK_BYTES as u64)
+            .ok_or_else(|| std::io::Error::other("supervisor spool exceeds its bound"))?;
+        self.hash.update(&output[..count]);
+        Ok(count)
+    }
+}
+
+impl<R> CheckedReader<R> {
+    fn fingerprint(self) -> Fingerprint {
+        (self.count, self.hash.finalize().into())
+    }
+}
+
+fn checked_reader(file: &std::fs::File) -> Result<CheckedReader<BufReader<std::fs::File>>, String> {
+    let reopened = std::fs::File::open(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(file)
+    ))
+    .map_err(|error| error.to_string())?;
+    Ok(CheckedReader {
+        inner: BufReader::new(reopened),
+        hash: Sha256::new(),
+        count: 0,
+    })
+}
+
+fn validate_passes(
+    initial: u64,
+    final_size: u64,
+    first: Fingerprint,
+    second: Fingerprint,
+) -> Result<(), String> {
+    if first != second || first.0 != initial || final_size != initial {
+        return Err("supervisor spool changed between complete reads".into());
+    }
+    Ok(())
+}
+
 // memfd pages consume system memory. High-volume captures exceeding this
 // per-replica budget remain explicitly unavailable, never silently truncated.
+#[cfg(test)]
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
+/// A single anonymous disk spool is admitted per ASB process.
+pub(crate) const MAX_DISK_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub(crate) const APPARMOR_QUOTA_ENV: &str = "ASB_SUPERVISOR_APPARMOR_CAPTURE_MIB";
 pub(crate) const LANDLOCK_QUOTA_ENV: &str = "ASB_SUPERVISOR_LANDLOCK_CAPTURE_MIB";
 const DEFAULT_QUOTA_MIB: u64 = 1024;
@@ -53,10 +109,11 @@ fn capture_space_check(apparmor: u64, landlock: u64, available: u64) -> Result<(
     let required = apparmor
         .saturating_add(landlock)
         .saturating_mul(2)
-        .div_ceil(1024 * 1024);
+        .div_ceil(1024 * 1024)
+        .saturating_add((MAX_DISK_BYTES / (1024 * 1024)) as u64);
     if available < required {
         return Err(format!(
-            "supervisor capture needs {required} MiB for four raw streams, but only {available} MiB is available; lower {APPARMOR_QUOTA_ENV} or {LANDLOCK_QUOTA_ENV}, or free space"
+            "supervisor capture needs {required} MiB for four raw streams and the disk spool, but only {available} MiB is available; lower {APPARMOR_QUOTA_ENV} or {LANDLOCK_QUOTA_ENV}, or free space"
         ));
     }
     Ok(())
@@ -69,11 +126,14 @@ pub(crate) fn validate_capture_space(path: &std::path::Path) -> Result<(), Strin
         .ok_or("cannot check free space for supervisor capture")?;
     capture_space_check(apparmor, landlock, available)
 }
-// The spool is capped at 16 MiB, but parsing it can take several seconds.
-// Bound optional work with headroom without delaying the benchmark indefinitely.
+// Small captures keep a minimum budget; larger captures scale up to five minutes.
 pub(crate) const SUMMARY_BUDGET: std::time::Duration = std::time::Duration::from_secs(34);
 
-/// Bound aggregate retained stream memory within one ASB process. Contended
+pub(crate) fn summary_budget(bytes: u64) -> std::time::Duration {
+    agent_summary_budget(bytes).max(SUMMARY_BUDGET)
+}
+
+/// Bound aggregate retained stream storage within one ASB process. Contended
 /// replicas skip optional capture rather than delaying benchmark execution.
 static ACTIVE_STREAMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -294,25 +354,50 @@ impl StreamPermit {
 pub(crate) struct ReservedStream {
     pub(crate) file: std::fs::File,
     _permit: StreamPermit,
+    integrity: StreamIntegrity,
 }
 
-/// A producer with an unconfirmed exit may still hold its memfd. Keep the
+#[derive(Clone, Copy)]
+enum StreamIntegrity {
+    #[cfg(test)]
+    Sealed,
+    Disk,
+}
+
+/// A producer with an unconfirmed exit may still hold its spool. Keep the
 /// process-wide reservation unavailable rather than admitting another spool.
 pub(crate) fn retain_unconfirmed(permit: StreamPermit) {
     std::mem::forget(permit);
 }
 
 impl ReservedStream {
+    #[cfg(test)]
     pub(crate) fn new(file: std::fs::File, permit: StreamPermit) -> Self {
         Self {
             file,
             _permit: permit,
+            integrity: StreamIntegrity::Sealed,
         }
+    }
+
+    pub(crate) fn disk(file: std::fs::File, permit: StreamPermit) -> Self {
+        Self {
+            file,
+            _permit: permit,
+            integrity: StreamIntegrity::Disk,
+        }
+    }
+
+    pub(crate) fn summary_budget(&self) -> std::time::Duration {
+        self.file
+            .metadata()
+            .ok()
+            .map_or(SUMMARY_BUDGET, |metadata| summary_budget(metadata.len()))
     }
 
     /// The peer may retain its descriptor even after handing this one off.
     pub(crate) fn retain_unconfirmed(self) {
-        let Self { file, _permit } = self;
+        let Self { file, _permit, .. } = self;
         drop(file);
         retain_unconfirmed(_permit);
     }
@@ -416,9 +501,17 @@ pub(crate) fn section(
     let checkpoint = output.position();
     let capacity = output.capacity();
     output.set_limit(capacity)?;
-    let reserve = if collector == 0 { 3 } else { 1 };
+    // Reserve half the available event payload for the second collector;
+    // unused first-section space is available to the second section.
+    let remaining = capacity.saturating_sub(checkpoint);
+    let limit = if collector == 0 {
+        checkpoint.saturating_add(remaining / 2)
+    } else {
+        capacity.saturating_sub(1)
+    };
     let result = capacity
-        .checked_sub(reserve)
+        .checked_sub(1)
+        .map(|maximum| limit.min(maximum))
         .ok_or_else(|| "supervisor section budget exhausted".to_owned())
         .and_then(|limit| output.set_limit(limit))
         .and_then(|()| build(output));
@@ -580,6 +673,7 @@ pub(crate) fn summarize(
         sessions,
         execution,
         &JoinBinding::default(),
+        StreamIntegrity::Sealed,
     )
 }
 
@@ -590,21 +684,26 @@ fn summarize_with_binding(
     sessions: &SessionTimeline,
     execution: &serde_json::Value,
     binding: &JoinBinding,
+    integrity: StreamIntegrity,
 ) -> Result<[serde_json::Value; 2], String> {
-    marker_descriptor::validate_sealed(file.as_fd(), MAX_BYTES as i64)
-        .map_err(|error| error.to_string())?;
+    match integrity {
+        #[cfg(test)]
+        StreamIntegrity::Sealed => {
+            marker_descriptor::validate_sealed(file.as_fd(), MAX_BYTES as i64)
+        }
+        StreamIntegrity::Disk => {
+            marker_descriptor::validate_disk_stream(file.as_fd(), MAX_DISK_BYTES as i64)
+        }
+    }
+    .map_err(|error| error.to_string())?;
+    let initial_size = file.metadata().map_err(|error| error.to_string())?.len();
     let clock = super::turns::supervisor_kernel_clock(boundaries, execution)
         .ok_or("supervisor/agent clock correspondence unavailable")?;
     let mut counters = [
         SessionCounter::new(boundaries, sessions)?,
         SessionCounter::new(boundaries, sessions)?,
     ];
-    let reopened = std::fs::File::open(format!(
-        "/proc/self/fd/{}",
-        std::os::fd::AsRawFd::as_raw_fd(file)
-    ))
-    .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(reopened);
+    let mut reader = checked_reader(file)?;
     let mut head = [0; 20];
     reader
         .read_exact(&mut head)
@@ -742,13 +841,20 @@ fn summarize_with_binding(
             _ => return Err("invalid supervisor stream order".into()),
         }
     }
-    let joined = summarize_marker_join(
+    let first = reader.fingerprint();
+    let (joined, second) = summarize_marker_join(
         file,
         target,
         binding,
         &marker_joins,
         marker_quality,
         unavailable,
+    )?;
+    validate_passes(
+        initial_size,
+        file.metadata().map_err(|error| error.to_string())?.len(),
+        first,
+        second,
     )?;
     Ok(std::array::from_fn(|index| {
         let name = ["apparmor", "landlock"][index];
@@ -763,6 +869,11 @@ fn summarize_with_binding(
         document["target"] = serde_json::json!(target);
         document["replay_apply_observation"] = joined[index].clone();
         document["capture_quality"] = serde_json::json!({"live_attach":true,"admission_precedes_execution":false,"reader_drained":false,"recorded_hook_loss":losses[index]});
+        document["spool_consistency"] = serde_json::json!(match integrity {
+            #[cfg(test)]
+            StreamIntegrity::Sealed => "sealed",
+            StreamIntegrity::Disk => "unsealed-two-pass-digest-match",
+        });
         document
     }))
 }
@@ -774,7 +885,7 @@ fn summarize_marker_join(
     joins: &[MarkerJoin; 2],
     quality: [u8; 2],
     unavailable: [bool; 2],
-) -> Result<[serde_json::Value; 2], String> {
+) -> Result<([serde_json::Value; 2], Fingerprint), String> {
     use super::turn_attribution::{Association, Interval, Task, Unattributed, WindowIndex};
     use std::collections::BTreeMap;
 
@@ -786,12 +897,7 @@ fn summarize_marker_join(
             .collect()
     });
     let mut counts = [JoinCounts::default(), JoinCounts::default()];
-    let reopened = std::fs::File::open(format!(
-        "/proc/self/fd/{}",
-        std::os::fd::AsRawFd::as_raw_fd(file)
-    ))
-    .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(reopened);
+    let mut reader = checked_reader(file)?;
     let mut header = [0; 20];
     reader
         .read_exact(&mut header)
@@ -888,25 +994,39 @@ fn summarize_marker_join(
                     .map_err(|_| "truncated supervisor unavailable frame")?;
                 current += 1;
             }
-            3 if current == 2 => break,
+            3 if current == 2 => {
+                let mut trailing = [0u8; 1];
+                if reader
+                    .read(&mut trailing)
+                    .map_err(|error| error.to_string())?
+                    != 0
+                {
+                    return Err("trailing supervisor stream data".into());
+                }
+                break;
+            }
             _ => return Err("invalid supervisor stream order".into()),
         }
     }
-    Ok(std::array::from_fn(|i| {
-        if unavailable[i] || counts[i].invalid {
-            return serde_json::json!({"status":"unavailable","reason":"collector unavailable or join group limit exceeded"});
-        }
-        let assigned: Vec<_> = counts[i]
+    let fingerprint = reader.fingerprint();
+    Ok((
+        std::array::from_fn(|i| {
+            if unavailable[i] || counts[i].invalid {
+                return serde_json::json!({"status":"unavailable","reason":"collector unavailable or join group limit exceeded"});
+            }
+            let assigned: Vec<_> = counts[i]
             .assigned
             .iter()
             .map(|((turn, hook), count)| serde_json::json!({"turn":turn,"hook":hook,"count":count}))
             .collect();
-        serde_json::json!({
-            "status":"partial", "scope":"observed supervisor apply intervals; temporal association is not causality",
-            "marker_quality":match quality[i] {0=>"unqualified-live-attach",1=>"recorded-loss",_=>"not-recorded"},
-            "observed":counts[i].observed, "assigned":assigned, "unmatched":counts[i].unmatched,
-        })
-    }))
+            serde_json::json!({
+                "status":"partial", "scope":"observed supervisor apply intervals; temporal association is not causality",
+                "marker_quality":match quality[i] {0=>"unqualified-live-attach",1=>"recorded-loss",_=>"not-recorded"},
+                "observed":counts[i].observed, "assigned":assigned, "unmatched":counts[i].unmatched,
+            })
+        }),
+        fingerprint,
+    ))
 }
 
 pub(crate) fn has_valid_turn_evidence(
@@ -939,6 +1059,7 @@ pub(crate) fn summarize_bounded(
             &sessions,
             &execution,
             &binding,
+            stream.integrity,
         )
     })?
 }
@@ -1035,11 +1156,11 @@ mod tests {
             );
         }
         let mib = 1024 * 1024;
-        assert!(capture_space_check(2 * mib, 3 * mib, 10).is_ok());
+        assert!(capture_space_check(2 * mib, 3 * mib, 2058).is_ok());
         assert!(
-            capture_space_check(2 * mib, 3 * mib, 9)
+            capture_space_check(2 * mib, 3 * mib, 2057)
                 .unwrap_err()
-                .contains("10 MiB")
+                .contains("2058 MiB")
         );
     }
 
@@ -1235,6 +1356,462 @@ mod tests {
             end(output)
         }).unwrap()
     }
+
+    #[test]
+    fn disk_spool_summarizes_more_than_memory_limit_and_reports_consistency() {
+        use std::os::fd::AsFd;
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let count = 325_000usize;
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = marker_descriptor::disk_section_stream_until(
+            &directory,
+            32 * 1024 * 1024,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            |output| {
+                header(output, target)?;
+                for index in 0..count {
+                    event(
+                        output,
+                        0,
+                        &SupervisorHookObservation {
+                            sequence: index as u64 + 1,
+                            pid: 42,
+                            tid: 42,
+                            generation: 1,
+                            leader_generation: 1,
+                            hook_id: 7,
+                            entry_ns: 11,
+                            exit_ns: 12,
+                        },
+                    )?;
+                }
+                collector_end(
+                    output,
+                    0,
+                    &serde_json::json!({"hook_totals":{"observed":count},
+                    "quality":"not-recorded","hook_quality":"unqualified-live-attach"}),
+                )?;
+                collector_unavailable(output, 1)?;
+                end(output)
+            },
+        )
+        .unwrap();
+        assert!(file.metadata().unwrap().len() > MAX_BYTES as u64);
+        marker_descriptor::validate_disk_stream(file.as_fd(), MAX_DISK_BYTES as i64).unwrap();
+        assert!(marker_descriptor::validate_sealed(file.as_fd(), MAX_DISK_BYTES as i64).is_err());
+        let (boundaries, sessions, execution) = fixture();
+        let result = summarize_with_binding(
+            &file,
+            target,
+            &boundaries,
+            &sessions,
+            &execution,
+            &JoinBinding::default(),
+            StreamIntegrity::Disk,
+        )
+        .unwrap();
+        assert_eq!(result[0]["observed"], count);
+        assert_eq!(
+            result[0]["spool_consistency"],
+            "unsealed-two-pass-digest-match"
+        );
+        assert_eq!(result[1]["status"], "unavailable");
+    }
+
+    /// Opt-in throughput fixture with millions of ordered hooks in both
+    /// collector sections. No kernel collector is started.
+    #[test]
+    #[ignore = "manual high-volume spool throughput measurement"]
+    fn disk_spool_large_mixed_throughput() {
+        let count = std::env::var("ASB_TEST_SUPERVISOR_EVENTS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1_000_000);
+        assert!((1..=15_000_000).contains(&count));
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let capacity = count.checked_mul(2 * 52).unwrap() + 1024 * 1024;
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let start = std::time::Instant::now();
+        let file = marker_descriptor::disk_section_stream_until(
+            &directory,
+            capacity,
+            start + std::time::Duration::from_secs(300),
+            |output| {
+                header(output, target)?;
+                for collector in 0..2 {
+                    section(output, collector, |output| {
+                        for index in 0..count {
+                            event(
+                                output,
+                                collector,
+                                &SupervisorHookObservation {
+                                    sequence: index as u64 + 1,
+                                    pid: 42,
+                                    tid: 42,
+                                    generation: 1,
+                                    leader_generation: 1,
+                                    hook_id: 7,
+                                    entry_ns: 11,
+                                    exit_ns: 12,
+                                },
+                            )?;
+                        }
+                        collector_end(
+                            output,
+                            collector,
+                            &serde_json::json!({"hook_totals":{"observed":count},
+                            "quality":"not-recorded","hook_quality":"unqualified-live-attach"}),
+                        )
+                    })?;
+                }
+                end(output)
+            },
+        )
+        .unwrap();
+        let built = start.elapsed();
+        let bytes = file.metadata().unwrap().len();
+        let (boundaries, sessions, execution) = fixture();
+        let result = summarize_with_binding(
+            &file,
+            target,
+            &boundaries,
+            &sessions,
+            &execution,
+            &JoinBinding::default(),
+            StreamIntegrity::Disk,
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(result[0]["observed"], count);
+        assert_eq!(result[1]["observed"], count);
+        eprintln!(
+            "events={} bytes={bytes} build_ms={} summary_ms={}",
+            count * 2,
+            built.as_millis(),
+            (elapsed - built).as_millis()
+        );
+    }
+
+    /// Exercise the actual Landlock adapter decoder and disk transport above
+    /// its legacy 64 MiB limit, followed by both summary passes.
+    #[test]
+    #[ignore = "manual large raw Landlock handoff qualification"]
+    fn large_raw_landlock_handoff_and_summary() {
+        use std::io::{BufWriter, Write};
+
+        fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
+            let mut frame = vec![0u8; 32 + body.len()];
+            frame[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
+            frame[4..6].copy_from_slice(&7u16.to_le_bytes());
+            frame[6..8].copy_from_slice(&kind.to_le_bytes());
+            frame[8..12].copy_from_slice(&((32 + body.len()) as u32).to_le_bytes());
+            frame[16..24].copy_from_slice(&sequence.to_le_bytes());
+            frame[24..32].copy_from_slice(&100u64.to_le_bytes());
+            frame[32..].copy_from_slice(body);
+            frame
+        }
+
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 123,
+        };
+        let fixture_root = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&fixture_root).unwrap();
+        let directory =
+            crate::fixture_namespace::allocate(&fixture_root, "landlock-large-handoff-").unwrap();
+        let capture = crate::evidence::Capture::create(&directory.join("landlock.raw")).unwrap();
+        let count = std::env::var("ASB_TEST_RAW_LANDLOCK_EVENTS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(525_000);
+        assert!((524_288..=8_000_000).contains(&count));
+        {
+            let mut output = BufWriter::with_capacity(256 * 1024, capture.writer().unwrap());
+            let mut identity = [0u8; 24];
+            identity[0..4].copy_from_slice(&42u32.to_le_bytes());
+            identity[4..8].copy_from_slice(&1u32.to_le_bytes());
+            identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+            identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+            output.write_all(&frame(1, 1, &identity)).unwrap();
+            let mut sequence = 2;
+            for hook in 1..=33u16 {
+                let mut receipt = [0u8; 8];
+                receipt[0..2].copy_from_slice(&hook.to_le_bytes());
+                receipt[2] = 1;
+                output.write_all(&frame(4, sequence, &receipt)).unwrap();
+                sequence += 1;
+            }
+            let mut hook = [0u8; 96];
+            hook[0..2].copy_from_slice(&7u16.to_le_bytes());
+            hook[4..8].copy_from_slice(&42u32.to_le_bytes());
+            hook[8..12].copy_from_slice(&42u32.to_le_bytes());
+            hook[16..24].copy_from_slice(&123u64.to_le_bytes());
+            hook[24..32].copy_from_slice(&11u64.to_le_bytes());
+            hook[32..40].copy_from_slice(&12u64.to_le_bytes());
+            hook[80..88].copy_from_slice(&1_230_000_000u64.to_le_bytes());
+            hook[88..96].copy_from_slice(&1_230_000_000u64.to_le_bytes());
+            let mut event = frame(2, sequence, &hook);
+            for _ in 0..count {
+                event[16..24].copy_from_slice(&sequence.to_le_bytes());
+                output.write_all(&event).unwrap();
+                sequence += 1;
+            }
+            let mut final_body = [0u8; 56];
+            final_body[48] = 1;
+            output.write_all(&frame(3, sequence, &final_body)).unwrap();
+            output.flush().unwrap();
+        }
+        let raw_bytes = std::fs::metadata(directory.join("landlock.raw"))
+            .unwrap()
+            .len();
+        assert!(raw_bytes > 64 * 1024 * 1024);
+        crate::collectors::adapters::landlock::implementation::supervisor_hook_totals(
+            BufReader::with_capacity(
+                256 * 1024,
+                std::fs::File::open(directory.join("landlock.raw")).unwrap(),
+            ),
+            target,
+        )
+        .expect("large raw Landlock capture must decode");
+        let projection = super::super::SupervisorProjection {
+            captures: [None, Some(capture)],
+            _directory_owner: std::sync::Arc::new(
+                crate::output_lock::OutputLock::acquire(&directory.join("owner.lock"), "busy")
+                    .unwrap(),
+            ),
+        };
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(300);
+        let (observation, projection) = projection.marker_bounded(target, deadline).unwrap();
+        let marker_ms = started.elapsed().as_millis();
+        assert_eq!(
+            observation["collectors"]["landlock"]["status"], "observed",
+            "Landlock marker observation: {observation}"
+        );
+        let spool = projection
+            .disk_stream_bounded(target, directory.clone(), deadline)
+            .unwrap();
+        let spool_ms = started.elapsed().as_millis() - marker_ms;
+        let spool_bytes = spool.metadata().unwrap().len();
+        let (boundaries, sessions, execution) = fixture();
+        let summary_started = std::time::Instant::now();
+        let result = summarize_with_binding(
+            &spool,
+            target,
+            &boundaries,
+            &sessions,
+            &execution,
+            &JoinBinding::default(),
+            StreamIntegrity::Disk,
+        )
+        .unwrap();
+        assert_eq!(result[0]["status"], "unavailable");
+        assert_eq!(result[1]["observed"], count);
+        assert_eq!(
+            result[1]["spool_consistency"],
+            "unsealed-two-pass-digest-match"
+        );
+        eprintln!(
+            "raw_bytes={raw_bytes} events={count} spool_bytes={spool_bytes} marker_ms={marker_ms} spool_ms={spool_ms} summary_ms={}",
+            summary_started.elapsed().as_millis()
+        );
+    }
+
+    /// Validate captured collector bytes through the production disk handoff.
+    #[test]
+    #[ignore = "requires retained AppArmor and Landlock collector streams"]
+    fn retained_collector_handoff_and_summary() {
+        use std::io::Write;
+
+        let input = std::path::PathBuf::from(
+            std::env::var_os("ASB_TEST_SUPERVISOR_CAPTURE_DIR")
+                .expect("set ASB_TEST_SUPERVISOR_CAPTURE_DIR"),
+        );
+        let target: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(input.join("measurement-target.json")).unwrap())
+                .unwrap();
+        let target = ProcessIdentity {
+            pid: target["pid"].as_u64().unwrap().try_into().unwrap(),
+            start_time_ticks: target["start_time_ticks"].as_u64().unwrap(),
+        };
+        let fixture_root = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&fixture_root).unwrap();
+        let directory =
+            crate::fixture_namespace::allocate(&fixture_root, "collector-handoff-").unwrap();
+        let mut captures = [None, None];
+        for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
+            let capture = crate::evidence::Capture::create(&directory.join(name)).unwrap();
+            let mut reader = BufReader::with_capacity(
+                256 * 1024,
+                std::fs::File::open(input.join(format!("{name}.stdout"))).unwrap(),
+            );
+            let mut writer = capture.writer().unwrap();
+            std::io::copy(&mut reader, &mut writer).unwrap();
+            writer.flush().unwrap();
+            captures[index] = Some(capture);
+        }
+        let projection = super::super::SupervisorProjection {
+            captures,
+            _directory_owner: std::sync::Arc::new(
+                crate::output_lock::OutputLock::acquire(&directory.join("owner.lock"), "busy")
+                    .unwrap(),
+            ),
+        };
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(300);
+        let (observation, projection) = projection.marker_bounded(target, deadline).unwrap();
+        let marker_ms = started.elapsed().as_millis();
+        let spool = projection
+            .disk_stream_bounded(target, directory, deadline)
+            .unwrap();
+        let spool_ms = started.elapsed().as_millis() - marker_ms;
+        let spool_bytes = spool.metadata().unwrap().len();
+        let (boundaries, sessions, execution) = fixture();
+        let summary_started = std::time::Instant::now();
+        let result = summarize_with_binding(
+            &spool,
+            target,
+            &boundaries,
+            &sessions,
+            &execution,
+            &JoinBinding::default(),
+            StreamIntegrity::Disk,
+        )
+        .unwrap();
+        eprintln!(
+            "observation={observation} result={result:?} spool_bytes={spool_bytes} marker_ms={marker_ms} spool_ms={spool_ms} summary_ms={}",
+            summary_started.elapsed().as_millis()
+        );
+        for item in &result {
+            assert_ne!(item["status"], "unavailable", "{item}");
+            assert!(item["observed"].as_u64().unwrap_or(0) > 0, "{item}");
+            assert_eq!(item["spool_consistency"], "unsealed-two-pass-digest-match");
+        }
+    }
+
+    #[test]
+    fn disk_spool_rejects_bad_descriptor_and_exhausted_budget() {
+        use std::os::fd::AsFd;
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(
+            marker_descriptor::disk_section_stream_until(&directory, 3, deadline, |output| {
+                output.write_all(b"four").map_err(|error| error.to_string())
+            })
+            .is_err()
+        );
+        assert!(
+            marker_descriptor::disk_section_stream_until(
+                &directory,
+                8,
+                std::time::Instant::now(),
+                |output| { output.write_all(b"late").map_err(|error| error.to_string()) }
+            )
+            .is_err()
+        );
+        let writable_path = directory.join(format!("asb-spool-writable-{}", std::process::id()));
+        let mut writable = std::fs::File::create(&writable_path).unwrap();
+        writable.write_all(b"test").unwrap();
+        assert!(
+            marker_descriptor::validate_disk_stream(writable.as_fd(), MAX_DISK_BYTES as i64)
+                .is_err()
+        );
+        let named = std::fs::File::open(&writable_path).unwrap();
+        assert!(
+            marker_descriptor::validate_disk_stream(named.as_fd(), MAX_DISK_BYTES as i64).is_err()
+        );
+        drop(named);
+        drop(writable);
+        std::fs::remove_file(writable_path).unwrap();
+    }
+
+    #[test]
+    fn disk_spool_two_complete_passes_detect_changes() {
+        use std::os::fd::AsRawFd;
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = marker_descriptor::disk_section_stream_until(
+            &directory,
+            100,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            |output| {
+                output
+                    .write_all(b"abcdefgh")
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        let mut first = checked_reader(&file).unwrap();
+        std::io::copy(&mut first, &mut std::io::sink()).unwrap();
+        let first = first.fingerprint();
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .unwrap();
+        writer.write_all(b"AB").unwrap();
+        drop(writer);
+        let mut second = checked_reader(&file).unwrap();
+        std::io::copy(&mut second, &mut std::io::sink()).unwrap();
+        assert!(validate_passes(8, 8, first, second.fingerprint()).is_err());
+        assert!(validate_passes(8, 9, first, first).is_err());
+        assert!(validate_passes(8, 8, first, first).is_ok());
+    }
+
+    #[test]
+    fn disk_spool_rollback_after_buffer_flush_preserves_next_section() {
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = marker_descriptor::disk_section_stream_until(
+            &directory,
+            2 * 1024 * 1024,
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+            |output| {
+                header(output, target)?;
+                section(output, 0, |output| {
+                    output
+                        .write_all(&vec![1; 300 * 1024])
+                        .map_err(|error| error.to_string())?;
+                    Err("injected section failure".into())
+                })?;
+                section(output, 1, |output| {
+                    collector_end(
+                        output,
+                        1,
+                        &serde_json::json!({"hook_totals":{"observed":0},
+                        "quality":"not-recorded","hook_quality":"unqualified-live-attach"}),
+                    )
+                })?;
+                end(output)
+            },
+        )
+        .unwrap();
+        let (boundaries, sessions, execution) = fixture();
+        let result = summarize_with_binding(
+            &file,
+            target,
+            &boundaries,
+            &sessions,
+            &execution,
+            &JoinBinding::default(),
+            StreamIntegrity::Disk,
+        )
+        .unwrap();
+        assert_eq!(result[0]["status"], "unavailable");
+        assert_eq!(result[1]["observed"], 0);
+    }
     #[test]
     fn mixed_stream_correlates_only_matching_attempt_and_reports_marker_loss() {
         use super::super::replay_marker::Marker;
@@ -1320,9 +1897,16 @@ mod tests {
                 }
                 end(output)
             }).unwrap();
-            let result =
-                summarize_with_binding(&file, target, &boundaries, &sessions, &execution, &binding)
-                    .unwrap();
+            let result = summarize_with_binding(
+                &file,
+                target,
+                &boundaries,
+                &sessions,
+                &execution,
+                &binding,
+                StreamIntegrity::Sealed,
+            )
+            .unwrap();
             let joined = &result[0]["replay_apply_observation"];
             assert_eq!(result[0]["capture_quality"]["recorded_hook_loss"], true);
             if marker_loss {
@@ -1340,6 +1924,7 @@ mod tests {
                     &sessions,
                     &execution,
                     &mismatched,
+                    StreamIntegrity::Sealed,
                 )
                 .unwrap();
                 assert_eq!(
@@ -1738,7 +2323,7 @@ mod tests {
     }
 
     #[test]
-    fn full_first_section_can_leave_only_second_unavailable_marker() {
+    fn fairness_preserves_second_collector_when_first_needs_too_much() {
         let target = ProcessIdentity {
             pid: 42,
             start_time_ticks: 100,
@@ -1770,12 +2355,12 @@ mod tests {
         .unwrap();
         let (boundaries, sessions, execution) = fixture();
         let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
-        assert_eq!(result[0]["observed"], 0);
-        assert_eq!(result[1]["status"], "unavailable");
+        assert_eq!(result[0]["status"], "unavailable");
+        assert_eq!(result[1]["observed"], 0);
     }
 
     #[test]
-    fn near_capacity_valid_first_section_survives_second_failure() {
+    fn first_section_cannot_starve_second_when_both_need_most_of_capacity() {
         let target = ProcessIdentity {
             pid: 42,
             start_time_ticks: 100,
@@ -1811,6 +2396,102 @@ mod tests {
                         &serde_json::json!({"hook_totals":{"observed":0},
                         "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}),
                     )
+                })?;
+                end(output)
+            },
+        )
+        .unwrap();
+        let (boundaries, sessions, execution) = fixture();
+        let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+        assert_eq!(result[0]["status"], "unavailable");
+        assert_eq!(result[1]["observed"], 0);
+    }
+
+    #[test]
+    fn first_section_respects_reserved_second_half_and_second_borrows_unused_space() {
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let item = SupervisorHookObservation {
+            sequence: 1,
+            pid: 42,
+            tid: 42,
+            generation: 1,
+            leader_generation: 1,
+            hook_id: 7,
+            entry_ns: 11,
+            exit_ns: 12,
+        };
+        let stream = marker_descriptor::sealed_section_stream_until(
+            180,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            |output| {
+                header(output, target)?;
+                section(output, 0, |output| {
+                    collector_end(
+                        output,
+                        0,
+                        &serde_json::json!({"hook_totals":{"observed":0},
+                        "quality":"not-recorded","hook_quality":"unqualified-live-attach"}),
+                    )
+                })?;
+                section(output, 1, |output| {
+                    for sequence in 1..=2 {
+                        event(output, 1, &SupervisorHookObservation { sequence, ..item })?;
+                    }
+                    collector_end(
+                        output,
+                        1,
+                        &serde_json::json!({"hook_totals":{"observed":2},
+                        "quality":"not-recorded","hook_quality":"unqualified-live-attach"}),
+                    )
+                })?;
+                end(output)
+            },
+        )
+        .unwrap();
+        let (boundaries, sessions, execution) = fixture();
+        let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
+        assert_eq!(result[0]["observed"], 0);
+        assert_eq!(result[1]["observed"], 2);
+    }
+
+    #[test]
+    fn second_collector_overflow_keeps_complete_first_section() {
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let item = SupervisorHookObservation {
+            sequence: 1,
+            pid: 42,
+            tid: 42,
+            generation: 1,
+            leader_generation: 1,
+            hook_id: 7,
+            entry_ns: 11,
+            exit_ns: 12,
+        };
+        let stream = marker_descriptor::sealed_section_stream_until(
+            180,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            |output| {
+                header(output, target)?;
+                section(output, 0, |output| {
+                    event(output, 0, &item)?;
+                    collector_end(
+                        output,
+                        0,
+                        &serde_json::json!({"hook_totals":{"observed":1},
+                        "quality":"not-recorded","hook_quality":"unqualified-live-attach"}),
+                    )
+                })?;
+                section(output, 1, |output| {
+                    for sequence in 1..=4 {
+                        event(output, 1, &SupervisorHookObservation { sequence, ..item })?;
+                    }
+                    Ok(())
                 })?;
                 end(output)
             },
