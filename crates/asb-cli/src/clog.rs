@@ -2003,6 +2003,34 @@ fn check_attach_session_health(
 }
 
 #[cfg(target_os = "linux")]
+fn send_supervisor_observation(
+    socket: std::os::fd::BorrowedFd<'_>,
+    observation: &serde_json::Value,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    use std::os::fd::AsFd;
+    use std::time::{Duration, Instant};
+
+    if crate::interruption::requested() {
+        return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+    }
+    if Instant::now() >= deadline {
+        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+    }
+    let bytes = serde_json::to_vec(observation).map_err(std::io::Error::other)?;
+    let snapshot = crate::measurements::marker_descriptor::sealed_snapshot(
+        &bytes,
+        crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES,
+    )?;
+    crate::measurements::marker_descriptor::send_snapshot_until(
+        socket,
+        snapshot.as_fd(),
+        deadline.min(Instant::now() + Duration::from_secs(2)),
+        crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES as i64,
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn begin_attach_execution(session: &mut AttachSession) -> Result<(), String> {
     session
         .session
@@ -2558,21 +2586,12 @@ fn attach_selected(
                 }
             };
             let observation = crate::measurements::bound_supervisor_transport(observation);
-            let sent = serde_json::to_vec(&observation).ok().is_some_and(|bytes| {
-                crate::measurements::marker_descriptor::sealed_snapshot(
-                    &bytes,
-                    crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES,
-                )
-                .is_ok_and(|snapshot| {
-                    crate::measurements::marker_descriptor::send_snapshot_until(
-                        std::io::stdin().as_fd(),
-                        snapshot.as_fd(),
-                        std::time::Instant::now() + std::time::Duration::from_secs(2),
-                        crate::measurements::MAX_SUPERVISOR_OBSERVATION_BYTES as i64,
-                    )
-                    .is_ok()
-                })
-            });
+            let sent = send_supervisor_observation(
+                std::io::stdin().as_fd(),
+                &observation,
+                stream_deadline,
+            )
+            .is_ok();
             if !sent {
                 eprintln!("clog: optional supervisor observations could not be handed off");
             } else if let Some(projection) = projection {
@@ -3375,6 +3394,70 @@ fn render_report_with_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_receipt_handoff_obeys_projection_deadline_and_interruption() {
+        use std::io::{ErrorKind, Write};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        let (sender, _receiver) = UnixStream::pair().unwrap();
+        sender.set_nonblocking(true).unwrap();
+        let mut writer = &sender;
+        loop {
+            match writer.write(&[0; 4096]) {
+                Ok(0) => panic!("socket unexpectedly stopped accepting bytes"),
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("failed to fill socket: {error}"),
+            }
+        }
+        let observation = serde_json::json!({"schema_version": 3});
+        let started = Instant::now();
+        assert_eq!(
+            send_supervisor_observation(sender.as_fd(), &observation, started)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::TimedOut,
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let started = Instant::now();
+        assert_eq!(
+            send_supervisor_observation(
+                sender.as_fd(),
+                &observation,
+                started + Duration::from_millis(100)
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::TimedOut,
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let flag = Arc::new(AtomicBool::new(false));
+        crate::interruption::request_from_for_test(Arc::clone(&flag));
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            flag.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let result = send_supervisor_observation(
+            sender.as_fd(),
+            &observation,
+            started + Duration::from_secs(5),
+        );
+        crate::interruption::clear_for_test();
+        trigger.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 
     #[cfg(target_os = "linux")]
     struct AttachTarget(std::process::Child);
