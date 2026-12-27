@@ -128,10 +128,13 @@ class FlowLayoutTests(unittest.TestCase):
                 self.assertLessEqual(abs(float(leader.get("y2")) - float(leader.get("y1"))), 63)
         self.assertGreater(hidden, 0)
         self.assertIn(".edge:focus .edge-label", root.find(ns + "style").text)
+        self.assertIn(".edge.is-hovered .edge-label", root.find(ns + "style").text)
+        self.assertIn(".edge.is-pinned .edge-label", root.find(ns + "style").text)
 
     def test_interactive_edge_hitboxes_include_graphviz_link_paths(self):
         script = Path(__file__).with_name("interactive_graph.js").read_text(encoding="utf-8")
         self.assertIn(":scope > path, :scope > g > a > path", script)
+        self.assertIn("element.getAttribute('aria-label')", script)
 
     def test_control_endpoints_annotate_real_functions_without_fake_calls(self):
         functions = [Function("A", "start", "first", "fixture.rs", 1, "{}", True),

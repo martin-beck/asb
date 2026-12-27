@@ -59,7 +59,9 @@
       if (!element) return 'graph element';
       if (!element.classList.contains('edge')) return visibleName(element);
       const ends = rawTitle(element).split('->').map((part) => titles.get(part.trim())).filter(Boolean);
-      return ends.length === 2 ? `${visibleName(ends[0])} → ${visibleName(ends[1])}` : rawTitle(element);
+      const relation = element.getAttribute('aria-label');
+      const endpoints = ends.length === 2 ? `${visibleName(ends[0])} → ${visibleName(ends[1])}` : rawTitle(element);
+      return relation ? `${relation}: ${endpoints}` : endpoints;
     };
     const graphAncestor = (target) => {
       let item = target;

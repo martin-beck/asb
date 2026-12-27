@@ -112,7 +112,8 @@ def render_svg(diagram: str) -> str:
     style.text = (".edge .edge-label { display:none; paint-order:stroke; "
                   "stroke:white; stroke-width:2px; stroke-linejoin:round; } "
                   ".edge:hover .edge-label, .edge:focus .edge-label, "
-                  ".edge:focus-within .edge-label { display:inline; }")
+                  ".edge:focus-within .edge-label, .edge.is-hovered .edge-label, "
+                  ".edge.is-pinned .edge-label { display:inline; }")
     root.insert(0, style)
     for group in root.iter(f"{{{SVG}}}g"):
         if group.get("class") != "edge":
