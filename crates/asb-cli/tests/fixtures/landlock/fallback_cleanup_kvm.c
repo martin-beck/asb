@@ -152,6 +152,19 @@ int main(int argc, char **argv)
     }
     for (size_t i = 0; i < sizeof(receipt.lifecycle_causes) / sizeof(receipt.lifecycle_causes[0]); i++)
         if (receipt.lifecycle_causes[i]) { fprintf(stderr, "unexpected lifecycle cause %zu\n", i); return 1; }
+    for (uint32_t key = 0; key < 3 * 39; key++) {
+        uint64_t count = 0, expected = 0;
+        if (key >= 2 * 39) {
+            uint32_t hook = key - 2 * 39;
+            for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++)
+                if (hook == hooks[i]) expected++;
+            if (hook == 38) expected++;
+        }
+        if (bpf_map_lookup_elem(map_fd(obj, "unmatched_detail"), &key, &count) || count != expected) {
+            fprintf(stderr, "unexpected unmatched detail key=%u count=%llu expected=%llu\n",
+                    key, (unsigned long long)count, (unsigned long long)expected); return 1;
+        }
+    }
     printf("real exit cleaned %zu hooks plus maximum depth; unmatched=%llu lifecycle=0\n", sizeof(hooks) / sizeof(hooks[0]),
            (unsigned long long)receipt.unmatched_entries);
     bpf_link__destroy(link);

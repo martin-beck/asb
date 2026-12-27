@@ -13,6 +13,7 @@ static struct bpf_map *test_find_map(const struct bpf_object *, const char *);
 static int test_map_fd(const struct bpf_map *);
 static __u32 test_key_size(const struct bpf_map *);
 static __u32 test_value_size(const struct bpf_map *);
+static __u32 test_max_entries(const struct bpf_map *);
 static int test_lookup(int, const void *, void *);
 static int test_next_key(int, const void *, void *);
 static int test_link_destroy(struct bpf_link *);
@@ -28,6 +29,7 @@ static int test_program_info(int, void *, __u32 *);
 #define bpf_map__fd test_map_fd
 #define bpf_map__key_size test_key_size
 #define bpf_map__value_size test_value_size
+#define bpf_map__max_entries test_max_entries
 #define bpf_map_lookup_elem test_lookup
 #define bpf_map_get_next_key test_next_key
 #define bpf_link__destroy test_link_destroy
@@ -46,6 +48,7 @@ static int test_program_info(int, void *, __u32 *);
 #undef bpf_map__fd
 #undef bpf_map__key_size
 #undef bpf_map__value_size
+#undef bpf_map__max_entries
 #undef bpf_map_lookup_elem
 #undef bpf_map_get_next_key
 #undef bpf_link__destroy
@@ -390,7 +393,13 @@ static int test_clock_gettime(clockid_t clock, struct timespec *value) {
   return 0;
 }
 static bool stop_after_polls;
-static int fake_map, fake_admitted;
+static int fake_map, fake_admitted, fake_detail, fake_inflight, fake_depth;
+static bool fake_separate_maps, fake_inflight_error;
+static unsigned fake_inflight_count;
+static uint64_t fake_unmatched;
+static bool fake_detail_missing, fake_detail_bad_layout, fake_detail_failure;
+static uint64_t fake_detail_counts[UNMATCHED_CAUSES * DIAGNOSTIC_HOOKS];
+static int fake_detail_mutation_key = -1;
 static bool fake_residual;
 static uint32_t fake_tid;
 static unsigned fake_residual_count;
@@ -402,9 +411,17 @@ static int ring_error, ring_reuse_error;
 static struct task_lifetime fake_identity;
 static struct bpf_map *test_find_map(const struct bpf_object *obj, const char *name) {
   (void)obj;
+  if (!strcmp(name, "unmatched_detail")) return fake_detail_missing ? NULL : (struct bpf_map *)&fake_detail;
+  if (fake_separate_maps && !strcmp(name, "inflight")) return (struct bpf_map *)&fake_inflight;
+  if (fake_separate_maps && !strcmp(name, "depths")) return (struct bpf_map *)&fake_depth;
   return (struct bpf_map *)(!strcmp(name, "admitted_tasks") ? &fake_admitted : &fake_map);
 }
-static int test_map_fd(const struct bpf_map *map) { (void)map; return 1; }
+static int test_map_fd(const struct bpf_map *map) {
+  if (map == (struct bpf_map *)&fake_detail) return 2;
+  if (map == (struct bpf_map *)&fake_inflight) return 3;
+  if (map == (struct bpf_map *)&fake_depth) return 4;
+  return 1;
+}
 static enum bpf_map_type test_map_type(const struct bpf_map *map) { (void)map; return BPF_MAP_TYPE_RINGBUF; }
 static long test_syscall(long number, ...) {
   va_list args;
@@ -462,24 +479,133 @@ static void check_ring_capacity_fallback(void) {
 }
 static __u32 test_key_size(const struct bpf_map *map) { (void)map; return sizeof(uint32_t); }
 static __u32 test_value_size(const struct bpf_map *map) {
+  if (map == (struct bpf_map *)&fake_detail) return fake_detail_bad_layout ? 4 : sizeof(uint64_t);
   return map == (struct bpf_map *)&fake_admitted ? sizeof(struct task_lifetime) : sizeof(struct bpf_integrity);
 }
+static __u32 test_max_entries(const struct bpf_map *map) {
+  assert(map == (struct bpf_map *)&fake_detail);
+  return UNMATCHED_CAUSES * DIAGNOSTIC_HOOKS;
+}
 static int test_lookup(int fd, const void *key, void *value) {
-  (void)fd; (void)key;
+  if (fd == 2) {
+    uint32_t index = *(const uint32_t *)key;
+    assert(index < UNMATCHED_CAUSES * DIAGNOSTIC_HOOKS);
+    if (fake_detail_failure) { errno = EIO; return -1; }
+    if ((int)index == fake_detail_mutation_key) fake_detail_counts[2 * DIAGNOSTIC_HOOKS + 38]++;
+    *(uint64_t *)value = fake_detail_counts[index];
+    return 0;
+  }
   if (fake_residual) {
     if (fake_lookup_error) { errno = EIO; return -1; }
     *(struct task_lifetime *)value = fake_identity; return 0;
   }
-  *(struct bpf_integrity *)value = (struct bpf_integrity){.ring_drops = fake_integrity_clean ? 0 : 7};
+  *(struct bpf_integrity *)value = (struct bpf_integrity){.ring_drops = fake_integrity_clean ? 0 : 7,
+    .unmatched_entries = fake_unmatched};
   return 0;
 }
 static int test_next_key(int fd, const void *key, void *next) {
-  (void)fd;
+  if (fd == 3) {
+    if (fake_inflight_error) { errno = EIO; return -1; }
+    uint32_t current = key ? *(const uint32_t *)key + 1 : 0;
+    if (current < fake_inflight_count) { *(uint32_t *)next = current; return 0; }
+    return -ENOENT;
+  }
+  if (fd == 4) return -ENOENT;
   if (fake_residual) {
     uint32_t current = key ? *(const uint32_t *)key - fake_tid + 1 : 0;
     if (current < fake_residual_count) { *(uint32_t *)next = fake_tid + current; return 0; }
   }
   return -ENOENT;
+}
+static void check_unmatched_diagnostics(void) {
+  FILE *capture = tmpfile();
+  assert(capture);
+  int saved = dup(STDERR_FILENO);
+  assert(saved >= 0 && fflush(stderr) == 0 && dup2(fileno(capture), STDERR_FILENO) >= 0);
+  struct bpf_object *object = (struct bpf_object *)&fake_map;
+  fake_detail_counts[1] = 2;
+  fake_detail_counts[DIAGNOSTIC_HOOKS + 22] = 3;
+  fake_detail_counts[2 * DIAGNOSTIC_HOOKS + 38] = 4;
+  unmatched_diagnostics(object, 9, 2);
+  fake_detail_mutation_key = 1;
+  unmatched_diagnostics(object, 9, UINT64_MAX);
+  fake_detail_mutation_key = -1;
+  memset(fake_detail_counts, 0, sizeof(fake_detail_counts));
+  /* The aggregate can be sampled before a matching detail update. */
+  fake_detail_counts[2 * DIAGNOSTIC_HOOKS + 38] = 9;
+  unmatched_diagnostics(object, 9, 0);
+  memset(fake_detail_counts, 0, sizeof(fake_detail_counts));
+  unmatched_diagnostics(object, 0, 3);
+  fake_detail_counts[0] = UINT64_MAX; fake_detail_counts[1] = 1;
+  unmatched_diagnostics(object, 1, 0);
+  fake_detail_bad_layout = true; unmatched_diagnostics(object, 1, 0); fake_detail_bad_layout = false;
+  fake_detail_missing = true; unmatched_diagnostics(object, 1, 0); fake_detail_missing = false;
+  fake_detail_failure = true; unmatched_diagnostics(object, 1, 0); fake_detail_failure = false;
+  memset(fake_detail_counts, 0, sizeof(fake_detail_counts));
+  assert(fflush(stderr) == 0 && dup2(saved, STDERR_FILENO) >= 0 && close(saved) == 0);
+  assert(fseek(capture, 0, SEEK_SET) == 0);
+  char output[4096] = {};
+  assert(fread(output, 1, sizeof(output) - 1, capture) > 0);
+  assert(strstr(output, "snapshot consistency=unconfirmed aggregate=9 detailed=9 residual_inflight=2"));
+  assert(strstr(output, "cause=no_depth hook=1 count=2"));
+  assert(strstr(output, "cause=no_pending hook=22 count=3"));
+  assert(strstr(output, "cause=exit_cleanup hook=38 count=4"));
+  assert(strstr(output, "aggregate=9 detailed=10 residual_inflight=unavailable detail_mismatch"));
+  assert(strstr(output, "snapshot consistency=unconfirmed aggregate=9 detailed=9 residual_inflight=0"));
+  assert(strstr(output, "aggregate=0 detailed=0 residual_inflight=3"));
+  assert(strstr(output, "snapshot unavailable; aggregate remains authoritative"));
+  assert(fclose(capture) == 0);
+}
+static void check_unmatched_receipt(void) {
+  FILE *capture = tmpfile();
+  assert(capture);
+  int saved = dup(STDERR_FILENO);
+  assert(saved >= 0 && fflush(stderr) == 0 && dup2(fileno(capture), STDERR_FILENO) >= 0);
+  fake_separate_maps = true; fake_integrity_clean = true;
+  struct instance instance = {.object = (struct bpf_object *)&fake_map, .ring = (struct ring_buffer *)&fake_map};
+  struct final receipt = {};
+  struct reader reader = {};
+  fake_inflight_count = 1;
+  results[0] = 0; count = 1; cursor = 0;
+  drain_and_receipt(&instance, &receipt, &reader);
+  assert(receipt.unmatched_entries == 1 && reader.truncations == 0);
+  fake_inflight_count = 0; fake_unmatched = 2;
+  fake_detail_counts[2 * DIAGNOSTIC_HOOKS + 38] = 2;
+  receipt = (struct final){}; reader = (struct reader){};
+  results[0] = 0; count = 1; cursor = 0;
+  drain_and_receipt(&instance, &receipt, &reader);
+  assert(receipt.unmatched_entries == 2 && reader.truncations == 0);
+  fake_inflight_count = 1;
+  receipt = (struct final){}; reader = (struct reader){};
+  results[0] = 0; count = 1; cursor = 0;
+  drain_and_receipt(&instance, &receipt, &reader);
+  assert(receipt.unmatched_entries == 3 && reader.truncations == 0);
+  FILE *stream = tmpfile();
+  assert(stream);
+  int saved_stdout = dup(STDOUT_FILENO);
+  assert(saved_stdout >= 0 && fflush(stdout) == 0 && dup2(fileno(stream), STDOUT_FILENO) >= 0);
+  assert(emit(3, &receipt, sizeof(receipt)) == 0 && fflush(stdout) == 0);
+  assert(dup2(saved_stdout, STDOUT_FILENO) >= 0 && close(saved_stdout) == 0);
+  assert(fseek(stream, sizeof(struct header), SEEK_SET) == 0);
+  struct final emitted;
+  assert(fread(&emitted, sizeof(emitted), 1, stream) == 1 && emitted.unmatched_entries == 3);
+  assert(fclose(stream) == 0);
+  fake_unmatched = 0; fake_inflight_count = 0; fake_inflight_error = true;
+  memset(fake_detail_counts, 0, sizeof(fake_detail_counts));
+  receipt = (struct final){}; reader = (struct reader){};
+  results[0] = 0; count = 1; cursor = 0;
+  drain_and_receipt(&instance, &receipt, &reader);
+  assert(reader.truncations > 0);
+  fake_inflight_error = false; fake_separate_maps = false; fake_integrity_clean = false;
+  assert(fflush(stderr) == 0 && dup2(saved, STDERR_FILENO) >= 0 && close(saved) == 0);
+  assert(fseek(capture, 0, SEEK_SET) == 0);
+  char output[2048] = {};
+  assert(fread(output, 1, sizeof(output) - 1, capture) > 0);
+  assert(strstr(output, "aggregate=0 detailed=0 residual_inflight=1"));
+  assert(strstr(output, "aggregate=2 detailed=2 residual_inflight=0"));
+  assert(strstr(output, "aggregate=2 detailed=2 residual_inflight=1"));
+  assert(strstr(output, "aggregate=0 detailed=0 residual_inflight=unavailable"));
+  assert(fclose(capture) == 0);
 }
 static int fake_poll(struct ring_buffer *ring, int timeout) {
   (void)ring;
@@ -804,6 +930,8 @@ static void check_collection(const int *values, size_t length, bool stop_at_end,
   stop_after_polls = false;
 }
 int main(void) {
+  check_unmatched_diagnostics();
+  check_unmatched_receipt();
   check_lifecycle_attach_order();
   struct bpf_integrity cause_receipt = {};
   assert(lifecycle_cause_bits(&cause_receipt) == 0);
