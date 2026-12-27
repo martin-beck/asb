@@ -217,11 +217,7 @@ impl Prepared {
                         self.path.clone(),
                         track.bytes,
                         track.sha256.clone(),
-                        if track.legacy_snapshot_capture() {
-                            None
-                        } else {
-                            Some(track.complete)
-                        },
+                        Some(track.complete),
                         track
                             .artifacts
                             .iter()
@@ -328,14 +324,7 @@ impl Prepared {
                 let track = manifest
                     .track(input.track.expect("selected input identity"))
                     .map_err(input_error)?;
-                let expected = if track.legacy_snapshot_capture() {
-                    None
-                } else {
-                    Some(track.complete)
-                };
-                if input.complete != expected
-                    || (input.complete.is_none() && input.workspace_snapshots.is_none())
-                {
+                if !matches_recorded_completeness(track, input) {
                     return Err(Error::Input(
                         "selected recording status changed after planning; no agent was started"
                             .into(),
@@ -527,6 +516,13 @@ impl Prepared {
             statistics,
         }
     }
+}
+
+fn matches_recorded_completeness(track: &crate::cassette::Track, input: &ReplayInput) -> bool {
+    input.complete == Some(track.complete)
+        || (input.complete.is_none()
+            && input.workspace_snapshots.is_some()
+            && track.legacy_snapshot_capture())
 }
 
 fn validate_pi_snapshot_replay(
@@ -736,22 +732,20 @@ fn generated_seed() -> u64 {
     u64::from_le_bytes(hash[..8].try_into().expect("SHA-256 prefix"))
 }
 
-/// Explicit selection permits incomplete traces but must disclose their status
-/// before any material/client admission. Unknown legacy status stays unknown.
+/// Disclose incomplete and historical unknown-status snapshot selections
+/// before any material/client admission.
 pub(super) fn disclose_incomplete<'a>(
     inputs: impl IntoIterator<Item = &'a ReplayInput>,
     json: bool,
     output: &mut dyn std::io::Write,
 ) -> Result<(), Error> {
+    let inputs: Vec<_> = inputs.into_iter().collect();
     let ids: Vec<_> = inputs
-        .into_iter()
+        .iter()
         .filter(|input| input.complete == Some(false))
         .filter_map(|input| input.track)
         .collect();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    if json {
+    if !ids.is_empty() && json {
         serde_json::to_writer(
             &mut *output,
             &serde_json::json!({
@@ -761,8 +755,27 @@ pub(super) fn disclose_incomplete<'a>(
         )
         .map_err(|error| Error::Io(error.to_string()))?;
         writeln!(output).map_err(crate::io_error)?;
-    } else {
-        writeln!(output, "Warning: selected track(s) {} are incomplete; strict matching and full consumption are still required.", ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")).map_err(crate::io_error)?;
+    } else if !ids.is_empty() {
+        writeln!(output, "Warning: selected track(s) {} are marked incomplete; strict matching and full consumption are still required.", ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")).map_err(crate::io_error)?;
+    }
+    let unknown: Vec<_> = inputs
+        .iter()
+        .filter(|input| input.complete.is_none() && input.workspace_snapshots.is_some())
+        .filter_map(|input| input.track)
+        .collect();
+    if !unknown.is_empty() && json {
+        serde_json::to_writer(
+            &mut *output,
+            &serde_json::json!({
+                "type":"replay-warning", "code":"unknown-snapshot-track-completeness",
+                "track_ids":unknown, "complete":null, "strict_matching":true,
+                "full_consumption_required":true
+            }),
+        )
+        .map_err(|error| Error::Io(error.to_string()))?;
+        writeln!(output).map_err(crate::io_error)?;
+    } else if !unknown.is_empty() {
+        writeln!(output, "Warning: selected snapshot track(s) {} have unknown completeness in the saved plan; strict matching and full consumption are still required.", unknown.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")).map_err(crate::io_error)?;
     }
     Ok(())
 }
@@ -798,6 +811,48 @@ fn input_error(error: crate::cassette::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_completeness_is_preserved_and_historical_unknown_is_disclosed() {
+        use super::*;
+
+        let mut input: ReplayInput = serde_json::from_value(serde_json::json!({
+            "track":1, "source":"record.asb.zip", "private":"track.jsonl", "bytes":1,
+            "sha256":"a".repeat(64), "workspace_snapshots":"snapshot.tar", "complete":false
+        }))
+        .unwrap();
+        let track: crate::cassette::Track = serde_json::from_value(serde_json::json!({
+            "id":1, "batch":1, "replica":1, "complete":false,
+            "process_success":true, "workload_success":false, "bytes":1,
+            "sha256":"a".repeat(64), "statistics":{},
+            "artifacts":[{"kind":"workspace-snapshots", "bytes":1, "sha256":"b".repeat(64)}]
+        }))
+        .unwrap();
+        assert!(track.legacy_snapshot_capture());
+        assert!(matches_recorded_completeness(&track, &input));
+        let mut output = Vec::new();
+        disclose_incomplete([&input], true, &mut output).unwrap();
+        let warning: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(warning["code"], "incomplete-track");
+        assert_eq!(warning["complete"], false);
+
+        input.complete = None;
+        assert!(matches_recorded_completeness(&track, &input));
+        output.clear();
+        disclose_incomplete([&input], true, &mut output).unwrap();
+        let warning: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(warning["code"], "unknown-snapshot-track-completeness");
+        assert!(warning["complete"].is_null());
+
+        input.complete = Some(true);
+        assert!(!matches_recorded_completeness(&track, &input));
+        output.clear();
+        disclose_incomplete([&input], true, &mut output).unwrap();
+        assert!(output.is_empty());
+        input.complete = None;
+        input.workspace_snapshots = None;
+        assert!(!matches_recorded_completeness(&track, &input));
+    }
+
     #[test]
     fn provider_only_replay_does_not_read_native_snapshots() {
         let missing = std::path::Path::new("/nonexistent-asb-snapshot-preflight-test");

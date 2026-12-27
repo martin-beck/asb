@@ -329,8 +329,7 @@ impl Plan {
                     return Err(invalid("numeric selector differs from selected track"));
                 }
             } else if self.replay_inputs.iter().any(|input| {
-                (input.complete != Some(true)
-                    && !(input.complete.is_none() && input.workspace_snapshots.is_some()))
+                (input.complete != Some(true) && input.workspace_snapshots.is_none())
                     || input.bytes == 0
             }) {
                 return Err(invalid(
