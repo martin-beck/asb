@@ -916,6 +916,7 @@ pub(super) struct Stream {
 /// Summary of a fully validated stream without retaining its event payloads.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct StreamSummary {
+    pub version: u16,
     pub target: Option<TargetReceipt>,
     pub event_count: usize,
     pub hooks: Vec<HookReceipt>,
@@ -1277,6 +1278,7 @@ fn visit_with_marker_limit<R: Read>(
         return Err(error.clone());
     }
     Ok(StreamSummary {
+        version: version.ok_or("Landlock CO-RE stream version missing")?,
         target,
         event_count,
         replay_marker_count: marker_count,

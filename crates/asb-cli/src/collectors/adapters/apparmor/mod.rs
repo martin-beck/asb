@@ -1111,6 +1111,12 @@ impl CollectorAdapter for AppArmorCollector {
                     .into(),
             );
         }
+        let shutdown = crate::collectors::CollectorShutdownEvidence::from_receipt(
+            context,
+            stream.version >= 19 && stream.receipts.values().any(|status| *status == 1),
+            stream.losses[4],
+            stream.terminal_ring_poll_zero,
+        );
         if state.attach && stream.losses.iter().any(|count| *count != 0) {
             state.attach_integrity_losses = Some(stream.losses);
         }
@@ -1233,6 +1239,7 @@ impl CollectorAdapter for AppArmorCollector {
                     "probe_loss_scope":if partial { PROBE_LOSS_SCOPE_PARTIAL } else { PROBE_LOSS_SCOPE_REVIEWED },
                     "probe_mechanism":probe_mechanism(stream.version).map(|(exec, hooks)| serde_json::json!({"exec":exec,"hooks":hooks})),
                     "terminal_ring_poll_zero":stream.terminal_ring_poll_zero,
+                    "shutdown_evidence":shutdown,
                     "shutdown_residuals":stream.shutdown_residuals.map(|values| serde_json::json!({"inflight":values[0],"depths":values[1]})),
                     "correlation_causes":stream.correlation_causes,
                     "live_attach_unmatched_return_accounting_qualified":!state.attach,

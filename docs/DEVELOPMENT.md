@@ -1,5 +1,13 @@
 # Development
 
+AppArmor and Landlock analysis report producer pipe drainage, helper detach-call
+results and the last empty ring poll separately. A zero aggregate reader-error
+count from a current helper with attached hooks means its detach calls returned
+success; a nonzero count does not identify which operation failed. Neither an
+empty poll nor successful detach calls establish callback quiescence, a common
+end boundary, or complete process-tree capture. Those remain unknown and do
+not change the collectors' existing incomplete-coverage claims.
+
 Optional supervisor turn observations use an anonymous project-filesystem
 spool, bounded to 2 GiB and preallocated before use. Filesystems without
 anonymous temporary files or preallocation leave this optional observation

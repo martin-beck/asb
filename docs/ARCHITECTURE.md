@@ -1,5 +1,10 @@
 # Architecture
 
+Collector shutdown observations distinguish producer-pipe drainage, helper
+detach calls and the final ring poll. Their successful observations do not
+prove callback quiescence, a common end boundary, process-tree settlement, or
+complete event capture; absent and ambiguous evidence remains unconfirmed.
+
 The callback-window projection validates Pi and OpenCode adapter evidence before
 forming bounded, session-specific tool callback intervals. It is not wired into
 collector reports. Partial, missing, overlapping, or clock-mismatched evidence
