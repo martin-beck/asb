@@ -1705,6 +1705,42 @@ mod lifecycle_fault_tests;
 #[path = "../tests/unit/collector_custody.rs"]
 mod collector_custody_tests;
 
+fn drop_process_summaries_when_oversized(record: &mut serde_json::Value) {
+    if !crate::evidence::json_bytes(record).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
+        && let Some(summaries) = record
+            .get_mut("agent_temporal_observations")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        for summary in summaries.values_mut() {
+            if summary.get("process_generations").is_some() {
+                summary["process_generations"] = serde_json::json!({"schema_version":1,
+                    "status":"unavailable","reason":"process summary size limit exceeded"});
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_process_summary_preserves_existing_temporal_evidence() {
+    let mut record = serde_json::json!({"agent_temporal_observations":{"apparmor":{
+        "observed":1,"process_generations":{"data":"x".repeat(1024 * 1024)}}}});
+    drop_process_summaries_when_oversized(&mut record);
+    assert_eq!(
+        record["agent_temporal_observations"]["apparmor"]["observed"],
+        1
+    );
+    assert_eq!(
+        record["agent_temporal_observations"]["apparmor"]["process_generations"]["status"],
+        "unavailable"
+    );
+    let mut small = serde_json::json!({"agent_temporal_observations":{"landlock":{
+        "process_generations":{"observed":1}}}});
+    let original = small.clone();
+    drop_process_summaries_when_oversized(&mut small);
+    assert_eq!(small, original);
+}
+
 impl Session {
     fn invalidate_agent_temporal_observations(&mut self) {
         self.agent_temporal_timeline = None;
@@ -4054,6 +4090,7 @@ impl Session {
     }
 
     fn write_bounded_run_record(&self, mut record: serde_json::Value) -> Result<(), String> {
+        drop_process_summaries_when_oversized(&mut record);
         if !crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
             && let Some(object) = record.as_object_mut()
             && object.contains_key("agent_temporal_observations")
