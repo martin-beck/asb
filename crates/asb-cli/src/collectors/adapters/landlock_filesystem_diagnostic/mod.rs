@@ -29,6 +29,65 @@ mod program;
 pub(crate) mod replay_observer;
 mod report;
 
+pub(crate) fn supervisor_hook_totals(
+    reader: impl std::io::Read,
+    target: measurements::ProcessIdentity,
+) -> Result<serde_json::Value, String> {
+    supervisor_hook_stream(reader, target, |_| Ok(()))
+}
+
+pub(crate) fn supervisor_hook_stream(
+    reader: impl std::io::Read,
+    target: measurements::ProcessIdentity,
+    mut emit: impl FnMut(&measurements::SupervisorHookObservation) -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
+    let mut counts = measurements::SupervisorHookCounts::default();
+    let stream = core_protocol::visit_with_marker_observations(
+        reader,
+        true,
+        |event| {
+            let observation = measurements::SupervisorHookObservation {
+                sequence: event.sequence,
+                pid: event.pid,
+                tid: event.tid,
+                generation: event.start_boottime_ns.ok_or("missing task generation")?,
+                leader_generation: event
+                    .process_start_boottime_ns
+                    .ok_or("missing leader generation")?,
+                hook_id: event.hook_id,
+                entry_ns: event.entry_ns,
+                exit_ns: event.exit_ns,
+            };
+            counts.observe(&observation)?;
+            emit(&observation)
+        },
+        |_| Ok(()),
+        |_| Ok(()),
+    )?;
+    if stream.target.is_none_or(|receipt| {
+        receipt.pid != target.pid
+            || receipt.start_ticks != target.start_time_ticks
+            || !receipt.attach
+    }) {
+        return Err("supervisor Landlock capture target mismatch".into());
+    }
+    let integrity = &stream.integrity;
+    let hook_quality = if integrity.ring_buffer_drops != 0
+        || integrity.correlation_overflows != 0
+        || integrity.unmatched_entries != 0
+        || integrity.lifecycle_gaps != 0
+        || integrity.reader_truncations != 0
+    {
+        "unavailable-recorded-loss"
+    } else {
+        "unqualified-live-attach"
+    };
+    Ok(
+        serde_json::json!({"status":"observed", "quality":stream.replay_marker_status,
+        "hook_quality":hook_quality, "hook_totals":counts.json()}),
+    )
+}
+
 pub(crate) fn supervisor_marker_observations(
     reader: impl std::io::Read,
     target: measurements::ProcessIdentity,
@@ -781,64 +840,77 @@ impl CollectorAdapter for LandlockCoreCollector {
     fn supports_phase_enriched_turn_attribution(&self) -> bool {
         false
     }
-    fn publish_session_temporal_observations(
+    fn session_temporal_bytes(&self, session: &mut measurements::Session) -> u64 {
+        session
+            .state::<CoreState>()
+            .borrow()
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.stopped_len())
+            .unwrap_or(0)
+    }
+    fn session_temporal_job(
         &self,
         session: &mut measurements::Session,
         boundaries: &turns::Boundaries,
         sessions: Option<&turns::SessionTimeline>,
         publication: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
         if !session.state::<CoreState>().borrow().enabled {
-            return Ok(());
+            return Ok(None);
         }
         let state = session.state::<CoreState>();
         let state = state.borrow();
-        let sessions = sessions.ok_or("session timeline unavailable")?;
+        let sessions = sessions.ok_or("session timeline unavailable")?.clone();
+        let boundaries = boundaries.clone();
         let clock =
             turns::qualified_turn_clock(state.clock.as_ref(), boundaries.kernel_monotonic_clock())
                 .ok_or("session temporal clock unavailable")?;
         let capture = state
             .capture
             .as_ref()
-            .ok_or("Landlock raw capture unavailable")?;
-        let mut counter =
-            measurements::turn_attribution::SessionCounter::new(boundaries, sessions)?;
-        let mut observed = 0u64;
-        let summary = core_protocol::visit_with_losses(
-            std::io::BufReader::new(capture.reader()?),
-            state.attach,
-            |event| {
-                counter.observe(
-                    clock.normalize(event.entry_ns),
-                    clock.normalize(event.exit_ns),
-                );
-                observed += 1;
-                Ok(())
-            },
-        )?;
-        capture.verify_stopped()?;
-        if state.capture_summary.as_ref() != Some(&summary)
-            || observed != summary.event_count as u64
-        {
-            return Err("Landlock capture changed during session observation".into());
-        }
-        let mut document = counter.document("landlock");
-        document["publication"] = serde_json::json!(publication);
-        document["capture_quality"] = serde_json::json!({
-            "admission_precedes_execution":state.attached && !state.attach,
-            "live_attach":state.attach,
-            "ring_buffer_drops":summary.integrity.ring_buffer_drops,
-            "correlation_overflows":summary.integrity.correlation_overflows,
-            "unmatched_entries":summary.integrity.unmatched_entries,
-            "lifecycle_gaps":summary.integrity.lifecycle_gaps,
-            "reader_truncations":summary.integrity.reader_truncations,
-            "lifecycle_reconciliation":summary.lifecycle_reconciliation,
-            "reader_drained":false
-        });
-        measurements::write_json(
-            &session.dir.join("landlock-session-temporal.json"),
-            &document,
-        )
+            .ok_or("Landlock raw capture unavailable")?
+            .duplicate_stopped()?;
+        let attached = state.attached;
+        let attach = state.attach;
+        let expected = state.capture_summary.clone();
+        let publication = publication.to_owned();
+        Ok(Some(Box::new(move || {
+            capture.verify_stopped()?;
+            let mut counter =
+                measurements::turn_attribution::SessionCounter::new(&boundaries, &sessions)?;
+            let mut observed = 0u64;
+            let summary = core_protocol::visit_with_losses(
+                std::io::BufReader::new(capture.reader()?),
+                attach,
+                |event| {
+                    counter.observe(
+                        clock.normalize(event.entry_ns),
+                        clock.normalize(event.exit_ns),
+                    );
+                    observed += 1;
+                    Ok(())
+                },
+            )?;
+            capture.verify_stopped()?;
+            if expected.as_ref() != Some(&summary) || observed != summary.event_count as u64 {
+                return Err("Landlock capture changed during session observation".into());
+            }
+            let mut document = counter.document("landlock");
+            document["publication"] = serde_json::json!(publication);
+            document["capture_quality"] = serde_json::json!({
+                "admission_precedes_execution":attached && !attach,
+                "live_attach":attach,
+                "ring_buffer_drops":summary.integrity.ring_buffer_drops,
+                "correlation_overflows":summary.integrity.correlation_overflows,
+                "unmatched_entries":summary.integrity.unmatched_entries,
+                "lifecycle_gaps":summary.integrity.lifecycle_gaps,
+                "reader_truncations":summary.integrity.reader_truncations,
+                "lifecycle_reconciliation":summary.lifecycle_reconciliation,
+                "reader_drained":false
+            });
+            Ok(document)
+        })))
     }
     fn publish_streamed_turn_events(
         &self,

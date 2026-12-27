@@ -133,11 +133,45 @@ can be matched to a semantic turn. These matches are observational and
 unverified; they do not satisfy the independent witness required by the
 experimental qualified join above. The versioned operation-document binding
 must match the current run's controller attempt; historical or stale identity
-documents without a matching binding remain unassigned. Loss, unavailable binding, failed applies,
-boundary-crossing and overlapping observations remain unassigned. Marker and
-hook quality and collector settlement are reported separately. This does not
-establish causality, cover agent tool execution or account for events that were
-not captured. Marker-only receipts are unavailable, not zero.
+documents without a matching binding remain unassigned. Loss, unavailable
+binding, failed applies, boundary-crossing and overlapping observations remain
+unassigned. Marker and hook quality and collector settlement are reported
+separately. This does not establish causality, cover agent tool execution or
+account for events that were not captured. Marker-only receipts cannot provide
+hook counts and are shown as unavailable, not as zero.
+Small supervisor captures retain individual marker and hook records in the
+receipt. Larger captures fall back to bounded per-hook totals, without
+individual interval detail. The raw collector capture remains subject to its
+own evidence bounds and retention.
+When both supervisor captures settle, an optional sealed bounded descriptor
+transports path-free hook intervals to the controller. After final session
+windows are available, ASB streams these intervals through the shared temporal
+classifier only when the controller and agent boot/clock evidence agrees.
+Incomplete frames, unavailable clocks, and failed settlement produce no
+temporal summary. The descriptor has a 16 MiB per-stream cap and one stream
+reservation per ASB process; contention makes optional summaries unavailable
+instead of delaying the run. This is not a global budget across ASB processes.
+Exceeding a section's descriptor budget makes that collector unavailable; the
+other section remains independently usable when it fits. A single 300-second
+producer deadline starts before collector shutdown and covers receipt parsing,
+admission, stream construction, sealing and transfer. Projection workers retain
+capture custody on timeout and cannot publish late results. The deadline can
+make both summaries unavailable even below the byte cap.
+No throughput or high-concurrency coverage is implied without qualification.
+Optional aggregation has a separate 34-second wait limit for the bounded stream;
+a worker that outlives that limit retains its reservation and cannot publish a late result.
+Large receipts omit marker records, so per-tool supervisor association remains unavailable.
+Summaries are embedded in the committed run record, subject to its size limit,
+rather than separately rewriting an earlier run's evidence. A temporal match is not causal ownership and
+the live attachment does not establish capture completeness.
+
+Agent-side session summaries likewise use a read-only worker with a bounded,
+input-size-aware wait (two seconds plus one second per 4 MiB, capped at 300
+seconds) and a single process-wide worker reservation. The worker cannot publish files;
+its result is embedded in the current run record or marked unavailable. An
+unresponsive reader retains its reservation until it exits. Existing historical
+standalone timeline/summary files remain readable through their original
+publication-token validation; new runs do not rewrite those optional files.
 
 Snapshot replay offers an opt-in bounded application witness for an embedding
 caller. It records before and after the synchronous snapshot apply operation,

@@ -63,7 +63,13 @@ pub(super) fn flatten_numbers(
                 ) || (prefix.is_empty()
                     && matches!(
                         key.as_str(),
-                        "execution_cohort" | "replica_index" | "supervisor_observation"
+                        "execution_cohort"
+                            | "replica_index"
+                            | "supervisor_observation"
+                            | "supervisor_temporal_observations"
+                            | "agent_temporal_observations"
+                            | "agent_temporal_schema"
+                            | "agent_temporal_timeline"
                     ))
                 {
                     continue;
@@ -132,7 +138,8 @@ mod tests {
         let mut values = BTreeMap::new();
         flatten_numbers(
             "",
-            &json!({"elapsed_ms":4,"supervisor_observation":{"markers":[{"pid":123}]}}),
+            &json!({"elapsed_ms":4,"supervisor_observation":{"markers":[{"pid":123}]},
+                "supervisor_temporal_observations":{"apparmor":{"counts":[{"count":42}]}}}),
             &mut values,
         )
         .unwrap();

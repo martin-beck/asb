@@ -1235,6 +1235,7 @@ fn landlock_report_file(prepared: &PreparedReport) -> Option<String> {
                 || row
                     .collector_documents
                     .contains_key("supervisor-observation-report")
+                || has_temporal_security_evidence(&row.collector_documents)
                 || row
                     .collector_documents
                     .get("turn-measurements")
@@ -1242,6 +1243,17 @@ fn landlock_report_file(prepared: &PreparedReport) -> Option<String> {
                     .is_some()
         })
         .then_some("landlock-analysis-report.html".into())
+}
+
+fn has_temporal_security_evidence(documents: &BTreeMap<String, Value>) -> bool {
+    [
+        "apparmor-session-temporal",
+        "landlock-session-temporal",
+        "apparmor-supervisor-session-temporal",
+        "landlock-supervisor-session-temporal",
+    ]
+    .iter()
+    .any(|name| documents.contains_key(*name))
 }
 
 fn has_security_collector_evidence(documents: &BTreeMap<String, Value>) -> bool {
@@ -1256,6 +1268,7 @@ fn has_security_collector_evidence(documents: &BTreeMap<String, Value>) -> bool 
     ]
     .iter()
     .any(|name| documents.contains_key(*name))
+        || has_temporal_security_evidence(documents)
         || documents
             .get("turn-measurements")
             .and_then(|document| document.get("collectors"))
@@ -2289,6 +2302,16 @@ fn render_session_temporal_summaries(documents: &BTreeMap<String, Value>) -> Str
     for (name, collector, label) in [
         ("apparmor-session-temporal", "apparmor", "AppArmor"),
         ("landlock-session-temporal", "landlock", "Landlock"),
+        (
+            "apparmor-supervisor-session-temporal",
+            "apparmor",
+            "AppArmor supervisor",
+        ),
+        (
+            "landlock-supervisor-session-temporal",
+            "landlock",
+            "Landlock supervisor",
+        ),
     ] {
         let Some(document) = documents.get(name) else {
             continue;
@@ -2297,6 +2320,17 @@ fn render_session_temporal_summaries(documents: &BTreeMap<String, Value>) -> Str
             html.push_str(&format!(
                 "<p>{label} observed session timing unavailable.</p>"
             ));
+            if let Some(reason) = document.get("reason").and_then(Value::as_str) {
+                let reason = match reason {
+                    "supervisor stream admission or handoff unavailable" => reason,
+                    "supervisor collector unavailable" => reason,
+                    "supervisor stream or common session clock unavailable" => reason,
+                    "turn publication failed" => reason,
+                    "summary size limit exceeded" => reason,
+                    _ => "reason unavailable",
+                };
+                html.push_str(&format!("<p>Reason: {reason}.</p>"));
+            }
             continue;
         }
         let Some(summary) = session_temporal_summary(document, collector) else {
@@ -2342,8 +2376,35 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
             return None;
         }
         total = total.checked_add(events)?;
+        let hooks = if let Some(hooks) = turn.get("hooks") {
+            let hooks = hooks.as_array()?;
+            if hooks.len() > crate::measurements::MAX_SUPERVISOR_HOOK_KIND + 1 {
+                return None;
+            }
+            let mut ids = std::collections::BTreeSet::new();
+            let mut sum = 0u64;
+            let mut labels = Vec::new();
+            for hook in hooks {
+                let id = hook.get("hook_id")?.as_u64()?;
+                let count = hook.get("events")?.as_u64()?;
+                if id > crate::measurements::MAX_SUPERVISOR_HOOK_KIND as u64
+                    || count == 0
+                    || !ids.insert(id)
+                {
+                    return None;
+                }
+                sum = sum.checked_add(count)?;
+                labels.push(format!("{id}: {count}"));
+            }
+            if !hooks.is_empty() && sum != events {
+                return None;
+            }
+            labels.join(", ")
+        } else {
+            String::new()
+        };
         rows.push_str(&format!(
-            "<tr><td>{session}</td><td>{index}</td><td>{events}</td></tr>"
+            "<tr><td>{session}</td><td>{index}</td><td>{events}</td><td>{hooks}</td></tr>"
         ));
     }
     if total != observed {
@@ -2351,7 +2412,7 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
     }
     let quality = session_temporal_quality(document.get("capture_quality"), collector);
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p>{quality}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p>{quality}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>"
     ))
 }
 
@@ -2370,6 +2431,13 @@ fn session_temporal_quality(quality: Option<&Value>, collector: &str) -> String 
         bool_label("admission_precedes_execution"),
         bool_label("reader_drained")
     );
+    if let Some(loss) = quality.get("recorded_hook_loss").and_then(Value::as_bool) {
+        result.push_str(if loss {
+            " Recorded hook loss: yes."
+        } else {
+            " Recorded hook loss: none reported; capture may still be incomplete."
+        });
+    }
     if collector == "apparmor" {
         let losses = quality
             .get("transport_losses")
@@ -2623,7 +2691,7 @@ pub(super) fn render_supervisor_observations(document: Option<&Value>) -> String
         return String::new();
     };
     let mut html = String::from(
-        "<details><summary>Replay supervisor observations</summary><p>Partial, same-task observations during snapshot application only. Attempt correspondence is unverified; any turn matches use observed replay correspondence and are not causal attribution. They do not cover the agent's tool execution or all descendant tasks. Unmatched observations remain counted below; absent evidence is not zero.</p>",
+        "<details><summary>Replay supervisor observations</summary><p>Partial observations from the live-attached replay supervisor and observed descendants. Individual same-task intervals can be matched to snapshot application; streamed hook totals cover the captured observation interval, not just snapshot application. Attempt correspondence is unverified; any turn matches use observed replay correspondence and are not causal attribution. They do not cover the agent's tool execution or all descendant tasks. Unmatched observations remain counted below; absent evidence is not zero.</p>",
     );
     if let Some(status) = document["settlement_status"].as_str() {
         html.push_str(&format!(
@@ -2652,6 +2720,19 @@ pub(super) fn render_supervisor_observations(document: Option<&Value>) -> String
             ));
             if let Some(quality) = collector["hook_quality"].as_str() {
                 html.push_str(&format!("<p>Hook quality: {}.</p>", escape(quality)));
+            }
+            if let Some(rows) = collector["hook_totals"].as_array() {
+                html.push_str(
+                    "<table><thead><tr><th>Hook ID</th><th>Observed</th></tr></thead><tbody>",
+                );
+                for row in rows {
+                    html.push_str(&format!(
+                        "<tr><td>{}</td><td>{}</td></tr>",
+                        row["hook_id"].as_u64().unwrap_or(0),
+                        row["count"].as_u64().unwrap_or(0)
+                    ));
+                }
+                html.push_str("</tbody></table>");
             }
             html.push_str("<table><thead><tr><th>Turn</th><th>Hook ID</th><th>Observed</th></tr></thead><tbody>");
             for row in collector["assigned"].as_array().into_iter().flatten() {
@@ -4016,6 +4097,20 @@ mod tests {
         assert!(!html.contains("private"));
         assert!(html.contains("do not establish causal ownership"));
         assert!(render_session_temporal_summaries(&BTreeMap::new()).is_empty());
+        let unavailable = BTreeMap::from([(
+            "apparmor-supervisor-session-temporal".to_owned(),
+            json!({"status":"unavailable",
+                "reason":"supervisor stream admission or handoff unavailable"}),
+        )]);
+        let html = render_session_temporal_summaries(&unavailable);
+        assert!(html.contains("supervisor stream admission or handoff unavailable"));
+        let untrusted = BTreeMap::from([(
+            "apparmor-supervisor-session-temporal".to_owned(),
+            json!({"status":"unavailable","reason":"<script>private</script>"}),
+        )]);
+        let html = render_session_temporal_summaries(&untrusted);
+        assert!(html.contains("reason unavailable"));
+        assert!(!html.contains("private"));
         let mut malformed = valid.clone();
         malformed["observed"] = 6.into();
         assert!(session_temporal_summary(&malformed, "apparmor").is_none());
@@ -4177,6 +4272,36 @@ mod tests {
                 true,
             ),
             ("both", json!({"apparmor":{},"landlock":{}}), true, true),
+            (
+                "apparmor-temporal",
+                json!({"apparmor-session-temporal":{"status":"unavailable"}}),
+                true,
+                true,
+            ),
+            (
+                "landlock-temporal",
+                json!({"landlock-session-temporal":{"status":"unavailable"}}),
+                true,
+                true,
+            ),
+            (
+                "apparmor-supervisor-temporal",
+                json!({"apparmor-supervisor-session-temporal":{"status":"unavailable"}}),
+                true,
+                true,
+            ),
+            (
+                "landlock-supervisor-temporal",
+                json!({"landlock-supervisor-session-temporal":{"status":"unavailable"}}),
+                true,
+                true,
+            ),
+            (
+                "both-temporal",
+                json!({"apparmor-session-temporal":{},"landlock-supervisor-session-temporal":{}}),
+                true,
+                true,
+            ),
             ("absent", json!({"runtime":{}}), false, false),
             (
                 "legacy-turn-only",
@@ -4216,6 +4341,12 @@ mod tests {
             if summary {
                 assert!(html.contains("temporal accounting unavailable"), "{name}");
             }
+            write_landlock_report(&stage, &prepared).unwrap();
+            assert_eq!(
+                stage.join("landlock-analysis-report.html").exists(),
+                link,
+                "{name}"
+            );
         }
         fs::remove_dir_all(root).unwrap();
     }
