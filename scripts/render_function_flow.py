@@ -16,6 +16,7 @@ COORDINATE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 CELL_WIDTH = 256
 CELL_HEIGHT = 10
 GLYPH_WIDTH = 7
+MAX_PLACEMENT_STEPS = 12
 
 
 def label_width(label: str) -> float:
@@ -40,17 +41,18 @@ def reserve(bounds, occupied):
         occupied[cell].append(bounds)
 
 
-def place_label(x: float, y: float, label: str, occupied: dict) -> tuple[float, float]:
+def place_label(x: float, y: float, label: str, occupied: dict) -> tuple[float, float] | None:
     width = label_width(label)
-    for offset in range(0, 10000):
+    for offset in range(MAX_PLACEMENT_STEPS + 1):
         candidate_y = y + (0 if offset == 0 else ((offset + 1) // 2) * 10 * (1 if offset % 2 else -1))
         bounds = (x - width / 2 - 1, candidate_y - 8,
                   x + width / 2 + 1, candidate_y + 2)
-        if all(not intersects(bounds, other)
-               for cell in cells(bounds) for other in occupied[cell]):
+        leader = (x - 0.5, min(y, candidate_y - 3), x + 0.5, max(y, candidate_y - 3))
+        if all(not intersects(bounds, other) and not intersects(leader, other)
+               for cell in set(cells(bounds)) | set(cells(leader)) for other in occupied[cell]):
             reserve(bounds, occupied)
             return x, candidate_y
-    raise ValueError(f"cannot place flow edge label without overlap: {label!r}")
+    return None
 
 
 def reserve_nodes(root: ET.Element, occupied: dict) -> None:
@@ -106,6 +108,12 @@ def render_svg(diagram: str) -> str:
     if supported is None:
         raise ValueError("flow SVG has an unsupported graph transform")
     translate_x, translate_y = map(float, supported.groups())
+    style = ET.Element(f"{{{SVG}}}style")
+    style.text = (".edge .edge-label { display:none; paint-order:stroke; "
+                  "stroke:white; stroke-width:2px; stroke-linejoin:round; } "
+                  ".edge:hover .edge-label, .edge:focus .edge-label, "
+                  ".edge:focus-within .edge-label { display:inline; }")
+    root.insert(0, style)
     for group in root.iter(f"{{{SVG}}}g"):
         if group.get("class") != "edge":
             continue
@@ -115,20 +123,24 @@ def render_svg(diagram: str) -> str:
         if label is None or path is None:
             raise ValueError("flow edge is missing its label or path coordinates")
         anchor_x, anchor_y = point_on_path(path.get("d", ""))
-        x, y = place_label(anchor_x, anchor_y, label, occupied)
+        placement = place_label(anchor_x, anchor_y, label, occupied)
+        x, y = placement or (anchor_x, anchor_y)
         half_width = label_width(label) / 2
         left, right = min(left, x + translate_x - half_width), max(right, x + translate_x + half_width)
         top, bottom = min(top, y + translate_y - 8), max(bottom, y + translate_y + 2)
-        if (x, y) != (anchor_x, anchor_y):
+        if placement is not None and (x, y) != (anchor_x, anchor_y):
             ET.SubElement(group, f"{{{SVG}}}line", {
                 "class": "edge-label-leader", "x1": str(anchor_x), "y1": str(anchor_y),
                 "x2": str(x), "y2": str(y - 3), "stroke": "#475569",
                 "stroke-width": "0.5", "stroke-dasharray": "2,2", "pointer-events": "none",
             })
         text = ET.SubElement(group, f"{{{SVG}}}text", {
+            "class": "edge-label" if placement is None else "edge-label-visible",
             "text-anchor": "middle", "x": str(x), "y": str(y),
             "font-family": "Helvetica", "font-size": "7.00",
         })
+        group.set("tabindex", "0")
+        group.set("aria-label", label)
         text.text = label
     if [left, top, right - left, bottom - top] != original_viewbox:
         root.set("viewBox", f"{left} {top} {right - left} {bottom - top}")

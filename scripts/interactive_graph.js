@@ -93,7 +93,7 @@
       element.dataset.graphTitle = title;
       element.setAttribute('tabindex', '0');
       element.setAttribute('role', element.classList.contains('node') ? 'button' : 'img');
-      if (element.classList.contains('edge')) element.querySelectorAll(':scope > path').forEach((path) => {
+      if (element.classList.contains('edge')) element.querySelectorAll(':scope > path, :scope > g > a > path').forEach((path) => {
         const hit = path.cloneNode(false);
         hit.classList.add('edge-hitbox');
         hit.removeAttribute('marker-start'); hit.removeAttribute('marker-mid'); hit.removeAttribute('marker-end');

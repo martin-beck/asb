@@ -85,6 +85,11 @@ class FlowLayoutTests(unittest.TestCase):
                 path = group.find(".//" + ns + "path")
                 anchor_x, anchor_y = point_on_path(path.get("d"))
                 leader = group.find(ns + "line")
+                if text.get("class") == "edge-label":
+                    self.assertIsNone(leader)
+                    self.assertEqual(group.get("aria-label"), text.text)
+                    self.assertEqual(group.get("tabindex"), "0")
+                    continue
                 if (x, y) != (anchor_x, anchor_y):
                     self.assertIsNotNone(leader)
                     self.assertEqual((float(leader.get("x1")), float(leader.get("y1"))),
@@ -97,6 +102,36 @@ class FlowLayoutTests(unittest.TestCase):
                                      for cell in cells(bounds) for other in occupied[cell]),
                                  f"overlapping edge label {text.text!r}")
                 reserve(bounds, occupied)
+
+    def test_dense_graph_keeps_each_edge_accessible_without_long_leaders(self):
+        if not shutil.which("dot"):
+            self.skipTest("Graphviz is an optional build dependency")
+        functions = [Function(f"F{i}", f"function_{i}", "fixture", "fixture.rs", i + 1, "{}", True)
+                     for i in range(36)]
+        relations = {(f"F{i}", f"F{j}", "call") for i in range(36) for j in range(36) if i != j}
+        root = ET.fromstring(render_svg(render(functions, relations, "control")))
+        ns = "{http://www.w3.org/2000/svg}"
+        groups = [group for group in root.iter(ns + "g") if group.get("class") == "edge"]
+        self.assertEqual(len(groups), len(relations))
+        hidden = 0
+        for group in groups:
+            text = group.find(ns + "text")
+            self.assertEqual(group.get("aria-label"), text.text)
+            self.assertEqual(group.get("tabindex"), "0")
+            link = group.find(".//" + ns + "a")
+            self.assertEqual(link.get("{http://www.w3.org/1999/xlink}title"), text.text)
+            leader = group.find(ns + "line")
+            if text.get("class") == "edge-label":
+                hidden += 1
+                self.assertIsNone(leader)
+            elif leader is not None:
+                self.assertLessEqual(abs(float(leader.get("y2")) - float(leader.get("y1"))), 63)
+        self.assertGreater(hidden, 0)
+        self.assertIn(".edge:focus .edge-label", root.find(ns + "style").text)
+
+    def test_interactive_edge_hitboxes_include_graphviz_link_paths(self):
+        script = Path(__file__).with_name("interactive_graph.js").read_text(encoding="utf-8")
+        self.assertIn(":scope > path, :scope > g > a > path", script)
 
     def test_control_endpoints_annotate_real_functions_without_fake_calls(self):
         functions = [Function("A", "start", "first", "fixture.rs", 1, "{}", True),
@@ -126,7 +161,7 @@ class FlowLayoutTests(unittest.TestCase):
     def test_nearby_labels_are_separated_and_far_labels_stay_on_edge(self):
         occupied = defaultdict(list)
         self.assertEqual(place_label(20, 20, "calls alpha()", occupied), (20, 20))
-        self.assertEqual(place_label(20, 20, "calls beta()", occupied), (20, 30))
+        self.assertIsNone(place_label(20, 20, "calls beta()", occupied))
         self.assertEqual(place_label(200, 20, "calls gamma()", occupied), (200, 20))
 
     def test_node_boundary_row_uses_exact_rectangle(self):
