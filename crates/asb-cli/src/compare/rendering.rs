@@ -938,6 +938,7 @@ pub(super) fn write_apparmor_detail_pages(
         let mut accounting =
             serde_json::to_value(&contexts).map_err(|error| Error::Input(error.to_string()))?;
         accounting["captured_audit_events"] = json!(0);
+        accounting["raw_audit_turns"] = json!({});
         fs::write(
             stage.join(format!("apparmor-details-{row_index}-attribution.json")),
             serde_json::to_vec(&accounting).map_err(|error| Error::Input(error.to_string()))?,
@@ -959,6 +960,7 @@ pub(super) fn write_apparmor_detail_pages(
     };
     let mut phase_audit_counts = [0u64; 4];
     let mut captured_audit_events = 0u64;
+    let mut raw_audit_turn_counts = BTreeMap::<u64, u64>::new();
     let index_path = stage.join(format!("apparmor-details-{row_index}-index.html"));
     let index_file = fs::File::create(&index_path).map_err(crate::io_error)?;
     let mut index_html = std::io::BufWriter::new(index_file);
@@ -1032,6 +1034,12 @@ pub(super) fn write_apparmor_detail_pages(
             }
             let context = phase_windows.as_ref().map(|windows| windows.context(event));
             contexts.observe(context.as_ref());
+            if audit && let Some(turn) = context.as_ref().and_then(|value| value.turn) {
+                let count = raw_audit_turn_counts.entry(turn).or_default();
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Input("AppArmor audit turn count overflow".into()))?;
+            }
             let (phase_turn, phase_reason) = context.as_ref().map_or(
                 (None, "phase-view-unavailable"),
                 AppArmorPhaseWindows::classify_context,
@@ -1195,6 +1203,7 @@ pub(super) fn write_apparmor_detail_pages(
     let mut accounting =
         serde_json::to_value(&contexts).map_err(|error| Error::Input(error.to_string()))?;
     accounting["captured_audit_events"] = json!(captured_audit_events);
+    accounting["raw_audit_turns"] = json!(raw_audit_turn_counts);
     fs::write(
         stage.join(format!("apparmor-details-{row_index}-attribution.json")),
         serde_json::to_vec(&accounting).map_err(|error| Error::Input(error.to_string()))?,
@@ -1851,6 +1860,17 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     .get("apparmor-complete-event-details")
             })
             .flatten();
+        let complete_audit_turns = if let Some(document) = complete_apparmor_details {
+            write_apparmor_detail_pages(stage, row_index, document)?;
+            let accounting =
+                fs::read(stage.join(format!("apparmor-details-{row_index}-attribution.json")))
+                    .map_err(crate::io_error)?;
+            let accounting: Value = serde_json::from_slice(&accounting)
+                .map_err(|error| Error::Input(error.to_string()))?;
+            apparmor_complete_audit_turns(document, &accounting)
+        } else {
+            None
+        };
         let landlock =
             usable_collector_document(&row.collector_documents, "landlock", "landlock-analysis");
         let diagnostic = usable_collector_document(
@@ -2159,6 +2179,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 typed_apparmor.and_then(|collector| collector["observations"].as_array()),
                 row.collector_documents.get("operation-events"),
                 paged_turn_summary,
+                complete_audit_turns.as_ref(),
             ));
             if typed_collector.is_none_or(|collector| collector.get("event_pages").is_none()) {
                 html.push_str(&render_landlock_event_attribution(
@@ -2257,6 +2278,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                 typed_apparmor.and_then(|collector| collector["observations"].as_array()),
                 row.collector_documents.get("operation-events"),
                 None,
+                complete_audit_turns.as_ref(),
             ));
         }
         html.push_str(&render_session_temporal_summaries(&row.collector_documents));
@@ -2269,7 +2291,6 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
             apparmor_events,
         ));
         if let Some(document) = complete_apparmor_details {
-            write_apparmor_detail_pages(stage, row_index, document)?;
             let manifest = &document["manifest"];
             let pages = manifest["pages"]
                 .as_array()
@@ -3001,7 +3022,44 @@ pub(super) fn render_supervisor_observations(document: Option<&Value>) -> String
 
 #[cfg(test)]
 pub(super) fn test_native_replay_turn_html(documents: &BTreeMap<String, Value>) -> String {
-    render_landlock_turn_section(None, None, None, documents.get("operation-events"), None)
+    render_landlock_turn_section(
+        None,
+        None,
+        None,
+        documents.get("operation-events"),
+        None,
+        None,
+    )
+}
+
+fn apparmor_complete_audit_turns(
+    document: &Value,
+    accounting: &Value,
+) -> Option<BTreeMap<u64, u64>> {
+    if document["clock_verified"] != true || accounting["context_available"] != true {
+        return None;
+    }
+    let turns = accounting["raw_audit_turns"].as_object()?;
+    let known_turns = document["phase_windows"]["agent_turns"]["turns"].as_array()?;
+    let known_turns = known_turns
+        .iter()
+        .map(|entry| entry["index"].as_u64())
+        .collect::<Option<std::collections::BTreeSet<_>>>()?;
+    let mut result = BTreeMap::new();
+    let mut total = 0u64;
+    for (key, value) in turns {
+        let turn = key.parse::<u64>().ok().filter(|turn| *turn > 0)?;
+        if key != &turn.to_string() {
+            return None;
+        }
+        if !known_turns.contains(&turn) {
+            return None;
+        }
+        let count = value.as_u64()?;
+        total = total.checked_add(count)?;
+        result.insert(turn, count);
+    }
+    (document["manifest"]["audit_attribution"]["inside"].as_u64() == Some(total)).then_some(result)
 }
 
 fn render_landlock_turn_section(
@@ -3010,30 +3068,51 @@ fn render_landlock_turn_section(
     apparmor_observations: Option<&Vec<serde_json::Value>>,
     operation_document: Option<&serde_json::Value>,
     paged_turn_summary: Option<PagedTurnSummary>,
+    complete_audit_turns: Option<&BTreeMap<u64, u64>>,
 ) -> String {
-    let mut per_turn = landlock_turn_summaries(
+    let per_turn = landlock_turn_summaries(
         events,
         apparmor_events,
         apparmor_observations,
         operation_document,
     );
     let has_events = paged_turn_summary.is_some() || events.is_some();
+    let mut by_turn = per_turn
+        .into_iter()
+        .map(|summary| (summary.turn, summary))
+        .collect::<BTreeMap<_, _>>();
     if let Some(paged) = paged_turn_summary {
         for (turn, (event_count, elements)) in paged {
-            if let Some(summary) = per_turn.iter_mut().find(|summary| summary.turn == turn) {
-                summary.event_count = event_count;
-                summary.elements = elements;
-            } else {
-                per_turn.push(LandlockTurnSummary {
-                    turn,
-                    event_count,
-                    elements,
-                    ..Default::default()
-                });
-            }
+            let summary = by_turn.entry(turn).or_insert_with(|| LandlockTurnSummary {
+                turn,
+                ..Default::default()
+            });
+            summary.event_count = event_count;
+            summary.elements = elements;
         }
-        per_turn.sort_by_key(|summary| summary.turn);
     }
+    for turn in apparmor_observations
+        .into_iter()
+        .flatten()
+        .filter_map(|observation| observation["turn"].as_u64())
+    {
+        by_turn.entry(turn).or_insert_with(|| LandlockTurnSummary {
+            turn,
+            ..Default::default()
+        });
+    }
+    if let Some(counts) = complete_audit_turns {
+        for &turn in counts.keys() {
+            by_turn.entry(turn).or_insert_with(|| LandlockTurnSummary {
+                turn,
+                ..Default::default()
+            });
+        }
+        for summary in by_turn.values_mut() {
+            summary.apparmor_audit_attempts = Some(counts.get(&summary.turn).copied().unwrap_or(0));
+        }
+    }
+    let per_turn = by_turn.into_values().collect::<Vec<_>>();
     if per_turn.is_empty() {
         return "<p>Per-turn semantic and interface attribution is unavailable: this run did not retain completed turn operation or attributed event evidence.</p>".into();
     }
@@ -3056,7 +3135,12 @@ fn render_landlock_turn_section(
             html.push_str(&format!("<p>Native replay call identity correspondences: {assigned} linked to adapter operations, {unassigned} unassigned. References are structurally checked, but the original keyed match cannot be reauthenticated after the key and raw identity are discarded. Correspondence is not causal attribution; it does not prove a collector event belongs to a call or turn, nor establish replay completeness.</p>"));
         }
     }
-    html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Provider cassette identity links</th><th>Native replay identity correspondences</th><th>Landlock events</th><th>Landlock-restrictable elements</th><th>AppArmor audit attempts (time window)</th><th>AppArmor retained events</th><th>AppArmor rule candidates</th></tr></thead><tbody>");
+    if complete_audit_turns.is_some() {
+        html.push_str("<p>AppArmor audit counts use all retained audit records in the complete captured-event pages and validated raw turn windows; capture and shutdown completeness remain unproven. Rule candidates and sampled audit details remain sample-only. Temporal membership is not causal ownership.</p>");
+    } else {
+        html.push_str("<p>Complete captured AppArmor audit counts are unavailable; any audit-attempt counts shown are recorded scalar observations, and audit details and rule candidates remain sample-only.</p>");
+    }
+    html.push_str("<div style=\"overflow:auto;max-height:36rem\"><table><thead><tr><th>Turn</th><th>Semantic operations</th><th>Provider cassette identity links</th><th>Native replay identity correspondences</th><th>Landlock events</th><th>Landlock-restrictable elements</th><th>AppArmor audit attempts (time window)</th><th>AppArmor sampled audit events</th><th>AppArmor sampled rule candidates</th></tr></thead><tbody>");
     for summary in per_turn {
         let operations = if summary.operations.is_empty() {
             "Unavailable".into()
@@ -6210,7 +6294,7 @@ mod tests {
         )]);
         assert!(source::validate_recorded_semantic_operations(&mut documents).is_err());
         // The rejected document must not be handed to the report renderer.
-        let html = render_landlock_turn_section(None, None, None, None, None);
+        let html = render_landlock_turn_section(None, None, None, None, None, None);
         assert!(!html.contains("1 linked"));
         documents.get_mut("operation-events").unwrap()["assigned_proxy_observations"] = json!([]);
         assert!(source::validate_recorded_semantic_operations(&mut documents).is_ok());
@@ -6293,7 +6377,7 @@ mod tests {
             "assigned_proxy_observations":[{"turn":1}],"unassigned_proxy_observations":[{"kind":"tool.call"}]});
         let summaries = landlock_turn_summaries(None, None, None, Some(&document));
         assert_eq!(summaries[0].proxy_links, 1);
-        let html = render_landlock_turn_section(None, None, None, Some(&document), None);
+        let html = render_landlock_turn_section(None, None, None, Some(&document), None, None);
         assert!(html.contains("1 linked to adapter tool-result turns, 1 unassigned"));
         assert!(html.contains("does not establish replay-time provider delivery or causation"));
         assert!(html.contains("<th>Provider cassette identity links</th>"));
@@ -6314,7 +6398,8 @@ mod tests {
             ],
             "unassigned_proxy_observations":[{"kind":"tool.call"}]
         });
-        let html = render_landlock_turn_section(Some(&events), None, None, Some(&operations), None);
+        let html =
+            render_landlock_turn_section(Some(&events), None, None, Some(&operations), None, None);
         assert!(html.contains("Per-turn semantic operations and Landlock-restrictable elements"));
         assert!(html.contains("<code>filesystem.read</code>"));
         assert!(html.contains("<code>landlock_access_fs_read_file</code> (1)"));
@@ -6377,7 +6462,8 @@ mod tests {
         );
         let operations =
             json!({"status":"partial","semantic_operations":[{"turn":1,"kind":"filesystem.read"}]});
-        let html = render_landlock_turn_section(None, None, None, Some(&operations), Some(summary));
+        let html =
+            render_landlock_turn_section(None, None, None, Some(&operations), Some(summary), None);
         assert!(html.contains("<code>filesystem.read</code>"));
         assert!(html.contains("<code>landlock_access_fs_read_file</code> (2)"));
         assert!(!html.contains("landlock_access_fs_write_file"));
@@ -6414,7 +6500,7 @@ mod tests {
         let events = vec![
             json!({"name":"file_send_sigiotask","turn":1,"fields":{"interfaces":["landlock_scope_signal"]}}),
         ];
-        let html = render_landlock_turn_section(Some(&events), None, None, None, None);
+        let html = render_landlock_turn_section(Some(&events), None, None, None, None, None);
         assert!(!html.contains("landlock_scope_signal"));
         let mut display = events[0].clone();
         crate::collectors::adapters::landlock::implementation::normalize_legacy_setter_display(
@@ -6511,7 +6597,8 @@ mod tests {
         assert_eq!(summaries[0].apparmor_rules["/tmp/* r,"], 1);
         assert_eq!(summaries[1].event_count, 0);
         assert_eq!(summaries[1].apparmor_rules["/tmp/* w,"], 1);
-        let html = render_landlock_turn_section(Some(&landlock), Some(&apparmor), None, None, None);
+        let html =
+            render_landlock_turn_section(Some(&landlock), Some(&apparmor), None, None, None, None);
         assert!(html.contains("<code>landlock_access_fs_read_file</code> (1)"));
         assert!(html.contains("<code>/tmp/* r,</code> (1)"));
     }
@@ -6525,10 +6612,102 @@ mod tests {
         let summaries = landlock_turn_summaries(None, Some(&details), Some(&observations), None);
         assert_eq!(summaries[0].apparmor_events, Some(1));
         assert_eq!(summaries[0].apparmor_audit_attempts, Some(52));
-        let html =
-            render_landlock_turn_section(None, Some(&details), Some(&observations), None, None);
+        let html = render_landlock_turn_section(
+            None,
+            Some(&details),
+            Some(&observations),
+            None,
+            None,
+            None,
+        );
         assert!(html.contains("AppArmor audit attempts (time window)"));
         assert!(html.contains("<td>52</td><td>1</td>"));
+    }
+
+    #[test]
+    fn apparmor_complete_audit_counts_require_verified_reconciled_pages() {
+        let document = json!({"clock_verified":true,"phase_windows":{"agent_turns":{"turns":[{"index":1},{"index":2}]}},"manifest":{"audit_attribution":{"inside":7}}});
+        let accounting = json!({"context_available":true,"raw_audit_turns":{"1":4,"2":3}});
+        let counts = apparmor_complete_audit_turns(&document, &accounting).unwrap();
+        let sampled = vec![json!({"turn":1})];
+        let observations = vec![json!({"turn":1,"metric":"apparmor.audit_attempts","value":1.0})];
+        let html = render_landlock_turn_section(
+            None,
+            Some(&sampled),
+            Some(&observations),
+            None,
+            None,
+            Some(&counts),
+        );
+        assert!(html.contains("all retained audit records"));
+        assert!(html.contains("<td>4</td><td>1</td>"));
+        assert!(html.contains("<td>3</td><td>Unavailable</td>"));
+        let paged = [(3, (1, BTreeMap::new()))].into_iter().collect();
+        let html = render_landlock_turn_section(None, None, None, None, Some(paged), Some(&counts));
+        assert!(html.contains("<td>0</td><td>Unavailable</td>"));
+        for invalid in [
+            json!({"context_available":false,"raw_audit_turns":{"1":4,"2":3}}),
+            json!({"context_available":true,"raw_audit_turns":{"1":4,"2":2}}),
+            json!({"context_available":true,"raw_audit_turns":{"01":4,"2":3}}),
+            json!({"context_available":true,"raw_audit_turns":{"0":7}}),
+            json!({"context_available":true,"raw_audit_turns":{"3":7}}),
+        ] {
+            assert!(apparmor_complete_audit_turns(&document, &invalid).is_none());
+        }
+        assert!(
+            apparmor_complete_audit_turns(
+                &json!({"clock_verified":false,"manifest":{"audit_attribution":{"inside":7}}}),
+                &accounting
+            )
+            .is_none()
+        );
+        assert!(
+            apparmor_complete_audit_turns(
+                &json!({"clock_verified":true,"manifest":{}}),
+                &accounting
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn apparmor_complete_audit_counts_stream_all_pages() {
+        use sha2::{Digest, Sha256};
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        fs::create_dir_all(&parent).unwrap();
+        let root = crate::fixture_namespace::allocate(&parent, "apparmor-audit-pages-").unwrap();
+        fs::create_dir(root.join("details")).unwrap();
+        let witness = json!({"boot_domain":"b".repeat(64),"offset_seconds":0,"offset_nanos":0});
+        let turns = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "kernel_monotonic_boot_domain":"b".repeat(64),"kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "completed":true,"turn_end_events":2,"total_turns":2,"turns":[{"index":1,"start_ns":100,"end_ns":200},{"index":2,"start_ns":210,"end_ns":300}]});
+        let execution = json!({"schema_version":1,"status":"observed","scope":"controller-observed-execution-phase",
+            "clock":"CLOCK_MONOTONIC","root":null,"live_observations":0,"release_bound_ns":90,"exit_bound_ns":310,
+            "phase_clock_begin":witness,"phase_clock_end":witness});
+        let mut pages = Vec::new();
+        for (index, interval) in [[110, 120], [220, 230], [201, 205]].iter().enumerate() {
+            let name = format!("page-{:05}.json", index + 1);
+            let data = json!({"events":[{"id":index+1,"hook_id":0,"turn":null,"adjacent_turns":[],"normalized_interval_ns":interval}]}).to_string();
+            fs::write(root.join("details").join(&name), &data).unwrap();
+            pages.push(json!({"file":name,"count":1,"sha256":format!("{:x}", Sha256::digest(data.as_bytes()))}));
+        }
+        let document = json!({"clock_verified":true,"measurement_directory":root,"phase_windows":{"agent_turns":turns,"execution_window":execution},"manifest":{"directory":"details","pages":pages,"events":3,"attribution":{"clock_unavailable":0},"audit_attribution":{"inside":2}}});
+        write_apparmor_detail_pages(&root, 0, &document).unwrap();
+        let accounting: Value = serde_json::from_slice(
+            &fs::read(root.join("apparmor-details-0-attribution.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(accounting["captured_audit_events"], 3);
+        assert_eq!(accounting["raw_audit_turns"], json!({"1":1,"2":1}));
+        assert_eq!(
+            apparmor_complete_audit_turns(&document, &accounting)
+                .unwrap()
+                .len(),
+            2
+        );
+        fs::write(root.join("details/page-00002.json"), "{}").unwrap();
+        assert!(write_apparmor_detail_pages(&root, 1, &document).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
