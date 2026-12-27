@@ -5716,7 +5716,7 @@ mod tests {
         assert_eq!(document["observed"], 5);
         assert_eq!(
             document["by_session_turn"],
-            serde_json::json!([{"session":1,"turn":1,"events":1}])
+            serde_json::json!([{"session":1,"turn":1,"events":1,"hooks":[]}])
         );
         assert_eq!(document["overlapping_windows"], 1);
         assert_eq!(document["boundary"], 1);
@@ -5762,7 +5762,8 @@ mod tests {
         assert_eq!(
             output["by_session_turn"],
             serde_json::json!([
-                {"session":1,"turn":1,"events":1}, {"session":1,"turn":2,"events":1}
+                {"session":1,"turn":1,"events":1,"hooks":[]},
+                {"session":1,"turn":2,"events":1,"hooks":[]}
             ])
         );
         assert_eq!(output["overlapping_windows"], 1);
@@ -5841,7 +5842,7 @@ mod tests {
         counter.observe(Some(32), Some(33));
         assert_eq!(
             counter.document("landlock")["by_session_turn"],
-            serde_json::json!([{"session":2,"turn":1,"events":1}])
+            serde_json::json!([{"session":2,"turn":1,"events":1,"hooks":[]}])
         );
         graph.sessions[1].completed = false;
         assert!(super::super::turn_attribution::SessionCounter::new(&root, &graph).is_err());
