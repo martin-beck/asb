@@ -2523,6 +2523,11 @@ pub(super) fn render_supervisor_observations(document: Option<&Value>) -> String
     html
 }
 
+#[cfg(test)]
+pub(super) fn test_native_replay_turn_html(documents: &BTreeMap<String, Value>) -> String {
+    render_landlock_turn_section(None, None, None, documents.get("operation-events"), None)
+}
+
 fn render_landlock_turn_section(
     events: Option<&Vec<serde_json::Value>>,
     apparmor_events: Option<&Vec<serde_json::Value>>,

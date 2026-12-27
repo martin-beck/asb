@@ -5427,6 +5427,8 @@ mod tests {
             let mut run = serde_json::json!({"supervisor_observation":observation,"native_replay_consumed":true,
                 "replay_selection":{"tools":"native-snapshot"},"task":{"attempt_id":attempt}});
             let report = crate::compare::test_supervisor_run_report(&dir, &run).unwrap();
+            let html = crate::compare::test_native_replay_turn_html(&dir, &run).unwrap();
+            assert!(html.contains("Native replay call identity correspondences: 1 linked"));
             assert_eq!(
                 report["collectors"]["apparmor"]["assigned"],
                 serde_json::json!([{"turn":1,"hook_id":7,"count":1}])
@@ -5449,6 +5451,8 @@ mod tests {
                 .completed = false;
             assert!(publish(&mut session, Some(2), &[]).is_err());
             let stale = crate::compare::test_supervisor_run_report(&dir, &run).unwrap();
+            let html = crate::compare::test_native_replay_turn_html(&dir, &run).unwrap();
+            assert!(!html.contains("Native replay call identity correspondences: 1 linked"));
             assert_eq!(
                 stale["collectors"]["apparmor"]["assigned"],
                 serde_json::json!([])
@@ -5461,6 +5465,15 @@ mod tests {
             }
             publish(&mut session, Some(2), &[]).unwrap();
             let retry = crate::compare::test_supervisor_run_report(&dir, &run).unwrap();
+            let html = crate::compare::test_native_replay_turn_html(&dir, &run).unwrap();
+            assert!(html.contains("Native replay call identity correspondences: 1 linked"));
+            let mut missing = run.clone();
+            missing["task"]
+                .as_object_mut()
+                .unwrap()
+                .remove("attempt_id");
+            let html = crate::compare::test_native_replay_turn_html(&dir, &missing).unwrap();
+            assert!(!html.contains("Native replay call identity correspondences: 1 linked"));
             assert_eq!(
                 retry["collectors"]["apparmor"]["assigned"],
                 serde_json::json!([{"turn":1,"hook_id":7,"count":1}])

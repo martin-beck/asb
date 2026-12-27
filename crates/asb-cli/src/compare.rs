@@ -94,6 +94,13 @@ pub(crate) fn test_supervisor_run_report(path: &Path, run: &Value) -> Result<Val
         .unwrap_or(Value::Null))
 }
 
+#[cfg(test)]
+pub(crate) fn test_native_replay_turn_html(path: &Path, run: &Value) -> Result<String, Error> {
+    let (_, _, _, mut documents) = source::load_collectors(path, true, &mut BTreeMap::new())?;
+    source::attach_supervisor_run_observation(run, &mut documents);
+    Ok(rendering::test_native_replay_turn_html(&documents))
+}
+
 use source::read_json;
 pub(crate) use source::{
     open_apparmor_capture, open_landlock_capture, read_apparmor_detail_page,
