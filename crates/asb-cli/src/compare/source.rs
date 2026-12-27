@@ -2828,19 +2828,22 @@ pub(super) fn attach_supervisor_run_observation(
                     Some("unqualified-live-attach" | "unavailable-recorded-loss")
                 )
                 && crate::measurements::supervisor_observation::valid_streamed_partition(join);
-            // Version 3 carries bounded, independently validated per-hook totals.
-            // Earlier receipts lack that summary, so do not qualify their streamed joins.
-            let totals = &receipt["hook_totals"];
-            let totals_valid = observation["schema_version"] == 3
-                && crate::measurements::valid_supervisor_hook_counts(totals)
-                && totals["observed"] == join["observed"]
-                && {
-                    let limits: BTreeMap<u64, u64> = totals["counts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|row| Some((row["hook_id"].as_u64()?, row["count"].as_u64()?)))
-                        .collect();
+            let totals_valid = observation["schema_version"]
+                .as_u64()
+                .zip(
+                    observation["target"]["pid"]
+                        .as_u64()
+                        .and_then(|pid| u32::try_from(pid).ok()),
+                )
+                .and_then(|(version, pid)| {
+                    crate::measurements::supervisor_observation::receipt_hook_distribution(
+                        version, pid, receipt,
+                    )
+                })
+                .is_some_and(|(observed, limits)| {
+                    if join["observed"].as_u64() != Some(observed) {
+                        return false;
+                    }
                     let mut assigned = BTreeMap::<u64, u64>::new();
                     join["assigned"].as_array().is_some_and(|rows| {
                         rows.iter().all(|row| {
@@ -2857,7 +2860,7 @@ pub(super) fn attach_supervisor_run_observation(
                             limits.get(&hook).is_some_and(|limit| next <= *limit)
                         })
                     })
-                };
+                });
             let rows_valid = assigned.is_some_and(|rows| {
                 rows.len() <= 16_384
                     && rows.iter().all(|row| {
@@ -3756,6 +3759,39 @@ mod landlock_qualification_tests {
             valid["landlock-supervisor-session-temporal"]["replay_apply_observation"]["status"],
             "partial"
         );
+        let detailed = serde_json::json!({"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach",
+            "markers":[{"sequence":1,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":1,"generation":1,"leader_generation":1,"monotonic_ns":10,"pid":42,"tid":42},
+                {"sequence":3,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":2,"generation":1,"leader_generation":1,"monotonic_ns":15,"pid":42,"tid":42}],
+            "events":[{"sequence":2,"pid":42,"tid":42,"generation":1,"leader_generation":1,"hook_id":7,"entry_ns":11,"exit_ns":12}]});
+        let mut v2 = run.clone();
+        v2["supervisor_observation"]["schema_version"] = 2.into();
+        for collector in ["apparmor", "landlock"] {
+            v2["supervisor_observation"]["collectors"][collector] = detailed.clone();
+        }
+        let mut documents = initial.clone();
+        attach_supervisor_run_observation(&v2, &mut documents);
+        for collector in ["apparmor", "landlock"] {
+            let name = format!("{collector}-supervisor-session-temporal");
+            assert_eq!(
+                documents[&name]["replay_apply_observation"]["status"],
+                "partial"
+            );
+            for invalid in [
+                serde_json::json!([]),
+                serde_json::json!([{"sequence":2,"pid":42,"tid":42,"generation":1,"leader_generation":1,"hook_id":8,"entry_ns":11,"exit_ns":12}]),
+                serde_json::json!([{"sequence":2,"pid":42,"tid":42,"generation":1,"leader_generation":1,"hook_id":7,"entry_ns":12,"exit_ns":11}]),
+                serde_json::json!([{"sequence":2,"pid":42,"tid":42,"generation":1,"leader_generation":1,"hook_id":7,"entry_ns":11,"exit_ns":12,"extra":"private"}]),
+            ] {
+                let mut altered = v2.clone();
+                altered["supervisor_observation"]["collectors"][collector]["events"] = invalid;
+                let mut documents = initial.clone();
+                attach_supervisor_run_observation(&altered, &mut documents);
+                assert_eq!(
+                    documents[&name]["replay_apply_observation"]["status"],
+                    "unavailable"
+                );
+            }
+        }
         for collector in ["apparmor", "landlock"] {
             let name = format!("{collector}-supervisor-session-temporal");
             for (field, invalid) in [

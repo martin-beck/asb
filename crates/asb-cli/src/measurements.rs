@@ -7335,6 +7335,23 @@ mod tests {
         assert!(html.contains("Replay apply interval observations"));
         assert!(html.contains("<td>1</td><td>7</td><td>1</td>"));
         assert!(!html.contains("start_time_ticks"));
+        // Exercise the same published stream against a compact v2 detailed
+        // receipt, which the production projection prefers for small captures.
+        let detailed = serde_json::json!({"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach",
+            "markers":[{"sequence":1,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":1,"generation":1,"leader_generation":1,"monotonic_ns":10,"pid":42,"tid":42},
+                {"sequence":3,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":2,"generation":1,"leader_generation":1,"monotonic_ns":15,"pid":42,"tid":42}],
+            "events":[{"sequence":2,"pid":42,"tid":42,"generation":1,"leader_generation":1,"hook_id":7,"entry_ns":11,"exit_ns":12}]});
+        let mut v2 = saved.clone();
+        v2["supervisor_observation"]["schema_version"] = 2.into();
+        for collector in ["apparmor", "landlock"] {
+            v2["supervisor_observation"]["collectors"][collector] = detailed.clone();
+        }
+        crate::evidence::write_json(&measurements.join("run.json"), &v2).unwrap();
+        crate::compare::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        let v2_html =
+            fs::read_to_string(root.join("results/sweep-comparison/landlock-analysis-report.html"))
+                .unwrap();
+        assert!(v2_html.contains("<td>1</td><td>7</td><td>1</td>"));
         fs::remove_dir_all(root).unwrap();
     }
 

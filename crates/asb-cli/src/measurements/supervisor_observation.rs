@@ -80,6 +80,56 @@ pub(crate) fn valid_streamed_partition(value: &Value) -> bool {
     total == observed
 }
 
+/// Extract bounded counts only after validating the existing detailed receipt.
+pub(crate) fn receipt_hook_distribution(
+    version: u64,
+    target_pid: u32,
+    receipt: &Value,
+) -> Option<(u64, BTreeMap<u64, u64>)> {
+    match version {
+        3 => {
+            let totals = &receipt["hook_totals"];
+            if !super::valid_supervisor_hook_counts(totals) {
+                return None;
+            }
+            let counts = totals["counts"]
+                .as_array()?
+                .iter()
+                .map(|row| Some((row["hook_id"].as_u64()?, row["count"].as_u64()?)))
+                .collect::<Option<BTreeMap<_, _>>>()?;
+            Some((totals["observed"].as_u64()?, counts))
+        }
+        2 => {
+            let collector: Collector = serde_json::from_value(receipt.clone()).ok()?;
+            let summary = summarize_collector(2, target_pid, collector, None, None).ok()?;
+            if summary["status"] != "partial" {
+                return None;
+            }
+            let events = receipt["events"].as_array()?;
+            if events.len() > MAX_EVENTS {
+                return None;
+            }
+            let mut counts = BTreeMap::<u64, u64>::new();
+            let mut previous = 0;
+            for value in events {
+                let event: super::SupervisorHookObservation =
+                    serde_json::from_value(value.clone()).ok()?;
+                if !event.valid()
+                    || usize::from(event.hook_id) > super::MAX_SUPERVISOR_HOOK_KIND
+                    || event.sequence <= previous
+                {
+                    return None;
+                }
+                previous = event.sequence;
+                let count = counts.entry(u64::from(event.hook_id)).or_default();
+                *count = count.checked_add(1)?;
+            }
+            Some((u64::try_from(events.len()).ok()?, counts))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Capture {
