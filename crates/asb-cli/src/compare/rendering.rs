@@ -1229,6 +1229,7 @@ fn landlock_report_file(prepared: &PreparedReport) -> Option<String> {
                 || row
                     .collector_documents
                     .contains_key("supervisor-observation-report")
+                || has_temporal_security_evidence(&row.collector_documents)
                 || row
                     .collector_documents
                     .get("turn-measurements")
@@ -1236,6 +1237,17 @@ fn landlock_report_file(prepared: &PreparedReport) -> Option<String> {
                     .is_some()
         })
         .then_some("landlock-analysis-report.html".into())
+}
+
+fn has_temporal_security_evidence(documents: &BTreeMap<String, Value>) -> bool {
+    [
+        "apparmor-session-temporal",
+        "landlock-session-temporal",
+        "apparmor-supervisor-session-temporal",
+        "landlock-supervisor-session-temporal",
+    ]
+    .iter()
+    .any(|name| documents.contains_key(*name))
 }
 
 fn has_security_collector_evidence(documents: &BTreeMap<String, Value>) -> bool {
@@ -1250,6 +1262,7 @@ fn has_security_collector_evidence(documents: &BTreeMap<String, Value>) -> bool 
     ]
     .iter()
     .any(|name| documents.contains_key(*name))
+        || has_temporal_security_evidence(documents)
         || documents
             .get("turn-measurements")
             .and_then(|document| document.get("collectors"))
@@ -4217,6 +4230,36 @@ mod tests {
                 true,
             ),
             ("both", json!({"apparmor":{},"landlock":{}}), true, true),
+            (
+                "apparmor-temporal",
+                json!({"apparmor-session-temporal":{"status":"unavailable"}}),
+                true,
+                true,
+            ),
+            (
+                "landlock-temporal",
+                json!({"landlock-session-temporal":{"status":"unavailable"}}),
+                true,
+                true,
+            ),
+            (
+                "apparmor-supervisor-temporal",
+                json!({"apparmor-supervisor-session-temporal":{"status":"unavailable"}}),
+                true,
+                true,
+            ),
+            (
+                "landlock-supervisor-temporal",
+                json!({"landlock-supervisor-session-temporal":{"status":"unavailable"}}),
+                true,
+                true,
+            ),
+            (
+                "both-temporal",
+                json!({"apparmor-session-temporal":{},"landlock-supervisor-session-temporal":{}}),
+                true,
+                true,
+            ),
             ("absent", json!({"runtime":{}}), false, false),
             (
                 "legacy-turn-only",
@@ -4256,6 +4299,12 @@ mod tests {
             if summary {
                 assert!(html.contains("temporal accounting unavailable"), "{name}");
             }
+            write_landlock_report(&stage, &prepared).unwrap();
+            assert_eq!(
+                stage.join("landlock-analysis-report.html").exists(),
+                link,
+                "{name}"
+            );
         }
         fs::remove_dir_all(root).unwrap();
     }
