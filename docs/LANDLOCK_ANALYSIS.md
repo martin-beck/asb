@@ -410,6 +410,24 @@ cc -O2 -Wall -Wextra -Werror epoch_pair_test.c -lbpf -lelf -lz -o epoch_pair_tes
 sudo ./epoch_pair_test epoch_pair_probe.bpf.o
 ```
 
+For a guest where fexit is unavailable, the same test can exercise ordinary
+entry and return probes. Set the target architecture for the guest; for ARM64:
+
+```sh
+clang -O2 -g -target bpf -D__TARGET_ARCH_arm64 -DEPOCH_PAIR_KPROBE -I. -c epoch_pair_probe.bpf.c -o epoch_pair_kprobe.bpf.o
+sudo ./epoch_pair_test epoch_pair_kprobe.bpf.o --kprobe
+```
+
+On one Ubuntu 5.15.0-208 ARM64 guest the ordinary pair observed the test
+thread's successful file-open hook and the fixture's injected map and ring
+losses, while fexit attachment failed with error -524. On a 7.3.8 ARM64 guest
+the fentry/fexit variant passed but the ordinary return-probe attach failed.
+These are individual observations, not a kernel-version support matrix. This
+fixture neither counts missed kretprobe instances nor qualifies the function
+identity or signatures on arbitrary kernels. It does not enable a production
+fallback or establish coverage, return-value correctness in all cases, or
+absence of loss. No profile is installed or changed by the fixture.
+
 The separate guest-only `epoch_natural_probe.bpf.c` and
 `epoch_natural_test.c` exercise an actual invocation of the network
 `hook_socket_connect`, without a Landlock policy on the test process or any
