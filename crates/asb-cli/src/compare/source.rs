@@ -422,10 +422,36 @@ mod tests {
             br#"{"session_temporal_publication":"new"}"#,
         )
         .unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        fs::write(
+            root.join("agent-sessions.json"),
+            br#"{"publication":"new"}"#,
+        )
+        .unwrap();
         assert_eq!(
             load()["apparmor-session-temporal"]["status"],
             "temporal-observation"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn optional_session_timeline_is_not_loaded_or_trusted() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-optional-timeline-")
+                .unwrap();
+        let timeline = root.join("agent-sessions.json");
+        for bytes in [
+            b"{invalid".as_slice(),
+            br#"{"schema_version":1}"#.as_slice(),
+        ] {
+            fs::write(&timeline, bytes).unwrap();
+            let mut documents = load_collectors(&root, true, &mut BTreeMap::new())
+                .unwrap()
+                .3;
+            validate_session_temporal_publication(&mut documents, None);
+            assert!(!documents.contains_key("apparmor-session-temporal"));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -439,6 +465,11 @@ mod tests {
                 .3
         };
         let write_pair = |token: &str| {
+            fs::write(
+                root.join("agent-sessions.json"),
+                serde_json::json!({"publication":token}).to_string(),
+            )
+            .unwrap();
             fs::write(
                 root.join("turn-measurements.json"),
                 serde_json::json!({"session_temporal_publication":token}).to_string(),
@@ -459,6 +490,15 @@ mod tests {
             load()["apparmor-session-temporal"]["status"],
             "temporal-observation"
         );
+        fs::write(
+            root.join("agent-sessions.json"),
+            br#"{"publication":"other"}"#,
+        )
+        .unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        fs::write(root.join("agent-sessions.json"), b"malformed").unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        write_pair(&first_token);
         drop(first);
 
         let mut second =
@@ -531,6 +571,10 @@ mod tests {
                 serde_json::json!({"session_temporal_publication":"new"}),
             ),
             (
+                "agent-sessions.json",
+                serde_json::json!({"publication":"new"}),
+            ),
+            (
                 "apparmor-session-temporal.json",
                 serde_json::json!({"schema_version":1,"status":"temporal-observation","publication":"new"}),
             ),
@@ -563,6 +607,11 @@ mod tests {
                 .unwrap();
         let run = root.join("run.json");
         for point in [FaultPoint::FileSync, FaultPoint::DirectorySync] {
+            fs::write(
+                root.join("agent-sessions.json"),
+                br#"{"publication":"new"}"#,
+            )
+            .unwrap();
             fs::write(&run, br#"{"session_temporal_publication":"old"}"#).unwrap();
             fs::write(
                 root.join("turn-measurements.json"),
@@ -1512,6 +1561,7 @@ fn load_attempt(
     let (series, host_metadata, components, mut collector_documents) =
         load_collectors(&measurement_dir, measured, &mut metrics)?;
     validate_session_temporal_publication(&mut collector_documents, Some(&run_value));
+    collector_documents.remove("agent-sessions");
     attach_supervisor_run_observation(&run_value, &mut collector_documents);
     super::analysis::regenerate(&mut collector_documents, &mut metrics)?;
     let replay_selection = if grade_only_closed
@@ -2168,10 +2218,16 @@ fn validate_session_temporal_publication(
     let run_publication = run
         .and_then(|value| value.get("session_temporal_publication"))
         .and_then(Value::as_str);
+    let timeline_publication = documents
+        .get("agent-sessions")
+        .and_then(|value| value.get("publication"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     for name in ["apparmor-session-temporal", "landlock-session-temporal"] {
         if let Some(value) = documents.get_mut(name)
             && (publication.is_none()
                 || publication.as_deref() != run_publication
+                || timeline_publication.as_deref() != publication.as_deref()
                 || value.get("publication").and_then(Value::as_str) != publication.as_deref())
         {
             *value = serde_json::json!({"schema_version":1,"status":"unavailable"});
@@ -2249,6 +2305,16 @@ pub(super) fn load_collectors_with_hook(
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or("collector");
+        if name == "agent-sessions" {
+            let value =
+                read_text_limit_with_policy(&file, "optional session timeline", 1024 * 1024, true)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            if let Some(value) = value {
+                documents.insert(name.to_owned(), value);
+            }
+            continue;
+        }
         if matches!(
             name,
             "apparmor-session-temporal" | "landlock-session-temporal"

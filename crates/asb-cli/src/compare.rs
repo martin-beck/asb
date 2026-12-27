@@ -519,6 +519,7 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
         "supervisor-marker-observation.json",
         "apparmor-session-temporal.json",
         "landlock-session-temporal.json",
+        "agent-sessions.json",
     ]
     .map(|name| measurement_dir.join(name));
     let private_document_identities: BTreeSet<_> = private_documents
@@ -2544,6 +2545,14 @@ mod tests {
         .unwrap();
         let summary = measurements.join("apparmor-session-temporal.json");
         std::fs::write(&summary, r#"{"schema_version":1,"status":"temporal-observation","publication":"old","private":"stale-summary-secret"}"#).unwrap();
+        let timeline = measurements.join("agent-sessions.json");
+        std::fs::write(&timeline, "malformed stale timeline").unwrap();
+        std::fs::hard_link(&timeline, measurements.join("timeline-hard-alias.txt")).unwrap();
+        symlink(
+            "agent-sessions.json",
+            measurements.join("timeline-link-alias.txt"),
+        )
+        .unwrap();
         std::fs::hard_link(&summary, measurements.join("hard-alias.txt")).unwrap();
         symlink(
             "apparmor-session-temporal.json",
@@ -2560,6 +2569,9 @@ mod tests {
                 "hard-alias",
                 "link-alias",
                 "stale-summary-secret",
+                "agent-sessions.json",
+                "timeline-hard-alias",
+                "timeline-link-alias",
             ] {
                 assert!(
                     !output.contains(private),
@@ -2581,6 +2593,13 @@ mod tests {
         .unwrap();
         assert!(report.contains("observed session timing unavailable"));
         std::fs::write(&summary, json!({"schema_version":1,"collector":"apparmor","status":"temporal-observation","publication":"new","observed":1,"outside_observed_windows":1,"boundary":0,"overlapping_windows":0,"invalid_clock_or_interval":0,"by_session_turn":[]}).to_string()).unwrap();
+        super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        let report = std::fs::read_to_string(
+            root.join("results/sweep-comparison/landlock-analysis-report.html"),
+        )
+        .unwrap();
+        assert!(report.contains("observed session timing unavailable"));
+        std::fs::write(&timeline, r#"{"publication":"new"}"#).unwrap();
         super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
         let report = std::fs::read_to_string(
             root.join("results/sweep-comparison/landlock-analysis-report.html"),

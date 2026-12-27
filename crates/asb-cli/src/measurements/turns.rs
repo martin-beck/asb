@@ -257,6 +257,8 @@ pub(crate) struct SessionTimeline {
     source: String,
     clock: String,
     clock_domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<String>,
     sessions: Vec<ObservedSession>,
 }
 
@@ -310,6 +312,7 @@ impl SessionTimeline {
             source: PI_OPERATION_SOURCE.into(),
             clock: boundaries.clock.clone(),
             clock_domain: boundaries.clock_domain.clone(),
+            publication: None,
             sessions: vec![ObservedSession {
                 id: 1,
                 parent: None,
@@ -2328,8 +2331,10 @@ pub(crate) fn publish(
     };
     boundary_validation.expect("present boundaries were validated")?;
     let published_sessions = sessions.as_ref().filter(|sessions| {
+        let mut timeline = (*sessions).clone();
+        timeline.publication = Some(temporal_publication.clone());
         if sessions.validate(&raw_boundaries).is_err()
-            || super::write_json(&session.dir.join("agent-sessions.json"), sessions).is_err()
+            || super::write_json(&session.dir.join("agent-sessions.json"), &timeline).is_err()
         {
             eprintln!("ASB: optional session timeline is invalid or could not be published");
             false
@@ -5560,6 +5565,7 @@ mod tests {
             source: OPENCODE_OPERATION_SOURCE.into(),
             clock: root.clock.clone(),
             clock_domain: root.clock_domain.clone(),
+            publication: None,
             sessions: vec![
                 ObservedSession {
                     id: 1,
@@ -5739,7 +5745,16 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&timeline_path).unwrap()).unwrap();
         let summary: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
-        assert_eq!(summary["timeline"], timeline);
+        let mut timeline_without_publication = timeline.clone();
+        timeline_without_publication
+            .as_object_mut()
+            .unwrap()
+            .remove("publication");
+        assert_eq!(summary["timeline"], timeline_without_publication);
+        assert_eq!(
+            timeline["publication"],
+            session.session_temporal_publication
+        );
         assert_eq!(summary["publication"], session.session_temporal_publication);
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
