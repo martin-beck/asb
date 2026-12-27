@@ -3045,7 +3045,10 @@ fn apparmor_complete_audit_turns(
         .iter()
         .map(|entry| entry["index"].as_u64())
         .collect::<Option<std::collections::BTreeSet<_>>>()?;
-    let mut result = BTreeMap::new();
+    let mut result = known_turns
+        .iter()
+        .map(|turn| (*turn, 0))
+        .collect::<BTreeMap<_, _>>();
     let mut total = 0u64;
     for (key, value) in turns {
         let turn = key.parse::<u64>().ok().filter(|turn| *turn > 0)?;
@@ -3109,7 +3112,7 @@ fn render_landlock_turn_section(
             });
         }
         for summary in by_turn.values_mut() {
-            summary.apparmor_audit_attempts = Some(counts.get(&summary.turn).copied().unwrap_or(0));
+            summary.apparmor_audit_attempts = counts.get(&summary.turn).copied();
         }
     }
     let per_turn = by_turn.into_values().collect::<Vec<_>>();
@@ -6643,8 +6646,24 @@ mod tests {
         assert!(html.contains("<td>4</td><td>1</td>"));
         assert!(html.contains("<td>3</td><td>Unavailable</td>"));
         let paged = [(3, (1, BTreeMap::new()))].into_iter().collect();
-        let html = render_landlock_turn_section(None, None, None, None, Some(paged), Some(&counts));
-        assert!(html.contains("<td>0</td><td>Unavailable</td>"));
+        let unrelated = vec![json!({"turn":3,"metric":"apparmor.audit_attempts","value":99.0})];
+        let html = render_landlock_turn_section(
+            None,
+            None,
+            Some(&unrelated),
+            None,
+            Some(paged),
+            Some(&counts),
+        );
+        assert!(html.contains("<td>Unavailable</td><td>Unavailable</td>"));
+        assert!(!html.contains("<td>99</td>"));
+        let empty_turn = json!({"clock_verified":true,"phase_windows":{"agent_turns":{"turns":[{"index":1},{"index":2}]}},"manifest":{"audit_attribution":{"inside":4}}});
+        let empty_counts = apparmor_complete_audit_turns(
+            &empty_turn,
+            &json!({"context_available":true,"raw_audit_turns":{"1":4}}),
+        )
+        .unwrap();
+        assert_eq!(empty_counts.get(&2), Some(&0));
         for invalid in [
             json!({"context_available":false,"raw_audit_turns":{"1":4,"2":3}}),
             json!({"context_available":true,"raw_audit_turns":{"1":4,"2":2}}),
