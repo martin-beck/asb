@@ -31,7 +31,8 @@
  * 4 load rejected), five zero bytes. Exactly 82 receipts follow READY.
  * Versions 20-23 permit partial observations. Version 21 records ordinary
  * hook probes, 22 records begin_new_exec, and 23 records both fallbacks.
- * Kernel probe misses remain unaccounted.
+ * Lifecycle recursion misses invalidate capture; other kernel probe misses
+ * remain unaccounted.
  * nonzero first-five integrity counters invalidate evidence, and the drain
  * outcome is checked separately.
  * All events are monotonic entry/return pairs; no audit text timestamps.
@@ -56,6 +57,11 @@
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
+#if __has_include("lifecycle_misses.h")
+#include "lifecycle_misses.h"
+#else
+#include "../../lifecycle_misses.h"
+#endif
 #include "apparmor_hooks.h"
 #if __has_include("replay_marker_fd.h")
 #include "replay_marker_fd.h"
@@ -79,7 +85,7 @@ struct reader { uint64_t expected_marker; bool marker_seen; };
 struct receipt { uint16_t id; uint8_t status; uint8_t reserved[5]; } __attribute__((packed));
 struct lifetime { uint32_t tgid, pad; uint64_t start_ticks; };
 struct target_receipt { uint32_t pid, mode; uint64_t start_ticks, ticks_per_second; };
-struct instance { struct bpf_object *obj; struct bpf_link *links[MAX_LINKS]; size_t count; struct bpf_link *exit_link; struct ring_buffer *ring; };
+struct instance { struct bpf_object *obj; struct bpf_link *links[MAX_LINKS]; size_t count; struct bpf_link *exit_link; struct ring_buffer *ring; bool prepare_fallback; };
 _Static_assert(sizeof(struct header) == 32 && sizeof(struct event) == 648, "wire event ABI");
 _Static_assert(sizeof(struct compact_event) == 96, "compact event ABI");
 _Static_assert(sizeof(struct fork_event) == 56, "wire fork ABI");
@@ -91,6 +97,11 @@ static uint64_t sequence, reader_errors;
 static unsigned libbpf_lines, attach_error_reports;
 static uint16_t wire_version = 7;
 static bool ordinary_hook_probes;
+static int lifecycle_probe_misses(struct instance *in, uint64_t *misses)
+{
+    const char *names[] = { "apparmor_fork", in->prepare_fallback ? "apparmor_prepare_exec_fallback" : "apparmor_prepare_exec", "apparmor_task_exit" };
+    return lifecycle_misses(in->obj, names, 3, misses);
+}
 /* Keep event framing buffered to avoid a write syscall per ring callback. */
 static unsigned char output_buffer[256 * 1024];
 static int libbpf_message(enum libbpf_print_level level, const char *format, va_list args)
@@ -358,7 +369,7 @@ static int attach_trace(struct instance *in, const char *name)
 {
     struct bpf_program *prog = bpf_object__find_program_by_name(in->obj, name);
     if (!prog || in->count == MAX_LINKS) { fprintf(stderr, "apparmor-core: missing lifecycle program or link capacity: %s\n", name); return -1; }
-    struct bpf_link *link = bpf_program__attach_trace(prog);
+    struct bpf_link *link = bpf_program__attach(prog);
     if (!link || libbpf_get_error(link)) {
         char stage[128];
         snprintf(stage, sizeof(stage), "lifecycle attach %s", name);
@@ -468,6 +479,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         btf__free(btf); return -1;
     }
     bool prepare_fallback = prepare_type == -ENOENT;
+    in->prepare_fallback = prepare_fallback;
     btf__free(btf);
     /* Unreviewed kernels use ordinary probes; individual attach receipts
      * establish which hooks actually support the required cookies. */
@@ -723,10 +735,19 @@ static struct final_v11 settle(struct instance *in)
     }
     if (in->obj) {
         uint32_t zero = 0;
+        uint64_t misses = 0;
+        if (lifecycle_probe_misses(in, &misses)) {
+            fprintf(stderr, "apparmor-core: lifecycle probe miss counts are unavailable\n");
+            reader_errors++;
+        } else if (misses) {
+            fprintf(stderr, "apparmor-core: lifecycle probe recursion misses=%llu\n", (unsigned long long)misses);
+        }
         struct bpf_map *map = bpf_object__find_map_by_name(in->obj, "integrity");
         uint64_t drain_outcome = total.reserved;
         if (!map || bpf_map_lookup_elem(bpf_map__fd(map), &zero, &total)) reader_errors++;
         else if (total.lifecycle_gaps) settlement_diagnostic("apparmor-core: bpf_lifecycle_gaps=%llu\n", (unsigned long long)total.lifecycle_gaps);
+        if (UINT64_MAX - total.lifecycle_gaps < misses) reader_errors++;
+        else total.lifecycle_gaps += misses;
         map = bpf_object__find_map_by_name(in->obj, "correlation_causes");
         if (!map || bpf_map_lookup_elem(bpf_map__fd(map), &zero, &result.correlation_causes)) reader_errors++;
         map = bpf_object__find_map_by_name(in->obj, "depth_limit_hooks");
@@ -812,9 +833,10 @@ static int boundary_request_marker(struct instance *instance, uint64_t seq)
 static int boundary_integrity_ok(struct instance *instance)
 {
     uint32_t zero = 0;
+    uint64_t misses = 0;
     struct final integrity = {};
     struct bpf_map *map = bpf_object__find_map_by_name(instance->obj, "integrity");
-    return !reader_errors && map && !bpf_map_lookup_elem(bpf_map__fd(map), &zero, &integrity) &&
+    return !reader_errors && !lifecycle_probe_misses(instance, &misses) && !misses && map && !bpf_map_lookup_elem(bpf_map__fd(map), &zero, &integrity) &&
         !integrity.ring_drops && !integrity.correlation_overflows && !integrity.unmatched_entries &&
         !integrity.lifecycle_gaps && !integrity.reader_truncations;
 }

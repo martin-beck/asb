@@ -19,6 +19,9 @@ static int test_link_destroy(struct bpf_link *);
 static long test_syscall(long, ...);
 static enum bpf_map_type test_map_type(const struct bpf_map *);
 static int test_map_reuse(struct bpf_map *, int);
+static struct bpf_program *test_find_program(const struct bpf_object *, const char *);
+static int test_program_fd(const struct bpf_program *);
+static int test_program_info(int, void *, __u32 *);
 #define ring_buffer__poll test_ring_buffer__poll
 #define bpf_object__find_map_by_name test_find_map
 #define bpf_map__fd test_map_fd
@@ -30,6 +33,9 @@ static int test_map_reuse(struct bpf_map *, int);
 #define syscall test_syscall
 #define bpf_map__type test_map_type
 #define bpf_map__reuse_fd test_map_reuse
+#define bpf_object__find_program_by_name test_find_program
+#define bpf_program__fd test_program_fd
+#define bpf_obj_get_info_by_fd test_program_info
 #include "landlock_core.c"
 #undef clock_gettime
 #undef main
@@ -44,11 +50,27 @@ static int test_map_reuse(struct bpf_map *, int);
 #undef syscall
 #undef bpf_map__type
 #undef bpf_map__reuse_fd
+#undef bpf_object__find_program_by_name
+#undef bpf_program__fd
+#undef bpf_obj_get_info_by_fd
 #include <assert.h>
 #include <stdarg.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
+
+static uint64_t fake_program_misses;
+static bool fake_program_info_failure;
+static struct bpf_program *test_find_program(const struct bpf_object *obj, const char *name) {
+  (void)obj; (void)name; return (struct bpf_program *)(uintptr_t)1;
+}
+static int test_program_fd(const struct bpf_program *program) { (void)program; return 1; }
+static int test_program_info(int fd, void *output, __u32 *length) {
+  (void)fd; (void)length;
+  if (fake_program_info_failure) return -1;
+  ((struct bpf_prog_info *)output)->recursion_misses = fake_program_misses;
+  return 0;
+}
 
 static void check_buffered_transport(void) {
   FILE *capture = tmpfile();
@@ -480,6 +502,13 @@ static void check_boundary_flush(void) {
   assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0 && fclose(capture) == 0);
   close(sockets[0]); close(sockets[1]);
 
+  fake_program_misses = 1;
+  assert(!boundary_integrity_ok(&instance, &reader));
+  fake_program_misses = 0;
+  fake_program_info_failure = true;
+  assert(!boundary_integrity_ok(&instance, &reader));
+  fake_program_info_failure = false;
+
   assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0);
   channel = (struct boundary_channel){.fd = sockets[0], .next = 1, .turn = 1, .pending = true};
   reader = (struct reader){.expected_marker = 1, .marker_seen = true};
@@ -606,6 +635,22 @@ static void check_full_detach_order(void) {
   released_count = 0;
   release_links(&instance);
   assert(released_count == 2 && released_links[0] == exec && released_links[1] == fork);
+}
+static void check_lifecycle_miss_receipt(void) {
+  struct instance instance = { .object = (struct bpf_object *)&fake_map,
+    .ring = (struct ring_buffer *)&fake_map };
+  struct final total = {};
+  struct reader reader = {};
+  results[0] = 0; count = 1; cursor = 0; fake_integrity_clean = true;
+  fake_program_misses = 1;
+  drain_and_receipt(&instance, &total, &reader);
+  assert(total.lifecycle_gaps == 1 && !reader.truncations);
+  total = (struct final){}; reader = (struct reader){};
+  results[0] = 0; count = 1; cursor = 0;
+  fake_program_misses = 0; fake_program_info_failure = true;
+  drain_and_receipt(&instance, &total, &reader);
+  assert(reader.truncations == 1);
+  fake_program_info_failure = false; fake_integrity_clean = false;
 }
 static void check_deadline(const int *values, size_t length, const uint64_t *times,
                            size_t time_count, int expected, size_t polls) {
@@ -744,6 +789,7 @@ int main(void) {
   check_exit_detach_timing();
   check_detach_failure_receipt();
   check_full_detach_order();
+  check_lifecycle_miss_receipt();
   char stat_ok[] = "123 (task\nname) S 42 1 1 1 1 8 0 0 0 0 0 0 0 0 0 0 0 0 12345";
   char stat_exiting[] = "123 (task) S 42 1 1 1 1 12 0 0 0 0 0 0 0 0 0 0 0 0 12345";
   char stat_bad[] = "123 (task) S 42 1 1 1 1 invalid";

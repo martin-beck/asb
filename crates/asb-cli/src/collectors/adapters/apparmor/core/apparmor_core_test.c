@@ -13,6 +13,9 @@ static __u32 test_key_size(const struct bpf_map *);
 static int test_lookup(int, const void *, void *);
 static int test_next_key(int, const void *, void *);
 static int test_link_destroy(struct bpf_link *);
+static struct bpf_program *test_find_program(const struct bpf_object *, const char *);
+static int test_program_fd(const struct bpf_program *);
+static int test_program_info(int, void *, __u32 *);
 #define ring_buffer__poll test_ring_buffer__poll
 #define bpf_object__find_map_by_name test_find_map
 #define bpf_map__fd test_map_fd
@@ -20,6 +23,9 @@ static int test_link_destroy(struct bpf_link *);
 #define bpf_map_lookup_elem test_lookup
 #define bpf_map_get_next_key test_next_key
 #define bpf_link__destroy test_link_destroy
+#define bpf_object__find_program_by_name test_find_program
+#define bpf_program__fd test_program_fd
+#define bpf_obj_get_info_by_fd test_program_info
 #include <stdint.h>
 struct instance;
 static int boundary_request_marker(struct instance *, uint64_t);
@@ -34,11 +40,27 @@ static int boundary_integrity_ok(struct instance *);
 #undef bpf_map_lookup_elem
 #undef bpf_map_get_next_key
 #undef bpf_link__destroy
+#undef bpf_object__find_program_by_name
+#undef bpf_program__fd
+#undef bpf_obj_get_info_by_fd
 #include <assert.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+
+static uint64_t fake_program_misses;
+static bool fake_program_info_failure;
+static struct bpf_program *test_find_program(const struct bpf_object *obj, const char *name)
+{ (void)obj; (void)name; return (struct bpf_program *)(uintptr_t)1; }
+static int test_program_fd(const struct bpf_program *program) { (void)program; return 1; }
+static int test_program_info(int fd, void *output, __u32 *length)
+{
+    (void)fd; (void)length;
+    if (fake_program_info_failure) return -1;
+    ((struct bpf_prog_info *)output)->recursion_misses = fake_program_misses;
+    return 0;
+}
 
 static bool marker_fails, integrity_fails;
 static struct bpf_link *destroyed[8], *failed_link;
@@ -369,6 +391,17 @@ static void check_terminal_receipt(int result, bool has_ring, uint64_t expected)
     assert(emitted.reserved == expected && emitted.ring_drops == 7);
     assert(fclose(stream) == 0);
     reader_errors = 0;
+}
+static void check_lifecycle_miss_receipt(void)
+{
+    struct instance instance = { .obj = (struct bpf_object *)&map_integrity };
+    reader_errors = 0; fake_program_misses = 1;
+    struct final_v11 result = settle(&instance);
+    assert(result.integrity.lifecycle_gaps == 3 && !result.integrity.reader_truncations);
+    fake_program_misses = 0; fake_program_info_failure = true;
+    result = settle(&instance);
+    assert(result.integrity.reader_truncations == 1);
+    reader_errors = 0; fake_program_info_failure = false;
 }
 static void check_detach_failure_receipt(void)
 {
@@ -779,5 +812,6 @@ int main(void)
     check_terminal_receipt(0, true, 1);
     check_terminal_receipt(-EIO, true, 2);
     check_terminal_receipt(0, false, 2);
+    check_lifecycle_miss_receipt();
     return 0;
 }

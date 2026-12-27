@@ -25,6 +25,11 @@
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
+#if __has_include("lifecycle_misses.h")
+#include "lifecycle_misses.h"
+#else
+#include "../../lifecycle_misses.h"
+#endif
 #endif
 #endif
 
@@ -38,6 +43,12 @@
 #define DRAIN_BUDGET_NS (120ULL * 1000000000ULL)
 #define RING_MIN_BYTES (1U << 20)
 #define RING_PREFERRED_BYTES (1U << 25)
+
+#if !defined(ASB_BOUNDARY_TEST) && !defined(ASB_FALLBACK_SELECTION_TEST)
+static const char *const lifecycle_programs[] = {
+  "landlock_admit_fork", "landlock_admit_exec", "landlock_release_exit"
+};
+#endif
 
 /* Try every available subset in descending size, at most 32 object loads. */
 static unsigned fallback_candidates(unsigned available, unsigned size, unsigned previous) {
@@ -567,7 +578,7 @@ static uint64_t count_entries(struct bpf_map *map) {
 }
 static int attach_program(struct instance *instance, struct bpf_program *program) {
   if (!program || instance->links_count == MAX_LINKS) return -1;
-  instance->links[instance->links_count] = bpf_program__attach_trace(program);
+  instance->links[instance->links_count] = bpf_program__attach(program);
   if (!instance->links[instance->links_count] || libbpf_get_error(instance->links[instance->links_count])) {
     instance->links[instance->links_count] = NULL;
     return -1;
@@ -712,9 +723,8 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     if (ring_bytes == RING_PREFERRED_BYTES) object_load_was_attempted = false;
   }
   if (seed(instance->object, root, base, minimum, cap_layout)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1; }
-  const char *lifecycle[] = { "landlock_admit_fork", "landlock_admit_exec", "landlock_release_exit" };
   for (size_t index = 0; index < 3; index++) {
-    if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle[index]))) {
+    if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle_programs[index]))) {
       mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1;
     }
     if (index == 2) instance->exit_link = instance->links[instance->links_count - 1];
@@ -804,6 +814,15 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
   uint64_t depths_left = count_entries(depths);
   uint64_t live_admitted = 0;
   uint64_t admitted_left = admitted_remainder(admitted, &live_admitted);
+  uint64_t misses = 0;
+  if (lifecycle_misses(instance->object, lifecycle_programs, 3, &misses)) {
+    fprintf(stderr, "landlock-core: lifecycle probe miss counts are unavailable\n");
+    reader->truncations++;
+  } else if (misses) {
+    fprintf(stderr, "landlock-core: lifecycle probe recursion misses=%llu\n", (unsigned long long)misses);
+    /* A nonzero sentinel avoids counter overflow when other gaps are added. */
+    total->lifecycle_gaps = 1;
+  }
   if (!integrity || bpf_map__value_size(integrity) != sizeof(instance->receipt) ||
       bpf_map_lookup_elem(bpf_map__fd(integrity), &index, &instance->receipt)) reader->truncations++;
   if (instance->receipt.lifecycle_gaps || depths_left || admitted_left ||
@@ -880,9 +899,11 @@ static int boundary_request_marker(struct instance *instance, uint64_t seq) {
 }
 static int boundary_integrity_ok(struct instance *instance, struct reader *reader) {
   uint32_t zero = ROOT_SLOT;
+  uint64_t misses = 0;
   struct bpf_integrity integrity = {0};
   struct bpf_map *map = bpf_object__find_map_by_name(instance->object, "integrity");
-  return !reader->truncations && !instance->detach_errors && map && !bpf_map_lookup_elem(bpf_map__fd(map), &zero, &integrity) &&
+  return !reader->truncations && !instance->detach_errors &&
+    !lifecycle_misses(instance->object, lifecycle_programs, 3, &misses) && !misses && map && !bpf_map_lookup_elem(bpf_map__fd(map), &zero, &integrity) &&
     !integrity.ring_drops && !integrity.correlation_overflows && !integrity.unmatched_entries &&
     !integrity.lifecycle_gaps && !integrity.reader_truncations;
 }

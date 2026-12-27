@@ -24,7 +24,7 @@ def body(source, signature):
 apparmor = (HERE / "apparmor/core/apparmor_core.bpf.c").read_text()
 landlock = (HERE / "landlock_filesystem_diagnostic/core/landlock_core.bpf.c").read_text()
 fork = body(apparmor, "int BPF_PROG(apparmor_fork,")
-app_exit = body(apparmor, "int BPF_PROG(apparmor_task_exit,")
+app_exit = body(apparmor, "int apparmor_task_exit(")
 app_settle = body(apparmor, "static __noinline void settle_task_hooks(")
 app_prepare = body(apparmor, "static __always_inline void check_prepare_exec(")
 land_exit = body(landlock, "static __always_inline void release_task(")
@@ -136,7 +136,8 @@ static void bpf_ringbuf_discard(void *event, int flags) {
 }
 static __u64 bpf_ktime_get_ns(void) { return ++clock_value; }
 static __u64 bpf_get_current_pid_tgid(void) { return ((__u64)current.tgid << 32) | 9; }
-static void *bpf_get_current_task_btf(void) { return 0; }
+static struct task_struct *current_task;
+static void *bpf_get_current_task_btf(void) { return current_task; }
 static int promote_live_thread(struct task_struct *task) { (void)task; return promoted; }
 static void mark_snapshot_exit(__u32 tid) { (void)tid; }
 static int current_identity(struct task_lifetime *identity) { *identity = current; return identity_available; }
@@ -147,7 +148,7 @@ static int apparmor_fork(struct task_struct *parent, struct task_struct *child) 
 #define depth_key app_depth_key
 #define pending_key app_pending_key
 static void settle_task_hooks(__u32 tid, __u64 start_ticks) { @APP_SETTLE@ }
-static int apparmor_exit(struct task_struct *task) { @APP_EXIT@ }
+static int apparmor_exit(struct task_struct *input) { current_task = input; void *ctx = 0; @APP_EXIT@ }
 #undef depth_key
 #undef pending_key
 static void apparmor_prepare(struct task_struct *task) { @APP_PREPARE@ }

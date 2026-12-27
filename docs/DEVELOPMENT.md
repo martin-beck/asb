@@ -444,6 +444,26 @@ before child admission and timestamps that reservation before the map update;
 reservation or insertion failure remains fatal. The map lookup, comparison
 and delete are not atomic; same-tick reuse and exit/insert races are not
 proven impossible. These changes do not establish causal ownership.
+Their exit probes use the ordinary `sched:sched_process_exit` tracepoint and
+the current kernel task, rather than a `tp_btf` program: on the disposable
+arm64 Linux 7.3.8 PREEMPT guest, 100 synchronized 32-thread group exits
+produced 149 missed `tp_btf` callbacks and 149 residual admissions, while the
+ordinary tracepoint produced none. The ordinary tracepoint runs with kernel
+preemption disabled, unlike the observed BTF dispatch path. This observation
+does not prove losslessness on other kernels or under every workload. The
+helpers check the kernel's lifecycle-program `recursion_misses` counters at
+boundary acknowledgements and after detach, failing closed when the counter is
+nonzero or unavailable; other probe misses remain unaccounted. Existing wire
+formats and strict residual-admission checks are unchanged. Reinstall both
+project-local security helpers after updating ASB.
+
+For a disposable supported host with both BPF helpers freshly rebuilt, run
+`sudo python3 crates/asb-cli/tests/fixtures/apparmor/dual_exit_group.py
+--apparmor-helper <helper> --apparmor-object <object>
+--landlock-helper <helper> --landlock-object <object> --output <new-directory>`.
+It runs both full helpers across 100 groups of 32 threads and verifies each
+fork's full-generation exit and the existing zero-loss receipts. It neither
+establishes coverage of all kernel hooks nor proves causal turn attribution.
 AppArmor also observes `sched_prepare_exec`, or falls back to a kprobe on
 `begin_new_exec` when that tracepoint is absent: an admitted non-leader that
 reaches the kernel's exec point of no return records a lifecycle gap before
