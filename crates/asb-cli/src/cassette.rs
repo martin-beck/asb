@@ -282,9 +282,10 @@ impl Track {
         self.native.as_ref().is_some_and(|native| native.complete)
     }
 
-    /// Legacy snapshot tracks were marked incomplete regardless of capture
-    /// outcome. Permit attempts with a recorded process result to be replayed;
-    /// the original archive is retained and replay still validates its inputs.
+    /// Historical snapshot tracks were marked incomplete regardless of capture
+    /// outcome. This shape also matches genuinely incomplete newer captures;
+    /// eligibility does not establish completeness or successful delivery.
+    /// The original archive is retained and replay still validates its inputs.
     pub fn legacy_snapshot_capture(&self) -> bool {
         !self.complete
             && self.process_success.is_some()
@@ -294,8 +295,8 @@ impl Track {
                 .any(|artifact| artifact.kind == "workspace-snapshots")
     }
 
-    /// Complete failed attempts and legacy snapshot captures remain eligible,
-    /// but known probe-only captures do not supply inference traces.
+    /// Complete failed attempts and snapshot-compatible captures remain
+    /// eligible, but known probe-only captures do not supply inference traces.
     pub fn automatically_selectable(&self) -> bool {
         (self.complete || self.legacy_snapshot_capture())
             && self.bytes > 0
