@@ -475,8 +475,13 @@ enum Active {
 impl Producer {
     #[cfg(target_os = "linux")]
     pub(super) fn validate_policy(policy: Policy) -> Result<(), String> {
+        let maximum = SUPERVISOR_COMPRESSION
+            .with(std::cell::Cell::get)
+            .map_or(MAX_STREAM_BYTES, |_| {
+                super::supervisor_stream::MAX_DECODED_BYTES
+            });
         if policy.stream_bytes == 0
-            || policy.stream_bytes > MAX_STREAM_BYTES
+            || policy.stream_bytes > maximum
             || policy
                 .graceful
                 .is_some_and(|grace| grace.is_zero() || grace > MAX_GRACEFUL_STOP_BUDGET)
@@ -2448,6 +2453,26 @@ pub(super) mod tests {
             assert_eq!(supervisor_capture_reservations(policy), [1024, 4096]);
         });
         assert_eq!(supervisor_capture_reservations(policy), [4096, 4096]);
+    }
+
+    #[test]
+    fn supervisor_decoded_policy_has_distinct_bounded_limit() {
+        let policy = Policy {
+            stream_bytes: MAX_STREAM_BYTES + 1,
+            graceful: None,
+        };
+        assert!(Producer::validate_policy(policy).is_err());
+        with_supervisor_compression(Some((4096, 1024 * 1024)), || {
+            assert!(Producer::validate_policy(policy).is_ok());
+            assert!(
+                Producer::validate_policy(Policy {
+                    stream_bytes: super::super::supervisor_stream::MAX_DECODED_BYTES + 1,
+                    graceful: None,
+                })
+                .is_err()
+            );
+        });
+        assert!(Producer::validate_policy(policy).is_err());
     }
 
     #[test]

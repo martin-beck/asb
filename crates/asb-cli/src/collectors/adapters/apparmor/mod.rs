@@ -36,9 +36,8 @@ pub(crate) fn supervisor_mixed_stream(
 ) -> Result<serde_json::Value, String> {
     let emit = std::cell::RefCell::new(emit);
     let mut counts = measurements::SupervisorHookCounts::default();
-    let stream = protocol::decode_reader_mixed_with_losses(
+    let stream = protocol::decode_supervisor_reader(
         reader,
-        true,
         |event| {
             let observation = measurements::SupervisorHookObservation {
                 sequence: event.sequence,
@@ -80,28 +79,32 @@ pub(crate) fn supervisor_marker_observations(
     target: measurements::ProcessIdentity,
 ) -> Result<measurements::SupervisorObservations, String> {
     let mut events = Vec::new();
-    let stream = protocol::decode_reader_events_with_losses(reader, true, |event| {
-        if events.len() >= measurements::MAX_SUPERVISOR_HOOK_EVENTS {
-            return Err("supervisor hook observation limit exceeded".into());
-        }
-        let event = measurements::SupervisorHookObservation {
-            sequence: event.sequence,
-            pid: event.pid,
-            tid: event.tid,
-            generation: event.start_boottime_ns.ok_or("missing task generation")?,
-            leader_generation: event
-                .process_start_boottime_ns
-                .ok_or("missing leader generation")?,
-            hook_id: event.id,
-            entry_ns: event.entry_ns,
-            exit_ns: event.exit_ns,
-        };
-        if !event.valid() {
-            return Err("invalid supervisor hook identity or interval".into());
-        }
-        events.push(event);
-        Ok(())
-    })?;
+    let stream = protocol::decode_supervisor_reader(
+        reader,
+        |event| {
+            if events.len() >= measurements::MAX_SUPERVISOR_HOOK_EVENTS {
+                return Err("supervisor hook observation limit exceeded".into());
+            }
+            let event = measurements::SupervisorHookObservation {
+                sequence: event.sequence,
+                pid: event.pid,
+                tid: event.tid,
+                generation: event.start_boottime_ns.ok_or("missing task generation")?,
+                leader_generation: event
+                    .process_start_boottime_ns
+                    .ok_or("missing leader generation")?,
+                hook_id: event.id,
+                entry_ns: event.entry_ns,
+                exit_ns: event.exit_ns,
+            };
+            if !event.valid() {
+                return Err("invalid supervisor hook identity or interval".into());
+            }
+            events.push(event);
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid
             || receipt.start_ticks != target.start_time_ticks
@@ -204,8 +207,10 @@ fn boundary_fixture_rejects_reused_process_ids() {
 // JSON pages can be considerably larger than the binary capture they describe.
 pub(crate) const DETAIL_PAGE_EVENTS: usize = 512;
 pub(crate) const DETAIL_MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
-pub(crate) const DETAIL_MAX_PAGES: usize = (protocol::MAX_BYTES / 112).div_ceil(DETAIL_PAGE_EVENTS);
-pub(crate) const DETAIL_MAX_BYTES: usize = DETAIL_MAX_PAGES * DETAIL_MAX_PAGE_BYTES;
+pub(crate) const DETAIL_MAX_PAGES: usize =
+    (protocol::MAX_BYTES / 112).div_ceil(DETAIL_PAGE_EVENTS as u64) as usize;
+// A 32-bit process cannot address the full expanded JSON budget.
+pub(crate) const DETAIL_MAX_BYTES: usize = DETAIL_MAX_PAGES.saturating_mul(DETAIL_MAX_PAGE_BYTES);
 
 #[cfg(test)]
 pub(crate) fn verify_report_details(
