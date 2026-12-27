@@ -152,10 +152,21 @@ impl Capture {
             length,
         })
     }
+    pub(crate) fn stopped_len(&self) -> Option<u64> {
+        self.stopped.as_ref().map(Metadata::len)
+    }
     /// Retain the admitted stopped object for later bounded processing without
     /// resolving its pathname again.
     pub(crate) fn retain_stopped(&self) -> Result<Self, String> {
         self.verify_stopped()?;
+        self.duplicate_stopped()
+    }
+    /// Duplicate the admitted handle without filesystem I/O; the worker must
+    /// verify the stopped boundary before and after consuming it.
+    pub(crate) fn duplicate_stopped(&self) -> Result<Self, String> {
+        if self.stopped.is_none() {
+            return Err("raw capture has not reached its stopped boundary".into());
+        }
         Ok(Self {
             path: self.path.clone(),
             file: self.file.try_clone().map_err(|error| error.to_string())?,
@@ -165,6 +176,21 @@ impl Capture {
             metadata: self.metadata.clone(),
             stopped: self.stopped.clone(),
             #[cfg(target_os = "linux")]
+            reserved_bytes: None,
+        })
+    }
+    /// Duplicate a quiesced producer's exact handle without filesystem I/O.
+    /// The receiving worker must establish and verify its own stopped boundary.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn duplicate_quiesced(&self) -> Result<Self, String> {
+        if self.reserved_bytes.is_some() {
+            return Err("raw capture reservation remains active".into());
+        }
+        Ok(Self {
+            path: self.path.clone(),
+            file: self.file.try_clone().map_err(|error| error.to_string())?,
+            metadata: self.metadata.clone(),
+            stopped: None,
             reserved_bytes: None,
         })
     }

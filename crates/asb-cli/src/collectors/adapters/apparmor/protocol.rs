@@ -951,6 +951,26 @@ mod tests {
         assert_eq!(markers.len(), 2);
         assert_eq!(quality, "unqualified-live-attach");
         assert_eq!(hook_quality, "unqualified-live-attach");
+        let streamed = super::super::supervisor_hook_totals(&attached[..], target).unwrap();
+        assert_eq!(streamed["hook_totals"]["observed"], 0);
+        assert_eq!(streamed["hook_quality"], "unqualified-live-attach");
+        let many = 65_537u64;
+        let mut high_volume = attached[..attached.len() - 136].to_vec();
+        for index in 0..many {
+            let mut payload = [0u8; 96];
+            payload[0..2].copy_from_slice(&1u16.to_le_bytes());
+            payload[4..8].copy_from_slice(&42u32.to_le_bytes());
+            payload[8..12].copy_from_slice(&42u32.to_le_bytes());
+            payload[16..24].copy_from_slice(&123u64.to_le_bytes());
+            payload[24..32].copy_from_slice(&10u64.to_le_bytes());
+            payload[32..40].copy_from_slice(&11u64.to_le_bytes());
+            payload[80..88].copy_from_slice(&1_230_000_000u64.to_le_bytes());
+            payload[88..96].copy_from_slice(&1_230_000_000u64.to_le_bytes());
+            high_volume.extend(versioned_frame(version, 2, 86 + index, &payload));
+        }
+        high_volume.extend(versioned_frame(version, 3, 86 + many, &final_body));
+        let streamed = super::super::supervisor_hook_totals(&high_volume[..], target).unwrap();
+        assert_eq!(streamed["hook_totals"]["observed"], many);
         for index in 0..5 {
             let mut lost = attached.clone();
             let offset = lost.len() - 136 + HEADER + index * 8;
@@ -958,6 +978,8 @@ mod tests {
             let (_, _, marker_quality, hook_quality) =
                 super::super::supervisor_marker_observations(&lost[..], target).unwrap();
             assert_eq!(hook_quality, "unavailable-recorded-loss");
+            let streamed = super::super::supervisor_hook_totals(&lost[..], target).unwrap();
+            assert_eq!(streamed["hook_quality"], "unavailable-recorded-loss");
             assert_eq!(
                 marker_quality,
                 if index == 1 || index == 2 {

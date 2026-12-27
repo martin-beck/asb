@@ -1710,8 +1710,8 @@ mod tests {
             }
             let sessions = turns::SessionTimeline::pi_root(&boundaries);
             use crate::collectors::CollectorAdapter;
-            super::super::AppArmorCollector
-                .publish_session_temporal_observations(
+            let job = super::super::AppArmorCollector
+                .session_temporal_job(
                     &mut session,
                     &boundaries,
                     Some(&sessions),
@@ -1720,11 +1720,9 @@ mod tests {
                         1, 30,
                     )),
                 )
+                .unwrap()
                 .unwrap();
-            let summary: Value = serde_json::from_slice(
-                &std::fs::read(root.join("apparmor-session-temporal.json")).unwrap(),
-            )
-            .unwrap();
+            let summary = job().unwrap();
             assert_eq!(summary["observed"], 5);
             assert_eq!(summary["callback_candidates"]["observed"], 5);
             assert_eq!(summary["callback_candidates"]["primary_quality"], "partial");
@@ -1735,7 +1733,8 @@ mod tests {
             assert_eq!(
                 summary["by_session_turn"],
                 json!([
-                    {"session":1,"turn":1,"events":2}, {"session":1,"turn":2,"events":1}
+                    {"session":1,"turn":1,"events":2,"hooks":[]},
+                    {"session":1,"turn":2,"events":1,"hooks":[]}
                 ])
             );
             session
@@ -1744,7 +1743,7 @@ mod tests {
                 .root_clock = None;
             assert!(
                 super::super::AppArmorCollector
-                    .publish_session_temporal_observations(
+                    .session_temporal_job(
                         &mut session,
                         &boundaries,
                         Some(&sessions),
@@ -1753,11 +1752,7 @@ mod tests {
                     )
                     .is_err()
             );
-            let retained: Value = serde_json::from_slice(
-                &std::fs::read(root.join("apparmor-session-temporal.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(retained["publication"], "first");
+            assert!(!root.join("apparmor-session-temporal.json").exists());
             drop(session);
         }
         std::fs::write(

@@ -539,6 +539,7 @@ pub(crate) struct SessionCounter {
     windows: WindowIndex<TurnId>,
     session_source: String,
     counts: BTreeMap<TurnId, u64>,
+    hook_counts: BTreeMap<(TurnId, u16), u64>,
     observed: u64,
     outside: u64,
     boundary: u64,
@@ -567,6 +568,7 @@ impl SessionCounter {
                     .collect(),
             ),
             counts: BTreeMap::new(),
+            hook_counts: BTreeMap::new(),
             observed: 0,
             outside: 0,
             boundary: 0,
@@ -578,6 +580,10 @@ impl SessionCounter {
     }
 
     pub(crate) fn observe(&mut self, start: Option<u64>, end: Option<u64>) {
+        self.observe_hook(start, end, None);
+    }
+
+    pub(crate) fn observe_hook(&mut self, start: Option<u64>, end: Option<u64>, hook: Option<u16>) {
         self.observed += 1;
         let Some((start, end)) = start.zip(end).filter(|(start, end)| start < end) else {
             self.invalid += 1;
@@ -587,7 +593,12 @@ impl SessionCounter {
             Association::Associated(_) if self.incomplete_sessions => {
                 self.incomplete_session_uncertain += 1
             }
-            Association::Associated(turn) => *self.counts.entry(turn).or_default() += 1,
+            Association::Associated(turn) => {
+                *self.counts.entry(turn).or_default() += 1;
+                if let Some(hook) = hook {
+                    *self.hook_counts.entry((turn, hook)).or_default() += 1;
+                }
+            }
             Association::Unattributed(Unattributed::NoWindow) => self.outside += 1,
             Association::Unattributed(Unattributed::Boundary) => self.boundary += 1,
             Association::Unattributed(Unattributed::OverlappingWindows) => self.ambiguous += 1,
@@ -597,7 +608,10 @@ impl SessionCounter {
 
     pub(crate) fn document(&self, collector: &str) -> serde_json::Value {
         let counts: Vec<_> = self.counts.iter().map(|(turn, count)| {
-            serde_json::json!({"session":turn.session,"turn":turn.turn,"events":count})
+            let hooks: Vec<_> = self.hook_counts.range((*turn, 0)..=(*turn, u16::MAX))
+                .map(|((_, hook), count)| serde_json::json!({"hook_id":hook,"events":count}))
+                .collect();
+            serde_json::json!({"session":turn.session,"turn":turn.turn,"events":count,"hooks":hooks})
         }).collect();
         serde_json::json!({
             "schema_version":1,"collector":collector,"status":"temporal-observation",
