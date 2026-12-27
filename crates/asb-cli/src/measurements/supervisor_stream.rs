@@ -5,8 +5,76 @@ use super::{
     turns::{Boundaries, SessionTimeline},
 };
 use sha2::{Digest, Sha256};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
+
+/// Bound the adapter-selected startup prefix before allocating or decoding it.
+const MAX_CAPTURE_PREFIX_BYTES: u64 = 4096;
+const CAPTURE_MAGIC: &[u8; 8] = b"ASBGZ001";
+
+/// Decode the private supervisor format without materializing its contents.
+/// Existing collector parsers still impose their decoded-byte limits.
+pub(crate) fn capture_reader<R: Read>(
+    mut source: R,
+    prefix_bytes: u64,
+) -> Result<impl Read, String> {
+    if prefix_bytes == 0 || prefix_bytes > MAX_CAPTURE_PREFIX_BYTES {
+        return Err("invalid supervisor capture prefix length".into());
+    }
+    let mut prefix = vec![0; prefix_bytes as usize];
+    source
+        .read_exact(&mut prefix)
+        .map_err(|error| format!("truncated supervisor capture prefix: {error}"))?;
+    let mut magic = [0; 8];
+    source
+        .read_exact(&mut magic)
+        .map_err(|error| format!("missing supervisor capture format: {error}"))?;
+    if &magic != CAPTURE_MAGIC {
+        return Err("invalid supervisor compressed capture format".into());
+    }
+    Ok(std::io::Cursor::new(prefix).chain(StrictGzip {
+        decoder: flate2::bufread::GzDecoder::new(BufReader::new(source)),
+        finished: false,
+    }))
+}
+
+struct StrictGzip<R: BufRead> {
+    decoder: flate2::bufread::GzDecoder<R>,
+    finished: bool,
+}
+
+impl<R: BufRead> Read for StrictGzip<R> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        if self.finished || output.is_empty() {
+            return Ok(0);
+        }
+        let count = self.decoder.read(output)?;
+        if count == 0 {
+            if !self.decoder.get_mut().fill_buf()?.is_empty() {
+                return Err(std::io::Error::other(
+                    "trailing supervisor compressed capture data",
+                ));
+            }
+            self.finished = true;
+        }
+        Ok(count)
+    }
+}
+
+/// Called once after the exact plain-text readiness prefix has been written.
+pub(crate) fn write_capture_magic(output: &mut impl Write) -> std::io::Result<()> {
+    output.write_all(CAPTURE_MAGIC)
+}
+
+#[cfg(test)]
+pub(crate) fn compressed_fixture(bytes: &[u8], prefix_bytes: usize) -> Vec<u8> {
+    assert!(bytes.len() >= prefix_bytes);
+    let mut result = bytes[..prefix_bytes].to_vec();
+    write_capture_magic(&mut result).unwrap();
+    let mut encoder = flate2::write::GzEncoder::new(result, flate2::Compression::fast());
+    encoder.write_all(&bytes[prefix_bytes..]).unwrap();
+    encoder.finish().unwrap()
+}
 
 type Fingerprint = (u64, [u8; 32]);
 

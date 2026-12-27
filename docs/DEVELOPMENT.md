@@ -62,6 +62,12 @@ ASB checks the combined four-stream budget before optional attachment and
 reserves each stream. Exhaustion retains partial capture and makes the
 observer unavailable; it does not silently drop events. Replay disk estimates
 include this budget per attempt when the snapshot and marker opt-ins are set.
+Supervisor stdout keeps its initial readiness prefix directly readable and
+stores the remaining private stream as gzip. Its quota still applies to the
+original decoded bytes, and the same disk reservation is made before capture;
+compression does not increase admitted event volume or lower disk estimates.
+The decoder requires a complete single gzip stream and rejects trailing data.
+Stderr and ordinary agent-tree captures are not compressed by this path.
 The separate disk handoff is capped at 2 GiB and reserves half its remaining
 payload for the second collector. A raw capture can still have an unavailable
 temporal summary if its section exceeds that limit or processing times out.
