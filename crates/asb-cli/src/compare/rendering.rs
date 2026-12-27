@@ -2324,14 +2324,24 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
     let boundary = document.get("boundary")?.as_u64()?;
     let overlapping = document.get("overlapping_windows")?.as_u64()?;
     let invalid = document.get("invalid_clock_or_interval")?.as_u64()?;
+    let incomplete_uncertain = document
+        .get("incomplete_session_uncertain")
+        .map(Value::as_u64)
+        .unwrap_or(Some(0))?;
+    if document["incomplete_sessions"] == true
+        && document.get("incomplete_session_uncertain").is_none()
+    {
+        return None;
+    }
     let turns = document.get("by_session_turn")?.as_array()?;
-    if turns.len() > 4096 {
+    if turns.len() > 4096 || (document["incomplete_sessions"] == true && !turns.is_empty()) {
         return None;
     }
     let mut total = outside
         .checked_add(boundary)?
         .checked_add(overlapping)?
-        .checked_add(invalid)?;
+        .checked_add(invalid)?
+        .checked_add(incomplete_uncertain)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut rows = String::new();
     for turn in turns {
@@ -2351,7 +2361,7 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
     }
     let quality = session_temporal_quality(document.get("capture_quality"), collector);
     let incomplete_sessions = if document["incomplete_sessions"] == true {
-        "<p>Some observed sessions are incomplete; their active turns are not in the session windows.</p>"
+        "<p>Some observed sessions are incomplete; their active turns are not in the session windows. Otherwise unique matches remain uncertain because an active turn may overlap.</p>"
     } else {
         ""
     };
@@ -2362,8 +2372,27 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
         }),
     };
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p>{quality}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{callbacks}"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{callbacks}"
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn incomplete_sessions_never_render_unique_session_claims() {
+    let mut document = serde_json::json!({"schema_version":1,"collector":"landlock",
+        "status":"temporal-observation","incomplete_sessions":true,
+        "observed":1,"outside_observed_windows":0,"boundary":0,"overlapping_windows":0,
+        "invalid_clock_or_interval":0,"incomplete_session_uncertain":1,"by_session_turn":[]});
+    let html = session_temporal_summary(&document, "landlock").unwrap();
+    assert!(html.contains("incomplete-session uncertainty: 1"));
+    document["incomplete_session_uncertain"] = 0.into();
+    document["by_session_turn"] = serde_json::json!([{"session":1,"turn":1,"events":1}]);
+    assert!(session_temporal_summary(&document, "landlock").is_none());
+    document
+        .as_object_mut()
+        .unwrap()
+        .remove("incomplete_session_uncertain");
+    assert!(session_temporal_summary(&document, "landlock").is_none());
 }
 
 fn render_callback_candidates(value: &Value) -> Option<String> {

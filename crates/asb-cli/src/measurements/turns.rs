@@ -5931,7 +5931,39 @@ mod tests {
             serde_json::json!([{"session":2,"turn":1,"events":1}])
         );
         graph.sessions[1].completed = false;
-        assert!(super::super::turn_attribution::SessionCounter::new(&root, &graph).is_err());
+        let mut counter =
+            super::super::turn_attribution::SessionCounter::new(&root, &graph).unwrap();
+        counter.observe(Some(32), Some(33));
+        let output = counter.document("landlock");
+        assert_eq!(output["incomplete_session_uncertain"], 1);
+        assert_eq!(output["by_session_turn"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn security_session_counter_keeps_parent_matches_uncertain_for_active_child() {
+        let root = boundaries();
+        let mut graph = SessionTimeline::pi_root(&root);
+        graph.source = OPENCODE_OPERATION_SOURCE.into();
+        graph.sessions.push(ObservedSession {
+            id: 2,
+            parent: Some(1),
+            completed: false,
+            turns: vec![],
+        });
+        let mut counter =
+            super::super::turn_attribution::SessionCounter::new(&root, &graph).unwrap();
+        // The child's active turn has no retained end, so the first interval
+        // might overlap it even though it fits one completed parent turn.
+        counter.observe(Some(11), Some(12));
+        counter.observe(Some(1), Some(2));
+        counter.observe(None, Some(12));
+        let output = counter.document("landlock");
+        assert_eq!(output["incomplete_sessions"], true);
+        assert_eq!(output["observed"], 3);
+        assert_eq!(output["by_session_turn"], serde_json::json!([]));
+        assert_eq!(output["incomplete_session_uncertain"], 1);
+        assert_eq!(output["outside_observed_windows"], 1);
+        assert_eq!(output["invalid_clock_or_interval"], 1);
     }
 
     #[test]

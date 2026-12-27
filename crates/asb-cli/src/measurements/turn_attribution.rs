@@ -544,6 +544,7 @@ pub(crate) struct SessionCounter {
     boundary: u64,
     ambiguous: u64,
     invalid: u64,
+    incomplete_session_uncertain: u64,
     incomplete_sessions: bool,
 }
 
@@ -571,6 +572,7 @@ impl SessionCounter {
             boundary: 0,
             ambiguous: 0,
             invalid: 0,
+            incomplete_session_uncertain: 0,
             incomplete_sessions: sessions.incomplete_sessions(),
         })
     }
@@ -582,6 +584,9 @@ impl SessionCounter {
             return;
         };
         match self.windows.classify(Interval { start, end }) {
+            Association::Associated(_) if self.incomplete_sessions => {
+                self.incomplete_session_uncertain += 1
+            }
             Association::Associated(turn) => *self.counts.entry(turn).or_default() += 1,
             Association::Unattributed(Unattributed::NoWindow) => self.outside += 1,
             Association::Unattributed(Unattributed::Boundary) => self.boundary += 1,
@@ -604,6 +609,7 @@ impl SessionCounter {
             "observed":self.observed,"by_session_turn":counts,
             "outside_observed_windows":self.outside,"boundary":self.boundary,
             "overlapping_windows":self.ambiguous,"invalid_clock_or_interval":self.invalid,
+            "incomplete_session_uncertain":self.incomplete_session_uncertain,
         })
     }
 }
