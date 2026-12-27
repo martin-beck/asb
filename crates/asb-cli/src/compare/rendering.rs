@@ -2455,47 +2455,18 @@ fn render_streamed_apply_observation(value: &Value) -> String {
         let observed = value.get("observed")?.as_u64()?;
         let assigned = value.get("assigned")?.as_array()?;
         let unmatched = value.get("unmatched")?.as_object()?;
-        if assigned.len() > 16_384
-            || unmatched.len() > 5
-            || (!assigned.is_empty() && value["marker_quality"] != "unqualified-live-attach")
-        {
-            return None;
-        }
-        let mut total = 0u64;
-        let mut seen = std::collections::BTreeSet::new();
         let mut rows = String::new();
         for item in assigned {
             let turn = item.get("turn")?.as_u64()?;
             let hook = item.get("hook")?.as_u64()?;
             let count = item.get("count")?.as_u64()?;
-            if turn == 0
-                || count == 0
-                || hook > crate::measurements::MAX_SUPERVISOR_HOOK_KIND as u64
-                || !seen.insert((turn, hook))
-            {
-                return None;
-            }
-            total = total.checked_add(count)?;
             rows.push_str(&format!(
                 "<tr><td>{turn}</td><td>{hook}</td><td>{count}</td></tr>"
             ));
         }
         let mut unassigned = 0u64;
-        for (reason, count) in unmatched {
-            if !matches!(
-                reason.as_str(),
-                "marker-unavailable-or-loss"
-                    | "unbound-or-failed-apply"
-                    | "boundary"
-                    | "overlapping-apply-windows"
-                    | "outside-observed-apply"
-            ) {
-                return None;
-            }
+        for count in unmatched.values() {
             unassigned = unassigned.checked_add(count.as_u64()?)?;
-        }
-        if total.checked_add(unassigned)? != observed {
-            return None;
         }
         Some(format!(
             "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"

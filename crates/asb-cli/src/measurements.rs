@@ -7199,7 +7199,7 @@ mod tests {
             start_time_ticks: 100,
         };
         let attempt = "asb-00000000000000010000000000000002";
-        let collector = serde_json::json!({"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach","hook_totals":{"observed":1}});
+        let collector = serde_json::json!({"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach","hook_totals":{"observed":1,"counts":[{"hook_id":7,"count":1}]}});
         session.supervisor_observation = Some(
             serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified",
             "target":target,"settlement_status":"settled-unqualified","controller_attempt":attempt,

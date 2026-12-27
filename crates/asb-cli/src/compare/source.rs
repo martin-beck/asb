@@ -2828,6 +2828,36 @@ pub(super) fn attach_supervisor_run_observation(
                     Some("unqualified-live-attach" | "unavailable-recorded-loss")
                 )
                 && crate::measurements::supervisor_observation::valid_streamed_partition(join);
+            // Version 3 carries bounded, independently validated per-hook totals.
+            // Earlier receipts lack that summary, so do not qualify their streamed joins.
+            let totals = &receipt["hook_totals"];
+            let totals_valid = observation["schema_version"] == 3
+                && crate::measurements::valid_supervisor_hook_counts(totals)
+                && totals["observed"] == join["observed"]
+                && {
+                    let limits: BTreeMap<u64, u64> = totals["counts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| Some((row["hook_id"].as_u64()?, row["count"].as_u64()?)))
+                        .collect();
+                    let mut assigned = BTreeMap::<u64, u64>::new();
+                    join["assigned"].as_array().is_some_and(|rows| {
+                        rows.iter().all(|row| {
+                            let (Some(hook), Some(count)) =
+                                (row["hook"].as_u64(), row["count"].as_u64())
+                            else {
+                                return false;
+                            };
+                            let total = assigned.entry(hook).or_default();
+                            let Some(next) = total.checked_add(count) else {
+                                return false;
+                            };
+                            *total = next;
+                            limits.get(&hook).is_some_and(|limit| next <= *limit)
+                        })
+                    })
+                };
             let rows_valid = assigned.is_some_and(|rows| {
                 rows.len() <= 16_384
                     && rows.iter().all(|row| {
@@ -2836,7 +2866,12 @@ pub(super) fn attach_supervisor_run_observation(
                             .is_some_and(|turn| valid_turns.contains(&turn))
                     })
             });
-            if !current_attempt || !collector_valid || !rows_valid || !identity_valid {
+            if !current_attempt
+                || !collector_valid
+                || !totals_valid
+                || !rows_valid
+                || !identity_valid
+            {
                 value["replay_apply_observation"] = serde_json::json!({"status":"unavailable","reason":"current replay identity or turn binding unavailable"});
             }
         }
@@ -3685,8 +3720,8 @@ mod landlock_qualification_tests {
         let run = serde_json::json!({"native_replay_consumed":true,"replay_selection":{"tools":"native-snapshot"},
             "task":{"attempt_id":attempt},"supervisor_observation":{"schema_version":3,"scope":"live-attach-unqualified",
                 "target":{"pid":42,"start_time_ticks":100},"controller_attempt":attempt,"settlement_status":"settled-unqualified",
-                "collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"},
-                    "landlock":{"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}}}});
+                "collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach","hook_totals":{"observed":1,"counts":[{"hook_id":7,"count":1}]}},
+                    "landlock":{"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach","hook_totals":{"observed":1,"counts":[{"hook_id":7,"count":1}]}}}}});
         let join = serde_json::json!({"status":"partial","marker_quality":"unqualified-live-attach",
             "observed":1,"unmatched":{},"assigned":[{"turn":1,"hook":7,"count":1}]});
         let initial = BTreeMap::from([
@@ -3728,6 +3763,19 @@ mod landlock_qualification_tests {
                 ("quality", serde_json::json!("not-recorded")),
                 ("quality", serde_json::json!("unavailable-recorded-loss")),
                 ("hook_quality", serde_json::json!(null)),
+                ("hook_totals", serde_json::json!(null)),
+                (
+                    "hook_totals",
+                    serde_json::json!({"observed":2,"counts":[{"hook_id":7,"count":2}]}),
+                ),
+                (
+                    "hook_totals",
+                    serde_json::json!({"observed":1,"counts":[{"hook_id":8,"count":1}]}),
+                ),
+                (
+                    "hook_totals",
+                    serde_json::json!({"observed":1,"counts":[{"hook_id":7,"count":2}]}),
+                ),
             ] {
                 let mut altered = run.clone();
                 altered["supervisor_observation"]["collectors"][collector][field] = invalid;
@@ -3743,6 +3791,7 @@ mod landlock_qualification_tests {
                 serde_json::json!({"status":"partial","marker_quality":"not-recorded","observed":1,"assigned":[{"turn":1,"hook":7,"count":1}],"unmatched":{}}),
                 serde_json::json!({"status":"partial","marker_quality":"unqualified-live-attach","observed":2,"assigned":[{"turn":1,"hook":7,"count":1}],"unmatched":{}}),
                 serde_json::json!({"status":"partial","marker_quality":"unqualified-live-attach","observed":1,"assigned":[{"turn":1,"hook":7,"count":1}],"unmatched":{"outside-observed-apply":1}}),
+                serde_json::json!({"status":"partial","marker_quality":"unqualified-live-attach","observed":1,"assigned":[{"turn":1,"hook":8,"count":1}],"unmatched":{}}),
             ] {
                 let mut documents = initial.clone();
                 documents.get_mut(&name).unwrap()["replay_apply_observation"] = invalid;
@@ -3752,6 +3801,13 @@ mod landlock_qualification_tests {
                     "unavailable"
                 );
             }
+            let mut documents = initial.clone();
+            documents.get_mut(&name).unwrap()["replay_apply_observation"] = serde_json::json!({"status":"partial","marker_quality":"unqualified-live-attach","observed":1,"assigned":[{"turn":1,"hook":7,"count":2}],"unmatched":{}});
+            attach_supervisor_run_observation(&run, &mut documents);
+            assert_eq!(
+                documents[&name]["replay_apply_observation"]["status"],
+                "unavailable"
+            );
         }
         for invalid in [
             serde_json::json!(null),
