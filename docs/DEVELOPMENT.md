@@ -81,9 +81,12 @@ Stored quota exhaustion fails capture even when decoded bytes remain below the
 capture quota; gzip compression cannot guarantee a particular size reduction.
 The decoder requires a complete single gzip stream and rejects trailing data.
 Stderr and ordinary agent-tree captures are not compressed by this path.
-The separate disk handoff is capped at 2 GiB and reserves half its remaining
-payload for the second collector. A raw capture can still have an unavailable
-temporal summary if its section exceeds that limit or processing times out.
+The separate disk handoff defaults to 2 GiB; `ASB_SUPERVISOR_SPOOL_MIB` can
+set a bounded 1 to 16384 MiB reservation, included in disk admission and
+estimates. Half its remaining payload is reserved for the second collector.
+Supervisor processing has a bounded deadline based on decoded capture quotas
+(five to thirty minutes). A raw capture can still have an unavailable temporal
+summary if its section exceeds that limit or processing times out.
 Increasing capture limits alone does not establish attribution or completeness.
 
 Snapshot replay accepts an optional controller-supplied synchronous kernel

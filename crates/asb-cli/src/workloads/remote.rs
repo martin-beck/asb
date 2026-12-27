@@ -40,7 +40,10 @@ const PROGRESS_POLL: Duration = Duration::from_millis(250);
 const PROGRESS_TRANSCRIPT_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_PRIVATE_REPLAY_INPUT: u64 = 64 * 1024 * 1024;
 #[cfg(target_os = "linux")]
-const SUPERVISOR_SETTLEMENT_BUDGET: Duration = Duration::from_secs(360);
+fn supervisor_settlement_budget() -> Duration {
+    crate::measurements::supervisor_stream::processing_budget()
+        .saturating_add(Duration::from_secs(60))
+}
 
 #[cfg(target_os = "linux")]
 struct SupervisorCollector {
@@ -325,7 +328,7 @@ impl SupervisorCollector {
                     poll_deadline,
                 ) && crate::measurements::marker_descriptor::validate_disk_stream(
                     fd.as_fd(),
-                    crate::measurements::supervisor_stream::MAX_DISK_BYTES as i64,
+                    crate::measurements::supervisor_stream::MAX_SPOOL_BYTES as i64,
                 )
                 .is_ok()
                 {
@@ -365,7 +368,7 @@ impl SupervisorCollector {
                             Instant::now() + Duration::from_millis(1),
                         ) && crate::measurements::marker_descriptor::validate_disk_stream(
                             fd.as_fd(),
-                            crate::measurements::supervisor_stream::MAX_DISK_BYTES as i64,
+                            crate::measurements::supervisor_stream::MAX_SPOOL_BYTES as i64,
                         )
                         .is_ok()
                         {
@@ -2556,7 +2559,9 @@ impl Session {
                         return Err("isolated execution omitted shared launch readiness".into());
                     }
                     #[cfg(target_os = "linux")]
-                    self.settle_supervisor_collector(Instant::now() + SUPERVISOR_SETTLEMENT_BUDGET);
+                    self.settle_supervisor_collector(
+                        Instant::now() + supervisor_settlement_budget(),
+                    );
                     let mut result = self.completed_execution(context, &event)?;
                     result.collector_errors.extend(collector_errors);
                     result.output_error = output_error;
@@ -2869,7 +2874,7 @@ impl Session {
         }
         #[cfg(target_os = "linux")]
         if result.is_ok() {
-            self.settle_supervisor_collector(Instant::now() + SUPERVISOR_SETTLEMENT_BUDGET);
+            self.settle_supervisor_collector(Instant::now() + supervisor_settlement_budget());
         }
         #[cfg(target_os = "linux")]
         if self.supervisor_observation.is_none()

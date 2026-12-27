@@ -125,8 +125,10 @@ pub(super) fn supervisor_entry(args: &[OsString]) -> ExitCode {
             // The marker socket carries an explicit stop byte; the legacy pipe
             // still stops on EOF. Either wakes this watcher exactly once.
             let _ = std::io::stdin().read(&mut [0u8; 1]);
-            let _ = watcher_deadline
-                .set(std::time::Instant::now() + std::time::Duration::from_secs(300));
+            let _ = watcher_deadline.set(
+                std::time::Instant::now()
+                    + crate::measurements::supervisor_stream::processing_budget(),
+            );
             watcher.store(true, Ordering::Release);
         });
         attach(
@@ -2831,7 +2833,7 @@ fn attach_selected(
                     .and_then(|stream| {
                         crate::measurements::marker_descriptor::validate_disk_stream(
                             stream.as_fd(),
-                            crate::measurements::supervisor_stream::MAX_DISK_BYTES as i64,
+                            crate::measurements::supervisor_stream::MAX_SPOOL_BYTES as i64,
                         )
                         .and_then(|()| {
                             crate::measurements::marker_descriptor::send_with_check(

@@ -1489,7 +1489,7 @@ impl SupervisorProjection {
         supervisor_stream::project_bounded(deadline, move || {
             marker_descriptor::disk_section_stream_until(
                 &directory,
-                supervisor_stream::MAX_DISK_BYTES,
+                supervisor_stream::spool_limit()?,
                 deadline,
                 |output| self.timed_stream(target, output),
             )
@@ -3537,7 +3537,7 @@ impl Session {
     pub(crate) fn supervisor_stream_budget(&self) -> Duration {
         // Captures are frozen in a bounded worker, so their size is not yet
         // known without potentially blocking filesystem I/O here.
-        Duration::from_secs(300)
+        supervisor_stream::processing_budget()
     }
 
     /// Evidence must not be consumed while any producer's custody is unresolved.
