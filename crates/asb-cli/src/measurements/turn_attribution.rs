@@ -17,6 +17,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_WINDOWS: usize = 4096;
+const MAX_PROCESS_GENERATIONS: usize = 256;
+const MAX_PROCESS_TURN_ASSOCIATIONS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Attempt(pub(crate) [u8; 16]);
@@ -41,6 +43,30 @@ impl Task {
             && self.task_start_boottime_ns != 0
             && (self.tgid != self.tid
                 || self.leader_start_boottime_ns == self.task_start_boottime_ns)
+    }
+
+    pub(crate) fn from_actor(actor: &serde_json::Value) -> Option<Self> {
+        Self::from_parts(
+            u32::try_from(actor.get("pid")?.as_u64()?).ok()?,
+            u32::try_from(actor.get("tid")?.as_u64()?).ok()?,
+            actor.get("process_start_boottime_ns")?.as_u64()?,
+            actor.get("start_boottime_ns")?.as_u64()?,
+        )
+    }
+
+    pub(crate) fn from_parts(
+        tgid: u32,
+        tid: u32,
+        leader_start_boottime_ns: u64,
+        task_start_boottime_ns: u64,
+    ) -> Option<Self> {
+        let task = Self {
+            tgid,
+            tid,
+            leader_start_boottime_ns,
+            task_start_boottime_ns,
+        };
+        task.valid().then_some(task)
     }
 }
 
@@ -547,6 +573,114 @@ pub(crate) struct SessionCounter {
     invalid: u64,
     incomplete_session_uncertain: u64,
     incomplete_sessions: bool,
+    process: ProcessObservations,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ProcessGeneration {
+    pid: u32,
+    start_boottime_ns: u64,
+}
+
+#[derive(Default)]
+struct ProcessCounts {
+    observed: u64,
+    outside: u64,
+    other: u64,
+    turns: BTreeMap<TurnId, u64>,
+    root_witness: bool,
+}
+
+#[derive(Default)]
+struct ProcessObservations {
+    generations: BTreeMap<ProcessGeneration, ProcessCounts>,
+    associations: usize,
+    unknown_identity: u64,
+    unretained: u64,
+    root_pid_generations: std::collections::BTreeSet<u64>,
+}
+
+impl ProcessObservations {
+    fn observe(
+        &mut self,
+        task: Option<Task>,
+        root: Option<super::ProcessIdentity>,
+        hz: Option<u64>,
+        association: Association<TurnId>,
+    ) {
+        let Some(task) = task.filter(|task| task.valid()) else {
+            self.unknown_identity += 1;
+            return;
+        };
+        let key = ProcessGeneration {
+            pid: task.tgid,
+            start_boottime_ns: task.leader_start_boottime_ns,
+        };
+        if root.is_some_and(|root| root.pid == task.tgid) && self.root_pid_generations.len() < 2 {
+            self.root_pid_generations
+                .insert(task.leader_start_boottime_ns);
+        }
+        if !self.generations.contains_key(&key) && self.generations.len() >= MAX_PROCESS_GENERATIONS
+        {
+            self.unretained += 1;
+            return;
+        }
+        let entry = self.generations.entry(key).or_default();
+        entry.observed += 1;
+        if task.tid == task.tgid
+            && root.is_some_and(|root| root.pid == task.tgid)
+            && let (Some(root), Some(hz)) = (root, hz.filter(|hz| *hz != 0))
+            && u128::from(task.leader_start_boottime_ns) * u128::from(hz) / 1_000_000_000
+                == u128::from(root.start_time_ticks)
+        {
+            entry.root_witness = true;
+        }
+        match association {
+            Association::Associated(turn) => {
+                if !entry.turns.contains_key(&turn)
+                    && self.associations == MAX_PROCESS_TURN_ASSOCIATIONS
+                {
+                    entry.other += 1;
+                } else {
+                    if !entry.turns.contains_key(&turn) {
+                        self.associations += 1;
+                    }
+                    *entry.turns.entry(turn).or_default() += 1;
+                }
+            }
+            Association::Unattributed(Unattributed::NoWindow) => entry.outside += 1,
+            _ => entry.other += 1,
+        }
+    }
+
+    fn document(&self) -> serde_json::Value {
+        let root_count = self
+            .generations
+            .values()
+            .filter(|entry| entry.root_witness)
+            .count();
+        let rows: Vec<_> = self
+            .generations
+            .iter()
+            .map(|(key, entry)| {
+                let turns: Vec<_> = entry.turns.iter().map(|(id, count)|
+                serde_json::json!({"session":id.session,"turn":id.turn,"events":count})).collect();
+                serde_json::json!({"pid":key.pid,"process_start_boottime_ns":key.start_boottime_ns,
+                "role":if entry.root_witness && root_count == 1 && self.root_pid_generations.len() == 1 && self.unretained == 0 && self.unknown_identity == 0 {
+                    "capture-root-tick-match"
+                } else { "unknown" },
+                "events":entry.observed,"outside_observed_windows":entry.outside,
+                "other_or_unretained":entry.other,"by_session_turn":turns})
+            })
+            .collect();
+        serde_json::json!({"schema_version":1,"status":"observed-partial",
+            "scope":"same captured process generation; tick-matched root is not an authenticated or causal identity",
+            "capture_and_ancestry":"unqualified","causal_ownership":"unknown",
+            "limits":{"generations":MAX_PROCESS_GENERATIONS,"turn_associations":MAX_PROCESS_TURN_ASSOCIATIONS},
+            "unknown_identity":self.unknown_identity,"unretained_generation_events":self.unretained,
+            "root_identity_ambiguous":root_count != 1 || self.root_pid_generations.len() != 1 || self.unretained != 0 || self.unknown_identity != 0,
+            "generations":rows})
+    }
 }
 
 impl SessionCounter {
@@ -576,6 +710,7 @@ impl SessionCounter {
             invalid: 0,
             incomplete_session_uncertain: 0,
             incomplete_sessions: sessions.incomplete_sessions(),
+            process: ProcessObservations::default(),
         })
     }
 
@@ -584,12 +719,41 @@ impl SessionCounter {
     }
 
     pub(crate) fn observe_hook(&mut self, start: Option<u64>, end: Option<u64>, hook: Option<u16>) {
+        self.observe_process(start, end, hook, None, None, None);
+    }
+
+    pub(crate) fn observe_process(
+        &mut self,
+        start: Option<u64>,
+        end: Option<u64>,
+        hook: Option<u16>,
+        task: Option<Task>,
+        root: Option<super::ProcessIdentity>,
+        hz: Option<u64>,
+    ) {
         self.observed += 1;
         let Some((start, end)) = start.zip(end).filter(|(start, end)| start < end) else {
             self.invalid += 1;
+            self.process.observe(
+                task,
+                root,
+                hz,
+                Association::Unattributed(Unattributed::InvalidInterval),
+            );
             return;
         };
-        match self.windows.classify(Interval { start, end }) {
+        let association = self.windows.classify(Interval { start, end });
+        self.process.observe(
+            task,
+            root,
+            hz,
+            if self.incomplete_sessions && matches!(association, Association::Associated(_)) {
+                Association::Unattributed(Unattributed::OverlappingWindows)
+            } else {
+                association
+            },
+        );
+        match association {
             Association::Associated(_) if self.incomplete_sessions => {
                 self.incomplete_session_uncertain += 1
             }
@@ -626,6 +790,16 @@ impl SessionCounter {
             "incomplete_session_uncertain":self.incomplete_session_uncertain,
         })
     }
+
+    pub(crate) fn process_document(&self) -> serde_json::Value {
+        let process = self.process.document();
+        if serde_json::to_vec(&process).is_ok_and(|bytes| bytes.len() <= 128 * 1024) {
+            process
+        } else {
+            serde_json::json!({"schema_version":1,"status":"unavailable",
+                "reason":"process summary size limit exceeded"})
+        }
+    }
 }
 
 #[cfg(test)]
@@ -650,6 +824,179 @@ fn classify_windows<T: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_generation_observations_keep_reuse_unknown_and_bound_coverage() {
+        let root = super::super::ProcessIdentity {
+            pid: 7,
+            start_time_ticks: 100,
+        };
+        let task = Task::from_parts(7, 7, 1_000_000_000, 1_000_000_000).unwrap();
+        let child = Task::from_parts(8, 8, 1_100_000_000, 1_100_000_000).unwrap();
+        let turn = TurnId {
+            session: 1,
+            turn: 1,
+        };
+        let mut counts = ProcessObservations::default();
+        counts.observe(
+            Some(task),
+            Some(root),
+            Some(100),
+            Association::Associated(turn),
+        );
+        counts.observe(
+            Some(task),
+            Some(root),
+            Some(100),
+            Association::Unattributed(Unattributed::NoWindow),
+        );
+        counts.observe(
+            Some(child),
+            Some(root),
+            Some(100),
+            Association::Associated(turn),
+        );
+        let doc = counts.document();
+        assert_eq!(doc["unknown_identity"], 0);
+        assert_eq!(doc["generations"][0]["role"], "capture-root-tick-match");
+        assert_eq!(doc["generations"][0]["outside_observed_windows"], 1);
+        assert_eq!(doc["generations"][0]["by_session_turn"][0]["events"], 1);
+        assert_eq!(doc["generations"][1]["role"], "unknown");
+        assert_eq!(doc["causal_ownership"], "unknown");
+
+        counts.observe(
+            None,
+            Some(root),
+            Some(100),
+            Association::Unattributed(Unattributed::NoWindow),
+        );
+        assert_eq!(counts.document()["generations"][0]["role"], "unknown");
+
+        let same_tick_reuse = Task::from_parts(7, 7, 1_000_000_001, 1_000_000_001).unwrap();
+        counts.observe(
+            Some(same_tick_reuse),
+            Some(root),
+            Some(100),
+            Association::Associated(turn),
+        );
+        let doc = counts.document();
+        assert_eq!(doc["root_identity_ambiguous"], true);
+        assert!(
+            doc["generations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["role"] == "unknown")
+        );
+
+        for i in 0..MAX_PROCESS_GENERATIONS {
+            let task = Task::from_parts(
+                1000 + i as u32,
+                1000 + i as u32,
+                10 + i as u64,
+                10 + i as u64,
+            )
+            .unwrap();
+            counts.observe(Some(task), None, None, Association::Associated(turn));
+        }
+        let doc = counts.document();
+        assert_eq!(
+            doc["generations"].as_array().unwrap().len(),
+            MAX_PROCESS_GENERATIONS
+        );
+        assert_eq!(doc["unretained_generation_events"], 3);
+    }
+
+    #[test]
+    fn process_root_generation_is_unknown_when_only_thread_has_different_generation() {
+        let root = super::super::ProcessIdentity {
+            pid: 7,
+            start_time_ticks: 100,
+        };
+        let leader = Task::from_parts(7, 7, 1_000_000_000, 1_000_000_000).unwrap();
+        let other_thread = Task::from_parts(7, 8, 1_000_000_001, 1_200_000_000).unwrap();
+        let mut counts = ProcessObservations::default();
+        for task in [leader, other_thread] {
+            counts.observe(
+                Some(task),
+                Some(root),
+                Some(100),
+                Association::Unattributed(Unattributed::NoWindow),
+            );
+        }
+        let document = counts.document();
+        assert_eq!(document["root_identity_ambiguous"], true);
+        assert!(
+            document["generations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["role"] == "unknown")
+        );
+    }
+
+    #[test]
+    fn process_task_identity_requires_both_consistent_generations() {
+        for value in [
+            serde_json::json!({"pid":1,"tid":1,"start_boottime_ns":1}),
+            serde_json::json!({"pid":1,"tid":1,"start_boottime_ns":1,"process_start_boottime_ns":2}),
+            serde_json::json!({"pid":0,"tid":1,"start_boottime_ns":1,"process_start_boottime_ns":2}),
+        ] {
+            assert!(Task::from_actor(&value).is_none());
+        }
+    }
+
+    #[test]
+    fn process_observation_bounds_turn_associations_without_dropping_counts() {
+        let task = Task::from_parts(7, 7, 1, 1).unwrap();
+        let mut counts = ProcessObservations::default();
+        for index in 1..=MAX_PROCESS_TURN_ASSOCIATIONS + 1 {
+            counts.observe(
+                Some(task),
+                None,
+                None,
+                Association::Associated(TurnId {
+                    session: 1,
+                    turn: index as u64,
+                }),
+            );
+        }
+        let row = &counts.document()["generations"][0];
+        assert_eq!(
+            row["by_session_turn"].as_array().unwrap().len(),
+            MAX_PROCESS_TURN_ASSOCIATIONS
+        );
+        assert_eq!(row["other_or_unretained"], 1);
+        assert_eq!(row["events"], MAX_PROCESS_TURN_ASSOCIATIONS + 1);
+    }
+
+    #[test]
+    fn process_session_counter_does_not_assign_incomplete_or_boundary_events() {
+        let boundaries: super::super::turns::Boundaries =
+            serde_json::from_value(serde_json::json!({
+                "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+                "completed":true,"turn_end_events":1,"total_turns":1,
+                "turns":[{"index":1,"start_ns":10,"end_ns":20}]
+            }))
+            .unwrap();
+        let sessions = super::super::turns::SessionTimeline::pi_root(&boundaries);
+        let mut counter = SessionCounter::new(&boundaries, &sessions).unwrap();
+        let task = Task::from_parts(7, 7, 1, 1).unwrap();
+        counter.observe_process(Some(11), Some(12), None, Some(task), None, None);
+        counter.observe_process(Some(20), Some(21), None, Some(task), None, None);
+        counter.observe_process(Some(22), Some(23), None, Some(task), None, None);
+        counter.observe_process(None, None, None, None, None, None);
+        let document = counter.document("apparmor");
+        assert_eq!(document["observed"], 4);
+        assert_eq!(document["boundary"], 1);
+        assert_eq!(document["outside_observed_windows"], 1);
+        assert_eq!(document["invalid_clock_or_interval"], 1);
+        let process = counter.process_document();
+        assert_eq!(process["generations"][0]["by_session_turn"][0]["events"], 1);
+        assert_eq!(process["generations"][0]["outside_observed_windows"], 1);
+        assert_eq!(process["generations"][0]["other_or_unretained"], 1);
+        assert_eq!(process["unknown_identity"], 1);
+    }
 
     fn random(seed: &mut u64) -> u64 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
