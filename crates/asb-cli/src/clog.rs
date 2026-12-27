@@ -873,16 +873,14 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
                                     "  Use `clog setup` with the same project and collector options, then add `--apply --yes` after reviewing the plan."
                                 );
                             }
+                        } else if setup {
+                            println!(
+                                "  Project path is not UTF-8; rerun the same `clog setup` command with `--apply --yes`, preserving all original options including any `--project-dir` and `--collector` arguments."
+                            );
                         } else {
-                            if setup {
-                                println!(
-                                    "  Project path is not UTF-8; rerun the same `clog setup` command with `--apply --yes`, preserving all original options including any `--project-dir` and `--collector` arguments."
-                                );
-                            } else {
-                                println!(
-                                    "  Project path is not UTF-8; use `clog setup` with the same `--project-dir` and `--collector` selections, then add `--apply --yes` after reviewing the plan. Do not pass check-only options such as `--probe-output`."
-                                );
-                            }
+                            println!(
+                                "  Project path is not UTF-8; use `clog setup` with the same `--project-dir` and `--collector` selections, then add `--apply --yes` after reviewing the plan. Do not pass check-only options such as `--probe-output`."
+                            );
                         }
                     } else {
                         println!(
