@@ -2560,13 +2560,18 @@ mod tests {
             boundaries.to_string(),
         )
         .unwrap();
-        std::fs::write(measurements.join("agent-sessions.json"), json!({
+        let timeline = json!({
             "schema_version":1,"source":"opencode-step-finish-v1","clock":"CLOCK_MONOTONIC",
             "clock_domain":"a".repeat(64),"publication":"current","sessions":[
                 {"id":1,"parent":null,"completed":true,"turns":boundaries["turns"]},
                 {"id":2,"parent":1,"completed":true,"turns":[{"index":1,"start_ns":20,"end_ns":40}]}
             ]
-        }).to_string()).unwrap();
+        });
+        std::fs::write(
+            measurements.join("agent-sessions.json"),
+            timeline.to_string(),
+        )
+        .unwrap();
         let summary_path = measurements.join("landlock-session-temporal.json");
         let mut summary = json!({"schema_version":1,"collector":"landlock",
             "status":"temporal-observation","publication":"current","observed":2,
@@ -2588,6 +2593,55 @@ mod tests {
                 assert!(!html.contains(&format!("<td>{session}</td><td>{turn}</td><td>2</td>")));
             }
         }
+        summary["by_session_turn"][0]["session"] = json!(2);
+        std::fs::write(&summary_path, summary.to_string()).unwrap();
+        for (field, invalid) in [
+            ("schema_version", json!(2)),
+            ("clock", json!("CLOCK_REALTIME")),
+            ("clock_domain", json!("invalid")),
+            ("completed", json!(false)),
+            ("turn_end_events", json!(2)),
+            ("total_turns", json!(2)),
+        ] {
+            let mut invalid_boundaries = boundaries.clone();
+            invalid_boundaries[field] = invalid.clone();
+            let mut matching_timeline = timeline.clone();
+            match field {
+                "clock" | "clock_domain" => matching_timeline[field] = invalid,
+                "completed" => matching_timeline["sessions"][0]["completed"] = invalid,
+                _ => {}
+            }
+            std::fs::write(
+                measurements.join("agent-turns.json"),
+                invalid_boundaries.to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                measurements.join("agent-sessions.json"),
+                matching_timeline.to_string(),
+            )
+            .unwrap();
+            super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+            let html = std::fs::read_to_string(&report).unwrap();
+            assert!(
+                html.contains("Landlock observed session timing unavailable"),
+                "accepted invalid {field}"
+            );
+            assert!(!html.contains("<td>2</td><td>1</td><td>2</td>"));
+        }
+        std::fs::write(
+            measurements.join("agent-turns.json"),
+            boundaries.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            measurements.join("agent-sessions.json"),
+            timeline.to_string(),
+        )
+        .unwrap();
+        super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        let html = std::fs::read_to_string(&report).unwrap();
+        assert!(html.contains("<td>2</td><td>1</td><td>2</td>"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

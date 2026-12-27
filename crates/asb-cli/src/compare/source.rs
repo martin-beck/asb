@@ -2260,7 +2260,10 @@ fn validate_session_temporal_publication(
                     serde_json::from_value::<crate::measurements::turns::Boundaries>(value.clone())
                         .ok()
                 })
-                .is_some_and(|boundaries| timeline.temporal_windows(&boundaries).is_ok())
+                .is_some_and(|boundaries| {
+                    boundaries.validate(Some(boundaries.total_turns)).is_ok()
+                        && timeline.temporal_windows(&boundaries).is_ok()
+                })
         });
     for name in ["apparmor-session-temporal", "landlock-session-temporal"] {
         if let Some(value) = documents.get_mut(name)
