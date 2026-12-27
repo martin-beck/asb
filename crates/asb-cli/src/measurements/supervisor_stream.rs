@@ -1319,6 +1319,205 @@ mod tests {
         );
     }
 
+    /// Exercise the actual Landlock adapter decoder and disk transport above
+    /// its legacy 64 MiB limit, followed by both summary passes.
+    #[test]
+    #[ignore = "manual large raw Landlock handoff qualification"]
+    fn large_raw_landlock_handoff_and_summary() {
+        use std::io::{BufWriter, Write};
+
+        fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
+            let mut frame = vec![0u8; 32 + body.len()];
+            frame[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
+            frame[4..6].copy_from_slice(&7u16.to_le_bytes());
+            frame[6..8].copy_from_slice(&kind.to_le_bytes());
+            frame[8..12].copy_from_slice(&((32 + body.len()) as u32).to_le_bytes());
+            frame[16..24].copy_from_slice(&sequence.to_le_bytes());
+            frame[24..32].copy_from_slice(&100u64.to_le_bytes());
+            frame[32..].copy_from_slice(body);
+            frame
+        }
+
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 123,
+        };
+        let directory = crate::fixture_namespace::allocate(
+            &std::env::current_dir().unwrap().join("target"),
+            "landlock-large-handoff-",
+        )
+        .unwrap();
+        let capture = crate::evidence::Capture::create(&directory.join("landlock.raw")).unwrap();
+        let count = std::env::var("ASB_TEST_RAW_LANDLOCK_EVENTS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(525_000);
+        assert!((524_288..=8_000_000).contains(&count));
+        {
+            let mut output = BufWriter::with_capacity(256 * 1024, capture.writer().unwrap());
+            let mut identity = [0u8; 24];
+            identity[0..4].copy_from_slice(&42u32.to_le_bytes());
+            identity[4..8].copy_from_slice(&1u32.to_le_bytes());
+            identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+            identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+            output.write_all(&frame(1, 1, &identity)).unwrap();
+            let mut sequence = 2;
+            for hook in 1..=33u16 {
+                let mut receipt = [0u8; 8];
+                receipt[0..2].copy_from_slice(&hook.to_le_bytes());
+                receipt[2] = 1;
+                output.write_all(&frame(4, sequence, &receipt)).unwrap();
+                sequence += 1;
+            }
+            let mut hook = [0u8; 96];
+            hook[0..2].copy_from_slice(&7u16.to_le_bytes());
+            hook[4..8].copy_from_slice(&42u32.to_le_bytes());
+            hook[8..12].copy_from_slice(&42u32.to_le_bytes());
+            hook[16..24].copy_from_slice(&123u64.to_le_bytes());
+            hook[24..32].copy_from_slice(&11u64.to_le_bytes());
+            hook[32..40].copy_from_slice(&12u64.to_le_bytes());
+            hook[80..88].copy_from_slice(&1_230_000_000u64.to_le_bytes());
+            hook[88..96].copy_from_slice(&1_230_000_000u64.to_le_bytes());
+            let mut event = frame(2, sequence, &hook);
+            for _ in 0..count {
+                event[16..24].copy_from_slice(&sequence.to_le_bytes());
+                output.write_all(&event).unwrap();
+                sequence += 1;
+            }
+            let mut final_body = [0u8; 56];
+            final_body[48] = 1;
+            output.write_all(&frame(3, sequence, &final_body)).unwrap();
+            output.flush().unwrap();
+        }
+        let raw_bytes = std::fs::metadata(directory.join("landlock.raw"))
+            .unwrap()
+            .len();
+        assert!(raw_bytes > 64 * 1024 * 1024);
+        crate::collectors::adapters::landlock::implementation::supervisor_hook_totals(
+            BufReader::with_capacity(
+                256 * 1024,
+                std::fs::File::open(directory.join("landlock.raw")).unwrap(),
+            ),
+            target,
+        )
+        .expect("large raw Landlock capture must decode");
+        let projection = super::super::SupervisorProjection {
+            captures: [None, Some(capture)],
+            _directory_owner: std::sync::Arc::new(
+                crate::output_lock::OutputLock::acquire(&directory.join("owner.lock"), "busy")
+                    .unwrap(),
+            ),
+        };
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(300);
+        let (observation, projection) = projection.marker_bounded(target, deadline).unwrap();
+        let marker_ms = started.elapsed().as_millis();
+        assert_eq!(
+            observation["collectors"]["landlock"]["status"], "observed",
+            "Landlock marker observation: {observation}"
+        );
+        let spool = projection
+            .disk_stream_bounded(target, directory.clone(), deadline)
+            .unwrap();
+        let spool_ms = started.elapsed().as_millis() - marker_ms;
+        let spool_bytes = spool.metadata().unwrap().len();
+        let (boundaries, sessions, execution) = fixture();
+        let summary_started = std::time::Instant::now();
+        let result = summarize_with_binding(
+            &spool,
+            target,
+            &boundaries,
+            &sessions,
+            &execution,
+            &JoinBinding::default(),
+            StreamIntegrity::Disk,
+        )
+        .unwrap();
+        assert_eq!(result[0]["status"], "unavailable");
+        assert_eq!(result[1]["observed"], count);
+        assert_eq!(
+            result[1]["spool_consistency"],
+            "unsealed-two-pass-digest-match"
+        );
+        eprintln!(
+            "raw_bytes={raw_bytes} events={count} spool_bytes={spool_bytes} marker_ms={marker_ms} spool_ms={spool_ms} summary_ms={}",
+            summary_started.elapsed().as_millis()
+        );
+    }
+
+    /// Validate captured collector bytes through the production disk handoff.
+    #[test]
+    #[ignore = "requires retained AppArmor and Landlock collector streams"]
+    fn retained_collector_handoff_and_summary() {
+        use std::io::Write;
+
+        let input = std::path::PathBuf::from(
+            std::env::var_os("ASB_TEST_SUPERVISOR_CAPTURE_DIR")
+                .expect("set ASB_TEST_SUPERVISOR_CAPTURE_DIR"),
+        );
+        let target: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(input.join("measurement-target.json")).unwrap())
+                .unwrap();
+        let target = ProcessIdentity {
+            pid: target["pid"].as_u64().unwrap().try_into().unwrap(),
+            start_time_ticks: target["start_time_ticks"].as_u64().unwrap(),
+        };
+        let directory = crate::fixture_namespace::allocate(
+            &std::env::current_dir().unwrap().join("target"),
+            "collector-handoff-",
+        )
+        .unwrap();
+        let mut captures = [None, None];
+        for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
+            let capture = crate::evidence::Capture::create(&directory.join(name)).unwrap();
+            let mut reader = BufReader::with_capacity(
+                256 * 1024,
+                std::fs::File::open(input.join(format!("{name}.stdout"))).unwrap(),
+            );
+            let mut writer = capture.writer().unwrap();
+            std::io::copy(&mut reader, &mut writer).unwrap();
+            writer.flush().unwrap();
+            captures[index] = Some(capture);
+        }
+        let projection = super::super::SupervisorProjection {
+            captures,
+            _directory_owner: std::sync::Arc::new(
+                crate::output_lock::OutputLock::acquire(&directory.join("owner.lock"), "busy")
+                    .unwrap(),
+            ),
+        };
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(300);
+        let (observation, projection) = projection.marker_bounded(target, deadline).unwrap();
+        let marker_ms = started.elapsed().as_millis();
+        let spool = projection
+            .disk_stream_bounded(target, directory, deadline)
+            .unwrap();
+        let spool_ms = started.elapsed().as_millis() - marker_ms;
+        let spool_bytes = spool.metadata().unwrap().len();
+        let (boundaries, sessions, execution) = fixture();
+        let summary_started = std::time::Instant::now();
+        let result = summarize_with_binding(
+            &spool,
+            target,
+            &boundaries,
+            &sessions,
+            &execution,
+            &JoinBinding::default(),
+            StreamIntegrity::Disk,
+        )
+        .unwrap();
+        eprintln!(
+            "observation={observation} result={result:?} spool_bytes={spool_bytes} marker_ms={marker_ms} spool_ms={spool_ms} summary_ms={}",
+            summary_started.elapsed().as_millis()
+        );
+        for item in &result {
+            assert_ne!(item["status"], "unavailable", "{item}");
+            assert!(item["observed"].as_u64().unwrap_or(0) > 0, "{item}");
+            assert_eq!(item["spool_consistency"], "unsealed-two-pass-digest-match");
+        }
+    }
+
     #[test]
     fn disk_spool_rejects_bad_descriptor_and_exhausted_budget() {
         use std::os::fd::AsFd;
