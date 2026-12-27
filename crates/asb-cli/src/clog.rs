@@ -2162,6 +2162,9 @@ fn attach_selected(
     use crate::collectors::LifecycleEvent;
     use std::os::unix::fs::DirBuilderExt;
 
+    let control_request = control
+        .as_ref()
+        .map(|control| crate::interruption::ScopedRequest::install(control.stopped.clone()));
     let mut sessions: Vec<AttachSession> = Vec::new();
     let mut stop_request_unix_ms = None;
     let mut constructor_failure_result = None;
@@ -2380,6 +2383,7 @@ fn attach_selected(
         })();
         startup_outcome = readiness;
     }
+    drop(control_request);
     let startup_status = startup_outcome
         .as_ref()
         .map_or_else(StartupFailure::status, |()| "completed");
@@ -4742,6 +4746,97 @@ mod tests {
             summary["startup_error"],
             "attachment interrupted during startup"
         );
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_disconnect_interrupts_collector_startup() {
+        use crate::collectors::CollectorAdapter;
+        use crate::measurements::{Collector, Session};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Waiting {
+            reached: Arc<AtomicBool>,
+        }
+        impl CollectorAdapter for Waiting {
+            fn id(&self) -> &'static str {
+                "fixture-supervisor-disconnect"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn attach_pid(&self, session: &mut Session, _: u32) -> Result<(), String> {
+                static ADAPTER: StartupFixture = StartupFixture;
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("waiting.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("waiting.stderr"))?,
+                ];
+                session
+                    .collectors
+                    .push(Collector::fixture("landlock", &ADAPTER, captures));
+                self.reached.store(true, Ordering::Release);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    session.check_startup_interruption()?;
+                    if std::time::Instant::now() >= deadline {
+                        return Err("supervisor disconnect was not observed".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "clog-supervisor-disconnect-",
+        )
+        .unwrap();
+        let reached = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let adapter = Box::leak(Box::new(Waiting {
+            reached: reached.clone(),
+        }));
+        let mut target = AttachTarget::spawn();
+        let root = AttachedRoot::open(target.0.id()).unwrap();
+        let identity = root.identity;
+        let control = SupervisorControl {
+            expected: identity,
+            stopped: stopped.clone(),
+            marker: None,
+        };
+        let observer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !reached.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let observed = reached.load(Ordering::Acquire);
+            stopped.store(true, Ordering::Release);
+            observed
+        });
+        let result = attach_selected(
+            attach_fixture_options(&output),
+            vec![root],
+            vec![identity],
+            Some(control),
+            output.clone(),
+            output.clone(),
+            output.clone(),
+            &mut |_, measurements, _, _, _, _| {
+                let mut session = Session::start_with_collectors(measurements, &[], None)?;
+                session.add_test_adapter(adapter);
+                Ok(session)
+            },
+        );
+        assert!(observer.join().unwrap());
+        assert_eq!(result.unwrap(), 130);
+        target.assert_alive();
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["overall_startup_status"], "interrupted");
+        assert_eq!(summary["stop_reason"], "interrupted");
+        scope.wait_finished();
         fs::remove_dir_all(output).unwrap();
     }
 

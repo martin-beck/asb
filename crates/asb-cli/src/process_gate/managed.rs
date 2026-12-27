@@ -296,7 +296,7 @@ impl ManagedGate {
         deadline: Instant,
         interrupted: impl Fn() -> bool,
     ) -> io::Result<bool> {
-        self.wait_stopped_before(deadline, &interrupted)?;
+        self.wait_stopped_before(Some(deadline), &interrupted)?;
         if Instant::now() >= deadline || interrupted() {
             return Ok(false);
         }
@@ -440,19 +440,23 @@ impl ManagedGate {
     /// Establish current-ABI custody without admitting the application. This
     /// is also revalidated before CONT after any shared launch rendezvous.
     pub(crate) fn wait_stopped(&mut self) -> io::Result<()> {
-        self.wait_stopped_before(self.startup_deadline, || false)
+        self.wait_stopped_before(None, || false)
     }
 
     fn wait_stopped_before(
         &mut self,
-        requested_deadline: Instant,
+        requested_deadline: Option<Instant>,
         interrupted: impl Fn() -> bool,
     ) -> io::Result<()> {
         #[cfg(test)]
         if let Some(delay) = self.readiness_delay.take() {
             std::thread::sleep(delay);
         }
-        let deadline = self.startup_deadline.min(requested_deadline);
+        let deadline = match (self.admitted, requested_deadline) {
+            (false, Some(deadline)) => Some(self.startup_deadline.min(deadline)),
+            (false, None) => Some(self.startup_deadline),
+            (true, deadline) => Some(deadline.unwrap_or_else(|| Instant::now() + STARTUP)),
+        };
         loop {
             if interrupted() {
                 return Err(io::Error::new(
@@ -460,7 +464,7 @@ impl ManagedGate {
                     "gate admission interrupted",
                 ));
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(incompatible(
                     "no valid Hello and stopped readiness before deadline",
                 ));

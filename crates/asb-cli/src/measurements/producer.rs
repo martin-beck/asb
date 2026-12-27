@@ -329,6 +329,13 @@ pub(crate) enum StartupPoll {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) enum MarkerHandoffFailure {
+    Interrupted,
+    Failed(String),
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub(crate) struct StartupObservation {
     principal_state: Arc<AtomicU32>,
@@ -892,9 +899,22 @@ impl Producer {
     pub(crate) fn channel_send_marker(
         &mut self,
         marker: std::os::fd::BorrowedFd<'_>,
-    ) -> Result<(), String> {
+        check_health: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), MarkerHandoffFailure> {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
+            check_health().map_err(MarkerHandoffFailure::Failed)?;
+            self.startup_poll()
+                .map_err(MarkerHandoffFailure::Failed)?
+                .map_or(Ok(()), |completion| {
+                    Err(MarkerHandoffFailure::Failed(format!(
+                        "collector exited during marker handoff: {:?}; {:?}",
+                        completion.exit, completion.error
+                    )))
+                })?;
+            if crate::interruption::requested() {
+                return Err(MarkerHandoffFailure::Interrupted);
+            }
             match self.channel_available() {
                 Ok(()) => break,
                 Err(error)
@@ -903,21 +923,56 @@ impl Producer {
                 {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(MarkerHandoffFailure::Failed(error)),
             }
         }
+        let observation = self.startup_observation();
+        let mut failure = None;
+        let mut check = || -> io::Result<()> {
+            if let Err(error) = check_health() {
+                failure = Some(error);
+                return Err(io::Error::other(
+                    "collector peer failed during marker handoff",
+                ));
+            }
+            if let Some(reason) = observation.as_ref().and_then(StartupObservation::failure) {
+                failure = Some(reason);
+                return Err(io::Error::other("collector failed during marker handoff"));
+            }
+            Ok(())
+        };
         let result = self
             .channel
             .as_mut()
             .expect("checked channel")
-            .send_marker(marker);
+            .send_marker(marker, deadline, &mut check);
+        if let Some(error) = failure {
+            self.channel.take();
+            return Err(MarkerHandoffFailure::Failed(error));
+        }
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+            && crate::interruption::requested()
+        {
+            self.channel.take();
+            return Err(MarkerHandoffFailure::Interrupted);
+        }
         if self.channel_available().is_err() {
             self.channel.take();
-            return Err("collector marker handoff outcome is ambiguous; channel closed".into());
+            return Err(MarkerHandoffFailure::Failed(
+                "collector marker handoff outcome is ambiguous; channel closed".into(),
+            ));
         }
         result.map_err(|error| {
             self.channel.take();
-            format!("collector marker handoff failed; channel closed: {error}")
+            if error.kind() == io::ErrorKind::Interrupted && crate::interruption::requested() {
+                MarkerHandoffFailure::Interrupted
+            } else {
+                MarkerHandoffFailure::Failed(format!(
+                    "collector marker handoff failed; channel closed: {error}"
+                ))
+            }
         })?;
         self.retain_marker_channel = true;
         Ok(())
@@ -1948,6 +2003,59 @@ pub(super) mod tests {
     impl Drop for Dependency {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn marker_handoff_observes_interruption_and_peer_failure_while_blocked() {
+        use std::os::fd::AsFd;
+
+        for interrupted in [false, true] {
+            let fixture = Fixture::new();
+            let mut producer =
+                fixture.spawn_channel("import time\nprint('READY',flush=True)\ntime.sleep(30)");
+            until(|| {
+                std::fs::read(fixture.path.join("stdout"))
+                    .is_ok_and(|bytes| bytes.starts_with(b"READY\n"))
+            });
+            let data = [0u8; 8192];
+            loop {
+                match producer.channel_write(&data) {
+                    Ok(_) => (),
+                    Err(error) if error.contains("pending") => break,
+                    result => panic!("cannot fill marker channel: {result:?}"),
+                }
+            }
+            let request = Arc::new(AtomicBool::new(false));
+            let _scope = crate::interruption::ScopedRequest::install(request.clone());
+            let peer_failed = Arc::new(AtomicBool::new(false));
+            let peer = peer_failed.clone();
+            let marker = File::open("/dev/null").unwrap();
+            let start = Instant::now();
+            let result = producer.channel_send_marker(marker.as_fd(), &mut || {
+                if start.elapsed() >= Duration::from_millis(100) {
+                    if interrupted {
+                        request.store(true, Ordering::Release);
+                    } else {
+                        peer.store(true, Ordering::Release);
+                    }
+                }
+                if peer.load(Ordering::Acquire) {
+                    Err("injected peer capture failure".into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(start.elapsed() < Duration::from_secs(2));
+            match result {
+                Err(MarkerHandoffFailure::Interrupted) if interrupted => (),
+                Err(MarkerHandoffFailure::Failed(error)) if !interrupted => {
+                    assert!(error.contains("injected peer capture failure"));
+                }
+                other => panic!("unexpected marker outcome: {other:?}"),
+            }
+            request.store(false, Ordering::Release);
+            assert!(producer.stop().guardian_cleanup_confirmed == Some(true));
         }
     }
 

@@ -861,6 +861,42 @@ fn delayed_readiness_checks_operation_deadline_before_continue() {
 }
 
 #[test]
+fn admitted_gate_revalidates_after_original_startup_deadline() {
+    let scope = test_support::Scope::new();
+    let directory = root();
+    let marker = directory.join("started");
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(
+        &binary,
+        "/bin/sh",
+        &["-c".into(), "printf started > started".into()],
+    );
+    command.current_dir(&directory);
+    let mut gate = Admission::new(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    gate.wait_stopped().unwrap();
+    let deadline = gate.startup_deadline;
+    while Instant::now() <= deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    gate.wait_stopped().unwrap();
+    gate.resume().unwrap();
+    assert!(gate.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "started");
+    drop(gate);
+    scope.wait_finished();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn optional_admission_respects_caller_deadline_and_interruption() {
     let binary = std::env::current_exe()
         .unwrap()

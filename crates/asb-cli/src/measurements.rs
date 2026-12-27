@@ -89,6 +89,8 @@ pub(crate) fn take_constructor_interruption() -> Option<ConstructorInterruption>
 }
 #[cfg(target_os = "linux")]
 pub(crate) use collector_channel_launcher::entry as collector_channel_launch;
+#[cfg(target_os = "linux")]
+pub(crate) use producer::MarkerHandoffFailure;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use producer::StartupObservation;
 #[cfg(target_os = "linux")]

@@ -1400,10 +1400,30 @@ impl measurements::Session {
             )?
         };
         #[cfg(target_os = "linux")]
-        if let Some(marker) = self.replay_marker_descriptor.as_ref() {
+        if self.replay_marker_descriptor.is_some() {
             use std::os::fd::AsFd;
-            if let Err(error) = collector.producer.channel_send_marker(marker.as_fd()) {
-                return Err(self.collector_startup_failure(collector, error));
+            let marker = match self.replay_marker_descriptor.as_ref().unwrap().try_clone() {
+                Ok(marker) => marker,
+                Err(error) => {
+                    return Err(self.collector_startup_failure(collector, error.to_string()));
+                }
+            };
+            if let Err(error) = collector
+                .producer
+                .channel_send_marker(marker.as_fd(), &mut || {
+                    self.check_startup_collector_health()
+                })
+            {
+                return Err(match error {
+                    measurements::MarkerHandoffFailure::Interrupted => self
+                        .interrupted_collector_startup(
+                            collector,
+                            "Landlock marker handoff interrupted",
+                        ),
+                    measurements::MarkerHandoffFailure::Failed(error) => {
+                        self.collector_startup_failure(collector, error)
+                    }
+                });
             }
         }
         #[cfg(not(target_os = "linux"))]
