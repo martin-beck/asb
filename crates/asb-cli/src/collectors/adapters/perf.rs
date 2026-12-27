@@ -1894,6 +1894,23 @@ pub(crate) fn perf_permission_error() -> String {
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
+    fn wait_for_fixture_output(collector: &crate::measurements::Collector, expected: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !collector.captures[0]
+            .startup_diagnostic(4096)
+            .unwrap()
+            .contains(expected)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} fixture did not publish {expected:?}",
+                collector.name
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn transient_activation_failure_retries_without_stopping_other_collectors() {
         use crate::collectors::CollectorAdapter;
@@ -1908,8 +1925,9 @@ mod tests {
         let perf = tools.join("bin/perf");
         let marker = root.join("attempted");
         let script = format!(
-            "#!/usr/bin/python3\nimport os, signal, sys, time\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(0))\nargs=sys.argv[1:]\ncontrol=args[args.index('--control')+1].split(',')\nif args[0]=='record' and not os.path.exists({marker:?}):\n open({marker:?},'w').close()\n print('No such process',file=sys.stderr,flush=True)\n sys.exit(1)\nwith open(control[0][5:]) as f: f.readline()\nif args[0]=='stat':\n open({ready:?},'w').close()\n while not os.path.exists({release:?}): time.sleep(.005)\nwith open(control[1],'w') as f: f.write('ack\\n')\nwhile True: time.sleep(1)\n",
+            "#!/usr/bin/python3\nimport os, signal, sys, time\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(0))\nargs=sys.argv[1:]\ncontrol=args[args.index('--control')+1].split(',')\nif args[0]=='stat': open({stat_ready:?},'w').close()\nif args[0]=='record' and not os.path.exists({marker:?}):\n deadline=time.monotonic()+10\n while not os.path.exists({stat_ready:?}) and time.monotonic()<deadline: time.sleep(.005)\n if not os.path.exists({stat_ready:?}):\n  print('stat fixture did not become ready',file=sys.stderr,flush=True)\n  sys.exit(2)\n open({marker:?},'w').close()\n print('No such process',file=sys.stderr,flush=True)\n sys.exit(1)\nwith open(control[0][5:]) as f: f.readline()\nif args[0]=='stat':\n open({ready:?},'w').close()\n while not os.path.exists({release:?}): time.sleep(.005)\nwith open(control[1],'w') as f: f.write('ack\\n')\nwhile True: time.sleep(1)\n",
             marker = marker.to_string_lossy(),
+            stat_ready = root.join("stat-handler-ready").to_string_lossy(),
             ready = root.join("activation-ready").to_string_lossy(),
             release = root.join("activation-release").to_string_lossy()
         );
@@ -1964,6 +1982,7 @@ mod tests {
         });
         let result = session.attach_pid(target.id());
         assert!(marker.exists());
+        assert!(root.join("stat-handler-ready").exists());
         assert!(session.dir.join("perf.stdout.startup-attempt-1").exists());
         assert!(
             observer.join().unwrap(),
@@ -2168,7 +2187,8 @@ mod tests {
         let tools = root.join("tools");
         std::fs::create_dir_all(tools.join("bin")).unwrap();
         let perf = tools.join("bin/perf");
-        std::fs::write(&perf, "#!/usr/bin/python3\nimport signal,sys,time\na=sys.argv[1:]\nif a[0]=='record':\n print('No such process',file=sys.stderr,flush=True)\n sys.exit(1)\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(0))\nwhile True: time.sleep(1)\n").unwrap();
+        let stat_ready = root.join("stat-ready");
+        std::fs::write(&perf, format!("#!/usr/bin/python3\nimport os,signal,sys,time\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(0))\na=sys.argv[1:]\nif a[0]=='record':\n deadline=time.monotonic()+10\n while not os.path.exists({ready:?}) and time.monotonic()<deadline: time.sleep(.005)\n if not os.path.exists({ready:?}):\n  print('stat fixture did not become ready',file=sys.stderr,flush=True)\n  sys.exit(2)\n print('No such process',file=sys.stderr,flush=True)\n sys.exit(1)\nopen({ready:?},'w').close()\nwhile True: time.sleep(1)\n", ready=stat_ready.to_string_lossy())).unwrap();
         std::fs::set_permissions(&perf, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut target = std::process::Command::new("sleep")
             .arg("30")
@@ -2193,6 +2213,7 @@ mod tests {
         session.set_test_adapters(vec![&super::ADAPTER]);
         std::fs::create_dir(session.dir.join("perf.data.startup-attempt-1")).unwrap();
         let error = session.attach_pid(target.id()).unwrap_err();
+        assert!(stat_ready.exists(), "{error}");
         assert!(error.contains("No such process"), "{error}");
         assert!(
             error.contains("cannot preserve failed perf startup"),
@@ -3173,6 +3194,7 @@ mod tests {
                 .staged
                 .take()
                 .unwrap();
+            wait_for_fixture_output(&staged.stat, "ready\n");
             let reached = Arc::new(AtomicBool::new(false));
             let release = Arc::new(AtomicBool::new(false));
             crate::measurements::pause_test_principal_exit(
@@ -3273,6 +3295,7 @@ mod tests {
             .staged
             .take()
             .unwrap();
+        wait_for_fixture_output(&staged.stat, "ready\n");
         let reached = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         crate::measurements::pause_test_principal_exit(
