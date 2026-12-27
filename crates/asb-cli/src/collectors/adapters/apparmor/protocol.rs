@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
-pub(super) const MAX_BYTES: usize = crate::measurements::MAX_PRODUCER_STREAM_BYTES as usize;
+pub(super) const MAX_BYTES: u64 = crate::measurements::MAX_PRODUCER_STREAM_BYTES;
 pub(super) const MAX_EVENT_DETAILS: usize = 4_096;
 const MAX_FORKS: usize = 65_536;
 const MAX_EXITS: usize = 65_536;
@@ -462,13 +462,7 @@ pub(super) fn decode_reader_mixed_with_losses(
     observe: impl FnMut(&Event) -> Result<(), String>,
     observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
 ) -> Result<Stream, String> {
-    decode_reader_mixed_with_limit(
-        reader,
-        allow_losses,
-        MAX_BYTES as u64,
-        observe,
-        observe_marker,
-    )
+    decode_reader_mixed_with_limit(reader, allow_losses, MAX_BYTES, observe, observe_marker)
 }
 
 pub(super) fn decode_supervisor_reader(
@@ -938,6 +932,21 @@ fn decode_reader_mixed_with_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_stream_limit_preserves_four_gib_on_32_bit_targets() {
+        let limit: u64 = MAX_BYTES;
+        assert_eq!(limit, 4_294_967_296);
+        assert_eq!(limit, crate::measurements::MAX_PRODUCER_STREAM_BYTES);
+        assert!(limit > u64::from(u32::MAX));
+        assert!(
+            decode_reader_mixed_with_losses(&complete()[..], true, |_| Ok(()), |_| Ok(())).is_ok()
+        );
+        assert!(
+            decode_reader_mixed_with_limit(&complete()[..], true, 0, |_| Ok(()), |_| Ok(()))
+                .is_err()
+        );
+    }
 
     #[test]
     fn replay_marker_is_versioned_bounded_and_loss_checked() {
