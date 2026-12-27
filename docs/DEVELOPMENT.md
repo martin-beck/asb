@@ -1,5 +1,17 @@
 # Development
 
+Optional supervisor turn observations use an anonymous project-filesystem
+spool, bounded to 2 GiB and preallocated before use. Filesystems without
+anonymous temporary files or preallocation leave this optional observation
+unavailable; replay and the original captures remain available. The private
+descriptor is read twice and each complete pass must have the same size and
+SHA-256 digest before summaries are published. The disk spool is not sealed;
+matching passes detect changes between those reads but do not authenticate the
+content or prove that it was immutable. Unconfirmed producer cleanup retains
+the reservation, and disk estimates include the spool for opted-in snapshot
+replays. Temporal associations remain noncausal and live-attach coverage is
+unqualified.
+
 For a native ARM64 SWE-bench recording, an existing local source build can be
 selected explicitly with `ASB_SWEBENCH_RETAINED_SOURCE_RECEIPT` set to the
 absolute path of its `source-image.json`. ASB verifies the pinned task source,

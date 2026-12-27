@@ -280,7 +280,7 @@ impl SupervisorCollector {
         let mut received = None;
         let mut stream = None;
         let mut admitted = false;
-        // The producer waits for admission before constructing its memfd.
+        // The producer waits for admission before constructing its spool.
         let mut permit = self
             .marker_input
             .as_ref()
@@ -323,16 +323,18 @@ impl SupervisorCollector {
                 if let Ok(fd) = crate::measurements::marker_descriptor::receive_until(
                     channel.as_fd(),
                     poll_deadline,
-                ) && crate::measurements::marker_descriptor::validate_sealed(
+                ) && crate::measurements::marker_descriptor::validate_disk_stream(
                     fd.as_fd(),
-                    crate::measurements::supervisor_stream::MAX_BYTES as i64,
+                    crate::measurements::supervisor_stream::MAX_DISK_BYTES as i64,
                 )
                 .is_ok()
                 {
-                    stream = Some(crate::measurements::supervisor_stream::ReservedStream::new(
-                        std::fs::File::from(fd),
-                        permit.take().expect("stream permit held"),
-                    ));
+                    stream = Some(
+                        crate::measurements::supervisor_stream::ReservedStream::disk(
+                            std::fs::File::from(fd),
+                            permit.take().expect("stream permit held"),
+                        ),
+                    );
                     self.marker_input.take();
                 }
             }
@@ -361,17 +363,18 @@ impl SupervisorCollector {
                         if let Ok(fd) = crate::measurements::marker_descriptor::receive_until(
                             channel.as_fd(),
                             Instant::now() + Duration::from_millis(1),
-                        ) && crate::measurements::marker_descriptor::validate_sealed(
+                        ) && crate::measurements::marker_descriptor::validate_disk_stream(
                             fd.as_fd(),
-                            crate::measurements::supervisor_stream::MAX_BYTES as i64,
+                            crate::measurements::supervisor_stream::MAX_DISK_BYTES as i64,
                         )
                         .is_ok()
                         {
-                            stream =
-                                Some(crate::measurements::supervisor_stream::ReservedStream::new(
+                            stream = Some(
+                                crate::measurements::supervisor_stream::ReservedStream::disk(
                                     std::fs::File::from(fd),
                                     permit.take().expect("stream permit held"),
-                                ));
+                                ),
+                            );
                         }
                     }
                     self.marker_input.take();
@@ -397,7 +400,7 @@ impl SupervisorCollector {
                 Ok(None) if Instant::now() >= deadline || crate::interruption::requested() => {
                     self.observation = received;
                     let _ = self.gate.request_cancel();
-                    // A blocked producer may still hold its memfd after the
+                    // A blocked producer may still hold its spool after the
                     // deadline. Do not reissue its budget in this process.
                     if let Some(permit) = permit.take().filter(|_| admitted) {
                         crate::measurements::supervisor_stream::retain_unconfirmed(permit);
@@ -4111,13 +4114,14 @@ fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SE
 ro=os.open('/proc/self/fd/'+str(fd),os.O_RDONLY)
 s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
 assert s.recv(1)==b'S'
-fd2=os.memfd_create('timed',os.MFD_ALLOW_SEALING)
+fd2=os.open(os.path.dirname({binary:?}), os.O_TMPFILE|os.O_RDWR, 0o600)
 os.write(fd2,b'timed evidence')
-fcntl.fcntl(fd2,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
 ro2=os.open('/proc/self/fd/'+str(fd2),os.O_RDONLY)
+os.close(fd2)
 s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro2]))])
 "#,
-            payload = observation.to_string()
+            payload = observation.to_string(),
+            binary = binary.to_string_lossy()
         );
         let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/python3");
         launch.arg("-u").arg("-c").arg(script);

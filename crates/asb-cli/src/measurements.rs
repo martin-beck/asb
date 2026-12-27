@@ -1339,6 +1339,7 @@ impl SupervisorProjection {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn stream_bounded(
         mut self,
         target: ProcessIdentity,
@@ -1347,6 +1348,22 @@ impl SupervisorProjection {
         supervisor_stream::project_bounded(deadline, move || {
             marker_descriptor::sealed_section_stream_until(
                 supervisor_stream::MAX_BYTES,
+                deadline,
+                |output| self.timed_stream(target, output),
+            )
+        })?
+    }
+
+    pub(crate) fn disk_stream_bounded(
+        mut self,
+        target: ProcessIdentity,
+        directory: PathBuf,
+        deadline: Instant,
+    ) -> Result<std::fs::File, String> {
+        supervisor_stream::project_bounded(deadline, move || {
+            marker_descriptor::disk_section_stream_until(
+                &directory,
+                supervisor_stream::MAX_DISK_BYTES,
                 deadline,
                 |output| self.timed_stream(target, output),
             )

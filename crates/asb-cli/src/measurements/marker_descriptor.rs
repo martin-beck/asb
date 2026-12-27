@@ -153,6 +153,7 @@ pub(crate) fn sealed_stream_until(
 }
 
 /// Build independently rollbackable sections in one bounded immutable stream.
+#[cfg(test)]
 pub(crate) fn sealed_section_stream_until(
     limit: usize,
     deadline: std::time::Instant,
@@ -178,6 +179,87 @@ pub(crate) fn sealed_section_stream_until(
     }
     std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
         .map_err(|error| error.to_string())
+}
+
+/// Build a bounded anonymous file on the selected filesystem. Unlike a memfd,
+/// the returned read-only descriptor is not sealed and must be checked across
+/// every complete read before using its contents.
+pub(crate) fn disk_section_stream_until(
+    directory: &std::path::Path,
+    limit: usize,
+    deadline: std::time::Instant,
+    build: impl FnOnce(&mut SectionWriter<'_>) -> Result<(), String>,
+) -> Result<std::fs::File, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(directory.as_os_str().as_bytes())
+        .map_err(|_| "invalid supervisor spool directory")?;
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "cannot create supervisor spool: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    // Reserve the maximum admitted spool before writing any events, so an
+    // optional handoff cannot consume space promised to another collector.
+    let result = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_KEEP_SIZE,
+            0,
+            i64::try_from(limit).map_err(|_| "supervisor spool limit is too large")?,
+        )
+    };
+    if result < 0 {
+        return Err(format!(
+            "cannot reserve supervisor spool: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    build(&mut SectionWriter {
+        file: &mut file,
+        written: 0,
+        limit,
+        capacity: limit,
+        deadline,
+    })?;
+    // Release unused preallocated blocks without changing the written bytes.
+    let length = file.metadata().map_err(|error| error.to_string())?.len();
+    file.set_len(length).map_err(|error| error.to_string())?;
+    let readonly = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|error| error.to_string())?;
+    drop(file);
+    Ok(readonly)
+}
+
+/// The descriptor is bounded and read-only, but another descriptor may still
+/// modify it. Callers must not treat this check as an immutability guarantee.
+pub(crate) fn validate_disk_stream(descriptor: BorrowedFd<'_>, limit: i64) -> io::Result<()> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(descriptor.as_raw_fd(), &mut stat) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let flags = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFL) };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+        || !(1..=limit).contains(&stat.st_size)
+        || stat.st_nlink != 0
+        || flags < 0
+        || flags & libc::O_ACCMODE != libc::O_RDONLY
+        || flags & libc::O_PATH != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid supervisor disk spool",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) struct SectionWriter<'a> {

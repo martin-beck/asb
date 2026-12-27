@@ -1,18 +1,77 @@
-//! Bounded, sealed and path-free supervisor event spool. Temporal matches are not causality.
+//! Bounded, path-free supervisor event spool. Temporal matches are not causality.
 use super::{
     ProcessIdentity, SupervisorHookObservation, marker_descriptor,
     turn_attribution::SessionCounter,
     turns::{Boundaries, SessionTimeline},
 };
+use sha2::{Digest, Sha256};
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsFd;
 
+type Fingerprint = (u64, [u8; 32]);
+
+struct CheckedReader<R> {
+    inner: R,
+    hash: Sha256,
+    count: u64,
+}
+
+impl<R: Read> Read for CheckedReader<R> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(output)?;
+        self.count = self
+            .count
+            .checked_add(count as u64)
+            .filter(|count| *count <= MAX_DISK_BYTES as u64)
+            .ok_or_else(|| std::io::Error::other("supervisor spool exceeds its bound"))?;
+        self.hash.update(&output[..count]);
+        Ok(count)
+    }
+}
+
+impl<R> CheckedReader<R> {
+    fn fingerprint(self) -> Fingerprint {
+        (self.count, self.hash.finalize().into())
+    }
+}
+
+fn checked_reader(file: &std::fs::File) -> Result<CheckedReader<BufReader<std::fs::File>>, String> {
+    let reopened = std::fs::File::open(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(file)
+    ))
+    .map_err(|error| error.to_string())?;
+    Ok(CheckedReader {
+        inner: BufReader::new(reopened),
+        hash: Sha256::new(),
+        count: 0,
+    })
+}
+
+fn validate_passes(
+    initial: u64,
+    final_size: u64,
+    first: Fingerprint,
+    second: Fingerprint,
+) -> Result<(), String> {
+    if first != second || first.0 != initial || final_size != initial {
+        return Err("supervisor spool changed between complete reads".into());
+    }
+    Ok(())
+}
+
 // memfd pages consume system memory. High-volume captures exceeding this
 // per-replica budget remain explicitly unavailable, never silently truncated.
+#[cfg(test)]
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
-// The spool is capped at 16 MiB, but parsing it can take several seconds.
-// Bound optional work with headroom without delaying the benchmark indefinitely.
+/// A single anonymous disk spool is admitted per ASB process.
+pub(crate) const MAX_DISK_BYTES: usize = 2 * 1024 * 1024 * 1024;
+// Small captures keep a minimum budget; larger captures scale up to five minutes.
 pub(crate) const SUMMARY_BUDGET: std::time::Duration = std::time::Duration::from_secs(34);
+
+pub(crate) fn summary_budget(bytes: u64) -> std::time::Duration {
+    agent_summary_budget(bytes).max(SUMMARY_BUDGET)
+}
 
 /// Bound aggregate retained stream memory within one ASB process. Contended
 /// replicas skip optional capture rather than delaying benchmark execution.
@@ -180,25 +239,50 @@ impl StreamPermit {
 pub(crate) struct ReservedStream {
     pub(crate) file: std::fs::File,
     _permit: StreamPermit,
+    integrity: StreamIntegrity,
 }
 
-/// A producer with an unconfirmed exit may still hold its memfd. Keep the
+#[derive(Clone, Copy)]
+enum StreamIntegrity {
+    #[cfg(test)]
+    Sealed,
+    Disk,
+}
+
+/// A producer with an unconfirmed exit may still hold its spool. Keep the
 /// process-wide reservation unavailable rather than admitting another spool.
 pub(crate) fn retain_unconfirmed(permit: StreamPermit) {
     std::mem::forget(permit);
 }
 
 impl ReservedStream {
+    #[cfg(test)]
     pub(crate) fn new(file: std::fs::File, permit: StreamPermit) -> Self {
         Self {
             file,
             _permit: permit,
+            integrity: StreamIntegrity::Sealed,
         }
+    }
+
+    pub(crate) fn disk(file: std::fs::File, permit: StreamPermit) -> Self {
+        Self {
+            file,
+            _permit: permit,
+            integrity: StreamIntegrity::Disk,
+        }
+    }
+
+    pub(crate) fn summary_budget(&self) -> std::time::Duration {
+        self.file
+            .metadata()
+            .ok()
+            .map_or(SUMMARY_BUDGET, |metadata| summary_budget(metadata.len()))
     }
 
     /// The peer may retain its descriptor even after handing this one off.
     pub(crate) fn retain_unconfirmed(self) {
-        let Self { file, _permit } = self;
+        let Self { file, _permit, .. } = self;
         drop(file);
         retain_unconfirmed(_permit);
     }
@@ -466,6 +550,7 @@ pub(crate) fn summarize(
         sessions,
         execution,
         &JoinBinding::default(),
+        StreamIntegrity::Sealed,
     )
 }
 
@@ -476,21 +561,26 @@ fn summarize_with_binding(
     sessions: &SessionTimeline,
     execution: &serde_json::Value,
     binding: &JoinBinding,
+    integrity: StreamIntegrity,
 ) -> Result<[serde_json::Value; 2], String> {
-    marker_descriptor::validate_sealed(file.as_fd(), MAX_BYTES as i64)
-        .map_err(|error| error.to_string())?;
+    match integrity {
+        #[cfg(test)]
+        StreamIntegrity::Sealed => {
+            marker_descriptor::validate_sealed(file.as_fd(), MAX_BYTES as i64)
+        }
+        StreamIntegrity::Disk => {
+            marker_descriptor::validate_disk_stream(file.as_fd(), MAX_DISK_BYTES as i64)
+        }
+    }
+    .map_err(|error| error.to_string())?;
+    let initial_size = file.metadata().map_err(|error| error.to_string())?.len();
     let clock = super::turns::supervisor_kernel_clock(boundaries, execution)
         .ok_or("supervisor/agent clock correspondence unavailable")?;
     let mut counters = [
         SessionCounter::new(boundaries, sessions)?,
         SessionCounter::new(boundaries, sessions)?,
     ];
-    let reopened = std::fs::File::open(format!(
-        "/proc/self/fd/{}",
-        std::os::fd::AsRawFd::as_raw_fd(file)
-    ))
-    .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(reopened);
+    let mut reader = checked_reader(file)?;
     let mut head = [0; 20];
     reader
         .read_exact(&mut head)
@@ -628,13 +718,20 @@ fn summarize_with_binding(
             _ => return Err("invalid supervisor stream order".into()),
         }
     }
-    let joined = summarize_marker_join(
+    let first = reader.fingerprint();
+    let (joined, second) = summarize_marker_join(
         file,
         target,
         binding,
         &marker_joins,
         marker_quality,
         unavailable,
+    )?;
+    validate_passes(
+        initial_size,
+        file.metadata().map_err(|error| error.to_string())?.len(),
+        first,
+        second,
     )?;
     Ok(std::array::from_fn(|index| {
         let name = ["apparmor", "landlock"][index];
@@ -649,6 +746,11 @@ fn summarize_with_binding(
         document["target"] = serde_json::json!(target);
         document["replay_apply_observation"] = joined[index].clone();
         document["capture_quality"] = serde_json::json!({"live_attach":true,"admission_precedes_execution":false,"reader_drained":false,"recorded_hook_loss":losses[index]});
+        document["spool_consistency"] = serde_json::json!(match integrity {
+            #[cfg(test)]
+            StreamIntegrity::Sealed => "sealed",
+            StreamIntegrity::Disk => "unsealed-two-pass-digest-match",
+        });
         document
     }))
 }
@@ -660,7 +762,7 @@ fn summarize_marker_join(
     joins: &[MarkerJoin; 2],
     quality: [u8; 2],
     unavailable: [bool; 2],
-) -> Result<[serde_json::Value; 2], String> {
+) -> Result<([serde_json::Value; 2], Fingerprint), String> {
     use super::turn_attribution::{Association, Interval, Task, Unattributed, WindowIndex};
     use std::collections::BTreeMap;
 
@@ -672,12 +774,7 @@ fn summarize_marker_join(
             .collect()
     });
     let mut counts = [JoinCounts::default(), JoinCounts::default()];
-    let reopened = std::fs::File::open(format!(
-        "/proc/self/fd/{}",
-        std::os::fd::AsRawFd::as_raw_fd(file)
-    ))
-    .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(reopened);
+    let mut reader = checked_reader(file)?;
     let mut header = [0; 20];
     reader
         .read_exact(&mut header)
@@ -774,25 +871,39 @@ fn summarize_marker_join(
                     .map_err(|_| "truncated supervisor unavailable frame")?;
                 current += 1;
             }
-            3 if current == 2 => break,
+            3 if current == 2 => {
+                let mut trailing = [0u8; 1];
+                if reader
+                    .read(&mut trailing)
+                    .map_err(|error| error.to_string())?
+                    != 0
+                {
+                    return Err("trailing supervisor stream data".into());
+                }
+                break;
+            }
             _ => return Err("invalid supervisor stream order".into()),
         }
     }
-    Ok(std::array::from_fn(|i| {
-        if unavailable[i] || counts[i].invalid {
-            return serde_json::json!({"status":"unavailable","reason":"collector unavailable or join group limit exceeded"});
-        }
-        let assigned: Vec<_> = counts[i]
+    let fingerprint = reader.fingerprint();
+    Ok((
+        std::array::from_fn(|i| {
+            if unavailable[i] || counts[i].invalid {
+                return serde_json::json!({"status":"unavailable","reason":"collector unavailable or join group limit exceeded"});
+            }
+            let assigned: Vec<_> = counts[i]
             .assigned
             .iter()
             .map(|((turn, hook), count)| serde_json::json!({"turn":turn,"hook":hook,"count":count}))
             .collect();
-        serde_json::json!({
-            "status":"partial", "scope":"observed supervisor apply intervals; temporal association is not causality",
-            "marker_quality":match quality[i] {0=>"unqualified-live-attach",1=>"recorded-loss",_=>"not-recorded"},
-            "observed":counts[i].observed, "assigned":assigned, "unmatched":counts[i].unmatched,
-        })
-    }))
+            serde_json::json!({
+                "status":"partial", "scope":"observed supervisor apply intervals; temporal association is not causality",
+                "marker_quality":match quality[i] {0=>"unqualified-live-attach",1=>"recorded-loss",_=>"not-recorded"},
+                "observed":counts[i].observed, "assigned":assigned, "unmatched":counts[i].unmatched,
+            })
+        }),
+        fingerprint,
+    ))
 }
 
 pub(crate) fn has_valid_turn_evidence(
@@ -825,6 +936,7 @@ pub(crate) fn summarize_bounded(
             &sessions,
             &execution,
             &binding,
+            stream.integrity,
         )
     })?
 }
@@ -1055,6 +1167,140 @@ mod tests {
             end(output)
         }).unwrap()
     }
+
+    #[test]
+    fn disk_spool_summarizes_more_than_memory_limit_and_reports_consistency() {
+        use std::os::fd::AsFd;
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let count = 325_000usize;
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = marker_descriptor::disk_section_stream_until(
+            &directory,
+            32 * 1024 * 1024,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            |output| {
+                header(output, target)?;
+                for index in 0..count {
+                    event(
+                        output,
+                        0,
+                        &SupervisorHookObservation {
+                            sequence: index as u64 + 1,
+                            pid: 42,
+                            tid: 42,
+                            generation: 1,
+                            leader_generation: 1,
+                            hook_id: 7,
+                            entry_ns: 11,
+                            exit_ns: 12,
+                        },
+                    )?;
+                }
+                collector_end(
+                    output,
+                    0,
+                    &serde_json::json!({"hook_totals":{"observed":count},
+                    "quality":"not-recorded","hook_quality":"unqualified-live-attach"}),
+                )?;
+                collector_unavailable(output, 1)?;
+                end(output)
+            },
+        )
+        .unwrap();
+        assert!(file.metadata().unwrap().len() > MAX_BYTES as u64);
+        marker_descriptor::validate_disk_stream(file.as_fd(), MAX_DISK_BYTES as i64).unwrap();
+        assert!(marker_descriptor::validate_sealed(file.as_fd(), MAX_DISK_BYTES as i64).is_err());
+        let (boundaries, sessions, execution) = fixture();
+        let result = summarize_with_binding(
+            &file,
+            target,
+            &boundaries,
+            &sessions,
+            &execution,
+            &JoinBinding::default(),
+            StreamIntegrity::Disk,
+        )
+        .unwrap();
+        assert_eq!(result[0]["observed"], count);
+        assert_eq!(
+            result[0]["spool_consistency"],
+            "unsealed-two-pass-digest-match"
+        );
+        assert_eq!(result[1]["status"], "unavailable");
+    }
+
+    #[test]
+    fn disk_spool_rejects_bad_descriptor_and_exhausted_budget() {
+        use std::os::fd::AsFd;
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(
+            marker_descriptor::disk_section_stream_until(&directory, 3, deadline, |output| {
+                output.write_all(b"four").map_err(|error| error.to_string())
+            })
+            .is_err()
+        );
+        assert!(
+            marker_descriptor::disk_section_stream_until(
+                &directory,
+                8,
+                std::time::Instant::now(),
+                |output| { output.write_all(b"late").map_err(|error| error.to_string()) }
+            )
+            .is_err()
+        );
+        let writable_path = directory.join(format!("asb-spool-writable-{}", std::process::id()));
+        let mut writable = std::fs::File::create(&writable_path).unwrap();
+        writable.write_all(b"test").unwrap();
+        assert!(
+            marker_descriptor::validate_disk_stream(writable.as_fd(), MAX_DISK_BYTES as i64)
+                .is_err()
+        );
+        let named = std::fs::File::open(&writable_path).unwrap();
+        assert!(
+            marker_descriptor::validate_disk_stream(named.as_fd(), MAX_DISK_BYTES as i64).is_err()
+        );
+        drop(named);
+        drop(writable);
+        std::fs::remove_file(writable_path).unwrap();
+    }
+
+    #[test]
+    fn disk_spool_two_complete_passes_detect_changes() {
+        use std::os::fd::AsRawFd;
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = marker_descriptor::disk_section_stream_until(
+            &directory,
+            100,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            |output| {
+                output
+                    .write_all(b"abcdefgh")
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        let mut first = checked_reader(&file).unwrap();
+        std::io::copy(&mut first, &mut std::io::sink()).unwrap();
+        let first = first.fingerprint();
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .unwrap();
+        writer.write_all(b"AB").unwrap();
+        drop(writer);
+        let mut second = checked_reader(&file).unwrap();
+        std::io::copy(&mut second, &mut std::io::sink()).unwrap();
+        assert!(validate_passes(8, 8, first, second.fingerprint()).is_err());
+        assert!(validate_passes(8, 9, first, first).is_err());
+        assert!(validate_passes(8, 8, first, first).is_ok());
+    }
     #[test]
     fn mixed_stream_correlates_only_matching_attempt_and_reports_marker_loss() {
         use super::super::replay_marker::Marker;
@@ -1140,9 +1386,16 @@ mod tests {
                 }
                 end(output)
             }).unwrap();
-            let result =
-                summarize_with_binding(&file, target, &boundaries, &sessions, &execution, &binding)
-                    .unwrap();
+            let result = summarize_with_binding(
+                &file,
+                target,
+                &boundaries,
+                &sessions,
+                &execution,
+                &binding,
+                StreamIntegrity::Sealed,
+            )
+            .unwrap();
             let joined = &result[0]["replay_apply_observation"];
             assert_eq!(result[0]["capture_quality"]["recorded_hook_loss"], true);
             if marker_loss {
@@ -1160,6 +1413,7 @@ mod tests {
                     &sessions,
                     &execution,
                     &mismatched,
+                    StreamIntegrity::Sealed,
                 )
                 .unwrap();
                 assert_eq!(
