@@ -22,6 +22,7 @@ pub(crate) struct TargetLaunch {
 /// Private framing, including explicit client `argv[0]`, not the gate's `argv[0]`.
 pub(crate) const FORMAT: &str = "--asb-launch-v1";
 
+#[derive(Clone)]
 pub(crate) struct CommandRoute {
     program: OsString,
     prefix: usize,

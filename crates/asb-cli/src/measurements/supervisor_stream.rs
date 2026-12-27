@@ -169,6 +169,61 @@ pub(crate) fn project_bounded<T: Send + 'static>(
     })
 }
 
+/// Distinguish rejection before ownership transfer from a running worker.
+pub(crate) fn project_bounded_owned<T: Send + 'static, O: Send + 'static>(
+    deadline: std::time::Instant,
+    owner: O,
+    work: impl FnOnce(O) -> T + Send + 'static,
+) -> Result<T, (String, Option<O>)> {
+    if crate::interruption::requested() || std::time::Instant::now() >= deadline {
+        return Err((
+            "supervisor projection unavailable after deadline or interruption".into(),
+            Some(owner),
+        ));
+    }
+    let Some(permit) = ProjectionPermit::try_acquire() else {
+        return Err(("optional supervisor projection busy".into(), Some(owner)));
+    };
+    // The slot remains recoverable if spawning the thread itself fails.
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some((owner, permit, work))));
+    let worker_slot = slot.clone();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    if let Err(error) = std::thread::Builder::new()
+        .name("asb-supervisor-projection".into())
+        .spawn(move || {
+            let (owner, _permit, work) = worker_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("projection worker owns slot");
+            let _ = sender.send(work(owner));
+        })
+    {
+        let (owner, _, _) = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("failed spawn retains slot");
+        return Err((error.to_string(), Some(owner)));
+    }
+    loop {
+        if crate::interruption::requested() {
+            return Err(("supervisor summary interrupted".into(), None));
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(("supervisor summary deadline exceeded".into(), None));
+        }
+        match receiver.recv_timeout(remaining.min(std::time::Duration::from_millis(50))) {
+            Ok(value) => return Ok(value),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(("supervisor summary worker exited".into(), None));
+            }
+        }
+    }
+}
+
 impl AgentSummaryPermit {
     fn try_acquire() -> Option<Self> {
         ACTIVE_AGENT_SUMMARY
@@ -915,6 +970,41 @@ pub(crate) fn wait_bounded<T: Send + 'static>(
             }
         }
     }
+}
+
+/// Start cleanup even if the caller is interrupted; custody stays with the
+/// worker until it returns, while the caller waits for at most the deadline.
+pub(crate) fn cleanup_bounded<O: Send + 'static>(
+    deadline: std::time::Instant,
+    owner: O,
+    work: impl FnOnce(O) + Send + 'static,
+) -> Result<(), (String, Option<O>)> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some((owner, work))));
+    let worker_slot = slot.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("asb-supervisor-cleanup".into())
+        .spawn(move || {
+            let (owner, work) = worker_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("cleanup worker owns slot");
+            work(owner);
+            let _ = sender.send(());
+        })
+    {
+        let (owner, _) = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("failed spawn retains cleanup");
+        return Err((error.to_string(), Some(owner)));
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    receiver
+        .recv_timeout(remaining)
+        .map_err(|error| (error.to_string(), None))
 }
 
 #[cfg(test)]

@@ -109,7 +109,8 @@ building blocks, not qualified attribution. They exchange a sealed marker inode
 over a Unix descriptor channel and can send an ENABLE decision only when the
 caller has independently authenticated the supervisor, checked the returned
 inode and retained a ready observer. Their `observer_ready` input is not proof
-of any of those prerequisites. No production caller enables them yet. A marker
+of any of those prerequisites. The isolated replay controller opts into the
+marker when its peer, pinned-inode and observer-readiness checks succeed. A marker
 or `attached-unqualified` receipt does not establish collector completeness,
 operation ownership, or per-turn attribution. The offline protocol fixture is
 `crates/asb-cli/tests/benchmark_replay_marker_handoff.py`.
