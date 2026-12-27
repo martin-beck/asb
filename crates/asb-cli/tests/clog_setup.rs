@@ -119,8 +119,11 @@ fn non_utf8_preview_guidance_requires_the_selected_project() {
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("Project path is not UTF-8"));
-    assert!(text.contains("change to the selected project"));
-    assert!(text.contains("retain the original `--project-dir` argument"));
+    assert!(text.contains("rerun the same `clog setup` command with `--apply --yes`"));
+    assert!(text.contains("preserving all original options"));
+    assert!(text.contains("`--project-dir` and `--collector` arguments"));
+    assert!(text.contains("Landlock helper"));
+    assert!(!text.contains("AppArmor helper"));
     assert!(!selected.join("tools").exists());
     assert!(!other.join("tools").exists());
     fs::remove_dir_all(selected_parent).unwrap();
