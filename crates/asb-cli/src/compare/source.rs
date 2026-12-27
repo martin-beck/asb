@@ -505,6 +505,12 @@ mod tests {
             valid["apparmor-session-temporal"]["callback_candidates"]["status"],
             "candidate-temporal-observation"
         );
+        let mut invalid_rows = run.clone();
+        invalid_rows["agent_temporal_observations"]["apparmor"]["by_session_turn"] =
+            serde_json::json!([{"session":1,"turn":1,"events":1}]);
+        let mut actual = documents.clone();
+        validate_session_temporal_publication(&mut actual, Some(&invalid_rows));
+        assert_eq!(actual["apparmor-session-temporal"]["status"], "unavailable");
         for flag in [
             serde_json::json!(false),
             serde_json::Value::Null,
@@ -2651,6 +2657,10 @@ fn validate_session_temporal_publication(
                 })
                 || !value["by_session_turn"].as_array().is_some_and(|rows| {
                     rows.len() <= 4096
+                        && (!timeline
+                            .as_ref()
+                            .is_some_and(|timeline| timeline.incomplete_sessions())
+                            || rows.is_empty())
                         && rows.iter().all(|row| {
                             row["session"]
                                 .as_u64()
