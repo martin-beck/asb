@@ -7,7 +7,11 @@ use crate::measurements::{self, Session};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub(super) fn decode(session: &Session, raw: &Path, quality: &Quality) -> Result<Decoded, String> {
+pub(super) fn decode(
+    session: &mut Session,
+    raw: &Path,
+    quality: &Quality,
+) -> Result<Decoded, String> {
     let executable = measurements::resolve_executable(session.tool_dir.as_deref(), "perf");
     let executable = crate::tools::host_executable(&executable)
         .ok_or("SPE offline decoder is unavailable; install the matching perf tool")?;
@@ -39,11 +43,11 @@ pub(super) fn decode(session: &Session, raw: &Path, quality: &Quality) -> Result
     )?;
     let deadline = Instant::now() + Duration::from_secs(120);
     let completion = loop {
-        if let Some(completion) = producer.poll()? {
+        if let Some(completion) = session.poll_owned_producer("SPE decoder", &mut producer)? {
             break completion;
         }
         if Instant::now() >= deadline {
-            let completion = producer.stop();
+            let completion = session.stop_owned_producer("SPE decoder", &mut producer);
             return Err(format!(
                 "SPE offline decoding timed out; cleanup confirmed {:?}; raw and decoder captures retained",
                 completion.guardian_cleanup_confirmed

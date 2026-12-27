@@ -114,6 +114,22 @@ fn command(gate: &Path, program: &str, args: &[String]) -> (Command, crate::laun
 
 struct ReleaseOnDrop(std::path::PathBuf);
 
+struct KillPinnedOnDrop(std::fs::File);
+
+impl Drop for KillPinnedOnDrop {
+    fn drop(&mut self) {
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            );
+        }
+    }
+}
+
 fn supervisor_lifecycle_gate(script: String) -> ManagedGate {
     // As with the other managed-gate tests, run `cargo build --locked` first;
     // CI builds the guardian binary from the same checkout before testing.
@@ -282,6 +298,199 @@ fn assert_fixture_exited(identity: &std::fs::File) {
     assert_ne!(event.revents & libc::POLLIN, 0);
 }
 
+#[test]
+fn missing_guardian_receipt_never_releases_the_output_owner() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    const ISOLATED: &str = "ASB_GATE_MISSING_RECEIPT_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        let name = format!(
+            "{}::missing_guardian_receipt_never_releases_the_output_owner",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let directory = root();
+    let ready = directory.join("ready");
+    let descendant = directory.join("descendant");
+    let release = directory.join("release");
+    let _release = ReleaseOnDrop(release.clone());
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let script = format!(
+        "import os,time\np=os.fork()\nif p==0:\n open({:?},'w').write(str(os.getpid()))\n open({:?},'w').close()\n while not os.path.exists({:?}): time.sleep(.01)\n os._exit(0)\nwhile True: time.sleep(.01)\n",
+        descendant.to_str().unwrap(),
+        ready.to_str().unwrap(),
+        release.to_str().unwrap()
+    );
+    let (mut command, route) = command(&binary, "/usr/bin/python3", &["-c".into(), script]);
+    let mut gate = Admission::with_natural_descendants(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let principal = gate.start_measured_principal().unwrap();
+    let principal_identity = fixture_pidfd(principal);
+    let _principal_cleanup = KillPinnedOnDrop(principal_identity.try_clone().unwrap());
+    gate.resume_measured_principal(principal).unwrap();
+    wait_for_fixture_file(&ready);
+    let descendant_pid: u32 = std::fs::read_to_string(&descendant)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let descendant_identity = fixture_pidfd(descendant_pid);
+    let _descendant_cleanup = KillPinnedOnDrop(descendant_identity.try_clone().unwrap());
+    let guardian_identity = fixture_pidfd(gate.id());
+    gate.lose_receipt_for_test();
+    assert_eq!(
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                guardian_identity.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        },
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while gate.try_wait().is_ok_and(|status| status.is_none()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let lock = directory.join("owner.lock");
+    let owner = Arc::new(crate::output_lock::OutputLock::acquire(&lock, "busy").unwrap());
+    let receipt = gate.retain_until_quiescent();
+    crate::measurements::retain_owner_until_custody(receipt.clone(), Some(owner.clone()));
+    drop(owner);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!receipt.load(Ordering::Acquire));
+    assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
+    std::fs::write(&release, "release").unwrap();
+    assert_eq!(
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                principal_identity.as_raw_fd(),
+                libc::SIGTERM,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        },
+        0
+    );
+    for identity in [&principal_identity, &descendant_identity] {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut event = libc::pollfd {
+            fd: identity.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        while unsafe { libc::poll(&mut event, 1, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_ne!(event.revents & libc::POLLIN, 0);
+    }
+}
+
+#[test]
+fn failed_proof_worker_spawn_returns_promptly_and_keeps_guardian_and_owner() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    const ISOLATED: &str = "ASB_GATE_PROOF_SPAWN_FAULT_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        let name = format!(
+            "{}::failed_proof_worker_spawn_returns_promptly_and_keeps_guardian_and_owner",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let directory = root();
+    let ready = directory.join("ready");
+    let release = directory.join("release");
+    let _release = ReleaseOnDrop(release.clone());
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let script = format!(
+        "from pathlib import Path\nimport time\nPath({:?}).touch()\nwhile not Path({:?}).exists(): time.sleep(.01)\n",
+        ready.to_str().unwrap(),
+        release.to_str().unwrap()
+    );
+    let (mut command, route) = command(&binary, "/usr/bin/python3", &["-c".into(), script]);
+    let mut gate = Admission::with_natural_descendants(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let principal = gate.start_measured_principal().unwrap();
+    gate.resume_measured_principal(principal).unwrap();
+    wait_for_fixture_file(&ready);
+    let guardian_pid = gate.id();
+    let guardian = fixture_pidfd(guardian_pid);
+    let lock = directory.join("owner.lock");
+    let owner = Arc::new(crate::output_lock::OutputLock::acquire(&lock, "busy").unwrap());
+    inject_proof_worker_spawn_failure();
+    let start = Instant::now();
+    let receipt = gate.retain_until_quiescent();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    crate::measurements::retain_owner_until_custody(receipt.clone(), Some(owner.clone()));
+    drop(owner);
+    assert!(!receipt.load(Ordering::Acquire));
+    assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
+    std::fs::write(&release, "release").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut poll = libc::pollfd {
+        fd: guardian.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    while unsafe { libc::poll(&mut poll, 1, 0) } == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(poll.revents & libc::POLLIN, 0);
+    assert!(!receipt.load(Ordering::Acquire));
+    assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
+    let mut status = 0;
+    assert_eq!(
+        unsafe { libc::waitpid(guardian_pid as i32, &mut status, 0) },
+        guardian_pid as i32
+    );
+}
+
 fn wait_for_fixture_file(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !path.exists() {
@@ -442,6 +651,7 @@ fn supervisor_fixture_timeout_reports_unconfirmed_until_owned_exit() {
         "{error}"
     );
     assert!(gate.child.is_none());
+    assert!(!gate.quiescence_confirmed());
     drop(gate);
     scope.wait_finished();
     assert!(settled.exists());
@@ -643,10 +853,47 @@ fn delayed_readiness_checks_operation_deadline_before_continue() {
     let _actual_guardian_status = gate
         .stop()
         .expect("no matching quiescence for unresumed guardian");
+    assert!(gate.quiescence_confirmed());
     assert!(
         !marker.exists(),
         "cancelling the stopped guardian launched the client"
     );
+}
+
+#[test]
+fn admitted_gate_revalidates_after_original_startup_deadline() {
+    let scope = test_support::Scope::new();
+    let directory = root();
+    let marker = directory.join("started");
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(
+        &binary,
+        "/bin/sh",
+        &["-c".into(), "printf started > started".into()],
+    );
+    command.current_dir(&directory);
+    let mut gate = Admission::new(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    gate.wait_stopped().unwrap();
+    let deadline = gate.startup_deadline;
+    while Instant::now() <= deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    gate.wait_stopped().unwrap();
+    gate.resume().unwrap();
+    assert!(gate.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "started");
+    drop(gate);
+    scope.wait_finished();
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -1924,6 +2171,34 @@ fn natural_gate_rejects_old_capability_before_resume() {
     gate.stop().unwrap();
     assert!(!marker.exists());
     assert!(reaped.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cancelled_principal_start_returns_none_and_settles_admitted_guardian() {
+    let root = root();
+    let marker = root.join("must-not-run");
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("asb");
+    let (mut command, route) = command(
+        &binary,
+        "/bin/sh",
+        &["-c".into(), "printf unsafe > must-not-run".into()],
+    );
+    command.current_dir(&root);
+    let mut gate = Admission::with_natural_descendants(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    assert_eq!(gate.start_measured_principal_when(|| false).unwrap(), None);
+    gate.stop().unwrap();
+    assert!(gate.quiescence_confirmed());
+    assert!(!marker.exists());
     std::fs::remove_dir_all(root).unwrap();
 }
 

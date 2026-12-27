@@ -122,6 +122,9 @@ impl Capture {
         &self.path
     }
     pub(crate) fn freeze(&mut self) -> Result<(), String> {
+        if self.stopped.is_some() {
+            return self.verify_stopped();
+        }
         #[cfg(target_os = "linux")]
         if self.reserved_bytes.is_some() {
             return Err(format!(

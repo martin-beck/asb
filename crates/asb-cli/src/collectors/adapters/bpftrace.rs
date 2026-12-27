@@ -389,19 +389,26 @@ impl measurements::Session {
                 DENSE_PROFILE_GATE_STARTUP_TIMEOUT,
             )?;
             if let Err(error) = wait_for_profile_ready(
-                || collector.producer.poll(),
+                || {
+                    self.check_startup_collector_health()?;
+                    collector.producer.startup_poll()
+                },
                 &collector.captures[0],
                 &collector.captures[1],
                 DENSE_PROFILE_READY_TIMEOUT,
             ) {
-                return Err(collector.startup_failure(
+                #[cfg(target_os = "linux")]
+                self.request_scoped_startup_stops();
+                return Err(self.collector_startup_failure(
+                    collector,
                     format!(
                         "bpftrace program {} did not become ready: {error}",
                         program.path
                     ),
-                    self._directory_owner.clone(),
                 ));
             }
+            #[cfg(target_os = "linux")]
+            Self::register_startup_collector_stop(&collector);
             self.collectors.push(collector);
         }
         Ok(())
@@ -440,19 +447,26 @@ impl measurements::Session {
             match admitted {
                 Ok(mut collector) => {
                     if let Err(error) = wait_for_profile_ready(
-                        || collector.producer.poll(),
+                        || {
+                            self.check_startup_collector_health()?;
+                            collector.producer.startup_poll()
+                        },
                         &collector.captures[0],
                         &collector.captures[1],
                         DENSE_PROFILE_READY_TIMEOUT,
                     ) {
-                        return Err(collector.startup_failure(
+                        #[cfg(target_os = "linux")]
+                        self.request_scoped_startup_stops();
+                        return Err(self.collector_startup_failure(
+                            collector,
                             format!(
                                 "bpftrace profile {} did not become ready: {error}",
                                 profile.name
                             ),
-                            self._directory_owner.clone(),
                         ));
                     }
+                    #[cfg(target_os = "linux")]
+                    Self::register_startup_collector_stop(&collector);
                     self.collectors.push(collector);
                 }
                 Err(error) => {
@@ -571,6 +585,13 @@ pub(crate) fn wait_for_profile_ready(
         }
         let text = stdout.startup_diagnostic(4096)?;
         if text.lines().any(|line| line == "ASB_BPFTRACE_READY") {
+            if let Some(completion) = poll()? {
+                return Err(format!(
+                    "collector exited at attachment acknowledgement: {:?}; {}",
+                    completion.exit,
+                    completion.error.unwrap_or_default()
+                ));
+            }
             return Ok(());
         }
         if Instant::now() >= deadline {

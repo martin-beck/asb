@@ -257,6 +257,15 @@ fn send_with_deadline(
     descriptor: BorrowedFd<'_>,
     deadline: std::time::Instant,
 ) -> io::Result<()> {
+    send_with_check(socket, descriptor, deadline, &mut || Ok(()))
+}
+
+pub(crate) fn send_with_check(
+    socket: BorrowedFd<'_>,
+    descriptor: BorrowedFd<'_>,
+    deadline: std::time::Instant,
+    check: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     let mut byte = FRAME;
     let mut iov = libc::iovec {
         iov_base: (&mut byte as *mut u8).cast(),
@@ -284,7 +293,7 @@ fn send_with_deadline(
             .cast::<libc::c_int>()
             .write_unaligned(descriptor.as_raw_fd());
         loop {
-            wait(socket, libc::POLLOUT, deadline)?;
+            wait_with_check(socket, libc::POLLOUT, deadline, check)?;
             let count = libc::sendmsg(
                 socket.as_raw_fd(),
                 &message,
@@ -312,7 +321,17 @@ fn send_with_deadline(
 }
 
 fn wait(socket: BorrowedFd<'_>, events: i16, deadline: std::time::Instant) -> io::Result<()> {
+    wait_with_check(socket, events, deadline, &mut || Ok(()))
+}
+
+fn wait_with_check(
+    socket: BorrowedFd<'_>,
+    events: i16,
+    deadline: std::time::Instant,
+    check: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     loop {
+        check()?;
         if crate::interruption::requested() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,

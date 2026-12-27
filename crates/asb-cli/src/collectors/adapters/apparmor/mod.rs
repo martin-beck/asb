@@ -1485,15 +1485,43 @@ impl measurements::Session {
         let root = object
             .parent()
             .ok_or("AppArmor collector directory missing")?;
-        let installation_locks = lock_installation(root)?;
-        crate::interruption::check().map_err(|error| error.to_string())?;
+        let keys = crate::install::destination_keys(root).map_err(|error| error.to_string())?;
+        let mut installation_locks = Vec::new();
+        let mut interrupted = false;
+        for key in &keys {
+            let lock = crate::output_lock::OutputLock::acquire_shared_for_with_check(
+                key,
+                "another installation owns the AppArmor collector; wait for it to finish and retry",
+                std::time::Duration::from_secs(30),
+                || {
+                    self.check_startup_collector_health()?;
+                    if crate::interruption::requested() {
+                        interrupted = true;
+                        return Err("AppArmor installation lock wait interrupted".into());
+                    }
+                    Ok(())
+                },
+            );
+            match lock {
+                Ok(lock) => installation_locks.push(lock),
+                Err(error) => {
+                    #[cfg(target_os = "linux")]
+                    self.request_scoped_startup_stops();
+                    if interrupted {
+                        self.mark_startup_interrupted();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.check_startup_interruption()?;
         crate::tools::apparmor_core::require_current_sources(root)?;
         if measurements::resolve_executable(self.tool_dir.as_deref(), "apparmor-core")
             != root.join("bin/apparmor-core")
         {
             return Err("AppArmor collector helper changed after preflight; reinstall apparmor-core and retry".into());
         }
-        crate::interruption::check().map_err(|error| error.to_string())?;
+        self.check_startup_interruption()?;
         #[cfg(target_os = "linux")]
         let channel = self.boundary_channels_requested || self.replay_marker_descriptor.is_some();
         #[cfg(target_os = "linux")]
@@ -1552,8 +1580,28 @@ impl measurements::Session {
         #[cfg(target_os = "linux")]
         if let Some(marker) = self.replay_marker_descriptor.as_ref() {
             use std::os::fd::AsFd;
-            if let Err(error) = collector.producer.channel_send_marker(marker.as_fd()) {
-                return Err(collector.startup_failure(error, self._directory_owner.clone()));
+            let marker = match marker.try_clone() {
+                Ok(marker) => marker,
+                Err(error) => {
+                    return Err(self.collector_startup_failure(collector, error.to_string()));
+                }
+            };
+            if let Err(error) = collector
+                .producer
+                .channel_send_marker(marker.as_fd(), &mut || {
+                    self.check_startup_collector_health()
+                })
+            {
+                return Err(match error {
+                    measurements::MarkerHandoffFailure::Interrupted => self
+                        .interrupted_collector_startup(
+                            collector,
+                            "AppArmor marker handoff interrupted",
+                        ),
+                    measurements::MarkerHandoffFailure::Failed(error) => {
+                        self.collector_startup_failure(collector, error)
+                    }
+                });
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -1570,15 +1618,29 @@ impl measurements::Session {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             if crate::interruption::requested() {
-                return Err(collector.startup_failure(
-                    "AppArmor attachment interrupted".into(),
-                    self._directory_owner.clone(),
-                ));
+                if let Err(error) = self.check_startup_collector_health() {
+                    return Err(self.collector_startup_failure(collector, error));
+                }
+                match collector.producer.startup_poll() {
+                    Ok(None) => (),
+                    Ok(Some(_)) => {
+                        return Err(self.collector_startup_failure(
+                            collector,
+                            "AppArmor collector exited during interruption".into(),
+                        ));
+                    }
+                    Err(error) => return Err(self.collector_startup_failure(collector, error)),
+                }
+                return Err(self
+                    .interrupted_collector_startup(collector, "AppArmor attachment interrupted"));
             }
-            let polled = match collector.producer.poll() {
+            if let Err(error) = self.check_startup_collector_health() {
+                return Err(self.collector_startup_failure(collector, error));
+            }
+            let polled = match collector.producer.startup_poll() {
                 Ok(polled) => polled,
                 Err(error) => {
-                    return Err(collector.startup_failure(error, self._directory_owner.clone()));
+                    return Err(self.collector_startup_failure(collector, error));
                 }
             };
             if let Some(done) = polled {
@@ -1591,42 +1653,52 @@ impl measurements::Session {
                     done.error.unwrap_or_default(),
                     diagnostic
                 );
-                return Err(collector.startup_failure(error, self._directory_owner.clone()));
+                return Err(self.collector_startup_failure(collector, error));
             }
             let prefix = match collector.captures[0].startup_bytes(4096) {
                 Ok(prefix) => prefix,
                 Err(error) => {
-                    return Err(collector.startup_failure(error, self._directory_owner.clone()));
+                    return Err(self.collector_startup_failure(collector, error));
                 }
             };
             match protocol::ready(&prefix) {
                 Ok(true) => {
+                    if let Err(error) = self.check_startup_collector_health() {
+                        return Err(self.collector_startup_failure(collector, error));
+                    }
+                    if let Err(error) = collector.producer.startup_poll().and_then(|result| {
+                        if result.is_some() {
+                            Err("AppArmor collector exited at hook receipts".into())
+                        } else {
+                            Ok(())
+                        }
+                    }) {
+                        return Err(self.collector_startup_failure(collector, error));
+                    }
                     let receipt = match protocol::ready_target(&prefix) {
                         Ok(receipt) => receipt,
                         Err(error) => {
-                            return Err(
-                                collector.startup_failure(error, self._directory_owner.clone())
-                            );
+                            return Err(self.collector_startup_failure(collector, error));
                         }
                     };
                     if receipt.pid != target.pid
                         || receipt.start_ticks != target.start_time_ticks
                         || receipt.attach != self.state::<State>().borrow().attach
                     {
-                        return Err(collector.startup_failure(
+                        return Err(self.collector_startup_failure(
+                            collector,
                             "AppArmor helper receipted a different target or capture mode".into(),
-                            self._directory_owner.clone(),
                         ));
                     }
                     break;
                 }
                 Err(error) => {
-                    return Err(collector.startup_failure(error, self._directory_owner.clone()));
+                    return Err(self.collector_startup_failure(collector, error));
                 }
                 Ok(false) if std::time::Instant::now() >= deadline => {
-                    return Err(collector.startup_failure(
+                    return Err(self.collector_startup_failure(
+                        collector,
                         "timed out waiting for AppArmor hook receipts".into(),
-                        self._directory_owner.clone(),
                     ));
                 }
                 Ok(false) => std::thread::sleep(std::time::Duration::from_millis(10)),

@@ -2291,7 +2291,7 @@ pub(crate) fn publish(
                     boundaries.clone(),
                     sessions.clone(),
                     execution,
-                    std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    std::time::Instant::now() + super::supervisor_stream::SUMMARY_BUDGET,
                 )
             });
         session.supervisor_temporal_observations = Some(result.unwrap_or_else(|_| {

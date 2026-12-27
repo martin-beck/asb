@@ -2,6 +2,23 @@
 //! phase; live provider custody surrounds the whole workload pipeline.
 use super::*;
 
+fn replay_disposition_with_startup(
+    facts: RunFacts<'_>,
+    startup_ignored: Vec<String>,
+    no_replay_divergences: bool,
+) -> (bool, RunDisposition) {
+    let operational_success =
+        facts.replay_operational_success() && startup_ignored.is_empty() && no_replay_divergences;
+    let mut disposition = RunDisposition::from_facts(facts);
+    for reason in startup_ignored {
+        let mut failure = RunFailure::new(FailureKind::CollectorError, reason);
+        failure.ignored = true;
+        failure.severity = "warning";
+        disposition.ignored_failures.push(failure);
+    }
+    (operational_success, disposition)
+}
+
 /// An explicitly approximate replay must prepare the locally available native
 /// workload material before it can report the recorded/material difference.
 /// Strict replay keeps the cassette-bound offline material requirement.
@@ -1921,16 +1938,11 @@ impl ResultFacts {
             workload_cleanup_confirmed,
             proxy_cleanup_confirmed: proxy_evidence.cleanup_confirmed,
         };
-        let operational_success = facts.replay_operational_success()
-            && startup_ignored.is_empty()
-            && proxy_evidence.replay_divergences.is_empty();
-        let mut disposition = RunDisposition::from_facts(facts);
-        for reason in startup_ignored {
-            let mut failure = RunFailure::new(FailureKind::CollectorError, reason);
-            failure.ignored = true;
-            failure.severity = "warning";
-            disposition.ignored_failures.push(failure);
-        }
+        let (operational_success, mut disposition) = replay_disposition_with_startup(
+            facts,
+            startup_ignored,
+            proxy_evidence.replay_divergences.is_empty(),
+        );
         for divergence in &proxy_evidence.replay_divergences {
             disposition.ignored_failures.push(RunFailure::ignored(
                 divergence.kind,
@@ -2458,6 +2470,36 @@ impl Publication<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn qualified_unavailability_does_not_create_an_ignored_replay_failure() {
+        use super::*;
+        let evaluation = crate::workloads::outcome::EvaluationOutcome::binary(true);
+        let facts = || RunFacts {
+            evaluation: &evaluation,
+            ignore_evaluation: false,
+            ignore_agent: false,
+            ignore_collector: false,
+            evaluation_kind: crate::workloads::KnownEvaluationKind::BundledFixture,
+            process_success: true,
+            execution_timed_out: false,
+            agent_failure: None,
+            capture_incomplete: false,
+            run_error: None,
+            collector_error: None,
+            output_error: None,
+            provider_cleanup_error: None,
+            workload_cleanup_confirmed: true,
+            proxy_cleanup_confirmed: true,
+        };
+        let (success, disposition) = replay_disposition_with_startup(facts(), Vec::new(), true);
+        assert!(success);
+        assert!(disposition.ignored_failures.is_empty());
+        let (success, disposition) =
+            replay_disposition_with_startup(facts(), vec!["failed collector".into()], true);
+        assert!(!success);
+        assert_eq!(disposition.ignored_failures.len(), 1);
+    }
+
     #[test]
     fn approximate_replay_prepares_local_material_before_reporting_the_difference() {
         assert!(super::requires_recorded_material(

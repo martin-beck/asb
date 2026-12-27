@@ -14,6 +14,14 @@ pub(super) struct OwnedChannel {
 }
 
 impl OwnedChannel {
+    #[cfg(test)]
+    pub(super) fn from_test_stream(socket: UnixStream) -> Self {
+        Self {
+            socket,
+            write_closed: false,
+        }
+    }
+
     #[allow(dead_code)] // Infrastructure only; no production caller has been qualified.
     pub(super) fn raw_fd(&self) -> RawFd {
         self.socket.as_raw_fd()
@@ -41,14 +49,24 @@ impl OwnedChannel {
     }
 
     #[allow(dead_code)] // Marker startup remains opt-in until integration is qualified.
-    pub(super) fn send_marker(&mut self, descriptor: BorrowedFd<'_>) -> io::Result<()> {
+    pub(super) fn send_marker(
+        &mut self,
+        descriptor: BorrowedFd<'_>,
+        deadline: std::time::Instant,
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.write_closed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "collector channel write side is closed",
             ));
         }
-        crate::measurements::marker_descriptor::send(self.socket.as_fd(), descriptor)
+        crate::measurements::marker_descriptor::send_with_check(
+            self.socket.as_fd(),
+            descriptor,
+            deadline,
+            check,
+        )
     }
 
     pub(super) fn close_writes(&mut self) -> io::Result<()> {

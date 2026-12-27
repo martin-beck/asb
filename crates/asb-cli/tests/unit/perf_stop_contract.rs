@@ -278,7 +278,7 @@ fn installed_offline_decoder_runs_once_with_closed_environment_and_retains_faile
             })
         } else {
             validate_record(
-                &session,
+                &mut session,
                 &artifact,
                 if mode == "timeout" {
                     Duration::from_millis(30)
@@ -299,6 +299,67 @@ fn installed_offline_decoder_runs_once_with_closed_environment_and_retains_faile
             mode != "valid"
         );
         assert!(artifact.is_file());
+    }
+}
+
+#[test]
+fn flamegraph_requires_successful_perf_record_validation() {
+    for (decoder_exit, expected) in [(0, "completed"), (2, "unavailable")] {
+        let fixture = Fixture::new();
+        let tools = fixture.0.join("tools");
+        for (tool, name, script) in [
+            ("perf", "perf", format!("#!/bin/sh\nexit {decoder_exit}\n")),
+            (
+                "flamegraph",
+                "stackcollapse-perf.pl",
+                "#!/bin/sh\nprintf 'fixture;frame 1\\n'\n".to_owned(),
+            ),
+            (
+                "flamegraph",
+                "flamegraph",
+                "#!/bin/sh\nprintf '<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\\n'\n"
+                    .to_owned(),
+            ),
+        ] {
+            let executable = tools.join(tool).join("bin").join(name);
+            fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            crate::write_test_file(&fixture.0, &executable, script).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let artifact = fixture.0.join("perf.data");
+        fs::write(&artifact, b"synthetic perf fixture").unwrap();
+        let mut session = fixture.session();
+        session.tool_dir = Some(tools);
+        session.set_artifact(SharedArtifact::StackSamples, artifact);
+        let mut completion = measurements::ProducerCompletion::test_completed(
+            std::process::ExitStatus::from_raw(libc::SIGINT),
+        );
+        completion.interruption_requested = true;
+        completion.interruption_acknowledged = true;
+        completion.guardian_cleanup_confirmed = Some(true);
+        let mut captures = [
+            crate::evidence::Capture::create(&fixture.0.join("record.stdout")).unwrap(),
+            crate::evidence::Capture::create(&fixture.0.join("record.stderr")).unwrap(),
+        ];
+        for capture in &mut captures {
+            capture.freeze().unwrap();
+        }
+        let context = ProcessContext::from_completion(
+            "perf",
+            &completion,
+            ["", ""],
+            [&captures[0], &captures[1]],
+        );
+        assert_eq!(process(&mut session, &context).is_ok(), decoder_exit == 0);
+        session.write_flamegraph().unwrap();
+        let status: serde_json::Value =
+            serde_json::from_slice(&fs::read(session.dir.join("flamegraph.json")).unwrap())
+                .unwrap();
+        assert_eq!(status["status"], expected);
+        assert_eq!(
+            session.dir.join("flamegraph.svg").exists(),
+            decoder_exit == 0
+        );
     }
 }
 

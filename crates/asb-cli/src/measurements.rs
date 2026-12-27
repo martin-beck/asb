@@ -186,7 +186,48 @@ pub(crate) mod supervisor_observation;
 #[cfg(target_os = "linux")]
 pub(crate) mod supervisor_stream;
 #[cfg(target_os = "linux")]
+pub(crate) use producer::StartupFailureStopGuard;
+#[cfg(target_os = "linux")]
+pub(crate) use producer::{current_startup_owner, record_current_custody_failure};
+#[derive(Clone, Copy)]
+pub(crate) enum ConstructorInterruption {
+    Preflight,
+    Settled,
+}
+thread_local! {
+    static CONSTRUCTOR_INTERRUPTED: std::cell::Cell<Option<ConstructorInterruption>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static TEST_STARTUP_SETTLEMENT_BUDGET: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_test_startup_settlement_budget(budget: Option<Duration>) {
+    TEST_STARTUP_SETTLEMENT_BUDGET.with(|slot| slot.set(budget));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn successful_run_fixture() -> RunMeasurement<'static> {
+    lifecycle_fault_tests::successful_run_fixture()
+}
+
+pub(crate) fn take_constructor_interruption() -> Option<ConstructorInterruption> {
+    CONSTRUCTOR_INTERRUPTED.with(|state| state.replace(None))
+}
+#[cfg(target_os = "linux")]
 pub(crate) use collector_channel_launcher::entry as collector_channel_launch;
+#[cfg(target_os = "linux")]
+pub(crate) use producer::MarkerHandoffFailure;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use producer::StartupObservation;
+#[cfg(target_os = "linux")]
+pub(crate) use producer::StartupPoll;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use producer::{
+    inject_admission_cleanup_failure, inject_before_principal_pause, inject_early_capture_failure,
+    inject_principal_exit_pause, inject_worker_spawn_failure, pause_test_principal_exit,
+};
 #[allow(dead_code)] // Experimental join; controller-owned provenance is not yet available.
 pub(crate) mod replay_identity_join;
 mod snapshot;
@@ -197,6 +238,8 @@ pub(crate) use execution_window::monotonic_ns;
 pub(crate) use producer::MAX_PROCESS_STOP_BUDGET;
 pub(crate) use producer::MAX_STREAM_BYTES as MAX_PRODUCER_STREAM_BYTES;
 pub(crate) use producer::command as producer_command;
+#[cfg(target_os = "linux")]
+pub(crate) use producer::natural_command;
 pub(crate) use producer::{Completion as ProducerCompletion, Policy as ProducerPolicy, Producer};
 #[cfg(test)]
 use snapshot::ProcessTreeSnapshot;
@@ -214,9 +257,11 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(test, target_os = "linux"))]
+use std::sync::Arc;
 #[cfg(test)]
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CAPTURE: usize = 256 * 1024;
@@ -247,8 +292,7 @@ pub(crate) struct ProcessIdentity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(test)]
-enum TargetLiveness {
+pub(crate) enum TargetLiveness {
     Alive,
     Exited,
     Unknown,
@@ -309,8 +353,7 @@ impl ProcessIdentity {
         Self::read_at(proc, self.pid) == Some(self)
     }
 
-    #[cfg(test)]
-    fn liveness_at(self, proc: &Path) -> TargetLiveness {
+    pub(crate) fn liveness_at(self, proc: &Path) -> TargetLiveness {
         let path = proc.join(self.pid.to_string()).join("stat");
         let mut stat = String::new();
         let mut file = match File::open(path) {
@@ -492,7 +535,11 @@ pub struct RunMeasurement<'a> {
 }
 
 impl RunMeasurement<'_> {
-    fn accept_supervisor_observation(&mut self, observation: Option<serde_json::Value>) {
+    fn accept_supervisor_observation(
+        &mut self,
+        observation: Option<serde_json::Value>,
+        session_temporal_publication: &str,
+    ) {
         // Sweep checkpoint recovery has a 1 MiB run-record limit. Optional
         // evidence must never make an otherwise valid run exceed that limit.
         self.supervisor_observation = None;
@@ -502,9 +549,26 @@ impl RunMeasurement<'_> {
         self.supervisor_observation = bound_supervisor_observation(observation, |candidate| {
             let mut record = self.clone();
             record.supervisor_observation = Some(candidate.clone());
-            crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
+            run_measurement_record(&record, session_temporal_publication)
+                .and_then(|record| crate::evidence::json_bytes(&record))
+                .is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
         });
     }
+}
+
+fn run_measurement_record(
+    measurement: &RunMeasurement<'_>,
+    session_temporal_publication: &str,
+) -> Result<serde_json::Value, String> {
+    let mut record = serde_json::to_value(measurement).map_err(|error| error.to_string())?;
+    record
+        .as_object_mut()
+        .ok_or("measurement is not an object")?
+        .insert(
+            "session_temporal_publication".into(),
+            serde_json::Value::String(session_temporal_publication.to_owned()),
+        );
+    Ok(record)
 }
 
 /// Retain the largest useful subset, preferring the smaller collector when
@@ -779,6 +843,11 @@ fn release_confirmed_capture_reservations(
         .filter_map(|capture| capture.release_reservation().err())
         .collect()
 }
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    pub(crate) static TEST_RESERVATION_RELEASE_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
 impl Collector {
     /// Opt-in infrastructure only. The caller must complete its adapter's
     /// ordinary readiness checks before registering this collector in Session.
@@ -854,6 +923,21 @@ impl Collector {
                     None => error,
                 });
             }
+            #[cfg(test)]
+            TEST_RESERVATION_RELEASE_FAILURE.with(|fault| {
+                let matches = fault.borrow().as_deref() == Some(&self.name);
+                if matches {
+                    fault.borrow_mut().take();
+                    completion.capture_complete = false;
+                    completion.error = Some(format!(
+                        "{}; cannot release unused raw capture reservation: injected failure",
+                        completion
+                            .error
+                            .as_deref()
+                            .unwrap_or("collector capture failed")
+                    ));
+                }
+            });
             completion
         };
         completion
@@ -1017,24 +1101,41 @@ impl Collector {
         mut self,
         reason: String,
         owner: std::sync::Arc<crate::output_lock::OutputLock>,
-    ) -> String {
-        let deadline = Instant::now() + self.producer.stop_budget();
+        settlement_budget: Option<Duration>,
+    ) -> (String, ProducerCompletion) {
+        let deadline =
+            Instant::now() + settlement_budget.unwrap_or_else(|| self.producer.stop_budget());
         let completion = self.stop_before_with_owner(deadline, owner);
+        let diagnostic = self.captures[1]
+            .startup_diagnostic(4096)
+            .unwrap_or_else(|error| format!("cannot read collector diagnostic: {error}"));
+        let reason = if diagnostic.trim().is_empty() {
+            reason
+        } else {
+            format!("{reason}; collector stderr: {diagnostic}")
+        };
         let raw = format!(
             "raw captures retained at {} and {}",
             self.captures[0].path().display(),
             self.captures[1].path().display()
         );
-        match completion.error {
+        let error = match &completion.error {
             Some(cleanup) => format!("{reason}; {cleanup}; {raw}"),
             None => format!("{reason}; {raw}"),
-        }
+        };
+        (error, completion)
     }
     /// Optional collectors can fail after their process and capture worker have
     /// been admitted but before they observe the measured target. Treat that
     /// as an unavailable collector, rather than discovering it only during
     /// finalization after a benchmark may already have been graded.
     pub(crate) fn startup_exit(&mut self) -> Result<Option<String>, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(error) = self.producer.early_failure() {
+            return Ok(Some(format!(
+                "collector capture failed during startup: {error}; cleanup remains pending"
+            )));
+        }
         self.producer.poll().map(|completion| {
             completion.and_then(|completion| {
                 // A collector such as perf may legitimately produce a bounded
@@ -1063,6 +1164,7 @@ impl Collector {
     pub(crate) fn startup_diagnostic(&self, limit: usize) -> Result<String, String> {
         self.captures[1].startup_diagnostic(limit)
     }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn fixture(
         name: &str,
@@ -1185,7 +1287,7 @@ impl SupervisorProjection {
                 let capture = self.captures[index]
                     .as_mut()
                     .ok_or("supervisor collector settlement unavailable")?;
-                capture.freeze()?;
+                capture.verify_stopped()?;
                 let mut emit = |event: &SupervisorHookObservation| {
                     supervisor_stream::event(output, index as u8, event)
                 };
@@ -1217,8 +1319,11 @@ impl SupervisorProjection {
         mut self,
         target: ProcessIdentity,
         deadline: Instant,
-    ) -> Result<serde_json::Value, String> {
-        supervisor_stream::project_bounded(deadline, move || self.marker_observations(target))
+    ) -> Result<(serde_json::Value, Self), String> {
+        supervisor_stream::project_bounded(deadline, move || {
+            let observation = self.marker_observations(target);
+            (observation, self)
+        })
     }
 
     pub(crate) fn stream_bounded(
@@ -1259,7 +1364,7 @@ fn retain_owner_until_worker_exit<T: Send + 'static>(
     }
 }
 
-fn retain_owner_until_custody(
+pub(crate) fn retain_owner_until_custody(
     receipt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
 ) {
@@ -1289,9 +1394,26 @@ pub struct Session {
     pub(crate) _directory_owner: std::sync::Arc<crate::output_lock::OutputLock>,
     pub(crate) project_root: Option<PathBuf>,
     pub(crate) tool_dir: Option<PathBuf>,
+    standalone: bool,
     pub(crate) cgroup_parent: Option<PathBuf>,
     started_unix_ms: u128,
     pub(crate) collectors: Vec<Collector>,
+    #[cfg(target_os = "linux")]
+    attach_peer_stop_requests: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(target_os = "linux")]
+    attach_peer_observations: Vec<(
+        PathBuf,
+        String,
+        &'static dyn collectors::CollectorAdapter,
+        producer::StartupObservation,
+    )>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) test_before_startup_cleanup: Option<Box<dyn FnOnce()>>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) test_health_failure: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) test_before_health_receipt: Option<Box<dyn FnOnce()>>,
+    pub(crate) last_collector_health_failure: Option<(String, String)>,
     #[cfg(target_os = "linux")]
     pub(crate) boundary_channels_requested: bool,
     #[cfg(target_os = "linux")]
@@ -1318,6 +1440,8 @@ pub struct Session {
     run_failed: bool,
     run_finishing: bool,
     lifecycle_started: Instant,
+    #[cfg(target_os = "linux")]
+    supervisor_settlement_deadline: Option<Instant>,
     lifecycle: Vec<LifecycleRecord>,
     #[cfg(test)]
     pub(crate) test_attach_failure: bool,
@@ -1331,16 +1455,20 @@ pub struct Session {
     component_timings: BTreeMap<String, ComponentTiming>,
     process_identity: Option<ProcessIdentity>,
     measurement_guardian: Option<ProcessIdentity>,
-    replay_observer:
+    pub(crate) replay_observer:
         Option<collectors::adapters::landlock::implementation::replay_observer::Observer>,
     #[cfg(test)]
     snapshot_execution_started: Arc<AtomicBool>,
     execution_window: Rc<RefCell<execution_window::Window>>,
     incomplete_collectors: BTreeMap<String, String>,
     unconfirmed_collector_invalidation: bool,
+    unconfirmed_startup_custody: Option<String>,
+    #[cfg(target_os = "linux")]
+    pub(crate) admission_custody_failure: Arc<std::sync::Mutex<Option<String>>>,
     unconfirmed_boundary_capture_custody: bool,
     startup_ignored: Vec<String>,
     ignore_collector_failures: bool,
+    startup_interrupted: bool,
     clock_ticks_per_second: Option<u64>,
 }
 
@@ -1350,8 +1478,15 @@ impl Drop for Session {
         // must not orphan process-scoped collectors. `finish` takes ownership
         // of the collector list, so this only handles paths that return before
         // normal finalization.
+        self.request_execution_and_staged_stop();
         if self.run_started && !self.run_finishing && !self.run_failed {
             let _ = self.event(collectors::LifecycleEvent::RunFailed);
+        }
+        for adapter in self.adapters.clone() {
+            adapter.request_staged_stop(self);
+        }
+        for adapter in self.adapters.clone() {
+            adapter.admit_staged_for_settlement(self);
         }
         // Each producer owns its single stop operation and fallback custody.
         // Dropping one failed producer cannot bypass its siblings.
@@ -1421,10 +1556,341 @@ impl Session {
     /// Detect a failed capture while the measured workload is still running.
     /// Polling leaves the producer's terminal receipt in place for settlement.
     pub(crate) fn check_collector_health(&mut self) -> Result<(), String> {
+        self.check_collector_health_before_failure(&mut || {})
+    }
+
+    pub(crate) fn check_collector_health_before_failure(
+        &mut self,
+        before_failure: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        self.check_collector_health_impl(before_failure, true)
+    }
+
+    pub(crate) fn check_collector_health_deferred(
+        &mut self,
+        before_failure: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        self.check_collector_health_impl(before_failure, false)
+    }
+
+    pub(crate) fn check_startup_collector_health(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        for (directory, name, _, observation) in &self.attach_peer_observations {
+            if let Some(reason) = observation.failure() {
+                return Err(format!(
+                    "{}: {name} collector failed during startup: {reason}",
+                    directory.display()
+                ));
+            }
+        }
         if self.ignore_collector_failures {
             return Ok(());
         }
         for collector in &mut self.collectors {
+            if !collector.adapter.must_run_during_execution(&collector.name) {
+                continue;
+            }
+            match collector.producer.startup_poll() {
+                Ok(None) => (),
+                Ok(Some(completion)) => {
+                    return Err(format!(
+                        "{} collector exited during startup: {:?}; {}",
+                        collector.name,
+                        completion.exit,
+                        completion.error.unwrap_or_default()
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "{} collector failed during startup: {error}",
+                        collector.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_interrupted_startup_collector_health(&mut self) -> Result<bool, String> {
+        let mut pending = false;
+        for (directory, name, adapter, observation) in &self.attach_peer_observations {
+            if let Some(error) = observation.capture_failure() {
+                return Err(format!(
+                    "{}: {name} collector failed during interruption: {error}",
+                    directory.display()
+                ));
+            }
+            if observation.stop_preceded_exit() == Some(false) {
+                return Err(format!(
+                    "{}: {name} collector exited before the interruption stop",
+                    directory.display()
+                ));
+            }
+            if let Some(completion) = observation.terminal() {
+                if completion.stop_preceded_terminal_observation != Some(true)
+                    || !completion.interruption_requested
+                    || !completion.interruption_acknowledged
+                    || completion.guardian_cleanup_confirmed != Some(true)
+                    || !completion.capture_complete
+                    || completion.error.is_some()
+                    || !adapter.accepts_termination(name, &completion)
+                {
+                    return Err(format!(
+                        "{}: {name} collector did not settle cleanly during interruption: {:?}; {:?}",
+                        directory.display(),
+                        completion.exit,
+                        completion.error
+                    ));
+                }
+            } else {
+                pending = true;
+            }
+        }
+        for collector in &mut self.collectors {
+            if !collector.adapter.must_run_during_execution(&collector.name) {
+                continue;
+            }
+            if !self.standalone && !collector.adapter.stop_at_execution_end() {
+                match collector.producer.startup_state()? {
+                    StartupPoll::Running => continue,
+                    StartupPoll::PrincipalExited => {
+                        return Err(format!(
+                            "{} whole-run collector exited during interruption",
+                            collector.name
+                        ));
+                    }
+                    StartupPoll::CaptureFailed(error) => {
+                        return Err(format!(
+                            "{} whole-run collector failed during interruption: {error}",
+                            collector.name
+                        ));
+                    }
+                    StartupPoll::Complete(completion) => {
+                        return Err(format!(
+                            "{} whole-run collector exited during interruption: {:?}; {:?}",
+                            collector.name, completion.exit, completion.error
+                        ));
+                    }
+                }
+            }
+            match collector.producer.startup_state()? {
+                StartupPoll::Running | StartupPoll::PrincipalExited => pending = true,
+                StartupPoll::CaptureFailed(error) => {
+                    return Err(format!(
+                        "{} collector failed during interruption: {error}",
+                        collector.name
+                    ));
+                }
+                StartupPoll::Complete(completion) => {
+                    if completion.stop_preceded_terminal_observation != Some(true)
+                        || !completion.interruption_requested
+                        || !completion.interruption_acknowledged
+                        || completion.guardian_cleanup_confirmed != Some(true)
+                        || !completion.capture_complete
+                        || completion.error.is_some()
+                        || !collector
+                            .adapter
+                            .accepts_termination(&collector.name, &completion)
+                    {
+                        return Err(format!(
+                            "{} collector failed during interruption: {:?}; {:?}",
+                            collector.name, completion.exit, completion.error
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(pending)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn startup_settlement_budget(&self) -> Duration {
+        self.collectors
+            .iter()
+            .map(|collector| collector.producer.stop_budget())
+            .max()
+            .unwrap_or_default()
+            .max(
+                self.attach_peer_observations
+                    .iter()
+                    .map(|(_, _, _, observation)| observation.stop_budget())
+                    .max()
+                    .unwrap_or_default(),
+            )
+    }
+
+    pub(crate) fn ignores_collector_failures(&self) -> bool {
+        self.ignore_collector_failures
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_unconfirmed_startup_custody(&mut self, reason: String) {
+        match &mut self.unconfirmed_startup_custody {
+            Some(existing) => {
+                existing.push_str("; ");
+                existing.push_str(&reason);
+            }
+            None => self.unconfirmed_startup_custody = Some(reason),
+        }
+    }
+
+    pub(crate) fn startup_custody_unconfirmed(&self) -> bool {
+        self.startup_custody_error().is_some()
+    }
+
+    fn startup_custody_error(&self) -> Option<String> {
+        let error = self.unconfirmed_startup_custody.clone();
+        #[cfg(target_os = "linux")]
+        {
+            let admission = self
+                .admission_custody_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            match (error, admission) {
+                (Some(error), Some(admission)) => Some(format!("{error}; {admission}")),
+                (Some(error), None) => Some(error),
+                (None, admission) => admission,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        error
+    }
+
+    pub(crate) fn account_startup_custody(
+        &mut self,
+        name: &str,
+        completion: &ProducerCompletion,
+        detail: &str,
+    ) {
+        if completion.guardian_cleanup_confirmed != Some(true) {
+            let reason = format!("{name} collector startup custody unconfirmed: {detail}");
+            #[cfg(target_os = "linux")]
+            self.record_unconfirmed_startup_custody(reason);
+            #[cfg(not(target_os = "linux"))]
+            {
+                self.unconfirmed_startup_custody = Some(reason);
+            }
+        }
+    }
+
+    pub(crate) fn poll_owned_producer(
+        &mut self,
+        name: &str,
+        producer: &mut Producer,
+    ) -> Result<Option<ProducerCompletion>, String> {
+        let result = producer.poll_with_owner(Some(self._directory_owner.clone()))?;
+        if let Some(completion) = &result {
+            self.account_startup_custody(name, completion, "offline producer settlement");
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn stop_owned_producer(
+        &mut self,
+        name: &str,
+        producer: &mut Producer,
+    ) -> ProducerCompletion {
+        self.stop_owned_producer_before(name, producer, Instant::now() + producer.stop_budget())
+    }
+
+    pub(crate) fn stop_owned_producer_before(
+        &mut self,
+        name: &str,
+        producer: &mut Producer,
+        deadline: Instant,
+    ) -> ProducerCompletion {
+        let completion =
+            producer.stop_before_with_owner(deadline, Some(self._directory_owner.clone()));
+        self.account_startup_custody(name, &completion, "offline producer settlement");
+        completion
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_failed_startup_dependency(
+        &mut self,
+        mut collector: Collector,
+        reason: String,
+        incomplete: bool,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + collector.producer.stop_budget();
+        let mut completion =
+            collector.stop_before_with_owner(deadline, self._directory_owner.clone());
+        let mut errors = Vec::new();
+        if completion.guardian_cleanup_confirmed != Some(true)
+            || !completion.capture_complete
+            || completion.error.is_some()
+        {
+            errors.push("collector cleanup or capture remains unconfirmed".to_owned());
+        } else {
+            for capture in &collector.captures {
+                if let Err(error) = capture.verify_retained_path() {
+                    errors.push(error);
+                }
+            }
+        }
+        if !errors.is_empty() {
+            completion.capture_complete = false;
+            completion.error = Some(errors.join("; "));
+        }
+        if incomplete {
+            self.incomplete_collectors
+                .insert(collector.name.clone(), reason.clone());
+        }
+        if incomplete {
+            self.startup_ignored.push(reason.clone());
+        }
+        let elapsed_ms = collector.started.elapsed().as_millis();
+        self.stopped_collectors.push(StoppedCollector {
+            collector,
+            completion,
+            elapsed_ms,
+        });
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("{reason}; {}", errors.join("; ")))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ignore_collector_failures_for_test(&mut self, value: bool) {
+        self.ignore_collector_failures = value;
+    }
+
+    fn check_collector_health_impl(
+        &mut self,
+        before_failure: &mut dyn FnMut(),
+        publish_failure: bool,
+    ) -> Result<(), String> {
+        #[cfg(all(test, target_os = "linux"))]
+        if self.test_health_failure {
+            before_failure();
+            if publish_failure && let Some(before_receipt) = self.test_before_health_receipt.take()
+            {
+                before_receipt();
+            }
+            return Err("fixture collector health failure".into());
+        }
+        if self.ignore_collector_failures {
+            return Ok(());
+        }
+        for collector in &mut self.collectors {
+            #[cfg(target_os = "linux")]
+            if let Some(cause) = collector.producer.early_failure() {
+                before_failure();
+                let error = format!(
+                    "{} collector failed during execution: {cause}; collector cleanup remains pending; raw capture retained",
+                    collector.name
+                );
+                self.last_collector_health_failure = Some((collector.name.clone(), error.clone()));
+                if publish_failure {
+                    write_json(&self.dir.join("collector-failure.json"), &serde_json::json!({"schema_version":1,"collector":collector.name,"reason":error,"cleanup":"pending","raw_captures_retained":true}))
+                        .map_err(|publication| format!("{error}; cannot publish collector failure receipt: {publication}"))?;
+                }
+                return Err(error);
+            }
             if let Some(completion) = collector.producer.poll()? {
                 let cause = if let Some(error) = completion.error {
                     Some(error)
@@ -1456,8 +1922,19 @@ impl Session {
                         "{} collector failed during execution: {cause}",
                         collector.name
                     );
-                    write_json(&self.dir.join("collector-failure.json"), &serde_json::json!({"schema_version":1,"collector":collector.name,"reason":error,"raw_captures_retained":true}))
-                        .map_err(|publication| format!("{error}; cannot publish collector failure receipt: {publication}"))?;
+                    before_failure();
+                    self.last_collector_health_failure =
+                        Some((collector.name.clone(), error.clone()));
+                    #[cfg(all(test, target_os = "linux"))]
+                    if publish_failure
+                        && let Some(before_receipt) = self.test_before_health_receipt.take()
+                    {
+                        before_receipt();
+                    }
+                    if publish_failure {
+                        write_json(&self.dir.join("collector-failure.json"), &serde_json::json!({"schema_version":1,"collector":collector.name,"reason":error,"raw_captures_retained":true}))
+                            .map_err(|publication| format!("{error}; cannot publish collector failure receipt: {publication}"))?;
+                    }
                     return Err(error);
                 }
             }
@@ -1518,6 +1995,33 @@ impl Session {
         standalone: bool,
         standalone_options: collectors::StandaloneOptions,
     ) -> Result<Self, String> {
+        Self::start_with_resolved_collectors_and_failure_hook(
+            project_root,
+            dir,
+            selected,
+            active,
+            tool_dir,
+            cgroup_parent,
+            ignore_collector,
+            standalone,
+            standalone_options,
+            &mut || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_resolved_collectors_and_failure_hook(
+        project_root: &Path,
+        dir: &Path,
+        selected: &[String],
+        active: &[String],
+        tool_dir: Option<&Path>,
+        cgroup_parent: Option<&Path>,
+        ignore_collector: bool,
+        standalone: bool,
+        standalone_options: collectors::StandaloneOptions,
+        before_failed_cleanup: &mut dyn FnMut(),
+    ) -> Result<Self, String> {
         let adapters = active
             .iter()
             .map(|name| {
@@ -1535,6 +2039,7 @@ impl Session {
             ignore_collector,
             standalone,
             standalone_options,
+            before_failed_cleanup,
         )
     }
 
@@ -1581,6 +2086,7 @@ impl Session {
             false,
             false,
             collectors::StandaloneOptions::default(),
+            &mut || {},
         )
     }
 
@@ -1596,7 +2102,9 @@ impl Session {
         ignore_collector: bool,
         standalone: bool,
         standalone_options: collectors::StandaloneOptions,
+        before_failed_cleanup: &mut dyn FnMut(),
     ) -> Result<Self, String> {
+        CONSTRUCTOR_INTERRUPTED.with(|state| state.set(None));
         let selected = collectors::expand_dependencies(selected);
         fs::create_dir_all(dir).map_err(|e| {
             format!(
@@ -1678,7 +2186,15 @@ impl Session {
             &adapters,
             standalone,
             &standalone_options,
-        )?;
+        )
+        .map_err(|failure| match failure {
+            PreflightFailure::Interrupted(error) => {
+                CONSTRUCTOR_INTERRUPTED
+                    .with(|state| state.set(Some(ConstructorInterruption::Preflight)));
+                error
+            }
+            PreflightFailure::Failed(error) => error,
+        })?;
         let started_unix_ms = unix_ms();
         let mut session = Self {
             adapters,
@@ -1689,10 +2205,22 @@ impl Session {
             _directory_owner: std::sync::Arc::new(directory_owner),
             project_root: project_root.map(Path::to_path_buf),
             tool_dir: tool_dir.map(Path::to_path_buf),
+            standalone,
             replay_observer: None,
             cgroup_parent: cgroup_parent.map(Path::to_path_buf),
             started_unix_ms,
             collectors: Vec::new(),
+            #[cfg(target_os = "linux")]
+            attach_peer_stop_requests: Vec::new(),
+            #[cfg(target_os = "linux")]
+            attach_peer_observations: Vec::new(),
+            #[cfg(all(test, target_os = "linux"))]
+            test_before_startup_cleanup: None,
+            #[cfg(all(test, target_os = "linux"))]
+            test_health_failure: false,
+            #[cfg(all(test, target_os = "linux"))]
+            test_before_health_receipt: None,
+            last_collector_health_failure: None,
             #[cfg(target_os = "linux")]
             boundary_channels_requested: false,
             #[cfg(target_os = "linux")]
@@ -1716,6 +2244,8 @@ impl Session {
             states,
             shared_artifacts: BTreeMap::new(),
             run_started: false,
+            #[cfg(target_os = "linux")]
+            supervisor_settlement_deadline: None,
             run_failed: false,
             run_finishing: false,
             lifecycle_started: Instant::now(),
@@ -1741,6 +2271,9 @@ impl Session {
             execution_window: Rc::new(RefCell::new(execution_window::Window::default())),
             incomplete_collectors: BTreeMap::new(),
             unconfirmed_collector_invalidation: false,
+            unconfirmed_startup_custody: None,
+            #[cfg(target_os = "linux")]
+            admission_custody_failure: Arc::new(std::sync::Mutex::new(None)),
             unconfirmed_boundary_capture_custody: false,
             startup_ignored: unavailable
                 .into_iter()
@@ -1749,15 +2282,61 @@ impl Session {
                 })
                 .collect(),
             ignore_collector_failures: ignore_collector,
+            startup_interrupted: false,
             clock_ticks_per_second: clock_ticks_per_second(),
         };
         for collector in session.adapters.clone() {
-            collector.configure(&mut session, &selected)?;
+            #[cfg(target_os = "linux")]
+            let _failure_stops = session.startup_failure_stop_scope();
+            if let Err(error) = collector.configure(&mut session, &selected) {
+                before_failed_cleanup();
+                return Err(session.construction_failure(error, standalone));
+            }
         }
         for collector in session.adapters.clone() {
-            collector.start(&mut session)?;
+            #[cfg(target_os = "linux")]
+            let _failure_stops = session.startup_failure_stop_scope();
+            if let Err(error) = collector.start(&mut session) {
+                before_failed_cleanup();
+                return Err(session.construction_failure(error, standalone));
+            }
         }
         Ok(session)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn start_with_test_preflight_adapter(
+        dir: &Path,
+        adapter: &'static dyn collectors::CollectorAdapter,
+    ) -> Result<Self, String> {
+        Self::start_with_adapters_policy(
+            dir,
+            &[],
+            None,
+            None,
+            vec![adapter],
+            false,
+            None,
+            false,
+            true,
+            collectors::StandaloneOptions::default(),
+            &mut || {},
+        )
+    }
+
+    fn construction_failure(self, error: String, standalone: bool) -> String {
+        if !standalone {
+            return error;
+        }
+        self.request_standalone_stop();
+        let interrupted = self.startup_interrupted;
+        let mut errors = vec![error];
+        if let Err(error) = self.finish_standalone() {
+            errors.push(error);
+        } else if interrupted {
+            CONSTRUCTOR_INTERRUPTED.with(|state| state.set(Some(ConstructorInterruption::Settled)));
+        }
+        errors.join("; ")
     }
 
     pub(crate) fn take_startup_ignored(&mut self) -> Vec<String> {
@@ -1772,6 +2351,11 @@ impl Session {
 
     /// Dispatch every hook and stop scoped capture even when a hook fails.
     pub(crate) fn event(&mut self, event: collectors::LifecycleEvent) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        let _failure_stops = self.startup_failure_stop_scope();
+        if matches!(event, collectors::LifecycleEvent::RunFailed) {
+            self.request_execution_and_staged_stop();
+        }
         if matches!(
             event,
             collectors::LifecycleEvent::AgentExecuteEnd | collectors::LifecycleEvent::RunFailed
@@ -2044,8 +2628,16 @@ impl Session {
         self.states.state::<T>()
     }
 
+    pub(crate) fn existing_state<T: 'static>(&self) -> Option<Rc<RefCell<T>>> {
+        self.states.get::<T>()
+    }
+
     pub(crate) fn set_artifact(&mut self, kind: collectors::SharedArtifact, path: PathBuf) {
         self.shared_artifacts.insert(kind, path);
+    }
+
+    pub(crate) fn remove_artifact(&mut self, kind: collectors::SharedArtifact) {
+        self.shared_artifacts.remove(&kind);
     }
 
     pub(crate) fn artifact(&self, kind: collectors::SharedArtifact) -> Option<&Path> {
@@ -2114,6 +2706,10 @@ impl Session {
     pub(crate) fn measurement_target(&self) -> Option<ProcessIdentity> {
         self.process_identity
     }
+    #[cfg(test)]
+    pub(crate) fn set_test_measurement_target(&mut self, target: ProcessIdentity) {
+        self.process_identity = Some(target);
+    }
     pub(crate) fn measurement_guardian(&self) -> Option<ProcessIdentity> {
         self.measurement_guardian
     }
@@ -2123,6 +2719,8 @@ impl Session {
             collectors::adapters::landlock::implementation::replay_observer::Observer::new(
                 &self.dir,
                 self._directory_owner.clone(),
+                #[cfg(target_os = "linux")]
+                self.admission_custody_failure.clone(),
             ),
         );
     }
@@ -2157,11 +2755,275 @@ impl Session {
         }
         self.measurement_guardian = None;
         self.process_identity = Some(root);
+        self.standalone = true;
+        #[cfg(target_os = "linux")]
+        let _failure_stops = producer::StartupFailureStopGuard::install(
+            self.attach_peer_stop_requests
+                .iter()
+                .cloned()
+                .chain(self.standalone_stop_request_handles())
+                .collect(),
+            self._directory_owner.clone(),
+            self.admission_custody_failure.clone(),
+        );
         self.attach_collectors(root.pid)?;
         if !root.matches() {
             return Err("attached process identity changed during collection startup".into());
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_attach_peer_stop_requests(
+        &mut self,
+        requests: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+        self.attach_peer_stop_requests = requests;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_attach_peer_observations(
+        &mut self,
+        observations: Vec<(
+            PathBuf,
+            String,
+            &'static dyn collectors::CollectorAdapter,
+            producer::StartupObservation,
+        )>,
+    ) {
+        self.attach_peer_observations = observations;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn startup_observations(
+        &self,
+    ) -> Vec<(
+        PathBuf,
+        String,
+        &'static dyn collectors::CollectorAdapter,
+        producer::StartupObservation,
+    )> {
+        self.collectors
+            .iter()
+            .filter(|collector| collector.adapter.must_run_during_execution(&collector.name))
+            .filter_map(|collector| {
+                collector.producer.startup_observation().map(|observation| {
+                    (
+                        self.dir.clone(),
+                        collector.name.clone(),
+                        collector.adapter,
+                        observation,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn standalone_stop_request_handles(
+        &self,
+    ) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.collectors
+            .iter()
+            .filter_map(|collector| collector.producer.stop_request_handle())
+            .chain(
+                self.adapters
+                    .iter()
+                    .flat_map(|adapter| adapter.staged_stop_handles(self)),
+            )
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn startup_stop_request_handles(&self) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.collectors
+            .iter()
+            .filter(|collector| self.standalone || collector.adapter.stop_at_execution_end())
+            .filter_map(|collector| collector.producer.stop_request_handle())
+            .chain(
+                self.adapters
+                    .iter()
+                    .flat_map(|adapter| adapter.staged_stop_handles(self)),
+            )
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn register_startup_collector_stop(collector: &Collector) {
+        if let Some(request) = collector.producer.stop_request_handle() {
+            producer::register_startup_failure_stop(request);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn startup_failure_stop_scope(&self) -> impl Drop + use<> {
+        producer::StartupFailureStopGuard::install(
+            self.attach_peer_stop_requests
+                .iter()
+                .cloned()
+                .chain(self.startup_stop_request_handles())
+                .collect(),
+            self._directory_owner.clone(),
+            self.admission_custody_failure.clone(),
+        )
+    }
+
+    pub(crate) fn collector_startup_failure(
+        &mut self,
+        collector: Collector,
+        reason: String,
+    ) -> String {
+        #[cfg(target_os = "linux")]
+        producer::request_startup_failure_stops();
+        #[cfg(target_os = "linux")]
+        for request in &self.attach_peer_stop_requests {
+            request.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if self.standalone {
+            self.request_standalone_stop();
+        } else {
+            self.request_execution_and_staged_stop();
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(before_cleanup) = self.test_before_startup_cleanup.take() {
+            before_cleanup();
+        }
+        self.optional_collector_startup_failure(collector, reason)
+    }
+
+    pub(crate) fn optional_collector_startup_failure(
+        &mut self,
+        collector: Collector,
+        reason: String,
+    ) -> String {
+        let name = collector.name.clone();
+        #[cfg(all(test, target_os = "linux"))]
+        let settlement_budget = TEST_STARTUP_SETTLEMENT_BUDGET.with(std::cell::Cell::get);
+        #[cfg(not(all(test, target_os = "linux")))]
+        let settlement_budget = None;
+        let (error, completion) =
+            collector.startup_failure(reason, self._directory_owner.clone(), settlement_budget);
+        self.account_startup_custody(&name, &completion, &error);
+        if self.startup_custody_unconfirmed() {
+            #[cfg(target_os = "linux")]
+            self.request_scoped_startup_stops();
+            #[cfg(not(target_os = "linux"))]
+            self.request_execution_and_staged_stop();
+        }
+        error
+    }
+
+    pub(crate) fn interrupted_collector_startup(
+        &mut self,
+        collector: Collector,
+        reason: &str,
+    ) -> String {
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(before_stop) = self.test_before_startup_cleanup.take() {
+            before_stop();
+        }
+        #[cfg(target_os = "linux")]
+        self.request_scoped_startup_stops();
+        let mut collector = collector;
+        collector.producer.request_stop();
+        let deadline = Instant::now()
+            + collector.producer.stop_budget().max({
+                #[cfg(target_os = "linux")]
+                {
+                    self.startup_settlement_budget()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Duration::ZERO
+                }
+            });
+        #[cfg(target_os = "linux")]
+        let mut peer_failure = None;
+        #[cfg(target_os = "linux")]
+        loop {
+            let pending = match self.check_interrupted_startup_collector_health() {
+                Ok(pending) => pending,
+                Err(error) => {
+                    peer_failure.get_or_insert(error);
+                    false
+                }
+            };
+            if (collector.producer.worker_finished() && !pending) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let completion = collector.stop_before_with_owner(deadline, self._directory_owner.clone());
+        let raw = format!(
+            "raw captures retained at {} and {}",
+            collector.captures[0].path().display(),
+            collector.captures[1].path().display()
+        );
+        self.account_startup_custody(&collector.name, &completion, &raw);
+        #[cfg(target_os = "linux")]
+        {
+            match self.check_interrupted_startup_collector_health() {
+                Err(error) => {
+                    peer_failure.get_or_insert(error);
+                }
+                Ok(true) => {
+                    peer_failure.get_or_insert("peer collector settlement remains pending".into());
+                }
+                Ok(false) => (),
+            }
+            if let Some(error) = peer_failure {
+                return format!("{reason}; {error}; {raw}");
+            }
+        }
+        if completion.guardian_cleanup_confirmed == Some(true)
+            && completion.capture_complete
+            && completion.error.is_none()
+            && completion.stop_preceded_terminal_observation == Some(true)
+            && completion.interruption_requested
+            && completion.interruption_acknowledged
+            && collector
+                .adapter
+                .accepts_termination(&collector.name, &completion)
+        {
+            self.startup_interrupted = true;
+            format!("{reason}; {raw}")
+        } else {
+            format!(
+                "{reason}; collector termination or cleanup is unconfirmed: exit={:?}, prior_stop={:?}, interruption_requested={}, interruption_acknowledged={}, error={:?}; {raw}",
+                completion.exit,
+                completion.stop_preceded_terminal_observation,
+                completion.interruption_requested,
+                completion.interruption_acknowledged,
+                completion.error
+            )
+        }
+    }
+
+    pub(crate) fn take_startup_interrupted(&mut self) -> bool {
+        std::mem::take(&mut self.startup_interrupted)
+    }
+
+    pub(crate) fn mark_startup_interrupted(&mut self) {
+        self.startup_interrupted = true;
+    }
+
+    pub(crate) fn check_startup_interruption(&mut self) -> Result<(), String> {
+        self.check_startup_collector_health()?;
+        if let Err(error) = crate::interruption::check() {
+            self.mark_startup_interrupted();
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_scoped_startup_stops(&self) {
+        producer::request_startup_failure_stops();
+        if self.standalone {
+            self.request_standalone_stop();
+        } else {
+            self.request_execution_and_staged_stop();
+        }
     }
 
     /// Native collectors observe the actual stopped agent under our owned
@@ -2205,6 +3067,8 @@ impl Session {
         }
         for collector in self.adapters.clone() {
             if collector.requires_pid() {
+                #[cfg(target_os = "linux")]
+                let _failure_stops = self.startup_failure_stop_scope();
                 collector.attach_pid(self, pid)?;
             }
         }
@@ -2232,6 +3096,8 @@ impl Session {
                 if !root.matches() {
                     return Err("isolated process exited during collector attachment".into());
                 }
+                #[cfg(target_os = "linux")]
+                let _failure_stops = self.startup_failure_stop_scope();
                 collector.attach_isolated_pid(self, pid)?;
             }
         }
@@ -2258,6 +3124,8 @@ impl Session {
                 if !root.matches() {
                     return Err("isolated process exited during collector activation".into());
                 }
+                #[cfg(target_os = "linux")]
+                let _failure_stops = self.startup_failure_stop_scope();
                 collector.activate_isolated_pid(self, pid)?;
             }
         }
@@ -2266,6 +3134,8 @@ impl Session {
 
     /// Finish collectors and write the run record and aggregate summary.
     pub fn finish<'a>(mut self, mut measurement: RunMeasurement<'a>) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        let _failure_stops = self.startup_failure_stop_scope();
         let mut errors = Vec::new();
         let mut observe = |result: Result<(), String>| {
             if let Err(error) = result {
@@ -2331,10 +3201,22 @@ impl Session {
         for adapter in self.adapters.clone() {
             observe(adapter.after_analysis(&mut self, analysis.as_ref().ok()));
         }
+        if let Some(error) = self.startup_custody_error() {
+            observe(Err(error));
+            measurement.status = crate::runner::disposition::RunStatus::Failed;
+            measurement.success = false;
+            measurement.failure_kind =
+                Some(crate::runner::disposition::FailureKind::CollectorError);
+            measurement.failure_reason = Some("collector startup cleanup is unconfirmed");
+            measurement.success_rate = None;
+        }
         // Publish the required run record last: until this commits, new
         // optional summaries cannot match the previously committed run.
         #[cfg(target_os = "linux")]
-        measurement.accept_supervisor_observation(self.supervisor_observation.take());
+        measurement.accept_supervisor_observation(
+            self.supervisor_observation.take(),
+            &self.session_temporal_publication,
+        );
         match self.write_run_measurement(&measurement) {
             Ok(()) => {
                 measurement.supervisor_observation = None;
@@ -2361,6 +3243,20 @@ impl Session {
     pub(crate) fn request_standalone_stop(&self) {
         for collector in &self.collectors {
             collector.producer.request_stop();
+        }
+        for adapter in &self.adapters {
+            adapter.request_staged_stop(self);
+        }
+    }
+
+    fn request_execution_and_staged_stop(&self) {
+        for collector in &self.collectors {
+            if collector.adapter.stop_at_execution_end() {
+                collector.producer.request_stop();
+            }
+        }
+        for adapter in &self.adapters {
+            adapter.request_staged_stop(self);
         }
     }
 
@@ -2396,11 +3292,48 @@ impl Session {
         Duration::from_secs(300)
     }
 
+    /// Evidence must not be consumed while any producer's custody is unresolved.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn supervisor_capture_settled(&self) -> bool {
+        self.collectors.is_empty()
+            && self.stopped_collectors.iter().all(|item| {
+                item.completion.guardian_cleanup_confirmed == Some(true)
+                    && item.completion.capture_complete
+                    && item.completion.error.is_none()
+            })
+    }
+
+    /// Limit collector shutdown to the controller's optional observation budget.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_supervisor_settlement_deadline(&mut self, deadline: Instant) {
+        self.supervisor_settlement_deadline = Some(deadline);
+    }
+
+    /// Retain stopped captures untouched when optional projection cannot finish.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_unprocessed_supervisor(mut self) {
+        // Never retry lifecycle/report publication from Drop. Outstanding
+        // producer cleanup keeps its own custody; raw paths are not consumed.
+        self.run_started = false;
+        self.run_finishing = true;
+        for mut collector in std::mem::take(&mut self.collectors) {
+            collector.producer.request_stop();
+            // Transfer unfinished producers to their existing custody keeper
+            // without waiting for another collector-specific stop budget.
+            let _ = collector.stop_before_with_owner(Instant::now(), self._directory_owner.clone());
+        }
+    }
+
     /// Settle collectors without creating benchmark or agent-turn records.
     pub(crate) fn finish_standalone(mut self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        let _failure_stops = self.startup_failure_stop_scope();
         let mut errors = Vec::new();
         if let Err(error) = self.stop_collector_processes(false) {
             errors.push(error);
+        }
+        if let Some(mut observer) = self.replay_observer.take() {
+            observer.finish();
         }
         if let Err(error) = self.process_stopped_collectors() {
             errors.push(error);
@@ -2409,6 +3342,9 @@ impl Session {
             if let Err(error) = adapter.finish(&mut self) {
                 errors.push(error);
             }
+        }
+        if let Some(error) = self.startup_custody_error() {
+            errors.push(error);
         }
         if self.run_started
             && let Err(error) = write_json(&self.dir.join("lifecycle.json"), &self.lifecycle)
@@ -2430,6 +3366,8 @@ impl Session {
         mut self,
         mut measurement: RunMeasurement<'a>,
     ) -> Result<Vec<String>, String> {
+        #[cfg(target_os = "linux")]
+        let _failure_stops = self.startup_failure_stop_scope();
         let mut errors = Vec::new();
         if let Err(error) = self.stop_collector_processes(false) {
             errors.push(error);
@@ -2479,6 +3417,11 @@ impl Session {
         for adapter in self.adapters.clone() {
             observe(adapter.after_analysis(&mut self, analysis.as_ref().ok()));
         }
+        let custody_error = self.startup_custody_error();
+        let cleanup_unconfirmed = cleanup_unconfirmed || custody_error.is_some();
+        if let Some(error) = custody_error {
+            observe(Err(error));
+        }
         self.run_finishing = true;
         if cleanup_unconfirmed || self.unconfirmed_collector_invalidation {
             // Cleanup uncertainty remains a fatal custody failure, but it must
@@ -2498,7 +3441,10 @@ impl Session {
             measurement.success_rate = None;
             let custody_error = format!("{reason}; {}", errors.join("; "));
             #[cfg(target_os = "linux")]
-            measurement.accept_supervisor_observation(self.supervisor_observation.take());
+            measurement.accept_supervisor_observation(
+                self.supervisor_observation.take(),
+                &self.session_temporal_publication,
+            );
             let record = self.run_measurement_record(&measurement)?;
             self.write_bounded_run_record(record)?;
             measurement.supervisor_observation = None;
@@ -2517,7 +3463,10 @@ impl Session {
             measurement.failure_reason = Some("collector boundary evidence finalization failed");
             measurement.success_rate = None;
             #[cfg(target_os = "linux")]
-            measurement.accept_supervisor_observation(self.supervisor_observation.take());
+            measurement.accept_supervisor_observation(
+                self.supervisor_observation.take(),
+                &self.session_temporal_publication,
+            );
             let record = self.run_measurement_record(&measurement)?;
             self.write_bounded_run_record(record)?;
             measurement.supervisor_observation = None;
@@ -2590,14 +3539,7 @@ impl Session {
         &self,
         measurement: &RunMeasurement<'_>,
     ) -> Result<serde_json::Value, String> {
-        let mut record = serde_json::to_value(measurement).map_err(|error| error.to_string())?;
-        record
-            .as_object_mut()
-            .ok_or("measurement is not an object")?
-            .insert(
-                "session_temporal_publication".into(),
-                serde_json::Value::String(self.session_temporal_publication.clone()),
-            );
+        let mut record = run_measurement_record(measurement, &self.session_temporal_publication)?;
         #[cfg(target_os = "linux")]
         attach_supervisor_temporal_observations(
             &mut record,
@@ -2666,6 +3608,12 @@ impl Session {
     fn stop_collector_processes(&mut self, execution_only: bool) -> Result<(), String> {
         let finished_at = Instant::now();
         let mut errors = Vec::new();
+        for adapter in self.adapters.clone() {
+            adapter.request_staged_stop(self);
+        }
+        for adapter in self.adapters.clone() {
+            adapter.admit_staged_for_settlement(self);
+        }
         #[cfg(target_os = "linux")]
         if self.boundary_channels_requested && self.boundary_handshake_incomplete {
             let reason = "collector boundary handshake is incomplete or failed".to_owned();
@@ -2701,6 +3649,11 @@ impl Session {
                 .map(|collector| collector.producer.stop_budget())
                 .max()
                 .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let deadline = self
+            .supervisor_settlement_deadline
+            .map_or(deadline, |limit| deadline.min(limit));
+
         for collector in &collectors {
             collector.producer.request_stop();
         }
@@ -2754,6 +3707,8 @@ impl Session {
     // Reporting remains after workload evaluation: optional export errors
     // must never cancel a completed agent before the official grader runs.
     fn process_stopped_collectors(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        let _failure_stops = self.startup_failure_stop_scope();
         let mut errors = Vec::new();
         for StoppedCollector {
             mut collector,
@@ -2876,7 +3831,9 @@ impl Session {
             }
             if processing_attempted
                 && (!processed || read_failed)
-                && let Err(error) = collector.adapter.invalidate_processed_capture(self)
+                && let Err(error) = collector
+                    .adapter
+                    .invalidate_processed_capture_named(self, &collector.name)
             {
                 self.unconfirmed_collector_invalidation = true;
                 errors.push(format!(
@@ -3232,6 +4189,11 @@ pub(crate) fn env_true(name: &str) -> bool {
 /// existing non-interactive sudo. ASB never creates or modifies a sudoers
 /// rule; perf still reports an explicit host-policy remediation if neither
 /// route can use its required events.
+enum PreflightFailure {
+    Interrupted(String),
+    Failed(String),
+}
+
 fn preflight_collectors(
     project_root: Option<&Path>,
     measurement_dir: &Path,
@@ -3240,7 +4202,7 @@ fn preflight_collectors(
     adapters: &[&'static dyn collectors::CollectorAdapter],
     standalone: bool,
     standalone_options: &collectors::StandaloneOptions,
-) -> Result<(BTreeSet<String>, collectors::CollectorStates), String> {
+) -> Result<(BTreeSet<String>, collectors::CollectorStates), PreflightFailure> {
     let mut sudo_collectors = BTreeSet::new();
     let mut states = collectors::CollectorStates::default();
     let mut context = collectors::PreflightContext {
@@ -3254,9 +4216,14 @@ fn preflight_collectors(
         states: &mut states,
     };
     for collector in adapters {
-        crate::interruption::check().map_err(|error| error.to_string())?;
-        collector.preflight(&mut context)?;
+        crate::interruption::check()
+            .map_err(|error| PreflightFailure::Interrupted(error.to_string()))?;
+        collector
+            .preflight(&mut context)
+            .map_err(PreflightFailure::Failed)?;
     }
+    crate::interruption::check()
+        .map_err(|error| PreflightFailure::Interrupted(error.to_string()))?;
     Ok((sudo_collectors, states))
 }
 
@@ -3612,6 +4579,52 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn preflight_preserves_failure_when_interrupted_during_adapter_check() {
+        struct InterruptedFailure;
+        impl collectors::CollectorAdapter for InterruptedFailure {
+            fn id(&self) -> &'static str {
+                "interrupted-failure"
+            }
+            fn preflight(&self, _: &mut collectors::PreflightContext<'_>) -> Result<(), String> {
+                crate::interruption::request_for_test();
+                Err("independent preflight failure".into())
+            }
+        }
+        static ADAPTER: InterruptedFailure = InterruptedFailure;
+        let result = preflight_collectors(
+            None,
+            Path::new("."),
+            &[],
+            None,
+            &[&ADAPTER],
+            true,
+            &collectors::StandaloneOptions::default(),
+        );
+        crate::interruption::clear_for_test();
+        assert!(
+            matches!(result, Err(PreflightFailure::Failed(error)) if error == "independent preflight failure")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preflight_reports_interruption_before_starting_collectors() {
+        crate::interruption::request_for_test();
+        let result = preflight_collectors(
+            None,
+            Path::new("."),
+            &[],
+            None,
+            &[],
+            true,
+            &collectors::StandaloneOptions::default(),
+        );
+        crate::interruption::clear_for_test();
+        assert!(matches!(result, Err(PreflightFailure::Interrupted(_))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn supervisor_observations_do_not_claim_missing_collectors() {
         let root = crate::fixture_namespace::allocate(
             &std::env::temp_dir(),
@@ -3620,14 +4633,146 @@ mod tests {
         .unwrap();
         let session = Session::start_with_collectors(&root, &[], None).unwrap();
         let target = ProcessIdentity::read(std::process::id()).unwrap();
-        let value = session
+        let (value, projection) = session
             .supervisor_projection()
             .marker_bounded(target, Instant::now() + Duration::from_secs(2))
             .unwrap();
         assert_eq!(value["scope"], "live-attach-unqualified");
         assert_eq!(value["collectors"]["apparmor"]["status"], "unavailable");
         assert_eq!(value["collectors"]["landlock"]["status"], "unavailable");
+        drop(projection);
         drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_out_supervisor_projection_retains_raw_and_owner_without_publication() {
+        if std::env::var_os("ASB_TEST_RETAIN_PROJECTION").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::tests::timed_out_supervisor_projection_retains_raw_and_owner_without_publication"])
+                .env("ASB_TEST_RETAIN_PROJECTION", "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-projection-continuation-",
+        )
+        .unwrap();
+        let session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let raw = root.join("retained.raw");
+        fs::write(&raw, b"original evidence").unwrap();
+        let projection = session.supervisor_projection();
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let start = Instant::now();
+        let result =
+            supervisor_stream::project_bounded(start + Duration::from_millis(100), move || {
+                let _projection = projection;
+                entered.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        assert!(result.is_err());
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        session.retain_unprocessed_supervisor();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(fs::read(&raw).unwrap(), b"original evidence");
+        assert!(!root.join("lifecycle.json").exists());
+        assert!(!root.join("measurements.json").exists());
+        let lock = root.join(".asb-measurement-session.lock");
+        assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(owner) = crate::output_lock::OutputLock::acquire(&lock, "busy") {
+                drop(owner);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_execution_end_uses_shared_settlement_deadline() {
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "deadline-fixture"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+        }
+        static FIXTURE: Fixture = Fixture;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-stop-budget-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        session
+            .collectors
+            .push(Collector::fixture("deadline-fixture", &FIXTURE, captures));
+        session.set_supervisor_settlement_deadline(Instant::now());
+        let start = Instant::now();
+        let error = session
+            .event(collectors::LifecycleEvent::AgentExecuteEnd)
+            .unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(session.collectors.is_empty());
+        assert!(!session.stopped_collectors[0].completion.capture_complete);
+        assert!(!session.supervisor_capture_settled());
+        session.retain_unprocessed_supervisor();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_stream_rejects_capture_mutated_after_marker_projection() {
+        use std::io::Read;
+        if std::env::var_os("ASB_TEST_CHANGED_PROJECTION").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::tests::supervisor_stream_rejects_capture_mutated_after_marker_projection"])
+                .env("ASB_TEST_CHANGED_PROJECTION", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-projection-change-")
+                .unwrap();
+        let capture_path = root.join("capture");
+        let capture = crate::evidence::Capture::create(&capture_path).unwrap();
+        let mut writer = capture.writer().unwrap();
+        writer.write_all(b"not a valid capture").unwrap();
+        let owner = std::sync::Arc::new(
+            crate::output_lock::OutputLock::acquire(&root.join("lock"), "busy").unwrap(),
+        );
+        let projection = SupervisorProjection {
+            captures: [Some(capture.duplicate_quiesced().unwrap()), None],
+            _directory_owner: owner,
+        };
+        let target = ProcessIdentity::read(std::process::id()).unwrap();
+        let (_, projection) = projection
+            .marker_bounded(target, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        writer.write_all(b" changed").unwrap();
+        let mut stream = projection
+            .stream_bounded(target, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        assert_eq!(&bytes[20..], &[4, 0, 4, 1, 3]);
+        drop(stream);
+        drop(writer);
+        drop(capture);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4379,6 +5524,10 @@ mod tests {
         fs::create_dir(proc.join("123")).unwrap();
         fs::write(proc.join("123/stat"), "not a proc stat").unwrap();
         assert_eq!(target.liveness_at(&proc), TargetLiveness::Unknown);
+        fs::remove_file(proc.join("123/stat")).unwrap();
+        fs::create_dir(proc.join("123/stat")).unwrap();
+        assert_eq!(target.liveness_at(&proc), TargetLiveness::Unknown);
+        fs::remove_dir(proc.join("123/stat")).unwrap();
         fs::write(
             proc.join("123/stat"),
             format!("123 (fixture) R {}7", "0 ".repeat(18)),
@@ -4392,6 +5541,154 @@ mod tests {
         .unwrap();
         assert_eq!(target.liveness_at(&proc), TargetLiveness::Exited);
         fs::remove_dir_all(proc).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn interrupted_cross_root_observation_distinguishes_independent_exit() {
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "cross-root-fixture"
+            }
+            fn must_run_during_execution(&self, _: &str) -> bool {
+                true
+            }
+            fn producer_policy(&self, _: &str) -> ProducerPolicy {
+                ProducerPolicy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(Duration::from_secs(5)),
+                }
+            }
+        }
+        static FIXTURE: Fixture = Fixture;
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-cross-root-interrupt-")
+                .unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&root.join("peer.stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("peer.stderr")).unwrap(),
+        ];
+        let mut launch = crate::launch::ProcessLaunch::new("python3");
+        launch.arg("-I").arg("-S").arg("-u").arg("-c").arg("import os,signal,sys,time\nsignal.signal(signal.SIGUSR1,lambda *_:sys.exit(7))\nprint(f'ready {os.getpid()}',flush=True)\nwhile True: time.sleep(.01)");
+        let (command, route) = producer_command(&mut launch).unwrap();
+        let mut collector =
+            Collector::spawn("cross-root-fixture", &FIXTURE, command, route, captures).unwrap();
+        let ready = Instant::now() + Duration::from_secs(10);
+        while !collector.captures[0]
+            .startup_diagnostic(1024)
+            .unwrap()
+            .contains('\n')
+            && Instant::now() < ready
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let output = collector.captures[0].startup_diagnostic(1024).unwrap();
+        let ready_line = output
+            .split_once('\n')
+            .expect("fixture did not publish a complete readiness line")
+            .0;
+        let pid = ready_line
+            .strip_prefix("ready ")
+            .expect("invalid fixture readiness line")
+            .parse::<u32>()
+            .unwrap();
+        let observation = collector.producer.startup_observation().unwrap();
+        let mut session = Session::start_with_collectors(&root.join("other"), &[], None).unwrap();
+        session.set_attach_peer_observations(vec![(
+            root.clone(),
+            collector.name.clone(),
+            &FIXTURE,
+            observation.clone(),
+        )]);
+        assert!(session.startup_settlement_budget() >= Duration::from_secs(35));
+        assert!(session.check_startup_collector_health().is_ok());
+        assert!(
+            std::process::Command::new("kill")
+                .arg("-USR1")
+                .arg(pid.to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while observation.stop_preceded_exit().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(observation.stop_preceded_exit(), Some(false));
+        collector.producer.request_stop();
+        let error = session
+            .check_interrupted_startup_collector_health()
+            .unwrap_err();
+        assert!(error.contains("exited before"), "{error}");
+        let _ = collector.producer.stop();
+        drop(session);
+        scope.wait_finished();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn interrupted_cross_root_rejects_nonzero_exit_after_stop() {
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "cross-root-nonzero"
+            }
+            fn must_run_during_execution(&self, _: &str) -> bool {
+                true
+            }
+            fn producer_policy(&self, _: &str) -> ProducerPolicy {
+                ProducerPolicy {
+                    stream_bytes: 1024 * 1024,
+                    graceful: Some(Duration::from_secs(5)),
+                }
+            }
+        }
+        static FIXTURE: Fixture = Fixture;
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-cross-root-nonzero-")
+                .unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&root.join("peer.stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("peer.stderr")).unwrap(),
+        ];
+        let mut launch = crate::launch::ProcessLaunch::new("python3");
+        launch.arg("-I").arg("-S").arg("-u").arg("-c").arg("import signal,sys\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(7))\nprint('ready',flush=True)\nsignal.pause()");
+        let (command, route) = producer_command(&mut launch).unwrap();
+        let mut collector =
+            Collector::spawn("cross-root-nonzero", &FIXTURE, command, route, captures).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !collector.captures[0]
+            .startup_diagnostic(1024)
+            .unwrap()
+            .contains("ready")
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let observation = collector.producer.startup_observation().unwrap();
+        let mut session = Session::start_with_collectors(&root.join("other"), &[], None).unwrap();
+        session.set_attach_peer_observations(vec![(
+            root.clone(),
+            collector.name.clone(),
+            &FIXTURE,
+            observation.clone(),
+        )]);
+        collector.producer.request_stop();
+        while observation.terminal().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let error = session
+            .check_interrupted_startup_collector_health()
+            .unwrap_err();
+        assert!(error.contains("did not settle cleanly"), "{error}");
+        let _ = collector.producer.stop();
+        drop(session);
+        scope.wait_finished();
+        fs::remove_dir_all(root).unwrap();
     }
 
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -4634,6 +5931,205 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn settled_perf_capture_authorizes_only_verified_flamegraph_data() {
+        use crate::collectors::{CollectorAdapter, ProcessContext, ProcessData, SharedArtifact};
+        use std::os::unix::fs::PermissionsExt;
+
+        struct FixtureDir(PathBuf);
+        impl Drop for FixtureDir {
+            fn drop(&mut self) {
+                let lock = self.0.join(".asb-measurement-session.lock");
+                if let Ok(_owner) = crate::output_lock::OutputLock::acquire(&lock, "busy") {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+        }
+        struct PerfFixture;
+        impl CollectorAdapter for PerfFixture {
+            fn id(&self) -> &'static str {
+                "perf"
+            }
+            fn producer_policy(&self, _: &str) -> ProducerPolicy {
+                ProducerPolicy {
+                    stream_bytes: 4096,
+                    graceful: Some(Duration::from_secs(1)),
+                }
+            }
+            fn process(
+                &self,
+                session: &mut Session,
+                context: &ProcessContext<'_>,
+            ) -> Result<ProcessData, String> {
+                crate::collectors::find("perf")
+                    .unwrap()
+                    .process(session, context)
+            }
+            fn retain_raw_on_processing_failure(&self) -> bool {
+                true
+            }
+            fn invalidate_processed_capture_named(
+                &self,
+                session: &mut Session,
+                name: &str,
+            ) -> Result<(), String> {
+                crate::collectors::find("perf")
+                    .unwrap()
+                    .invalidate_processed_capture_named(session, name)
+            }
+        }
+        static PERF: PerfFixture = PerfFixture;
+        for (mutate, production, reject) in [
+            (false, false, None),
+            (true, false, None),
+            (false, true, None),
+            (false, true, Some("before-stop")),
+            (false, true, Some("after-stop")),
+        ] {
+            let dir = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-perf-authorization-",
+            )
+            .unwrap();
+            let _fixture_dir = FixtureDir(dir.clone());
+            let tools = dir.join("tools");
+            for (tool, name, script) in [
+                ("perf", "perf", if mutate {
+                    format!("#!/bin/sh\nprintf changed >> {:?}\nprintf 'recognizable-sample\\n'\n", dir.join("perf.stdout"))
+                } else {
+                    "#!/bin/sh\nprintf 'recognizable-sample\\n'\n".to_owned()
+                }),
+                ("flamegraph", "stackcollapse-perf.pl", "#!/bin/sh\nread sample\n[ \"$sample\" = recognizable-sample ] || exit 4\nprintf 'recognizable;sample 1\\n'\n".to_owned()),
+                ("flamegraph", "flamegraph", "#!/bin/sh\nread sample\n[ \"$sample\" = 'recognizable;sample 1' ] || exit 5\nprintf '<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\\n'\n".to_owned()),
+            ] {
+                let path = tools.join(tool).join("bin").join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                crate::write_test_file(&dir, &path, script).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let mut session = Session::start_with_collectors(&dir, &[], None).unwrap();
+            session.tool_dir = Some(tools);
+            let data = dir.join("perf.data");
+            fs::write(&data, b"synthetic recording").unwrap();
+            session.set_artifact(SharedArtifact::StackSamples, data);
+            let captures = [
+                crate::evidence::Capture::create(&dir.join("perf.stdout")).unwrap(),
+                crate::evidence::Capture::create(&dir.join("perf.stderr")).unwrap(),
+            ];
+            let adapter: &'static dyn CollectorAdapter = if production {
+                crate::collectors::find("perf").unwrap()
+            } else {
+                &PERF
+            };
+            if production {
+                let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/python3");
+                let script = match reject {
+                    Some("before-stop") => {
+                        "import os,signal,time\nprint('ASB_FIXTURE_READY',flush=True)\ntime.sleep(.1)\nos.kill(os.getpid(),signal.SIGTERM)\n"
+                    }
+                    Some("after-stop") => {
+                        "import signal,sys\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(9))\nprint('ASB_FIXTURE_READY',flush=True)\nsignal.pause()\n"
+                    }
+                    _ => {
+                        "import os,signal,time\ndef stop(*_):\n signal.signal(signal.SIGINT,signal.SIG_DFL)\n os.kill(os.getpid(),signal.SIGINT)\nsignal.signal(signal.SIGINT,stop)\nprint('ASB_FIXTURE_READY',flush=True)\nsignal.pause()\n"
+                    }
+                };
+                launch.arg("-I").arg("-S").arg("-u").arg("-c").arg(script);
+                let (command, route) = producer_command(&mut launch).unwrap();
+                let collector = Collector::spawn_with_startup_timeout_and_policy(
+                    "perf",
+                    adapter,
+                    command,
+                    route,
+                    captures,
+                    Duration::from_secs(5),
+                    ProducerPolicy {
+                        stream_bytes: 4096,
+                        graceful: Some(Duration::from_secs(2)),
+                    },
+                )
+                .unwrap();
+                session.collectors.push(collector);
+                let collector = session.collectors.last_mut().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while !collector.captures[0]
+                    .startup_diagnostic(4096)
+                    .unwrap()
+                    .contains("ASB_FIXTURE_READY")
+                {
+                    assert!(collector.producer.poll().unwrap().is_none());
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if reject == Some("before-stop") {
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    while collector.producer.poll().unwrap().is_none() {
+                        assert!(Instant::now() < deadline);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            } else {
+                session
+                    .collectors
+                    .push(Collector::fixture("perf", adapter, captures));
+            }
+            let stopped = session.stop_collector_processes(production);
+            assert_eq!(
+                stopped.is_err(),
+                reject == Some("before-stop"),
+                "{stopped:?}"
+            );
+            if production && reject != Some("before-stop") {
+                use std::os::unix::process::ExitStatusExt;
+                let completion = &session.stopped_collectors[0].completion;
+                assert!(completion.interruption_requested);
+                assert!(completion.interruption_acknowledged);
+                assert_eq!(completion.stop_preceded_terminal_observation, Some(true));
+                if reject == Some("after-stop") {
+                    assert_eq!(completion.exit.unwrap().code(), Some(9));
+                } else {
+                    assert_eq!(completion.exit.unwrap().signal(), Some(libc::SIGINT));
+                }
+            }
+            let result = session.process_stopped_collectors();
+            assert_eq!(
+                result.is_err(),
+                mutate || reject == Some("before-stop"),
+                "{result:?}"
+            );
+            assert_eq!(
+                session
+                    .artifact(SharedArtifact::ValidatedStackSamples)
+                    .is_none(),
+                mutate || reject.is_some()
+            );
+            session.write_flamegraph().unwrap();
+            let status: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join("flamegraph.json")).unwrap()).unwrap();
+            assert_eq!(
+                status["status"],
+                if mutate || reject.is_some() {
+                    "unavailable"
+                } else {
+                    "completed"
+                }
+            );
+            if reject == Some("after-stop") {
+                let perf: serde_json::Value =
+                    serde_json::from_slice(&fs::read(dir.join("perf.json")).unwrap()).unwrap();
+                assert_eq!(perf["status"], "failed");
+            }
+            if !mutate && reject.is_none() {
+                assert_eq!(
+                    fs::read_to_string(dir.join("flamegraph.folded")).unwrap(),
+                    "recognizable;sample 1\n"
+                );
+            }
+            drop(session);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn failing_optional_collector_processing_does_not_preempt_grading() {
         struct Failing;
         impl collectors::CollectorAdapter for Failing {
@@ -4860,15 +6356,16 @@ mod tests {
                 .as_millis(),
         };
         let mut bounded_run = run.clone();
-        bounded_run.accept_supervisor_observation(Some(
-            serde_json::json!({"oversize": "x".repeat(1024 * 1024)}),
-        ));
+        bounded_run.accept_supervisor_observation(
+            Some(serde_json::json!({"oversize": "x".repeat(1024 * 1024)})),
+            &session.session_temporal_publication,
+        );
         assert_eq!(
             bounded_run.supervisor_observation.as_ref().unwrap()["reason"],
             "observation-size-limit"
         );
         let mut bounded_run = run.clone();
-        bounded_run.accept_supervisor_observation(Some(serde_json::json!({"schema_version":2,"collectors":{"apparmor":{"events":"x".repeat(1024 * 1024)},"landlock":{"status":"observed"}}})));
+        bounded_run.accept_supervisor_observation(Some(serde_json::json!({"schema_version":2,"collectors":{"apparmor":{"events":"x".repeat(1024 * 1024)},"landlock":{"status":"observed"}}})), &session.session_temporal_publication);
         let bounded = bounded_run.supervisor_observation.as_ref().unwrap();
         assert_eq!(
             bounded["collectors"]["apparmor"]["reason"],
@@ -4877,13 +6374,47 @@ mod tests {
         assert_eq!(bounded["collectors"]["landlock"]["status"], "observed");
         assert!(crate::evidence::json_bytes(&bounded_run).is_ok());
         let mut bounded_run = run.clone();
-        bounded_run.accept_supervisor_observation(Some(serde_json::json!({"schema_version":2,"collectors":{"apparmor":{"status":"observed"},"landlock":{"events":"x".repeat(1024 * 1024)}}})));
+        bounded_run.accept_supervisor_observation(Some(serde_json::json!({"schema_version":2,"collectors":{"apparmor":{"status":"observed"},"landlock":{"events":"x".repeat(1024 * 1024)}}})), &session.session_temporal_publication);
         let bounded = bounded_run.supervisor_observation.as_ref().unwrap();
         assert_eq!(
             bounded["collectors"]["landlock"]["reason"],
             "observation-size-limit"
         );
         assert_eq!(bounded["collectors"]["apparmor"]["status"], "observed");
+        let mut near_limit = run.clone();
+        near_limit.supervisor_observation =
+            Some(serde_json::json!({"schema_version":2,"collectors":{
+                "apparmor":{"status":"observed","events":""},
+                "landlock":{"status":"observed"}
+            }}));
+        let base_len = crate::evidence::json_bytes(&near_limit).unwrap().len();
+        near_limit.supervisor_observation.as_mut().unwrap()["collectors"]["apparmor"]["events"] =
+            serde_json::json!("x".repeat(1024 * 1024 - base_len));
+        assert_eq!(
+            crate::evidence::json_bytes(&near_limit).unwrap().len(),
+            1024 * 1024
+        );
+        assert!(
+            crate::evidence::json_bytes(&session.run_measurement_record(&near_limit).unwrap())
+                .unwrap()
+                .len()
+                > 1024 * 1024
+        );
+        let observation = near_limit.supervisor_observation.take();
+        near_limit
+            .accept_supervisor_observation(observation, &session.session_temporal_publication);
+        session.write_run_measurement(&near_limit).unwrap();
+        let written = fs::read(dir.join("run.json")).unwrap();
+        assert!(written.len() <= 1024 * 1024);
+        let written: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(
+            written["supervisor_observation"]["collectors"]["apparmor"]["reason"],
+            "observation-size-limit"
+        );
+        assert_eq!(
+            written["supervisor_observation"]["collectors"]["landlock"]["status"],
+            "observed"
+        );
         session
             .event(collectors::LifecycleEvent::RunFinishing)
             .unwrap();

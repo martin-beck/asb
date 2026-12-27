@@ -149,8 +149,9 @@ admission, stream construction, sealing and transfer. Projection workers retain
 capture custody on timeout and cannot publish late results. The deadline can
 make both summaries unavailable even below the byte cap.
 No throughput or high-concurrency coverage is implied without qualification.
-Optional aggregation has a separate two-second wait limit; a worker that
-outlives that limit retains its reservation and cannot publish a late result.
+Optional aggregation has a separate 34-second wait limit for the bounded stream;
+a worker that outlives that limit retains its reservation and cannot publish a late result.
+Large receipts omit marker records, so per-tool supervisor association remains unavailable.
 Summaries are embedded in the committed run record, subject to its size limit,
 rather than separately rewriting an earlier run's evidence. A temporal match is not causal ownership and
 the live attachment does not establish capture completeness.

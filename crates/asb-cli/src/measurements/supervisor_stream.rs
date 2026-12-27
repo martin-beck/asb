@@ -10,6 +10,10 @@ use std::os::fd::AsFd;
 // memfd pages consume system memory. High-volume captures exceeding this
 // per-replica budget remain explicitly unavailable, never silently truncated.
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
+// The spool is capped at 16 MiB, but parsing it can take several seconds.
+// Bound optional work with headroom without delaying the benchmark indefinitely.
+pub(crate) const SUMMARY_BUDGET: std::time::Duration = std::time::Duration::from_secs(34);
+
 /// Bound aggregate retained stream memory within one ASB process. Contended
 /// replicas skip optional capture rather than delaying benchmark execution.
 static ACTIVE_STREAMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -21,18 +25,30 @@ pub(crate) fn await_stream_admission(
     deadline: std::time::Instant,
 ) -> Result<(), String> {
     use std::os::fd::AsRawFd;
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    if remaining.is_zero() {
-        return Err("supervisor stream admission timed out".into());
-    }
-    let millis = remaining.as_millis().min(i32::MAX as u128) as i32;
     let mut poll = libc::pollfd {
         fd: socket.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    if unsafe { libc::poll(&mut poll, 1, millis) } <= 0 {
-        return Err("supervisor stream admission timed out".into());
+    loop {
+        if crate::interruption::requested() {
+            return Err("supervisor stream admission interrupted".into());
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("supervisor stream admission timed out".into());
+        }
+        let millis = remaining
+            .min(std::time::Duration::from_millis(50))
+            .as_millis()
+            .max(1) as i32;
+        let result = unsafe { libc::poll(&mut poll, 1, millis) };
+        if result > 0 {
+            break;
+        }
+        if result < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Err("supervisor stream admission unavailable".into());
+        }
     }
     let mut byte = [0u8; 1];
     let count = unsafe {
@@ -661,6 +677,36 @@ mod tests {
             end(output)
         }).unwrap()
     }
+    #[test]
+    fn near_capacity_stream_summarizes_within_bounded_budget() {
+        if std::env::var_os("ASB_TEST_NEAR_CAPACITY").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::supervisor_stream::tests::near_capacity_stream_summarizes_within_bounded_budget"])
+                .env("ASB_TEST_NEAR_CAPACITY", "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let file = make_stream(150_000);
+        assert!(file.metadata().unwrap().len() > 14 * 1024 * 1024);
+        let stream = ReservedStream::new(file, StreamPermit::try_acquire().unwrap());
+        let (boundaries, sessions, execution) = fixture();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let result = summarize_bounded(
+            stream,
+            target,
+            boundaries,
+            sessions,
+            execution,
+            std::time::Instant::now() + SUMMARY_BUDGET,
+        )
+        .unwrap();
+        assert_eq!(result[0]["observed"], 150_000);
+        assert_eq!(result[1]["observed"], 150_000);
+    }
 
     #[test]
     fn supervisor_stream_classifies_large_validated_capture_and_rejects_bad_clock() {
@@ -1014,6 +1060,27 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn stream_admission_observes_interruption_while_waiting() {
+        use std::os::fd::AsFd;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let interrupted = std::sync::Arc::new(AtomicBool::new(false));
+        let signal = interrupted.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            signal.store(true, Ordering::Release);
+        });
+        crate::interruption::request_from_for_test(interrupted);
+        let start = std::time::Instant::now();
+        let result =
+            await_stream_admission(reader.as_fd(), start + std::time::Duration::from_secs(30));
+        crate::interruption::clear_for_test();
+        trigger.join().unwrap();
+        assert!(result.unwrap_err().contains("interrupted"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

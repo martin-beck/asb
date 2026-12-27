@@ -44,6 +44,15 @@ impl OutputLock {
         Self::open(path, busy, timeout, true, true)
     }
 
+    pub(crate) fn acquire_shared_for_with_check(
+        path: &Path,
+        busy: &str,
+        timeout: std::time::Duration,
+        mut check: impl FnMut() -> Result<(), String>,
+    ) -> Result<Self, String> {
+        Self::open_with_check(path, busy, timeout, true, true, &mut check)
+    }
+
     /// Contention is a typed OS result, not a diagnostic-string predicate.
     pub(crate) fn acquire_for(
         path: &Path,
@@ -64,6 +73,17 @@ impl OutputLock {
         timeout: std::time::Duration,
         create: bool,
         shared: bool,
+    ) -> Result<Self, String> {
+        Self::open_with_check(path, busy, timeout, create, shared, &mut || Ok(()))
+    }
+
+    fn open_with_check(
+        path: &Path,
+        busy: &str,
+        timeout: std::time::Duration,
+        create: bool,
+        shared: bool,
+        check: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<Self, String> {
         let failure = |error| format!("cannot lock output at {}: {error}", path.display());
         match std::fs::symlink_metadata(path) {
@@ -110,7 +130,9 @@ impl OutputLock {
         }
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            check()?;
             if shared && crate::interruption::requested() {
+                check()?;
                 return Err(format!(
                     "interrupted while acquiring output lock {}",
                     path.display()
@@ -122,6 +144,7 @@ impl OutputLock {
                 file.try_lock()
             } {
                 Ok(()) => {
+                    check()?;
                     return Ok(Self {
                         file,
                         unlock_on_drop: true,
@@ -153,6 +176,53 @@ mod tests {
     use std::fs::OpenOptions;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::Duration;
+
+    #[test]
+    fn contended_shared_lock_runs_health_check_before_release() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-checked-lock-").unwrap();
+        let path = root.join("lock");
+        let owner = OutputLock::acquire(&path, "busy").unwrap();
+        let mut checks = 0;
+        let result = OutputLock::acquire_shared_for_with_check(
+            &path,
+            "busy",
+            Duration::from_secs(2),
+            || {
+                checks += 1;
+                if checks >= 2 {
+                    Err("peer failed".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(result, Err(error) if error == "peer failed"));
+        assert!(
+            matches!(OutputLock::acquire_shared_for(&path, "busy", Duration::ZERO), Err(error) if error.contains("busy"))
+        );
+        drop(owner);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn contended_lock_health_failure_takes_precedence_over_interruption() {
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-lock-interrupt-")
+            .unwrap();
+        let path = root.join("lock");
+        let owner = OutputLock::acquire(&path, "busy").unwrap();
+        crate::interruption::request_for_test();
+        let result = OutputLock::acquire_shared_for_with_check(
+            &path,
+            "busy",
+            Duration::from_secs(1),
+            || Err("peer capture failed".into()),
+        );
+        crate::interruption::clear_for_test();
+        assert!(matches!(result, Err(error) if error == "peer capture failed"));
+        drop(owner);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn shared_readonly_lock_coordinates_with_installer_and_rejects_symlink() {
