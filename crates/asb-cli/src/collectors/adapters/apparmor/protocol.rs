@@ -449,7 +449,16 @@ pub(super) fn decode_reader_events(
 pub(super) fn decode_reader_events_with_losses(
     reader: impl Read,
     allow_losses: bool,
+    observe: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Stream, String> {
+    decode_reader_mixed_with_losses(reader, allow_losses, observe, |_| Ok(()))
+}
+
+pub(super) fn decode_reader_mixed_with_losses(
+    reader: impl Read,
+    allow_losses: bool,
     mut observe: impl FnMut(&Event) -> Result<(), String>,
+    mut observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
 ) -> Result<Stream, String> {
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, reader);
     let mut consumed = 0usize;
@@ -791,6 +800,7 @@ pub(super) fn decode_reader_events_with_losses(
                     }
                     marker_uncertainty = Some(error);
                 }
+                observe_marker(&marker)?;
                 replay_markers.push(marker);
             }
             3 if sequence > 83 && losses.is_none() => {
@@ -971,6 +981,22 @@ mod tests {
         high_volume.extend(versioned_frame(version, 3, 86 + many, &final_body));
         let streamed = super::super::supervisor_hook_totals(&high_volume[..], target).unwrap();
         assert_eq!(streamed["hook_totals"]["observed"], many);
+        let mut order = Vec::new();
+        let mixed = super::super::supervisor_mixed_stream(&high_volume[..], target, |record| {
+            match record {
+                crate::measurements::SupervisorStreamRecord::Marker(marker) => {
+                    order.push(("marker", marker.sequence))
+                }
+                crate::measurements::SupervisorStreamRecord::Hook(event) if event.sequence < 90 => {
+                    order.push(("hook", event.sequence))
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(mixed["hook_totals"]["observed"], many);
+        assert_eq!(&order[..3], &[("marker", 84), ("marker", 85), ("hook", 86)]);
         for index in 0..5 {
             let mut lost = attached.clone();
             let offset = lost.len() - 136 + HEADER + index * 8;
@@ -1000,6 +1026,14 @@ mod tests {
             .is_err()
         );
         let offset = bytes.len() - 136 - 224;
+        let mut forged = attached.clone();
+        for marker_offset in [offset, offset + 112] {
+            forged[marker_offset + HEADER + 48..marker_offset + HEADER + 56]
+                .copy_from_slice(&1_240_000_000u64.to_le_bytes());
+            forged[marker_offset + HEADER + 56..marker_offset + HEADER + 64]
+                .copy_from_slice(&1_240_000_000u64.to_le_bytes());
+        }
+        assert!(super::super::supervisor_mixed_stream(&forged[..], target, |_| Ok(())).is_err());
         let mut invalid = bytes.clone();
         invalid[offset + HEADER + 40] = 9;
         assert!(decode(&invalid).is_err());

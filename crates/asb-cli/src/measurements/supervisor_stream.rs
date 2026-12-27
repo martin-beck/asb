@@ -209,7 +209,8 @@ impl Drop for StreamPermit {
         ACTIVE_STREAMS.store(false, std::sync::atomic::Ordering::Release);
     }
 }
-const MAGIC: &[u8; 8] = b"ASBSUP01";
+const MAGIC: &[u8; 8] = b"ASBSUP02";
+const LEGACY_MAGIC: &[u8; 8] = b"ASBSUP01";
 const EVENT_BYTES: usize = 51;
 
 fn write(output: &mut dyn Write, bytes: &[u8]) -> Result<(), String> {
@@ -238,6 +239,29 @@ pub(crate) fn event(
     write(output, &event.exit_ns.to_le_bytes())
 }
 
+pub(crate) fn marker(
+    output: &mut dyn Write,
+    collector: u8,
+    marker: &super::replay_marker::Marker,
+) -> Result<(), String> {
+    write(output, &[5, collector])?;
+    for value in [
+        marker.sequence,
+        marker.attempt_hi,
+        marker.attempt_lo,
+        marker.ordinal,
+        marker.operation,
+        marker.phase,
+        marker.generation,
+        marker.leader_generation,
+        marker.monotonic_ns,
+    ] {
+        write(output, &value.to_le_bytes())?;
+    }
+    write(output, &marker.pid.to_le_bytes())?;
+    write(output, &marker.tid.to_le_bytes())
+}
+
 pub(crate) fn collector_end(
     output: &mut dyn Write,
     collector: u8,
@@ -251,7 +275,13 @@ pub(crate) fn collector_end(
         Some("unavailable-recorded-loss") => 1,
         _ => return Err("invalid supervisor hook quality".into()),
     };
-    write(output, &[2, collector, loss])?;
+    let marker_quality = match totals["quality"].as_str() {
+        Some("unqualified-live-attach") => 0,
+        Some("unavailable-recorded-loss") => 1,
+        Some("not-recorded") => 2,
+        _ => return Err("invalid supervisor marker quality".into()),
+    };
+    write(output, &[2, collector, loss, marker_quality])?;
     write(output, &count.to_le_bytes())
 }
 
@@ -287,6 +317,78 @@ pub(crate) fn section(
     Ok(())
 }
 
+const MAX_MARKERS: usize = 8192;
+const MAX_JOIN_GROUPS: usize = 16_384;
+
+type JoinWindows = std::collections::BTreeMap<
+    super::turn_attribution::Task,
+    Vec<(super::turn_attribution::Interval, Option<u64>)>,
+>;
+
+#[derive(Default)]
+struct MarkerJoin {
+    validator: super::replay_marker::Validator,
+    active: std::collections::BTreeMap<u64, super::replay_marker::Marker>,
+    ordinals: std::collections::BTreeSet<u64>,
+    windows: JoinWindows,
+    seen: usize,
+    invalid: bool,
+}
+
+impl MarkerJoin {
+    fn observe(&mut self, marker: super::replay_marker::Marker, binding: &JoinBinding) {
+        let Some(seen) = self.seen.checked_add(1) else {
+            self.invalid = true;
+            return;
+        };
+        self.seen = seen;
+        if self.seen > MAX_MARKERS || self.invalid || self.validator.observe(&marker).is_err() {
+            self.invalid = true;
+            return;
+        }
+        if marker.phase == 1 {
+            if !self.ordinals.insert(marker.ordinal) {
+                self.invalid = true;
+            } else {
+                self.active.insert(marker.operation, marker);
+            }
+            return;
+        }
+        let Some(begin) = self.active.remove(&marker.operation) else {
+            self.invalid = true;
+            return;
+        };
+        if begin.monotonic_ns >= marker.monotonic_ns {
+            self.invalid = true;
+            return;
+        }
+        let task = super::turn_attribution::Task {
+            tgid: marker.pid,
+            tid: marker.tid,
+            leader_start_boottime_ns: marker.leader_generation,
+            task_start_boottime_ns: marker.generation,
+        };
+        let turn = (marker.phase == 2
+            && binding.attempt == Some((marker.attempt_hi, marker.attempt_lo)))
+        .then(|| binding.assignments.get(&marker.ordinal))
+        .flatten()
+        .and_then(|(turn, sequence)| (*sequence == marker.operation).then_some(*turn));
+        self.windows.entry(task).or_default().push((
+            super::turn_attribution::Interval {
+                start: begin.monotonic_ns,
+                end: marker.monotonic_ns,
+            },
+            turn,
+        ));
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct JoinBinding {
+    attempt: Option<(u64, u64)>,
+    assignments: std::collections::BTreeMap<u64, (u64, u64)>,
+}
+
 fn read_u64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().expect("fixed field"))
 }
@@ -294,13 +396,86 @@ fn read_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes.try_into().expect("fixed field"))
 }
 
+impl JoinBinding {
+    pub(crate) fn from_observation(
+        value: Option<&serde_json::Value>,
+        target: ProcessIdentity,
+        replay_attempt: Option<&str>,
+        identity: Option<&super::turns::NativeReplayIdentity>,
+        operations: &[super::turns::SemanticOperation],
+    ) -> Self {
+        let attempt = value
+            .filter(|value| {
+                value["scope"] == "live-attach-unqualified"
+                    && value["target"]["pid"] == target.pid
+                    && value["target"]["start_time_ticks"] == target.start_time_ticks
+                    && value["controller_attempt"].as_str() == replay_attempt
+            })
+            .and_then(|value| {
+                (value["settlement_status"] == "settled-unqualified")
+                    .then(|| value["controller_attempt"].as_str())
+                    .flatten()
+                    .and_then(super::supervisor_observation::parse_attempt)
+            });
+        let mut assignments = std::collections::BTreeMap::new();
+        let mut sequences = std::collections::BTreeSet::new();
+        if attempt.is_some()
+            && let Some(identity) = identity.filter(|identity| identity.valid())
+        {
+            let matching = identity.operation_match_counts(operations);
+            for (ordinal, id, turn, sequence) in identity.join_assignments() {
+                let Some(sequence) = sequence else { continue };
+                if matching.get(&(id, turn)) != Some(&1)
+                    || !sequences.insert(sequence)
+                    || assignments.len() >= MAX_MARKERS
+                {
+                    assignments.clear();
+                    break;
+                }
+                assignments.insert(ordinal, (turn, sequence));
+            }
+        }
+        Self {
+            attempt,
+            assignments,
+        }
+    }
+}
+
+#[derive(Default)]
+struct JoinCounts {
+    assigned: std::collections::BTreeMap<(u64, u16), u64>,
+    unmatched: std::collections::BTreeMap<&'static str, u64>,
+    observed: u64,
+    invalid: bool,
+}
+
 /// Consume only an immutable descriptor and require complete ordered collector frames.
+#[cfg(test)]
 pub(crate) fn summarize(
     file: &std::fs::File,
     target: ProcessIdentity,
     boundaries: &Boundaries,
     sessions: &SessionTimeline,
     execution: &serde_json::Value,
+) -> Result<[serde_json::Value; 2], String> {
+    summarize_with_binding(
+        file,
+        target,
+        boundaries,
+        sessions,
+        execution,
+        &JoinBinding::default(),
+    )
+}
+
+fn summarize_with_binding(
+    file: &std::fs::File,
+    target: ProcessIdentity,
+    boundaries: &Boundaries,
+    sessions: &SessionTimeline,
+    execution: &serde_json::Value,
+    binding: &JoinBinding,
 ) -> Result<[serde_json::Value; 2], String> {
     marker_descriptor::validate_sealed(file.as_fd(), MAX_BYTES as i64)
         .map_err(|error| error.to_string())?;
@@ -320,17 +495,20 @@ pub(crate) fn summarize(
     reader
         .read_exact(&mut head)
         .map_err(|_| "truncated supervisor stream")?;
-    if &head[..8] != MAGIC
+    if (&head[..8] != MAGIC && &head[..8] != LEGACY_MAGIC)
         || read_u32(&head[8..12]) != target.pid
         || read_u64(&head[12..20]) != target.start_time_ticks
     {
         return Err("supervisor stream target mismatch".into());
     }
     let mut current = 0usize;
+    let legacy = &head[..8] == LEGACY_MAGIC;
     let mut seen = [0u64; 2];
     let mut previous = [0u64; 2];
     let mut losses = [false; 2];
     let mut unavailable = [false; 2];
+    let mut marker_quality = [2u8; 2];
+    let mut marker_joins = [MarkerJoin::default(), MarkerJoin::default()];
     loop {
         let mut tag = [0u8; 1];
         reader
@@ -371,18 +549,58 @@ pub(crate) fn summarize(
                     Some(event.hook_id),
                 );
             }
-            2 if current < 2 => {
-                let mut body = [0u8; 10];
+            5 if current < 2 && !legacy => {
+                let mut body = [0u8; 81];
                 reader
                     .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor marker")?;
+                let marker = super::replay_marker::Marker {
+                    sequence: read_u64(&body[1..9]),
+                    attempt_hi: read_u64(&body[9..17]),
+                    attempt_lo: read_u64(&body[17..25]),
+                    ordinal: read_u64(&body[25..33]),
+                    operation: read_u64(&body[33..41]),
+                    phase: read_u64(&body[41..49]),
+                    generation: read_u64(&body[49..57]),
+                    leader_generation: read_u64(&body[57..65]),
+                    monotonic_ns: read_u64(&body[65..73]),
+                    pid: read_u32(&body[73..77]),
+                    tid: read_u32(&body[77..81]),
+                };
+                if body[0] as usize != current
+                    || marker.sequence <= previous[current]
+                    || marker.pid != target.pid
+                    || marker.tid == 0
+                    || marker.generation == 0
+                    || marker.leader_generation == 0
+                    || marker.pid == marker.tid && marker.generation != marker.leader_generation
+                    || marker.attempt_hi == 0 && marker.attempt_lo == 0
+                    || marker.ordinal > 9_007_199_254_740_991
+                    || marker.operation == 0
+                    || marker.operation > 9_007_199_254_740_991
+                    || !(1..=3).contains(&marker.phase)
+                    || marker.monotonic_ns == 0
+                {
+                    return Err("invalid supervisor marker".into());
+                }
+                previous[current] = marker.sequence;
+                marker_joins[current].observe(marker, binding);
+            }
+            2 if current < 2 => {
+                let mut body = [0u8; 11];
+                reader
+                    .read_exact(&mut body[..if legacy { 10 } else { 11 }])
                     .map_err(|_| "truncated supervisor collector end")?;
                 if body[0] as usize != current
                     || body[1] > 1
-                    || read_u64(&body[2..10]) != seen[current]
+                    || (!legacy && body[2] > 2)
+                    || read_u64(&body[if legacy { 2 } else { 3 }..if legacy { 10 } else { 11 }])
+                        != seen[current]
                 {
                     return Err("supervisor collector count or quality mismatch".into());
                 }
                 losses[current] = body[1] != 0;
+                marker_quality[current] = if legacy { 2 } else { body[2] };
                 current += 1;
             }
             3 if current == 2 => {
@@ -410,6 +628,14 @@ pub(crate) fn summarize(
             _ => return Err("invalid supervisor stream order".into()),
         }
     }
+    let joined = summarize_marker_join(
+        file,
+        target,
+        binding,
+        &marker_joins,
+        marker_quality,
+        unavailable,
+    )?;
     Ok(std::array::from_fn(|index| {
         let name = ["apparmor", "landlock"][index];
         if unavailable[index] {
@@ -420,8 +646,152 @@ pub(crate) fn summarize(
         document["scope"] = serde_json::json!(
             "live-attached supervisor hook intervals; temporal overlap is not causal ownership"
         );
+        document["target"] = serde_json::json!(target);
+        document["replay_apply_observation"] = joined[index].clone();
         document["capture_quality"] = serde_json::json!({"live_attach":true,"admission_precedes_execution":false,"reader_drained":false,"recorded_hook_loss":losses[index]});
         document
+    }))
+}
+
+fn summarize_marker_join(
+    file: &std::fs::File,
+    target: ProcessIdentity,
+    _binding: &JoinBinding,
+    joins: &[MarkerJoin; 2],
+    quality: [u8; 2],
+    unavailable: [bool; 2],
+) -> Result<[serde_json::Value; 2], String> {
+    use super::turn_attribution::{Association, Interval, Task, Unattributed, WindowIndex};
+    use std::collections::BTreeMap;
+
+    let indexes: [BTreeMap<Task, WindowIndex<Option<u64>>>; 2] = std::array::from_fn(|i| {
+        joins[i]
+            .windows
+            .iter()
+            .map(|(task, windows)| (*task, WindowIndex::new(windows.clone())))
+            .collect()
+    });
+    let mut counts = [JoinCounts::default(), JoinCounts::default()];
+    let reopened = std::fs::File::open(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(file)
+    ))
+    .map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(reopened);
+    let mut header = [0; 20];
+    reader
+        .read_exact(&mut header)
+        .map_err(|_| "truncated supervisor stream")?;
+    if read_u32(&header[8..12]) != target.pid
+        || read_u64(&header[12..20]) != target.start_time_ticks
+    {
+        return Err("supervisor stream target mismatch".into());
+    }
+    let legacy = &header[..8] == LEGACY_MAGIC;
+    let mut current = 0usize;
+    loop {
+        let mut tag = [0u8; 1];
+        reader
+            .read_exact(&mut tag)
+            .map_err(|_| "truncated supervisor stream")?;
+        match tag[0] {
+            1 if current < 2 => {
+                let mut body = [0u8; EVENT_BYTES];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor event")?;
+                let count = &mut counts[current];
+                count.observed = count
+                    .observed
+                    .checked_add(1)
+                    .ok_or("supervisor join count overflow")?;
+                let task = Task {
+                    tgid: read_u32(&body[9..13]),
+                    tid: read_u32(&body[13..17]),
+                    task_start_boottime_ns: read_u64(&body[17..25]),
+                    leader_start_boottime_ns: read_u64(&body[25..33]),
+                };
+                let interval = Interval {
+                    start: read_u64(&body[35..43]),
+                    end: read_u64(&body[43..51]),
+                };
+                let hook = u16::from_le_bytes(body[33..35].try_into().unwrap());
+                let association = if quality[current] != 0
+                    || joins[current].invalid
+                    || !joins[current].active.is_empty()
+                {
+                    Err("marker-unavailable-or-loss")
+                } else {
+                    match indexes[current]
+                        .get(&task)
+                        .map(|index| index.classify(interval))
+                    {
+                        Some(Association::Associated(Some(turn))) => Ok(turn),
+                        Some(Association::Associated(None)) => Err("unbound-or-failed-apply"),
+                        Some(Association::Unattributed(Unattributed::Boundary)) => Err("boundary"),
+                        Some(Association::Unattributed(Unattributed::OverlappingWindows)) => {
+                            Err("overlapping-apply-windows")
+                        }
+                        _ => Err("outside-observed-apply"),
+                    }
+                };
+                if count.invalid {
+                    continue;
+                }
+                let item = match association {
+                    Ok(turn) => {
+                        if !count.assigned.contains_key(&(turn, hook))
+                            && count.assigned.len() == MAX_JOIN_GROUPS
+                        {
+                            count.invalid = true;
+                            continue;
+                        }
+                        count.assigned.entry((turn, hook)).or_insert(0)
+                    }
+                    Err(reason) => count.unmatched.entry(reason).or_insert(0),
+                };
+                *item = item
+                    .checked_add(1)
+                    .ok_or("supervisor join count overflow")?;
+            }
+            5 if current < 2 && !legacy => {
+                let mut body = [0u8; 81];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor marker")?;
+            }
+            2 if current < 2 => {
+                let mut body = [0u8; 11];
+                reader
+                    .read_exact(&mut body[..if legacy { 10 } else { 11 }])
+                    .map_err(|_| "truncated supervisor collector end")?;
+                current += 1;
+            }
+            4 if current < 2 => {
+                let mut body = [0u8; 1];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor unavailable frame")?;
+                current += 1;
+            }
+            3 if current == 2 => break,
+            _ => return Err("invalid supervisor stream order".into()),
+        }
+    }
+    Ok(std::array::from_fn(|i| {
+        if unavailable[i] || counts[i].invalid {
+            return serde_json::json!({"status":"unavailable","reason":"collector unavailable or join group limit exceeded"});
+        }
+        let assigned: Vec<_> = counts[i]
+            .assigned
+            .iter()
+            .map(|((turn, hook), count)| serde_json::json!({"turn":turn,"hook":hook,"count":count}))
+            .collect();
+        serde_json::json!({
+            "status":"partial", "scope":"observed supervisor apply intervals; temporal association is not causality",
+            "marker_quality":match quality[i] {0=>"unqualified-live-attach",1=>"recorded-loss",_=>"not-recorded"},
+            "observed":counts[i].observed, "assigned":assigned, "unmatched":counts[i].unmatched,
+        })
     }))
 }
 
@@ -444,10 +814,18 @@ pub(crate) fn summarize_bounded(
     boundaries: Boundaries,
     sessions: SessionTimeline,
     execution: serde_json::Value,
+    binding: JoinBinding,
     deadline: std::time::Instant,
 ) -> Result<[serde_json::Value; 2], String> {
     wait_bounded(deadline, move || {
-        summarize(&stream.file, target, &boundaries, &sessions, &execution)
+        summarize_with_binding(
+            &stream.file,
+            target,
+            &boundaries,
+            &sessions,
+            &execution,
+            &binding,
+        )
     })?
 }
 
@@ -672,11 +1050,273 @@ mod tests {
                     })?;
                 }
                 collector_end(output, collector, &serde_json::json!({"hook_totals":{"observed":extra},
-                    "hook_quality":if collector == 0 { "unqualified-live-attach" } else { "unavailable-recorded-loss" }}))?;
+                    "quality":"unqualified-live-attach","hook_quality":if collector == 0 { "unqualified-live-attach" } else { "unavailable-recorded-loss" }}))?;
             }
             end(output)
         }).unwrap()
     }
+    #[test]
+    fn mixed_stream_correlates_only_matching_attempt_and_reports_marker_loss() {
+        use super::super::replay_marker::Marker;
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let attempt = "asb-00000000000000010000000000000002";
+        let observation = serde_json::json!({"scope":"live-attach-unqualified", "settlement_status":"settled-unqualified",
+            "target":{"pid":42,"start_time_ticks":100}, "controller_attempt":attempt});
+        let identity: turns::NativeReplayIdentity = serde_json::from_value(serde_json::json!({"schema_version":1,
+            "agent":"pi","completed_exchanges":1,"overflow":false,"unassigned_count":0,
+            "assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-1","turn":1,"broker_observed_snapshot_sequence":2}]})).unwrap();
+        let operation: turns::SemanticOperation =
+            serde_json::from_value(serde_json::json!({"id":"turn-1-tool-1",
+            "turn":1,"parent":"turn-1","kind":"tool.call","source":"pi-extension-turn-end-v1"}))
+            .unwrap();
+        let operations: Vec<turns::SemanticOperation> = serde_json::from_value(serde_json::json!([
+            {"id":"turn-1","turn":1,"kind":"agent.turn","source":"pi-extension-turn-end-v1"},
+            {"id":"turn-1-model","turn":1,"parent":"turn-1","kind":"model.response","source":"pi-extension-turn-end-v1"},
+            operation,
+            {"id":"turn-2","turn":2,"kind":"agent.turn","source":"pi-extension-turn-end-v1"},
+            {"id":"turn-2-model","turn":2,"parent":"turn-2","kind":"model.response","source":"pi-extension-turn-end-v1"}
+        ])).unwrap();
+        let (mut boundaries, _, execution) = fixture();
+        boundaries.turns[0].tool_calls = Some(1);
+        let sessions = SessionTimeline::pi_root(&boundaries);
+        assert!(has_valid_turn_evidence(
+            Some(&boundaries),
+            Some(2),
+            &operations
+        ));
+        let operation = operations[2].clone();
+        let binding = JoinBinding::from_observation(
+            Some(&observation),
+            target,
+            Some(attempt),
+            Some(&identity),
+            std::slice::from_ref(&operation),
+        );
+        let mismatched = JoinBinding::from_observation(
+            Some(&observation),
+            target,
+            Some("asb-00000000000000010000000000000003"),
+            Some(&identity),
+            std::slice::from_ref(&operation),
+        );
+        let mut other_agent: turns::NativeReplayIdentity = serde_json::from_value(serde_json::json!({"schema_version":1,
+            "agent":"opencode","completed_exchanges":1,"overflow":false,"unassigned_count":0,
+            "assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-1","turn":1,"broker_observed_snapshot_sequence":2}]})).unwrap();
+        let wrong_agent = JoinBinding::from_observation(
+            Some(&observation),
+            target,
+            Some(attempt),
+            Some(&other_agent),
+            std::slice::from_ref(&operation),
+        );
+        assert!(wrong_agent.assignments.is_empty());
+        other_agent = serde_json::from_value(serde_json::json!({"schema_version":1,
+            "agent":"pi","completed_exchanges":1,"overflow":false,"unassigned_count":0,
+            "assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-1","turn":1,"broker_observed_snapshot_sequence":2}]})).unwrap();
+        let duplicate_operation = JoinBinding::from_observation(
+            Some(&observation),
+            target,
+            Some(attempt),
+            Some(&other_agent),
+            &[operation.clone(), operation],
+        );
+        assert!(duplicate_operation.assignments.is_empty());
+        for marker_loss in [false, true] {
+            let file = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+                header(output, target)?;
+                for collector in 0..2 {
+                    let begin = Marker { sequence:1, attempt_hi:1, attempt_lo:2, ordinal:0, operation:2, phase:1,
+                        generation:1, leader_generation:1, monotonic_ns:10, pid:42, tid:42 };
+                    marker(output, collector, &begin)?;
+                    event(output, collector, &SupervisorHookObservation { sequence:2, pid:42, tid:42,
+                        generation:1, leader_generation:1, hook_id:7, entry_ns:11, exit_ns:12 })?;
+                    marker(output, collector, &Marker { sequence:3, phase:2, monotonic_ns:15, ..begin })?;
+                    collector_end(output, collector, &serde_json::json!({"hook_totals":{"observed":1},
+                        "quality":if marker_loss {"unavailable-recorded-loss"} else {"unqualified-live-attach"},
+                        "hook_quality":"unavailable-recorded-loss"}))?;
+                }
+                end(output)
+            }).unwrap();
+            let result =
+                summarize_with_binding(&file, target, &boundaries, &sessions, &execution, &binding)
+                    .unwrap();
+            let joined = &result[0]["replay_apply_observation"];
+            assert_eq!(result[0]["capture_quality"]["recorded_hook_loss"], true);
+            if marker_loss {
+                assert_eq!(joined["assigned"], serde_json::json!([]));
+                assert_eq!(joined["unmatched"]["marker-unavailable-or-loss"], 1);
+            } else {
+                assert_eq!(
+                    joined["assigned"],
+                    serde_json::json!([{"turn":1,"hook":7,"count":1}])
+                );
+                let result = summarize_with_binding(
+                    &file,
+                    target,
+                    &boundaries,
+                    &sessions,
+                    &execution,
+                    &mismatched,
+                )
+                .unwrap();
+                assert_eq!(
+                    result[0]["replay_apply_observation"]["unmatched"]["unbound-or-failed-apply"],
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn marker_not_recorded_keeps_hook_totals_and_reports_unmatched() {
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let file = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+            header(output, target)?;
+            for collector in 0..2 {
+                event(
+                    output,
+                    collector,
+                    &SupervisorHookObservation {
+                        sequence: 1,
+                        pid: 42,
+                        tid: 42,
+                        generation: 1,
+                        leader_generation: 1,
+                        hook_id: 7,
+                        entry_ns: 11,
+                        exit_ns: 12,
+                    },
+                )?;
+                collector_end(
+                    output,
+                    collector,
+                    &serde_json::json!({"hook_totals":{"observed":1},
+                    "quality":"not-recorded","hook_quality":"unqualified-live-attach"}),
+                )?;
+            }
+            end(output)
+        })
+        .unwrap();
+        let (boundaries, sessions, execution) = fixture();
+        let result = summarize(&file, target, &boundaries, &sessions, &execution).unwrap();
+        for collector in result {
+            let join = &collector["replay_apply_observation"];
+            assert_eq!(join["marker_quality"], "not-recorded");
+            assert_eq!(join["unmatched"]["marker-unavailable-or-loss"], 1);
+            assert_eq!(collector["observed"], 1);
+        }
+    }
+
+    #[test]
+    fn marker_windows_preserve_ambiguity_and_task_generation() {
+        use super::super::{
+            replay_marker::Marker,
+            turn_attribution::{Association, Interval, Task, Unattributed, WindowIndex},
+        };
+        let binding = JoinBinding {
+            attempt: Some((1, 2)),
+            assignments: std::collections::BTreeMap::from([(0, (1, 2)), (1, (2, 4))]),
+        };
+        let base = Marker {
+            sequence: 1,
+            attempt_hi: 1,
+            attempt_lo: 2,
+            ordinal: 0,
+            operation: 2,
+            phase: 1,
+            generation: 1,
+            leader_generation: 1,
+            monotonic_ns: 10,
+            pid: 42,
+            tid: 42,
+        };
+        let mut join = MarkerJoin::default();
+        join.observe(base.clone(), &binding);
+        join.observe(
+            Marker {
+                sequence: 2,
+                phase: 2,
+                monotonic_ns: 30,
+                ..base.clone()
+            },
+            &binding,
+        );
+        join.observe(
+            Marker {
+                sequence: 3,
+                ordinal: 1,
+                operation: 4,
+                phase: 1,
+                tid: 43,
+                generation: 2,
+                monotonic_ns: 15,
+                ..base.clone()
+            },
+            &binding,
+        );
+        join.observe(
+            Marker {
+                sequence: 4,
+                ordinal: 1,
+                operation: 4,
+                phase: 3,
+                tid: 43,
+                generation: 2,
+                monotonic_ns: 25,
+                ..base.clone()
+            },
+            &binding,
+        );
+        assert!(!join.invalid && join.active.is_empty());
+        let target = Task {
+            tgid: 42,
+            tid: 42,
+            leader_start_boottime_ns: 1,
+            task_start_boottime_ns: 1,
+        };
+        let other = Task {
+            tid: 43,
+            task_start_boottime_ns: 2,
+            ..target
+        };
+        let target_index = WindowIndex::new(join.windows[&target].clone());
+        let other_index = WindowIndex::new(join.windows[&other].clone());
+        assert_eq!(
+            target_index.classify(Interval { start: 20, end: 21 }),
+            Association::Associated(Some(1))
+        );
+        assert_eq!(
+            other_index.classify(Interval { start: 20, end: 21 }),
+            Association::Associated(None)
+        );
+        assert_eq!(
+            target_index.classify(Interval { start: 10, end: 11 }),
+            Association::Unattributed(Unattributed::Boundary)
+        );
+        let mut overlapping = join.windows[&target].clone();
+        overlapping.push((Interval { start: 15, end: 25 }, None));
+        assert_eq!(
+            WindowIndex::new(overlapping).classify(Interval { start: 20, end: 21 }),
+            Association::Unattributed(Unattributed::OverlappingWindows)
+        );
+        join.observe(
+            Marker {
+                sequence: 5,
+                attempt_lo: 3,
+                phase: 1,
+                ..base
+            },
+            &binding,
+        );
+        assert!(join.invalid);
+    }
+
     #[test]
     fn near_capacity_stream_summarizes_within_bounded_budget() {
         if std::env::var_os("ASB_TEST_NEAR_CAPACITY").is_none() {
@@ -701,6 +1341,7 @@ mod tests {
             boundaries,
             sessions,
             execution,
+            JoinBinding::default(),
             std::time::Instant::now() + SUMMARY_BUDGET,
         )
         .unwrap();
@@ -750,8 +1391,8 @@ mod tests {
         assert!(marker_descriptor::sealed_stream(4, |output| header(output, target)).is_err());
         let bad_count = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
             header(output, target)?;
-            collector_end(output, 0, &serde_json::json!({"hook_totals":{"observed":1},"hook_quality":"unqualified-live-attach"}))?;
-            collector_end(output, 1, &serde_json::json!({"hook_totals":{"observed":0},"hook_quality":"unqualified-live-attach"}))?;
+            collector_end(output, 0, &serde_json::json!({"hook_totals":{"observed":1},"quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}))?;
+            collector_end(output, 1, &serde_json::json!({"hook_totals":{"observed":0},"quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}))?;
             end(output)
         }).unwrap();
         assert!(summarize(&bad_count, target, &boundaries, &sessions, &execution).is_err());
@@ -786,7 +1427,7 @@ mod tests {
                 output,
                 1,
                 &serde_json::json!({"hook_totals":{"observed":2},
-                "hook_quality":"unavailable-recorded-loss"}),
+                "quality":"unqualified-live-attach","hook_quality":"unavailable-recorded-loss"}),
             )?;
             end(output)
         })
@@ -855,7 +1496,7 @@ mod tests {
                             output,
                             1,
                             &serde_json::json!({"hook_totals":{"observed":1},
-                            "hook_quality":"unqualified-live-attach"}),
+                            "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}),
                         )
                     })?;
                     end(output)
@@ -885,7 +1526,7 @@ mod tests {
             entry_ns: 11,
             exit_ns: 12,
         };
-        for capacity in 86..=138 {
+        for capacity in 87..=139 {
             let stream = marker_descriptor::sealed_section_stream_until(
                 capacity,
                 std::time::Instant::now() + std::time::Duration::from_secs(2),
@@ -903,7 +1544,7 @@ mod tests {
                             output,
                             1,
                             &serde_json::json!({"hook_totals":{"observed":1},
-                            "hook_quality":"unqualified-live-attach"}),
+                            "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}),
                         )
                     })?;
                     end(output)
@@ -923,7 +1564,7 @@ mod tests {
             start_time_ticks: 100,
         };
         let stream = marker_descriptor::sealed_section_stream_until(
-            34,
+            35,
             std::time::Instant::now() + std::time::Duration::from_secs(2),
             |output| {
                 header(output, target)?;
@@ -932,7 +1573,7 @@ mod tests {
                         output,
                         0,
                         &serde_json::json!({"hook_totals":{"observed":0},
-                        "hook_quality":"unqualified-live-attach"}),
+                        "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}),
                     )
                 })?;
                 section(output, 1, |output| {
@@ -940,7 +1581,7 @@ mod tests {
                         output,
                         1,
                         &serde_json::json!({"hook_totals":{"observed":0},
-                        "hook_quality":"unqualified-live-attach"}),
+                        "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}),
                     )
                 })?;
                 end(output)
@@ -970,7 +1611,7 @@ mod tests {
             exit_ns: 12,
         };
         let stream = marker_descriptor::sealed_section_stream_until(
-            86,
+            87,
             std::time::Instant::now() + std::time::Duration::from_secs(2),
             |output| {
                 header(output, target)?;
@@ -980,7 +1621,7 @@ mod tests {
                         output,
                         0,
                         &serde_json::json!({"hook_totals":{"observed":1},
-                        "hook_quality":"unqualified-live-attach"}),
+                        "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}),
                     )
                 })?;
                 section(output, 1, |output| {
@@ -988,7 +1629,7 @@ mod tests {
                         output,
                         1,
                         &serde_json::json!({"hook_totals":{"observed":0},
-                        "hook_quality":"unqualified-live-attach"}),
+                        "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}),
                     )
                 })?;
                 end(output)

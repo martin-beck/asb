@@ -1732,6 +1732,31 @@ mod tests {
         many.splice(attached_final_offset..attached_final_offset, records);
         let totals = super::super::supervisor_hook_totals(&many[..], target).unwrap();
         assert_eq!(totals["hook_totals"]["observed"], extra);
+        let mut order = Vec::new();
+        let mixed = super::super::supervisor_mixed_stream(&many[..], target, |record| {
+            match record {
+                crate::measurements::SupervisorStreamRecord::Marker(marker) => {
+                    order.push(("marker", marker.sequence))
+                }
+                crate::measurements::SupervisorStreamRecord::Hook(event)
+                    if event.sequence == sequence + 2 =>
+                {
+                    order.push(("hook", event.sequence))
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(mixed["hook_totals"]["observed"], extra);
+        assert_eq!(
+            order,
+            [
+                ("marker", sequence),
+                ("marker", sequence + 1),
+                ("hook", sequence + 2)
+            ]
+        );
         for index in 0..5 {
             let mut lost = attached.clone();
             let body = attached_final_offset + HEADER_BYTES;
@@ -1760,6 +1785,14 @@ mod tests {
             )
             .is_err()
         );
+        let mut forged = attached.clone();
+        for marker_offset in [final_offset, final_offset + HEADER_BYTES + 80] {
+            forged[marker_offset + HEADER_BYTES + 48..marker_offset + HEADER_BYTES + 56]
+                .copy_from_slice(&1_240_000_000u64.to_le_bytes());
+            forged[marker_offset + HEADER_BYTES + 56..marker_offset + HEADER_BYTES + 64]
+                .copy_from_slice(&1_240_000_000u64.to_le_bytes());
+        }
+        assert!(super::super::supervisor_mixed_stream(&forged[..], target, |_| Ok(())).is_err());
         let mut invalid = bytes.clone();
         invalid[final_offset + HEADER_BYTES + 40] = 9;
         assert!(decode(&invalid).is_err());
