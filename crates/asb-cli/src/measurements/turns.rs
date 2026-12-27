@@ -5916,7 +5916,13 @@ mod tests {
             ],
         };
         assert!(graph.validate(&root).is_ok());
-        assert!(super::super::turn_attribution::SessionCounter::new(&root, &graph).is_err());
+        let mut incomplete =
+            super::super::turn_attribution::SessionCounter::new(&root, &graph).unwrap();
+        incomplete.observe(Some(11), Some(12));
+        let uncertain = incomplete.document("fixture");
+        assert_eq!(uncertain["incomplete_sessions"], true);
+        assert_eq!(uncertain["incomplete_session_uncertain"], 1);
+        assert_eq!(uncertain["by_session_turn"], serde_json::json!([]));
         graph.sessions[1].completed = true;
         let mut counter =
             super::super::turn_attribution::SessionCounter::new(&root, &graph).unwrap();
