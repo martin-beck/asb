@@ -18,6 +18,7 @@ pub(crate) struct ProcessContext<'a> {
     pub name: &'a str,
     pub status: Option<std::process::ExitStatus>,
     pub capture_complete: bool,
+    pub guardian_cleanup_confirmed: Option<bool>,
     pub controlled_interruption: bool,
     pub stderr: &'a str,
     /// Opened admitted sources, not mutable filesystem names. Only positional
@@ -36,6 +37,7 @@ impl<'a> ProcessContext<'a> {
             name,
             status: Some(*status),
             capture_complete: true,
+            guardian_cleanup_confirmed: None,
             controlled_interruption: false,
             stderr: diagnostics[1],
             sources,
@@ -51,6 +53,7 @@ impl<'a> ProcessContext<'a> {
             name,
             status: completion.exit,
             capture_complete: completion.capture_complete,
+            guardian_cleanup_confirmed: completion.guardian_cleanup_confirmed,
             controlled_interruption: completion.interruption_requested
                 && completion.interruption_acknowledged
                 && completion.guardian_cleanup_confirmed == Some(true)
@@ -71,6 +74,68 @@ impl<'a> ProcessContext<'a> {
     }
     pub fn stderr_reader(&self) -> Result<impl std::io::Read + '_, String> {
         self.sources[1].reader()
+    }
+}
+
+/// Distinct observations; none establishes complete kernel event capture.
+#[derive(serde::Serialize)]
+pub(crate) struct CollectorShutdownEvidence {
+    producer_pipe_buffer_drain: &'static str,
+    probe_detach_calls: &'static str,
+    final_ring_poll: &'static str,
+    kernel_callback_quiescence: &'static str,
+    measured_process_tree_settlement: &'static str,
+}
+
+impl CollectorShutdownEvidence {
+    pub fn from_receipt(context: &ProcessContext<'_>, final_poll_zero: Option<bool>) -> Self {
+        Self {
+            producer_pipe_buffer_drain: if context.capture_complete
+                && context.guardian_cleanup_confirmed == Some(true)
+            {
+                "observed"
+            } else {
+                "unconfirmed"
+            },
+            // Existing wire versions do not identify helpers whose aggregate
+            // reader count includes detach failures.
+            probe_detach_calls: "unconfirmed",
+            final_ring_poll: match final_poll_zero {
+                Some(true) => "observed-empty",
+                Some(false) => "not-empty-or-failed",
+                None => "unconfirmed",
+            },
+            kernel_callback_quiescence: "unknown",
+            measured_process_tree_settlement: "unknown",
+        }
+    }
+
+    pub fn verify_receipt(
+        value: &serde_json::Value,
+        final_poll_zero: Option<bool>,
+    ) -> Result<(), String> {
+        let fields = value
+            .as_object()
+            .ok_or("invalid collector shutdown evidence")?;
+        if fields.len() != 5
+            || !matches!(
+                value["producer_pipe_buffer_drain"].as_str(),
+                Some("observed" | "unconfirmed")
+            )
+            || value["kernel_callback_quiescence"] != "unknown"
+            || value["measured_process_tree_settlement"] != "unknown"
+        {
+            return Err("invalid collector shutdown evidence".into());
+        }
+        let poll = match final_poll_zero {
+            Some(true) => "observed-empty",
+            Some(false) => "not-empty-or-failed",
+            None => "unconfirmed",
+        };
+        if value["probe_detach_calls"] != "unconfirmed" || value["final_ring_poll"] != poll {
+            return Err("collector shutdown evidence differs from the raw receipt".into());
+        }
+        Ok(())
     }
 }
 
@@ -1394,6 +1459,54 @@ pub(crate) fn selected_or_environment(id: &str, selected: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_evidence_keeps_each_observation_separate() {
+        use std::os::unix::process::ExitStatusExt;
+        let directory = std::env::temp_dir().join(crate::tools::runtime::unique_id());
+        std::fs::create_dir(&directory).unwrap();
+        let stdout = crate::evidence::Capture::create(&directory.join("stdout")).unwrap();
+        let stderr = crate::evidence::Capture::create(&directory.join("stderr")).unwrap();
+        let status = std::process::ExitStatus::from_raw(0);
+        let mut context = ProcessContext::new("apparmor", &status, ["", ""], [&stdout, &stderr]);
+        context.guardian_cleanup_confirmed = Some(true);
+        let evidence = serde_json::to_value(CollectorShutdownEvidence::from_receipt(
+            &context,
+            Some(true),
+        ))
+        .unwrap();
+        assert_eq!(evidence["producer_pipe_buffer_drain"], "observed");
+        assert_eq!(evidence["probe_detach_calls"], "unconfirmed");
+        assert_eq!(evidence["final_ring_poll"], "observed-empty");
+        assert_eq!(evidence["kernel_callback_quiescence"], "unknown");
+        assert_eq!(evidence["measured_process_tree_settlement"], "unknown");
+        assert!(CollectorShutdownEvidence::verify_receipt(&evidence, Some(true)).is_ok());
+        let mut forged = evidence.clone();
+        forged["probe_detach_calls"] = serde_json::json!("returned-success");
+        assert!(CollectorShutdownEvidence::verify_receipt(&forged, Some(true)).is_err());
+        forged["kernel_callback_quiescence"] = serde_json::json!("confirmed");
+        assert!(CollectorShutdownEvidence::verify_receipt(&forged, Some(true)).is_err());
+        forged = evidence.clone();
+        forged["final_ring_poll"] = serde_json::json!("unconfirmed");
+        assert!(CollectorShutdownEvidence::verify_receipt(&forged, Some(true)).is_err());
+
+        context.guardian_cleanup_confirmed = None;
+        let uncertain =
+            serde_json::to_value(CollectorShutdownEvidence::from_receipt(&context, None)).unwrap();
+        assert_eq!(uncertain["producer_pipe_buffer_drain"], "unconfirmed");
+        assert_eq!(uncertain["probe_detach_calls"], "unconfirmed");
+        assert_eq!(uncertain["final_ring_poll"], "unconfirmed");
+        let legacy = serde_json::to_value(CollectorShutdownEvidence::from_receipt(
+            &context,
+            Some(false),
+        ))
+        .unwrap();
+        assert_eq!(legacy["probe_detach_calls"], "unconfirmed");
+        assert_eq!(legacy["final_ring_poll"], "not-empty-or-failed");
+        drop((stdout, stderr));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn inactive_lsm_guidance_covers_kernel_support_and_activation() {
