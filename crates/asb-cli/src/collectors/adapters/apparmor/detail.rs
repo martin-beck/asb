@@ -952,8 +952,6 @@ pub(super) fn verify_report_with_snapshots(
         if let Some(shutdown) = analysis["coverage"].get("shutdown_evidence") {
             crate::collectors::CollectorShutdownEvidence::verify_receipt(
                 shutdown,
-                stream.version >= 19 && stream.receipts.values().any(|status| *status == 1),
-                stream.losses[4],
                 stream.terminal_ring_poll_zero,
             )?;
         }

@@ -469,12 +469,6 @@ pub(crate) fn verify_report_details_and_qualification(
     if let Some(shutdown) = analysis["coverage"].get("shutdown_evidence") {
         crate::collectors::CollectorShutdownEvidence::verify_receipt(
             shutdown,
-            stream.version >= 6
-                && stream
-                    .hooks
-                    .iter()
-                    .any(|hook| hook.status == super::core_protocol::HookStatus::Attached),
-            stream.integrity.reader_truncations,
             stream.integrity.terminal_ring_poll_zero,
         )?;
     }

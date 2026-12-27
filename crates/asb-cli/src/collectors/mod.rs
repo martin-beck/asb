@@ -88,12 +88,7 @@ pub(crate) struct CollectorShutdownEvidence {
 }
 
 impl CollectorShutdownEvidence {
-    pub fn from_receipt(
-        context: &ProcessContext<'_>,
-        current_helper_receipt: bool,
-        reader_errors: u64,
-        final_poll_zero: Option<bool>,
-    ) -> Self {
+    pub fn from_receipt(context: &ProcessContext<'_>, final_poll_zero: Option<bool>) -> Self {
         Self {
             producer_pipe_buffer_drain: if context.capture_complete
                 && context.guardian_cleanup_confirmed == Some(true)
@@ -102,13 +97,9 @@ impl CollectorShutdownEvidence {
             } else {
                 "unconfirmed"
             },
-            // Current helpers include every detach error in this aggregate.
-            // Nonzero is ambiguous because other reader errors share it.
-            probe_detach_calls: if current_helper_receipt && reader_errors == 0 {
-                "returned-success"
-            } else {
-                "unconfirmed"
-            },
+            // Existing wire versions do not identify helpers whose aggregate
+            // reader count includes detach failures.
+            probe_detach_calls: "unconfirmed",
             final_ring_poll: match final_poll_zero {
                 Some(true) => "observed-empty",
                 Some(false) => "not-empty-or-failed",
@@ -121,8 +112,6 @@ impl CollectorShutdownEvidence {
 
     pub fn verify_receipt(
         value: &serde_json::Value,
-        current_helper_receipt: bool,
-        reader_errors: u64,
         final_poll_zero: Option<bool>,
     ) -> Result<(), String> {
         let fields = value
@@ -138,17 +127,12 @@ impl CollectorShutdownEvidence {
         {
             return Err("invalid collector shutdown evidence".into());
         }
-        let detach = if current_helper_receipt && reader_errors == 0 {
-            "returned-success"
-        } else {
-            "unconfirmed"
-        };
         let poll = match final_poll_zero {
             Some(true) => "observed-empty",
             Some(false) => "not-empty-or-failed",
             None => "unconfirmed",
         };
-        if value["probe_detach_calls"] != detach || value["final_ring_poll"] != poll {
+        if value["probe_detach_calls"] != "unconfirmed" || value["final_ring_poll"] != poll {
             return Err("collector shutdown evidence differs from the raw receipt".into());
         }
         Ok(())
@@ -1489,38 +1473,32 @@ mod tests {
         context.guardian_cleanup_confirmed = Some(true);
         let evidence = serde_json::to_value(CollectorShutdownEvidence::from_receipt(
             &context,
-            true,
-            0,
             Some(true),
         ))
         .unwrap();
         assert_eq!(evidence["producer_pipe_buffer_drain"], "observed");
-        assert_eq!(evidence["probe_detach_calls"], "returned-success");
+        assert_eq!(evidence["probe_detach_calls"], "unconfirmed");
         assert_eq!(evidence["final_ring_poll"], "observed-empty");
         assert_eq!(evidence["kernel_callback_quiescence"], "unknown");
         assert_eq!(evidence["measured_process_tree_settlement"], "unknown");
-        assert!(CollectorShutdownEvidence::verify_receipt(&evidence, true, 0, Some(true)).is_ok());
+        assert!(CollectorShutdownEvidence::verify_receipt(&evidence, Some(true)).is_ok());
         let mut forged = evidence.clone();
         forged["probe_detach_calls"] = serde_json::json!("returned-success");
-        assert!(CollectorShutdownEvidence::verify_receipt(&forged, true, 1, Some(true)).is_err());
+        assert!(CollectorShutdownEvidence::verify_receipt(&forged, Some(true)).is_err());
         forged["kernel_callback_quiescence"] = serde_json::json!("confirmed");
-        assert!(CollectorShutdownEvidence::verify_receipt(&forged, true, 0, Some(true)).is_err());
+        assert!(CollectorShutdownEvidence::verify_receipt(&forged, Some(true)).is_err());
         forged = evidence.clone();
         forged["final_ring_poll"] = serde_json::json!("unconfirmed");
-        assert!(CollectorShutdownEvidence::verify_receipt(&forged, true, 0, Some(true)).is_err());
+        assert!(CollectorShutdownEvidence::verify_receipt(&forged, Some(true)).is_err());
 
         context.guardian_cleanup_confirmed = None;
-        let uncertain = serde_json::to_value(CollectorShutdownEvidence::from_receipt(
-            &context, true, 1, None,
-        ))
-        .unwrap();
+        let uncertain =
+            serde_json::to_value(CollectorShutdownEvidence::from_receipt(&context, None)).unwrap();
         assert_eq!(uncertain["producer_pipe_buffer_drain"], "unconfirmed");
         assert_eq!(uncertain["probe_detach_calls"], "unconfirmed");
         assert_eq!(uncertain["final_ring_poll"], "unconfirmed");
         let legacy = serde_json::to_value(CollectorShutdownEvidence::from_receipt(
             &context,
-            false,
-            0,
             Some(false),
         ))
         .unwrap();

@@ -1113,8 +1113,6 @@ impl CollectorAdapter for AppArmorCollector {
         }
         let shutdown = crate::collectors::CollectorShutdownEvidence::from_receipt(
             context,
-            stream.version >= 19 && stream.receipts.values().any(|status| *status == 1),
-            stream.losses[4],
             stream.terminal_ring_poll_zero,
         );
         if state.attach && stream.losses.iter().any(|count| *count != 0) {

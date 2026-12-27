@@ -1,9 +1,9 @@
 # Development
 
 AppArmor and Landlock analysis report producer pipe drainage, helper detach-call
-results and the last empty ring poll separately. A zero aggregate reader-error
-count from a current helper with attached hooks means its detach calls returned
-success; a nonzero count does not identify which operation failed. Neither an
+status and the last empty ring poll separately. Existing wire versions do not
+reliably identify whether detach failures were counted; detach remains
+unconfirmed. Neither an
 empty poll nor successful detach calls establish callback quiescence, a common
 end boundary, or complete process-tree capture. Those remain unknown and do
 not change the collectors' existing incomplete-coverage claims.
