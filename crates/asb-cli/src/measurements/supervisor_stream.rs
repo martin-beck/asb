@@ -136,6 +136,8 @@ pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_DISK_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub(crate) const APPARMOR_QUOTA_ENV: &str = "ASB_SUPERVISOR_APPARMOR_CAPTURE_MIB";
 pub(crate) const LANDLOCK_QUOTA_ENV: &str = "ASB_SUPERVISOR_LANDLOCK_CAPTURE_MIB";
+pub(crate) const APPARMOR_STORED_ENV: &str = "ASB_SUPERVISOR_APPARMOR_STORED_MIB";
+pub(crate) const LANDLOCK_STORED_ENV: &str = "ASB_SUPERVISOR_LANDLOCK_STORED_MIB";
 const DEFAULT_QUOTA_MIB: u64 = 1024;
 const MAX_QUOTA_MIB: u64 = 4096;
 
@@ -164,24 +166,52 @@ pub(crate) fn capture_quota(name: &str) -> Result<u64, String> {
     }
 }
 
+fn stored_quota_value(name: &str, value: Option<&str>, decoded: u64) -> Result<u64, String> {
+    value.map_or(Ok(decoded), |value| parse_quota(name, Some(value)))
+}
+
+pub(crate) fn stored_quota(name: &str, decoded: u64) -> Result<u64, String> {
+    match std::env::var(name) {
+        Ok(value) => stored_quota_value(name, Some(&value), decoded),
+        Err(std::env::VarError::NotPresent) => stored_quota_value(name, None, decoded),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{name} must be a UTF-8 integer in MiB"))
+        }
+    }
+}
+
+pub(crate) fn collector_budget(decoded: u64, stored: u64) -> u64 {
+    decoded.saturating_add(stored)
+}
+
+fn estimate_budgets_mib(budgets: [(u64, u64); 2]) -> u64 {
+    budgets.into_iter().fold(0u64, |total, (decoded, stored)| {
+        let bytes = collector_budget(decoded, stored);
+        total.saturating_add(bytes.div_ceil(1024 * 1024))
+    })
+}
+
 pub(crate) fn capture_estimate_mib() -> u64 {
-    [APPARMOR_QUOTA_ENV, LANDLOCK_QUOTA_ENV]
-        .into_iter()
-        .map(|name| capture_quota(name).unwrap_or(MAX_QUOTA_MIB * 1024 * 1024))
-        .fold(0u64, |total, bytes| {
-            total.saturating_add(bytes.div_ceil(1024 * 1024).saturating_mul(2))
-        })
+    let budgets = [
+        (APPARMOR_QUOTA_ENV, APPARMOR_STORED_ENV),
+        (LANDLOCK_QUOTA_ENV, LANDLOCK_STORED_ENV),
+    ]
+    .map(|(name, stored_name)| {
+        let decoded = capture_quota(name).unwrap_or(MAX_QUOTA_MIB * 1024 * 1024);
+        let stored = stored_quota(stored_name, decoded).unwrap_or(MAX_QUOTA_MIB * 1024 * 1024);
+        (decoded, stored)
+    });
+    estimate_budgets_mib(budgets)
 }
 
 fn capture_space_check(apparmor: u64, landlock: u64, available: u64) -> Result<(), String> {
     let required = apparmor
         .saturating_add(landlock)
-        .saturating_mul(2)
         .div_ceil(1024 * 1024)
         .saturating_add((MAX_DISK_BYTES / (1024 * 1024)) as u64);
     if available < required {
         return Err(format!(
-            "supervisor capture needs {required} MiB for four raw streams and the disk spool, but only {available} MiB is available; lower {APPARMOR_QUOTA_ENV} or {LANDLOCK_QUOTA_ENV}, or free space"
+            "supervisor capture needs {required} MiB for four raw streams and the disk spool, but only {available} MiB is available; lower the supervisor capture or stored quotas, or free space"
         ));
     }
     Ok(())
@@ -192,7 +222,13 @@ pub(crate) fn validate_capture_space(path: &std::path::Path) -> Result<(), Strin
     let landlock = capture_quota(LANDLOCK_QUOTA_ENV)?;
     let available = crate::disk_space::available_mib(path)
         .ok_or("cannot check free space for supervisor capture")?;
-    capture_space_check(apparmor, landlock, available)
+    let apparmor_stored = stored_quota(APPARMOR_STORED_ENV, apparmor)?;
+    let landlock_stored = stored_quota(LANDLOCK_STORED_ENV, landlock)?;
+    capture_space_check(
+        collector_budget(apparmor, apparmor_stored),
+        collector_budget(landlock, landlock_stored),
+        available,
+    )
 }
 // Small captures keep a minimum budget; larger captures scale up to five minutes.
 pub(crate) const SUMMARY_BUDGET: std::time::Duration = std::time::Duration::from_secs(34);
@@ -1224,9 +1260,28 @@ mod tests {
             );
         }
         let mib = 1024 * 1024;
-        assert!(capture_space_check(2 * mib, 3 * mib, 2058).is_ok());
+        assert_eq!(
+            stored_quota_value(APPARMOR_STORED_ENV, None, 7 * mib).unwrap(),
+            7 * mib
+        );
+        assert_eq!(
+            stored_quota_value(LANDLOCK_STORED_ENV, Some("2"), 7 * mib).unwrap(),
+            2 * mib
+        );
+        for value in ["0", "4097", "bad"] {
+            assert!(
+                stored_quota_value(APPARMOR_STORED_ENV, Some(value), mib)
+                    .unwrap_err()
+                    .contains(APPARMOR_STORED_ENV)
+            );
+        }
+        assert!(capture_space_check(4 * mib, 6 * mib, 2058).is_ok());
+        assert_eq!(
+            estimate_budgets_mib([(4 * mib, mib), (3 * mib, 2 * mib)]),
+            10
+        );
         assert!(
-            capture_space_check(2 * mib, 3 * mib, 2057)
+            capture_space_check(4 * mib, 6 * mib, 2057)
                 .unwrap_err()
                 .contains("2058 MiB")
         );

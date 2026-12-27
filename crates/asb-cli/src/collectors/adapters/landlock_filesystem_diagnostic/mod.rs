@@ -1659,12 +1659,22 @@ impl measurements::Session {
         #[cfg(target_os = "linux")]
         let supervisor_quota = self.state::<CoreState>().borrow().capture_quota;
         #[cfg(target_os = "linux")]
+        let supervisor_stored = supervisor_quota
+            .map(|quota| {
+                measurements::supervisor_stream::stored_quota(
+                    measurements::supervisor_stream::LANDLOCK_STORED_ENV,
+                    quota,
+                )
+            })
+            .transpose()?;
+        #[cfg(target_os = "linux")]
         if supervisor_quota.is_some() {
             captures[0].set_supervisor_compressed(core_protocol::SUPERVISOR_READINESS_BYTES as u64);
         }
         #[cfg(target_os = "linux")]
         let mut collector = measurements::with_supervisor_compression(
-            supervisor_quota.map(|_| core_protocol::SUPERVISOR_READINESS_BYTES as u64),
+            supervisor_stored
+                .map(|stored| (core_protocol::SUPERVISOR_READINESS_BYTES as u64, stored)),
             || {
                 if channel {
                     let policy = measurements::ProducerPolicy {
