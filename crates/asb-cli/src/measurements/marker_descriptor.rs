@@ -213,14 +213,9 @@ pub(crate) fn disk_section_stream_until(
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
     // Reserve the maximum admitted spool before writing any events, so an
     // optional handoff cannot consume space promised to another collector.
-    let result = unsafe {
-        libc::fallocate(
-            file.as_raw_fd(),
-            libc::FALLOC_FL_KEEP_SIZE,
-            0,
-            i64::try_from(limit).map_err(|_| "supervisor spool limit is too large")?,
-        )
-    };
+    let length = libc::off_t::try_from(limit)
+        .map_err(|_| "supervisor spool limit is too large for platform file offsets")?;
+    let result = unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, length) };
     if result < 0 {
         return Err(format!(
             "cannot reserve supervisor spool: {}",
