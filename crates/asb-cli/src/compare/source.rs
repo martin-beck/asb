@@ -2569,7 +2569,7 @@ fn load_collectors_inner(
         }
     }
     after_load();
-    let run = documents.get("run").cloned().or_else(|| {
+    let temporal_run = documents.get("run").cloned().or_else(|| {
         read_text_limit_with_policy(
             &measurement_dir.join("run.json"),
             "run measurement",
@@ -2579,7 +2579,7 @@ fn load_collectors_inner(
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
     });
-    validate_session_temporal_publication(&mut documents, run.as_ref());
+    validate_session_temporal_publication(&mut documents, temporal_run.as_ref());
     validate_recorded_semantic_operations(&mut documents)?;
     let mut apparmor_details_verified = false;
     if let Some(collector) = pending_apparmor_analysis
