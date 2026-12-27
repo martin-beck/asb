@@ -1093,14 +1093,14 @@ mod tests {
             target,
             Some(attempt),
             Some(&identity),
-            &[operation.clone()],
+            std::slice::from_ref(&operation),
         );
         let mismatched = JoinBinding::from_observation(
             Some(&observation),
             target,
             Some("asb-00000000000000010000000000000003"),
             Some(&identity),
-            &[operation.clone()],
+            std::slice::from_ref(&operation),
         );
         let mut other_agent: turns::NativeReplayIdentity = serde_json::from_value(serde_json::json!({"schema_version":1,
             "agent":"opencode","completed_exchanges":1,"overflow":false,"unassigned_count":0,
@@ -1110,7 +1110,7 @@ mod tests {
             target,
             Some(attempt),
             Some(&other_agent),
-            &[operation.clone()],
+            std::slice::from_ref(&operation),
         );
         assert!(wrong_agent.assignments.is_empty());
         other_agent = serde_json::from_value(serde_json::json!({"schema_version":1,
