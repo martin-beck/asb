@@ -207,8 +207,10 @@ fn boundary_fixture_rejects_reused_process_ids() {
 // JSON pages can be considerably larger than the binary capture they describe.
 pub(crate) const DETAIL_PAGE_EVENTS: usize = 512;
 pub(crate) const DETAIL_MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
-pub(crate) const DETAIL_MAX_PAGES: usize = (protocol::MAX_BYTES / 112).div_ceil(DETAIL_PAGE_EVENTS);
-pub(crate) const DETAIL_MAX_BYTES: usize = DETAIL_MAX_PAGES * DETAIL_MAX_PAGE_BYTES;
+pub(crate) const DETAIL_MAX_PAGES: usize =
+    (protocol::MAX_BYTES / 112).div_ceil(DETAIL_PAGE_EVENTS as u64) as usize;
+// A 32-bit process cannot address the full expanded JSON budget.
+pub(crate) const DETAIL_MAX_BYTES: usize = DETAIL_MAX_PAGES.saturating_mul(DETAIL_MAX_PAGE_BYTES);
 
 #[cfg(test)]
 pub(crate) fn verify_report_details(
