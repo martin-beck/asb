@@ -1295,7 +1295,7 @@ fn load_attempt(
         metrics.remove("steps");
     }
     let (series, host_metadata, components, mut collector_documents) =
-        load_collectors(&measurement_dir, measured, &mut metrics)?;
+        load_collectors_for_run(&measurement_dir, measured, &mut metrics, &run_value)?;
     attach_supervisor_run_observation(&run_value, &mut collector_documents);
     super::analysis::regenerate(&mut collector_documents, &mut metrics)?;
     let replay_selection = if grade_only_closed
@@ -1939,12 +1939,49 @@ fn validate_historical_semantic_operations(
     Ok(())
 }
 
-fn attach_supervisor_run_observation(run: &Value, documents: &mut BTreeMap<String, Value>) {
+fn discard_stale_replay_identity(run: &Value, documents: &mut BTreeMap<String, Value>) {
+    let attempt = (run["native_replay_consumed"] == true
+        && run["replay_selection"]["tools"] == "native-snapshot")
+        .then(|| run["task"]["attempt_id"].as_str())
+        .flatten();
+    if let Some(document) = documents.get_mut("operation-events") {
+        let binding = &document["native_replay_controller_attempt_v1"];
+        let matches_attempt = binding.as_object().is_some_and(|object| object.len() == 2)
+            && binding["schema_version"] == 1
+            && attempt.is_some()
+            && binding["attempt_id"].as_str() == attempt;
+        if !matches_attempt && let Some(object) = document.as_object_mut() {
+            object.remove("native_replay_observation");
+            object.remove("native_replay_observation_pages");
+            object.remove("native_replay_snapshot_sequences_v1");
+            object.remove("native_replay_controller_attempt_v1");
+        }
+    }
+}
+
+pub(super) fn attach_supervisor_run_observation(
+    run: &Value,
+    documents: &mut BTreeMap<String, Value>,
+) {
+    discard_stale_replay_identity(run, documents);
+    let attempt = (run["native_replay_consumed"] == true
+        && run["replay_selection"]["tools"] == "native-snapshot")
+        .then(|| run["task"]["attempt_id"].as_str())
+        .flatten();
+    // This derived report belongs to this run, even when the map is reused.
+    documents.remove("supervisor-observation-report");
     let Some(observation) = run.get("supervisor_observation") else {
         return;
     };
     let identity = documents
         .get("operation-events")
+        .filter(|document| {
+            let binding = &document["native_replay_controller_attempt_v1"];
+            binding.as_object().is_some_and(|object| object.len() == 2)
+                && binding["schema_version"] == 1
+                && attempt.is_some()
+                && binding["attempt_id"].as_str() == attempt
+        })
         .and_then(|document| document.get("native_replay_observation"))
         .and_then(|value| {
             serde_json::from_value::<crate::measurements::turns::NativeReplayIdentity>(
@@ -1954,22 +1991,47 @@ fn attach_supervisor_run_observation(run: &Value, documents: &mut BTreeMap<Strin
         });
     documents.insert(
         "supervisor-observation-report".into(),
-        crate::measurements::supervisor_observation::summarize(observation, identity.as_ref()),
+        crate::measurements::supervisor_observation::summarize_with_attempt(
+            observation,
+            identity.as_ref(),
+            attempt,
+        ),
     );
 }
 
+#[cfg(test)]
 pub(super) fn load_collectors(
     measurement_dir: &Path,
     measured: bool,
     metrics: &mut BTreeMap<String, f64>,
 ) -> Result<CollectorRecords, Error> {
-    load_collectors_with_hook(measurement_dir, measured, metrics, || {})
+    load_collectors_inner(measurement_dir, measured, metrics, None, || {})
 }
 
+pub(super) fn load_collectors_for_run(
+    measurement_dir: &Path,
+    measured: bool,
+    metrics: &mut BTreeMap<String, f64>,
+    run: &Value,
+) -> Result<CollectorRecords, Error> {
+    load_collectors_inner(measurement_dir, measured, metrics, Some(run), || {})
+}
+
+#[cfg(test)]
 pub(super) fn load_collectors_with_hook(
     measurement_dir: &Path,
     measured: bool,
     metrics: &mut BTreeMap<String, f64>,
+    after_load: impl FnOnce(),
+) -> Result<CollectorRecords, Error> {
+    load_collectors_inner(measurement_dir, measured, metrics, None, after_load)
+}
+
+fn load_collectors_inner(
+    measurement_dir: &Path,
+    measured: bool,
+    metrics: &mut BTreeMap<String, f64>,
+    run: Option<&Value>,
     after_load: impl FnOnce(),
 ) -> Result<CollectorRecords, Error> {
     let mut series = BTreeMap::new();
@@ -2321,6 +2383,9 @@ pub(super) fn load_collectors_with_hook(
         documents.insert("security-turn-attribution".into(), serde_json::json!({
             "status":"unavailable", "reason":"independent execution clock witnesses are unavailable"
         }));
+    }
+    if let Some(run) = run {
+        discard_stale_replay_identity(run, &mut documents);
     }
     let mut resolved_replay_identity = None;
     if let Some(operations) = documents.get("operation-events") {
@@ -2686,6 +2751,81 @@ mod landlock_qualification_tests {
     use super::*;
 
     #[test]
+    fn supervisor_correspondence_requires_current_native_replay_attempt() {
+        let attempt = "asb-00000000000000010000000000000002";
+        let observation = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified",
+            "controller_attempt":attempt,"settlement_status":"settled-unqualified",
+            "target":{"pid":42,"start_time_ticks":100},"collectors":{
+              "apparmor":{"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach",
+                "markers":[
+                  {"sequence":1,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":1,"generation":10,"leader_generation":10,"monotonic_ns":100,"pid":42,"tid":42},
+                  {"sequence":3,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":2,"generation":10,"leader_generation":10,"monotonic_ns":200,"pid":42,"tid":42}],
+                "events":[{"sequence":2,"pid":42,"tid":42,"generation":10,"leader_generation":10,"hook_id":7,"entry_ns":120,"exit_ns":130}]},
+              "landlock":{"status":"unavailable"}}});
+        let identity = serde_json::json!({"schema_version":1,"agent":"pi","completed_exchanges":1,"overflow":false,"unassigned_count":0,
+            "assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-0","turn":1,"broker_observed_snapshot_sequence":2}]});
+        let mut run = serde_json::json!({"supervisor_observation":observation,"native_replay_consumed":true,
+            "replay_selection":{"tools":"native-snapshot"},"task":{"attempt_id":attempt}});
+        let mut documents = BTreeMap::from([(
+            "operation-events".to_owned(),
+            serde_json::json!({"native_replay_observation":identity,
+                "native_replay_controller_attempt_v1":{"schema_version":1,"attempt_id":attempt}}),
+        )]);
+        attach_supervisor_run_observation(&run, &mut documents);
+        assert_eq!(
+            documents["supervisor-observation-report"]["collectors"]["apparmor"]["assigned"],
+            serde_json::json!([{"turn":1,"hook_id":7,"count":1}])
+        );
+        let valid_documents = documents.clone();
+        for (field, value) in [
+            ("native_replay_consumed", serde_json::json!(false)),
+            (
+                "replay_selection",
+                serde_json::json!({"tools":"other-selected"}),
+            ),
+            (
+                "task",
+                serde_json::json!({"attempt_id":"asb-00000000000000010000000000000003"}),
+            ),
+        ] {
+            documents = valid_documents.clone();
+            let original = run[field].clone();
+            run[field] = value;
+            attach_supervisor_run_observation(&run, &mut documents);
+            assert_eq!(
+                documents["supervisor-observation-report"]["collectors"]["apparmor"]["assigned"],
+                serde_json::json!([])
+            );
+            assert!(
+                documents["operation-events"]
+                    .get("native_replay_observation")
+                    .is_none()
+            );
+            run[field] = original;
+        }
+        for binding in [
+            serde_json::Value::Null,
+            serde_json::json!({"schema_version":1,"attempt_id":"asb-00000000000000010000000000000003"}),
+            serde_json::json!({"schema_version":2,"attempt_id":attempt}),
+            serde_json::json!({"schema_version":1,"attempt_id":attempt,"unexpected":true}),
+        ] {
+            documents = valid_documents.clone();
+            documents.get_mut("operation-events").unwrap()["native_replay_controller_attempt_v1"] =
+                binding;
+            attach_supervisor_run_observation(&run, &mut documents);
+            assert_eq!(
+                documents["supervisor-observation-report"]["collectors"]["apparmor"]["assigned"],
+                serde_json::json!([])
+            );
+            assert!(
+                documents["operation-events"]
+                    .get("native_replay_observation")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn embedded_supervisor_observation_is_rendered_without_unverified_attribution() {
         let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-run-")
             .unwrap();
@@ -2720,7 +2860,7 @@ mod landlock_qualification_tests {
         assert!(html.contains("unqualified-live-attach"));
         assert!(html.contains("marker-loss"));
         assert!(html.contains("observation-size-limit"));
-        assert!(html.contains("not assigned to turns"));
+        assert!(html.contains("Attempt correspondence is unverified"));
         assert!(!html.contains("start_time_ticks"));
         fs::remove_dir_all(root).unwrap();
     }
@@ -2738,6 +2878,53 @@ mod landlock_qualification_tests {
         fs::write(&path, "malformed").unwrap();
         let (_, _, _, documents) = load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
         assert!(!documents.contains_key("supervisor-observation-report"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_current_supervisor_observation_never_reuses_previous_evidence() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-retry-")
+                .unwrap();
+        let old_path = root.join("supervisor-marker-observation.json");
+        let old_capture = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified",
+            "controller_attempt":"asb-00000000000000010000000000000002",
+            "settlement_status":"settled-unqualified","target":{"pid":42,"start_time_ticks":100},
+            "collectors":{"apparmor":{"status":"observed","quality":"unqualified-live-attach",
+              "hook_quality":"unqualified-live-attach","markers":[],"events":[
+                {"sequence":2,"pid":42,"tid":42,"generation":10,"leader_generation":10,
+                 "hook_id":7,"entry_ns":120,"exit_ns":130}]},"landlock":{"status":"unavailable"}}});
+        let old_bytes = old_capture.to_string();
+        fs::write(&old_path, &old_bytes).unwrap();
+
+        for observation in [
+            None,
+            Some(serde_json::json!({"status":"unavailable","reason":"observation-size-limit"})),
+        ] {
+            let mut run = serde_json::json!({"native_replay_consumed":true,
+                "replay_selection":{"tools":"native-snapshot"},
+                "task":{"attempt_id":"asb-00000000000000010000000000000003"}});
+            if let Some(value) = observation {
+                run["supervisor_observation"] = value;
+            }
+            fs::write(root.join("run.json"), run.to_string()).unwrap();
+            let current_run = read_json(&root.join("run.json")).unwrap();
+            let (_, _, _, mut documents) =
+                load_collectors(&root, true, &mut BTreeMap::new()).unwrap();
+            assert!(!documents.contains_key("supervisor-marker-observation"));
+            documents.insert("supervisor-observation-report".into(), old_capture.clone());
+            attach_supervisor_run_observation(&current_run, &mut documents);
+            let report = documents.get("supervisor-observation-report");
+            let html = super::super::rendering::render_supervisor_observations(report);
+            if current_run.get("supervisor_observation").is_some() {
+                assert!(html.contains("observation-size-limit"));
+                assert!(!html.contains("settled-unqualified"));
+            } else {
+                assert!(report.is_none());
+                assert!(html.is_empty());
+            }
+        }
+        assert_eq!(fs::read_to_string(&old_path).unwrap(), old_bytes);
         fs::remove_dir_all(root).unwrap();
     }
 
