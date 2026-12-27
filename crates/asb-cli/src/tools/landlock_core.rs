@@ -30,6 +30,7 @@ const BPF_SOURCE: &str =
 const HELPER_SOURCE: &str =
     include_str!("../collectors/adapters/landlock_filesystem_diagnostic/core/landlock_core.c");
 const LIVE_ATTACH_SOURCE: &str = include_str!("../collectors/adapters/live_attach.h");
+const LIFECYCLE_MISSES_SOURCE: &str = include_str!("../collectors/adapters/lifecycle_misses.h");
 const LIVE_THREAD_SOURCE: &str = include_str!("../collectors/adapters/live_thread.bpf.h");
 const REPLAY_MARKER_FD_SOURCE: &str = include_str!("../collectors/adapters/replay_marker_fd.h");
 const BTF_HEADER_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
@@ -48,6 +49,7 @@ fn build_receipt(root: &Path) -> Result<BuildReceipt, String> {
         BPF_SOURCE,
         HELPER_SOURCE,
         LIVE_ATTACH_SOURCE,
+        LIFECYCLE_MISSES_SOURCE,
         LIVE_THREAD_SOURCE,
         REPLAY_MARKER_FD_SOURCE,
     ] {
@@ -70,6 +72,7 @@ pub(crate) fn require_current_sources(root: &Path) -> Result<(), String> {
         ("landlock_core.bpf.c", BPF_SOURCE),
         ("landlock_core.c", HELPER_SOURCE),
         ("live_attach.h", LIVE_ATTACH_SOURCE),
+        ("lifecycle_misses.h", LIFECYCLE_MISSES_SOURCE),
         ("live_thread.bpf.h", LIVE_THREAD_SOURCE),
         ("replay_marker_fd.h", REPLAY_MARKER_FD_SOURCE),
     ] {
@@ -110,6 +113,11 @@ fn install(
     fs::write(root.join("source/landlock_core.bpf.c"), BPF_SOURCE).map_err(crate::io_error)?;
     fs::write(root.join("source/landlock_core.c"), HELPER_SOURCE).map_err(crate::io_error)?;
     fs::write(root.join("source/live_attach.h"), LIVE_ATTACH_SOURCE).map_err(crate::io_error)?;
+    fs::write(
+        root.join("source/lifecycle_misses.h"),
+        LIFECYCLE_MISSES_SOURCE,
+    )
+    .map_err(crate::io_error)?;
     fs::write(root.join("source/live_thread.bpf.h"), LIVE_THREAD_SOURCE)
         .map_err(crate::io_error)?;
     fs::write(
@@ -193,6 +201,7 @@ fn install(
         ("source/landlock_core.bpf.c", "Landlock BPF source"),
         ("source/landlock_core.c", "Landlock helper source"),
         ("source/live_attach.h", "shared live-attach source"),
+        ("source/lifecycle_misses.h", "shared lifecycle miss source"),
         ("source/live_thread.bpf.h", "shared live-thread BPF source"),
         (
             "source/replay_marker_fd.h",
@@ -314,6 +323,11 @@ mod tests {
         fs::write(root.join("source/landlock_core.bpf.c"), super::BPF_SOURCE).unwrap();
         fs::write(root.join("source/landlock_core.c"), super::HELPER_SOURCE).unwrap();
         fs::write(root.join("source/live_attach.h"), super::LIVE_ATTACH_SOURCE).unwrap();
+        fs::write(
+            root.join("source/lifecycle_misses.h"),
+            super::LIFECYCLE_MISSES_SOURCE,
+        )
+        .unwrap();
         fs::write(
             root.join("source/live_thread.bpf.h"),
             super::LIVE_THREAD_SOURCE,

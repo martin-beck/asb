@@ -708,10 +708,13 @@ ambiguous:;
     return 0;
 }
 
-SEC("tp_btf/sched_process_exit")
-int BPF_PROG(landlock_release_exit, struct task_struct *task)
+/* Ordinary tracepoint dispatch disables preemption around this callback;
+ * tp_btf can suppress overlapping callbacks for the same program and CPU. */
+SEC("tracepoint/sched/sched_process_exit")
+int landlock_release_exit(void *ctx)
 {
-    release_task(task);
+    (void)ctx;
+    release_task((struct task_struct *)bpf_get_current_task_btf());
     return 0;
 }
 
