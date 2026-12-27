@@ -381,6 +381,22 @@ pub(super) fn validate_external_svg(path: &Path, artifact: &str) -> Result<(), E
 mod tests {
     use super::*;
 
+    fn temporal_timeline_fixture(token: &str) -> (Value, Value) {
+        let boundaries = serde_json::json!({"schema_version":1,"clock":"CLOCK_MONOTONIC",
+            "clock_domain":"a".repeat(64),"completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20}]});
+        let timeline = serde_json::json!({"schema_version":1,"source":"pi-extension-turn-end-v1",
+            "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"publication":token,
+            "sessions":[{"id":1,"parent":null,"completed":true,"turns":boundaries["turns"]}]});
+        (boundaries, timeline)
+    }
+
+    fn write_temporal_timeline(root: &Path, token: &str) {
+        let (boundaries, timeline) = temporal_timeline_fixture(token);
+        fs::write(root.join("agent-turns.json"), boundaries.to_string()).unwrap();
+        fs::write(root.join("agent-sessions.json"), timeline.to_string()).unwrap();
+    }
+
     #[test]
     fn optional_session_temporal_evidence_never_blocks_historical_comparison() {
         let root =
@@ -428,6 +444,8 @@ mod tests {
             br#"{"publication":"new"}"#,
         )
         .unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        write_temporal_timeline(&root, "new");
         assert_eq!(
             load()["apparmor-session-temporal"]["status"],
             "temporal-observation"
@@ -465,11 +483,7 @@ mod tests {
                 .3
         };
         let write_pair = |token: &str| {
-            fs::write(
-                root.join("agent-sessions.json"),
-                serde_json::json!({"publication":token}).to_string(),
-            )
-            .unwrap();
+            write_temporal_timeline(&root, token);
             fs::write(
                 root.join("turn-measurements.json"),
                 serde_json::json!({"session_temporal_publication":token}).to_string(),
@@ -497,6 +511,11 @@ mod tests {
         .unwrap();
         assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
         fs::write(root.join("agent-sessions.json"), b"malformed").unwrap();
+        assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        write_pair(&first_token);
+        let (_, mut mismatched) = temporal_timeline_fixture(&first_token);
+        mismatched["sessions"][0]["turns"][0]["end_ns"] = serde_json::json!(19);
+        fs::write(root.join("agent-sessions.json"), mismatched.to_string()).unwrap();
         assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
         write_pair(&first_token);
         drop(first);
@@ -581,6 +600,7 @@ mod tests {
         ] {
             fs::write(root.join(name), value.to_string()).unwrap();
         }
+        write_temporal_timeline(&root, "new");
         let mut documents = load_collectors(&root, true, &mut BTreeMap::new())
             .unwrap()
             .3;
@@ -607,11 +627,7 @@ mod tests {
                 .unwrap();
         let run = root.join("run.json");
         for point in [FaultPoint::FileSync, FaultPoint::DirectorySync] {
-            fs::write(
-                root.join("agent-sessions.json"),
-                br#"{"publication":"new"}"#,
-            )
-            .unwrap();
+            write_temporal_timeline(&root, "new");
             fs::write(&run, br#"{"session_temporal_publication":"old"}"#).unwrap();
             fs::write(
                 root.join("turn-measurements.json"),
@@ -2220,9 +2236,20 @@ fn validate_session_temporal_publication(
         .and_then(Value::as_str);
     let timeline_publication = documents
         .get("agent-sessions")
-        .and_then(|value| value.get("publication"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+        .and_then(|value| {
+            serde_json::from_value::<crate::measurements::turns::SessionTimeline>(value.clone())
+                .ok()
+        })
+        .filter(|timeline| {
+            documents
+                .get("agent-turns")
+                .and_then(|value| {
+                    serde_json::from_value::<crate::measurements::turns::Boundaries>(value.clone())
+                        .ok()
+                })
+                .is_some_and(|boundaries| timeline.temporal_windows(&boundaries).is_ok())
+        })
+        .and_then(|timeline| timeline.publication().map(str::to_owned));
     for name in ["apparmor-session-temporal", "landlock-session-temporal"] {
         if let Some(value) = documents.get_mut(name)
             && (publication.is_none()

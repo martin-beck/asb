@@ -305,6 +305,10 @@ impl SessionTimeline {
         &self.source
     }
 
+    pub(crate) fn publication(&self) -> Option<&str> {
+        self.publication.as_deref()
+    }
+
     /// Pi observes only its root session; this does not assert no delegation.
     pub(crate) fn pi_root(boundaries: &Boundaries) -> Self {
         Self {

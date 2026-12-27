@@ -2599,7 +2599,22 @@ mod tests {
         )
         .unwrap();
         assert!(report.contains("observed session timing unavailable"));
-        std::fs::write(&timeline, r#"{"publication":"new"}"#).unwrap();
+        let boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC",
+            "clock_domain":"a".repeat(64),"completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20}]});
+        std::fs::write(
+            measurements.join("agent-turns.json"),
+            boundaries.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &timeline,
+            json!({"schema_version":1,"source":"pi-extension-turn-end-v1",
+            "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"publication":"new",
+            "sessions":[{"id":1,"parent":null,"completed":true,"turns":boundaries["turns"]}]})
+            .to_string(),
+        )
+        .unwrap();
         super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
         let report = std::fs::read_to_string(
             root.join("results/sweep-comparison/landlock-analysis-report.html"),
