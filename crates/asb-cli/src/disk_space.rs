@@ -119,7 +119,8 @@ pub(crate) fn benchmark(
         .saturating_add(provider_mib)
         .saturating_add(agent_mib)
         .saturating_add(collector_mib)
-        .saturating_add(mode_mib);
+        .saturating_add(mode_mib)
+        .saturating_add(supervisor_capture_mib(mode));
     // A compact configuration retains the official grade, submission and
     // measurement evidence, but releases each successfully settled private
     // task workspace before the next repetition.  Its workspace reservation
@@ -146,6 +147,39 @@ pub(crate) fn benchmark(
         attempts,
         retained_mib,
         transient_mib,
+    }
+}
+
+fn supervisor_capture_mib(mode: Option<tape::Mode>) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        supervisor_estimate_for(
+            mode,
+            std::env::var_os("ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            crate::measurements::supervisor_stream::capture_estimate_mib(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = mode;
+        0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn supervisor_estimate_for(
+    mode: Option<tape::Mode>,
+    isolated: bool,
+    marker: bool,
+    estimate: u64,
+) -> u64 {
+    if mode == Some(tape::Mode::Replay) && isolated && marker {
+        estimate
+    } else {
+        0
     }
 }
 
@@ -337,6 +371,28 @@ pub(crate) fn available_mib(_path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_replay_estimate_requires_both_opt_ins() {
+        assert_eq!(
+            supervisor_estimate_for(Some(tape::Mode::Replay), true, true, 4096),
+            4096
+        );
+        assert_eq!(
+            supervisor_estimate_for(Some(tape::Mode::Replay), false, true, 4096),
+            0
+        );
+        assert_eq!(
+            supervisor_estimate_for(Some(tape::Mode::Replay), true, false, 4096),
+            0
+        );
+        assert_eq!(
+            supervisor_estimate_for(Some(tape::Mode::Record), true, true, 4096),
+            0
+        );
+        assert_eq!(supervisor_estimate_for(None, true, true, 4096), 0);
+    }
 
     #[test]
     fn adapter_owned_estimates_cover_known_selections_and_unknown_fallbacks() {

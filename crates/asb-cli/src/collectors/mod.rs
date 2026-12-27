@@ -65,6 +65,10 @@ impl<'a> ProcessContext<'a> {
     pub fn retain_stdout(&self) -> Result<crate::evidence::Capture, String> {
         self.sources[0].retain_stopped()
     }
+    #[cfg(target_os = "linux")]
+    pub fn duplicate_stdout_stopped(&self) -> Result<crate::evidence::Capture, String> {
+        self.sources[0].duplicate_stopped()
+    }
     pub fn stderr_reader(&self) -> Result<impl std::io::Read + '_, String> {
         self.sources[1].reader()
     }
@@ -110,6 +114,7 @@ pub(crate) struct StandaloneOptions {
     pub attach: bool,
     pub probe: bool,
     pub scoped_sudo: bool,
+    pub supervisor_capture: bool,
 }
 
 /// A collector-owned check. Availability is a prerequisite observation, not

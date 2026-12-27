@@ -984,8 +984,37 @@ pub(super) fn visit_lifecycle_with_losses<R: Read>(
 /// marker until the returned final integrity and marker status are checked.
 /// Even a loss-free marker is a snapshot-apply observation, not causal proof.
 pub(super) fn visit_with_marker_observations<R: Read>(
+    reader: R,
+    allow_losses: bool,
+    event: impl FnMut(Event) -> Result<(), String>,
+    lifecycle: impl FnMut(LifecycleEvent) -> Result<(), String>,
+    marker_event: impl FnMut(crate::measurements::replay_marker::Marker) -> Result<(), String>,
+) -> Result<StreamSummary, String> {
+    visit_with_marker_limit(
+        reader,
+        allow_losses,
+        MAX_BYTES,
+        event,
+        lifecycle,
+        marker_event,
+    )
+}
+
+pub(super) fn visit_supervisor<R: Read>(
+    reader: R,
+    event: impl FnMut(Event) -> Result<(), String>,
+    lifecycle: impl FnMut(LifecycleEvent) -> Result<(), String>,
+    marker_event: impl FnMut(crate::measurements::replay_marker::Marker) -> Result<(), String>,
+) -> Result<StreamSummary, String> {
+    let limit =
+        usize::try_from(crate::measurements::MAX_PRODUCER_STREAM_BYTES).unwrap_or(usize::MAX);
+    visit_with_marker_limit(reader, true, limit, event, lifecycle, marker_event)
+}
+
+fn visit_with_marker_limit<R: Read>(
     mut reader: R,
     allow_losses: bool,
+    max_bytes: usize,
     mut event: impl FnMut(Event) -> Result<(), String>,
     mut lifecycle: impl FnMut(LifecycleEvent) -> Result<(), String>,
     mut marker_event: impl FnMut(crate::measurements::replay_marker::Marker) -> Result<(), String>,
@@ -1021,8 +1050,8 @@ pub(super) fn visit_with_marker_observations<R: Read>(
         let length = u32_at(&header, 8)? as usize;
         consumed = consumed
             .checked_add(length)
-            .filter(|total| *total <= MAX_BYTES)
-            .ok_or("Landlock CO-RE stream exceeds the 64 MiB evidence bound")?;
+            .filter(|total| *total <= max_bytes)
+            .ok_or("Landlock CO-RE stream exceeds its evidence bound")?;
         let kind = frame_kind(u16_at(&header, 6)?)?;
         let frame_version = u16_at(&header, 4)?;
         if !matches!(
@@ -3085,6 +3114,223 @@ mod tests {
                 .unwrap_err()
                 .contains("sequence")
         );
+    }
+
+    #[test]
+    fn supervisor_stream_limit_is_separate_and_retains_integrity_checks() {
+        let mut bytes = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        let body = event();
+        for _ in 0..10 {
+            sequence += 1;
+            bytes.extend(frame(2, 0, sequence, 30, &body));
+        }
+        sequence += 1;
+        bytes.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
+        let inspect = |limit| {
+            visit_with_marker_limit(
+                bytes.as_slice(),
+                true,
+                limit,
+                |_| Ok(()),
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+        };
+        assert_eq!(inspect(bytes.len()).unwrap().event_count, 10);
+        assert!(
+            inspect(bytes.len() - 1)
+                .unwrap_err()
+                .contains("evidence bound")
+        );
+        assert!(
+            visit_supervisor(
+                &bytes[..bytes.len() - 1],
+                |_| Ok(()),
+                |_| Ok(()),
+                |_| Ok(())
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn supervisor_stream_accepts_over_legacy_bound_without_buffering_events() {
+        let mut bytes = frame(1, 0, 1, 1, &[]);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        let body = event();
+        while bytes.len() <= MAX_BYTES {
+            sequence += 1;
+            bytes.extend(frame(2, 0, sequence, 30, &body));
+        }
+        sequence += 1;
+        bytes.extend(frame(3, 0, sequence, 31, &[0; FINAL_BYTES]));
+        assert!(
+            visit(bytes.as_slice(), |_| Ok(()))
+                .unwrap_err()
+                .contains("evidence bound")
+        );
+        let mut observed = 0usize;
+        let summary = visit_supervisor(
+            bytes.as_slice(),
+            |_| {
+                observed += 1;
+                Ok(())
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(summary.event_count, observed);
+        assert!(observed > 100_000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_large_capture_survives_production_processing_and_rejects_loss() {
+        use crate::collectors::CollectorAdapter;
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-landlock-supervisor-large-",
+        )
+        .unwrap();
+        let target = crate::measurements::ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 123,
+        };
+        let mut identity = [0u8; 24];
+        identity[0..4].copy_from_slice(&42u32.to_le_bytes());
+        identity[4..8].copy_from_slice(&1u32.to_le_bytes());
+        identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+        identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut bytes = frame(1, 0, 1, 1, &identity);
+        let mut sequence = 1;
+        bytes.extend(matrix(&mut sequence));
+        let mut body = event();
+        body.extend(1_230_000_000u64.to_le_bytes());
+        body.extend(1_230_000_000u64.to_le_bytes());
+        while bytes.len() <= MAX_BYTES {
+            sequence += 1;
+            bytes.extend(frame(2, 0, sequence, 30, &body));
+        }
+        sequence += 1;
+        let mut final_body = [0u8; FINAL_BYTES + 8];
+        final_body[FINAL_BYTES..].copy_from_slice(&1u64.to_le_bytes());
+        let final_offset = bytes.len();
+        bytes.extend(frame(3, 0, sequence, 31, &final_body));
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let length =
+                u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            bytes[offset + 4..offset + 6].copy_from_slice(&TARGET_RECEIPT_VERSION.to_le_bytes());
+            offset += length;
+        }
+        let stdout = root.join("landlock.stdout");
+        let mut capture = crate::evidence::Capture::create(&stdout).unwrap();
+        capture.writer().unwrap().write_all(&bytes).unwrap();
+        capture.freeze().unwrap();
+        let mut stderr = crate::evidence::Capture::create(&root.join("landlock.stderr")).unwrap();
+        stderr.freeze().unwrap();
+        let mut session =
+            crate::measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+        session.set_test_measurement_target(target);
+        session.set_supervisor_settlement_deadline(
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        {
+            let state = session.state::<super::super::CoreState>();
+            let mut state = state.borrow_mut();
+            state.attach = true;
+            state.attached = true;
+            state.clock = crate::measurements::turns::KernelMonotonicClock::from_recorded_domain(
+                "a".repeat(64),
+                0,
+                0,
+            );
+            state.capture_quota = Some(128 * 1024 * 1024);
+        }
+        let status = std::process::ExitStatus::from_raw(0);
+        let context = crate::collectors::ProcessContext::new(
+            "landlock",
+            &status,
+            ["", ""],
+            [&capture, &stderr],
+        );
+        let result = super::super::CORE_ADAPTER
+            .process(&mut session, &context)
+            .unwrap();
+        assert_eq!(
+            result.metrics["landlock.captured_events"],
+            (sequence - 2 - EXPECTED_HOOK_RECEIPTS as u64) as f64
+        );
+        assert!(stdout.exists());
+        assert!(!root.join("landlock-hook-details").exists());
+
+        // A structurally valid stream is not evidence that the collector was
+        // actually attached or that its timestamps share the required clock.
+        {
+            let state = session.state::<super::super::CoreState>();
+            state.borrow_mut().attached = false;
+        }
+        assert!(
+            super::super::CORE_ADAPTER
+                .process(&mut session, &context)
+                .is_err()
+        );
+        {
+            let state = session.state::<super::super::CoreState>();
+            let mut state = state.borrow_mut();
+            state.attached = true;
+            state.clock = None;
+        }
+        assert!(
+            super::super::CORE_ADAPTER
+                .process(&mut session, &context)
+                .is_err()
+        );
+        {
+            let state = session.state::<super::super::CoreState>();
+            state.borrow_mut().clock =
+                crate::measurements::turns::KernelMonotonicClock::from_recorded_domain(
+                    "a".repeat(64),
+                    0,
+                    0,
+                );
+        }
+
+        // The hook matrix must not silently accept failed attachment.
+        let hook_status = (HEADER_BYTES + identity.len()) + HEADER_BYTES + 2;
+        let previous = bytes[hook_status];
+        bytes[hook_status] = 3;
+        assert!(
+            super::super::supervisor_hook_totals(bytes.as_slice(), target)
+                .unwrap_err()
+                .contains("attachment is incomplete")
+        );
+        bytes[hook_status] = previous;
+
+        // A final reader-loss receipt invalidates the entire optional observation.
+        bytes[final_offset + HEADER_BYTES..final_offset + HEADER_BYTES + 8]
+            .copy_from_slice(&1u64.to_le_bytes());
+        let mut lost = crate::evidence::Capture::create(&root.join("lost.stdout")).unwrap();
+        lost.writer().unwrap().write_all(&bytes).unwrap();
+        lost.freeze().unwrap();
+        let context =
+            crate::collectors::ProcessContext::new("landlock", &status, ["", ""], [&lost, &stderr]);
+        assert!(
+            super::super::CORE_ADAPTER
+                .process(&mut session, &context)
+                .err()
+                .expect("recorded loss must fail processing")
+                .contains("integrity losses")
+        );
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

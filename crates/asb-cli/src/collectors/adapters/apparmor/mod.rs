@@ -280,6 +280,16 @@ fn capture_quota(value: Option<&str>) -> Result<u64, String> {
     Ok(mib * 1024 * 1024)
 }
 
+fn configured_capture_quota() -> Result<u64, String> {
+    match std::env::var(QUOTA_ENV) {
+        Ok(value) => capture_quota(Some(&value)),
+        Err(std::env::VarError::NotPresent) => capture_quota(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{QUOTA_ENV} must be a UTF-8 integer in MiB"))
+        }
+    }
+}
+
 fn lock_installation(root: &Path) -> Result<Vec<crate::output_lock::OutputLock>, String> {
     let keys = crate::install::destination_keys(root).map_err(|error| error.to_string())?;
     keys.iter()
@@ -346,6 +356,7 @@ fn read_apparmor_label(path: &str) -> Result<String, String> {
 struct State {
     prepared: bool,
     enabled: bool,
+    supervisor_capture: bool,
     object: Option<PathBuf>,
     capture_quota: Option<u64>,
     attached: bool,
@@ -369,6 +380,24 @@ struct State {
     detail_attribution: Option<(turns::Boundaries, turns::KernelMonotonicClock)>,
     detail_attribution_error: Option<String>,
     reason: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn supervisor_finalization_ready(
+    session: &mut measurements::Session,
+    target: measurements::ProcessIdentity,
+) -> Result<(), String> {
+    let state = session.state::<State>();
+    let state = state.borrow();
+    if !state.attached
+        || !state.attach
+        || state.root_identity != Some(target)
+        || state.root_clock.is_none()
+        || !state.profile_verified
+    {
+        return Err("AppArmor admission, reference clock, or running complain-mode profile was not established".into());
+    }
+    Ok(())
 }
 
 fn detail_attribution_matches(
@@ -905,25 +934,36 @@ impl CollectorAdapter for AppArmorCollector {
         let mut state = State {
             prepared: true,
             enabled,
+            supervisor_capture: context.standalone_options.supervisor_capture,
             attach: context.standalone && context.standalone_options.attach,
             ..Default::default()
         };
         if enabled {
-            let value = match std::env::var(QUOTA_ENV) {
-                Ok(value) => Some(value),
-                Err(std::env::VarError::NotPresent) => None,
-                Err(std::env::VarError::NotUnicode(_)) => {
-                    return Err(format!("{QUOTA_ENV} must be a UTF-8 integer in MiB"));
-                }
+            #[cfg(target_os = "linux")]
+            let quota = if context.standalone_options.supervisor_capture {
+                measurements::supervisor_stream::capture_quota(
+                    measurements::supervisor_stream::APPARMOR_QUOTA_ENV,
+                )?
+            } else {
+                configured_capture_quota()?
             };
-            let quota = capture_quota(value.as_deref())?;
+            #[cfg(not(target_os = "linux"))]
+            let quota = configured_capture_quota()?;
             state.capture_quota = Some(quota);
             let required_mib = capture_space_mib(quota);
             let available_mib = crate::disk_space::available_mib(context.measurement_dir)
                 .ok_or("cannot check free space for AppArmor capture; verify the measurement filesystem and retry")?;
             if available_mib < required_mib {
+                #[cfg(target_os = "linux")]
+                let quota_env = if context.standalone_options.supervisor_capture {
+                    measurements::supervisor_stream::APPARMOR_QUOTA_ENV
+                } else {
+                    QUOTA_ENV
+                };
+                #[cfg(not(target_os = "linux"))]
+                let quota_env = QUOTA_ENV;
                 return Err(format!(
-                    "AppArmor's two raw capture streams require {required_mib} MiB, but only {available_mib} MiB is available. Free space or set {QUOTA_ENV} to a smaller integer MiB and retry; each stream is reserved before collector startup. Detail pages and reports need additional space and can fail separately; reaching the quota fails the capture."
+                    "AppArmor's two raw capture streams require {required_mib} MiB, but only {available_mib} MiB is available. Free space or set {quota_env} to a smaller integer MiB and retry; each stream is reserved before collector startup. Detail pages and reports need additional space and can fail separately; reaching the quota fails the capture."
                 ));
             }
             hooks()?;
@@ -993,6 +1033,48 @@ impl CollectorAdapter for AppArmorCollector {
         }
         if data.status != "completed" {
             return Err("AppArmor collector did not complete; hook coverage is unavailable".into());
+        }
+        #[cfg(target_os = "linux")]
+        if session.state::<State>().borrow().supervisor_capture {
+            let target = session
+                .measurement_target()
+                .ok_or("supervisor AppArmor target unavailable")?;
+            {
+                let state = session.state::<State>();
+                let state = state.borrow();
+                if !state.attached
+                    || !state.attach
+                    || state.root_identity != Some(target)
+                    || state.root_clock.is_none()
+                    || !state.profile_verified
+                {
+                    return Err("AppArmor admission, reference clock, or running complain-mode profile was not established".into());
+                }
+            }
+            let deadline = session.supervisor_settlement_deadline()?;
+            let capture = context.duplicate_stdout_stopped()?;
+            let owner = session._directory_owner.clone();
+            let observation =
+                measurements::supervisor_stream::project_bounded(deadline, move || {
+                    let _owner = owner;
+                    capture.verify_stopped()?;
+                    let observation = supervisor_hook_totals(capture.reader()?, target)?;
+                    capture.verify_stopped()?;
+                    Ok::<_, String>(observation)
+                })??;
+            if observation["hook_quality"] == "unavailable-recorded-loss" {
+                return Err(
+                    "supervisor AppArmor capture recorded integrity losses; raw evidence retained"
+                        .into(),
+                );
+            }
+            data.metrics.insert(
+                "apparmor.captured_events".into(),
+                observation["hook_totals"]["observed"]
+                    .as_u64()
+                    .ok_or("supervisor AppArmor event count unavailable")? as f64,
+            );
+            return Ok(data);
         }
         let inventory = hooks()?;
         let boundaries = session.state::<turns::State>().borrow().boundaries.clone();
@@ -2014,6 +2096,100 @@ fn attributed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_finalization_validates_raw_without_publishing_detail_pages() {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+
+        fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
+            let mut bytes = vec![0; 32 + body.len()];
+            bytes[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
+            bytes[4..6].copy_from_slice(&24u16.to_le_bytes());
+            bytes[6..8].copy_from_slice(&kind.to_le_bytes());
+            bytes[8..12].copy_from_slice(&((32 + body.len()) as u32).to_le_bytes());
+            bytes[16..24].copy_from_slice(&sequence.to_le_bytes());
+            bytes[24..32].copy_from_slice(&100u64.to_le_bytes());
+            bytes[32..].copy_from_slice(body);
+            bytes
+        }
+        for (loss, wrong_target, missing_profile, expired) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            let dir = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-apparmor-supervisor-final-",
+            )
+            .unwrap();
+            let mut session =
+                measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+            let target = measurements::ProcessIdentity {
+                pid: 42,
+                start_time_ticks: 123,
+            };
+            session.set_test_measurement_target(target);
+            session.set_supervisor_settlement_deadline(
+                std::time::Instant::now()
+                    + std::time::Duration::from_secs(if expired { 0 } else { 10 }),
+            );
+            {
+                let state = session.state::<State>();
+                let mut state = state.borrow_mut();
+                state.supervisor_capture = true;
+                state.attached = true;
+                state.attach = true;
+                state.root_identity = Some(target);
+                state.root_clock =
+                    turns::KernelMonotonicClock::from_recorded_domain("a".repeat(64), 0, 0);
+                state.profile_verified = !missing_profile;
+            }
+            let mut identity = [0u8; 24];
+            identity[0..4]
+                .copy_from_slice(&(if wrong_target { 43u32 } else { 42u32 }).to_le_bytes());
+            identity[4..8].copy_from_slice(&1u32.to_le_bytes());
+            identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+            identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+            let mut bytes = frame(1, 1, &identity);
+            for id in 0..82u16 {
+                let mut receipt = [0u8; 8];
+                receipt[..2].copy_from_slice(&id.to_le_bytes());
+                receipt[2] = 1;
+                bytes.extend(frame(4, u64::from(id) + 2, &receipt));
+            }
+            let mut final_body = [0u8; 104];
+            final_body[0] = u8::from(loss);
+            final_body[40] = 1;
+            bytes.extend(frame(3, 84, &final_body));
+            let mut stdout = crate::evidence::Capture::create(&dir.join("raw.stdout")).unwrap();
+            let mut stderr = crate::evidence::Capture::create(&dir.join("raw.stderr")).unwrap();
+            stdout.writer().unwrap().write_all(&bytes).unwrap();
+            stdout.freeze().unwrap();
+            stderr.freeze().unwrap();
+            let status = std::process::ExitStatus::from_raw(0);
+            let context = ProcessContext::new("apparmor", &status, ["", ""], [&stdout, &stderr]);
+            let result = AppArmorCollector.process(&mut session, &context);
+            if loss || wrong_target || missing_profile || expired {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap().metrics["apparmor.captured_events"], 0.0);
+            }
+            assert!(!dir.join("apparmor-analysis.json").exists());
+            assert!(std::fs::read_dir(&dir).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("detail")
+            }));
+            drop(session);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[test]
     fn complain_profile_never_launches_missing_or_stale_project_helper() {
