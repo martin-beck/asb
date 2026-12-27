@@ -31,6 +31,8 @@ pub(crate) struct Observer {
     detail: Option<String>,
     output: PathBuf,
     owner: Arc<crate::output_lock::OutputLock>,
+    #[cfg(target_os = "linux")]
+    custody_failure: Arc<Mutex<Option<String>>>,
     attach_finished: bool,
     release: Arc<AtomicU8>,
     stop: Arc<Mutex<StopState>>,
@@ -39,7 +41,11 @@ pub(crate) struct Observer {
 }
 
 impl Observer {
-    pub(crate) fn new(output: &Path, owner: Arc<crate::output_lock::OutputLock>) -> Self {
+    pub(crate) fn new(
+        output: &Path,
+        owner: Arc<crate::output_lock::OutputLock>,
+        #[cfg(target_os = "linux")] custody_failure: Arc<Mutex<Option<String>>>,
+    ) -> Self {
         Self {
             collector: None,
             target: None,
@@ -47,6 +53,8 @@ impl Observer {
             detail: None,
             output: output.into(),
             owner,
+            #[cfg(target_os = "linux")]
+            custody_failure,
             attach_finished: false,
             release: Arc::new(AtomicU8::new(PENDING)),
             stop: Arc::new(Mutex::new(StopState::default())),
@@ -65,7 +73,12 @@ impl Observer {
         self.target = Some(target);
         let tools = session.tool_directory().map(Path::to_path_buf);
         let sudo = session.collector_sudo_approved("landlock-core");
-        let mut worker = Self::new(&self.output, self.owner.clone());
+        let mut worker = Self::new(
+            &self.output,
+            self.owner.clone(),
+            #[cfg(target_os = "linux")]
+            self.custody_failure.clone(),
+        );
         worker.release = self.release.clone();
         worker.stop = self.stop.clone();
         worker.abandon = self.abandon.clone();
@@ -73,11 +86,38 @@ impl Observer {
         match std::thread::Builder::new()
             .name("asb-replay-observer".into())
             .spawn(move || {
-                worker.attach_inner(tools.as_deref(), sudo, target);
+                #[cfg(target_os = "linux")]
+                let _custody = measurements::StartupFailureStopGuard::install(
+                    Vec::new(),
+                    worker.owner.clone(),
+                    worker.custody_failure.clone(),
+                );
+                worker.catch_attachment_panic(|worker| {
+                    worker.attach_inner(tools.as_deref(), sudo, target);
+                });
                 worker
             }) {
             Ok(handle) => self.worker = Some(handle),
             Err(_) => self.reason = "observer-worker-unavailable",
+        }
+    }
+
+    fn catch_attachment_panic(&mut self, attach: impl FnOnce(&mut Self)) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| attach(self))).is_err() {
+            self.reason = "observer-worker-panicked";
+            if let Some(mut collector) = self.collector.take() {
+                collector.producer.request_stop();
+                let _completion =
+                    collector.stop_optional_before(Instant::now() + STOP, self.owner.clone());
+                #[cfg(target_os = "linux")]
+                if _completion.guardian_cleanup_confirmed != Some(true) {
+                    *self
+                        .custody_failure
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) =
+                        Some("replay observer producer cleanup unconfirmed after panic".into());
+                }
+            }
         }
     }
 
@@ -136,7 +176,7 @@ impl Observer {
             stream_bytes: 64 * 1024 * 1024,
             graceful: Some(PRODUCER_GRACE),
         };
-        let mut collector = match Collector::spawn_with_startup_timeout_and_policy(
+        let collector = match Collector::spawn_with_startup_timeout_and_policy(
             "replay-observer",
             &CORE_ADAPTER,
             command,
@@ -157,8 +197,17 @@ impl Observer {
                 return;
             }
         };
+        self.collector = Some(collector);
+        self.observe_started_collector(target);
+    }
+
+    fn observe_started_collector(&mut self, target: ProcessIdentity) {
         #[cfg(target_os = "linux")]
-        if let Some(request) = collector.producer.stop_request_handle() {
+        if let Some(request) = self
+            .collector
+            .as_ref()
+            .and_then(|collector| collector.producer.stop_request_handle())
+        {
             let mut stop = self.stop.lock().unwrap_or_else(|error| error.into_inner());
             if stop.requested {
                 request.store(true, Ordering::Release);
@@ -171,7 +220,11 @@ impl Observer {
                 self.reason = "target-changed-during-attachment";
                 break;
             }
-            match collector.producer.poll() {
+            let collector = self
+                .collector
+                .as_mut()
+                .expect("observer owns admitted collector");
+            match collector.producer.poll_with_owner(Some(self.owner.clone())) {
                 Ok(None) => (),
                 _ => {
                     self.reason = "producer-exited-during-attachment";
@@ -216,9 +269,12 @@ impl Observer {
             std::thread::sleep(Duration::from_millis(10));
         }
         if self.reason != "attached" {
-            collector.producer.request_stop();
+            self.collector
+                .as_ref()
+                .expect("observer owns admitted collector")
+                .producer
+                .request_stop();
         }
-        self.collector = Some(collector);
     }
 
     pub(crate) fn release(&self) {
@@ -283,6 +339,14 @@ impl Observer {
             }
             self.abandon
                 .store(true, std::sync::atomic::Ordering::Release);
+            #[cfg(target_os = "linux")]
+            {
+                *self
+                    .custody_failure
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) =
+                    Some("replay observer worker settlement unconfirmed".into());
+            }
             let _ = measurements::write_json(
                 &self.output.join("replay-agent-network-observation.json"),
                 &unavailable("observer-worker-settlement-unavailable"),
@@ -305,6 +369,14 @@ impl Observer {
                 Instant::now() + collector.producer.stop_budget(),
                 self.owner.clone(),
             );
+            #[cfg(target_os = "linux")]
+            if completion.guardian_cleanup_confirmed != Some(true) {
+                *self
+                    .custody_failure
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) =
+                    Some("replay observer producer cleanup unconfirmed".into());
+            }
             if self.reason == "attached" {
                 if !completion.capture_complete
                     || completion.guardian_cleanup_confirmed != Some(true)
@@ -433,11 +505,20 @@ fn continuous_capture_valid(completion: &measurements::ProducerCompletion) -> bo
 
 impl Drop for Observer {
     fn drop(&mut self) {
-        if self.abandon.load(std::sync::atomic::Ordering::Acquire)
+        if (self.abandon.load(std::sync::atomic::Ordering::Acquire) || std::thread::panicking())
             && let Some(mut collector) = self.collector.take()
         {
             collector.producer.request_stop();
-            let _ = collector.stop_optional_before(Instant::now() + STOP, self.owner.clone());
+            let _completion =
+                collector.stop_optional_before(Instant::now() + STOP, self.owner.clone());
+            #[cfg(target_os = "linux")]
+            if _completion.guardian_cleanup_confirmed != Some(true) {
+                *self
+                    .custody_failure
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) =
+                    Some("replay observer producer cleanup unconfirmed during unwind".into());
+            }
         }
     }
 }
@@ -489,7 +570,7 @@ mod tests {
             let owner = Arc::new(
                 crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
             );
-            let observer = Observer::new(&directory.0, owner);
+            let observer = Observer::new(&directory.0, owner, Arc::new(Mutex::new(None)));
             let producer = Arc::new(AtomicBool::new(false));
             if request_first {
                 observer.request_stop();
@@ -505,6 +586,142 @@ mod tests {
                 observer.request_stop();
             }
             assert!(producer.load(Ordering::Acquire));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn observer_worker_admission_failure_preserves_custody_and_session_failure() {
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let directory = Directory::new();
+        let mut session =
+            measurements::Session::start_with_collectors(&directory.0, &[], None).unwrap();
+        let owner = session._directory_owner.clone();
+        let failure = session.admission_custody_failure.clone();
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let worker_reached = reached.clone();
+        let worker_release = release.clone();
+        let mut observer = Observer::new(&directory.0, owner.clone(), failure.clone());
+        let mut worker = Observer::new(&directory.0, owner, failure);
+        worker.stop = observer.stop.clone();
+        worker.release = observer.release.clone();
+        worker.abandon = observer.abandon.clone();
+        observer.worker = Some(std::thread::spawn(move || {
+            let _custody = measurements::StartupFailureStopGuard::install(
+                Vec::new(),
+                worker.owner.clone(),
+                worker.custody_failure.clone(),
+            );
+            measurements::inject_worker_spawn_failure(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(true)),
+            );
+            measurements::inject_admission_cleanup_failure(worker_reached, worker_release);
+            let captures = [
+                crate::evidence::Capture::create(&worker.output.join("injected.stdout")).unwrap(),
+                crate::evidence::Capture::create(&worker.output.join("injected.stderr")).unwrap(),
+            ];
+            let mut launch = crate::launch::ProcessLaunch::new("/bin/sleep");
+            launch.arg("30");
+            let (command, route) = measurements::producer_command(&mut launch).unwrap();
+            assert!(
+                Collector::spawn("replay-observer", &CORE_ADAPTER, command, route, captures)
+                    .is_err()
+            );
+            worker.reason = "producer-unavailable";
+            worker
+        }));
+        session.replay_observer = Some(observer);
+        assert!(
+            session
+                .finish_standalone()
+                .unwrap_err()
+                .contains("admission cleanup unconfirmed")
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !reached.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(reached.load(Ordering::Acquire));
+        assert!(measurements::Session::start_with_collectors(&directory.0, &[], None).is_err());
+        release.store(true, Ordering::Release);
+        scope.wait_finished();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(session) =
+                measurements::Session::start_with_collectors(&directory.0, &[], None)
+            {
+                drop(session);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "observer custody did not release output lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn observer_panic_after_admission_retains_custody_until_worker_finishes() {
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let directory = Directory::new();
+        let mut session =
+            measurements::Session::start_with_collectors(&directory.0, &[], None).unwrap();
+        let mut observer = Observer::new(
+            &directory.0,
+            session._directory_owner.clone(),
+            session.admission_custody_failure.clone(),
+        );
+        let mut worker = Observer::new(
+            &directory.0,
+            session._directory_owner.clone(),
+            session.admission_custody_failure.clone(),
+        );
+        worker.stop = observer.stop.clone();
+        worker.release = observer.release.clone();
+        worker.abandon = observer.abandon.clone();
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let worker_reached = reached.clone();
+        let worker_release = release.clone();
+        observer.worker = Some(std::thread::spawn(move || {
+            let captures = [
+                crate::evidence::Capture::create(&worker.output.join("panic.stdout")).unwrap(),
+                crate::evidence::Capture::create(&worker.output.join("panic.stderr")).unwrap(),
+            ];
+            let collector = Collector::fixture("replay-observer", &CORE_ADAPTER, captures);
+            measurements::pause_test_principal_exit(
+                &collector.producer,
+                worker_reached,
+                worker_release,
+            );
+            worker.collector = Some(collector);
+            worker.catch_attachment_panic(|_| panic!("injected observer panic"));
+            worker
+        }));
+        session.replay_observer = Some(observer);
+        let error = session.finish_standalone().unwrap_err();
+        assert!(error.contains("cleanup unconfirmed"), "{error}");
+        assert!(reached.load(Ordering::Acquire));
+        assert!(measurements::Session::start_with_collectors(&directory.0, &[], None).is_err());
+        release.store(true, Ordering::Release);
+        scope.wait_finished();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(session) =
+                measurements::Session::start_with_collectors(&directory.0, &[], None)
+            {
+                drop(session);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "observer panic retained output lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -565,7 +782,7 @@ mod tests {
         let owner = Arc::new(
             crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
         );
-        let mut observer = Observer::new(&directory.0, owner);
+        let mut observer = Observer::new(&directory.0, owner, Arc::new(Mutex::new(None)));
         observer.attach_finished = true;
         let mut capture = crate::evidence::Capture::create(&directory.0.join("capture")).unwrap();
         capture
@@ -593,7 +810,7 @@ mod tests {
         let owner = Arc::new(
             crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
         );
-        let observer = Observer::new(&directory.0, owner);
+        let observer = Observer::new(&directory.0, owner, Arc::new(Mutex::new(None)));
         for (index, bytes) in [stream(false, true), {
             let mut truncated = stream(false, false);
             truncated.truncate(truncated.len() - 3);
@@ -617,14 +834,14 @@ mod tests {
         let owner = Arc::new(
             crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
         );
-        let ready_first = Observer::new(&directory.0, owner.clone());
+        let ready_first = Observer::new(&directory.0, owner.clone(), Arc::new(Mutex::new(None)));
         assert!(ready_first.mark_ready());
         ready_first.release();
         ready_first.release();
         assert_eq!(ready_first.release.load(Ordering::Acquire), RELEASED_READY);
         assert!(!ready_first.mark_ready());
 
-        let released_first = Observer::new(&directory.0, owner);
+        let released_first = Observer::new(&directory.0, owner, Arc::new(Mutex::new(None)));
         released_first.release();
         assert!(!released_first.mark_ready());
         released_first.release();
@@ -638,8 +855,8 @@ mod tests {
             let owner = Arc::new(
                 crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
             );
-            let observer = Observer::new(&directory.0, owner.clone());
-            let mut worker = Observer::new(&directory.0, owner);
+            let observer = Observer::new(&directory.0, owner.clone(), Arc::new(Mutex::new(None)));
+            let mut worker = Observer::new(&directory.0, owner, Arc::new(Mutex::new(None)));
             worker.release = observer.release.clone();
             let start = Arc::new(std::sync::Barrier::new(2));
             let worker_start = start.clone();
@@ -663,8 +880,12 @@ mod tests {
         let owner = Arc::new(
             crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
         );
-        let mut observer = Observer::new(&directory.0, owner);
-        let mut worker = Observer::new(&directory.0, observer.owner.clone());
+        let mut observer = Observer::new(&directory.0, owner, Arc::new(Mutex::new(None)));
+        let mut worker = Observer::new(
+            &directory.0,
+            observer.owner.clone(),
+            observer.custody_failure.clone(),
+        );
         worker.release = observer.release.clone();
         let (ready, proceed) = std::sync::mpsc::channel();
         observer.worker = Some(std::thread::spawn(move || {
@@ -696,8 +917,8 @@ mod tests {
         let owner = Arc::new(
             crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
         );
-        let mut observer = Observer::new(&directory.0, owner.clone());
-        let mut worker = Observer::new(&directory.0, owner);
+        let mut observer = Observer::new(&directory.0, owner.clone(), Arc::new(Mutex::new(None)));
+        let mut worker = Observer::new(&directory.0, owner, Arc::new(Mutex::new(None)));
         worker.release = observer.release.clone();
         worker.abandon = observer.abandon.clone();
         let (resume, wait) = std::sync::mpsc::channel();
@@ -732,8 +953,8 @@ mod tests {
         let owner = Arc::new(
             crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
         );
-        let mut observer = Observer::new(&directory.0, owner.clone());
-        let mut worker = Observer::new(&directory.0, owner);
+        let mut observer = Observer::new(&directory.0, owner.clone(), Arc::new(Mutex::new(None)));
+        let mut worker = Observer::new(&directory.0, owner, Arc::new(Mutex::new(None)));
         worker.release = observer.release.clone();
         worker.reason = "fixture-worker-result";
         observer.worker = Some(std::thread::spawn(move || worker));
@@ -752,8 +973,8 @@ mod tests {
         let owner = Arc::new(
             crate::output_lock::OutputLock::acquire(&directory.0.join("lock"), "busy").unwrap(),
         );
-        let mut observer = Observer::new(&directory.0, owner.clone());
-        let mut worker = Observer::new(&directory.0, owner);
+        let mut observer = Observer::new(&directory.0, owner.clone(), Arc::new(Mutex::new(None)));
+        let mut worker = Observer::new(&directory.0, owner, Arc::new(Mutex::new(None)));
         worker.reason = "attached";
         observer.reason = "multiple-targets-unavailable";
         observer.worker = Some(std::thread::spawn(move || worker));

@@ -16,6 +16,28 @@ struct Admission {
 thread_local! { static ADMISSIONS: RefCell<Option<Vec<Admission>>> = const { RefCell::new(None) }; }
 thread_local! {
     static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
+    static RECEIPT_BARRIER: RefCell<Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicBool>)>> = const { RefCell::new(None) };
+    static STARTUP_BARRIER: RefCell<Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicBool>)>> = const { RefCell::new(None) };
+    static GUARDIAN_FAILURES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn hold_reap_receipt(
+    actual: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Some((reached, release)) = RECEIPT_BARRIER.with(|slot| slot.borrow_mut().take()) else {
+        return actual;
+    };
+    let held = std::sync::Arc::new(AtomicBool::new(false));
+    let published = held.clone();
+    std::thread::spawn(move || {
+        reached.store(true, Ordering::Release);
+        while !release.load(Ordering::Acquire) || !actual.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        published.store(true, Ordering::Release);
+    });
+    held
 }
 
 #[derive(Clone, Copy)]
@@ -23,6 +45,24 @@ enum Fault {
     WorkerCreation,
     CleanupTimeout,
     CleanupPoll,
+    UnadmittedObservation,
+}
+
+pub(super) fn unadmitted_observation_fault() -> bool {
+    STARTUP_BARRIER.with(|slot| {
+        if let Some((reached, release)) = slot.borrow_mut().take() {
+            use std::sync::atomic::Ordering;
+            reached.store(true, Ordering::Release);
+            while !release.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    matches!(FAULT.get(), Some(Fault::UnadmittedObservation))
+}
+
+pub(super) fn record_guardian_failure(name: &'static str) {
+    GUARDIAN_FAILURES.with_borrow_mut(|failures| failures.push(name));
 }
 
 pub(super) fn cleanup_poll_override(
@@ -119,11 +159,202 @@ impl Drop for Sentinel {
 }
 
 #[test]
+fn successful_principal_does_not_override_guardian_failure() {
+    use std::os::unix::process::ExitStatusExt;
+    let principal = Some(crate::process_termination::ProcessTermination::Code(0));
+    assert!(
+        !settled_stage_succeeded(std::process::ExitStatus::from_raw(0), true, principal).unwrap()
+    );
+    assert!(
+        !settled_stage_succeeded(std::process::ExitStatus::from_raw(1 << 8), false, principal)
+            .unwrap()
+    );
+    assert!(
+        settled_stage_succeeded(std::process::ExitStatus::from_raw(0), false, principal).unwrap()
+    );
+}
+
+#[test]
+fn unadmitted_guardian_releases_owner_after_exact_reap() {
+    let root =
+        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-flamegraph-unadmitted-")
+            .unwrap();
+    let lock = root.join("output.lock");
+    let owner = std::sync::Arc::new(
+        crate::output_lock::OutputLock::acquire(&lock, "fixture owns output").unwrap(),
+    );
+    let mut launch = crate::launch::ProcessLaunch::new("/bin/sleep");
+    launch.arg("30");
+    let (mut command, route) = measurements::natural_command(&mut launch).unwrap();
+    let gate = crate::process_gate::Admission::with_natural_descendants(
+        route.validate_gate(&mut command).unwrap(),
+    )
+    .unwrap()
+    .spawn()
+    .unwrap();
+    let mut children = PipelineChildren::new().unwrap();
+    children.owner = Some(owner.clone());
+    children.add_gate("perf script", gate);
+    FAULT.set(Some(Fault::UnadmittedObservation));
+    let result = children.cleanup();
+    FAULT.set(None);
+    assert!(result.unwrap_err().contains("cleanup was not confirmed"));
+    drop(children);
+    drop(owner);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if crate::output_lock::OutputLock::acquire(&lock, "fixture owns output").is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unadmitted guardian retained output lock"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn unadmitted_reap_wait_does_not_delay_admitted_sibling_cancellation() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root =
+        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-flamegraph-order-").unwrap();
+    let ready = root.join("ready");
+    let cancelled = root.join("cancelled");
+    let mut launch = crate::launch::ProcessLaunch::new("/bin/sleep");
+    launch.arg("30");
+    let (mut command, route) = measurements::natural_command(&mut launch).unwrap();
+    let unadmitted = crate::process_gate::Admission::with_natural_descendants(
+        route.validate_gate(&mut command).unwrap(),
+    )
+    .unwrap()
+    .spawn()
+    .unwrap();
+    let script = format!(
+        "import signal,time\nfrom pathlib import Path\ndef stop(*_):\n Path({:?}).touch()\n raise SystemExit(0)\nsignal.signal(signal.SIGTERM,stop)\nPath({:?}).touch()\nwhile True: time.sleep(.01)\n",
+        cancelled.to_str().unwrap(),
+        ready.to_str().unwrap()
+    );
+    let mut launch = crate::launch::ProcessLaunch::new("/usr/bin/python3");
+    launch.arg("-c").arg(script);
+    let (mut command, route) = measurements::natural_command(&mut launch).unwrap();
+    let mut admitted = crate::process_gate::Admission::with_natural_descendants(
+        route.validate_gate(&mut command).unwrap(),
+    )
+    .unwrap()
+    .spawn()
+    .unwrap();
+    let principal = admitted.start_measured_principal().unwrap();
+    admitted.resume_measured_principal(principal).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "admitted principal did not start"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reached = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let barrier_reached = reached.clone();
+    let barrier_release = release.clone();
+    let cleanup = std::thread::spawn(move || {
+        STARTUP_BARRIER.with(|slot| *slot.borrow_mut() = Some((barrier_reached, barrier_release)));
+        let mut children = PipelineChildren::new().unwrap();
+        children.add_gate("perf script", unadmitted);
+        children.add_gate("flamegraph stack collapse", admitted);
+        children.cleanup()
+    });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while (!reached.load(Ordering::Acquire) || !cancelled.exists()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let signalled_before_release = reached.load(Ordering::Acquire) && cancelled.exists();
+    release.store(true, Ordering::Release);
+    let result = cleanup.join().unwrap();
+    assert!(
+        signalled_before_release,
+        "admitted sibling was not cancelled before reap wait"
+    );
+    result.unwrap();
+}
+
+#[test]
+fn ignored_run_flamegraph_cleanup_failure_keeps_lock_and_fails_record() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct FaultAdapter;
+    impl CollectorAdapter for FaultAdapter {
+        fn id(&self) -> &'static str {
+            "fixture-flamegraph-cleanup"
+        }
+        fn finish(&self, session: &mut measurements::Session) -> Result<(), String> {
+            let mut children = PipelineChildren::for_session(session)?;
+            let output = File::create(session.dir.join("flamegraph.folded"))
+                .map_err(|error| error.to_string())?;
+            let child = Command::new("sleep")
+                .arg("30")
+                .stdout(Stdio::from(output))
+                .spawn()
+                .map_err(|error| error.to_string())?;
+            children.add("perf script", child);
+            FAULT.set(Some(Fault::CleanupPoll));
+            let result = children.cleanup();
+            FAULT.set(None);
+            result
+        }
+    }
+    static ADAPTER: FaultAdapter = FaultAdapter;
+    let scope = test_support::Scope::new();
+    let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-flamegraph-custody-")
+        .unwrap();
+    let mut session = measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+    session.add_test_adapter(&ADAPTER);
+    let reached = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    RECEIPT_BARRIER.with(|slot| *slot.borrow_mut() = Some((reached.clone(), release.clone())));
+    let error = session
+        .finish_ignoring_collector_failures(measurements::successful_run_fixture())
+        .unwrap_err();
+    assert!(error.contains("cleanup unconfirmed"), "{error}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !reached.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(reached.load(Ordering::Acquire));
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["status"], "failed");
+    assert_eq!(record["success"], false);
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["runs"][0]["status"], "failed");
+    assert!(measurements::Session::start_with_collectors(&root, &[], None).is_err());
+    release.store(true, Ordering::Release);
+    scope.wait_finished();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(session) = measurements::Session::start_with_collectors(&root, &[], None) {
+            drop(session);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "flamegraph custody did not release output lock"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn isolated_pipeline_reaps_all_admitted_children_on_every_exit() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     const CASE: &str = "ASB_FLAMEGRAPH_CLEANUP_CASE";
     const FIXTURE: &str = r#"#!/usr/bin/python3
-import os,sys,time
+import os,signal,sys,time
 from pathlib import Path
 case=os.environ['ASB_FLAMEGRAPH_CLEANUP_CASE']
 role=Path(sys.argv[0]).name
@@ -145,6 +376,15 @@ elif role=='flamegraph':
     sys.stdin.buffer.read()
     if case=='render-timeout': time.sleep(60)
     if case=='render-fails': sys.exit(9)
+    if case=='render-descendant':
+        if os.fork()==0:
+            time.sleep(.3); print('<svg xmlns="http://www.w3.org/2000/svg"></svg>',flush=True); os._exit(0)
+        sys.exit(0)
+    if case=='render-guardian-failure':
+        guardian=os.getppid()
+        if os.fork()==0:
+            time.sleep(.3); Path('guardian-signal-sent').touch(); os.kill(guardian,signal.SIGTERM); time.sleep(60); os._exit(0)
+        sys.exit(0)
     print('<svg xmlns="http://www.w3.org/2000/svg"><text>fixture</text></svg>')
 else: raise AssertionError('unrecognized fixture role')
 "#;
@@ -172,6 +412,9 @@ else: raise AssertionError('unrecognized fixture role')
             "render-timeout",
             "status-blocked",
             "success",
+            "render-descendant",
+            "render-guardian-failure",
+            "unvalidated",
             "no-samples",
             "worker-start-fails",
             "cleanup-poll-timeout",
@@ -300,8 +543,13 @@ else: raise AssertionError('unrecognized fixture role')
     session.tool_dir = Some(root.join("tools"));
     let data = root.join("perf.data");
     fs::write(&data, b"synthetic perf fixture").unwrap();
-    if case != "no-samples" {
+    if case == "unvalidated" {
         session.set_artifact(crate::collectors::SharedArtifact::StackSamples, data);
+    } else if case != "no-samples" {
+        session.set_artifact(
+            crate::collectors::SharedArtifact::ValidatedStackSamples,
+            data,
+        );
     }
     for (case_name, file) in [
         ("folded-blocked", "flamegraph.folded"),
@@ -348,7 +596,7 @@ else: raise AssertionError('unrecognized fixture role')
     }
     let (count, error) = match case.as_str() {
         "worker-start-fails" => (0, Some("cannot establish flamegraph cleanup worker")),
-        "no-samples" => (0, None),
+        "no-samples" | "unvalidated" => (0, None),
         "cleanup-poll-timeout" | "cleanup-poll-error" => {
             (1, Some("cannot create flamegraph folded output"))
         }
@@ -362,7 +610,11 @@ else: raise AssertionError('unrecognized fixture role')
             3,
             Some("evidence not published: destination must be a regular file"),
         ),
-        "render-fails" | "render-timeout" | "success" => (3, None),
+        "render-fails"
+        | "render-timeout"
+        | "success"
+        | "render-descendant"
+        | "render-guardian-failure" => (3, None),
         _ => (2, None),
     };
     if let Some(expected) = error {
@@ -375,7 +627,7 @@ else: raise AssertionError('unrecognized fixture role')
                 .unwrap();
         assert_eq!(
             status["status"],
-            if case == "success" {
+            if matches!(case.as_str(), "success" | "render-descendant") {
                 "completed"
             } else {
                 "unavailable"
@@ -383,13 +635,30 @@ else: raise AssertionError('unrecognized fixture role')
         );
     }
     observer.assert_reaped(count);
+    if case == "render-descendant" {
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert!(
+            fs::read_to_string(session.dir.join("flamegraph.svg"))
+                .unwrap()
+                .contains("<svg")
+        );
+    }
+    if case == "render-guardian-failure" {
+        assert!(root.join("guardian-signal-sent").exists());
+        GUARDIAN_FAILURES.with_borrow(|failures| {
+            assert!(failures.contains(&"flamegraph renderer"));
+        });
+    }
     if case == "status-blocked" {
         assert!(
             session.dir.join("flamegraph.json").is_dir(),
             "publication must preserve the obstructing entry"
         );
     }
-    if case == "worker-start-fails" || case == "no-samples" {
+    if matches!(
+        case.as_str(),
+        "worker-start-fails" | "no-samples" | "unvalidated"
+    ) {
         assert!(!root.join("tool-started").exists());
     }
     assert!(

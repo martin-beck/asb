@@ -715,10 +715,15 @@ fn analysis_budget_warning(trace: &Path) -> Option<String> {
     })
 }
 
-fn wait_for_capture_ready(collector: &mut Collector, timeout: Duration) -> Result<(), String> {
+fn wait_for_capture_ready(
+    collector: &mut Collector,
+    timeout: Duration,
+    mut check_peers: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(completion) = collector.producer.poll()? {
+        check_peers()?;
+        if let Some(completion) = collector.producer.startup_poll()? {
             return Err(format!(
                 "capture exited before readiness: {:?}; {}",
                 completion.exit,
@@ -729,7 +734,17 @@ fn wait_for_capture_ready(collector: &mut Collector, timeout: Duration) -> Resul
         // the final capture, rather than taking a blocking reader thread.
         let notification = collector.captures[0].startup_diagnostic(1)?;
         match notification.as_bytes().first() {
-            Some(0) => return Ok(()),
+            Some(0) => {
+                check_peers()?;
+                if let Some(completion) = collector.producer.startup_poll()? {
+                    return Err(format!(
+                        "capture exited at readiness: {:?}; {}",
+                        completion.exit,
+                        completion.error.unwrap_or_default()
+                    ));
+                }
+                return Ok(());
+            }
             Some(byte) => return Err(format!("unexpected readiness notification {byte}")),
             None => (),
         }
@@ -846,11 +861,13 @@ impl measurements::Session {
         ) {
             Ok(mut collector) => {
                 if let Err(error) =
-                    wait_for_capture_ready(&mut collector, DENSE_CAPTURE_READY_TIMEOUT)
+                    wait_for_capture_ready(&mut collector, DENSE_CAPTURE_READY_TIMEOUT, || {
+                        self.check_startup_collector_health()
+                    })
                 {
-                    return Err(collector.startup_failure(
+                    return Err(self.collector_startup_failure(
+                        collector,
                         format!("Perfetto did not report that tracing is ready: {error}"),
-                        self._directory_owner.clone(),
                     ));
                 }
                 self.collectors.push(collector);
@@ -1349,13 +1366,117 @@ fn processor_query(
     trace: &Path,
     query: &str,
 ) -> std::io::Result<std::process::Output> {
-    retry_executable_busy(|| {
-        Command::new(processor)
-            .arg("query")
-            .arg(trace)
-            .arg(query)
-            .output()
-    })
+    processor_query_with_timeout(processor, trace, query, Duration::from_secs(120))
+}
+
+fn processor_query_with_timeout(
+    processor: &Path,
+    trace: &Path,
+    query: &str,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::DirBuilderExt;
+        let output = std::env::temp_dir().join(format!(
+            "asb-perfetto-query-{}",
+            crate::tools::runtime::unique_id()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&output)?;
+        let result = (|| {
+            let mut captures = [
+                crate::evidence::Capture::create(&output.join("stdout"))
+                    .map_err(std::io::Error::other)?,
+                crate::evidence::Capture::create(&output.join("stderr"))
+                    .map_err(std::io::Error::other)?,
+            ];
+            let mut launch = crate::launch::ProcessLaunch::new(processor);
+            launch.arg("query").arg(trace).arg(query);
+            let (mut command, route) =
+                measurements::producer_command(&mut launch).map_err(std::io::Error::other)?;
+            let mut producer = measurements::Producer::spawn_with_busy_exec_retry(
+                &mut command,
+                route,
+                measurements::ProducerPolicy {
+                    stream_bytes: 16 * 1024 * 1024,
+                    graceful: None,
+                },
+                [
+                    captures[0].writer().map_err(std::io::Error::other)?,
+                    captures[1].writer().map_err(std::io::Error::other)?,
+                ],
+            )
+            .map_err(std::io::Error::other)?;
+            let deadline = Instant::now() + timeout;
+            let owner = measurements::current_startup_owner();
+            let completion = loop {
+                if let Some(completion) = producer
+                    .poll_with_owner(owner.clone())
+                    .map_err(std::io::Error::other)?
+                {
+                    break completion;
+                }
+                if Instant::now() >= deadline {
+                    let completion = producer.stop_before_with_owner(
+                        Instant::now() + producer.stop_budget(),
+                        owner.clone(),
+                    );
+                    if completion.guardian_cleanup_confirmed != Some(true) {
+                        measurements::record_current_custody_failure(
+                            "perfetto processor cleanup unconfirmed".into(),
+                        );
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "perfetto processor query timed out",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            if completion.guardian_cleanup_confirmed != Some(true) {
+                measurements::record_current_custody_failure(
+                    "perfetto processor cleanup unconfirmed".into(),
+                );
+            }
+            if completion.guardian_cleanup_confirmed != Some(true) || !completion.capture_complete {
+                return Err(std::io::Error::other(
+                    "perfetto processor capture or cleanup unconfirmed",
+                ));
+            }
+            for capture in &mut captures {
+                capture.freeze().map_err(std::io::Error::other)?;
+            }
+            let read = |capture: &crate::evidence::Capture| -> std::io::Result<Vec<u8>> {
+                let mut reader = capture.reader().map_err(std::io::Error::other)?;
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            };
+            let result = std::process::Output {
+                status: completion
+                    .exit
+                    .ok_or_else(|| std::io::Error::other("perfetto processor exit unavailable"))?,
+                stdout: read(&captures[0])?,
+                stderr: read(&captures[1])?,
+            };
+            for capture in &captures {
+                capture.consume().map_err(std::io::Error::other)?;
+            }
+            Ok(result)
+        })();
+        if result.is_ok() {
+            let _ = std::fs::remove_dir(&output);
+        }
+        result
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (processor, trace, query, timeout);
+        Err(std::io::Error::other(
+            "bounded perfetto processor supervision requires Linux",
+        ))
+    }
 }
 
 fn verify_trace_marker_capture(
@@ -1468,7 +1589,7 @@ fn scheduler_scope_query(pid: u32, trace_id: &str) -> String {
         .unwrap_or(0);
     let marker_id = trace_id.replace('\'', "''");
     format!(
-        "{scope}, scoped_threads AS (SELECT tid,start_ts,end_ts FROM thread WHERE upid IN tree), observed AS (SELECT e.*, th.upid, EXTRACT_ARG(e.arg_set_id,'prev_pid') AS prev_tid, EXTRACT_ARG(e.arg_set_id,'next_pid') AS next_tid, EXTRACT_ARG(e.arg_set_id,'pid') AS target_tid FROM ftrace_event e LEFT JOIN thread th ON e.utid=th.utid CROSS JOIN bounds WHERE e.ts >= bounds.start_ts AND e.ts < bounds.end_ts ), attached AS (SELECT e.*, EXISTS(SELECT 1 FROM scoped_threads t WHERE t.tid IN (e.prev_tid,e.next_tid,e.target_tid) AND (t.start_ts IS NULL OR t.start_ts<=e.ts) AND (t.end_ts IS NULL OR t.end_ts>=e.ts) AND (SELECT COUNT(*) FROM thread generation WHERE generation.tid=t.tid AND (generation.start_ts IS NULL OR generation.start_ts<=e.ts) AND (generation.end_ts IS NULL OR generation.end_ts>=e.ts))=1) AS endpoint_in_tree FROM observed e) SELECT COUNT(*) FROM attached WHERE CASE WHEN name='print' THEN NOT (COALESCE(upid IN (SELECT owner.upid FROM process owner WHERE owner.pid={marker_owner} AND (owner.start_ts IS NULL OR owner.start_ts<=attached.ts) AND (owner.end_ts IS NULL OR owner.end_ts>=attached.ts) AND (SELECT COUNT(*) FROM process generation WHERE generation.pid=owner.pid AND (generation.start_ts IS NULL OR generation.start_ts<=attached.ts) AND (generation.end_ts IS NULL OR generation.end_ts>=attached.ts))=1),0) AND (EXTRACT_ARG(arg_set_id,'buf') IN (CHAR(10),'E','E'||CHAR(10)) OR (SUBSTR(EXTRACT_ARG(arg_set_id,'buf'),1,2) IN ('S|','F|','I|','B|') AND INSTR(EXTRACT_ARG(arg_set_id,'buf'),'.{marker_id}')>0))) WHEN name='sched_switch' THEN NOT endpoint_in_tree WHEN name IN ('sched_waking','sched_wakeup_new') THEN NOT (COALESCE(upid IN tree,0) OR endpoint_in_tree) ELSE NOT COALESCE(upid IN tree,0) END HAVING {VALID_SCOPE} AND (SELECT COUNT(*) FROM attached WHERE name='sched_switch')>0"
+        "{scope}, scoped_threads AS (SELECT tid,start_ts,end_ts FROM thread WHERE upid IN tree), observed AS (SELECT e.*, th.upid, EXTRACT_ARG(e.arg_set_id,'prev_pid') AS prev_tid, EXTRACT_ARG(e.arg_set_id,'next_pid') AS next_tid, EXTRACT_ARG(e.arg_set_id,'pid') AS target_tid FROM ftrace_event e LEFT JOIN thread th ON e.utid=th.utid CROSS JOIN bounds WHERE e.ts >= bounds.start_ts AND e.ts < bounds.end_ts ), attached AS (SELECT e.*, EXISTS(SELECT 1 FROM scoped_threads t WHERE t.tid IN (e.prev_tid,e.next_tid,e.target_tid) AND (t.start_ts IS NULL OR t.start_ts<=e.ts) AND (t.end_ts IS NULL OR t.end_ts>=e.ts) AND (SELECT COUNT(*) FROM thread generation WHERE generation.tid=t.tid AND (generation.start_ts IS NULL OR generation.start_ts<=e.ts) AND (generation.end_ts IS NULL OR generation.end_ts>=e.ts))=1) AS endpoint_in_tree FROM observed e) SELECT count FROM (SELECT COUNT(*) AS count FROM attached WHERE CASE WHEN name='print' THEN NOT (COALESCE(upid IN (SELECT owner.upid FROM process owner WHERE owner.pid={marker_owner} AND (owner.start_ts IS NULL OR owner.start_ts<=attached.ts) AND (owner.end_ts IS NULL OR owner.end_ts>=attached.ts) AND (SELECT COUNT(*) FROM process generation WHERE generation.pid=owner.pid AND (generation.start_ts IS NULL OR generation.start_ts<=attached.ts) AND (generation.end_ts IS NULL OR generation.end_ts>=attached.ts))=1),0) AND (EXTRACT_ARG(arg_set_id,'buf') IN (CHAR(10),'E','E'||CHAR(10)) OR (SUBSTR(EXTRACT_ARG(arg_set_id,'buf'),1,2) IN ('S|','F|','I|','B|') AND INSTR(EXTRACT_ARG(arg_set_id,'buf'),'.{marker_id}')>0))) WHEN name='sched_switch' THEN NOT endpoint_in_tree WHEN name IN ('sched_waking','sched_wakeup_new') THEN NOT (COALESCE(upid IN tree,0) OR endpoint_in_tree) ELSE NOT COALESCE(upid IN tree,0) END) WHERE {VALID_SCOPE} AND (SELECT COUNT(*) FROM attached WHERE name='sched_switch')>0"
     )
 }
 
@@ -1499,16 +1620,20 @@ pub(crate) fn perfetto_metric_queries(pid: Option<u32>, trace_id: &str) -> Vec<(
         (
             "perfetto.scheduler_events".into(),
             format!(
-                "{scope} SELECT COUNT(*) FROM sched s JOIN thread th ON s.utid=th.utid CROSS JOIN bounds WHERE th.upid IN tree AND s.ts >= bounds.start_ts AND s.ts < bounds.end_ts HAVING {VALID_SCOPE}"
+                "{scope} SELECT count FROM (SELECT COUNT(*) AS count FROM sched s JOIN thread th ON s.utid=th.utid CROSS JOIN bounds WHERE th.upid IN tree AND s.ts >= bounds.start_ts AND s.ts < bounds.end_ts) WHERE {VALID_SCOPE}"
             ),
         ),
         (
             "perfetto.processes".into(),
-            format!("{scope} SELECT COUNT(*) FROM process WHERE upid IN tree HAVING {VALID_SCOPE}"),
+            format!(
+                "{scope} SELECT count FROM (SELECT COUNT(*) AS count FROM process WHERE upid IN tree) WHERE {VALID_SCOPE}"
+            ),
         ),
         (
             "perfetto.threads".into(),
-            format!("{scope} SELECT COUNT(*) FROM thread WHERE upid IN tree HAVING {VALID_SCOPE}"),
+            format!(
+                "{scope} SELECT count FROM (SELECT COUNT(*) AS count FROM thread WHERE upid IN tree) WHERE {VALID_SCOPE}"
+            ),
         ),
     ]
 }
@@ -2325,6 +2450,167 @@ print(json.dumps(c.execute(sys.argv[1]).fetchall()))
                 .success(),
             "failed collector was not reaped"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn perfetto_early_capture_failure_stops_execution_peer_before_cleanup() {
+        use crate::collectors::CollectorAdapter;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ExecutionPeer;
+        impl CollectorAdapter for ExecutionPeer {
+            fn id(&self) -> &'static str {
+                "perfetto-execution-peer"
+            }
+            fn stop_at_execution_end(&self) -> bool {
+                true
+            }
+            fn producer_policy(&self, _: &str) -> measurements::ProducerPolicy {
+                measurements::ProducerPolicy {
+                    stream_bytes: 4096,
+                    graceful: Some(Duration::from_secs(2)),
+                }
+            }
+        }
+        static PEER: ExecutionPeer = ExecutionPeer;
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-perfetto-early-")
+            .unwrap();
+        let bin = root.join("tools/perfetto/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let marker = root.join("trace_marker");
+        fs::write(&marker, "").unwrap();
+        let executable = bin.join("tracebox");
+        fs::write(&executable, "#!/bin/sh\nprintf '\\000'\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut session = measurements::Session::start_with_collectors(
+            &root.join("run"),
+            &[],
+            Some(&root.join("tools")),
+        )
+        .unwrap();
+        session.set_test_adapters(vec![&PEER, &ADAPTER]);
+        let captures = [
+            crate::evidence::Capture::create(&session.dir.join("peer.stdout")).unwrap(),
+            crate::evidence::Capture::create(&session.dir.join("peer.stderr")).unwrap(),
+        ];
+        let peer = Collector::fixture("peer", &PEER, captures);
+        let handle = peer.producer.stop_request_handle().unwrap();
+        session.collectors.push(peer);
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        crate::measurements::inject_early_capture_failure(reached.clone(), release.clone());
+        let observer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !(reached.load(Ordering::Acquire) && handle.load(Ordering::Acquire))
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let stopped = reached.load(Ordering::Acquire) && handle.load(Ordering::Acquire);
+            release.store(true, Ordering::Release);
+            stopped
+        });
+        let error = session
+            .start_perfetto_with_marker(&marker, None, 1)
+            .unwrap_err();
+        assert!(error.contains("cleanup remains pending"), "{error}");
+        assert!(observer.join().unwrap());
+        let _ = session.finish_standalone();
+        scope.wait_finished();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn perfetto_readiness_detects_blocked_peer_capture_failure() {
+        use crate::collectors::CollectorAdapter;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ExecutionPeer;
+        impl CollectorAdapter for ExecutionPeer {
+            fn id(&self) -> &'static str {
+                "failing-execution-peer"
+            }
+            fn stop_at_execution_end(&self) -> bool {
+                true
+            }
+            fn must_run_during_execution(&self, _: &str) -> bool {
+                true
+            }
+            fn producer_policy(&self, _: &str) -> measurements::ProducerPolicy {
+                measurements::ProducerPolicy {
+                    stream_bytes: 4096,
+                    graceful: Some(Duration::from_secs(2)),
+                }
+            }
+        }
+        static PEER: ExecutionPeer = ExecutionPeer;
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-perfetto-peer-")
+            .unwrap();
+        let bin = root.join("tools/perfetto/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let marker = root.join("trace_marker");
+        fs::write(&marker, "").unwrap();
+        let executable = bin.join("tracebox");
+        fs::write(&executable, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut session = measurements::Session::start_with_collectors(
+            &root.join("run"),
+            &[],
+            Some(&root.join("tools")),
+        )
+        .unwrap();
+        session.set_test_adapters(vec![&PEER, &ADAPTER]);
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        crate::measurements::inject_early_capture_failure(reached.clone(), release.clone());
+        let captures = [
+            crate::evidence::Capture::create(&session.dir.join("peer.stdout")).unwrap(),
+            crate::evidence::Capture::create(&session.dir.join("peer.stderr")).unwrap(),
+        ];
+        let mut launch = crate::launch::ProcessLaunch::new("python3");
+        launch
+            .arg("-I")
+            .arg("-S")
+            .arg("-u")
+            .arg("-c")
+            .arg("print('ready',flush=True); import time; time.sleep(30)");
+        let (command, route) = measurements::producer_command(&mut launch).unwrap();
+        let peer = Collector::spawn("peer", &PEER, command, route, captures).unwrap();
+        let handle = peer.producer.stop_request_handle().unwrap();
+        session.collectors.push(peer);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !reached.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(reached.load(Ordering::Acquire));
+        let observer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !handle.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let stopped = handle.load(Ordering::Acquire);
+            release.store(true, Ordering::Release);
+            stopped
+        });
+        let started = Instant::now();
+        let error = session
+            .start_perfetto_with_marker(&marker, None, 1)
+            .unwrap_err();
+        assert!(
+            error.contains("peer collector failed during startup"),
+            "{error}"
+        );
+        assert!(observer.join().unwrap());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let _ = session.finish_standalone();
+        scope.wait_finished();
         fs::remove_dir_all(root).unwrap();
     }
 
