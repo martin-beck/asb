@@ -309,6 +309,10 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
 }
 
 pub(super) fn entry(args: Vec<OsString>) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "__clog-probe-target" {
+        return ExitCode::SUCCESS;
+    }
     match parse(args) {
         Ok(Request::Help) => {
             print!("{HELP}");
@@ -1130,7 +1134,10 @@ fn probe_one(
         crate::interruption::check().map_err(|error| error.to_string())?;
         session.event(LifecycleEvent::RunStarted)?;
         let executable = crate::process_gate::executable().map_err(|error| error.to_string())?;
-        let launch = crate::launch::ProcessLaunch::new(&executable);
+        // Use an internal no-op as the target after controlled interruption.
+        let target_executable = std::env::current_exe().map_err(|error| error.to_string())?;
+        let mut launch = crate::launch::ProcessLaunch::new(target_executable);
+        launch.arg("__clog-probe-target");
         let (mut command, route) = launch.native(Some(&executable));
         command.env_remove(crate::process_gate::APPARMOR_PROFILE_REQUEST);
         adapter.standalone_prepare_launch(&mut command, options)?;
@@ -1162,6 +1169,7 @@ fn probe_one(
         crate::interruption::check().map_err(|error| error.to_string())?;
         session.event(LifecycleEvent::AgentExecuteBegin)?;
         crate::interruption::check().map_err(|error| error.to_string())?;
+        settle_probe_target(&mut session, gate, pid)?;
         Ok(())
     })();
     let mut errors = Vec::new();
@@ -1171,20 +1179,13 @@ fn probe_one(
     if crate::interruption::requested() {
         errors.push("attachment probe interrupted".into());
     }
-    if errors.is_empty()
-        && let Err(error) = session.check_collector_health()
-    {
-        errors.push(error);
-    }
-    // On a successful attachment, leave probes active until the owned stopped
-    // principal exits so collectors can witness its actual kernel identity.
     if !errors.is_empty() {
         session.request_standalone_stop();
-    }
-    if let Some(gate) = &mut gate
-        && let Err(error) = gate.stop()
-    {
-        errors.push(format!("probe process cleanup unconfirmed: {error}"));
+        if let Some(gate) = &mut gate
+            && let Err(error) = gate.stop()
+        {
+            errors.push(format!("probe process cleanup unconfirmed: {error}"));
+        }
     }
     session.request_standalone_stop();
     let terminal = if errors.is_empty() {
@@ -1212,6 +1213,60 @@ fn probe_one(
     } else {
         Err(errors.join("; "))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn settle_probe_target(
+    session: &mut crate::measurements::Session,
+    gate: &mut crate::process_gate::ManagedGate,
+    pid: u32,
+) -> Result<(), String> {
+    use crate::process_termination::ProcessTermination;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    session.check_collector_health_deferred(&mut || {})?;
+    crate::interruption::check().map_err(|error| error.to_string())?;
+    gate.interrupt_principal(deadline)
+        .map_err(|error| format!("cannot interrupt probe principal: {error}"))?;
+    if !gate
+        .resume_measured_principal_when(pid, || !crate::interruption::requested())
+        .map_err(|error| format!("cannot resume probe principal: {error}"))?
+    {
+        return Err("attachment probe interrupted before principal resume".into());
+    }
+    let status = loop {
+        crate::interruption::check().map_err(|error| error.to_string())?;
+        session.check_collector_health_deferred(&mut || {})?;
+        match gate.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => return Err(format!("probe guardian observation failed: {error}")),
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("probe principal cleanup timed out".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    crate::interruption::check().map_err(|error| error.to_string())?;
+    session.check_collector_health_deferred(&mut || {})?;
+    if !gate.quiescence_confirmed() || gate.guardian_failed() {
+        return Err("probe guardian did not complete successfully".into());
+    }
+    if !gate.interruption_acknowledged() {
+        return Err("probe principal interruption was not acknowledged".into());
+    }
+    let termination = gate
+        .refresh_principal_exit()
+        .map_err(|error| format!("cannot inspect probe principal exit: {error}"))?;
+    if !matches!(
+        termination,
+        Some(ProcessTermination::Code(0) | ProcessTermination::Signal(libc::SIGINT))
+    ) || gate_termination_error(false, false, status.code(), termination).is_some()
+    {
+        return Err(format!(
+            "unexpected probe principal termination: {termination:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn apply_setup(options: &CheckOptions, report: &CheckReport) -> Result<(), String> {
@@ -3973,6 +4028,90 @@ mod tests {
         gate.stop().unwrap();
         drop(gate);
         session.finish_standalone().unwrap();
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_controlled_principal_settles_without_guardian_failure() {
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-probe-control-")
+                .unwrap();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("clog");
+        let mut launch = crate::launch::ProcessLaunch::new(&binary);
+        launch.arg("__clog-probe-target");
+        let (mut command, route) = launch.native(Some(&binary));
+        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        let pid = gate.start_measured_principal().unwrap();
+        let mut session = crate::measurements::Session::start_with_collectors(
+            &output.join("measurements"),
+            &[],
+            None,
+        )
+        .unwrap();
+        settle_probe_target(&mut session, &mut gate, pid).unwrap();
+        assert!(gate.quiescence_confirmed());
+        assert!(gate.interruption_acknowledged());
+        assert!(!gate.guardian_failed());
+        session.finish_standalone().unwrap();
+        drop(gate);
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_controlled_principal_rejects_collector_failure_before_resume() {
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-probe-failed-")
+                .unwrap();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("clog");
+        let mut launch = crate::launch::ProcessLaunch::new(&binary);
+        launch.arg("__clog-probe-target");
+        let (mut command, route) = launch.native(Some(&binary));
+        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+            route.validate_gate(&mut command).unwrap(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+        let pid = gate.start_measured_principal().unwrap();
+        let mut session = crate::measurements::Session::start_with_collectors(
+            &output.join("measurements"),
+            &[],
+            None,
+        )
+        .unwrap();
+        session.test_health_failure = true;
+        assert!(
+            settle_probe_target(&mut session, &mut gate, pid)
+                .unwrap_err()
+                .contains("fixture collector health failure")
+        );
+        assert!(!gate.interruption_acknowledged());
+        gate.stop().unwrap();
+        session.finish_standalone().unwrap();
+        drop(gate);
         scope.wait_finished();
         fs::remove_dir_all(output).unwrap();
     }
