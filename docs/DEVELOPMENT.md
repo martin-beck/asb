@@ -1,5 +1,21 @@
 # Development
 
+Optional supervisor turn observations use an anonymous project-filesystem
+spool, bounded to 2 GiB and preallocated before use. Filesystems without
+anonymous temporary files or preallocation leave this optional observation
+unavailable; replay and the original captures remain available. The private
+descriptor is read twice and each complete pass must have the same size and
+SHA-256 digest before summaries are published. The disk spool is not sealed;
+matching passes detect changes between those reads but do not authenticate the
+content or prove that it was immutable. Unconfirmed producer cleanup retains
+the reservation, and disk estimates include the spool for opted-in snapshot
+replays. The first collector may use at most half the remaining spool payload;
+the second may use its half plus unused space. An oversized section becomes
+unavailable in full, rather than silently truncated. Settlement and summary
+deadlines can also make large captures unavailable; the 2 GiB limit is a
+storage ceiling, not a processing guarantee. Temporal associations remain
+noncausal and live-attach coverage is unqualified.
+
 For a native ARM64 SWE-bench recording, an existing local source build can be
 selected explicitly with `ASB_SWEBENCH_RETAINED_SOURCE_RECEIPT` set to the
 absolute path of its `source-image.json`. ASB verifies the pinned task source,
@@ -46,9 +62,10 @@ ASB checks the combined four-stream budget before optional attachment and
 reserves each stream. Exhaustion retains partial capture and makes the
 observer unavailable; it does not silently drop events. Replay disk estimates
 include this budget per attempt when the snapshot and marker opt-ins are set.
-The immutable supervisor handoff remains capped at 16 MiB, so a larger raw
-capture can still have an unavailable temporal summary. Increasing capture
-limits alone does not establish high-volume attribution or completeness.
+The separate disk handoff is capped at 2 GiB and reserves half its remaining
+payload for the second collector. A raw capture can still have an unavailable
+temporal summary if its section exceeds that limit or processing times out.
+Increasing capture limits alone does not establish attribution or completeness.
 
 Snapshot replay accepts an optional controller-supplied synchronous kernel
 marker observer at the actual apply boundary. The marker carries a nonzero

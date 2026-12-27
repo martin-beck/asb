@@ -1330,21 +1330,21 @@ impl SupervisorProjection {
                 capture.freeze()?;
                 let detail = match *name {
                     "apparmor" => collectors::adapters::apparmor::supervisor_marker_observations(
-                        capture.reader()?, target,
+                        std::io::BufReader::with_capacity(256 * 1024, capture.reader()?), target,
                     ),
                     "landlock" => collectors::adapters::landlock::implementation::supervisor_marker_observations(
-                        capture.reader()?, target,
+                        std::io::BufReader::with_capacity(256 * 1024, capture.reader()?), target,
                     ),
                     _ => unreachable!(),
                 };
                 let totals = match *name {
                     "apparmor" => collectors::adapters::apparmor::supervisor_hook_totals(
-                        capture.reader()?,
+                        std::io::BufReader::with_capacity(256 * 1024, capture.reader()?),
                         target,
                     )?,
                     "landlock" => {
                         collectors::adapters::landlock::implementation::supervisor_hook_totals(
-                            capture.reader()?,
+                            std::io::BufReader::with_capacity(256 * 1024, capture.reader()?),
                             target,
                         )?
                     }
@@ -1410,13 +1410,13 @@ impl SupervisorProjection {
                 };
                 let totals = match *name {
                     "apparmor" => collectors::adapters::apparmor::supervisor_mixed_stream(
-                        capture.reader()?,
+                        std::io::BufReader::with_capacity(256 * 1024, capture.reader()?),
                         target,
                         &mut emit,
                     )?,
                     "landlock" => {
                         collectors::adapters::landlock::implementation::supervisor_mixed_stream(
-                            capture.reader()?,
+                            std::io::BufReader::with_capacity(256 * 1024, capture.reader()?),
                             target,
                             &mut emit,
                         )?
@@ -1443,6 +1443,7 @@ impl SupervisorProjection {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn stream_bounded(
         mut self,
         target: ProcessIdentity,
@@ -1451,6 +1452,22 @@ impl SupervisorProjection {
         supervisor_stream::project_bounded(deadline, move || {
             marker_descriptor::sealed_section_stream_until(
                 supervisor_stream::MAX_BYTES,
+                deadline,
+                |output| self.timed_stream(target, output),
+            )
+        })?
+    }
+
+    pub(crate) fn disk_stream_bounded(
+        mut self,
+        target: ProcessIdentity,
+        directory: PathBuf,
+        deadline: Instant,
+    ) -> Result<std::fs::File, String> {
+        supervisor_stream::project_bounded(deadline, move || {
+            marker_descriptor::disk_section_stream_until(
+                &directory,
+                supervisor_stream::MAX_DISK_BYTES,
                 deadline,
                 |output| self.timed_stream(target, output),
             )

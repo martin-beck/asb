@@ -121,6 +121,12 @@ pub(crate) fn benchmark(
         .saturating_add(collector_mib)
         .saturating_add(mode_mib)
         .saturating_add(supervisor_capture_mib(mode));
+    #[cfg(target_os = "linux")]
+    let non_workspace_per_attempt = non_workspace_per_attempt.saturating_add(supervisor_spool_mib(
+        mode,
+        std::env::var_os("ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED").as_deref(),
+        std::env::var_os("ASB_EXPERIMENTAL_REPLAY_MARKER").as_deref(),
+    ));
     // A compact configuration retains the official grade, submission and
     // measurement evidence, but releases each successfully settled private
     // task workspace before the next repetition.  Its workspace reservation
@@ -147,6 +153,22 @@ pub(crate) fn benchmark(
         attempts,
         retained_mib,
         transient_mib,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn supervisor_spool_mib(
+    mode: Option<tape::Mode>,
+    isolated: Option<&std::ffi::OsStr>,
+    marker: Option<&std::ffi::OsStr>,
+) -> u64 {
+    if mode == Some(tape::Mode::Replay)
+        && isolated == Some(std::ffi::OsStr::new("1"))
+        && marker == Some(std::ffi::OsStr::new("1"))
+    {
+        (crate::measurements::supervisor_stream::MAX_DISK_BYTES / (1024 * 1024)) as u64
+    } else {
+        0
     }
 }
 
@@ -370,6 +392,26 @@ pub(crate) fn available_mib(_path: &Path) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn optional_supervisor_spool_is_estimated_only_for_opted_in_replay() {
+        use std::ffi::OsStr;
+        let one = Some(OsStr::new("1"));
+        assert_eq!(
+            super::supervisor_spool_mib(Some(crate::tape::Mode::Replay), one, one),
+            2048
+        );
+        assert_eq!(
+            super::supervisor_spool_mib(Some(crate::tape::Mode::Replay), one, None),
+            0
+        );
+        assert_eq!(super::supervisor_spool_mib(None, one, one), 0);
+        assert_eq!(
+            super::supervisor_spool_mib(Some(crate::tape::Mode::Replay), one, one)
+                + super::supervisor_estimate_for(Some(crate::tape::Mode::Replay), true, true, 4096,),
+            6144
+        );
+    }
     use super::*;
 
     #[cfg(target_os = "linux")]

@@ -2510,8 +2510,14 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
         .get("replay_apply_observation")
         .map(render_streamed_apply_observation)
         .unwrap_or_default();
+    let spool = match document.get("spool_consistency").and_then(Value::as_str) {
+        Some("unsealed-two-pass-digest-match") => {
+            "<p>The temporary supervisor spool was not sealed; two complete reads matched by digest and length. This does not establish immutable or authenticated evidence.</p>"
+        }
+        _ => "",
+    };
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{callbacks}{replay}"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{spool}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{callbacks}{replay}"
     ))
 }
 
