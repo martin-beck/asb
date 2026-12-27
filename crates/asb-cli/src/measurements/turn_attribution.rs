@@ -545,6 +545,8 @@ pub(crate) struct SessionCounter {
     boundary: u64,
     ambiguous: u64,
     invalid: u64,
+    incomplete_session_uncertain: u64,
+    incomplete_sessions: bool,
 }
 
 impl SessionCounter {
@@ -553,7 +555,7 @@ impl SessionCounter {
         sessions: &super::turns::SessionTimeline,
     ) -> Result<Self, String> {
         boundaries.validate(Some(boundaries.total_turns))?;
-        let windows = sessions.temporal_windows(boundaries)?;
+        let windows = sessions.observed_temporal_windows(boundaries)?;
         if windows.len() > MAX_WINDOWS {
             return Err("session turn windows exceed the observation bound".into());
         }
@@ -572,6 +574,8 @@ impl SessionCounter {
             boundary: 0,
             ambiguous: 0,
             invalid: 0,
+            incomplete_session_uncertain: 0,
+            incomplete_sessions: sessions.incomplete_sessions(),
         })
     }
 
@@ -586,6 +590,9 @@ impl SessionCounter {
             return;
         };
         match self.windows.classify(Interval { start, end }) {
+            Association::Associated(_) if self.incomplete_sessions => {
+                self.incomplete_session_uncertain += 1
+            }
             Association::Associated(turn) => {
                 *self.counts.entry(turn).or_default() += 1;
                 if let Some(hook) = hook {
@@ -611,10 +618,12 @@ impl SessionCounter {
             "scope":"captured hook intervals; temporal overlap is not causal ownership",
             "quality":"capture and lifecycle completeness are not established; consult collector evidence",
             "window_scope":"unique only among completed observed session windows; missing sessions remain unknown",
+            "incomplete_sessions":self.incomplete_sessions,
             "session_source":self.session_source,
             "observed":self.observed,"by_session_turn":counts,
             "outside_observed_windows":self.outside,"boundary":self.boundary,
             "overlapping_windows":self.ambiguous,"invalid_clock_or_interval":self.invalid,
+            "incomplete_session_uncertain":self.incomplete_session_uncertain,
         })
     }
 }

@@ -2006,11 +2006,25 @@ mod tests {
             state.capture_summary = Some(summary);
         }
         let job = super::super::CORE_ADAPTER
-            .session_temporal_job(&mut session, &boundaries, Some(&sessions), "first")
+            .session_temporal_job(
+                &mut session,
+                &boundaries,
+                Some(&sessions),
+                "first",
+                Some(&crate::measurements::callback_windows::fixture_projection(
+                    10, 40,
+                )),
+            )
             .unwrap()
             .unwrap();
         let output = job().unwrap();
         assert_eq!(output["observed"], 1);
+        assert_eq!(output["callback_candidates"]["observed"], 1);
+        assert_eq!(output["callback_candidates"]["primary_quality"], "partial");
+        assert_eq!(
+            output["callback_candidates"]["delegation_coverage"],
+            "unknown"
+        );
         assert_eq!(
             output["by_session_turn"],
             serde_json::json!([
@@ -2022,7 +2036,7 @@ mod tests {
             .borrow_mut()
             .capture_summary = None;
         let job = super::super::CORE_ADAPTER
-            .session_temporal_job(&mut session, &boundaries, Some(&sessions), "second")
+            .session_temporal_job(&mut session, &boundaries, Some(&sessions), "second", None)
             .unwrap()
             .unwrap();
         assert!(job().is_err());

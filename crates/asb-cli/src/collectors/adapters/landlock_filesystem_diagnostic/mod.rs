@@ -855,6 +855,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         boundaries: &turns::Boundaries,
         sessions: Option<&turns::SessionTimeline>,
         publication: &str,
+        callbacks: Option<&measurements::callback_windows::Projection>,
     ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
         if !session.state::<CoreState>().borrow().enabled {
             return Ok(None);
@@ -871,6 +872,7 @@ impl CollectorAdapter for LandlockCoreCollector {
             .as_ref()
             .ok_or("Landlock raw capture unavailable")?
             .duplicate_stopped()?;
+        let callbacks = callbacks.cloned();
         let attached = state.attached;
         let attach = state.attach;
         let expected = state.capture_summary.clone();
@@ -879,16 +881,21 @@ impl CollectorAdapter for LandlockCoreCollector {
             capture.verify_stopped()?;
             let mut counter =
                 measurements::turn_attribution::SessionCounter::new(&boundaries, &sessions)?;
+            let mut candidates = callbacks.as_ref().map(|projection| {
+                measurements::callback_windows::CandidateCounter::new(projection, &sessions)
+            });
             let mut observed = 0u64;
             let summary = core_protocol::visit_with_losses(
                 std::io::BufReader::new(capture.reader()?),
                 attach,
                 |event| {
-                    counter.observe(
-                        clock.normalize(event.entry_ns),
-                        clock.normalize(event.exit_ns),
-                    );
-                    observed += 1;
+                    let start = clock.normalize(event.entry_ns);
+                    let end = clock.normalize(event.exit_ns);
+                    counter.observe(start, end);
+                    if let Some(candidates) = &mut candidates {
+                        candidates.observe(start, end)?;
+                    }
+                    observed = observed.checked_add(1).ok_or("event count overflow")?;
                     Ok(())
                 },
             )?;
@@ -897,6 +904,10 @@ impl CollectorAdapter for LandlockCoreCollector {
                 return Err("Landlock capture changed during session observation".into());
             }
             let mut document = counter.document("landlock");
+            document["callback_candidates"] = candidates.map_or_else(
+                || serde_json::json!({"schema_version":1,"status":"unavailable"}),
+                |counter| counter.bounded_document(),
+            );
             document["publication"] = serde_json::json!(publication);
             document["capture_quality"] = serde_json::json!({
                 "admission_precedes_execution":attached && !attach,
