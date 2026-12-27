@@ -43,6 +43,8 @@
 #define DRAIN_BUDGET_NS (120ULL * 1000000000ULL)
 #define RING_MIN_BYTES (1U << 20)
 #define RING_PREFERRED_BYTES (1U << 25)
+#define DIAGNOSTIC_HOOKS 39U
+#define UNMATCHED_CAUSES 3U
 
 #if !defined(ASB_BOUNDARY_TEST) && !defined(ASB_FALLBACK_SELECTION_TEST)
 static const char *const lifecycle_programs[] = {
@@ -797,6 +799,34 @@ static int drain_ring(struct ring_buffer *ring, int (*poll_ring)(struct ring_buf
     return result;
   }
 }
+static void unmatched_diagnostics(struct bpf_object *object, uint64_t expected, uint64_t residual) {
+  static const char *const names[UNMATCHED_CAUSES] = {"no_depth", "no_pending", "exit_cleanup"};
+  struct bpf_map *map = bpf_object__find_map_by_name(object, "unmatched_detail");
+  uint64_t counts[UNMATCHED_CAUSES * DIAGNOSTIC_HOOKS], sum = 0;
+  if (!map || bpf_map__key_size(map) != sizeof(uint32_t) ||
+      bpf_map__value_size(map) != sizeof(uint64_t) ||
+      bpf_map__max_entries(map) != UNMATCHED_CAUSES * DIAGNOSTIC_HOOKS) {
+    fprintf(stderr, "landlock-core: unmatched diagnostic snapshot unavailable; aggregate remains authoritative\n");
+    return;
+  }
+  for (uint32_t key = 0; key < UNMATCHED_CAUSES * DIAGNOSTIC_HOOKS; key++) {
+    if (bpf_map_lookup_elem(bpf_map__fd(map), &key, &counts[key]) || UINT64_MAX - sum < counts[key]) {
+      fprintf(stderr, "landlock-core: unmatched diagnostic snapshot unavailable; aggregate remains authoritative\n");
+      return;
+    }
+    sum += counts[key];
+  }
+  if (residual == UINT64_MAX)
+    fprintf(stderr, "landlock-core: unmatched diagnostic snapshot consistency=unconfirmed aggregate=%llu detailed=%llu residual_inflight=unavailable%s\n",
+      (unsigned long long)expected, (unsigned long long)sum, sum == expected ? "" : " detail_mismatch");
+  else
+    fprintf(stderr, "landlock-core: unmatched diagnostic snapshot consistency=unconfirmed aggregate=%llu detailed=%llu residual_inflight=%llu%s\n",
+      (unsigned long long)expected, (unsigned long long)sum, (unsigned long long)residual,
+      sum == expected ? "" : " detail_mismatch");
+  for (uint32_t key = 0; key < UNMATCHED_CAUSES * DIAGNOSTIC_HOOKS; key++)
+    if (counts[key]) fprintf(stderr, "landlock-core: unmatched detail cause=%s hook=%u count=%llu\n",
+      names[key / DIAGNOSTIC_HOOKS], key % DIAGNOSTIC_HOOKS, (unsigned long long)counts[key]);
+}
 static void drain_and_receipt(struct instance *instance, struct final *total, struct reader *reader) {
   uint32_t index = ROOT_SLOT;
   total->drain_outcome = 2;
@@ -830,6 +860,8 @@ static void drain_and_receipt(struct instance *instance, struct final *total, st
   }
   if (!integrity || bpf_map__value_size(integrity) != sizeof(instance->receipt) ||
       bpf_map_lookup_elem(bpf_map__fd(integrity), &index, &instance->receipt)) reader->truncations++;
+  if (instance->receipt.unmatched_entries || inflight_left)
+    unmatched_diagnostics(instance->object, instance->receipt.unmatched_entries, inflight_left);
   if (instance->receipt.lifecycle_gaps || depths_left || admitted_left ||
       (instance->exit_destroy_attempted && instance->exit_destroy_result)) {
     fprintf(stderr, "landlock-core: lifecycle diagnostics causes=0x%llx remaining_depths=%llu remaining_admitted=%llu\n",

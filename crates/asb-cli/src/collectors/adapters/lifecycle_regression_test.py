@@ -4,6 +4,7 @@ This deterministic host fixture is not a BPF-verifier or kernel-ordering test.
 It checks failure behavior and deliberately does not claim generation safety.
 """
 import pathlib
+import re
 import subprocess
 import tempfile
 
@@ -32,6 +33,11 @@ land_fork = body(landlock, "int BPF_PROG(landlock_admit_fork,")
 land_exec = body(landlock, "int BPF_PROG(landlock_admit_exec,")
 land_current = body(landlock, "static __always_inline int admitted_current(")
 land_capability = body(landlock, "static __always_inline int capability_set(")
+land_unmatched = body(landlock, "static __always_inline void unmatched(")
+land_hook_exit = body(landlock, "static __always_inline int exit_hook(")
+land_async_exit = body(landlock, "static __always_inline int exit_async_signal(")
+ambiguous_exec = re.search(r"^#define LIFECYCLE_AMBIGUOUS_EXEC (\d+)$", landlock, re.M)
+assert ambiguous_exec and int(ambiguous_exec.group(1)) == 6
 
 fixture = r"""
 #include <assert.h>
@@ -64,7 +70,7 @@ struct lifecycle_event {
 struct integrity { __u64 lifecycle_gaps, lifecycle_causes[9], unmatched_entries, ring_drops; };
 static int admitted_tasks, root_task, depths, inflight, events, live_attach;
 enum { BPF_NOEXIST = 1, MAX_DEPTH = 8, APPARMOR_HOOK_COUNT = 81, LIFECYCLE_IDENTITY_MISMATCH = 0,
-       LIFECYCLE_FORK_MISSING_START = 1, LIFECYCLE_FORK_MAP_UPDATE = 2, LIFECYCLE_AMBIGUOUS_EXEC = 4,
+       LIFECYCLE_FORK_MISSING_START = 1, LIFECYCLE_FORK_MAP_UPDATE = 2, LIFECYCLE_AMBIGUOUS_EXEC = @AMBIGUOUS_EXEC@,
        LIFECYCLE_FORK_PARENT_MISMATCH = 5, LIFECYCLE_GENERATION_MISMATCH = 7 };
 static struct lifetime app_slot, app_root;
 static struct task_lifetime land_slot;
@@ -76,6 +82,7 @@ static struct integrity integrity;
 static __u64 root_seen, clock_value, drops, gaps, unmatched_entries, live_attach_value;
 static __u32 app_depth[APPARMOR_HOOK_COUNT + 1];
 static int app_pending[APPARMOR_HOOK_COUNT + 1], app_depth_deleted;
+static int land_pending_38, land_depth_38;
 static int slot_tid, deleted, reserve_failure, update_failure, reserved, submitted, discarded, promoted;
 static bool for_landlock;
 static bool identity_available = true, root_available = true;
@@ -85,6 +92,11 @@ static bool identity_available = true, root_available = true;
 static __u64 ticks(struct task_struct *task) { return task->start_boottime; }
 static __u64 task_start_ticks(struct task_struct *task) { return ticks(task); }
 static struct integrity *receipt(void) { return &integrity; }
+enum { UNMATCHED_EXIT_CLEANUP = 2 };
+static void unmatched(__u32 hook, __u32 cause) {
+    assert(hook == 38 && cause == UNMATCHED_EXIT_CLEANUP);
+    integrity.unmatched_entries++;
+}
 static void *bpf_map_lookup_elem(const void *map, const void *key) {
     if (map == &live_attach) return &live_attach_value;
     if (map == &root_task) return for_landlock ? (root_available ? (void *)&land_root : 0) : (void *)&app_root;
@@ -98,6 +110,22 @@ static void *bpf_map_lookup_elem(const void *map, const void *key) {
     return 0;
 }
 static int bpf_map_delete_elem(const void *map, const void *key) {
+    if (map == &inflight && for_landlock) {
+        const struct pending_key *pending = key;
+        if (pending->tid == 9 && pending->start_ticks == 10 && pending->hook_id == 38 &&
+            pending->depth >= 1 && pending->depth <= MAX_DEPTH &&
+            (land_pending_38 & (1 << (pending->depth - 1)))) {
+            land_pending_38 &= ~(1 << (pending->depth - 1));
+            return 0;
+        }
+    }
+    if (map == &depths && for_landlock) {
+        const struct depth_key *depth = key;
+        if (depth->tid == 9 && depth->start_ticks == 10 && depth->hook_id == 38) {
+            land_depth_38 = 0;
+            return 0;
+        }
+    }
     if (map == &inflight && !for_landlock) {
         const struct app_pending_key *pending = key;
         int bit = 1 << (pending->depth - 1);
@@ -206,8 +234,10 @@ int main(void) {
     landlock_exit(&old);
     assert(integrity.lifecycle_gaps == 1 && integrity.lifecycle_causes[LIFECYCLE_IDENTITY_MISMATCH] == 1 && deleted == 0);
     assert(slot_tid == 9 && land_slot.start_ticks == 11);
+    land_pending_38 = 1 | (1 << (MAX_DEPTH - 1)); land_depth_38 = MAX_DEPTH;
     land_slot.start_ticks = 10; landlock_exit(&old);
     assert(integrity.lifecycle_gaps == 1 && deleted == 1 && slot_tid == 0);
+    assert(!land_pending_38 && !land_depth_38 && integrity.unmatched_entries == 2);
     assert(land_record.kind == 2 && land_record.child_tid == 9 &&
            land_record.child_start_boottime_ns == 10 && submitted == 1);
     reserved = submitted = discarded = 0; clock_value = 0;
@@ -235,7 +265,7 @@ int main(void) {
            land_record.parent_start_boottime_ns == 10 && land_record.child_start_boottime_ns == 20);
     __u64 before_exec_gaps = integrity.lifecycle_gaps;
     assert(landlock_exec(&old, 11) == 0 && integrity.lifecycle_gaps == before_exec_gaps + 1 &&
-           integrity.lifecycle_causes[LIFECYCLE_AMBIGUOUS_EXEC] == 1 && slot_tid == 11);
+           integrity.lifecycle_causes[6] == 1 && integrity.lifecycle_causes[4] == 0 && slot_tid == 11);
     reserved = submitted = discarded = 0; slot_tid = 9; land_slot = (struct task_lifetime){.tgid = 9, .start_ticks = 10};
     reserve_failure = 1;
     assert(landlock_fork(&old, &child) == 0 && slot_tid == 11 && integrity.ring_drops == 1 && !submitted);
@@ -263,13 +293,91 @@ int main(void) {
     assert(!landlock_current(&observed) && integrity.lifecycle_gaps == 4 && !deleted);
     return 0;
 }
-""".replace("@LAND_CURRENT@", land_current).replace("@LAND_FORK@", land_fork).replace("@LAND_EXEC@", land_exec).replace("@APP_FORK@", fork).replace("@APP_EXIT@", app_exit).replace("@APP_SETTLE@", app_settle).replace("@APP_PREPARE@", app_prepare).replace("@LAND_EXIT@", land_exit)
+""".replace("@AMBIGUOUS_EXEC@", ambiguous_exec.group(1)).replace("@LAND_CURRENT@", land_current).replace("@LAND_FORK@", land_fork).replace("@LAND_EXEC@", land_exec).replace("@APP_FORK@", fork).replace("@APP_EXIT@", app_exit).replace("@APP_SETTLE@", app_settle).replace("@APP_PREPARE@", app_prepare).replace("@LAND_EXIT@", land_exit)
 
 with tempfile.TemporaryDirectory(prefix="asb-bpf-lifecycle-") as temporary:
     source = pathlib.Path(temporary) / "fixture.c"
     executable = pathlib.Path(temporary) / "fixture"
     source.write_text(fixture)
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", str(source), "-o", str(executable)], check=True)
+    subprocess.run([str(executable)], check=True)
+
+unmatched_fixture = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint64_t __u64;
+typedef uint32_t __u32;
+typedef uint16_t __u16;
+typedef int16_t __s16;
+typedef uint8_t __u8;
+enum { DIAGNOSTIC_HOOKS = 39, UNMATCHED_CAUSES = 3, UNMATCHED_NO_DEPTH = 0,
+       UNMATCHED_NO_PENDING = 1, UNMATCHED_EXIT_CLEANUP = 2, BPF_ANY = 0,
+       LIFECYCLE_GENERATION_MISMATCH = 7, LIFECYCLE_OWNER_RACE = 8 };
+struct task_struct { __u64 start_boottime; };
+struct task_lifetime { __u32 tgid; __u64 start_ticks; };
+struct depth_key { __u32 tid; __u64 start_ticks; __u16 hook_id; };
+struct pending_key { __u32 tid; __u64 start_ticks; __u16 hook_id; __u8 depth; };
+struct pending { __u64 delivery_start_boottime_ns, owner_file_key, owner_sequence;
+    __u32 pid, tid; __u64 actor_start_ticks, actor_start_boottime_ns, actor_process_start_boottime_ns;
+    __u64 entry_ns; __u16 operation, flags; __u64 values[4]; };
+struct file_owner { int lock; __u32 active; __u64 sequence; };
+struct event { __u16 hook_id; __s16 outcome; __u32 pid, tid, pad; __u64 start_ticks, start_boottime_ns;
+    __u64 process_start_boottime_ns, entry_ns, exit_ns; __u16 operation, flags; __u32 reserved; __u64 values[4]; };
+struct integrity { __u64 unmatched_entries, ring_drops; };
+static struct integrity stats;
+static int unmatched_detail, live_attach, depths, inflight, file_owners, events;
+static __u64 detail[DIAGNOSTIC_HOOKS * UNMATCHED_CAUSES], live;
+static __u8 depth;
+static bool have_depth, have_detail = true, have_stats = true;
+static struct task_struct task = { .start_boottime = 1 };
+#define BPF_CORE_READ(task, field) ((task)->field)
+static struct integrity *receipt(void) { return have_stats ? &stats : 0; }
+static void *bpf_map_lookup_elem(void *map, const void *key) {
+    if (map == &unmatched_detail) return have_detail ? &detail[*(__u32 *)key] : 0;
+    if (map == &live_attach) return &live;
+    if (map == &depths) return have_depth ? &depth : 0;
+    if (map == &inflight || map == &file_owners) return 0;
+    assert(0); return 0;
+}
+static int bpf_map_delete_elem(void *map, const void *key) { (void)map; (void)key; return 0; }
+static int bpf_map_update_elem(void *map, const void *key, const void *value, int flags) {
+    (void)map; (void)key; (void)value; (void)flags; return 0;
+}
+static int admitted_current(struct task_lifetime *identity) { identity->tgid = 1; identity->start_ticks = 2; return 1; }
+static int current_identity(struct task_lifetime *identity) { return admitted_current(identity); }
+static __u64 bpf_get_current_pid_tgid(void) { return ((__u64)1 << 32) | 3; }
+static void *bpf_get_current_task_btf(void) { return &task; }
+static void lifecycle_failure(__u32 cause) { (void)cause; assert(0); }
+static void bpf_spin_lock(int *lock) { (void)lock; }
+static void bpf_spin_unlock(int *lock) { (void)lock; }
+static void *bpf_ringbuf_reserve(void *map, unsigned long size, int flags) { (void)map; (void)size; (void)flags; assert(0); return 0; }
+static void bpf_ringbuf_submit(void *record, int flags) { (void)record; (void)flags; assert(0); }
+static __u64 bpf_ktime_get_ns(void) { return 1; }
+static void unmatched(__u32 hook, __u32 cause) { @UNMATCHED@ }
+static int exit_hook(__u16 hook_id, __s16 outcome) { @EXIT_HOOK@ }
+static int exit_async_signal(__s16 outcome) { @ASYNC_EXIT@ }
+int main(void) {
+    assert(exit_hook(1, 0) == 0 && stats.unmatched_entries == 1 && detail[1] == 1);
+    live = 1; assert(exit_hook(1, 0) == 0 && stats.unmatched_entries == 1 && detail[1] == 1);
+    have_depth = true; depth = 1;
+    assert(exit_hook(7, 0) == 0 && stats.unmatched_entries == 2 && detail[DIAGNOSTIC_HOOKS + 7] == 1);
+    assert(exit_async_signal(0) == 0 && stats.unmatched_entries == 3 && detail[DIAGNOSTIC_HOOKS + 22] == 1);
+    have_detail = false; unmatched(38, UNMATCHED_EXIT_CLEANUP);
+    assert(stats.unmatched_entries == 4 && detail[2 * DIAGNOSTIC_HOOKS + 38] == 0);
+    have_detail = true; have_stats = false; unmatched(38, UNMATCHED_EXIT_CLEANUP);
+    assert(stats.unmatched_entries == 4 && detail[2 * DIAGNOSTIC_HOOKS + 38] == 1);
+    unmatched(DIAGNOSTIC_HOOKS, UNMATCHED_EXIT_CLEANUP);
+    assert(stats.unmatched_entries == 4);
+    return 0;
+}
+""".replace("@UNMATCHED@", land_unmatched).replace("@EXIT_HOOK@", land_hook_exit).replace("@ASYNC_EXIT@", land_async_exit)
+
+with tempfile.TemporaryDirectory(prefix="asb-bpf-unmatched-") as temporary:
+    source = pathlib.Path(temporary) / "fixture.c"
+    executable = pathlib.Path(temporary) / "fixture"
+    source.write_text(unmatched_fixture)
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True)
 
 capability_fixture = r"""

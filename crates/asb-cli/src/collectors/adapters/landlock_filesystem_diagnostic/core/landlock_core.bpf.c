@@ -14,6 +14,11 @@ struct fown_struct___asb { struct file *file; } __attribute__((preserve_access_i
 struct ns_common___asb { unsigned int ns_type; } __attribute__((preserve_access_index));
 
 #define MAX_DEPTH 8
+#define DIAGNOSTIC_HOOKS 39
+#define UNMATCHED_NO_DEPTH 0
+#define UNMATCHED_NO_PENDING 1
+#define UNMATCHED_EXIT_CLEANUP 2
+#define UNMATCHED_CAUSES 3
 #define ROOT_SLOT 0
 #define OPERATION_NONE 0
 #define OPERATION_CAPABILITY 1
@@ -157,6 +162,7 @@ struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 32768); __type(key
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 65536); __type(key, struct pending_key); __type(value, struct pending); } inflight SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u64); __type(value, struct file_owner); } file_owners SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct integrity); } integrity SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, DIAGNOSTIC_HOOKS * UNMATCHED_CAUSES); __type(key, __u32); __type(value, __u64); } unmatched_detail SEC(".maps");
 
 SEC("syscall")
 int landlock_boundary_marker(struct boundary_control *ctx)
@@ -174,6 +180,16 @@ static __always_inline struct integrity *receipt(void)
 {
     __u32 index = ROOT_SLOT;
     return bpf_map_lookup_elem(&integrity, &index);
+}
+
+static __always_inline void unmatched(__u32 hook, __u32 cause)
+{
+    struct integrity *stats = receipt();
+    if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+    if (hook >= DIAGNOSTIC_HOOKS || cause >= UNMATCHED_CAUSES) return;
+    __u32 index = cause * DIAGNOSTIC_HOOKS + hook;
+    __u64 *count = bpf_map_lookup_elem(&unmatched_detail, &index);
+    if (count) __sync_fetch_and_add(count, 1);
 }
 
 static __always_inline void lifecycle_failure(__u32 cause)
@@ -339,10 +355,9 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
     depth_key.hook_id = hook_id;
     depth = bpf_map_lookup_elem(&depths, &depth_key);
     if (!depth || !*depth) {
-        struct integrity *stats = receipt();
         __u32 zero = 0;
         __u64 *live = bpf_map_lookup_elem(&live_attach, &zero);
-        if (stats && (!live || !*live)) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+        if (!live || !*live) unmatched(hook_id, UNMATCHED_NO_DEPTH);
         return 0;
     }
     key.tid = depth_key.tid;
@@ -351,8 +366,7 @@ static __always_inline int exit_hook(__u16 hook_id, __s16 outcome)
     key.depth = *depth;
     pending = bpf_map_lookup_elem(&inflight, &key);
     if (!pending) {
-        struct integrity *stats = receipt();
-        if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+        unmatched(hook_id, UNMATCHED_NO_PENDING);
     } else if (pending->delivery_start_boottime_ns != BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime)) {
         lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH);
         bpf_map_delete_elem(&inflight, &key);
@@ -488,8 +502,7 @@ static __always_inline int exit_async_signal(__s16 outcome)
     key.depth = *depth;
     pending = bpf_map_lookup_elem(&inflight, &key);
     if (!pending) {
-        struct integrity *stats = receipt();
-        if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+        unmatched(22, UNMATCHED_NO_PENDING);
     } else if (pending->delivery_start_boottime_ns != BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), start_boottime)) {
         lifecycle_failure(LIFECYCLE_GENERATION_MISMATCH);
         bpf_map_delete_elem(&inflight, &key);
@@ -588,7 +601,7 @@ static __always_inline void release_task(struct task_struct *task)
     }
     /* Bounded cleanup makes task exit a settlement boundary, not a map leak. */
 #pragma unroll
-    for (hook = 1; hook <= 37; hook++) {
+    for (hook = 1; hook <= 38; hook++) {
         struct depth_key depth_key = { .tid = tid, .start_ticks = start_ticks, .hook_id = hook };
         __u8 depth;
 #pragma unroll
@@ -597,8 +610,7 @@ static __always_inline void release_task(struct task_struct *task)
                 .tid = tid, .start_ticks = start_ticks, .hook_id = hook, .depth = depth,
             };
             if (bpf_map_delete_elem(&inflight, &key) == 0) {
-                stats = receipt();
-                if (stats) __sync_fetch_and_add(&stats->unmatched_entries, 1);
+                unmatched(hook, UNMATCHED_EXIT_CLEANUP);
             }
         }
         bpf_map_delete_elem(&depths, &depth_key);

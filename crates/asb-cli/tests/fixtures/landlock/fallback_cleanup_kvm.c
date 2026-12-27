@@ -12,8 +12,8 @@
 struct lifetime { uint32_t tgid; uint64_t start_ticks; };
 struct depth_key { uint32_t tid; uint64_t start_ticks; uint16_t hook_id; };
 struct pending_key { uint32_t tid; uint64_t start_ticks; uint16_t hook_id; uint8_t depth; };
-struct pending { uint64_t entry_ns; uint32_t pid, tid; uint16_t operation, flags; uint32_t reserved; uint64_t actor_start_ticks, values[4]; };
-struct integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes; };
+struct pending { uint64_t entry_ns; uint32_t pid, tid; uint16_t operation, flags; uint32_t reserved; uint64_t actor_start_ticks, values[4], actor_start_boottime_ns, actor_process_start_boottime_ns, delivery_start_boottime_ns, owner_file_key, owner_sequence; };
+struct integrity { uint64_t ring_drops, correlation_overflows, unmatched_entries, lifecycle_gaps, reader_truncations, lifecycle_causes[9]; };
 
 static uint64_t start_ticks(pid_t pid)
 {
@@ -50,6 +50,12 @@ int main(int argc, char **argv)
     close(channel[0]);
     struct bpf_object *obj = bpf_object__open_file(argv[1], NULL);
     if (!obj || libbpf_get_error(obj)) { fprintf(stderr, "cannot open object\n"); return 1; }
+    struct bpf_map *pending_map = bpf_object__find_map_by_name(obj, "inflight");
+    struct bpf_map *integrity_map = bpf_object__find_map_by_name(obj, "integrity");
+    if (!pending_map || bpf_map__value_size(pending_map) != sizeof(struct pending) ||
+        !integrity_map || bpf_map__value_size(integrity_map) != sizeof(struct integrity)) {
+        fprintf(stderr, "fixture map value layouts do not match object\n"); return 1;
+    }
     struct bpf_program *program;
     bpf_object__for_each_program(program, obj) {
         bool selected = !strcmp(bpf_program__name(program), "landlock_release_exit");
@@ -66,7 +72,7 @@ int main(int argc, char **argv)
         || bpf_map_update_elem(map_fd(obj, "admitted_tasks"), &tid, &identity, BPF_ANY)) {
         perror("seed identity"); return 1;
     }
-    const uint16_t hooks[] = {1, 33, 34, 35, 36, 37};
+    const uint16_t hooks[] = {1, 33, 34, 35, 36, 37, 38};
     struct pending pending = { .pid = tid, .tid = tid, .actor_start_ticks = identity.start_ticks };
     uint8_t depth = 1;
     for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
@@ -82,6 +88,20 @@ int main(int argc, char **argv)
             || bpf_map_update_elem(map_fd(obj, "inflight"), &pk, &pending, BPF_ANY)) {
             perror("seed pending hook"); return 1;
         }
+    }
+    struct depth_key max_depth_state;
+    struct pending_key max_depth_key;
+    memset(&max_depth_state, 0, sizeof(max_depth_state));
+    memset(&max_depth_key, 0, sizeof(max_depth_key));
+    max_depth_state.tid = max_depth_key.tid = tid;
+    max_depth_state.start_ticks = max_depth_key.start_ticks = identity.start_ticks;
+    max_depth_state.hook_id = max_depth_key.hook_id = 38;
+    max_depth_key.depth = depth = 8;
+    if (bpf_map_update_elem(map_fd(obj, "depths"), &max_depth_state, &depth, BPF_ANY)) {
+        perror("seed maximum-depth state"); return 1;
+    }
+    if (bpf_map_update_elem(map_fd(obj, "inflight"), &max_depth_key, &pending, BPF_ANY)) {
+        perror("seed maximum-depth hook"); return 1;
     }
     fprintf(stderr, "seeded child=%u start_ticks=%llu\n", tid, (unsigned long long)identity.start_ticks);
     if (write(channel[1], "x", 1) != 1) { perror("release child"); return 1; }
@@ -118,15 +138,34 @@ int main(int argc, char **argv)
             fprintf(stderr, "pending state remains for hook %u\n", hooks[i]); return 1;
         }
     }
+    errno = 0;
+    if (bpf_map_lookup_elem(map_fd(obj, "inflight"), &max_depth_key, &pending) != -ENOENT || errno != ENOENT) {
+        fprintf(stderr, "maximum-depth hook 38 remains pending\n"); return 1;
+    }
     if (!bpf_map_lookup_elem(map_fd(obj, "admitted_tasks"), &tid, &identity) || errno != ENOENT
         || bpf_map_lookup_elem(map_fd(obj, "integrity"), &slot, &receipt)
-        || receipt.unmatched_entries != sizeof(hooks) / sizeof(hooks[0]) || receipt.lifecycle_gaps
-        || receipt.ring_drops || receipt.correlation_overflows || receipt.reader_truncations || receipt.lifecycle_causes) {
+        || receipt.unmatched_entries != sizeof(hooks) / sizeof(hooks[0]) + 1 || receipt.lifecycle_gaps
+        || receipt.ring_drops || receipt.correlation_overflows || receipt.reader_truncations) {
         fprintf(stderr, "bad cleanup integrity: unmatched=%llu lifecycle=%llu\n",
                 (unsigned long long)receipt.unmatched_entries, (unsigned long long)receipt.lifecycle_gaps);
         return 1;
     }
-    printf("real exit cleaned %zu hooks; unmatched=%llu lifecycle=0\n", sizeof(hooks) / sizeof(hooks[0]),
+    for (size_t i = 0; i < sizeof(receipt.lifecycle_causes) / sizeof(receipt.lifecycle_causes[0]); i++)
+        if (receipt.lifecycle_causes[i]) { fprintf(stderr, "unexpected lifecycle cause %zu\n", i); return 1; }
+    for (uint32_t key = 0; key < 3 * 39; key++) {
+        uint64_t count = 0, expected = 0;
+        if (key >= 2 * 39) {
+            uint32_t hook = key - 2 * 39;
+            for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++)
+                if (hook == hooks[i]) expected++;
+            if (hook == 38) expected++;
+        }
+        if (bpf_map_lookup_elem(map_fd(obj, "unmatched_detail"), &key, &count) || count != expected) {
+            fprintf(stderr, "unexpected unmatched detail key=%u count=%llu expected=%llu\n",
+                    key, (unsigned long long)count, (unsigned long long)expected); return 1;
+        }
+    }
+    printf("real exit cleaned %zu hooks plus maximum depth; unmatched=%llu lifecycle=0\n", sizeof(hooks) / sizeof(hooks[0]),
            (unsigned long long)receipt.unmatched_entries);
     bpf_link__destroy(link);
     bpf_object__close(obj);
