@@ -69,6 +69,7 @@ pub(super) fn flatten_numbers(
                             | "supervisor_temporal_observations"
                             | "agent_temporal_observations"
                             | "agent_temporal_schema"
+                            | "agent_temporal_timeline"
                     ))
                 {
                     continue;

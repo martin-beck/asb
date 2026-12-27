@@ -2262,6 +2262,7 @@ pub(crate) fn publish(
     let replay_attempt = state.replay_attempt.clone();
     drop(state);
     session.agent_temporal_observations.clear();
+    session.agent_temporal_timeline = None;
     #[cfg(target_os = "linux")]
     let supervisor_stream = session.supervisor_stream.take();
     #[cfg(target_os = "linux")]
@@ -2385,6 +2386,10 @@ pub(crate) fn publish(
     let published_sessions = sessions
         .as_ref()
         .filter(|sessions| sessions.temporal_windows(&raw_boundaries).is_ok());
+    session.agent_temporal_timeline = published_sessions.cloned().map(|mut timeline| {
+        timeline.publication = Some(temporal_publication.clone());
+        timeline
+    });
     validate_semantic_operations(&semantic_operations, &raw_boundaries)?;
     let execution = session.execution_window_document();
     let controller_execution_envelope =

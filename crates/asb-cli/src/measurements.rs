@@ -1145,6 +1145,7 @@ pub struct Session {
     pub(crate) dir: PathBuf,
     pub(crate) session_temporal_publication: String,
     pub(crate) agent_temporal_observations: BTreeMap<String, serde_json::Value>,
+    pub(crate) agent_temporal_timeline: Option<turns::SessionTimeline>,
     pub(crate) _directory_owner: std::sync::Arc<crate::output_lock::OutputLock>,
     pub(crate) project_root: Option<PathBuf>,
     pub(crate) tool_dir: Option<PathBuf>,
@@ -1265,6 +1266,7 @@ mod collector_custody_tests;
 
 impl Session {
     fn invalidate_agent_temporal_observations(&mut self) {
+        self.agent_temporal_timeline = None;
         if self.agent_temporal_observations.is_empty() {
             for collector in ["apparmor", "landlock"] {
                 self.agent_temporal_observations
@@ -1543,6 +1545,7 @@ impl Session {
             dir: dir.to_path_buf(),
             session_temporal_publication: publication,
             agent_temporal_observations: BTreeMap::new(),
+            agent_temporal_timeline: None,
             _directory_owner: std::sync::Arc::new(directory_owner),
             project_root: project_root.map(Path::to_path_buf),
             tool_dir: tool_dir.map(Path::to_path_buf),
@@ -2548,6 +2551,7 @@ impl Session {
             record.remove("supervisor_temporal_observations");
             record.remove("agent_temporal_observations");
             record.remove("agent_temporal_schema");
+            record.remove("agent_temporal_timeline");
         }
         crate::workloads::summary::update_summary(&self.dir, record)?;
         Ok(errors)
@@ -2574,6 +2578,9 @@ impl Session {
             record["agent_temporal_observations"] =
                 serde_json::json!(&self.agent_temporal_observations);
             record["agent_temporal_schema"] = serde_json::json!(1);
+            if let Some(timeline) = &self.agent_temporal_timeline {
+                record["agent_temporal_timeline"] = serde_json::json!(timeline);
+            }
         }
         Ok(record)
     }
@@ -2591,6 +2598,7 @@ impl Session {
             object.remove("supervisor_temporal_observations");
             object.remove("agent_temporal_observations");
             object.remove("agent_temporal_schema");
+            object.remove("agent_temporal_timeline");
         }
         Ok(record)
     }
@@ -2604,6 +2612,7 @@ impl Session {
                     "apparmor":{"schema_version":1,"collector":"apparmor","status":"unavailable","reason":"summary size limit exceeded"},
                     "landlock":{"schema_version":1,"collector":"landlock","status":"unavailable","reason":"summary size limit exceeded"}
                 }));
+            object.remove("agent_temporal_timeline");
         }
         if crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() > 1024 * 1024)
             && let Some(object) = record.as_object_mut()
