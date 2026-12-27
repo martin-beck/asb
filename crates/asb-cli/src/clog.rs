@@ -862,11 +862,27 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
                 }
                 if setup && let Some(command) = &action.command {
                     if let Some(root) = &action.working_directory {
-                        println!("  In project {}: {}", root.display(), command.join(" "));
+                        if let Some(root) = root.to_str() {
+                            if let Some(command) = setup_command_for_project(command, root) {
+                                println!("  {command}");
+                            } else {
+                                println!(
+                                    "  Run `clog setup --apply --yes` with the selected project to apply this action."
+                                );
+                            }
+                        } else {
+                            println!(
+                                "  Project path is not UTF-8; run `clog setup --apply --yes` with the selected project instead."
+                            );
+                        }
                     } else {
                         println!(
                             "  After initializing the selected project: {}",
-                            command.join(" ")
+                            command
+                                .iter()
+                                .map(|arg| shell_quote(arg))
+                                .collect::<Vec<_>>()
+                                .join(" ")
                         );
                     }
                 }
@@ -921,6 +937,20 @@ fn shell_quote(argument: &str) -> String {
     } else {
         format!("'{}'", argument.replace('\'', "'\\''"))
     }
+}
+
+fn setup_command_for_project(command: &[&str], project: &str) -> Option<String> {
+    let (program, args) = command.split_first()?;
+    if *program != "asb" {
+        return None;
+    }
+    Some(
+        std::iter::once(shell_quote(program))
+            .chain(["--project-dir".to_owned(), shell_quote(project)])
+            .chain(args.iter().map(|argument| shell_quote(argument)))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 fn setup_actions(report: &CheckReport) -> BTreeSet<crate::collectors::StandaloneSetupAction> {
@@ -6436,6 +6466,35 @@ mod tests {
         std::fs::remove_dir(root.join("child")).unwrap();
         std::fs::remove_dir(root.join(".asb")).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn setup_preview_shell_command_quotes_the_selected_project() {
+        let project = "/tmp/a project's $(touch SHOULD_NOT_RUN)";
+        let command =
+            setup_command_for_project(&["asb", "tool", "install", "apparmor-core"], project)
+                .unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("set -- {}; printf '%s\\n' \"$@\"", command))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "asb",
+                "--project-dir",
+                project,
+                "tool",
+                "install",
+                "apparmor-core"
+            ]
+        );
+        assert!(setup_command_for_project(&["other-tool"], project).is_none());
     }
 
     #[test]
