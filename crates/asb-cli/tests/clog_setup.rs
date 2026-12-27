@@ -61,6 +61,73 @@ fn preview_and_missing_consent_do_not_install() {
 }
 
 #[test]
+fn preview_reports_the_selected_working_directory_for_structured_commands() {
+    let selected = project();
+    let other = project();
+    let output = Command::new(env!("CARGO_BIN_EXE_clog"))
+        .current_dir(&other)
+        .env("PATH", other.join("empty-path"))
+        .args([
+            "setup",
+            "--project-dir",
+            selected.to_str().unwrap(),
+            "--collector",
+            "landlock",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let helper = value["collectors"][0]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|feature| feature["name"] == "Landlock helper")
+        .unwrap();
+    assert_eq!(
+        helper["remediation"]["working_directory"],
+        selected.to_str().unwrap()
+    );
+    assert_eq!(
+        helper["remediation"]["command"],
+        serde_json::json!(["asb", "tool", "install", "landlock-core"])
+    );
+    assert!(!selected.join("tools").exists());
+    assert!(!other.join("tools").exists());
+    fs::remove_dir_all(selected).unwrap();
+    fs::remove_dir_all(other).unwrap();
+}
+
+#[test]
+fn non_utf8_preview_guidance_requires_the_selected_project() {
+    use std::os::unix::ffi::OsStringExt;
+    let selected_parent = project();
+    let selected = selected_parent.join(std::ffi::OsString::from_vec(b"project-\xff".to_vec()));
+    fs::create_dir(&selected).unwrap();
+    fs::rename(selected_parent.join(".asb"), selected.join(".asb")).unwrap();
+    let other = project();
+    let output = Command::new(env!("CARGO_BIN_EXE_clog"))
+        .current_dir(&other)
+        .env("PATH", other.join("empty-path"))
+        .arg("setup")
+        .arg("--project-dir")
+        .arg(&selected)
+        .args(["--collector", "landlock"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Project path is not UTF-8"));
+    assert!(text.contains("change to the selected project"));
+    assert!(text.contains("retain the original `--project-dir` argument"));
+    assert!(!selected.join("tools").exists());
+    assert!(!other.join("tools").exists());
+    fs::remove_dir_all(selected_parent).unwrap();
+    fs::remove_dir_all(other).unwrap();
+}
+
+#[test]
 fn scoped_privilege_advice_is_collector_specific_and_not_applied() {
     use std::os::unix::fs::PermissionsExt;
     let root = project();

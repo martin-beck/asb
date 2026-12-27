@@ -867,12 +867,12 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
                                 println!("  {command}");
                             } else {
                                 println!(
-                                    "  Run `clog setup --apply --yes` with the selected project to apply this action."
+                                    "  Change to the selected project and run `clog setup --apply --yes`, or retain the original `--project-dir` argument."
                                 );
                             }
                         } else {
                             println!(
-                                "  Project path is not UTF-8; run `clog setup --apply --yes` with the selected project instead."
+                                "  Project path is not UTF-8; change to the selected project and run `clog setup --apply --yes`, or retain the original `--project-dir` argument."
                             );
                         }
                     } else {
