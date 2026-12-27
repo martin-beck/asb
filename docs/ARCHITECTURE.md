@@ -1,5 +1,25 @@
 # Architecture
 
+Agent-tree AppArmor and Landlock session summaries group captured hook intervals
+by the observed PID and process-start boottime generation, with per-session-turn,
+outside-window and other counts. This is a bounded diagnostic observation, not
+an assignment of inter-turn events to a turn. A capture-root label requires a
+leader event matching the capture target PID and start tick, a unique observed
+generation, and no unknown or unretained identities; same-tick PID reuse is
+still possible. Other roles, ancestry, causal ownership, and delegated-agent
+identity remain unknown. Landlock asynchronous file-owner setter records do
+not identify the executing task and therefore remain identity-unknown. At most
+256 process generations and 1024 process/turn associations are retained;
+overflow is counted explicitly. Process summaries are limited to 128 KiB per
+collector and are discarded before the existing temporal summary if the run
+record would otherwise exceed its size limit. Capture completeness remains
+unqualified.
+
+Collector shutdown observations distinguish producer-pipe drainage, helper
+detach calls and the final ring poll. Their successful observations do not
+prove callback quiescence, a common end boundary, process-tree settlement, or
+complete event capture; absent and ambiguous evidence remains unconfirmed.
+
 The callback-window projection validates Pi and OpenCode adapter evidence before
 forming bounded, session-specific tool callback intervals. It is not wired into
 collector reports. Partial, missing, overlapping, or clock-mismatched evidence

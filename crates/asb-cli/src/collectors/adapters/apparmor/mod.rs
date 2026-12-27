@@ -950,6 +950,20 @@ impl CollectorAdapter for AppArmorCollector {
             #[cfg(not(target_os = "linux"))]
             let quota = configured_capture_quota()?;
             state.capture_quota = Some(quota);
+            #[cfg(target_os = "linux")]
+            let required_mib = if context.standalone_options.supervisor_capture {
+                measurements::supervisor_stream::collector_budget(
+                    quota,
+                    measurements::supervisor_stream::stored_quota(
+                        measurements::supervisor_stream::APPARMOR_STORED_ENV,
+                        quota,
+                    )?,
+                )
+                .div_ceil(1024 * 1024)
+            } else {
+                capture_space_mib(quota)
+            };
+            #[cfg(not(target_os = "linux"))]
             let required_mib = capture_space_mib(quota);
             let available_mib = crate::disk_space::available_mib(context.measurement_dir)
                 .ok_or("cannot check free space for AppArmor capture; verify the measurement filesystem and retry")?;
@@ -1058,7 +1072,7 @@ impl CollectorAdapter for AppArmorCollector {
                 measurements::supervisor_stream::project_bounded(deadline, move || {
                     let _owner = owner;
                     capture.verify_stopped()?;
-                    let observation = supervisor_hook_totals(capture.reader()?, target)?;
+                    let observation = supervisor_hook_totals(capture.supervisor_reader()?, target)?;
                     capture.verify_stopped()?;
                     Ok::<_, String>(observation)
                 })??;
@@ -1111,6 +1125,10 @@ impl CollectorAdapter for AppArmorCollector {
                     .into(),
             );
         }
+        let shutdown = crate::collectors::CollectorShutdownEvidence::from_receipt(
+            context,
+            stream.terminal_ring_poll_zero,
+        );
         if state.attach && stream.losses.iter().any(|count| *count != 0) {
             state.attach_integrity_losses = Some(stream.losses);
         }
@@ -1233,6 +1251,7 @@ impl CollectorAdapter for AppArmorCollector {
                     "probe_loss_scope":if partial { PROBE_LOSS_SCOPE_PARTIAL } else { PROBE_LOSS_SCOPE_REVIEWED },
                     "probe_mechanism":probe_mechanism(stream.version).map(|(exec, hooks)| serde_json::json!({"exec":exec,"hooks":hooks})),
                     "terminal_ring_poll_zero":stream.terminal_ring_poll_zero,
+                    "shutdown_evidence":shutdown,
                     "shutdown_residuals":stream.shutdown_residuals.map(|values| serde_json::json!({"inflight":values[0],"depths":values[1]})),
                     "correlation_causes":stream.correlation_causes,
                     "live_attach_unmatched_return_accounting_qualified":!state.attach,
@@ -1352,6 +1371,8 @@ impl CollectorAdapter for AppArmorCollector {
         let attach = state.attach;
         let losses = state.temporal_losses;
         let lifecycle = state.temporal_lifecycle;
+        let root = state.root_identity;
+        let hz = session.clock_ticks_per_second();
         Ok(Some(Box::new(move || {
             let mut counter =
                 measurements::turn_attribution::SessionCounter::new(&boundaries, &sessions)?;
@@ -1366,7 +1387,8 @@ impl CollectorAdapter for AppArmorCollector {
                     let end = event["exit_kernel_ns"]
                         .as_u64()
                         .and_then(|value| clock.normalize(value));
-                    counter.observe(start, end);
+                    let task = measurements::turn_attribution::Task::from_actor(&event["actor"]);
+                    counter.observe_process(start, end, None, task, root, hz);
                     if let Some(candidates) = &mut candidates {
                         candidates.observe(start, end)?;
                     }
@@ -1374,6 +1396,7 @@ impl CollectorAdapter for AppArmorCollector {
                 Ok(())
             })?;
             let mut document = counter.document("apparmor");
+            document["process_generations"] = counter.process_document();
             document["callback_candidates"] = candidates.map_or_else(
                 || serde_json::json!({"schema_version":1,"status":"unavailable"}),
                 |counter| counter.bounded_document(),
@@ -1657,36 +1680,57 @@ impl measurements::Session {
         if self.replay_marker_descriptor.is_some() {
             command.args(["--replay-marker-fd", "--boundary-stdin"]);
         }
-        let captures = [
+        #[allow(unused_mut)] // Only Linux supervisor capture selects compression.
+        let mut captures = [
             crate::evidence::Capture::create(&self.dir.join("apparmor.stdout"))?,
             crate::evidence::Capture::create(&self.dir.join("apparmor.stderr"))?,
         ];
+        #[cfg(target_os = "linux")]
+        let supervisor_compressed = self.state::<State>().borrow().supervisor_capture;
+        #[cfg(target_os = "linux")]
+        let stored_quota = if supervisor_compressed {
+            Some(measurements::supervisor_stream::stored_quota(
+                measurements::supervisor_stream::APPARMOR_STORED_ENV,
+                quota,
+            )?)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        if supervisor_compressed {
+            captures[0].set_supervisor_compressed(protocol::SUPERVISOR_READINESS_BYTES as u64);
+        }
         let policy = measurements::ProducerPolicy {
             stream_bytes: quota,
             ..ADAPTER.producer_policy(ADAPTER.id())
         };
         #[cfg(target_os = "linux")]
-        let mut collector = if channel {
-            measurements::Collector::spawn_with_boundary_channel_reserved(
-                ADAPTER.id(),
-                &ADAPTER,
-                command,
-                route,
-                captures,
-                std::time::Duration::from_secs(15),
-                policy,
-            )?
-        } else {
-            measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(
-                ADAPTER.id(),
-                &ADAPTER,
-                command,
-                route,
-                captures,
-                std::time::Duration::from_secs(15),
-                policy,
-            )?
-        };
+        let mut collector = measurements::with_supervisor_compression(
+            stored_quota.map(|stored| (protocol::SUPERVISOR_READINESS_BYTES as u64, stored)),
+            || {
+                if channel {
+                    measurements::Collector::spawn_with_boundary_channel_reserved(
+                        ADAPTER.id(),
+                        &ADAPTER,
+                        command,
+                        route,
+                        captures,
+                        std::time::Duration::from_secs(15),
+                        policy,
+                    )
+                } else {
+                    measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(
+                        ADAPTER.id(),
+                        &ADAPTER,
+                        command,
+                        route,
+                        captures,
+                        std::time::Duration::from_secs(15),
+                        policy,
+                    )
+                }
+            },
+        )?;
         #[cfg(target_os = "linux")]
         if let Some(marker) = self.replay_marker_descriptor.as_ref() {
             use std::os::fd::AsFd;

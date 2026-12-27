@@ -13,6 +13,12 @@ static __u32 test_key_size(const struct bpf_map *);
 static int test_lookup(int, const void *, void *);
 static int test_next_key(int, const void *, void *);
 static int test_link_destroy(struct bpf_link *);
+static struct bpf_program *test_find_program(const struct bpf_object *, const char *);
+static struct bpf_link *test_program_attach(const struct bpf_program *);
+static struct bpf_link *test_program_attach_kprobe(const struct bpf_program *, bool, const char *);
+static FILE *test_fopen(const char *, const char *);
+static int test_program_fd(const struct bpf_program *);
+static int test_program_info(int, void *, __u32 *);
 #define ring_buffer__poll test_ring_buffer__poll
 #define bpf_object__find_map_by_name test_find_map
 #define bpf_map__fd test_map_fd
@@ -20,6 +26,12 @@ static int test_link_destroy(struct bpf_link *);
 #define bpf_map_lookup_elem test_lookup
 #define bpf_map_get_next_key test_next_key
 #define bpf_link__destroy test_link_destroy
+#define bpf_object__find_program_by_name test_find_program
+#define bpf_program__attach test_program_attach
+#define bpf_program__attach_kprobe test_program_attach_kprobe
+#define fopen test_fopen
+#define bpf_program__fd test_program_fd
+#define bpf_obj_get_info_by_fd test_program_info
 #include <stdint.h>
 struct instance;
 static int boundary_request_marker(struct instance *, uint64_t);
@@ -34,11 +46,59 @@ static int boundary_integrity_ok(struct instance *);
 #undef bpf_map_lookup_elem
 #undef bpf_map_get_next_key
 #undef bpf_link__destroy
+#undef bpf_object__find_program_by_name
+#undef bpf_program__attach
+#undef bpf_program__attach_kprobe
+#undef fopen
+#undef bpf_program__fd
+#undef bpf_obj_get_info_by_fd
 #include <assert.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+
+static uint64_t fake_program_misses;
+static bool fake_program_info_failure;
+static bool trace_attach;
+static int attach_attempts, attach_failure;
+static const char *attach_names[3];
+static struct bpf_program *test_find_program(const struct bpf_object *obj, const char *name)
+{
+    (void)obj;
+    if (!trace_attach) return (struct bpf_program *)(uintptr_t)1;
+    assert(attach_attempts < 3);
+    attach_names[attach_attempts] = name;
+    return (struct bpf_program *)(uintptr_t)(attach_attempts + 1);
+}
+static struct bpf_link *test_program_attach(const struct bpf_program *program)
+{
+    assert(trace_attach && (uintptr_t)program == (uintptr_t)(attach_attempts + 1));
+    attach_attempts++;
+    if (attach_attempts == attach_failure) { errno = EIO; return NULL; }
+    return (struct bpf_link *)(uintptr_t)attach_attempts;
+}
+static struct bpf_link *test_program_attach_kprobe(const struct bpf_program *program, bool retprobe, const char *symbol)
+{
+    assert(!retprobe && !strcmp(symbol, "begin_new_exec"));
+    return test_program_attach(program);
+}
+static FILE *test_fopen(const char *path, const char *mode)
+{
+    if (!trace_attach || strcmp(path, "/proc/kallsyms")) return fopen(path, mode);
+    FILE *symbols = tmpfile();
+    assert(symbols && fputs("1 T begin_new_exec\n", symbols) >= 0);
+    rewind(symbols);
+    return symbols;
+}
+static int test_program_fd(const struct bpf_program *program) { (void)program; return 1; }
+static int test_program_info(int fd, void *output, __u32 *length)
+{
+    (void)fd; (void)length;
+    if (fake_program_info_failure) return -1;
+    ((struct asb_bpf_prog_info_misses *)output)->recursion_misses = fake_program_misses;
+    return 0;
+}
 
 static bool marker_fails, integrity_fails;
 static struct bpf_link *destroyed[8], *failed_link;
@@ -48,6 +108,26 @@ static int test_link_destroy(struct bpf_link *link)
     assert(destroyed_count < sizeof(destroyed) / sizeof(destroyed[0]));
     destroyed[destroyed_count++] = link;
     return link == failed_link ? -EIO : 0;
+}
+static void check_lifecycle_attach_order(void)
+{
+    trace_attach = true;
+    for (int fallback = 0; fallback <= 1; fallback++) for (int failure_at = 0; failure_at <= 3; failure_at++) {
+        const char *expected[] = { "apparmor_task_exit", fallback ? "apparmor_prepare_exec_fallback" : "apparmor_prepare_exec", "apparmor_fork" };
+        struct instance in = {};
+        attach_attempts = 0; attach_failure = failure_at; destroyed_count = 0;
+        failed_link = NULL; reader_errors = 0;
+        assert((attach_lifecycle(&in, fallback) == 0) == (failure_at == 0));
+        int attempts = failure_at ? failure_at : 3;
+        assert(attach_attempts == attempts && in.count == (size_t)(failure_at ? failure_at - 1 : 3));
+        for (int i = 0; i < attempts; i++) assert(!strcmp(attach_names[i], expected[i]));
+        assert(in.exit_link == (in.count ? (struct bpf_link *)(uintptr_t)1 : NULL));
+        detach(&in);
+        assert(destroyed_count == (size_t)(failure_at ? failure_at - 1 : 3));
+        if (destroyed_count) assert(destroyed[destroyed_count - 1] == (struct bpf_link *)(uintptr_t)1);
+        assert(!in.count && !in.exit_link && !reader_errors);
+    }
+    trace_attach = false;
 }
 static void check_detach_order(void)
 {
@@ -370,6 +450,17 @@ static void check_terminal_receipt(int result, bool has_ring, uint64_t expected)
     assert(fclose(stream) == 0);
     reader_errors = 0;
 }
+static void check_lifecycle_miss_receipt(void)
+{
+    struct instance instance = { .obj = (struct bpf_object *)&map_integrity };
+    reader_errors = 0; fake_program_misses = 1;
+    struct final_v11 result = settle(&instance);
+    assert(result.integrity.lifecycle_gaps == 3 && !result.integrity.reader_truncations);
+    fake_program_misses = 0; fake_program_info_failure = true;
+    result = settle(&instance);
+    assert(result.integrity.reader_truncations == 1);
+    reader_errors = 0; fake_program_info_failure = false;
+}
 static void check_detach_failure_receipt(void)
 {
     struct bpf_link *fork = (struct bpf_link *)(uintptr_t)1;
@@ -656,6 +747,7 @@ static void check_boundary_flush(void)
 }
 int main(void)
 {
+    check_lifecycle_attach_order();
     check_exit_frame();
     check_boundary();
     check_buffered_burst();
@@ -779,5 +871,6 @@ int main(void)
     check_terminal_receipt(0, true, 1);
     check_terminal_receipt(-EIO, true, 2);
     check_terminal_receipt(0, false, 2);
+    check_lifecycle_miss_receipt();
     return 0;
 }

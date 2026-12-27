@@ -403,6 +403,8 @@ static __noinline void settle_task_hooks(__u32 tid, __u64 start_ticks)
         struct depth_key key = { .tid = tid, .start_ticks = start_ticks, .id = hook };
         __u32 *depth = bpf_map_lookup_elem(&depths, &key);
         if (!depth) continue;
+        /* Avoid nested bounded-loop verifier explosion on older kernels. */
+#pragma clang loop unroll(full)
         for (__u32 level = 1; level <= MAX_DEPTH; level++) {
             struct pending_key pair = { .task = key, .depth = level };
             if (!bpf_map_delete_elem(&inflight, &pair)) LOSS(unmatched_entries);
@@ -410,8 +412,12 @@ static __noinline void settle_task_hooks(__u32 tid, __u64 start_ticks)
         bpf_map_delete_elem(&depths, &key);
     }
 }
-SEC("tp_btf/sched_process_exit") int BPF_PROG(apparmor_task_exit, struct task_struct *task)
+/* Ordinary tracepoint dispatch disables preemption around this callback;
+ * tp_btf can suppress overlapping callbacks for the same program and CPU. */
+SEC("tracepoint/sched/sched_process_exit") int apparmor_task_exit(void *ctx)
 {
+    (void)ctx;
+    struct task_struct *task = (void *)bpf_get_current_task_btf();
     __u32 tid = BPF_CORE_READ(task, pid);
     mark_snapshot_exit(tid);
     struct lifetime *known = bpf_map_lookup_elem(&admitted_tasks, &tid);

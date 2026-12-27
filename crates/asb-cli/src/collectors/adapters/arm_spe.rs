@@ -138,6 +138,9 @@ impl CollectorAdapter for ArmSpe {
     fn estimated_disk_mib(&self) -> u64 {
         1536
     }
+    fn estimates_unselected_output(&self) -> bool {
+        false
+    }
     fn accepts_selection(&self, selection: &str) -> bool {
         options(selection).is_some()
     }

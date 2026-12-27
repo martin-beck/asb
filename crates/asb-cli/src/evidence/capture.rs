@@ -8,6 +8,7 @@ pub(crate) struct Capture {
     reader_file: File,
     metadata: Metadata,
     stopped: Option<Metadata>,
+    supervisor_compressed: Option<u64>,
     #[cfg(target_os = "linux")]
     reserved_bytes: Option<u64>,
 }
@@ -41,6 +42,7 @@ impl Capture {
             reader_file,
             metadata,
             stopped: None,
+            supervisor_compressed: None,
             #[cfg(target_os = "linux")]
             reserved_bytes: None,
         })
@@ -152,6 +154,22 @@ impl Capture {
             length,
         })
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_supervisor_compressed(&mut self, prefix_bytes: u64) {
+        self.supervisor_compressed = Some(prefix_bytes);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn supervisor_reader(&self) -> Result<Box<dyn Read + '_>, String> {
+        let reader = self.reader()?;
+        if let Some(prefix_bytes) = self.supervisor_compressed {
+            Ok(Box::new(
+                crate::measurements::supervisor_stream::capture_reader(reader, prefix_bytes)?,
+            ))
+        } else {
+            Ok(Box::new(reader))
+        }
+    }
     pub(crate) fn stopped_len(&self) -> Option<u64> {
         self.stopped.as_ref().map(Metadata::len)
     }
@@ -175,6 +193,7 @@ impl Capture {
                 .map_err(|error| error.to_string())?,
             metadata: self.metadata.clone(),
             stopped: self.stopped.clone(),
+            supervisor_compressed: self.supervisor_compressed,
             #[cfg(target_os = "linux")]
             reserved_bytes: None,
         })
@@ -191,6 +210,7 @@ impl Capture {
             file: self.file.try_clone().map_err(|error| error.to_string())?,
             metadata: self.metadata.clone(),
             stopped: None,
+            supervisor_compressed: self.supervisor_compressed,
             reserved_bytes: None,
         })
     }
@@ -204,6 +224,7 @@ impl Capture {
             file: self.file.try_clone().map_err(|error| error.to_string())?,
             metadata: self.metadata.clone(),
             stopped: None,
+            supervisor_compressed: self.supervisor_compressed,
             reserved_bytes: None,
         })
     }
@@ -284,6 +305,7 @@ impl Capture {
             #[cfg(windows)]
             reader_file,
             stopped: Some(metadata.clone()),
+            supervisor_compressed: None,
             metadata,
             #[cfg(target_os = "linux")]
             reserved_bytes: None,

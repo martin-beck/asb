@@ -748,8 +748,10 @@ impl CollectorAdapter for LandlockCoreCollector {
                 measurements::supervisor_stream::project_bounded(deadline, move || {
                     let _owner = owner;
                     capture.verify_stopped()?;
-                    let observation =
-                        supervisor_hook_totals(std::io::BufReader::new(capture.reader()?), target)?;
+                    let observation = supervisor_hook_totals(
+                        std::io::BufReader::new(capture.supervisor_reader()?),
+                        target,
+                    )?;
                     capture.verify_stopped()?;
                     Ok::<_, String>(observation)
                 })??;
@@ -850,6 +852,12 @@ impl CollectorAdapter for LandlockCoreCollector {
         );
         document["coverage"]["terminal_ring_poll_zero"] =
             serde_json::json!(stream.integrity.terminal_ring_poll_zero);
+        document["coverage"]["shutdown_evidence"] =
+            serde_json::to_value(crate::collectors::CollectorShutdownEvidence::from_receipt(
+                context,
+                stream.integrity.terminal_ring_poll_zero,
+            ))
+            .map_err(|error| error.to_string())?;
         if let Some(counts) = stream.lifecycle {
             document["coverage"]["lifecycle_records"] = serde_json::json!({
                 "forks": counts.forks, "exits": counts.exits,
@@ -988,6 +996,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         let attached = state.attached;
         let attach = state.attach;
         let expected = state.capture_summary.clone();
+        let target = expected.as_ref().and_then(|summary| summary.target);
         let publication = publication.to_owned();
         Ok(Some(Box::new(move || {
             capture.verify_stopped()?;
@@ -1003,7 +1012,18 @@ impl CollectorAdapter for LandlockCoreCollector {
                 |event| {
                     let start = clock.normalize(event.entry_ns);
                     let end = clock.normalize(event.exit_ns);
-                    counter.observe(start, end);
+                    let root = target.map(|target| measurements::ProcessIdentity {
+                        pid: target.pid,
+                        start_time_ticks: target.start_ticks,
+                    });
+                    counter.observe_process(
+                        start,
+                        end,
+                        None,
+                        event.attribution_task(),
+                        root,
+                        target.map(|target| target.ticks_per_second),
+                    );
                     if let Some(candidates) = &mut candidates {
                         candidates.observe(start, end)?;
                     }
@@ -1016,6 +1036,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                 return Err("Landlock capture changed during session observation".into());
             }
             let mut document = counter.document("landlock");
+            document["process_generations"] = counter.process_document();
             document["callback_candidates"] = candidates.map_or_else(
                 || serde_json::json!({"schema_version":1,"status":"unavailable"}),
                 |counter| counter.bounded_document(),
@@ -1630,64 +1651,85 @@ impl measurements::Session {
         if self.replay_marker_descriptor.is_some() {
             command.args(["--replay-marker-fd", "--boundary-stdin"]);
         }
-        let captures = [
+        #[allow(unused_mut)] // Only Linux supervisor capture selects compression.
+        let mut captures = [
             crate::evidence::Capture::create(&self.dir.join("landlock.stdout"))?,
             crate::evidence::Capture::create(&self.dir.join("landlock.stderr"))?,
         ];
         #[cfg(target_os = "linux")]
         let supervisor_quota = self.state::<CoreState>().borrow().capture_quota;
         #[cfg(target_os = "linux")]
-        let mut collector = if channel {
-            let policy = measurements::ProducerPolicy {
-                stream_bytes: supervisor_quota
-                    .unwrap_or(CORE_ADAPTER.producer_policy(CORE_ADAPTER.id()).stream_bytes),
-                ..CORE_ADAPTER.producer_policy(CORE_ADAPTER.id())
-            };
-            if supervisor_quota.is_some() {
-                measurements::Collector::spawn_with_boundary_channel_reserved(
-                    CORE_ADAPTER.id(),
-                    &CORE_ADAPTER,
-                    command,
-                    route,
-                    captures,
-                    std::time::Duration::from_secs(15),
-                    policy,
-                )?
-            } else {
-                measurements::Collector::spawn_with_boundary_channel(
-                    CORE_ADAPTER.id(),
-                    &CORE_ADAPTER,
-                    command,
-                    route,
-                    captures,
-                    std::time::Duration::from_secs(15),
-                    policy,
-                )?
-            }
-        } else if let Some(stream_bytes) = supervisor_quota {
-            let policy = measurements::ProducerPolicy {
-                stream_bytes,
-                ..CORE_ADAPTER.producer_policy(CORE_ADAPTER.id())
-            };
-            measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(
-                CORE_ADAPTER.id(),
-                &CORE_ADAPTER,
-                command,
-                route,
-                captures,
-                std::time::Duration::from_secs(15),
-                policy,
-            )?
-        } else {
-            measurements::Collector::spawn_with_startup_timeout(
-                CORE_ADAPTER.id(),
-                &CORE_ADAPTER,
-                command,
-                route,
-                captures,
-                std::time::Duration::from_secs(15),
-            )?
-        };
+        let supervisor_stored = supervisor_quota
+            .map(|quota| {
+                measurements::supervisor_stream::stored_quota(
+                    measurements::supervisor_stream::LANDLOCK_STORED_ENV,
+                    quota,
+                )
+            })
+            .transpose()?;
+        #[cfg(target_os = "linux")]
+        if supervisor_quota.is_some() {
+            captures[0].set_supervisor_compressed(core_protocol::SUPERVISOR_READINESS_BYTES as u64);
+        }
+        #[cfg(target_os = "linux")]
+        let mut collector = measurements::with_supervisor_compression(
+            supervisor_stored
+                .map(|stored| (core_protocol::SUPERVISOR_READINESS_BYTES as u64, stored)),
+            || {
+                if channel {
+                    let policy = measurements::ProducerPolicy {
+                        stream_bytes: supervisor_quota.unwrap_or(
+                            CORE_ADAPTER.producer_policy(CORE_ADAPTER.id()).stream_bytes,
+                        ),
+                        ..CORE_ADAPTER.producer_policy(CORE_ADAPTER.id())
+                    };
+                    if supervisor_quota.is_some() {
+                        measurements::Collector::spawn_with_boundary_channel_reserved(
+                            CORE_ADAPTER.id(),
+                            &CORE_ADAPTER,
+                            command,
+                            route,
+                            captures,
+                            std::time::Duration::from_secs(15),
+                            policy,
+                        )
+                    } else {
+                        measurements::Collector::spawn_with_boundary_channel(
+                            CORE_ADAPTER.id(),
+                            &CORE_ADAPTER,
+                            command,
+                            route,
+                            captures,
+                            std::time::Duration::from_secs(15),
+                            policy,
+                        )
+                    }
+                } else if let Some(stream_bytes) = supervisor_quota {
+                    let policy = measurements::ProducerPolicy {
+                        stream_bytes,
+                        ..CORE_ADAPTER.producer_policy(CORE_ADAPTER.id())
+                    };
+                    measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(
+                        CORE_ADAPTER.id(),
+                        &CORE_ADAPTER,
+                        command,
+                        route,
+                        captures,
+                        std::time::Duration::from_secs(15),
+                        policy,
+                    )
+                } else {
+                    measurements::Collector::spawn_with_startup_timeout(
+                        CORE_ADAPTER.id(),
+                        &CORE_ADAPTER,
+                        command,
+                        route,
+                        captures,
+                        std::time::Duration::from_secs(15),
+                    )
+                }
+            },
+        )?;
         #[cfg(target_os = "linux")]
         if let Some(marker) = self.replay_marker_descriptor.as_ref() {
             use std::os::fd::AsFd;

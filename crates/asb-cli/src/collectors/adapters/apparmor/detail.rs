@@ -949,6 +949,12 @@ pub(super) fn verify_report_with_snapshots(
     }
     if let Some(analysis) = analysis {
         verify_analysis_receipts(analysis, manifest, inventory, &stream)?;
+        if let Some(shutdown) = analysis["coverage"].get("shutdown_evidence") {
+            crate::collectors::CollectorShutdownEvidence::verify_receipt(
+                shutdown,
+                stream.terminal_ring_poll_zero,
+            )?;
+        }
         if allow_losses && analysis["coverage"]["transport_losses"] != json!(stream.losses) {
             return Err("AppArmor live-attach loss counters differ from the raw capture".into());
         }
@@ -1639,7 +1645,7 @@ mod tests {
         }
         let mut audit = [0u8; 648];
         audit[4..8].copy_from_slice(&12u32.to_le_bytes());
-        audit[8..12].copy_from_slice(&12u32.to_le_bytes());
+        audit[8..12].copy_from_slice(&13u32.to_le_bytes());
         audit[16..24].copy_from_slice(&3u64.to_le_bytes());
         audit[24..32].copy_from_slice(&10u64.to_le_bytes());
         audit[32..40].copy_from_slice(&11u64.to_le_bytes());
@@ -1657,7 +1663,7 @@ mod tests {
         let mut hook = [0u8; 96];
         hook[..2].copy_from_slice(&1u16.to_le_bytes());
         hook[4..8].copy_from_slice(&12u32.to_le_bytes());
-        hook[8..12].copy_from_slice(&12u32.to_le_bytes());
+        hook[8..12].copy_from_slice(&13u32.to_le_bytes());
         hook[16..24].copy_from_slice(&3u64.to_le_bytes());
         hook[24..32].copy_from_slice(&23u64.to_le_bytes());
         hook[32..40].copy_from_slice(&24u64.to_le_bytes());
@@ -1724,6 +1730,21 @@ mod tests {
                 .unwrap();
             let summary = job().unwrap();
             assert_eq!(summary["observed"], 5);
+            let processes = &summary["process_generations"];
+            let retained: u64 = processes["generations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["events"].as_u64().unwrap())
+                .sum();
+            assert_eq!(
+                retained
+                    + processes["unknown_identity"].as_u64().unwrap()
+                    + processes["unretained_generation_events"].as_u64().unwrap(),
+                5
+            );
+            assert!(retained > 0);
+            assert_eq!(processes["causal_ownership"], "unknown");
             assert_eq!(summary["callback_candidates"]["observed"], 5);
             assert_eq!(summary["callback_candidates"]["primary_quality"], "partial");
             assert_eq!(
