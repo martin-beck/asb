@@ -41,6 +41,18 @@ pub(crate) fn supervisor_hook_stream(
     target: measurements::ProcessIdentity,
     mut emit: impl FnMut(&measurements::SupervisorHookObservation) -> Result<(), String>,
 ) -> Result<serde_json::Value, String> {
+    supervisor_mixed_stream(reader, target, |record| match record {
+        measurements::SupervisorStreamRecord::Hook(event) => emit(event),
+        measurements::SupervisorStreamRecord::Marker(_) => Ok(()),
+    })
+}
+
+pub(crate) fn supervisor_mixed_stream(
+    reader: impl std::io::Read,
+    target: measurements::ProcessIdentity,
+    emit: impl FnMut(measurements::SupervisorStreamRecord<'_>) -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
+    let emit = std::cell::RefCell::new(emit);
     let mut counts = measurements::SupervisorHookCounts::default();
     let stream = core_protocol::visit_with_marker_observations(
         reader,
@@ -59,10 +71,10 @@ pub(crate) fn supervisor_hook_stream(
                 exit_ns: event.exit_ns,
             };
             counts.observe(&observation)?;
-            emit(&observation)
+            (emit.borrow_mut())(measurements::SupervisorStreamRecord::Hook(&observation))
         },
         |_| Ok(()),
-        |_| Ok(()),
+        |marker| (emit.borrow_mut())(measurements::SupervisorStreamRecord::Marker(&marker)),
     )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid
@@ -197,6 +209,29 @@ fn boundary_fixture_rejects_reused_process_ids() {
 
 pub(crate) use report::normalize_legacy_setter_display;
 pub(crate) use report::verify_report_details_and_qualification;
+
+/// Decode a failed capture as a diagnostic only, never as qualified observations.
+pub(crate) fn failed_capture_diagnostic(
+    reader: impl std::io::Read,
+    pid: u32,
+    start_ticks: u64,
+    attach: bool,
+) -> Result<serde_json::Value, String> {
+    let stream = core_protocol::visit_with_losses(reader, true, |_| Ok(()))?;
+    let target = stream.target.ok_or("Landlock target receipt unavailable")?;
+    if target.pid != pid || target.start_ticks != start_ticks || target.attach != attach {
+        return Err("Landlock target receipt does not match the recorded target".into());
+    }
+    Ok(serde_json::json!({
+        "schema_version":1,
+        "status":"recorded-unverified",
+        "attempt_association":"unverified",
+        "capture_association":"unverified",
+        "integrity":stream.integrity,
+        "lifecycle_causes":stream.integrity.lifecycle_causes(),
+        "capture_sha256":format!("{:x}", sha2::digest::Output::<sha2::Sha256>::from(stream.sha256)),
+    }))
+}
 
 pub(crate) fn publish_turn_pages(
     directory: &Path,

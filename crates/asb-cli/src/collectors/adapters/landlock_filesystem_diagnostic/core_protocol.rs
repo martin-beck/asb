@@ -825,7 +825,7 @@ pub(super) fn startup_target(bytes: &[u8]) -> Result<TargetReceipt, String> {
     target_receipt(&bytes[HEADER_BYTES..HEADER_BYTES + 24])
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub(super) struct Integrity {
     pub ring_buffer_drops: u64,
     pub correlation_overflows: u64,
@@ -834,6 +834,27 @@ pub(super) struct Integrity {
     pub reader_truncations: u64,
     pub lifecycle_diagnostics: u64,
     pub terminal_ring_poll_zero: Option<bool>,
+}
+
+impl Integrity {
+    pub(super) fn lifecycle_causes(&self) -> Option<Vec<&'static str>> {
+        (self.lifecycle_diagnostics != 0).then(|| {
+            [
+                (1, "admission_or_exit_identity_mismatch"),
+                (2, "fork_missing_start"),
+                (4, "fork_map_update"),
+                (8, "residual_depth"),
+                (16, "residual_admitted"),
+                (32, "fork_parent_mismatch"),
+                (64, "ambiguous_exec"),
+                (128, "task_generation_mismatch"),
+                (256, "owner_registration_race"),
+            ]
+            .into_iter()
+            .filter_map(|(bit, name)| (self.lifecycle_diagnostics & bit != 0).then_some(name))
+            .collect()
+        })
+    }
 }
 
 impl Integrity {
@@ -865,31 +886,10 @@ impl Integrity {
         {
             return Ok(());
         }
-        let causes = match self.lifecycle_diagnostics {
-            0 => "unavailable (legacy receipt)".to_owned(),
-            flags if flags & (1 << 63) != 0 && flags & !(1 << 63 | 511) == 0 => {
-                let names = [
-                    (1, "admission_or_exit_identity_mismatch"),
-                    (2, "fork_missing_start"),
-                    (4, "fork_map_update"),
-                    (8, "residual_depth"),
-                    (16, "residual_admitted"),
-                    (32, "fork_parent_mismatch"),
-                    (64, "ambiguous_exec"),
-                    (128, "task_generation_mismatch"),
-                    (256, "owner_registration_race"),
-                ];
-                let selected = names
-                    .into_iter()
-                    .filter_map(|(bit, name)| (flags & bit != 0).then_some(name))
-                    .collect::<Vec<_>>();
-                if selected.is_empty() {
-                    "none reported".into()
-                } else {
-                    selected.join(",")
-                }
-            }
-            _ => "unrecognized diagnostic encoding".into(),
+        let causes = match self.lifecycle_causes() {
+            None => "unavailable (legacy receipt)".to_owned(),
+            Some(causes) if causes.is_empty() => "none reported".into(),
+            Some(causes) => causes.join(","),
         };
         Err(format!(
             "Landlock CO-RE final integrity receipt is nonzero: ring_buffer_drops={}, correlation_overflows={}, unmatched_entries={}, lifecycle_gaps={}, reader_truncations={}; lifecycle causes: {}; preserve raw capture",
@@ -1732,6 +1732,31 @@ mod tests {
         many.splice(attached_final_offset..attached_final_offset, records);
         let totals = super::super::supervisor_hook_totals(&many[..], target).unwrap();
         assert_eq!(totals["hook_totals"]["observed"], extra);
+        let mut order = Vec::new();
+        let mixed = super::super::supervisor_mixed_stream(&many[..], target, |record| {
+            match record {
+                crate::measurements::SupervisorStreamRecord::Marker(marker) => {
+                    order.push(("marker", marker.sequence))
+                }
+                crate::measurements::SupervisorStreamRecord::Hook(event)
+                    if event.sequence == sequence + 2 =>
+                {
+                    order.push(("hook", event.sequence))
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(mixed["hook_totals"]["observed"], extra);
+        assert_eq!(
+            order,
+            [
+                ("marker", sequence),
+                ("marker", sequence + 1),
+                ("hook", sequence + 2)
+            ]
+        );
         for index in 0..5 {
             let mut lost = attached.clone();
             let body = attached_final_offset + HEADER_BYTES;
@@ -1760,6 +1785,14 @@ mod tests {
             )
             .is_err()
         );
+        let mut forged = attached.clone();
+        for marker_offset in [final_offset, final_offset + HEADER_BYTES + 80] {
+            forged[marker_offset + HEADER_BYTES + 48..marker_offset + HEADER_BYTES + 56]
+                .copy_from_slice(&1_240_000_000u64.to_le_bytes());
+            forged[marker_offset + HEADER_BYTES + 56..marker_offset + HEADER_BYTES + 64]
+                .copy_from_slice(&1_240_000_000u64.to_le_bytes());
+        }
+        assert!(super::super::supervisor_mixed_stream(&forged[..], target, |_| Ok(())).is_err());
         let mut invalid = bytes.clone();
         invalid[final_offset + HEADER_BYTES + 40] = 9;
         assert!(decode(&invalid).is_err());
@@ -2735,6 +2768,61 @@ mod tests {
             assert!(decoded.contains(expected), "{decoded}");
             assert_eq!(decoded, streamed);
         }
+    }
+
+    #[test]
+    fn failed_capture_diagnostic_requires_matching_target_and_valid_receipt() {
+        let (mut bytes, _) = lifecycle_stream();
+        let final_offset = bytes.len() - HEADER_BYTES - FINAL_BYTES - 8;
+        bytes[final_offset + HEADER_BYTES + 24..final_offset + HEADER_BYTES + 32]
+            .copy_from_slice(&1u64.to_le_bytes());
+        bytes[final_offset + HEADER_BYTES + 40..final_offset + HEADER_BYTES + 48]
+            .copy_from_slice(&((1u64 << 63) | 16).to_le_bytes());
+        let value =
+            super::super::failed_capture_diagnostic(bytes.as_slice(), 42, 123, false).unwrap();
+        assert_eq!(value["integrity"]["lifecycle_gaps"], 1);
+        assert_eq!(
+            value["lifecycle_causes"],
+            serde_json::json!(["residual_admitted"])
+        );
+        assert_eq!(value["status"], "recorded-unverified");
+        assert!(super::super::failed_capture_diagnostic(bytes.as_slice(), 43, 123, false).is_err());
+        assert!(super::super::failed_capture_diagnostic(bytes.as_slice(), 42, 123, true).is_err());
+        assert!(
+            super::super::failed_capture_diagnostic(&bytes[..bytes.len() - 1], 42, 123, false)
+                .is_err()
+        );
+        bytes[final_offset + HEADER_BYTES + 40..final_offset + HEADER_BYTES + 48]
+            .copy_from_slice(&((1u64 << 63) | 512).to_le_bytes());
+        assert!(super::super::failed_capture_diagnostic(bytes.as_slice(), 42, 123, false).is_err());
+    }
+
+    #[test]
+    fn failed_landlock_real_capture_diagnostic_when_supplied() {
+        let Some(directory) = std::env::var_os("ASB_TEST_LANDLOCK_FAILURE_CAPTURE") else {
+            return;
+        };
+        let directory = std::path::PathBuf::from(directory);
+        let target: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(directory.join("execution-target.json")).unwrap(),
+        )
+        .unwrap();
+        let pid = u32::try_from(target["host_pid"].as_u64().unwrap()).unwrap();
+        let ticks = target["start_time_ticks"].as_u64().unwrap();
+        let capture = std::fs::File::open(directory.join("landlock.stdout")).unwrap();
+        let value = super::super::failed_capture_diagnostic(
+            std::io::BufReader::new(capture),
+            pid,
+            ticks,
+            false,
+        )
+        .unwrap();
+        assert_eq!(value["integrity"]["lifecycle_gaps"], 1);
+        assert_eq!(
+            value["lifecycle_causes"],
+            serde_json::json!(["residual_admitted"])
+        );
+        assert_eq!(value["status"], "recorded-unverified");
     }
 
     #[test]

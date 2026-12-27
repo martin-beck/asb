@@ -14,6 +14,122 @@ const MAX_MARKERS: usize = 8_192;
 const MAX_EVENTS: usize = 65_536;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
+/// Validate the public bounded partition before retaining or rendering it.
+pub(crate) fn valid_streamed_partition(value: &Value) -> bool {
+    let Some(quality) = value["marker_quality"].as_str() else {
+        return false;
+    };
+    let Some(rows) = value["assigned"].as_array() else {
+        return false;
+    };
+    let Some(unmatched) = value["unmatched"].as_object() else {
+        return false;
+    };
+    let Some(observed) = value["observed"].as_u64() else {
+        return false;
+    };
+    if value["status"] != "partial"
+        || !matches!(
+            quality,
+            "unqualified-live-attach" | "recorded-loss" | "not-recorded"
+        )
+        || (quality != "unqualified-live-attach" && !rows.is_empty())
+        || rows.len() > 16_384
+        || unmatched.len() > 5
+    {
+        return false;
+    }
+    let mut total = 0u64;
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let (Some(turn), Some(hook), Some(count)) = (
+            row["turn"].as_u64(),
+            row["hook"].as_u64(),
+            row["count"].as_u64(),
+        ) else {
+            return false;
+        };
+        if turn == 0
+            || count == 0
+            || hook > super::MAX_SUPERVISOR_HOOK_KIND as u64
+            || !seen.insert((turn, hook))
+        {
+            return false;
+        }
+        let Some(next) = total.checked_add(count) else {
+            return false;
+        };
+        total = next;
+    }
+    for (reason, count) in unmatched {
+        if !matches!(
+            reason.as_str(),
+            "marker-unavailable-or-loss"
+                | "unbound-or-failed-apply"
+                | "boundary"
+                | "overlapping-apply-windows"
+                | "outside-observed-apply"
+        ) {
+            return false;
+        }
+        let Some(next) = count.as_u64().and_then(|value| total.checked_add(value)) else {
+            return false;
+        };
+        total = next;
+    }
+    total == observed
+}
+
+/// Extract bounded counts only after validating the existing detailed receipt.
+pub(crate) fn receipt_hook_distribution(
+    version: u64,
+    target_pid: u32,
+    receipt: &Value,
+) -> Option<(u64, BTreeMap<u64, u64>)> {
+    match version {
+        3 => {
+            let totals = &receipt["hook_totals"];
+            if !super::valid_supervisor_hook_counts(totals) {
+                return None;
+            }
+            let counts = totals["counts"]
+                .as_array()?
+                .iter()
+                .map(|row| Some((row["hook_id"].as_u64()?, row["count"].as_u64()?)))
+                .collect::<Option<BTreeMap<_, _>>>()?;
+            Some((totals["observed"].as_u64()?, counts))
+        }
+        2 => {
+            let collector: Collector = serde_json::from_value(receipt.clone()).ok()?;
+            let summary = summarize_collector(2, target_pid, collector, None, None).ok()?;
+            if summary["status"] != "partial" {
+                return None;
+            }
+            let events = receipt["events"].as_array()?;
+            if events.len() > MAX_EVENTS {
+                return None;
+            }
+            let mut counts = BTreeMap::<u64, u64>::new();
+            let mut previous = 0;
+            for value in events {
+                let event: super::SupervisorHookObservation =
+                    serde_json::from_value(value.clone()).ok()?;
+                if !event.valid()
+                    || usize::from(event.hook_id) > super::MAX_SUPERVISOR_HOOK_KIND
+                    || event.sequence <= previous
+                {
+                    return None;
+                }
+                previous = event.sequence;
+                let count = counts.entry(u64::from(event.hook_id)).or_default();
+                *count = count.checked_add(1)?;
+            }
+            Some((u64::try_from(events.len()).ok()?, counts))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Capture {
@@ -173,7 +289,7 @@ pub(crate) fn summarize_with_attempt(
     json!({"status":"partial", "settlement_status":capture.settlement_status, "collectors":summaries})
 }
 
-fn parse_attempt(value: &str) -> Option<(u64, u64)> {
+pub(super) fn parse_attempt(value: &str) -> Option<(u64, u64)> {
     let hex = value.strip_prefix("asb-")?;
     if hex.len() != 32 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;

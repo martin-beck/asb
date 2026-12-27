@@ -1265,6 +1265,7 @@ fn has_security_collector_evidence(documents: &BTreeMap<String, Value>) -> bool 
         "landlock-analysis",
         "landlock-filesystem-diagnostic",
         "landlock-filesystem-diagnostic-analysis",
+        "supervisor-observation-report",
     ]
     .iter()
     .any(|name| documents.contains_key(*name))
@@ -1716,6 +1717,76 @@ fn render_final_lifecycle(collector: &str, receipt: Option<&Value>) -> String {
     )
 }
 
+fn render_landlock_failure_diagnostic(value: &Value) -> String {
+    let invalid = || {
+        "<p><strong>Landlock failure diagnostic:</strong> unavailable; preserve the raw capture.</p>".to_owned()
+    };
+    if value["schema_version"] != 1
+        || value["status"] != "recorded-unverified"
+        || value["attempt_association"] != "unverified"
+        || value["capture_association"] != "unverified"
+    {
+        return invalid();
+    }
+    let integrity = &value["integrity"];
+    let names = [
+        "ring_buffer_drops",
+        "correlation_overflows",
+        "unmatched_entries",
+        "lifecycle_gaps",
+        "reader_truncations",
+    ];
+    let Some(counts) = names
+        .iter()
+        .map(|name| integrity[*name].as_u64())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return invalid();
+    };
+    let causes = match &value["lifecycle_causes"] {
+        Value::Null => "unavailable (legacy receipt)".to_owned(),
+        Value::Array(values)
+            if values.len() <= 9
+                && values.iter().all(|value| {
+                    matches!(
+                        value.as_str(),
+                        Some(
+                            "admission_or_exit_identity_mismatch"
+                                | "fork_missing_start"
+                                | "fork_map_update"
+                                | "residual_depth"
+                                | "residual_admitted"
+                                | "fork_parent_mismatch"
+                                | "ambiguous_exec"
+                                | "task_generation_mismatch"
+                                | "owner_registration_race"
+                        )
+                    )
+                }) =>
+        {
+            if values.is_empty() {
+                "none reported".into()
+            } else {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        }
+        _ => return invalid(),
+    };
+    format!(
+        "<details><summary>Landlock failure diagnostic (recorded, unverified)</summary><p>These counters and diagnostic flags were read from a retained capture. Its association with this run and the failed collector receipt is unverified; the capture may be stale or may have changed during or after reading. They do not establish the underlying cause or complete observation. The collector result remains unavailable.</p><ul><li>Ring buffer drops: {}. Correlation overflows: {}. Unmatched entries: {}. Lifecycle gaps: {}. Reader truncations: {}.</li><li>Recorded lifecycle diagnostic flags: {}.</li></ul></details>",
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3],
+        counts[4],
+        escape(&causes)
+    )
+}
+
 fn landlock_verification_explanation(status: &str) -> &'static str {
     match status {
         "verified" => {
@@ -1822,6 +1893,9 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
                     row.collector_documents.get(collector),
                 ));
             }
+        }
+        if let Some(diagnostic) = row.collector_documents.get("landlock-failure-diagnostic") {
+            html.push_str(&render_landlock_failure_diagnostic(diagnostic));
         }
         for document in [landlock, diagnostic].into_iter().flatten() {
             html.push_str(&format!(
@@ -2432,9 +2506,49 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
             "<p>Callback candidate observations unavailable or invalid.</p>".into()
         }),
     };
+    let replay = document
+        .get("replay_apply_observation")
+        .map(render_streamed_apply_observation)
+        .unwrap_or_default();
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{callbacks}"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{callbacks}{replay}"
     ))
+}
+
+fn render_streamed_apply_observation(value: &Value) -> String {
+    fn checked(value: &Value) -> Option<String> {
+        if !crate::measurements::supervisor_observation::valid_streamed_partition(value) {
+            return None;
+        }
+        let quality = match value.get("marker_quality")?.as_str()? {
+            "unqualified-live-attach" => "unqualified live attachment",
+            "recorded-loss" => "recorded marker loss",
+            "not-recorded" => "markers not recorded",
+            _ => return None,
+        };
+        let observed = value.get("observed")?.as_u64()?;
+        let assigned = value.get("assigned")?.as_array()?;
+        let unmatched = value.get("unmatched")?.as_object()?;
+        let mut rows = String::new();
+        for item in assigned {
+            let turn = item.get("turn")?.as_u64()?;
+            let hook = item.get("hook")?.as_u64()?;
+            let count = item.get("count")?.as_u64()?;
+            rows.push_str(&format!(
+                "<tr><td>{turn}</td><td>{hook}</td><td>{count}</td></tr>"
+            ));
+        }
+        let mut unassigned = 0u64;
+        for count in unmatched.values() {
+            unassigned = unassigned.checked_add(count.as_u64()?)?;
+        }
+        Some(format!(
+            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+        ))
+    }
+    checked(value).unwrap_or_else(|| {
+        "<p>Replay apply interval observations unavailable or invalid.</p>".into()
+    })
 }
 
 #[cfg(test)]
@@ -3863,6 +3977,10 @@ fn render_turn_collector_summary(stage: &Path, rows: &[BenchmarkData]) -> String
                 row.collector_documents
                     .get("apparmor-complete-event-details"),
             ));
+            html.push_str(&render_session_temporal_summaries(&row.collector_documents));
+            html.push_str(&render_supervisor_observations(
+                row.collector_documents.get("supervisor-observation-report"),
+            ));
             html.push_str("</details>");
         }
     }
@@ -3881,7 +3999,7 @@ fn render_turn_collector_evidence(
     let mut html = if apparmor.is_some() || landlock.is_some() {
         render_context_comparison(apparmor, landlock)
     } else {
-        "<p>AppArmor and Landlock temporal accounting unavailable.</p>".into()
+        "<p>AppArmor and Landlock lifecycle-turn accounting unavailable. Separate recorded session-window and replay-supervisor observations, when available, are shown below.</p>".into()
     };
     html.push_str(&context_capture_losses("AppArmor", apparmor_losses));
     html.push_str(&context_capture_losses("Landlock", landlock_losses));
@@ -4192,6 +4310,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn streamed_replay_apply_report_checks_counts_and_does_not_render_untrusted_text() {
+        let valid = serde_json::json!({"status":"partial","marker_quality":"unqualified-live-attach",
+            "observed":3,"assigned":[{"turn":1,"hook":7,"count":2}],
+            "unmatched":{"outside-observed-apply":1}});
+        let html = render_streamed_apply_observation(&valid);
+        assert!(html.contains("Replay apply interval observations"));
+        assert!(html.contains("not causal ownership"));
+        assert!(html.contains("<td>7</td><td>2</td>"));
+        let mut malformed = valid.clone();
+        malformed["observed"] = 4.into();
+        assert!(render_streamed_apply_observation(&malformed).contains("unavailable or invalid"));
+        for quality in ["recorded-loss", "not-recorded"] {
+            let mut lost = valid.clone();
+            lost["marker_quality"] = quality.into();
+            assert!(render_streamed_apply_observation(&lost).contains("unavailable or invalid"));
+            lost["assigned"] = serde_json::json!([]);
+            lost["unmatched"] = serde_json::json!({"marker-unavailable-or-loss":3});
+            assert!(
+                render_streamed_apply_observation(&lost)
+                    .contains("Replay apply interval observations")
+            );
+        }
+        malformed = valid;
+        malformed["unmatched"] = serde_json::json!({"<script>":1});
+        assert!(!render_streamed_apply_observation(&malformed).contains("<script>"));
+    }
+
+    #[test]
     fn session_temporal_report_is_bounded_and_unverified() {
         let valid = serde_json::json!({
             "schema_version":1,"collector":"apparmor","status":"temporal-observation",
@@ -4252,6 +4398,73 @@ mod tests {
         assert!(summary.contains("correlation overflows: unknown"));
         assert!(summary.contains("reader truncations: 1"));
         assert!(summary.contains("Lifecycle reconciliation: unavailable-recorded-loss"));
+    }
+
+    #[test]
+    fn failed_landlock_diagnostic_is_typed_and_never_qualifies_observations() {
+        let value = json!({"schema_version":1,"status":"recorded-unverified",
+            "attempt_association":"unverified","capture_association":"unverified",
+            "integrity":{"ring_buffer_drops":0,"correlation_overflows":0,"unmatched_entries":0,
+                "lifecycle_gaps":1,"reader_truncations":0},"lifecycle_causes":["residual_admitted"]});
+        let html = render_landlock_failure_diagnostic(&value);
+        assert!(html.contains("Lifecycle gaps: 1"));
+        assert!(html.contains("residual_admitted"));
+        assert!(html.contains("collector result remains unavailable"));
+        assert!(
+            html.contains(
+                "association with this run and the failed collector receipt is unverified"
+            )
+        );
+        assert!(html.contains("may be stale or may have changed during or after reading"));
+        let mut bad_association = value.clone();
+        bad_association["attempt_association"] = json!("verified");
+        assert!(render_landlock_failure_diagnostic(&bad_association).contains("unavailable"));
+        let mut bad = value;
+        bad["lifecycle_causes"] = json!(["<script>private</script>"]);
+        let html = render_landlock_failure_diagnostic(&bad);
+        assert!(html.contains("unavailable"));
+        assert!(!html.contains("private"));
+    }
+
+    #[test]
+    fn failed_landlock_real_html_report_when_supplied() {
+        let Some(capture) = std::env::var_os("ASB_TEST_LANDLOCK_FAILURE_CAPTURE") else {
+            return;
+        };
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-failure-html-")
+                .unwrap();
+        let manifest = root.join("sweep.toml");
+        fs::write(&manifest, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='opencode'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        fs::create_dir_all(&measurements).unwrap();
+        fs::write(
+            measurements.join("run.json"),
+            r#"{"status":"failed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        for name in ["landlock.stdout", "landlock.json", "execution-target.json"] {
+            fs::copy(Path::new(&capture).join(name), measurements.join(name)).unwrap();
+        }
+        let loaded = source::load_at(manifest.to_str().unwrap(), None, None).unwrap();
+        let prepared = PreparedReport::prepare(ValidatedReport::validate(loaded).unwrap()).unwrap();
+        write_landlock_report(&root, &prepared).unwrap();
+        let html = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
+        assert!(html.contains("Landlock failure diagnostic (recorded, unverified)"));
+        assert!(html.contains("Lifecycle gaps: 1"));
+        assert!(html.contains("residual_admitted"));
+        assert!(html.contains("collector result remains unavailable"));
+        assert!(
+            html.contains(
+                "association with this run and the failed collector receipt is unverified"
+            )
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4322,7 +4535,7 @@ mod tests {
     #[test]
     fn turn_collector_evidence_keeps_missing_legacy_and_invalid_data_unavailable() {
         let missing = render_turn_collector_evidence(None, None, None, None, None, None);
-        assert!(missing.contains("temporal accounting unavailable"));
+        assert!(missing.contains("lifecycle-turn accounting unavailable"));
         assert!(missing.contains("unavailable or unverified"));
         assert!(missing.contains("capture loss counters: unavailable"));
         let malformed = json!({"events":1,"context_available":true,
@@ -4449,7 +4662,10 @@ mod tests {
                 "{name}"
             );
             if summary {
-                assert!(html.contains("temporal accounting unavailable"), "{name}");
+                assert!(
+                    html.contains("lifecycle-turn accounting unavailable"),
+                    "{name}"
+                );
             }
             write_landlock_report(&stage, &prepared).unwrap();
             assert_eq!(
@@ -4493,6 +4709,77 @@ mod tests {
         let html = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
         assert!(html.contains("Replay supervisor observations"));
         assert!(html.contains("Unavailable: not recorded"));
+        write_turn_report(&root, &prepared).unwrap();
+        let turn_html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+        assert!(turn_html.contains("Security collector observations by agent"));
+        assert!(turn_html.contains("Replay supervisor observations"));
+        assert!(turn_html.contains("Unavailable: not recorded"));
+        assert!(turn_html.contains("not causal attribution"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn turn_report_shows_session_observations_and_rejects_malformed_summaries() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "security-turn-session-observations-",
+        )
+        .unwrap();
+        let manifest = root.join("sweep.toml");
+        fs::write(&manifest, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='pi'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        fs::create_dir_all(&measurements).unwrap();
+        fs::write(
+            measurements.join("run.json"),
+            r#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        let loaded = source::load_at(manifest.to_str().unwrap(), None, None).unwrap();
+        let mut prepared =
+            PreparedReport::prepare(ValidatedReport::validate(loaded).unwrap()).unwrap();
+        let valid = json!({
+            "schema_version":1,"collector":"apparmor","status":"temporal-observation",
+            "observed":5,"by_session_turn":[{"session":1,"turn":2,"events":2}],
+            "outside_observed_windows":1,"boundary":1,"overlapping_windows":1,
+            "invalid_clock_or_interval":0,"untrusted":"<script>private</script>"
+        });
+        let docs = &mut prepared.data.rows[0].collector_documents;
+        docs.insert("apparmor-session-temporal".into(), valid.clone());
+        docs.insert(
+            "landlock-supervisor-session-temporal".into(),
+            json!({"status":"unavailable","reason":"supervisor stream admission or handoff unavailable"}),
+        );
+        write_turn_report(&root, &prepared).unwrap();
+        let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+        assert!(html.contains("AppArmor observed session timing (recorded, unverified)"));
+        assert!(html.contains("<td>1</td><td>2</td><td>2</td>"));
+        assert!(html.contains("Landlock supervisor observed session timing unavailable"));
+        assert!(html.contains("supervisor stream admission or handoff unavailable"));
+        assert!(html.contains("do not establish causal ownership"));
+        assert!(html.contains("lifecycle-turn accounting unavailable"));
+        assert!(!html.contains("<script>private</script>"));
+        assert!(!html.contains("private"));
+
+        let docs = &mut prepared.data.rows[0].collector_documents;
+        let mut malformed = valid;
+        malformed["observed"] = 6.into();
+        docs.insert("apparmor-session-temporal".into(), malformed);
+        docs.insert(
+            "landlock-supervisor-session-temporal".into(),
+            json!({"status":"unavailable","reason":"<script>private</script>"}),
+        );
+        write_turn_report(&root, &prepared).unwrap();
+        let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+        assert!(html.contains("invalid recorded summary"));
+        assert!(html.contains("Reason: reason unavailable"));
+        assert!(!html.contains("<td>1</td><td>2</td><td>2</td>"));
+        assert!(!html.contains("<script>private</script>"));
+        assert!(!html.contains("private"));
         fs::remove_dir_all(root).unwrap();
     }
 
