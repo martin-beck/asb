@@ -120,7 +120,7 @@ def render(functions: list[Function], relations: set[tuple[str, str, str]], kind
         # Graphviz 2.43's hierarchical dot ranking can fail init_rank and spin
         # indefinitely on the full graph. Preserve every node, module box,
         # directed edge and label instead of pruning the graph to fit dot.
-        'newrank=false, nodesep=0.18, pad=0.25, rankdir=LR, ranksep=0.8, forcelabels=true, '
+        'newrank=false, nodesep=0.18, pad=0.25, rankdir=LR, ranksep=0.8, '
         # Edge concentration can corrupt clustered layouts in Graphviz 2.43
         # (contain_nodes/rebuild_vlists errors and a segmentation fault).
         # Keep each call edge explicit; this also preserves its hover label.
@@ -152,12 +152,9 @@ def render(functions: list[Function], relations: set[tuple[str, str, str]], kind
         callee = by_id[target]
         style = "solid" if kind == "dataflow" else "dashed"
         label = f"{caller.name}() -> {callee.name}()" if kind == "dataflow" else f"calls {callee.name}()"
-        # External labels do not create synthetic nodes in rank assignment.
-        # Ordinary edge labels made the complete clustered graph time out or
-        # fail init_rank on Graphviz 2.43 as a few adapter functions were added.
-        # Keep every relation and force all labels to remain visible; neither
-        # graph pruning nor a longer timeout is necessary.
-        lines.append(f'    {source} -> {target} [xlabel="{label}", style="{style}"];')
+        # The SVG renderer places labels after layout. Graphviz's global
+        # exterior-label placement becomes prohibitively expensive here.
+        lines.append(f'    {source} -> {target} [tooltip="{escape(label)}", style="{style}"];')
 
     if kind == "control":
         roots = sorted({function.ident for function in functions} - {target for _, target, _ in relations})

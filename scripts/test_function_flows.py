@@ -6,8 +6,10 @@ import shutil
 import subprocess
 import unittest
 import xml.etree.ElementTree as ET
+from unittest.mock import patch
 
 from generate_function_flows import Function, render
+from render_function_flow import render_svg
 
 
 class FlowLayoutTests(unittest.TestCase):
@@ -25,19 +27,22 @@ class FlowLayoutTests(unittest.TestCase):
             self.assertIn("newrank=false", diagram)
             self.assertNotIn("nslimit", diagram)
             self.assertNotIn("constraint=false", diagram)
-            self.assertIn("forcelabels=true", diagram)
-            self.assertEqual(diagram.count("[xlabel="), len(relations))
+            self.assertEqual(diagram.count("[tooltip="), len(relations))
             for source, target, _ in relations:
                 self.assertEqual(diagram.count(f"    {source} -> {target} ["), 1)
             if shutil.which("dot"):
-                result = subprocess.run(["dot", "-Tsvg"], input=diagram, text=True,
+                result = subprocess.run(["python3", str(Path(__file__).with_name("render_function_flow.py")),
+                                         "/dev/stdin", "/dev/stdout"], input=diagram, text=True,
                                         capture_output=True, timeout=15)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 root = ET.fromstring(result.stdout)
                 groups = root.findall(".//{http://www.w3.org/2000/svg}g")
                 self.assertEqual(sum(group.get("class") == "edge" for group in groups), len(relations))
-                self.assertTrue(all(group.find("{http://www.w3.org/2000/svg}text") is not None
-                                    for group in groups if group.get("class") == "edge"))
+                for group in (group for group in groups if group.get("class") == "edge"):
+                    text = group.find("{http://www.w3.org/2000/svg}text")
+                    link = group.find(".//{http://www.w3.org/2000/svg}a")
+                    self.assertIsNotNone(text)
+                    self.assertEqual(text.text, link.get("{http://www.w3.org/1999/xlink}title"))
 
     def test_real_project_layout_renders_with_bounded_runtime(self):
         if not shutil.which("dot"):
@@ -52,7 +57,8 @@ class FlowLayoutTests(unittest.TestCase):
         self.assertTrue(all(function.file.startswith("crates/") for function in functions))
         relations = edges(functions)
         for kind in ("dataflow", "control"):
-            result = subprocess.run(["dot", "-Tsvg"], input=render(functions, relations, kind),
+            result = subprocess.run(["python3", str(Path(__file__).with_name("render_function_flow.py")),
+                                     "/dev/stdin", "/dev/stdout"], input=render(functions, relations, kind),
                                     text=True, capture_output=True, timeout=45)
             self.assertEqual(result.returncode, 0, result.stderr)
             root = ET.fromstring(result.stdout)
@@ -76,8 +82,15 @@ class FlowLayoutTests(unittest.TestCase):
                      Function("B", "local", "first", "fixture.rs", 2, "{}", True),
                      Function("C", "remote", "second", "fixture.rs", 3, "{}", True)]
         diagram = render(functions, {("A", "B", "local"), ("B", "C", "remote")}, "control")
-        self.assertIn('A -> B [xlabel="calls local()", style="dashed"]', diagram)
-        self.assertIn('B -> C [xlabel="calls remote()", style="dashed"]', diagram)
+        self.assertIn('A -> B [tooltip="calls local()", style="dashed"]', diagram)
+        self.assertIn('B -> C [tooltip="calls remote()", style="dashed"]', diagram)
+
+    def test_renderer_rejects_missing_edge_label_or_path(self):
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"><g class="edge"/></svg>'
+        with patch("render_function_flow.subprocess.run") as run:
+            run.return_value.stdout = svg
+            with self.assertRaisesRegex(ValueError, "missing its label or path"):
+                render_svg("digraph {}")
 
 
 if __name__ == "__main__":
