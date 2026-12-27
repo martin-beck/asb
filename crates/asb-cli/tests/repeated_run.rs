@@ -2174,6 +2174,102 @@ fn rewrite_bundle(
     zip.finish().unwrap();
 }
 
+fn mark_snapshot_track_incomplete(project: &Project) {
+    use std::io::Write;
+    let path = project.0.join("new-recording.jsonl");
+    let mut archive =
+        asb_cli::cassette::Archive::open(&path, asb_cli::cassette::Limits::default()).unwrap();
+    let mut manifest = archive.manifest().clone();
+    let payloads = manifest
+        .tracks
+        .iter()
+        .map(|track| (track.id, archive.read_track(track.id).unwrap()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut artifacts = Vec::new();
+    for track in &manifest.tracks {
+        for artifact in &track.artifacts {
+            artifacts.push((
+                track.id,
+                artifact.kind.clone(),
+                archive.read_artifact(track.id, &artifact.kind).unwrap(),
+            ));
+        }
+    }
+    drop(archive);
+    let bytes = b"snapshot fixture".to_vec();
+    let track = &mut manifest.tracks[0];
+    track.complete = false;
+    track.artifacts.push(asb_cli::cassette::Artifact {
+        kind: "workspace-snapshots".into(),
+        bytes: bytes.len() as u64,
+        sha256: asb_cli::cassette::digest(&bytes),
+    });
+    artifacts.push((track.id, "workspace-snapshots".into(), bytes));
+    let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file("manifest.json", options).unwrap();
+    zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    for (id, payload) in payloads {
+        zip.start_file(format!("tracks/{id}.jsonl"), options)
+            .unwrap();
+        zip.write_all(&payload).unwrap();
+    }
+    for (id, kind, bytes) in artifacts {
+        zip.start_file(format!("artifacts/{id}/{kind}.jsonl"), options)
+            .unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn automatic_snapshot_replay_discloses_recorded_incomplete_status() {
+    let project = Project::new();
+    project.config(1);
+    let provider = RecordingProvider::new();
+    assert!(record(&project, &provider, None).status.success());
+    drop(provider);
+    mark_snapshot_track_incomplete(&project);
+    let output = replay_bundle(&project, &["--seed", "42"]);
+    let events = records(&output.stdout);
+    let warning = events
+        .iter()
+        .position(|row| row["code"] == "incomplete-track")
+        .unwrap();
+    assert_eq!(events[warning]["track_ids"], json!([1]));
+    assert_eq!(events[warning]["complete"], false);
+    assert_eq!(events[warning]["strict_matching"], true);
+    assert_eq!(events[warning]["full_consumption_required"], true);
+    assert!(
+        warning
+            < events
+                .iter()
+                .position(|row| row.get("task").is_some())
+                .unwrap()
+    );
+    let plan = events
+        .iter()
+        .find(|row| row["type"] == "execution-plan")
+        .unwrap()["path"]
+        .as_str()
+        .unwrap();
+    let plan: Value = serde_json::from_slice(&fs::read(plan).unwrap()).unwrap();
+    assert_eq!(plan["replay_inputs"][0]["complete"], false);
+    let human = replay_with_format(
+        &project,
+        Some("new-recording.jsonl"),
+        &["--seed", "42"],
+        false,
+    );
+    let output = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        output.contains("Warning: selected track(s) 1 are marked incomplete"),
+        "{output}"
+    );
+}
+
 #[test]
 fn bundled_replay_rejects_each_compatibility_difference_before_client_launch() {
     let project = Project::new();
@@ -2578,7 +2674,7 @@ fn incomplete_numeric_track_keeps_strict_full_consumption_and_continues_complete
     assert!(!human.status.success());
     let text = String::from_utf8(human.stdout).unwrap();
     let warning = text
-        .find("Warning: selected track(s) 1 are incomplete")
+        .find("Warning: selected track(s) 1 are marked incomplete")
         .unwrap();
     assert!(warning < text.find("success_rate=").unwrap());
     assert!(text.contains("strict matching and full consumption are still required"));

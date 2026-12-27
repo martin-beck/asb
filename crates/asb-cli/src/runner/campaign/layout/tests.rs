@@ -493,6 +493,9 @@ fn legacy_snapshot_bundle_preserves_unknown_status_and_can_be_selected() {
     bundle.replay_inputs[0].workspace_snapshots =
         Some(PathBuf::from("inputs/workspace-snapshots-64.tar"));
     assert!(bundle.validate_layout().is_ok());
+    bundle.replay_inputs[0].complete = Some(false);
+    assert!(bundle.validate_layout().is_ok());
+    bundle.replay_inputs[0].complete = None;
     bundle.replay_selection.as_mut().unwrap().selector = Some(crate::cassette::Selector::Id(64));
     assert!(bundle.validate_layout().is_ok());
     bundle.replay_inputs[0].workspace_snapshots =
