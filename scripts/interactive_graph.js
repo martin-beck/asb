@@ -5,6 +5,7 @@
   const tooltip = document.getElementById('tooltip');
   const selection = document.getElementById('selection');
   const search = document.getElementById('search');
+  const instructions = selection.textContent;
   const nodes = [...canvas.querySelectorAll('.node')];
   const edges = [...canvas.querySelectorAll('.edge')];
   const clusters = [...canvas.querySelectorAll('.cluster')];
@@ -103,7 +104,10 @@
         element.appendChild(hit);
         edgeHitPaths.push({ edge: element, path: hit });
       });
+      // The enclosing edge is the one focusable relation, not Graphviz's link.
+      if (element.classList.contains('edge')) element.querySelectorAll(':scope > g > a').forEach((link) => link.setAttribute('tabindex', '-1'));
     });
+    edges.forEach((edge, index) => edge.setAttribute('tabindex', index === 0 ? '0' : '-1'));
     svg.querySelectorAll('title').forEach((title) => title.remove());
     document.getElementById('counts').textContent = `${nodes.length} nodes · ${edges.length} edges · ${clusters.length} modules`;
 
@@ -239,13 +243,13 @@
       elements.forEach((item) => item.classList.remove('is-hovered'));
       state.hover = null;
       hideTooltip();
-      if (state.pinned === element) { clearPinned(); selection.textContent = 'Hover an element for details. Drag to pan; scroll to zoom.'; return; }
+      if (state.pinned === element) { clearPinned(); selection.textContent = instructions; return; }
       clearPinned(); state.pinned = element; state.pinnedParts = new Set(relatedTo(element)); state.pinnedParts.forEach((item) => item.classList.add('is-pinned')); selection.textContent = titleOf(element);
       if (element.classList.contains('edge')) { const ends = edgeEnds(element), target = ends[reverseEdge ? 0 : 1]; centerElements([...state.pinnedParts, ...(target ? [target] : [])]); } else centerElements([...state.pinnedParts]);
       state.hover = null;
       rasterDirty = true;
     }
-    function clearAll() { clearPinned(); setHover(null); elements.forEach((item) => item.classList.remove('is-dimmed', 'is-selected', 'is-related')); selection.textContent = 'Hover an element for details. Drag to pan; scroll to zoom.'; }
+    function clearAll() { clearPinned(); setHover(null); elements.forEach((item) => item.classList.remove('is-dimmed', 'is-selected', 'is-related')); selection.textContent = instructions; }
 
     viewport.addEventListener('pointermove', (event) => {
       if (state.gesture?.dragging) return;
@@ -285,7 +289,24 @@
     viewport.addEventListener('lostpointercapture', () => { if (!state.pointers.size) { state.gesture = null; state.pressTarget = null; viewport.classList.remove('dragging'); } });
     viewport.addEventListener('click', (event) => { if (state.suppressClickUntil > performance.now()) { event.preventDefault(); event.stopPropagation(); return; } if (event.target === viewport || event.target === canvas) clearAll(); });
     viewport.addEventListener('wheel', (event) => { event.preventDefault(); const rect = viewport.getBoundingClientRect(), x = event.clientX - rect.left, y = event.clientY - rect.top, scale = Math.max(.02, Math.min(4, state.scale * Math.pow(1.0018, -event.deltaY))); state.tx = x - (x - state.tx) * scale / state.scale; state.ty = y - (y - state.ty) * scale / state.scale; state.scale = scale; useRaster(); scheduleTransform(); stopRaster(); }, { passive: false });
-    viewport.addEventListener('keydown', (event) => { if (event.key !== 'Enter' && event.key !== ' ') return; const target = graphAncestor(event.target); if (target) { event.preventDefault(); select(target); } });
+    viewport.addEventListener('focusin', (event) => {
+      const target = graphAncestor(event.target);
+      if (target) selection.textContent = titleOf(target);
+    });
+    viewport.addEventListener('keydown', (event) => {
+      const target = graphAncestor(event.target);
+      if (!target) return;
+      if (target.classList.contains('edge') && ['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+        const query = search.value.trim().toLowerCase();
+        const choices = edges.filter((edge) => !query || titleOf(edge).toLowerCase().includes(query));
+        if (!choices.length) return;
+        const index = choices.indexOf(target);
+        const next = event.key === 'Home' ? choices[0] : event.key === 'End' ? choices[choices.length - 1] :
+          choices[(index < 0 ? 0 : (index + (['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1) + choices.length) % choices.length)];
+        event.preventDefault();
+        target.setAttribute('tabindex', '-1'); next.setAttribute('tabindex', '0'); next.focus(); centerElements([next]);
+      } else if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(target); }
+    });
     document.getElementById('fit').addEventListener('click', () => { clearAll(); fit(); });
     document.getElementById('reset').addEventListener('click', () => { clearAll(); fit(false); });
     document.getElementById('zoom-in').addEventListener('click', () => { state.scale = Math.min(4, state.scale * 1.25); applyTransform(); });

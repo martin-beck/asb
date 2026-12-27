@@ -133,8 +133,71 @@ class FlowLayoutTests(unittest.TestCase):
 
     def test_interactive_edge_hitboxes_include_graphviz_link_paths(self):
         script = Path(__file__).with_name("interactive_graph.js").read_text(encoding="utf-8")
+        css = Path(__file__).with_name("interactive_graph.css").read_text(encoding="utf-8")
         self.assertIn(":scope > path, :scope > g > a > path", script)
         self.assertIn("element.getAttribute('aria-label')", script)
+        self.assertIn("edge:is(.is-hovered, .is-pinned, :focus) path:not(.edge-hitbox)", css)
+        self.assertIn("edge:is(.is-hovered, .is-pinned, :focus) polygon", css)
+        self.assertIn("edges.forEach((edge, index) => edge.setAttribute('tabindex', index === 0 ? '0' : '-1'))", script)
+        self.assertIn("titleOf(edge).toLowerCase().includes(query)", script)
+        self.assertIn("next.focus(); centerElements([next])", script)
+        self.assertIn("link.setAttribute('tabindex', '-1')", script)
+
+    def test_interactive_edges_in_chromium_when_requested(self):
+        browser = os.environ.get("ASB_TEST_CHROMIUM")
+        if not browser:
+            self.skipTest("set ASB_TEST_CHROMIUM to qualify interactive graph in a browser")
+        import tempfile
+        functions = [Function(f"F{i}", f"function_{i}", "fixture", "fixture.rs", i + 1, "{}", True)
+                     for i in range(4)]
+        svg = render_svg(render(functions, {(f"F{i}", f"F{(i + 1) % 4}", "call")
+                                            for i in range(4)}, "control"))
+        script_dir = Path(__file__).parent
+        page = (script_dir / "interactive_graph_template.html").read_text(encoding="utf-8")
+        for token, value in (("__TITLE__", "Fixture"), ("__SVG__", svg),
+                             ("__CSS__", (script_dir / "interactive_graph.css").read_text()),
+                             ("__JS__", (script_dir / "interactive_graph.js").read_text())):
+            page = page.replace(token, value)
+        probe = """<script>
+        function probe(attempt = 0) {
+          if (document.querySelectorAll('.edge-hitbox').length < 4 && attempt < 100) {
+            setTimeout(() => probe(attempt + 1), 20); return;
+          }
+          try {
+            const edges = [...document.querySelectorAll('.edge')];
+            const edge = edges[0], path = edge.querySelector('g > a > path');
+            const arrow = edge.querySelector('g > a > polygon');
+            if (!path || !arrow || edges.filter(e => e.tabIndex === 0).length !== 1) throw Error('edge setup');
+            edge.classList.add('is-hovered');
+            if (getComputedStyle(path).stroke !== 'rgb(37, 99, 235)' ||
+                getComputedStyle(arrow).fill !== 'rgb(37, 99, 235)') throw Error('hover highlight');
+            edge.classList.remove('is-hovered'); edge.focus();
+            if (getComputedStyle(path).stroke !== 'rgb(37, 99, 235)' ||
+                !document.getElementById('selection').textContent.includes(edge.getAttribute('aria-label'))) throw Error('focus');
+            edge.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true}));
+            if (document.activeElement !== edges[1] || edges.filter(e => e.tabIndex === 0).length !== 1) throw Error('keyboard');
+            const search = document.getElementById('search');
+            search.value = document.getElementById('selection').textContent.split(' → ')[1];
+            search.dispatchEvent(new Event('input', {bubbles:true}));
+            if (edges[1].classList.contains('is-dimmed')) throw Error('search mismatch:' + search.value);
+            edges[1].dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true}));
+            if (document.activeElement.classList.contains('is-dimmed')) throw Error('filtered keyboard');
+            document.body.dataset.probe = 'passed';
+          } catch (error) { document.body.dataset.probe = 'failed:' + error.message; }
+        }
+        setTimeout(probe, 20);
+        </script>"""
+        page = page.replace("</body>", probe + "</body>")
+        with tempfile.TemporaryDirectory(prefix="asb-graph-browser-") as temporary:
+            fixture = Path(temporary) / "fixture.html"
+            fixture.write_text(page, encoding="utf-8")
+            result = subprocess.run([browser, "--headless", "--no-sandbox", "--disable-gpu",
+                                     "--virtual-time-budget=3000", "--dump-dom", fixture.as_uri()],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('data-probe="passed"', result.stdout,
+                          re.search(r'data-probe="[^"]*"', result.stdout).group(0)
+                          if 'data-probe="' in result.stdout else result.stderr)
 
     def test_control_endpoints_annotate_real_functions_without_fake_calls(self):
         functions = [Function("A", "start", "first", "fixture.rs", 1, "{}", True),

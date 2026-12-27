@@ -1095,6 +1095,11 @@ cycles, without the clustered hierarchical-ranking failure in Graphviz 2.43.
 The trait/UML renderer remains unchanged. Diagram regressions verify all node,
 edge and label counts against the complete current source and normalize paths
 so absolute-path tests exercise the same graph as relative-path build commands.
+Dense diagrams hide labels that cannot be placed without overlap; hover or
+focus their edges to reveal the exact relation. In the interactive HTML, edges
+share one tab stop: arrow keys browse edges and the search field filters that
+browsing. Standalone SVGs do not provide this search or roving navigation;
+their individual edges remain keyboard-focusable.
 
 `make build` does not generate diagrams or interactive views. Run `make uml`,
 `make flows`, or `make interactive` explicitly when updating the local or
