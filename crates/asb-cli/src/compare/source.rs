@@ -2529,12 +2529,21 @@ pub(super) fn attach_supervisor_run_observation(
         "landlock-supervisor-session-temporal",
     ] {
         if let Some(value) = documents.get_mut(name)
-            && let Some(join) = value.get_mut("replay_apply_observation")
+            && let Some(join) = value.get("replay_apply_observation")
             && join["status"] == "partial"
         {
             let current_attempt = attempt.is_some()
                 && observation["controller_attempt"].as_str() == attempt
-                && observation["settlement_status"] == "settled-unqualified";
+                && observation["settlement_status"] == "settled-unqualified"
+                && matches!(observation["schema_version"].as_u64(), Some(1..=3))
+                && observation["scope"] == "live-attach-unqualified"
+                && observation["target"]["pid"]
+                    .as_u64()
+                    .is_some_and(|pid| pid > 0 && u32::try_from(pid).is_ok())
+                && observation["target"]["start_time_ticks"]
+                    .as_u64()
+                    .is_some_and(|ticks| ticks > 0)
+                && observation["target"] == value["target"];
             let assigned = join["assigned"].as_array();
             let rows_valid = assigned.is_some_and(|rows| {
                 rows.len() <= 16_384
@@ -2545,7 +2554,7 @@ pub(super) fn attach_supervisor_run_observation(
                     })
             });
             if !current_attempt || !rows_valid || !identity_valid {
-                *join = serde_json::json!({"status":"unavailable","reason":"current replay identity or turn binding unavailable"});
+                value["replay_apply_observation"] = serde_json::json!({"status":"unavailable","reason":"current replay identity or turn binding unavailable"});
             }
         }
     }
@@ -3383,7 +3392,8 @@ mod landlock_qualification_tests {
         let identity = serde_json::json!({"schema_version":1,"agent":"pi","completed_exchanges":1,"overflow":false,"unassigned_count":0,
             "assigned":[{"ordinal":0,"semantic_operation":"turn-1-tool-1","turn":1,"broker_observed_snapshot_sequence":2}]});
         let run = serde_json::json!({"native_replay_consumed":true,"replay_selection":{"tools":"native-snapshot"},
-            "task":{"attempt_id":attempt},"supervisor_observation":{"controller_attempt":attempt,"settlement_status":"settled-unqualified"}});
+            "task":{"attempt_id":attempt},"supervisor_observation":{"schema_version":3,"scope":"live-attach-unqualified",
+                "target":{"pid":42,"start_time_ticks":100},"controller_attempt":attempt,"settlement_status":"settled-unqualified"}});
         let join =
             serde_json::json!({"status":"partial","assigned":[{"turn":1,"hook":7,"count":1}]});
         let initial = BTreeMap::from([
@@ -3401,7 +3411,11 @@ mod landlock_qualification_tests {
             ),
             (
                 "apparmor-supervisor-session-temporal".into(),
-                serde_json::json!({"replay_apply_observation":join}),
+                serde_json::json!({"target":{"pid":42,"start_time_ticks":100},"replay_apply_observation":join}),
+            ),
+            (
+                "landlock-supervisor-session-temporal".into(),
+                serde_json::json!({"target":{"pid":42,"start_time_ticks":100},"replay_apply_observation":join}),
             ),
         ]);
         let mut valid = initial.clone();
@@ -3410,6 +3424,34 @@ mod landlock_qualification_tests {
             valid["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
             "partial"
         );
+        assert_eq!(
+            valid["landlock-supervisor-session-temporal"]["replay_apply_observation"]["status"],
+            "partial"
+        );
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!({"schema_version":3,"target":{"pid":42,"start_time_ticks":100},"controller_attempt":attempt,"settlement_status":"settled-unqualified"}),
+            serde_json::json!({"schema_version":3,"scope":"other","target":{"pid":42,"start_time_ticks":100},"controller_attempt":attempt,"settlement_status":"settled-unqualified"}),
+            serde_json::json!({"schema_version":4,"scope":"live-attach-unqualified","target":{"pid":42,"start_time_ticks":100},"controller_attempt":attempt,"settlement_status":"settled-unqualified"}),
+            serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified","target":{"pid":0,"start_time_ticks":100},"controller_attempt":attempt,"settlement_status":"settled-unqualified"}),
+            serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified","target":{"pid":42,"start_time_ticks":0},"controller_attempt":attempt,"settlement_status":"settled-unqualified"}),
+            serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified","target":{"pid":43,"start_time_ticks":100},"controller_attempt":attempt,"settlement_status":"settled-unqualified"}),
+            serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified","target":{"pid":42,"start_time_ticks":101},"controller_attempt":attempt,"settlement_status":"settled-unqualified"}),
+        ] {
+            let mut altered = run.clone();
+            altered["supervisor_observation"] = invalid;
+            let mut documents = initial.clone();
+            attach_supervisor_run_observation(&altered, &mut documents);
+            for name in [
+                "apparmor-supervisor-session-temporal",
+                "landlock-supervisor-session-temporal",
+            ] {
+                assert_eq!(
+                    documents[name]["replay_apply_observation"]["status"],
+                    "unavailable"
+                );
+            }
+        }
         let mut stale = run.clone();
         stale["task"]["attempt_id"] = "asb-00000000000000010000000000000003".into();
         let mut documents = initial.clone();

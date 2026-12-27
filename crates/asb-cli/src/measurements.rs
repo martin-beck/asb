@@ -7042,10 +7042,6 @@ mod tests {
             captures: captured,
             _directory_owner: owner,
         };
-        let permit = supervisor_stream::StreamPermit::acquire_for_test();
-        let stream = projection
-            .stream_bounded(target, Instant::now() + Duration::from_secs(30))
-            .unwrap();
         let clock = turns::current_monotonic_clock_evidence().unwrap();
         let boundaries = turns::Boundaries {
             schema_version: 1,
@@ -7065,40 +7061,28 @@ mod tests {
                 tool_calls: None,
             }],
         };
-        let sessions = turns::SessionTimeline::pi_root(&boundaries);
-        let execution = serde_json::json!({"schema_version":1,"status":"observed",
-            "scope":"controller-post-resume-observation-v1","clock":"CLOCK_MONOTONIC",
-            "root":null,"live_observations":0,"start_bound_ns":1,"end_bound_ns":u64::MAX,
-            "phase_clock_begin":clock,"phase_clock_end":clock});
-        let streamed = supervisor_stream::summarize_bounded(
-            supervisor_stream::ReservedStream::new(stream, permit),
-            target,
-            boundaries,
-            sessions,
-            execution,
-            supervisor_stream::JoinBinding::default(),
-            Instant::now() + Duration::from_secs(30),
-        )
-        .unwrap();
-        for item in &streamed {
-            assert_ne!(item["status"], "unavailable", "{item}");
-            let joined = &item["replay_apply_observation"];
-            assert_eq!(joined["status"], "partial", "{item}");
-            assert!(joined["observed"].as_u64().unwrap() > 0);
-            assert_eq!(joined["assigned"], serde_json::json!([]));
-            assert_eq!(
-                joined["observed"].as_u64().unwrap(),
-                joined["unmatched"]
-                    .as_object()
-                    .unwrap()
-                    .values()
-                    .map(|value| value.as_u64().unwrap())
-                    .sum::<u64>()
-            );
-        }
         let measurements = root.join("sweep-results/000-0/measurements");
         let mut session = Session::start_with_collectors(&measurements, &[], None).unwrap();
         session.supervisor_observation = Some(observation.clone());
+        session.restore_test_execution_phase(&serde_json::json!({
+            "clock_domain":boundaries.clock_domain,"start_bound_ns":1,"exit_bound_ns":u64::MAX,
+            "phase_clock_begin":clock,"phase_clock_end":clock}));
+        {
+            let state = session.state::<turns::State>();
+            let mut state = state.borrow_mut();
+            state.sessions = Some(turns::SessionTimeline::pi_root(&boundaries));
+            state.boundaries = Some(boundaries);
+            state.operations = serde_json::from_value(serde_json::json!([
+                {"id":"turn-1","turn":1,"kind":"agent.turn","source":"pi-extension-turn-end-v1"},
+                {"id":"turn-1-model","turn":1,"parent":"turn-1","kind":"model.response","source":"pi-extension-turn-end-v1"}
+            ])).unwrap();
+        }
+        let permit = supervisor_stream::StreamPermit::acquire_for_test();
+        let stream = projection
+            .stream_bounded(target, Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        session.supervisor_stream = Some(supervisor_stream::ReservedStream::new(stream, permit));
+        session.supervisor_stream_target = Some(target);
         let run = RunMeasurement {
             supervisor_observation: None,
             approximate_replay: false,
@@ -7139,7 +7123,7 @@ mod tests {
             elapsed_ms: 10,
             exit_code: Some(0),
             token_usage: TokenUsage::default(),
-            steps: None,
+            steps: Some(1),
             tool_call_count: None,
             tool_calls: &[],
             started_unix_ms: 1,
@@ -7148,6 +7132,23 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(measurements.join("run.json")).unwrap()).unwrap();
         assert_eq!(saved["supervisor_observation"], observation);
+        for name in ["apparmor", "landlock"] {
+            let item = &saved["supervisor_temporal_observations"][name];
+            assert_ne!(item["status"], "unavailable", "{item}");
+            let joined = &item["replay_apply_observation"];
+            assert_eq!(joined["status"], "partial", "{item}");
+            assert!(joined["observed"].as_u64().unwrap() > 0);
+            assert_eq!(joined["assigned"], serde_json::json!([]));
+            assert_eq!(
+                joined["observed"].as_u64().unwrap(),
+                joined["unmatched"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .map(|value| value.as_u64().unwrap())
+                    .sum::<u64>()
+            );
+        }
         let summary =
             super::supervisor_observation::summarize(&saved["supervisor_observation"], None);
         for name in ["apparmor", "landlock"] {
@@ -7178,6 +7179,7 @@ mod tests {
                 .unwrap();
         assert!(html.contains("settled-unqualified"));
         assert!(html.contains("Unmatched observations"));
+        assert!(html.contains("Replay apply interval observations"));
         assert!(html.contains("unqualified-live-attach"));
         assert!(!html.contains("start_time_ticks"));
         fs::remove_dir_all(root).unwrap();

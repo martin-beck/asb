@@ -646,6 +646,7 @@ fn summarize_with_binding(
         document["scope"] = serde_json::json!(
             "live-attached supervisor hook intervals; temporal overlap is not causal ownership"
         );
+        document["target"] = serde_json::json!(target);
         document["replay_apply_observation"] = joined[index].clone();
         document["capture_quality"] = serde_json::json!({"live_attach":true,"admission_precedes_execution":false,"reader_drained":false,"recorded_hook_loss":losses[index]});
         document

@@ -2434,7 +2434,10 @@ fn render_streamed_apply_observation(value: &Value) -> String {
         let observed = value.get("observed")?.as_u64()?;
         let assigned = value.get("assigned")?.as_array()?;
         let unmatched = value.get("unmatched")?.as_object()?;
-        if assigned.len() > 16_384 || unmatched.len() > 5 {
+        if assigned.len() > 16_384
+            || unmatched.len() > 5
+            || (!assigned.is_empty() && value["marker_quality"] != "unqualified-live-attach")
+        {
             return None;
         }
         let mut total = 0u64;
@@ -4159,6 +4162,17 @@ mod tests {
         let mut malformed = valid.clone();
         malformed["observed"] = 4.into();
         assert!(render_streamed_apply_observation(&malformed).contains("unavailable or invalid"));
+        for quality in ["recorded-loss", "not-recorded"] {
+            let mut lost = valid.clone();
+            lost["marker_quality"] = quality.into();
+            assert!(render_streamed_apply_observation(&lost).contains("unavailable or invalid"));
+            lost["assigned"] = serde_json::json!([]);
+            lost["unmatched"] = serde_json::json!({"marker-unavailable-or-loss":3});
+            assert!(
+                render_streamed_apply_observation(&lost)
+                    .contains("Replay apply interval observations")
+            );
+        }
         malformed = valid;
         malformed["unmatched"] = serde_json::json!({"<script>":1});
         assert!(!render_streamed_apply_observation(&malformed).contains("<script>"));
