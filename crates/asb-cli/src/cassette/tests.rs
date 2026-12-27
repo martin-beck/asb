@@ -30,6 +30,65 @@ mod publication;
 mod reservation;
 
 #[test]
+fn incomplete_snapshot_selection_retains_manifest_status_in_published_plan() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join(".asb")).unwrap();
+    fs::write(
+        fixture.0.join(".asb/project.toml"),
+        toml::to_string(&crate::project::ProjectConfig::default()).unwrap(),
+    )
+    .unwrap();
+    let configuration: crate::benchmark::BenchmarkConfig =
+        toml::from_str("agent='pi'\nprovider='local'\nmodel='fixture'\nworkload='bug-fix'\n")
+            .unwrap();
+    let path = fixture.0.join("benchmark.toml");
+    fs::write(&path, toml::to_string(&configuration).unwrap()).unwrap();
+    let mut catalogue = manifest(1);
+    let track = &mut catalogue.tracks[0];
+    track.complete = false;
+    track.process_success = Some(true);
+    track.statistics.requests = Some(1);
+    track.artifacts.push(Artifact {
+        kind: "workspace-snapshots".into(),
+        bytes: 1,
+        sha256: digest(b"x"),
+    });
+    let bundle = fixture.zip(
+        &catalogue,
+        &[
+            ("tracks/1.jsonl", b"{}\n"),
+            ("artifacts/1/workspace-snapshots.jsonl", b"x"),
+        ],
+    );
+    let inspection = crate::runner::repeated::Inspection::prepare_selected(
+        &path,
+        configuration,
+        1,
+        crate::runner::RunOptions {
+            mode: Some(crate::tape::Mode::Replay),
+            cassette: Some(bundle.to_str().unwrap()),
+            replay_seed: Some(42),
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    inspection.validate_sources().unwrap();
+    let prepared = inspection.observe().unwrap();
+    drop(crate::runner::repeated::publish_campaign(prepared).unwrap());
+    let root = fs::read_dir(fixture.0.join("results/asb-executions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let restored = crate::runner::campaign::reading::Layout::read(&root.join("plan.json")).unwrap();
+    assert_eq!(restored.plan.replay_inputs[0].complete, Some(false));
+    assert!(!root.join("batch-1").exists());
+}
+
+#[test]
 fn campaign_inspection_can_select_more_than_256_tracks_from_one_descriptor() {
     let fixture = Fixture::new();
     fs::create_dir(fixture.0.join(".asb")).unwrap();
