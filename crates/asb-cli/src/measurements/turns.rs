@@ -309,6 +309,12 @@ impl SessionTimeline {
         self.publication.as_deref()
     }
 
+    pub(crate) fn contains_turn(&self, session: u64, turn: u64) -> bool {
+        self.sessions
+            .iter()
+            .any(|entry| entry.id == session && entry.turns.iter().any(|item| item.index == turn))
+    }
+
     /// Pi observes only its root session; this does not assert no delegation.
     pub(crate) fn pi_root(boundaries: &Boundaries) -> Self {
         Self {

@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
         fs::write(
             &path,
-            br#"{"schema_version":1,"status":"temporal-observation","publication":"new"}"#,
+            br#"{"schema_version":1,"status":"temporal-observation","publication":"new","by_session_turn":[]}"#,
         )
         .unwrap();
         assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
@@ -490,7 +490,7 @@ mod tests {
             )
             .unwrap();
             fs::write(root.join("apparmor-session-temporal.json"),
-                serde_json::json!({"schema_version":1,"status":"temporal-observation","publication":token}).to_string()).unwrap();
+                serde_json::json!({"schema_version":1,"status":"temporal-observation","publication":token,"by_session_turn":[]}).to_string()).unwrap();
         };
         let first = crate::measurements::Session::start_with_collectors(&root, &[], None).unwrap();
         let first_token = first.session_temporal_publication.clone();
@@ -517,6 +517,21 @@ mod tests {
         mismatched["sessions"][0]["turns"][0]["end_ns"] = serde_json::json!(19);
         fs::write(root.join("agent-sessions.json"), mismatched.to_string()).unwrap();
         assert_eq!(load()["apparmor-session-temporal"]["status"], "unavailable");
+        write_pair(&first_token);
+        for (session, turn, expected) in [
+            (1, 1, "temporal-observation"),
+            (2, 1, "unavailable"),
+            (1, 2, "unavailable"),
+        ] {
+            let summary = serde_json::json!({"schema_version":1,"status":"temporal-observation",
+                "publication":first_token,"by_session_turn":[{"session":session,"turn":turn,"events":1}]});
+            fs::write(
+                root.join("apparmor-session-temporal.json"),
+                summary.to_string(),
+            )
+            .unwrap();
+            assert_eq!(load()["apparmor-session-temporal"]["status"], expected);
+        }
         write_pair(&first_token);
         drop(first);
 
@@ -595,7 +610,7 @@ mod tests {
             ),
             (
                 "apparmor-session-temporal.json",
-                serde_json::json!({"schema_version":1,"status":"temporal-observation","publication":"new"}),
+                serde_json::json!({"schema_version":1,"status":"temporal-observation","publication":"new","by_session_turn":[]}),
             ),
         ] {
             fs::write(root.join(name), value.to_string()).unwrap();
@@ -636,7 +651,7 @@ mod tests {
             .unwrap();
             fs::write(
                 root.join("apparmor-session-temporal.json"),
-                br#"{"schema_version":1,"status":"temporal-observation","publication":"new"}"#,
+                br#"{"schema_version":1,"status":"temporal-observation","publication":"new","by_session_turn":[]}"#,
             )
             .unwrap();
             let fault = Scope::new(run.clone(), Some(point), vec![]);
@@ -2234,7 +2249,7 @@ fn validate_session_temporal_publication(
     let run_publication = run
         .and_then(|value| value.get("session_temporal_publication"))
         .and_then(Value::as_str);
-    let timeline_publication = documents
+    let timeline = documents
         .get("agent-sessions")
         .and_then(|value| {
             serde_json::from_value::<crate::measurements::turns::SessionTimeline>(value.clone())
@@ -2248,13 +2263,26 @@ fn validate_session_temporal_publication(
                         .ok()
                 })
                 .is_some_and(|boundaries| timeline.temporal_windows(&boundaries).is_ok())
-        })
-        .and_then(|timeline| timeline.publication().map(str::to_owned));
+        });
     for name in ["apparmor-session-temporal", "landlock-session-temporal"] {
         if let Some(value) = documents.get_mut(name)
             && (publication.is_none()
                 || publication.as_deref() != run_publication
-                || timeline_publication.as_deref() != publication.as_deref()
+                || timeline.as_ref().and_then(|value| value.publication())
+                    != publication.as_deref()
+                || !value["by_session_turn"].as_array().is_some_and(|rows| {
+                    rows.len() <= 4096
+                        && rows.iter().all(|row| {
+                            row["session"]
+                                .as_u64()
+                                .zip(row["turn"].as_u64())
+                                .is_some_and(|(session, turn)| {
+                                    timeline.as_ref().is_some_and(|timeline| {
+                                        timeline.contains_turn(session, turn)
+                                    })
+                                })
+                        })
+                })
                 || value.get("publication").and_then(Value::as_str) != publication.as_deref())
         {
             *value = serde_json::json!({"schema_version":1,"status":"unavailable"});
