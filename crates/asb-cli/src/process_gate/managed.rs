@@ -108,8 +108,14 @@ impl<'a> Admission<'a> {
     pub(crate) fn with_probe_principal(
         validated: crate::launch::ValidatedGate<'a>,
     ) -> io::Result<Self> {
-        let admission = Self::with_natural_descendants(validated)?;
+        let mut admission = Self::with_natural_descendants(validated)?;
         admission.command.env(super::PROBE_PRINCIPAL, "1");
+        admission
+            .control
+            .as_mut()
+            .expect("controlled gate")
+            .0
+            .expect_probe_principal();
         Ok(admission)
     }
 
@@ -139,6 +145,7 @@ impl<'a> Admission<'a> {
         let (command, diagnostic_program) = validated.into_parts();
         command.env_remove(super::MEASURE_PRINCIPAL);
         command.env_remove(super::PROBE_PRINCIPAL);
+        command.env_remove(super::PROBE_WITNESS_FD);
         command.env_remove(super::WORKLOAD_CLEANUP);
         command.env_remove(super::NATURAL_DESCENDANTS);
         command.env_remove(super::RETRY_BUSY_EXEC);

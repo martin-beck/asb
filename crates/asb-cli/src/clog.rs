@@ -1207,13 +1207,38 @@ fn probe_one(
         }
         if let Err(error) = session.event(event) {
             errors.push(error);
+            if let Err(error) = session.event(LifecycleEvent::RunFailed) {
+                errors.push(error);
+            }
+            break;
         }
     }
-    if let Err(error) = session.finish_standalone() {
+    if let Err(error) = session.finish_attachment_probe() {
         errors.push(error);
     }
+    publish_probe_result(output, errors)
+}
+
+#[cfg(target_os = "linux")]
+fn write_probe_result(output: &Path, errors: &[String]) -> Result<(), String> {
+    crate::measurements::write_json(
+        &output.join("probe-result.json"),
+        &serde_json::json!({
+            "schema_version": 1,
+            "status": if errors.is_empty() { "attached" } else { "failed" },
+            "errors": errors,
+            "qualification": "Attachment does not prove complete coverage or absence of event loss. This file alone cannot prove its publication succeeded; confirmation requires the live check report and successful command exit.",
+        }),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn publish_probe_result(output: &Path, mut errors: Vec<String>) -> Result<(), String> {
+    if let Err(error) = write_probe_result(output, &errors) {
+        errors.push(format!("probe result publication failed: {error}"));
+    }
     if crate::interruption::requested() {
-        errors.push("attachment probe interrupted".into());
+        errors.push("attachment probe interrupted during result publication".into());
     }
     if errors.is_empty() {
         Ok(())
@@ -4050,6 +4075,60 @@ mod tests {
         drop(gate);
         session.finish_standalone().unwrap();
         scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_result_records_finalization_failure() {
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-probe-result-")
+                .unwrap();
+        write_probe_result(&output, &["lifecycle publication unconfirmed".into()]).unwrap();
+        let result: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("probe-result.json")).unwrap()).unwrap();
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["errors"][0], "lifecycle publication unconfirmed");
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_result_rejects_unconfirmed_publication_and_interruption() {
+        use crate::evidence::{
+            FaultPoint,
+            tests::{Scope, WriteAction},
+        };
+        for (point, expected) in [
+            (FaultPoint::DirectorySync, "durability is unconfirmed"),
+            (FaultPoint::RenameOutcome, "commit outcome is unconfirmed"),
+            (FaultPoint::Cleanup, "staging cleanup failed"),
+        ] {
+            let output =
+                crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-probe-publish-")
+                    .unwrap();
+            let fault = Scope::new(output.join("probe-result.json"), Some(point), vec![]);
+            let error = publish_probe_result(&output, vec![]).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(fault.hits(), 1);
+            drop(fault);
+            fs::remove_dir_all(output).unwrap();
+        }
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-probe-interrupted-")
+                .unwrap();
+        let fault = Scope::new(
+            output.join("probe-result.json"),
+            None,
+            vec![WriteAction::InterruptProbe],
+        );
+        let error = publish_probe_result(&output, vec![]).unwrap_err();
+        assert!(
+            error.contains("interrupted during result publication"),
+            "{error}"
+        );
+        crate::interruption::clear_for_test();
+        drop(fault);
         fs::remove_dir_all(output).unwrap();
     }
 

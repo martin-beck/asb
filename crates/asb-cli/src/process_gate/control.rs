@@ -84,6 +84,7 @@ pub(super) struct Parent {
     frames: usize,
     pub ready: bool,
     expect_principal: bool,
+    expect_probe_principal: bool,
     pub principal: Option<u32>,
     requested: bool,
     pub acknowledged: bool,
@@ -106,6 +107,7 @@ impl Parent {
                 frames: 0,
                 ready: false,
                 expect_principal: false,
+                expect_probe_principal: false,
                 principal: None,
                 requested: false,
                 acknowledged: false,
@@ -117,6 +119,9 @@ impl Parent {
     }
     pub fn expect_principal(&mut self) {
         self.expect_principal = true;
+    }
+    pub fn expect_probe_principal(&mut self) {
+        self.expect_probe_principal = true;
     }
     pub fn interrupt(&mut self, deadline: Instant) -> io::Result<()> {
         if !self.ready || self.requested || self.exited.is_some() {
@@ -169,7 +174,7 @@ impl Parent {
                         && self.expect_principal
                         && self.principal.is_none()
                         && self.exited.is_none()
-                        && detail == 0
+                        && detail == u8::from(self.expect_probe_principal)
                         && value > 1
                         && value != gate =>
                 {
@@ -319,10 +324,16 @@ impl ChildControl {
         self.send(frame(READY, 0, std::process::id()))
     }
     pub fn principal(&mut self, pid: u32) -> io::Result<()> {
+        self.send_principal(pid, false)
+    }
+    pub fn probe_principal(&mut self, pid: u32) -> io::Result<()> {
+        self.send_principal(pid, true)
+    }
+    fn send_principal(&mut self, pid: u32, probe: bool) -> io::Result<()> {
         if pid <= 1 {
             return Err(invalid());
         }
-        self.send(frame(PRINCIPAL, 0, pid))
+        self.send(frame(PRINCIPAL, u8::from(probe), pid))
     }
     pub fn acknowledge(&mut self) -> io::Result<()> {
         self.send(frame(ACK, 0, 0))
@@ -383,6 +394,48 @@ impl ChildControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn probe_principal_requires_explicit_guardian_capability() {
+        for (detail, accepted) in [(0, false), (1, true), (2, false)] {
+            let (mut parent, mut peer) = Parent::pair().unwrap();
+            parent.expect_principal();
+            parent.expect_probe_principal();
+            peer.write_all(&frame(READY, 0, 42)).unwrap();
+            peer.write_all(&frame(PRINCIPAL, detail, 43)).unwrap();
+            assert_eq!(parent.poll(42).is_ok(), accepted);
+            assert_eq!(parent.principal, accepted.then_some(43));
+        }
+    }
+
+    #[test]
+    fn legacy_guardian_frame_never_admits_its_stopped_principal() {
+        use std::process::Command;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$; exit 99"])
+            .spawn()
+            .unwrap();
+        super::super::wait_stopped(&mut child).unwrap();
+        let (mut parent, mut guardian) = Parent::pair().unwrap();
+        parent.expect_principal();
+        parent.expect_probe_principal();
+        guardian
+            .write_all(&frame(READY, 0, std::process::id()))
+            .unwrap();
+        guardian
+            .write_all(&frame(PRINCIPAL, 0, child.id()))
+            .unwrap();
+        assert!(parent.poll(std::process::id()).is_err());
+        assert_eq!(parent.principal, None);
+        let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+        assert!(
+            status
+                .lines()
+                .any(|line| line.starts_with("State:")
+                    && line.split_whitespace().nth(1) == Some("T"))
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
     #[test]
     fn measured_principal_frame_is_opt_in_unique_and_precedes_exit() {
         let (mut parent, mut peer) = Parent::pair().unwrap();
