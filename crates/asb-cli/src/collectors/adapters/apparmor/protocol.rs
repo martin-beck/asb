@@ -10,6 +10,8 @@ const MAX_EXITS: usize = 65_536;
 const MAX_LIFECYCLE_IDENTITIES: usize = 65_536;
 const HEADER: usize = 32;
 const HOOKS: u16 = 81;
+pub(super) const SUPERVISOR_READINESS_BYTES: usize =
+    HEADER + 24 + (HOOKS as usize + 1) * (HEADER + 8);
 
 #[derive(Clone, Debug)]
 pub(super) struct Event {
@@ -956,6 +958,18 @@ mod tests {
         assert!(super::super::supervisor_marker_observations(&bytes[..], target).is_err());
         let mut attached = bytes.clone();
         attached[HEADER + 4..HEADER + 8].copy_from_slice(&1u32.to_le_bytes());
+        assert!(ready(&attached[..SUPERVISOR_READINESS_BYTES]).unwrap());
+        assert!(!ready(&attached[..SUPERVISOR_READINESS_BYTES - 1]).unwrap());
+        let short_compressed = crate::measurements::supervisor_stream::compressed_fixture(
+            &attached,
+            SUPERVISOR_READINESS_BYTES,
+        );
+        let short_decoded = crate::measurements::supervisor_stream::capture_reader(
+            &short_compressed[..],
+            SUPERVISOR_READINESS_BYTES as u64,
+        )
+        .unwrap();
+        assert!(super::super::supervisor_hook_totals(short_decoded, target).is_ok());
         let (markers, _events, quality, hook_quality) =
             super::super::supervisor_marker_observations(&attached[..], target).unwrap();
         assert_eq!(markers.len(), 2);
@@ -981,6 +995,26 @@ mod tests {
         high_volume.extend(versioned_frame(version, 3, 86 + many, &final_body));
         let streamed = super::super::supervisor_hook_totals(&high_volume[..], target).unwrap();
         assert_eq!(streamed["hook_totals"]["observed"], many);
+        let compressed = crate::measurements::supervisor_stream::compressed_fixture(
+            &high_volume,
+            SUPERVISOR_READINESS_BYTES,
+        );
+        let decoded = crate::measurements::supervisor_stream::capture_reader(
+            &compressed[..],
+            SUPERVISOR_READINESS_BYTES as u64,
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::supervisor_hook_totals(decoded, target).unwrap(),
+            streamed
+        );
+        let truncated = &compressed[..compressed.len() - 1];
+        let decoded = crate::measurements::supervisor_stream::capture_reader(
+            truncated,
+            SUPERVISOR_READINESS_BYTES as u64,
+        )
+        .unwrap();
+        assert!(super::super::supervisor_hook_totals(decoded, target).is_err());
         let mut order = Vec::new();
         let mixed = super::super::supervisor_mixed_stream(&high_volume[..], target, |record| {
             match record {

@@ -181,6 +181,8 @@ impl SupervisorHookObservation {
 }
 pub(crate) mod phase_alignment;
 mod producer;
+#[cfg(target_os = "linux")]
+pub(crate) use producer::with_supervisor_compression;
 /// A marker or hook in its original collector wire order.
 #[cfg(target_os = "linux")]
 pub(crate) enum SupervisorStreamRecord<'a> {
@@ -1330,21 +1332,24 @@ impl SupervisorProjection {
                 capture.freeze()?;
                 let detail = match *name {
                     "apparmor" => collectors::adapters::apparmor::supervisor_marker_observations(
-                        std::io::BufReader::with_capacity(256 * 1024, capture.reader()?), target,
+                        std::io::BufReader::with_capacity(256 * 1024, capture.supervisor_reader()?), target,
                     ),
                     "landlock" => collectors::adapters::landlock::implementation::supervisor_marker_observations(
-                        std::io::BufReader::with_capacity(256 * 1024, capture.reader()?), target,
+                        std::io::BufReader::with_capacity(256 * 1024, capture.supervisor_reader()?), target,
                     ),
                     _ => unreachable!(),
                 };
                 let totals = match *name {
                     "apparmor" => collectors::adapters::apparmor::supervisor_hook_totals(
-                        std::io::BufReader::with_capacity(256 * 1024, capture.reader()?),
+                        std::io::BufReader::with_capacity(256 * 1024, capture.supervisor_reader()?),
                         target,
                     )?,
                     "landlock" => {
                         collectors::adapters::landlock::implementation::supervisor_hook_totals(
-                            std::io::BufReader::with_capacity(256 * 1024, capture.reader()?),
+                            std::io::BufReader::with_capacity(
+                                256 * 1024,
+                                capture.supervisor_reader()?,
+                            ),
                             target,
                         )?
                     }
@@ -1410,13 +1415,16 @@ impl SupervisorProjection {
                 };
                 let totals = match *name {
                     "apparmor" => collectors::adapters::apparmor::supervisor_mixed_stream(
-                        std::io::BufReader::with_capacity(256 * 1024, capture.reader()?),
+                        std::io::BufReader::with_capacity(256 * 1024, capture.supervisor_reader()?),
                         target,
                         &mut emit,
                     )?,
                     "landlock" => {
                         collectors::adapters::landlock::implementation::supervisor_mixed_stream(
-                            std::io::BufReader::with_capacity(256 * 1024, capture.reader()?),
+                            std::io::BufReader::with_capacity(
+                                256 * 1024,
+                                capture.supervisor_reader()?,
+                            ),
                             target,
                             &mut emit,
                         )?
@@ -3701,14 +3709,14 @@ impl Session {
                         "apparmor" => {
                             apparmor_ready.as_ref().map_err(Clone::clone)?;
                             collectors::adapters::apparmor::supervisor_hook_totals(
-                                capture.reader()?,
+                                capture.supervisor_reader()?,
                                 target,
                             )?
                         }
                         "landlock" => {
                             landlock_ready.as_ref().map_err(Clone::clone)?;
                             collectors::adapters::landlock::implementation::supervisor_hook_totals(
-                                capture.reader()?,
+                                capture.supervisor_reader()?,
                                 target,
                             )?
                         }
