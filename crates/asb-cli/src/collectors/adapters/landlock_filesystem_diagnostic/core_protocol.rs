@@ -995,7 +995,7 @@ pub(super) fn visit_with_marker_observations<R: Read>(
     visit_with_marker_limit(
         reader,
         allow_losses,
-        MAX_BYTES,
+        MAX_BYTES as u64,
         event,
         lifecycle,
         marker_event,
@@ -1008,20 +1008,19 @@ pub(super) fn visit_supervisor<R: Read>(
     lifecycle: impl FnMut(LifecycleEvent) -> Result<(), String>,
     marker_event: impl FnMut(crate::measurements::replay_marker::Marker) -> Result<(), String>,
 ) -> Result<StreamSummary, String> {
-    let limit =
-        usize::try_from(crate::measurements::MAX_PRODUCER_STREAM_BYTES).unwrap_or(usize::MAX);
+    let limit = crate::measurements::supervisor_stream::MAX_DECODED_BYTES;
     visit_with_marker_limit(reader, true, limit, event, lifecycle, marker_event)
 }
 
 fn visit_with_marker_limit<R: Read>(
     mut reader: R,
     allow_losses: bool,
-    max_bytes: usize,
+    max_bytes: u64,
     mut event: impl FnMut(Event) -> Result<(), String>,
     mut lifecycle: impl FnMut(LifecycleEvent) -> Result<(), String>,
     mut marker_event: impl FnMut(crate::measurements::replay_marker::Marker) -> Result<(), String>,
 ) -> Result<StreamSummary, String> {
-    let mut consumed = 0usize;
+    let mut consumed = 0u64;
     let mut ready = false;
     let mut target = None;
     let mut version = None;
@@ -1051,7 +1050,7 @@ fn visit_with_marker_limit<R: Read>(
         digest.update(header);
         let length = u32_at(&header, 8)? as usize;
         consumed = consumed
-            .checked_add(length)
+            .checked_add(length as u64)
             .filter(|total| *total <= max_bytes)
             .ok_or("Landlock CO-RE stream exceeds its evidence bound")?;
         let kind = frame_kind(u16_at(&header, 6)?)?;
@@ -3156,7 +3155,7 @@ mod tests {
             visit_with_marker_limit(
                 bytes.as_slice(),
                 true,
-                limit,
+                limit as u64,
                 |_| Ok(()),
                 |_| Ok(()),
                 |_| Ok(()),

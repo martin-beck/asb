@@ -140,26 +140,26 @@ pub(crate) const APPARMOR_STORED_ENV: &str = "ASB_SUPERVISOR_APPARMOR_STORED_MIB
 pub(crate) const LANDLOCK_STORED_ENV: &str = "ASB_SUPERVISOR_LANDLOCK_STORED_MIB";
 const DEFAULT_QUOTA_MIB: u64 = 1024;
 const MAX_QUOTA_MIB: u64 = 4096;
+const MAX_DECODED_QUOTA_MIB: u64 = 16 * 1024;
+pub(crate) const MAX_DECODED_BYTES: u64 = MAX_DECODED_QUOTA_MIB * 1024 * 1024;
 
-fn parse_quota(name: &str, value: Option<&str>) -> Result<u64, String> {
+fn parse_quota(name: &str, value: Option<&str>, maximum: u64) -> Result<u64, String> {
     let mib = match value {
         None => DEFAULT_QUOTA_MIB,
         Some(value) => value
             .parse::<u64>()
-            .map_err(|_| format!("{name} must be an integer from 1 to {MAX_QUOTA_MIB} MiB"))?,
+            .map_err(|_| format!("{name} must be an integer from 1 to {maximum} MiB"))?,
     };
-    if !(1..=MAX_QUOTA_MIB).contains(&mib) {
-        return Err(format!(
-            "{name} must be an integer from 1 to {MAX_QUOTA_MIB} MiB"
-        ));
+    if !(1..=maximum).contains(&mib) {
+        return Err(format!("{name} must be an integer from 1 to {maximum} MiB"));
     }
     Ok(mib * 1024 * 1024)
 }
 
 pub(crate) fn capture_quota(name: &str) -> Result<u64, String> {
     match std::env::var(name) {
-        Ok(value) => parse_quota(name, Some(&value)),
-        Err(std::env::VarError::NotPresent) => parse_quota(name, None),
+        Ok(value) => parse_quota(name, Some(&value), MAX_DECODED_QUOTA_MIB),
+        Err(std::env::VarError::NotPresent) => parse_quota(name, None, MAX_DECODED_QUOTA_MIB),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err(format!("{name} must be a UTF-8 integer in MiB"))
         }
@@ -167,7 +167,9 @@ pub(crate) fn capture_quota(name: &str) -> Result<u64, String> {
 }
 
 fn stored_quota_value(name: &str, value: Option<&str>, decoded: u64) -> Result<u64, String> {
-    value.map_or(Ok(decoded), |value| parse_quota(name, Some(value)))
+    value.map_or(Ok(decoded), |value| {
+        parse_quota(name, Some(value), MAX_QUOTA_MIB)
+    })
 }
 
 pub(crate) fn stored_quota(name: &str, decoded: u64) -> Result<u64, String> {
@@ -197,7 +199,7 @@ pub(crate) fn capture_estimate_mib() -> u64 {
         (LANDLOCK_QUOTA_ENV, LANDLOCK_STORED_ENV),
     ]
     .map(|(name, stored_name)| {
-        let decoded = capture_quota(name).unwrap_or(MAX_QUOTA_MIB * 1024 * 1024);
+        let decoded = capture_quota(name).unwrap_or(MAX_DECODED_BYTES);
         let stored = stored_quota(stored_name, decoded).unwrap_or(MAX_QUOTA_MIB * 1024 * 1024);
         (decoded, stored)
     });
@@ -1240,21 +1242,25 @@ mod tests {
     #[test]
     fn supervisor_capture_quotas_are_bounded_and_independent() {
         assert_eq!(
-            parse_quota(APPARMOR_QUOTA_ENV, None).unwrap(),
+            parse_quota(APPARMOR_QUOTA_ENV, None, MAX_DECODED_QUOTA_MIB).unwrap(),
             1024 * 1024 * 1024
         );
         assert_eq!(
-            parse_quota(LANDLOCK_QUOTA_ENV, Some("2048")).unwrap(),
+            parse_quota(LANDLOCK_QUOTA_ENV, Some("2048"), MAX_DECODED_QUOTA_MIB).unwrap(),
             2048 * 1024 * 1024
         );
-        for value in ["0", "4097", "-1", "bad", ""] {
+        assert_eq!(
+            parse_quota(APPARMOR_QUOTA_ENV, Some("16384"), MAX_DECODED_QUOTA_MIB).unwrap(),
+            MAX_DECODED_BYTES
+        );
+        for value in ["0", "16385", "-1", "bad", ""] {
             assert!(
-                parse_quota(APPARMOR_QUOTA_ENV, Some(value))
+                parse_quota(APPARMOR_QUOTA_ENV, Some(value), MAX_DECODED_QUOTA_MIB)
                     .unwrap_err()
                     .contains(APPARMOR_QUOTA_ENV)
             );
             assert!(
-                parse_quota(LANDLOCK_QUOTA_ENV, Some(value))
+                parse_quota(LANDLOCK_QUOTA_ENV, Some(value), MAX_DECODED_QUOTA_MIB)
                     .unwrap_err()
                     .contains(LANDLOCK_QUOTA_ENV)
             );

@@ -459,11 +459,41 @@ pub(super) fn decode_reader_events_with_losses(
 pub(super) fn decode_reader_mixed_with_losses(
     reader: impl Read,
     allow_losses: bool,
+    observe: impl FnMut(&Event) -> Result<(), String>,
+    observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
+) -> Result<Stream, String> {
+    decode_reader_mixed_with_limit(
+        reader,
+        allow_losses,
+        MAX_BYTES as u64,
+        observe,
+        observe_marker,
+    )
+}
+
+pub(super) fn decode_supervisor_reader(
+    reader: impl Read,
+    observe: impl FnMut(&Event) -> Result<(), String>,
+    observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
+) -> Result<Stream, String> {
+    decode_reader_mixed_with_limit(
+        reader,
+        true,
+        crate::measurements::supervisor_stream::MAX_DECODED_BYTES,
+        observe,
+        observe_marker,
+    )
+}
+
+fn decode_reader_mixed_with_limit(
+    reader: impl Read,
+    allow_losses: bool,
+    limit: u64,
     mut observe: impl FnMut(&Event) -> Result<(), String>,
     mut observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
 ) -> Result<Stream, String> {
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, reader);
-    let mut consumed = 0usize;
+    let mut consumed = 0u64;
     let mut sequence = 0;
     let mut version = None;
     let mut target = None;
@@ -543,10 +573,12 @@ pub(super) fn decode_reader_mixed_with_losses(
             return Err(format!("invalid AppArmor frame {sequence}"));
         }
         consumed = consumed
-            .checked_add(length)
+            .checked_add(length as u64)
             .ok_or("AppArmor capture size overflow")?;
-        if consumed > MAX_BYTES {
-            return Err("AppArmor capture exceeds the 4 GiB supported producer bound".into());
+        if consumed > limit {
+            return Err(format!(
+                "AppArmor capture exceeds its {limit}-byte decoded bound"
+            ));
         }
         let mut payload = [0u8; 648];
         reader
@@ -958,6 +990,27 @@ mod tests {
         assert!(super::super::supervisor_marker_observations(&bytes[..], target).is_err());
         let mut attached = bytes.clone();
         attached[HEADER + 4..HEADER + 8].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            decode_reader_mixed_with_limit(
+                &attached[..],
+                true,
+                attached.len() as u64,
+                |_| Ok(()),
+                |_| Ok(())
+            )
+            .is_ok()
+        );
+        assert!(
+            decode_reader_mixed_with_limit(
+                &attached[..],
+                true,
+                attached.len() as u64 - 1,
+                |_| Ok(()),
+                |_| Ok(())
+            )
+            .unwrap_err()
+            .contains("decoded bound")
+        );
         assert!(ready(&attached[..SUPERVISOR_READINESS_BYTES]).unwrap());
         assert!(!ready(&attached[..SUPERVISOR_READINESS_BYTES - 1]).unwrap());
         let short_compressed = crate::measurements::supervisor_stream::compressed_fixture(
